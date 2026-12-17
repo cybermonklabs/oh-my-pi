@@ -970,7 +970,7 @@ async function chooseColdReviveModel(args: {
 	if (args.held) {
 		// Named without its route, which configuration gave it: the model the registry holds for the identity
 		// (a disabled provider's), else the identity alone.
-		const named = describeModelIdentity(identity, resolveSpawnModelIdentity(identity, modelRegistry));
+		const named = describeModelIdentity(identity, resolveSpawnModelIdentity(identity, modelRegistry), modelRegistry);
 		throw new Error(
 			`Cannot revive subagent "${id}": its named model ${named} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
 		);
@@ -1033,12 +1033,20 @@ async function choosePerCallModel(args: {
 		return { kind: "model", model, thinkingLevel };
 	}
 	if (refusal !== undefined) throw refusal;
+	// The `subagent:<id>` list the spawn derived keeps no configured source for its entries, so the position is the
+	// list's own.
 	const chain =
 		unknown.length > 0
-			? `, nor is any model of its retry-fallback chain (${unknown.length === 1 ? "entry" : "entries"} ${unknown.join(", ")} name${unknown.length === 1 ? "s" : ""} no model the registry knows)`
+			? `, nor is any model of its retry-fallback chain (${unknown.length === 1 ? "entry" : "entries"} ${unknown.join(", ")} of the subagent's fallback list name${unknown.length === 1 ? "s" : ""} no model the registry knows)`
 			: "";
+	// Named without its route, as the held named model's refusal names its model.
+	const named = describeModelIdentity(
+		identity,
+		saved ?? resolveSpawnModelIdentity(identity, modelRegistry),
+		modelRegistry,
+	);
 	throw new PerCallModelError(
-		`Cannot revive subagent "${id}": its per-call model ${identity} is no longer available${chain}. The agent was not revived.`,
+		`Cannot revive subagent "${id}": its per-call model ${named} is no longer available${chain}. The agent was not revived.`,
 	);
 }
 
@@ -1185,10 +1193,18 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		if (identity !== expected) {
 			await session.dispose();
 			// Each model is named without its route, which configuration gave it.
-			const lost = expected ? describeModelIdentity(expected, approved) : undefined;
-			const found = identity ? describeModelIdentity(identity, session.model) : undefined;
+			const registry = prepared.live.modelRegistry;
+			const lost = expected ? describeModelIdentity(expected, approved, registry) : undefined;
+			const found = identity ? describeModelIdentity(identity, session.model, registry) : undefined;
+			// Two models that differ only in what is not shown read alike; say so instead of naming one twice.
+			const resolution =
+				found === undefined
+					? ""
+					: found === lost
+						? " (resolution found the same model with a different route or suffix, not shown)"
+						: ` (resolution found ${found})`;
 			throw new PerCallModelError(
-				`Cannot revive subagent "${spec.id}": its per-call model ${lost} is no longer available${found ? ` (resolution found ${found})` : ""}.`,
+				`Cannot revive subagent "${spec.id}": its per-call model ${lost} is no longer available${resolution}.`,
 			);
 		}
 		// An explicit unset selector must not inherit a new default while reviving.

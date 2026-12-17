@@ -3775,7 +3775,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (swapsToUncredentialedProvider(pattern, primary.model, swapCredentials)) {
 					refusedSwap ??= {
 						model: primary.model,
-						via: via && quotableFallbackChainSource(via, primary.model, deferredModelPatterns),
+						via: via && quotableFallbackChainSource(via, primary.model, deferredModelPatterns, modelRegistry),
 					};
 					continue;
 				}

@@ -1009,6 +1009,38 @@ describe("persisted subagent revival", () => {
 		expect(message).not.toContain(`${base.id}@`);
 	});
 
+	it("names a per-call model the registry no longer holds without its route", async () => {
+		// A key that is also a valid `@upstream` route name, on an aggregator model the registry has dropped.
+		const routeCanary = "sk-proj-routecanary0123456789abcdef";
+		const identity = `openrouter/fixture-lab/fixture-percall-gone@${routeCanary}`;
+		const create = vi.spyOn(sdkModule, "createAgentSession");
+		const cwd = makeTempDir("@pi-revive-per-call-gone-route-");
+		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
+			perCallModel: true,
+			resolvedModel: identity,
+			perCallModelIdentity: identity,
+			perCallThinkingLevel: null,
+		});
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd, undefined, {
+			settings: Settings.isolated({ modelRoles: { review: identity } }),
+			modelRegistry: stubRegistry([]),
+		})(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+
+		const failure = await reviver(ref).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(failure).toBeInstanceOf(PerCallModelError);
+		const message = (failure as Error).message;
+		expect(message).toContain(
+			"its per-call model openrouter/fixture-lab/fixture-percall-gone (route not shown) is no longer available",
+		);
+		expect(message).not.toContain(routeCanary);
+		expect(create).not.toHaveBeenCalled();
+	});
+
 	it("revives a per-call worker on its exact model, not on a session-local switch", async () => {
 		const models = [perCallModelFixture("coding-router"), perCallModelFixture("switched")];
 		const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(

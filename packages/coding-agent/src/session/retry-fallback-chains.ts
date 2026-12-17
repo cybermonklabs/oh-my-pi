@@ -12,6 +12,7 @@ import {
 	type FallbackChainSource,
 	formatModelString,
 	formatModelStringWithRouting,
+	type HeldModelRegistry,
 	printableModelSelector,
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -857,33 +858,34 @@ export function quotableChainKey(key: string, requested: readonly string[]): str
 
 /**
  * What a not-found message may print of `provenance` for a refused match on `model`, given the patterns the session
- * was given (`requested`, which the message prints already): an entry by its spelling when it is printable as
- * written, else by its position with the printable part of what it named; its chain's key only when that is
- * printable; a role only when its name is, and its model only when that is. A wildcard entry is spelled only when its
- * printable expansion starts with the wildcard's prefix.
+ * was given (`requested`, which the message prints already) and the models `registry` holds: an entry by its
+ * spelling when it is printable as written, else by its position with the printable part of what it named; its
+ * chain's key only when that is printable; a role only when its name is, and its model only when that is. A wildcard
+ * entry is spelled only when its printable expansion starts with the wildcard's prefix.
  */
 export function quotableFallbackChainSource(
 	provenance: FallbackChainProvenance,
 	model: Model,
 	requested: readonly string[],
+	registry: HeldModelRegistry,
 ): FallbackChainSource {
 	if (provenance.kind === "role") {
 		return {
 			kind: "role",
 			role: quotableChainKey(provenance.role, requested),
-			model: printableModelSelector(provenance.selector, model),
+			model: printableModelSelector(provenance.selector, model, registry),
 		};
 	}
 	const key = quotableChainKey(provenance.key, requested);
 	const entry = provenance.entry.trim();
 	if (!isRetryFallbackWildcardKey(entry)) {
-		const named = printableModelSelector(entry, model);
-		// An entry printable as written needs no second form; one with a route is named by position.
-		return named && !named.routeHidden
+		const named = printableModelSelector(entry, model, registry);
+		// An entry printable as written needs no second form; one with a route or a hidden suffix is named by position.
+		return named && !named.routeHidden && named.idHidden === undefined
 			? { kind: "entry", key, position: provenance.position, spelling: named.selector, named: undefined }
 			: { kind: "entry", key, position: provenance.position, spelling: undefined, named };
 	}
-	const expansion = printableModelSelector(provenance.expanded, model);
+	const expansion = printableModelSelector(provenance.expanded, model, registry);
 	const spelled = expansion !== undefined && expansion.selector.startsWith(entry.slice(0, -1));
 	return {
 		kind: "entry",

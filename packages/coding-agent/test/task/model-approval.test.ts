@@ -479,6 +479,49 @@ describe("per-call model grants", () => {
 			"Invalid task.perCallModelAllow[0]",
 		);
 	});
+
+	// models.yml can set `compat.openRouterRouting.only`, which the model's identity then carries as its route.
+	describe("a configured route on the per-call model", () => {
+		const routeCanary = "sk_live_canary123";
+		const configured = buildModel({
+			id: "fixture-lab/fixture-approval",
+			name: "fixture-lab/fixture-approval",
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: { openRouterRouting: { only: [routeCanary] } },
+		});
+		const grants: PerCallModelGrants = { settings: Settings.isolated(), agentName: "worker" };
+		const refusal = (modelRegistry: Parameters<typeof assertPerCallModelApproved>[2]): string => {
+			try {
+				assertPerCallModelApproved(configured, grants, modelRegistry);
+			} catch (error) {
+				return (error as Error).message;
+			}
+			throw new Error("Expected a refusal");
+		};
+
+		it("names an unavailable per-call model without its route", () => {
+			const message = refusal({ getAll: () => [configured], getAvailable: () => [] });
+			expect(message).toBe(
+				"Per-call model openrouter/fixture-lab/fixture-approval (route not shown) is not an available chat model.",
+			);
+			expect(message).not.toContain(routeCanary);
+		});
+
+		it("names an unapproved per-call model without its route", () => {
+			const message = refusal({ getAll: () => [configured], getAvailable: () => [configured] });
+			expect(message).toStartWith(
+				'Per-call model openrouter/fixture-lab/fixture-approval (route not shown) is not approved for agent "worker"',
+			);
+			expect(message).not.toContain(routeCanary);
+		});
+	});
 });
 
 // Repository settings are agent-writable, so they may narrow per-call grants but never widen them.

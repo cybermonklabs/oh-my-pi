@@ -19,6 +19,7 @@ import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	describeModelIdentity,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -339,7 +340,9 @@ export function assertPerCallModelApproved(
 		const chat = registry.getAvailable("chat");
 		// Unavailability is never cached: a login can make the model available without a settings change.
 		if (!chat.some(candidate => candidate.provider === model.provider && candidate.id === model.id)) {
-			throw new PerCallModelUnavailableError(`Per-call model ${target} is not an available chat model.`);
+			throw new PerCallModelUnavailableError(
+				`Per-call model ${describeModelIdentity(target, model, registry)} is not an available chat model.`,
+			);
 		}
 		granted = computeGranted(model, target, grants, chat, cache.catalog);
 		cache.decisions.set(target, granted);
@@ -348,7 +351,8 @@ export function assertPerCallModelApproved(
 	const allowGuidance = perCallAllowlists(grants.settings).some(allow => allow.length > 0)
 		? " It must also be listed in task.perCallModelAllow."
 		: "";
+	// Named without its route: models.yml can set one (`compat.openRouterRouting.only`) that the parent never typed.
 	throw new PerCallModelError(
-		`Per-call model ${target} is not approved for agent "${grants.agentName}": use a model named by a chat role configured outside project settings, the selected agent's own frontmatter (bundled or user-level agents only), or the parent's model.${allowGuidance} Catalog or credentials alone do not approve a model.`,
+		`Per-call model ${describeModelIdentity(target, model, registry)} is not approved for agent "${grants.agentName}": use a model named by a chat role configured outside project settings, the selected agent's own frontmatter (bundled or user-level agents only), or the parent's model.${allowGuidance} Catalog or credentials alone do not approve a model.`,
 	);
 }

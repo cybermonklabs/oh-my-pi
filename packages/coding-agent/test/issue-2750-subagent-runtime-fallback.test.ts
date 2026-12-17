@@ -937,6 +937,12 @@ describe("subagent runtime fallback on a real provider error", () => {
 			provider => models.some(m => m.provider === provider) || hasProvider(provider),
 		);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
+		// The registry holds the listed models, as a real one holds every model it lists as available.
+		const getAll = modelRegistry.getAll.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [
+			...models,
+			...getAll().filter(held => !models.some(m => m.provider === held.provider && m.id === held.id)),
+		]);
 		return { authStorage, modelRegistry };
 	}
 
@@ -1214,6 +1220,32 @@ describe("subagent runtime fallback on a real provider error", () => {
 		);
 		expect(result.error).not.toContain(routeCanary);
 		expect(result.error).not.toContain("fixture-named@");
+	});
+
+	it("names a named requested-id clone with no credential by its base model, without the suffix", async () => {
+		// OpenRouter clones `openrouter/<id>:<suffix>` into a model whose id carries the suffix, here a URL.
+		const urlCanary = "probeUrlS3cr3t";
+		const base = model("openrouter", "fixture-lab/fixture-named");
+		const parent = workerModel(OTHER, false);
+		const result = await withoutAmbientCredentials(() =>
+			runNamedWorker(
+				"NamedCloneNoCredOff",
+				[base, parent],
+				namedWorkerSettings({ "task.namedModelFallback": false }),
+				{
+					agentModel: [`openrouter/fixture-lab/fixture-named:https://user:${urlCanary}@probehost.example/v1`],
+					parentActiveModelPattern: OTHER,
+					authedProviders: ["google"],
+				},
+			),
+		);
+		expect(parent.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.error).toContain(
+			"No working credentials for named subagent model: openrouter/fixture-lab/fixture-named (suffix not shown)",
+		);
+		expect(result.error).not.toContain(urlCanary);
+		expect(result.error).not.toContain("probehost.example");
 	});
 
 	it("still substitutes the parent's model on missing spawn credentials by default", async () => {

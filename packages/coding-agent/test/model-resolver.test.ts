@@ -6,10 +6,12 @@ import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models
 import { logger } from "@oh-my-pi/pi-utils";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
+	describeModelIdentity,
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelStringWithRouting,
+	formatUnauthenticatedNamedModelsError,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	resolveAgentAdvisorRolePattern,
@@ -3212,5 +3214,64 @@ describe("Devin selector parity", () => {
 	test("a live raw model still wins over the collapsed carrier routing to it", () => {
 		const withRaw = [...devinModels, devinModel("claude-mythos-9-high")];
 		expect(resolveProviderModelReference("devin", "claude-mythos-9-high", withRaw)?.id).toBe("claude-mythos-9-high");
+	});
+});
+
+describe("model names in errors returned to a parent", () => {
+	const routerModel = (id: string): Model<Api> =>
+		buildModel({
+			id,
+			name: id,
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		});
+	const empty = { getAll: (): Model<Api>[] => [] };
+
+	// The registry no longer holds the model: the identity alone decides what prints.
+	test.each([
+		["a route that is not a slug", "openrouter/fixture-lab/x@sk_live_canary123", "sk_live_canary123"],
+		["a URL route with a password", "openrouter/fixture-lab/x@https://user:pw@host.example/v1", "host.example"],
+	])("a gone model's identity with %s prints the model without the route", (_label, identity, canary) => {
+		const printed = describeModelIdentity(identity, undefined, empty);
+		expect(printed).toBe("openrouter/fixture-lab/x (route not shown)");
+		expect(printed).not.toContain(canary);
+		expect(printed).not.toContain("pw");
+	});
+
+	test("a gone requested-id clone's identity prints its base without the suffix", () => {
+		const printed = describeModelIdentity(
+			"openrouter/fixture-lab/x:https://user:pw@host.example/v1",
+			undefined,
+			empty,
+		);
+		expect(printed).toStartWith("openrouter/fixture-lab/x (suffix not shown");
+		expect(printed).not.toContain("pw");
+		expect(printed).not.toContain("host.example");
+	});
+
+	test("a gone model whose bundled catalog id holds an @ prints that id in full", () => {
+		const id = "cloudflare-workers-ai/@cf/cloudflare/clef";
+		expect(getBundledModel("cloudflare-workers-ai", "@cf/cloudflare/clef")).toBeDefined();
+		expect(describeModelIdentity(id, undefined, empty)).toBe(id);
+	});
+
+	test("two routes of one model print the model once with their count", () => {
+		const base = routerModel("fixture-lab/fixture-routes");
+		const routes = ["route-a", "route-b"].map(
+			upstream => parseModelPattern(`openrouter/${base.id}@${upstream}`, [base]).model!,
+		);
+		expect(routes.map(formatModelStringWithRouting)).toEqual([
+			`openrouter/${base.id}@route-a`,
+			`openrouter/${base.id}@route-b`,
+		]);
+		expect(formatUnauthenticatedNamedModelsError(routes, { getAll: () => [base] })).toBe(
+			`No working credentials for named subagent models: openrouter/${base.id} (2 routes not shown)`,
+		);
 	});
 });

@@ -709,8 +709,9 @@ const PER_CALL_CASES: PerCallCase[] = [
 			);
 			expect(failure).toBeInstanceOf(Error);
 			const message = (failure as Error).message;
+			// The `subagent:<id>` list the spawn derived keeps no configured source, so the position is the list's.
 			expect(message).toContain(
-				`${PER_CALL_MODEL} is no longer available, nor is any model of its retry-fallback chain (entry 1 names no model the registry knows)`,
+				`${PER_CALL_MODEL} is no longer available, nor is any model of its retry-fallback chain (entry 1 of the subagent's fallback list names no model the registry knows)`,
 			);
 			expect(message).not.toContain(CHAIN_URL_CANARY);
 			expect(message).not.toContain("host.example");
