@@ -368,6 +368,7 @@ impl Scanner {
 				truncated,
 				column,
 				count: None,
+				version: None,
 			});
 			res.collected += 1;
 			if p.cap.is_some_and(|cap| res.collected >= cap) {
@@ -438,6 +439,7 @@ impl<M: Matcher> Sink for StreamCollector<'_, M> {
 				truncated,
 				column,
 				count: None,
+				version: None,
 			});
 		}
 		self.res.collected += 1;

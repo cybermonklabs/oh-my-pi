@@ -6437,6 +6437,7 @@ dependencies = [
  "parking_lot",
  "pi-ast",
  "pi-diff",
+ "pi-vfs",
  "pi-walker",
  "regex",
  "serde_json",

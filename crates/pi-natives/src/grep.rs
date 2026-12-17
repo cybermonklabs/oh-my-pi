@@ -198,6 +198,9 @@ pub struct GrepMatch {
 	pub column:         Option<u32>,
 	/// Per-file match count (count mode only).
 	pub match_count:    Option<u32>,
+	/// The file the match was read from, as the search opened it:
+	/// `dev:ino:size:mtimeNs:ctimeNs` ([`file_version_stamp`]).
+	pub stamp:          Option<String>,
 }
 
 /// Result of searching files.
@@ -275,8 +278,17 @@ impl From<pi_walker::grep::Match> for GrepMatch {
 			truncated:      matched.truncated.then_some(true),
 			column:         matched.column,
 			match_count:    matched.count.map(clamp_u32),
+			stamp:          matched.version.as_ref().map(file_version_stamp),
 		}
 	}
+}
+
+/// A file version as `dev:ino:size:mtimeNs:ctimeNs`, the one form grep's
+/// matches and the edit store's file snapshots report, so two equal strings
+/// name the same file unchanged between the two reads.
+pub(crate) fn file_version_stamp(version: &pi_walker::grep::FileVersion) -> String {
+	let pi_walker::grep::FileVersion { stamp, size } = version;
+	format!("{}:{}:{size}:{}:{}", stamp.dev, stamp.ino, stamp.mtime, stamp.ctime)
 }
 
 const fn empty_search_result(error: Option<String>) -> SearchResult {

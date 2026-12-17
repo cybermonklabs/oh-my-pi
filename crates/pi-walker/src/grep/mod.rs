@@ -94,6 +94,37 @@ pub struct Match {
 	pub column:    Option<u32>,
 	/// The file's match count ([`Mode::Count`] only).
 	pub count:     Option<u64>,
+	/// The file this entry came from as the search opened it; `None` from
+	/// [`search`], and for a file whose version cannot tell two reads apart
+	/// (a provider's, one on a filesystem without fine local timestamps, or
+	/// one reporting no inode or ctime: [`FileVersion::is_distinct`]).
+	pub version:   Option<FileVersion>,
+}
+
+/// A file's identity and change stamp ([`crate::fs::Stamp`]) and byte size,
+/// taken from the open file. Two equal versions name the same file with no
+/// change between them that its timestamps record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+	/// Device, inode, mtime and ctime.
+	pub stamp: crate::fs::Stamp,
+	/// Byte size.
+	pub size:  u64,
+}
+
+impl FileVersion {
+	/// Whether the version names a real inode and a set ctime. FUSE and
+	/// virtual filesystems can report 0 for either, and every version of such
+	/// a file then looks the same.
+	pub const fn is_distinct(&self) -> bool {
+		self.stamp.ino != 0 && self.stamp.ctime > 0
+	}
+}
+
+impl From<crate::fs::FileInfo> for FileVersion {
+	fn from(info: crate::fs::FileInfo) -> Self {
+		Self { stamp: info.stamp, size: info.size }
+	}
 }
 
 /// Options of an in-memory [`search`].

@@ -5,7 +5,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { formatSessionDumpText, SessionManager } from "@oh-my-pi/pi-coding-agent";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { generateReport } from "./report";
-import { buildBenchmarkResult, type TaskRunResult, writeConversationDump } from "./runner";
+import { buildBenchmarkResult, buildGuidedHashlinePatch, type TaskRunResult, writeConversationDump } from "./runner";
+import { hashlineFileHash, hashlineFormatHeader } from "@oh-my-pi/pi-natives";
 import type { EditTask } from "@oh-my-pi/typescript-edit-benchmark/tasks";
 
 const tempDirs: TempDir[] = [];
@@ -34,6 +35,23 @@ function createTask(id: string): EditTask {
 		expectedDir: "/tmp/expected",
 	};
 }
+
+describe("buildGuidedHashlinePatch", () => {
+	// The guided patch must carry the tag the edit engine computes for the live file, and number
+	// lines as it does: a lone CR (one no LF follows) stays inside its line.
+	it("tags and numbers a file holding a lone CR as the edit engine does", () => {
+		const actual = "one\rtwo\nthree\n";
+		const header = hashlineFormatHeader("a.ts", hashlineFileHash(actual));
+		expect(buildGuidedHashlinePatch("a.ts", actual, "one\rtwo\nTHREE\n")).toBe(`${header}\n2:\nTHREE`);
+	});
+
+	// Control: a CRLF file, whose tag every normalization agrees on.
+	it("tags a CRLF file as the edit engine does", () => {
+		const actual = "one\r\ntwo\r\n";
+		const header = hashlineFormatHeader("a.ts", hashlineFileHash(actual));
+		expect(buildGuidedHashlinePatch("a.ts", actual, "one\r\nTWO\r\n")?.split("\n")[0]).toBe(header);
+	});
+});
 
 function createRun(runIndex: number, success: boolean, overrides: Partial<TaskRunResult> = {}): TaskRunResult {
 	return {

@@ -24,7 +24,7 @@ const SEEN_ROW_PREFIX = /^[ *]?(\d+)(?:-(\d+))?:/;
  * means unrestricted provenance (a `write` tag), so a display whose every row was
  * column-cut records this instead: provenance present, no source line fully shown.
  */
-const NO_FULL_LINE = 0;
+export const NO_FULL_LINE = 0;
 
 /** Record numbered output without treating column-cut rows as complete source lines. */
 export function recordFullySeenRows(

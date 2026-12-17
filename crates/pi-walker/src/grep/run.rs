@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::{
-	Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
+	Engine, FileVersion, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
 	scan::{
 		STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, StreamCollector, scan_reader,
 		stream_searcher,
@@ -130,6 +130,22 @@ fn attach(path: String, matches: impl Iterator<Item = Match>, out: &mut Vec<Matc
 	}
 }
 
+/// The version an open file's matches carry: `None`, so callers compare
+/// instead of trusting it, unless every change to the file yields another
+/// version (fine local timestamps, [`File::stable_stamps`]) and the version
+/// names a real inode and ctime ([`FileVersion::is_distinct`]).
+fn version_of(file: &File, info: FileInfo) -> Option<FileVersion> {
+	let version = FileVersion::from(info);
+	(version.is_distinct() && file.stable_stamps(&info.stamp)).then_some(version)
+}
+
+/// Marks `matches` as read from a file of `version`.
+fn stamp(matches: &mut [Match], version: Option<FileVersion>) {
+	for m in matches {
+		m.version = version;
+	}
+}
+
 /// The entry a matching file contributes outside content mode.
 fn file_entry(mode: Mode, path: String, count: u64) -> Match {
 	Match {
@@ -141,6 +157,7 @@ fn file_entry(mode: Mode, path: String, count: u64) -> Match {
 		truncated: false,
 		column: None,
 		count: (mode == Mode::Count).then_some(count),
+		version: None,
 	}
 }
 
@@ -203,6 +220,7 @@ async fn file_root<M: Matcher + Sync>(
 	let Ok((mut file, info)) = session.open_file(root).await else {
 		return Ok(GrepResult::default());
 	};
+	let mut version = version_of(&file, info);
 	let mut buf = Vec::new();
 	let haystack = if info.size > MAX_FILE_BYTES {
 		if search.multiline {
@@ -224,7 +242,10 @@ async fn file_root<M: Matcher + Sync>(
 			Haystack::Bytes
 		} else {
 			match session.open_file(root).await {
-				Ok((file, _)) => Haystack::Stream(file),
+				Ok((file, reopened)) => {
+					version = version_of(&file, reopened);
+					Haystack::Stream(file)
+				},
 				Err(_) => return Ok(skipped),
 			}
 		}
@@ -258,6 +279,7 @@ async fn file_root<M: Matcher + Sync>(
 	if outcome.count == 0 {
 		return Ok(GrepResult { files_searched: 1, ..GrepResult::default() });
 	}
+	stamp(&mut matches, version);
 	let path = root.to_string_lossy().into_owned();
 	let (total, limit_reached) = if fast {
 		(1, false)
@@ -394,6 +416,7 @@ async fn search_candidate<M: Matcher + Sync>(
 	if file.read_into(&mut scratch.buf, limit).await.is_err() {
 		return unreadable;
 	}
+	let version = version_of(&file, info);
 	drop(file);
 	if !prefix && scratch.buf.len() as u64 > MAX_FILE_BYTES {
 		return Outcome::Defer;
@@ -403,6 +426,7 @@ async fn search_candidate<M: Matcher + Sync>(
 	if outcome.count == 0 {
 		return Outcome::Searched(None);
 	}
+	stamp(&mut matches, version);
 	let hit = FileHit {
 		path: String::from_utf8_lossy(rel).into_owned(),
 		matches,
@@ -867,6 +891,7 @@ async fn search_directory<M: Matcher + Sync>(
 			found.oversized += u64::from(oversized);
 			continue;
 		}
+		let version = version_of(&file, info);
 		drop(file);
 		if scratch.buf.len() as u64 > MAX_FILE_BYTES {
 			scratch.buf.truncate(MAX_FILE_BYTES as usize);
@@ -876,6 +901,7 @@ async fn search_directory<M: Matcher + Sync>(
 		let mut matches = Vec::new();
 		let outcome = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
 		if outcome.count > 0 {
+			stamp(&mut matches, version);
 			found.hits.push(FileHit {
 				path: String::from_utf8_lossy(&candidate.rel).into_owned(),
 				matches,

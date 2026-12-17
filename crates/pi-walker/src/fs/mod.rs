@@ -242,6 +242,22 @@ impl File {
 			},
 		}
 	}
+
+	/// Whether every change to this file (whose stamp at open was `stamp`)
+	/// yields a different stamp: a host file on a filesystem whose timestamps
+	/// are fine-grained and maintained locally, as [`Session::stable_stamps`]
+	/// says of a directory. Always false for providers.
+	pub fn stable_stamps(&self, stamp: &Stamp) -> bool {
+		let stable = match &self.repr {
+			RegularFile::Host(handle) => handle.stable_stamps(stamp),
+			RegularFile::Vfs(_) => false,
+		};
+		// The real check first: only a filesystem it refuses reaches the
+		// tests' seam ([`seam::trust_stamps`]).
+		#[cfg(test)]
+		let stable = stable || seam::trusts_stamps(stamp.dev);
+		stable
+	}
 }
 
 /// The read loop of [`File::read_more`], shared by its sync (native) and

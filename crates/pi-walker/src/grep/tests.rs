@@ -1439,3 +1439,39 @@ async fn provider_file_root_streams_on_a_current_thread_runtime() {
 		.expect("grep a provider file");
 	assert_eq!(match_lines(&res), needles);
 }
+
+/// A match carries its file's version only where that version tells two reads
+/// apart: a host file on a filesystem with fine local timestamps, found as the
+/// root or in a directory, does; a provider's file, a procfs file and a
+/// version naming no inode or ctime do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn matches_carry_a_version_only_where_it_tells_reads_apart() {
+	let dir = TempDir::new();
+	let file = dir.write("a.txt", "needle\n");
+	let engine = needle();
+	let root = run(&file, &options(&engine)).await;
+	let version = root.matches[0]
+		.version
+		.expect("a host file's match carries its version");
+	assert!(version.is_distinct());
+	assert_eq!(run(dir.path(), &options(&engine)).await.matches[0].version, Some(version));
+
+	let (_mem, vfs) = crate::testing::MemFs::with_files(&[("mem://v/a.txt", "needle\n")]);
+	let provided = grep(&Fs::Provider(vfs), Path::new("mem://v/a.txt"), options(&engine))
+		.await
+		.expect("grep a provider file");
+	assert_eq!(provided.matches[0].version, None);
+
+	#[cfg(target_os = "linux")]
+	{
+		let name = Arc::new(compile("^Name:"));
+		let procfs = run(Path::new("/proc/self/status"), &options(&name)).await;
+		assert_eq!(procfs.matches[0].version, None);
+	}
+
+	let mut no_inode = version;
+	no_inode.stamp.ino = 0;
+	let mut no_ctime = version;
+	no_ctime.stamp.ctime = 0;
+	assert!(!no_inode.is_distinct() && !no_ctime.is_distinct());
+}

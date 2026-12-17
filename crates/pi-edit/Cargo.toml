@@ -15,6 +15,7 @@ async-trait.workspace = true
 parking_lot.workspace = true
 pi-ast.workspace = true
 pi-diff.workspace = true
+pi-vfs.workspace = true
 pi-walker.workspace = true
 regex.workspace = true
 serde_json.workspace = true
