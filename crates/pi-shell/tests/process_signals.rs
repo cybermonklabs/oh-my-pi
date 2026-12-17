@@ -3003,29 +3003,33 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 /// trap_list[N]` warnings where `warns` (N is the platform's `SIGCHLD`: 17
 /// on Linux, 20 on macOS).
 ///
-/// `{A}`, `{B}`, `{C}`, `{D}` and `{P}` in `script` are children that each
-/// hold a FIFO of their own, `$F.g<x>`, write their pid to `$F.<x>`, block
-/// reading it and make `$F.<x>.done` as they end. One FIFO each: XNU gives a
-/// FIFO's end of file to one blocked reader and then takes it back
-/// (`fifo_read` clears `SS_CANTRCVMORE`), so a second reader of a shared
-/// one never ends (the macOS hang of runs 49939506067 and 49942187812).
-/// `{D}` is the trap's own program, so it has no single quotes: the trap's
-/// text is in single quotes.
+/// `{A}`, `{B}`, `{C}`, `{D}`, `{L}` and `{P}` in `script` are children
+/// that each hold a FIFO of their own, `$F.g<x>`, write their pid to
+/// `$F.<x>` and block reading it. One FIFO each: XNU gives a FIFO's end of
+/// file to one blocked reader and then takes it back (`fifo_read` clears
+/// `SS_CANTRCVMORE`), so a second reader of a shared one never ends (the
+/// macOS hang of runs 49939506067 and 49942187812). `{D}` is the trap's own
+/// program, so it has no single quotes: the trap's text is in single quotes.
 ///
 /// The steps, each a fact the test waits for rather than a time: every
 /// child but `D` holds its FIFO, and a shell that waits for its jobs blocks
 /// in that wait; `A`'s goes, `A` ends, and the trap marks
 /// `$F.t` and blocks (its write, a `read` of the FIFO `$F.go`, its
 /// program's write); once the shell and all below it are blocked
-/// ([`quiet_below`]), the FIFOs of `B`, `C` and `P` go and their children
-/// end; once all are blocked again, by then each shell has taken in their
-/// ends or left them for later, the test makes `$F.end`, gives `$F.go` its
-/// lines and reads the output to its end. With a `D`, once `D` holds its
-/// FIFO and all are blocked again (the shell in its wait for `D`, having
-/// reaped every child that had ended), `D`'s FIFO goes too. Bounded: a
-/// failed step, or a shell still running after [`EVENT_LIMIT`], kills the
-/// whole group, and the output is waited for at most [`EVENT_LIMIT`] more,
-/// as a child outside the group could hold it.
+/// ([`quiet_below`]), the FIFOs of `B`, `C` and `P` go; once each of their
+/// children has exited ([`pty_support::ExitWatch`], made while it held its
+/// FIFO; the kernel sends its parent the `SIGCHLD` with the exit) and all
+/// are blocked again, by then each shell has taken in their ends or left
+/// them for later, the test
+/// makes `$F.end`, gives `$F.go` its lines and reads the output to its end.
+/// With a `D`, once `D` holds its FIFO and all are blocked again (the shell
+/// in its wait for `D`, having reaped every child that had ended), `D`'s
+/// FIFO goes too. With an `L`, a job that ends later: once `D` has exited
+/// and all are blocked, `L`'s FIFO goes, and once `L` has exited and all
+/// are blocked again, the FIFO `$F.late` gets a line. Bounded: a failed
+/// step, or a shell still running after [`EVENT_LIMIT`], kills the whole
+/// group, and the output is waited for at most [`EVENT_LIMIT`] more, as a
+/// child outside the group could hold it.
 fn trap_running_run(
 	shell: &OsStr,
 	name: &'static str,
@@ -3060,19 +3064,14 @@ fn trap_running_run(
 	let waits = script.contains("& wait;");
 	let mut script = script.to_owned();
 	let mut gates = Vec::new();
-	for c in ['A', 'B', 'C', 'D', 'P'] {
+	for c in ['A', 'B', 'C', 'D', 'L', 'P'] {
 		let mark = format!("{{{c}}}");
 		if script.contains(&mark) {
 			let x = c.to_ascii_lowercase();
 			let child = if c == 'D' {
-				format!(
-					r#"/bin/sh -c "exec 3<\"\$F.g{x}\"; echo \$\$ >\"\$F.{x}\"; read y <&3; : >\"\$F.{x}.done\"""#
-				)
+				format!(r#"/bin/sh -c "exec 3<\"\$F.g{x}\"; echo \$\$ >\"\$F.{x}\"; read y <&3""#)
 			} else {
-				format!(
-					"/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3; : \
-					 >\"$F.{x}.done\"'"
-				)
+				format!("/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3'")
 			};
 			script = script.replace(&mark, &child);
 			gates.push((x, fifo(&format!(".g{x}"))));
@@ -3084,7 +3083,14 @@ fn trap_running_run(
 		.map(|(x, _)| *x)
 		.filter(|x| *x != 'd')
 		.collect();
+	// Those that end while the trap waits for `$F.go`.
+	let early: Vec<char> = names
+		.iter()
+		.copied()
+		.filter(|x| !matches!(x, 'a' | 'l'))
+		.collect();
 	let own = gates.iter().any(|(x, _)| *x == 'd');
+	let mut late = gates.iter().any(|(x, _)| *x == 'l').then(|| fifo(".late"));
 	let mut go = fifo(".go");
 	let (out, filled) = io::pipe().expect("a pipe for the output");
 	let fd = filled.as_raw_fd();
@@ -3107,6 +3113,23 @@ fn trap_running_run(
 	let (tx, rx) = mpsc::channel();
 	let err = child.stderr.take().expect("the shell's error pipe");
 	let marked = |ext: &str| fs::metadata(at(ext)).is_ok_and(|m| m.len() > 0);
+	// The exit watches of the children, each made while the child holds its
+	// FIFO ([`pty_support::ExitWatch`]).
+	let watches = std::cell::RefCell::new(Vec::<(char, pty_support::ExitWatch)>::new());
+	let watch = |x: char| -> Result<(), String> {
+		let pid = fs::read_to_string(at(&format!(".{x}")))
+			.ok()
+			.and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+			.ok_or_else(|| format!("no pid of {x}"))?;
+		let w = pty_support::ExitWatch::new(pid).map_err(|e| format!("watch {x} ({pid}): {e}"))?;
+		watches.borrow_mut().push((x, w));
+		Ok(())
+	};
+	// Each of the children `xs` has exited.
+	let exited = |xs: &[char]| {
+		xs.iter()
+			.all(|x| watches.borrow().iter().any(|(y, w)| y == x && w.exited()))
+	};
 	let deadline = Instant::now() + EVENT_LIMIT;
 	// Wait for `done`; an error once the shell ended or at the deadline.
 	let until = |child: &mut std::process::Child, what: &str, done: &dyn Fn() -> bool| {
@@ -3136,19 +3159,17 @@ fn trap_running_run(
 		until(&mut child, "children holding their FIFOs", &|| {
 			names.iter().all(|x| marked(&format!(".{x}")))
 		})?;
+		for &x in &names {
+			watch(x)?;
+		}
 		if waits {
 			quiet_below(pid);
 		}
 		gates.retain(|(x, _)| *x != 'a');
 		until(&mut child, "trap run", &|| marked(".t"))?;
 		quiet_below(pid);
-		gates.retain(|(x, _)| *x == 'd');
-		until(&mut child, "ends of the other children", &|| {
-			names
-				.iter()
-				.filter(|x| **x != 'a')
-				.all(|x| at(&format!(".{x}.done")).exists())
-		})?;
+		gates.retain(|(x, _)| matches!(x, 'd' | 'l'));
+		until(&mut child, "exits of the other children", &|| exited(&early))?;
 		quiet_below(pid);
 		fs::write(at(".end"), "").expect("make $F.end");
 		go.write_all(&b"go\n".repeat(8))
@@ -3172,8 +3193,29 @@ fn trap_running_run(
 	if own && stepped.is_ok() {
 		stepped = caught(&mut || {
 			until(&mut child, "the trap's own child holding its FIFO", &|| marked(".d"))?;
+			watch('d')?;
+			quiet_below(pid);
+			gates.retain(|(x, _)| *x != 'd');
+			Ok(())
+		});
+		if stepped.is_err() {
+			kill_group();
+		}
+	}
+	if let Some(late) = late.as_mut()
+		&& stepped.is_ok()
+	{
+		stepped = caught(&mut || {
+			if own {
+				until(&mut child, "the trap's own child's exit", &|| exited(&['d']))?;
+			}
 			quiet_below(pid);
 			gates.clear();
+			until(&mut child, "the exit of L", &|| exited(&['l']))?;
+			quiet_below(pid);
+			late
+				.write_all(b"go\n")
+				.expect("give the trap its late line");
 			Ok(())
 		});
 		if stepped.is_err() {

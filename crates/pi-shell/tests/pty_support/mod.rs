@@ -1337,6 +1337,131 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 	Some((Proc { pgid, stopped: *state == "T", comm: stat[open + 1..close].to_owned() }, parent))
 }
 
+/// A watch for the exit of a process that runs now, made while it runs:
+/// once [`Self::exited`] says so, the process has exited and its parent has
+/// been sent (macOS: is being sent) the `SIGCHLD` of that exit. A caller
+/// then waits until all is blocked in two looks 5 ms apart
+/// (`process_signals`' `quiet_below`), by when the parent has taken it.
+///
+/// Linux: the process is a zombie (`Z`, or `X` as it goes) or gone.
+/// `exit_notify` sends the parent its `SIGCHLD` and makes the process a
+/// zombie under one hold of `tasklist_lock`. A gone pid that names a new
+/// process reads as running: a caller waits and fails at its bound, never
+/// passes early.
+///
+/// macOS: a kqueue `EVFILT_PROC` `NOTE_EXIT` registered here. XNU's
+/// `proc_exit` (`bsd/kern/kern_exit.c`, xnu-12377.121.6) sends `NOTE_EXIT`
+/// and then, waiting for nothing but locks, marks the zombie (`SZOMB`) and
+/// signals the parent (`psignal(pp, SIGCHLD)`). It is registered while the
+/// process runs because XNU hides an exiting process from `proc_find`
+/// (`P_REF_DEAD`) well before its exit is done: a later look could not tell
+/// the two apart.
+pub struct ExitWatch {
+	pid: i32,
+	#[cfg(target_os = "macos")]
+	kq:  OwnedFd,
+	#[cfg(target_os = "macos")]
+	end: std::cell::Cell<bool>,
+}
+
+impl ExitWatch {
+	/// Watch process `pid`, which must run now.
+	///
+	/// # Errors
+	///
+	/// macOS: when the kqueue cannot be made or the process is gone.
+	#[allow(clippy::unnecessary_wraps, reason = "the macOS version can fail")]
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(clippy::missing_const_for_fn, reason = "the macOS version makes a kqueue")
+	)]
+	pub fn new(pid: i32) -> io::Result<Self> {
+		#[cfg(target_os = "macos")]
+		{
+			// SAFETY: kqueue takes no arguments; a new descriptor we own.
+			let raw = unsafe { libc::kqueue() };
+			if raw == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			// SAFETY: `raw` is a fresh descriptor nothing else owns.
+			let kq = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+			let change = libc::kevent {
+				ident:  usize::try_from(pid).unwrap_or(0),
+				filter: libc::EVFILT_PROC,
+				flags:  libc::EV_ADD,
+				fflags: libc::NOTE_EXIT,
+				data:   0,
+				udata:  std::ptr::null_mut(),
+			};
+			// SAFETY: one valid change, no events out, no wait.
+			let rc = unsafe {
+				libc::kevent(
+					kq.as_raw_fd(),
+					&raw const change,
+					1,
+					std::ptr::null_mut(),
+					0,
+					std::ptr::null(),
+				)
+			};
+			if rc == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(Self { pid, kq, end: std::cell::Cell::new(false) })
+		}
+		#[cfg(not(target_os = "macos"))]
+		Ok(Self { pid })
+	}
+
+	/// Whether the process has exited (see [`ExitWatch`]).
+	#[cfg(target_os = "linux")]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", self.pid)) else {
+			return true;
+		};
+		let state = stat
+			.rfind(')')
+			.and_then(|close| stat[close + 1..].split_whitespace().next());
+		matches!(state, Some("Z" | "X"))
+	}
+
+	/// Whether the process has exited (see [`ExitWatch`]).
+	#[cfg(target_os = "macos")]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		if !self.end.get() {
+			let mut event = std::mem::MaybeUninit::<libc::kevent>::zeroed();
+			let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+			// SAFETY: room for one event, no changes, no wait.
+			let n = unsafe {
+				libc::kevent(
+					self.kq.as_raw_fd(),
+					std::ptr::null(),
+					0,
+					event.as_mut_ptr(),
+					1,
+					&raw const now,
+				)
+			};
+			// SAFETY: kevent filled the event when it returned one.
+			if n == 1 && unsafe { event.assume_init() }.fflags & libc::NOTE_EXIT != 0 {
+				self.end.set(true);
+			}
+		}
+		self.end.get()
+	}
+
+	/// Whether the process has exited: where no state of it can be read,
+	/// gone (a zombie reads as running, so a caller fails at its bound).
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		// SAFETY: kill with signal 0 only checks that the process is there.
+		unsafe { libc::kill(self.pid, 0) != 0 }
+	}
+}
+
 /// Each of `pid` and the processes below it that has a thread running now
 /// ([`running_threads`]), into `out` with that count and its name
 /// ([`wait_blocked`]); one gone is none. The Linux reading is the state
