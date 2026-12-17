@@ -54,7 +54,13 @@ async function openTabs(browser: Browser, openBackground: (url: string) => Promi
 	await openBackground(`${origin}/target`);
 	const target = await (await browser.waitForTarget(t => t.url() === `${origin}/target`)).page();
 	if (!target) throw new Error("Missing background page");
-	await target.waitForFunction("document.readyState === 'complete'");
+	// The tab lists /target as soon as its navigation starts, while it still shows its initial empty document, which
+	// already reads complete: omp would then find no page titled Target. Wait for /target's own document. rAF polling
+	// would never fire in this hidden tab.
+	await target.waitForFunction(
+		`location.href === ${JSON.stringify(`${origin}/target`)} && document.readyState === "complete"`,
+		{ polling: 50 },
+	);
 	expect(await target.evaluate(() => document.visibilityState)).toBe("hidden");
 	return target;
 }
