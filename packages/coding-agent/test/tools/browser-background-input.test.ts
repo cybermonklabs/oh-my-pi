@@ -122,9 +122,15 @@ async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise
 			// No launch limit of its own: Chromium's start or exit decides, and the test's timeout bounds a hang.
 			timeout: 0,
 			pipe: true,
-			enableExtensions: [extensionDir],
+			enableExtensions: true,
 			args: [...TEST_CHROMIUM_ARGS, "--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
 		});
+		// Install the extension here rather than through `enableExtensions: [dir]`: puppeteer-core 25.3's launch does not
+		// await the installs it starts for that list (BrowserLauncher.launch hands Promise.all a one-element array that
+		// holds the array of install promises), so the install ran on under the 15 s wait for its worker below, past it
+		// on a loaded host, and rejected unhandled once the browser closed. Awaited here, the install is a launch step,
+		// bounded like the launch above.
+		await browser.installExtension(extensionDir);
 		const extension = await (
 			await browser.waitForTarget(target => target.type() === "service_worker", { timeout: 15_000 })
 		).worker();

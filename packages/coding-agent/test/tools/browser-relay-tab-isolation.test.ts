@@ -192,7 +192,7 @@ async function launchRelayFixture(
 			timeout: 0,
 			pipe: true,
 			userDataDir,
-			enableExtensions: [extensionDir, ...extensions],
+			enableExtensions: true,
 			// The product's own argv, sandbox flags included: on a host that forbids unprivileged
 			// user namespaces Chrome aborts at startup without them, though `chromiumAvailable`
 			// (which launches with `--no-sandbox`) reported it usable.
@@ -204,6 +204,11 @@ async function launchRelayFixture(
 			],
 		});
 		browsers.push(browser);
+		// Install the extensions here rather than through `enableExtensions: [dirs]`: puppeteer-core 25.3's launch does
+		// not await the installs it starts for that list (BrowserLauncher.launch hands Promise.all a one-element array
+		// that holds the array of install promises), so they ran on under the registration deadline below, past it on a
+		// loaded host. Awaited here, each install is a launch step, bounded like the launch above.
+		for (const dir of [extensionDir, ...extensions]) await browser.installExtension(dir);
 		const extensionId = await unpackedExtensionId(extensionDir);
 		if (!extensionId) throw new Error("Missing relay extension directory");
 		// A service worker is transient: it may start and stop before Puppeteer observes its target.
