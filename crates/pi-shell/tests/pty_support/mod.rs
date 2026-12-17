@@ -70,10 +70,7 @@ pub use self::vt::Screen;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports, reason = "each test crate uses a subset")]
 pub use self::{
-	ownership::{
-		Holding, Id, Known, environment as read_environment, kill_holding, kill_holding_reading,
-		live, process_id,
-	},
+	ownership::{Id, Sender, end_session, end_session_sending, live, process_id},
 	still::{now, switches_absent},
 };
 
@@ -1163,13 +1160,19 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 ///   `pti_csw` of the task), and the second finds every thread blocked with the
 ///   count the first read. One look is no moment when all were blocked: a
 ///   thread read asleep can be woken by one read later, asleep again by then.
-/// - On Linux, an obash is at its wait: its engine thread is blocked in the
-///   `poll` it parks in (`/proc/PID/task/PID/syscall`). At each spawn that
-///   thread waits on a futex in `Launcher::run` while the launcher thread
-///   (`serve`, `launch`) finishes the spawn of a program that has already run,
-///   before obash's wait for it begins (`wait_starts`, `bash/vm/command.rs`);
-///   every thread can be asleep then, which still looks cannot tell from the
-///   wait.
+/// - On Linux, an obash is parked, not in the launcher window: its engine
+///   thread is blocked in the `poll` it parks in
+///   (`/proc/PID/task/PID/syscall`). At each spawn that thread waits on a futex
+///   in `Launcher::run` while the launcher thread (`serve`, `launch`) finishes
+///   the spawn of a program that has already run, before obash's wait for it
+///   begins (`wait_starts`, `bash/vm/command.rs`); every thread can be asleep
+///   then, which still looks cannot tell from the wait. That window is all the
+///   `poll` excludes: the engine parks in the same `poll` for any blocked step
+///   (`process::wait_runnable`), also a spawn whose program the kernel refused
+///   as busy (`ETXTBSY`, `Started::Busy`, `sys/spawn/mod.rs`), which waits on a
+///   timer before its next try with no process started yet. No program a test
+///   of these runs runs is open for writing, so no such spawn comes before its
+///   wait there.
 ///
 /// Under gVisor neither holds past the round-1 promise, every thread
 /// blocked at each read: it counts no context switches (each count reads

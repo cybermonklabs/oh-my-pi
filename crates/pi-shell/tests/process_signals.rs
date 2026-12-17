@@ -4977,14 +4977,34 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 /// does not trap ends it wherever it is.
 const SENT: &str = "until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done";
 
-/// A command that must die of the signal: it reads the FIFO
-/// [`Run::go_signalled`] holds open until the signal is sent, so it
-/// blocks at once, forks nothing, and can end by nothing but the signal
-/// (an untrapped `INT` at its default kills it, wherever the signal finds
-/// it: the `/bin/sh` before its `exec`, or this program after it). No
-/// poll, so no child of its own whose end its shell could read as the
-/// signal's answer ([`SENT`]), and no time bound to outlast the run.
-const BLOCKS: &str = "/bin/cat \"$F.fifo\"";
+/// A command that must die of the signal: it blocks `INT` (Perl's
+/// `sigprocmask`) until `$F.sent` exists, which [`Run::go_signalled`]
+/// makes once its one signal has been sent, then unblocks it, so the
+/// pending `INT`, at its default, ends it there; where no `INT` is pending
+/// (ignored, or sent to the shell alone) it reads the FIFO the run holds
+/// open until then, and ends at its end. It forks nothing (it polls by
+/// `select`), so no child of its own whose end its shell could read as the
+/// signal's answer ([`SENT`]), and no time bound to outlast the run. The
+/// `/bin/sh` before its `exec`, if the signal finds it there, dies of it
+/// at once.
+///
+/// So the command dies of the run's signal only once the signal has been
+/// sent to every process of the run, its shell among them. With `cat`
+/// alone (`/bin/cat "$F.fifo"`, which the signal killed wherever it found
+/// it) the real bash 5.2.21 under gVisor printed `moresub` for `sub` in
+/// `( trap 'echo sub' EXIT; … ; echo more ); echo after`, once in about
+/// 1,250 runs (Job `infra-psigint-r5-gvisor-rf2zk`, as uid 1000): its
+/// subshell acted on its `INT` only after it had reaped `cat` and left its
+/// wait, a late signal (an `INT` before its `wait_for` is acted on at
+/// `CHECK_TERMSIG` and prints `sub`, never `more`: bash's trap.c:800-801,
+/// sig.c:546, jobs.c:3795). The same row printed `moresub` 20 of 20 times
+/// with `cat` signalled first, and `sub`, dead of `INT`, 100 of 100 with it
+/// signalled first but holding `INT` as here (gVisor Job
+/// `infra-psigint-wait-review-7xsqj`).
+const BLOCKS: &str = "/usr/bin/perl -MPOSIX -e \"sigprocmask(SIG_BLOCK, \
+                      POSIX::SigSet->new(SIGINT)); select(undef, undef, undef, 0.01) until -e \
+                      \\$ARGV[0]; sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new(SIGINT)); exec \
+                      q(/bin/cat), \\$ARGV[1]\" \"$F.sent\" \"$F.fifo\"";
 
 /// A signal case: `shell` runs `script` with `-c` and gets `sig` from
 /// outside (`group`: sent to its process group, else to the shell alone)
@@ -5087,68 +5107,139 @@ fn held_fifo(path: &Path) -> fs::File {
 		.expect("hold the FIFO open")
 }
 
-/// Run `script` under `/bin/sh` with `F` naming the start file and `H` a
-/// FIFO held open ([`held_fifo`]), signalled once the start file exists,
-/// and return the end of the run's cleanup ([`Run::go_signalled_ending`]),
-/// the FIFO dropped once the run has returned.
+/// A run's cleanup ends every process of the run's session, whatever its
+/// environment holds ([`Run::go_signalled_ending`]): the shell's background
+/// `env -i /bin/sh` (its own environment empty) and the `env -i /bin/sh`
+/// it starts, both reading the held FIFO (the second through fd 3: a
+/// background command's standard input is `/dev/null` before its own
+/// redirections), each writing its pid, which the test reads only to see
+/// it gone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn cleanup_of(script: &str) -> (Outcome, Result<(), String>) {
+#[test]
+fn a_run_ends_each_process_of_its_session_whatever_its_environment() {
 	let dir = tempfile::tempdir().expect("a directory for the start file");
 	let started = dir.path().join("started");
 	let hold = dir.path().join("hold");
 	let held = held_fifo(&hold);
-	let ended = Run::script("/bin/sh", "sh", script)
+	let (out, ended) = Run::script(
+		"/bin/sh",
+		"sh",
+		"trap 'exit 0' INT; env -i /bin/sh -c 'echo $$ > \"$1.1\"; exec 3<&0; /usr/bin/env -i \
+		 /bin/sh -c \"echo \\$\\$ > \\\"$1.2\\\"; read y\" <&3 3<&- & read x' sh \"$F\" <\"$H\" \
+		 >/dev/null 2>&1 & until [ -e \"$F.2\" ]; do /bin/sleep 0.01; done; : > \"$F\"; wait",
+	)
+	.env("F", &started)
+	.env("H", &hold)
+	.when_blocked()
+	.go_signalled_ending(&started, libc::SIGINT, false);
+	let pids: Vec<libc::pid_t> = ["1", "2"]
+		.iter()
+		.map(|n| {
+			fs::read_to_string(started.with_extension(n))
+				.expect("a pid")
+				.trim()
+				.parse()
+				.expect("a pid")
+		})
+		.collect();
+	let alive: Vec<_> = pids.iter().filter(|&&pid| pty_support::live(pid)).collect();
+	drop(held);
+	assert!(ended.is_ok(), "the run's cleanup failed: {ended:?}; the run gave {out:?}");
+	assert!(alive.is_empty(), "processes of the run still ran after its cleanup: {alive:?}");
+}
+
+/// A run's cleanup ends no process outside the run's session, also ones
+/// that hold the run's `F=` entry: a `/bin/sh` the test starts beside the
+/// run's shell (a sibling of it, a child of the test) and a `/bin/cat` the
+/// test starts through a `/bin/sh` that ends at once (an orphan, as a
+/// process the run left would be), both reading the held FIFO, are still
+/// there once the run has returned, and end when the test drops the FIFO
+/// ([`Run::go_signalled_ending`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_ends_no_process_outside_its_session_even_one_holding_its_entry() {
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let mut sibling = std::process::Command::new("/bin/sh")
+		.args(["-c", "read x <\"$H\"; :"])
+		.env("F", &started)
+		.env("H", &hold)
+		.spawn()
+		.expect("start the sibling");
+	let sibling_pid = libc::pid_t::try_from(sibling.id()).expect("a pid");
+	let orphan = std::process::Command::new("/bin/sh")
+		.args(["-c", "/bin/cat \"$H\" >/dev/null 2>&1 & echo $!"])
+		.env("F", &started)
+		.env("H", &hold)
+		.output()
+		.expect("start the orphan");
+	let orphan: libc::pid_t = String::from_utf8_lossy(&orphan.stdout)
+		.trim()
+		.parse()
+		.expect("the orphan's pid");
+	let (out, ended) = Run::script("/bin/sh", "sh", "trap 'exit 0' INT; : > \"$F\"; read x <\"$H\"")
 		.env("F", &started)
 		.env("H", &hold)
 		.when_blocked()
 		.go_signalled_ending(&started, libc::SIGINT, false);
+	let lives = (pty_support::live(sibling_pid), pty_support::live(orphan));
 	drop(held);
-	ended
+	let sibling_end = sibling.wait().expect("reap the sibling");
+	assert!(ended.is_ok(), "the run's cleanup failed: {ended:?}; the run gave {out:?}");
+	assert_eq!(
+		lives,
+		(true, true),
+		"the run's cleanup ended the sibling {sibling_pid} or the orphan {orphan} (alive?), outside \
+		 the run, holding its entry; the sibling's end: {sibling_end:?}"
+	);
+	assert!(sibling_end.success(), "the sibling ended by {sibling_end:?}");
 }
 
-/// A process of a signalled run whose environment cannot be told once the
-/// shell has ended fails the run's cleanup, named, rather than outliving it
-/// unseen: the cleanup cannot tell whether it holds the run's mark, so it
-/// neither kills it nor lets it go ([`Run::go_signalled_ending`]). The
-/// shell is `/bin/sh`, whose background `env -i /bin/sh` (its own
-/// environment empty; the variables it exports, `PWD`, go only to what it
-/// starts) outlives it, in a `read` of the held FIFO; it makes `$F.ready`
-/// (named in its arguments) before the shell makes the start file, so the
-/// run's first look sees it as it stays.
+/// A signal the cleanup fails to send fails it, naming the process and the
+/// failure, rather than reading as a clean end: a `/bin/cat` in a session
+/// of its own, reading the held FIFO, whose every signal fails (`EPERM`, a
+/// sender the test gives), is named and still runs; a cleanup that sends
+/// the signal ends it ([`pty_support::end_session_sending`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn a_run_that_leaves_a_process_it_cannot_read_fails_naming_it() {
-	let (out, ended) = cleanup_of(
-		"trap 'exit 0' INT; env -i /bin/sh -c ': > \"$1\"; read x' sh \"$F.ready\" <\"$H\" \
-		 >/dev/null 2>&1 & until [ -e \"$F.ready\" ]; do /bin/sleep 0.01; done; : > \"$F\"; wait",
+fn a_failed_signal_fails_the_cleanup_naming_it() {
+	use std::os::unix::process::CommandExt as _;
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let mut cat = std::process::Command::new("/bin/cat");
+	cat.arg(&hold).stdout(std::process::Stdio::null());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		cat.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut cat = cat.spawn().expect("start cat");
+	let pid = libc::pid_t::try_from(cat.id()).expect("a pid");
+	let refused = pty_support::end_session_sending(
+		pid,
+		Instant::now() + Duration::from_millis(300),
+		&mut |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
 	);
-	let failure = ended
-		.expect_err(&format!("the cleanup ended clean while its `env -i` shell ran unread: {out:?}"));
-	assert!(failure.contains("read x"), "the cleanup's failure names no `read x` shell: {failure}");
-}
-
-/// A process below one the cleanup may not tell, with no mark of its own,
-/// is the run's to wait on too: the shell's background `env -i /bin/sh`
-/// starts another `env -i /bin/sh`, both with empty environments, both
-/// reading the held FIFO (the second through fd 3: a background command's
-/// standard input is `/dev/null` before its own redirections, so `<&0`
-/// would read that), and the cleanup's failure names the second, whose
-/// lineage reaches the run through the first ([`Run::go_signalled_ending`]).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_run_that_leaves_an_unmarked_grandchild_fails_naming_it() {
-	let (out, ended) = cleanup_of(
-		"trap 'exit 0' INT; env -i /bin/sh -c 'exec 3<&0; /usr/bin/env -i /bin/sh -c \"read y\" <&3 \
-		 3<&- & : > \"$1\"; wait' sh \"$F.ready\" <\"$H\" >/dev/null 2>&1 & until [ -e \"$F.ready\" \
-		 ]; do /bin/sleep 0.01; done; : > \"$F\"; wait",
-	);
-	let failure = ended.expect_err(&format!(
-		"the cleanup ended clean while its `env -i` shells ran unread: {out:?}"
-	));
+	let lived = pty_support::live(pid);
+	let ended = pty_support::end_session(pid, Instant::now() + TIMEOUT);
+	let status = cat.wait().expect("reap cat");
+	drop(held);
+	let refusal = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
+	let failure = refused.expect_err("a cleanup whose every signal failed ended clean");
 	assert!(
-		failure.contains("\"/bin/sh -c read y\""),
-		"the cleanup's failure names no `read y` shell below the first: {failure}"
+		failure.contains(&pid.to_string()) && failure.contains(&refusal),
+		"the cleanup's failure names not process {pid} and its refusal: {failure}"
 	);
+	assert!(lived, "process {pid} ended though no signal reached it");
+	assert!(ended.is_ok(), "the cleanup that sent the signal failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
 }
 
 /// Run each case under obash and, where it exists, the real shell: both

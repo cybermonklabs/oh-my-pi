@@ -473,9 +473,24 @@ fn wait_parked_waits_for_the_poll_not_a_futex_before_it() {
 		.spawn()
 		.expect("run this test binary again");
 	let stdout = child.stdout.take().expect("the child's output");
-	let pid: i32 = io::BufRead::lines(io::BufReader::new(stdout))
-		.map_while(Result::ok)
-		.find_map(|line| line.strip_prefix("stand-in ").and_then(|p| p.parse().ok()))
+	// Read all it prints, to its end, so it never writes to a closed pipe.
+	let (pids, lines) = std::sync::mpsc::channel();
+	let reader = std::thread::spawn(move || {
+		let mut all = String::new();
+		for line in io::BufRead::lines(io::BufReader::new(stdout)).map_while(Result::ok) {
+			if let Some(pid) = line
+				.strip_prefix("stand-in ")
+				.and_then(|p| p.parse::<i32>().ok())
+			{
+				let _ = pids.send(pid);
+			}
+			all.push_str(&line);
+			all.push('\n');
+		}
+		all
+	});
+	let pid = lines
+		.recv_timeout(TIMEOUT)
 		.expect("the forked process's pid");
 	wait_for_file(&file, "the forked process never started");
 	pty_support::wait_parked(pid);
@@ -483,7 +498,9 @@ fn wait_parked_waits_for_the_poll_not_a_futex_before_it() {
 	// Its standard input ends: the forked process's `poll` returns and it
 	// ends, and so does the process that forked it.
 	drop(child.stdin.take());
-	child.wait().expect("reap the process");
+	let status = child.wait().expect("reap the process");
+	let printed = reader.join().expect("the reader");
+	assert!(status.success(), "the helper ended by {status:?}, printing: {printed}");
 	assert!(opened, "wait_parked returned while process {pid}'s first thread waited on a futex");
 }
 
@@ -536,63 +553,6 @@ fn wait_for_file(file: &std::path::Path, what: &str) {
 		assert!(Instant::now() < deadline, "{what}");
 		std::thread::sleep(Duration::from_millis(5));
 	}
-}
-
-/// Cleanup keeps a process it knows may be the run's when its environment
-/// can no longer be read, and says so, rather than dropping it: a shell (a
-/// child `/bin/sh`) runs `env -i /bin/cat`, a process with an empty
-/// environment below the shell ([`pty_support::Known::owned`]); a second
-/// look whose read of that process fails (`EACCES`) lists it as unread,
-/// with the error, and kills nothing. A look whose deadline has passed says
-/// it did not finish. `cat` ends once its standard input does.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn cleanup_keeps_a_known_process_whose_environment_cannot_be_read() {
-	let dir = tempfile::tempdir().expect("a directory");
-	let entry = format!("PI_SHELL_TEST_NOBODY={}", dir.path().display()).into_bytes();
-	let mut shell = std::process::Command::new("/bin/sh")
-		.args(["-c", "/usr/bin/env -i /bin/cat; :"])
-		.stdin(std::process::Stdio::piped())
-		.stdout(std::process::Stdio::null())
-		.spawn()
-		.expect("start the shell");
-	let shell_id = pty_support::process_id(i32::try_from(shell.id()).expect("a pid"));
-	let mut known = pty_support::Known::default();
-	let deadline = Instant::now() + TIMEOUT;
-	let cat = loop {
-		let first = pty_support::kill_holding(&entry, shell_id, &mut known, false, deadline);
-		if let Some((pid, _)) = first
-			.unread
-			.iter()
-			.find(|(_, command)| command == "/bin/cat")
-		{
-			break *pid;
-		}
-		assert!(Instant::now() < deadline, "`cat` never showed below the shell: {first:?}");
-		std::thread::sleep(Duration::from_millis(5));
-	};
-	let mut refused = |pid: i32, buf: &mut Vec<u8>| {
-		if pid == cat {
-			Err(io::Error::from_raw_os_error(libc::EACCES))
-		} else {
-			pty_support::read_environment(pid, buf)
-		}
-	};
-	let second =
-		pty_support::kill_holding_reading(&entry, shell_id, &mut known, true, deadline, &mut refused);
-	let late = pty_support::kill_holding(&entry, shell_id, &mut known, true, Instant::now());
-	drop(shell.stdin.take());
-	shell.wait().expect("reap the shell");
-	let refusal = io::Error::from_raw_os_error(libc::EACCES).to_string();
-	assert!(
-		second.killed.is_empty()
-			&& second
-				.unread
-				.iter()
-				.any(|(pid, seen)| *pid == cat && seen.contains(&refusal)),
-		"the look whose read of `cat` ({cat}) failed: {second:?}"
-	);
-	assert!(late.incomplete, "a look past its deadline: {late:?}");
 }
 
 /// The resize comes while the shell waits for a child that reads the

@@ -17,8 +17,7 @@ use std::{
 
 use crate::{
 	pty_support::{
-		Id, Known, TIMEOUT, every_signal_at_its_default, kill_holding, process_id, wait_blocked,
-		wait_until_it_waits,
+		TIMEOUT, end_session, every_signal_at_its_default, wait_blocked, wait_until_it_waits,
 	},
 	zsh_oracle,
 };
@@ -211,6 +210,14 @@ impl Run {
 
 	/// The command, and the directory of the shell's link it needs alive.
 	fn command(&self) -> (Command, tempfile::TempDir) {
+		self.command_in(false)
+	}
+
+	/// [`Self::command`], the shell starting a session of its own with
+	/// `session` (`setsid`, which also makes it a process group of its own),
+	/// so that the run's processes are told from every other process
+	/// ([`Leftovers`]).
+	fn command_in(&self, session: bool) -> (Command, tempfile::TempDir) {
 		let link_dir = tempfile::tempdir().expect("a directory for the shell's link");
 		let mut cmd = if let Some((first, rest)) = self.wrap.split_first() {
 			let link = link_dir.path().join(self.name);
@@ -237,7 +244,7 @@ impl Run {
 			cmd.current_dir(dir);
 		}
 		let (ignored, cores, group) = (self.ignored.clone(), self.cores, self.group);
-		// SAFETY: signal, setpgid, getrlimit and setrlimit are
+		// SAFETY: signal, setsid, setpgid, getrlimit and setrlimit are
 		// async-signal-safe and change only the child; nothing here allocates.
 		unsafe {
 			cmd.pre_exec(move || {
@@ -245,7 +252,11 @@ impl Run {
 				for &sig in &ignored {
 					libc::signal(sig, libc::SIG_IGN);
 				}
-				if group {
+				if session {
+					if libc::setsid() < 0 {
+						return Err(std::io::Error::last_os_error());
+					}
+				} else if group {
 					libc::setpgid(0, 0);
 				}
 				let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -286,12 +297,16 @@ impl Run {
 	/// released reads the end of the FIFO and ends, so a row it fails ends
 	/// at once rather than at a timeout.
 	///
-	/// Once the shell has ended, or the run fails, each process of the run
-	/// still running is ended ([`Leftovers`]): a command the shell left in
-	/// the background, or the shell itself after a failure. The run names
-	/// `started` in its environment (`F`), which each process it starts
-	/// inherits. A process of the run it cannot end, or cannot tell from
-	/// another's, fails the test, named ([`Self::go_signalled_ending`]).
+	/// The shell starts a session of its own (`setsid`), whose processes are
+	/// the run's and no other's; once the shell has ended, or the run fails,
+	/// each of them still running is ended ([`Leftovers`]): a command the
+	/// shell left in the background, or the shell itself after a failure.
+	/// One it cannot end fails the test, named
+	/// ([`Self::go_signalled_ending`]).
+	///
+	/// A command that must die of the signal blocks it until `$F.sent`
+	/// exists (`process_signals`' `BLOCKS`): it dies of the run's one signal
+	/// only once that signal has been sent to every process of the run.
 	pub fn go_signalled(&self, started: &Path, sig: libc::c_int, group: bool) -> Outcome {
 		let (out, ended) = self.go_signalled_ending(started, sig, group);
 		if let Err(e) = ended {
@@ -309,16 +324,15 @@ impl Run {
 		sig: libc::c_int,
 		group: bool,
 	) -> (Outcome, Result<(), String>) {
-		let mut leftovers = Leftovers::of(self, started);
 		let fifo = make_fifo(&started.with_extension("fifo"));
-		let (mut cmd, _link_dir) = self.command();
+		let (mut cmd, _link_dir) = self.command_in(true);
 		let mut child = cmd
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
 			.spawn()
 			.expect("start the shell");
 		let pid = libc::pid_t::try_from(child.id()).expect("a pid");
-		leftovers.shell = process_id(pid);
+		let mut leftovers = Leftovers { session: pid, ended: false };
 		while !started.exists() {
 			if let Some(status) = child.try_wait().expect("look at the shell") {
 				let out = child.wait_with_output().expect("read the shell's output");
@@ -326,11 +340,6 @@ impl Run {
 			}
 			std::thread::sleep(Duration::from_millis(5));
 		}
-		// What the run has started by now: seen while the shell lives, before
-		// the signal ends it and its children lose their parent. Taken
-		// before the wait below, so that nothing comes between the wait's
-		// last look and the signal.
-		leftovers.look();
 		// The shell blocked waiting for the command ([`Self::when_blocked`]),
 		// or for the copies of itself it forked ([`Self::when_it_waits`]).
 		if self.blocked {
@@ -362,102 +371,32 @@ impl Run {
 }
 
 /// The processes of a run of [`Run::go_signalled`], ended at
-/// [`Self::end`], or when this drops: each one proven the run's
-/// (`pty_support::kill_holding`: it holds the run's `NAME=started` entry,
-/// descends from the run's shell or from the reaper of its orphans, and is
-/// pinned while read) is killed until none is left, for at most
-/// [`TIMEOUT`]. So none outlives its test: a command the shell left
-/// running in the background, with its output elsewhere and nothing
-/// waiting for it, would otherwise wait for `$F.sent` once the run's
-/// directory is gone, for ever (the real bash's `& wait` rows of
-/// `process_signals`' INT test left thousands over repeated runs).
+/// [`Self::end`], or when this drops: the run's shell started session
+/// `session` (its pid), and each live process of it is killed until none
+/// is left, for at most [`TIMEOUT`] (`pty_support::end_session`). So none
+/// outlives its test: a command the shell left running in the background,
+/// with its output elsewhere and nothing waiting for it, would otherwise
+/// wait for `$F.sent` once the run's directory is gone, for ever (the real
+/// bash's `& wait` rows of `process_signals`' INT test left thousands over
+/// repeated runs).
 ///
-/// The entry names the run alone: `started` is in a directory each caller
-/// makes for the run (`tempfile::tempdir`), so a process holds it only by
-/// inheriting the run's environment (or by being given it on purpose),
-/// and the shell, the test runner and other tests' processes do not. A
-/// process of the run that clears its environment, or starts a session of
-/// its own, is missed: a leak, never a kill of another's process.
-///
-/// A process that may be the run's but cannot be told (its environment
-/// empty, as in its `execve` or started with none, or unreadable; its
-/// lineage, by pid and start time, reaching the shell or a known process
-/// of the run) is looked at again, for at most [`SETTLE`]; one still so
-/// then fails the run, named, as does one holding the entry whose lineage
-/// does not reach the run: neither is let go nor killed. The processes are
-/// remembered by pid and start time ([`Known`]) from a first look made
-/// before the signal, while the shell lives: a command that ends its
-/// output and then `exec`s (`exec /bin/sleep 3 >/dev/null 2>&1`) is in its
-/// `execve` just as the run sees the end of that output, with no
-/// environment, and its parent, the shell, has ended; it is the run's as
-/// it was. The shell too is named by pid and start time, so a later
-/// process that takes its pid is none of the run's.
+/// The session is the run's alone: a session can only be started, not
+/// joined, so its processes are those the shell started that stayed in it,
+/// and no process of the test's session, nor of another run's, is one of
+/// them. A process of the run that starts a session of its own is missed:
+/// a leak, never a kill of another's process.
 struct Leftovers {
-	entry: Vec<u8>,
-	/// The run's shell, once started.
-	shell: Option<Id>,
-	known: Known,
+	session: libc::pid_t,
 	/// [`Self::end`] ran.
-	ended: bool,
+	ended:   bool,
 }
 
-/// How long [`Leftovers`] looks again at a process that may be the run's
-/// but cannot be told.
-const SETTLE: Duration = Duration::from_secs(2);
-
 impl Leftovers {
-	/// Those of `run`, which names `started` in its environment.
-	fn of(run: &Run, started: &Path) -> Self {
-		use std::os::unix::ffi::OsStrExt as _;
-		let Some((name, _)) = run
-			.env
-			.iter()
-			.find(|(_, value)| value.as_deref() == Some(started.as_os_str()))
-		else {
-			panic!("the run names {} in no variable of its environment", started.display());
-		};
-		let mut entry = format!("{name}=").into_bytes();
-		entry.extend_from_slice(started.as_os_str().as_bytes());
-		Self { entry, shell: None, known: Known::default(), ended: false }
-	}
-
-	/// Note the run's processes, killing none.
-	fn look(&mut self) {
-		kill_holding(&self.entry, self.shell, &mut self.known, false, Instant::now() + TIMEOUT);
-	}
-
-	/// End the run's processes: `Ok` once none is left; `Err` naming those
-	/// still there once [`SETTLE`] passed with one that cannot be told, or
-	/// [`TIMEOUT`] passed, also in the middle of a look.
+	/// End the run's processes: `Ok` once none is left; `Err` naming each
+	/// still there at [`TIMEOUT`], with its failed signal where one failed.
 	fn end(&mut self) -> Result<(), String> {
 		self.ended = true;
-		let start = Instant::now();
-		let deadline = start + TIMEOUT;
-		loop {
-			let holding = kill_holding(&self.entry, self.shell, &mut self.known, true, deadline);
-			let untold = !holding.unread.is_empty() || !holding.unproven.is_empty();
-			if holding.killed.is_empty() && !untold && !holding.incomplete {
-				return Ok(());
-			}
-			let late = start.elapsed();
-			if holding.incomplete || (untold && late >= SETTLE) || late >= TIMEOUT {
-				return Err(format!(
-					"after {late:?}, processes of the run still run (pid, command): killed {:?}; may \
-					 be the run's but their environment cannot be told, so neither let go nor killed: \
-					 {:?}; hold the run's entry but descend from neither its shell nor the reaper of \
-					 its orphans, so not killed: {:?}{}",
-					holding.killed,
-					holding.unread,
-					holding.unproven,
-					if holding.incomplete {
-						"; the last look did not finish by its deadline"
-					} else {
-						""
-					}
-				));
-			}
-			std::thread::sleep(Duration::from_millis(5));
-		}
+		end_session(self.session, Instant::now() + TIMEOUT)
 	}
 }
 

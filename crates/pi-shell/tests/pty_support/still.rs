@@ -107,15 +107,23 @@ fn look_below(
 /// count; one woken but not yet run reads `R`. So a thread found blocked
 /// with the same count in two looks did not run between its reads in them.
 ///
-/// An obash, and `park` (a process held to obash's park), is at its wait
-/// only once its first thread, which runs its engine, is blocked in the
-/// `poll` its engine parks in (`sys::park`'s `Parker::park`, on an eventfd
-/// and a pidfd per awaited program): before a program's wait begins
-/// (`wait_starts`, `bash/vm/command.rs`), that thread waits on a futex in
-/// `Launcher::run` while the launcher thread finishes the spawn, which two
-/// still looks cannot tell from the wait ([`parked`]). A stopped obash is
-/// at its wait. Where no thread's system call can be read (gVisor has no
-/// `/proc/PID/task/TID/syscall`), only the two looks hold.
+/// An obash, and `park` (a process held to obash's park), counts as
+/// parked only once its first thread, which runs its engine, is blocked in
+/// the `poll` its engine parks in (`sys::park`'s `Parker::park`, on an
+/// eventfd and a pidfd per awaited program) ([`parked`]), read between the
+/// thread's two counts of context switches: a thread still in two looks
+/// was in that call all through them. That excludes the launcher window:
+/// before a program's wait begins (`wait_starts`, `bash/vm/command.rs`),
+/// that thread waits on a futex in `Launcher::run` while the launcher
+/// thread finishes the spawn, which two still looks cannot tell from the
+/// wait. It proves the wait itself only because a spawn's future is ready
+/// at once (`process::host`'s `NativeHost::spawn`, `Started::Done`), so the
+/// engine goes from that futex to `wait_starts` with no park between: the
+/// engine parks in the same `poll` for any blocked step, also a spawn the
+/// kernel refused as busy (`ETXTBSY`), which waits on a timer before its
+/// next try with no process started yet ([`super::wait_blocked`]). A
+/// stopped obash is parked. Where no thread's system call can be read
+/// (gVisor has no `/proc/PID/task/TID/syscall`), only the two looks hold.
 #[cfg(target_os = "linux")]
 fn look_itself(
 	pid: i32,
@@ -126,7 +134,7 @@ fn look_itself(
 	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return false;
 	};
-	let mut first: Option<(String, String)> = None;
+	let held = park || is_obash(pid);
 	for task in tasks.flatten() {
 		let tid = task
 			.file_name()
@@ -137,6 +145,7 @@ fn look_itself(
 		let Some(before) = switches(&task.path()) else {
 			continue;
 		};
+		let call = (held && tid == pid).then(|| parked(pid));
 		let Ok(stat) = fs::read_to_string(task.path().join("stat")) else {
 			continue;
 		};
@@ -148,23 +157,17 @@ fn look_itself(
 		};
 		let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
 		let name = &stat[open + 1..close];
-		if tid == pid {
-			first = Some((state.to_owned(), name.to_owned()));
-		}
 		if matches!(state, "R" | "D") {
 			running.push((tid, state.to_owned(), name.to_owned()));
 		} else if before != after {
 			running.push((tid, format!("{state}, switched"), name.to_owned()));
+		} else if let Some(Err(seen)) = call
+			&& !matches!(state, "T" | "t" | "Z" | "X")
+		{
+			running.push((tid, seen, name.to_owned()));
 		} else {
 			still.push((tid, before));
 		}
-	}
-	if let Some((state, name)) = first
-		&& !matches!(state.as_str(), "T" | "t" | "Z" | "X")
-		&& (park || is_obash(pid))
-		&& let Err(seen) = parked(pid)
-	{
-		running.push((pid, seen, name));
 	}
 	true
 }
