@@ -26,6 +26,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
+import { normalizeToLF } from "@oh-my-pi/pi-coding-agent/edit/normalize";
 import { RACY_STAMP_WINDOW_MS } from "@oh-my-pi/pi-coding-agent/tools/racy-stamp";
 import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as piNatives from "@oh-my-pi/pi-natives";
@@ -434,6 +435,20 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			expect(await fs.readFile(filePath, "utf8")).toBe("EDITED 1\nneedle\n");
 		});
 	}
+
+	// Native grep prints line 1's byte-order mark, which the snapshot drops: a whole line 1 ending in
+	// `...` is still the snapshot line once the mark is set aside.
+	it("treats a whole BOM line 1 ending in `...` as seen", async () => {
+		const { grepText, filePath } = await grepThenEdit(
+			"grep-dotted-bom.txt",
+			["\uFEFFnote: dotted...", "needle"],
+			"^needle$",
+			{ "grep.contextBefore": 1, "grep.contextAfter": 0 },
+			[1],
+		);
+		expect(grepText).toContain("note: dotted...");
+		expect(await fs.readFile(filePath, "utf8")).toBe("\uFEFFEDITED 1\nneedle\n");
+	});
 
 	// The snapshot's text is copied out of the store only to judge a context line ending in `...`,
 	// for a file not written since the search started (one written since is checked row by row; see
@@ -900,57 +915,91 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		expect(await fs.readFile(filePath, "utf8")).toBe("first\nlast\n");
 	});
 
-	// A lone CR (one no LF follows) ends a line in the edit snapshot but not in grep's or ast_grep's
-	// numbering, so their row numbers would name other snapshot lines: such a file gets no tag.
+	// grep, ast_grep and read number lines at LF alone, so the edit snapshot keeps a lone CR (one no LF
+	// follows) inside its line: the line a tool shows as N is the line an edit of N replaces, and the
+	// lone CR survives the edit.
 	describe("a file holding a lone CR", () => {
 		const probe = "one\ntwo\nthree\rthree-b\nfour\nfive SECRET-UNSEEN\nneedle six\n";
 		const crlf = "one\r\ntwo\r\nthree\r\nfour\r\nfive SECRET-UNSEEN\r\nneedle six\r\n";
-		for (const [label, content, tagged] of [
-			["a lone CR before the match", probe, false],
-			["a lone CR at the end of the file", "one\nneedle two\nlast\r", false],
-			["CRLF line ends (control)", crlf, true],
-		] as const) {
-			it(`grep ${tagged ? "tags" : "mints no tag for"} ${label}`, async () => {
-				const filePath = path.join(tmpDir, `lone-cr-grep-${label.replaceAll(/\W+/g, "-")}.txt`);
-				await fs.writeFile(filePath, content);
-				const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
-				const grepText = textOutput(
-					await new GrepTool(session).execute("grep-lone-cr", { pattern: "needle", path: filePath }),
-				);
-				expect(grepText).toContain("needle");
-				expect(HASHLINE_HEADER_LINE.test(grepText)).toBe(tagged);
-				expect(getEditStore(session).headHash(filePath) !== null).toBe(tagged);
+
+		async function grepThenPut(
+			name: string,
+			content: string,
+			line: number,
+		): Promise<{ shown: string; after: string }> {
+			const filePath = path.join(tmpDir, name);
+			await fs.writeFile(filePath, content);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const shown = textOutput(
+				await new GrepTool(session).execute(`grep-${name}`, { pattern: "needle", path: filePath }),
+			);
+			await applyEditWithTag({
+				session,
+				header: extractHeader(shown).header,
+				patchBody: `PUT ${line}.=${line}:\n+EDITED\n`,
 			});
+			return { shown, after: await fs.readFile(filePath, "utf8") };
 		}
 
-		it("in a CRLF file, the line grep showed is the line an edit replaces (control)", async () => {
-			const filePath = path.join(tmpDir, "lone-cr-control-edit.txt");
-			await fs.writeFile(filePath, crlf);
-			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
-			const grepText = textOutput(
-				await new GrepTool(session).execute("grep-crlf", { pattern: "needle", path: filePath }),
-			);
-			expect(grepText).toContain("6:needle six");
-			await applyEditWithTag({ session, header: extractHeader(grepText).header, patchBody: "PUT 6.=6:\n+EDITED\n" });
-			expect(await fs.readFile(filePath, "utf8")).toBe(crlf.replace("needle six", "EDITED"));
+		it("grep: the line shown as 6 is the line an edit of 6 replaces, and the lone CR stays", async () => {
+			const { shown, after } = await grepThenPut("lone-cr-grep.txt", probe, 6);
+			expect(shown).toContain("6:needle six");
+			expect(after).toBe(probe.replace("needle six", "EDITED"));
 		});
 
-		for (const [label, content, tagged] of [
-			["a lone CR before the match", "const a = 1;\rconst b = 2;\nfoo(1);\n", false],
-			["CRLF line ends (control)", "const a = 1;\r\nconst b = 2;\r\nfoo(1);\r\n", true],
+		it("grep: a lone CR at the end of the file stays through an edit", async () => {
+			const content = "one\nneedle two\nlast\r";
+			const { shown, after } = await grepThenPut("lone-cr-eof.txt", content, 2);
+			expect(shown).toContain("2:needle two");
+			expect(after).toBe("one\nEDITED\nlast\r");
+		});
+
+		it("grep: in a CRLF file, the line shown as 6 is the line an edit of 6 replaces (control)", async () => {
+			const { shown, after } = await grepThenPut("lone-cr-control.txt", crlf, 6);
+			expect(shown).toContain("6:needle six");
+			expect(after).toBe(crlf.replace("needle six", "EDITED"));
+		});
+
+		it("ast_grep: the line shown as 2 is the line an edit of 2 replaces, and the lone CR stays", async () => {
+			const filePath = path.join(tmpDir, "lone-cr-ast.ts");
+			const content = "const a = 1;\rconst b = 2;\nfoo(1)\nconst c = 3;\n";
+			await fs.writeFile(filePath, content);
+			const session = createSession(tmpDir);
+			const shown = textOutput(
+				await new AstGrepTool(session).execute("ast-lone-cr", { pat: "foo($A)", path: filePath }),
+			);
+			expect(shown).toContain("2:foo(1)");
+			await applyEditWithTag({ session, header: extractHeader(shown).header, patchBody: "PUT 2.=2:\n+EDITED\n" });
+			expect(await fs.readFile(filePath, "utf8")).toBe(content.replace("foo(1)", "EDITED"));
+		});
+
+		// TypeScript and the native store both normalize a snapshot's text, so they must agree, and a
+		// second pass must change neither the text nor its hash.
+		for (const [text, normalized] of [
+			["a\r\r\nb", "a\nb"],
+			["a\rb", "a\rb"],
+			["a\r\nb\rc\r\r\n\r", "a\nb\rc\n\r"],
 		] as const) {
-			it(`ast_grep ${tagged ? "tags" : "mints no tag for"} ${label}`, async () => {
-				const filePath = path.join(tmpDir, `lone-cr-ast-${tagged}.ts`);
-				await fs.writeFile(filePath, content);
-				const session = createSession(tmpDir);
-				const astText = textOutput(
-					await new AstGrepTool(session).execute("ast-lone-cr", { pat: "foo($A)", path: filePath }),
-				);
-				expect(astText).toContain("foo(1)");
-				expect(HASHLINE_HEADER_LINE.test(astText)).toBe(tagged);
-				expect(getEditStore(session).headHash(filePath) !== null).toBe(tagged);
+			it(`normalizes ${JSON.stringify(text)} to ${JSON.stringify(normalized)}, once, twice and natively`, () => {
+				const once = normalizeToLF(text);
+				expect(once).toBe(normalized);
+				expect(normalizeToLF(once)).toBe(once);
+				expect(piNatives.hashlineFileHash(once)).toBe(piNatives.hashlineFileHash(text));
+				expect(piNatives.hashlineFileHash(normalizeToLF(once))).toBe(piNatives.hashlineFileHash(once));
 			});
 		}
+
+		it("read: the line shown as 6 is the line an edit of 6 replaces, and the lone CR stays", async () => {
+			const filePath = path.join(tmpDir, "lone-cr-read.txt");
+			await fs.writeFile(filePath, probe);
+			const session = createSession(tmpDir);
+			const shown = textOutput(await new ReadTool(session).execute("read-lone-cr", { path: `${filePath}:6` }));
+			expect(shown).toContain("6:needle six");
+			// read shows the line before as context, under its own number.
+			expect(shown).toContain("5:five SECRET-UNSEEN");
+			await applyEditWithTag({ session, header: extractHeader(shown).header, patchBody: "PUT 6.=6:\n+EDITED\n" });
+			expect(await fs.readFile(filePath, "utf8")).toBe(probe.replace("needle six", "EDITED"));
+		});
 	});
 
 	// grep's rows come from its search, its tag from a later read of the file. A file that changes in

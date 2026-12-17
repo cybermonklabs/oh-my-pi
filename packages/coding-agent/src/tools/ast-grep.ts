@@ -331,10 +331,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				for (let index = 0; index < fileList.length; index++) {
 					const snapshotPath = snapshotPaths[index];
 					if (snapshotPath === undefined) continue;
-					// Whole-file content tag: any anchor validates while the file is unchanged; over-cap,
-					// unreadable and lone-CR files get no tag (plain output). A lone CR ends a line in the
-					// snapshot but not in ast-grep's numbering, so its line numbers would name other lines.
-					const tag = store.recordSnapshotFile(snapshotPath, undefined, true);
+					// Whole-file content tag: any anchor validates while the file is
+					// unchanged; over-cap / unreadable files get no tag (plain output).
+					const tag = store.recordSnapshotFile(snapshotPath);
 					if (!tag) continue;
 					hashContexts.set(fileList[index], { tag, path: snapshotPath });
 					const text = store.byHashText(snapshotPath, tag);

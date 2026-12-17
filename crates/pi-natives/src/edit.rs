@@ -281,21 +281,16 @@ impl EditStore {
 	}
 
 	/// Read `absolutePath` from disk and record it; null when the file is
-	/// unreadable or larger than 4 MiB. With `refuseLoneCr`, also null for a
-	/// file holding a CR no LF follows: the snapshot ends a line there, so a
-	/// caller numbering lines at LF alone would name other snapshot lines.
+	/// unreadable or larger than 4 MiB.
 	#[napi]
 	pub fn record_snapshot_file(
 		&self,
 		absolute_path: String,
 		seen_lines: Option<Vec<u32>>,
-		refuse_lone_cr: Option<bool>,
 	) -> Option<String> {
-		self.inner.record_file(
-			Path::new(&absolute_path),
-			seen_lines.as_deref(),
-			refuse_lone_cr.unwrap_or(false),
-		)
+		self
+			.inner
+			.record_file(Path::new(&absolute_path), seen_lines.as_deref())
 	}
 
 	/// Merge displayed lines into the snapshot tagged `tag`.

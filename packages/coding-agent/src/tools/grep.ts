@@ -409,7 +409,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		const st = stats[index];
 		if (!st) {
 			stamps.delete(filePath);
-			return store.recordSnapshotFile(filePath, undefined, true);
+			return store.recordSnapshotFile(filePath);
 		}
 		const prior = stamps.get(filePath);
 		if (
@@ -422,7 +422,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		) {
 			return prior.tag;
 		}
-		const tag = store.recordSnapshotFile(filePath, undefined, true);
+		const tag = store.recordSnapshotFile(filePath);
 		const changedNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
 		if (tag && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
 			stamps.set(filePath, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, tag });

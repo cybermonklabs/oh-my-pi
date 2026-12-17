@@ -35,32 +35,30 @@ pub fn detect_line_ending(content: &str) -> LineEnding {
 	}
 }
 
-/// Whether `text` holds a `\r` no `\n` follows: [`normalize_to_lf`] ends a line
-/// there, a search that splits lines at `\n` alone does not.
-pub fn has_lone_cr(text: &str) -> bool {
-	let bytes = text.as_bytes();
-	text
-		.match_indices('\r')
-		.any(|(at, _)| bytes.get(at + 1) != Some(&b'\n'))
-}
-
-/// Normalize every `\r\n` and lone `\r` to `\n`. Borrows when nothing changes.
+/// Normalize line ends to `\n`: each `\n` absorbs the run of `\r` before it.
+/// A `\r` no `\n` follows stays inside its line, since grep, ast-grep and read
+/// number lines at `\n` alone; a snapshot that split there would number lines
+/// past it differently. Absorbing the whole run, not one `\r`, keeps this
+/// idempotent: `"a\r\r\n"` becomes `"a\n"`, not `"a\r\n"`. Borrows when
+/// nothing changes.
 pub fn normalize_to_lf(text: &str) -> std::borrow::Cow<'_, str> {
-	if !text.contains('\r') {
+	if !text.contains("\r\n") {
 		return std::borrow::Cow::Borrowed(text);
 	}
 	let mut out = String::with_capacity(text.len());
-	let mut chars = text.chars().peekable();
-	while let Some(ch) = chars.next() {
+	let mut crs = 0usize;
+	for ch in text.chars() {
 		if ch == '\r' {
-			if chars.peek() == Some(&'\n') {
-				chars.next();
-			}
-			out.push('\n');
-		} else {
-			out.push(ch);
+			crs += 1;
+			continue;
 		}
+		if ch != '\n' {
+			out.extend(std::iter::repeat_n('\r', crs));
+		}
+		crs = 0;
+		out.push(ch);
 	}
+	out.extend(std::iter::repeat_n('\r', crs));
 	std::borrow::Cow::Owned(out)
 }
 
@@ -458,18 +456,21 @@ mod tests {
 
 	#[test]
 	fn lf_normalization_round_trips() {
-		assert_eq!(normalize_to_lf("a\r\nb\rc\n"), "a\nb\nc\n");
+		assert_eq!(normalize_to_lf("a\r\nb\rc\n"), "a\nb\rc\n");
+		assert_eq!(normalize_to_lf("a\r\r\nb"), "a\nb");
+		assert_eq!(normalize_to_lf("last\r"), "last\r");
 		assert_eq!(restore_line_endings("a\nb", LineEnding::CrLf), "a\r\nb");
 		assert_eq!(strip_bom("\u{FEFF}x"), (BOM, "x"));
 	}
 
 	#[test]
-	fn lone_cr_is_a_cr_no_lf_follows() {
-		assert!(has_lone_cr("a\rb\n"));
-		assert!(has_lone_cr("a\nb\r"));
-		assert!(has_lone_cr("a\r\r\nb"));
-		assert!(!has_lone_cr("a\r\nb\r\n"));
-		assert!(!has_lone_cr("a\nb\n"));
+	fn lf_normalization_is_idempotent_in_text_and_hash() {
+		for text in ["a\r\r\nb", "a\rb", "a\r\nb\rc\r\r\n\r"] {
+			let once = normalize_to_lf(text);
+			let twice = normalize_to_lf(&once);
+			assert_eq!(once, twice, "{text:?}");
+			assert_eq!(crate::store::file_hash(&once), crate::store::file_hash(&twice), "{text:?}");
+		}
 	}
 
 	#[test]

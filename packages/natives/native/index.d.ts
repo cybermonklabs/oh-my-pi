@@ -222,11 +222,9 @@ export declare class EditStore {
   recordSnapshot(absolutePath: string, text: string, seenLines?: Array<number> | undefined | null): string
   /**
    * Read `absolutePath` from disk and record it; null when the file is
-   * unreadable or larger than 4 MiB. With `refuseLoneCr`, also null for a
-   * file holding a CR no LF follows: the snapshot ends a line there, so a
-   * caller numbering lines at LF alone would name other snapshot lines.
+   * unreadable or larger than 4 MiB.
    */
-  recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null, refuseLoneCr?: boolean | undefined | null): string | null
+  recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
   recordSeenLines(absolutePath: string, tag: string, lines: Array<number>): void
   /**

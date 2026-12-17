@@ -85,7 +85,7 @@ Pattern grammar and language support exposed to the model:
 - Directory + optional glob: native scan walks the directory, then filters by compiled glob.
 - Multiple explicit paths/globs: wrapper unions them into one synthetic scope or runs per-target native calls when paths only meet at root.
 - Internal URL inputs: walked and read natively through the URL filesystem; hits are named by full URL (`local://src/a.ts`). Readable external URLs are materialized to immutable temporary files.
-- Hashline output mode vs plain line-number mode: controlled by `resolveFileDisplayMode()`; hashline mode requires the edit tool and hashline edit mode, and per-file anchors additionally require a successful whole-file snapshot (`getEditStore(session).recordSnapshotFile(path, undefined, true)`) — over-cap or unreadable files fall back to plain output, and so does a file holding a lone CR (one no LF follows), whose snapshot ends a line where ast-grep's numbering does not. URL hits of immutable schemes get no anchor; a mutable file-backed URL (`local://`) is snapshotted against the host file `router.locate()` returns.
+- Hashline output mode vs plain line-number mode: controlled by `resolveFileDisplayMode()`; hashline mode requires the edit tool and hashline edit mode, and per-file anchors additionally require a successful whole-file snapshot (`getEditStore(session).recordSnapshotFile()`) — over-cap or unreadable files fall back to plain output. The snapshot numbers lines at LF alone, as ast-grep does: a CR no LF follows stays inside its line. URL hits of immutable schemes get no anchor; a mutable file-backed URL (`local://`) is snapshotted against the host file `router.locate()` returns.
 
 ## Side Effects
 
