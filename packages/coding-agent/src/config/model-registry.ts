@@ -5,7 +5,6 @@ import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-reg
 import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
-import { apiServesEmptyBaseUrl } from "@oh-my-pi/pi-ai/providers/default-endpoint";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
@@ -285,29 +284,6 @@ function selectProviderModels<T extends { provider: string }>(models: T[], provi
 }
 
 /**
- * The root an extension's fetched or cached row is offered with: its own trimmed `baseUrl`, else
- * its registration's. With neither, the row keeps an empty root where its API's transport falls
- * back to a default endpoint (`apiServesEmptyBaseUrl`). Where the transport has none, every request
- * built from the row would have no root, so the row is dropped (undefined) with a warning.
- */
-function runtimeRowBaseUrl(
-	provider: string,
-	registrationBaseUrl: string | undefined,
-	row: { id: string; baseUrl?: string },
-	api: Api | undefined,
-): string | undefined {
-	const baseUrl = withTrimmedBaseUrl(row).baseUrl ?? registrationBaseUrl;
-	if (baseUrl !== undefined) return baseUrl;
-	if (api === undefined || apiServesEmptyBaseUrl(api)) return "";
-	logger.warn("fetchDynamicModels row dropped: it has no baseUrl and neither its registration nor its API names one", {
-		provider,
-		model: row.id,
-		api,
-	});
-	return undefined;
-}
-
-/**
  * Extra knobs for {@link ModelRegistry.refresh} / {@link ModelRegistry.refreshProvider}.
  * Online discovery (`strategy: "online"`) is independent of credential minting:
  * opening `/models` and hovering a provider fetch catalogs without re-running
@@ -450,9 +426,9 @@ export class ModelRegistry {
 	// Runtime model managers registered by extensions via fetchDynamicModels.
 	// Keyed by provider name; use the same SQLite cache path as builtins.
 	#runtimeModelManagers: Map<string, { options: ModelManagerOptions<Api>; sourceId: string }> = new Map();
-	// The registration's normalized baseUrl for each extension manager's options: the fallback
-	// root of its rows, fetched or restored from its cache (`runtimeRowBaseUrl`).
-	readonly #runtimeRowRoots = new WeakMap<ModelManagerOptions<Api>, string | undefined>();
+	// The options of every extension manager: its rows, fetched or restored from its cache, take
+	// their root from `#runtimeRowBaseUrl`.
+	readonly #runtimeManagerOptions = new WeakSet<ModelManagerOptions<Api>>();
 	#ignoreLocalModelConfig: boolean;
 	#fetch: FetchImpl;
 	#settings: Settings | undefined;
@@ -2977,12 +2953,10 @@ export class ModelRegistry {
 				manager.refresh(strategy),
 			);
 			// An extension's rows, fetched or restored from its cache, meet one root rule.
-			const rows = this.#runtimeRowRoots.has(options)
-				? result.models.flatMap(model => {
-						const registrationBaseUrl = this.#runtimeRowRoots.get(options);
-						const baseUrl = runtimeRowBaseUrl(options.providerId, registrationBaseUrl, model, model.api);
-						if (baseUrl === undefined) return [];
-						return [baseUrl === model.baseUrl ? model : { ...model, baseUrl }];
+			const rows = this.#runtimeManagerOptions.has(options)
+				? result.models.map(model => {
+						const baseUrl = this.#runtimeRowBaseUrl(options.providerId, model);
+						return baseUrl === model.baseUrl ? model : { ...model, baseUrl };
 					})
 				: result.models;
 			const models = rows.map(model =>
@@ -3091,6 +3065,23 @@ export class ModelRegistry {
 			remoteCompaction: mergeRemoteCompactionConfig(baseOverride?.remoteCompaction, override.remoteCompaction),
 			transport: override.transport ?? baseOverride?.transport,
 		};
+	}
+
+	/**
+	 * The root an extension's row is offered with, fetched or restored from its cache: its own
+	 * trimmed `baseUrl`, else the provider's effective URL now, which keeps what earlier
+	 * registrations of the same provider set (`#mergeProviderOverride`) and what models.yml
+	 * configures. A row with neither stays unset: whether its request has a root is known only at
+	 * request time, where the transport resolves one from the environment, a credential or its own
+	 * endpoint, and refuses when it cannot.
+	 */
+	#runtimeRowBaseUrl(provider: string, row: { baseUrl?: string }): string {
+		return (
+			withTrimmedBaseUrl(row).baseUrl ??
+			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
+			this.#providerOverrides.get(provider)?.baseUrl ??
+			""
+		);
 	}
 	#applyProviderTransportOverride<
 		T extends {
@@ -4199,9 +4190,7 @@ export class ModelRegistry {
 					this.#recordRuntimeModelHeaderCommands(providerName, modelDefs);
 					const results: Model<Api>[] = [];
 					for (const row of modelDefs) {
-						const baseUrl = runtimeRowBaseUrl(providerName, config.baseUrl, row, row.api ?? providerApi);
-						if (baseUrl === undefined) continue;
-						const modelDef = { ...row, baseUrl };
+						const modelDef = { ...row, baseUrl: this.#runtimeRowBaseUrl(providerName, row) };
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
@@ -4209,7 +4198,7 @@ export class ModelRegistry {
 						// restorable rows and empty the catalog (#18227).
 						const overlay = buildCustomModelOverlay(
 							providerName,
-							baseUrl,
+							modelDef.baseUrl,
 							modelDef.api ?? providerApi,
 							undefined,
 							undefined,
@@ -4235,7 +4224,7 @@ export class ModelRegistry {
 					return results.map(toModelSpec);
 				},
 			};
-			this.#runtimeRowRoots.set(managerOptions, config.baseUrl);
+			this.#runtimeManagerOptions.add(managerOptions);
 			this.#runtimeModelManagers.set(providerName, { options: managerOptions, sourceId: sourceId ?? "" });
 			// Discovery is driven by refreshRuntimeProviders() after the drain — not
 			// here, so registration has no network side effect and callers can await.

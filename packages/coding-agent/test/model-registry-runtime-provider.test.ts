@@ -13,7 +13,9 @@ import {
 	stream,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { generateImage } from "@oh-my-pi/pi-ai/images";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
+import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { buildCustomModelOverlay, finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
@@ -195,43 +197,161 @@ describe("ModelRegistry runtime provider registration", () => {
 	test.each([
 		{ name: "no registration baseUrl", registration: {} },
 		{ name: "a whitespace registration baseUrl", registration: { baseUrl: "   " } },
-	])("a discovered row with no usable baseUrl is dropped, under $name", async ({ registration }) => {
-		// `openai-completions` has no default endpoint: without its own baseUrl or the
-		// registration's, every request built from the row would have no root, so it is dropped as a
-		// row with a mismatched kind is.
+	])("a rootless row is offered, and its request refuses, under $name", async ({ registration }) => {
+		// Whether a request has a root is known at request time, after the transport's own
+		// resolution. The registry offers the row; `openai-completions`, which has no endpoint of
+		// its own, refuses the request instead of sending it to a relative URL.
 		const ownRoot = "https://own.example.invalid/v1";
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		try {
-			registry.registerProvider(
-				"blank-url-runtime",
-				{
-					...registration,
-					apiKey: "RUNTIME_KEY",
-					api: "openai-completions",
-					fetchDynamicModels: async () => [
-						{ ...baseModel, id: "blank-url-model", baseUrl: "   " },
-						{ ...baseModel, id: "no-url-model" },
-						{ ...baseModel, id: "own-url-model", baseUrl: ownRoot },
-						{ ...baseModel, id: "padded-url-model", baseUrl: ` ${ownRoot} ` },
-					],
-				},
-				"ext://runtime",
-			);
-			await registry.refreshRuntimeProviders("online");
-			const root = (id: string) => registry.find("blank-url-runtime", id)?.baseUrl;
-			expect({
-				blank: root("blank-url-model"),
-				none: root("no-url-model"),
-				own: root("own-url-model"),
-				padded: root("padded-url-model"),
-			}).toEqual({ blank: undefined, none: undefined, own: ownRoot, padded: ownRoot });
-			const dropped = warn.mock.calls
-				.filter(([message]) => String(message).includes("no baseUrl"))
-				.map(([, context]) => (context as { model?: string } | undefined)?.model);
-			expect(dropped.sort()).toEqual(["blank-url-model", "no-url-model"]);
-		} finally {
-			warn.mockRestore();
+		registry.registerProvider(
+			"blank-url-runtime",
+			{
+				...registration,
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				fetchDynamicModels: async () => [
+					{ ...baseModel, id: "blank-url-model", baseUrl: "   " },
+					{ ...baseModel, id: "no-url-model" },
+					{ ...baseModel, id: "own-url-model", baseUrl: ownRoot },
+					{ ...baseModel, id: "padded-url-model", baseUrl: ` ${ownRoot} ` },
+				],
+			},
+			"ext://runtime",
+		);
+		await registry.refreshRuntimeProviders("online");
+		const row = (id: string) => registry.find("blank-url-runtime", id);
+		expect({
+			blank: row("blank-url-model")?.baseUrl,
+			none: row("no-url-model")?.baseUrl,
+			own: row("own-url-model")?.baseUrl,
+			padded: row("padded-url-model")?.baseUrl,
+		}).toEqual({ blank: "", none: "", own: ownRoot, padded: ownRoot });
+
+		const urls: string[] = [];
+		const fetch = (async (input: string | URL | Request) => {
+			urls.push(input instanceof Request ? input.url : String(input));
+			return new Response("{}", { status: 599 });
+		}) as typeof globalThis.fetch;
+		const rootless = row("blank-url-model");
+		if (!rootless) throw new Error("expected the rootless row to be offered");
+		const result = await stream(
+			rootless,
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+			{ apiKey: "RUNTIME_KEY", fetch },
+		).result();
+		expect({ urls, error: result.errorMessage }).toEqual({
+			urls: [],
+			error: "OpenAI request setup did not resolve a base URL",
+		});
+	});
+
+	test.each([
+		{
+			name: "Moonshot's MOONSHOT_BASE_URL",
+			provider: "moonshot",
+			api: "openai-completions" as const,
+			env: ["MOONSHOT_BASE_URL", "https://api.moonshot.cn/v1"] as const,
+			url: "https://api.moonshot.cn/v1/chat/completions",
+		},
+		{
+			name: "xAI's XAI_BASE_URL",
+			provider: "xai",
+			api: "openai-responses" as const,
+			env: ["XAI_BASE_URL", "https://xai-proxy.example/v1"] as const,
+			url: "https://xai-proxy.example/v1/responses",
+		},
+	])(
+		"a rootless row under a provider whose root comes from $name reaches that root",
+		async ({ provider, api, env, url }) => {
+			// These roots are resolved per provider in the request setup, so only the request knows them.
+			const [name, value] = env;
+			const previous = Bun.env[name];
+			Bun.env[name] = value;
+			try {
+				registry.registerProvider(
+					provider,
+					{ api, apiKey: "RUNTIME_KEY", fetchDynamicModels: async () => [{ ...baseModel, id: "rootless-probe" }] },
+					"ext://runtime",
+				);
+				await registry.refreshRuntimeProviders("online");
+				const model = registry.find(provider, "rootless-probe");
+				const urls: string[] = [];
+				const fetch = (async (input: string | URL | Request) => {
+					urls.push(input instanceof Request ? input.url : String(input));
+					return new Response("{}", { status: 599 });
+				}) as typeof globalThis.fetch;
+				if (model) {
+					await stream(
+						model,
+						{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+						{ apiKey: "RUNTIME_KEY", fetch },
+					).result();
+				}
+				expect({ offered: model !== undefined, first: urls[0] }).toEqual({ offered: true, first: url });
+			} finally {
+				if (previous === undefined) delete Bun.env[name];
+				else Bun.env[name] = previous;
+			}
+		},
+	);
+
+	test("a rootless hosted-image row is offered and generates through its carrier", async () => {
+		// `images/openai-hosted.ts` builds the request on the carrier's root, not the image row's.
+		registry.registerProvider(
+			"image-root-probe",
+			{
+				api: "openai-responses",
+				apiKey: "RUNTIME_KEY",
+				fetchDynamicModels: async () => [
+					{ ...baseModel, id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1" },
+					{ ...baseModel, id: "gpt-image-2", kind: "image" },
+				],
+			},
+			"ext://runtime",
+		);
+		await registry.refreshRuntimeProviders("online");
+		const image = registry.getAll("image").find(model => model.provider === "image-root-probe");
+		const carrier = registry.find("image-root-probe", "gpt-6-luna");
+		if (!image || !carrier) throw new Error("expected the image row and its carrier to be offered");
+		const urls: string[] = [];
+		const fetch = (async (input: string | URL | Request) => {
+			urls.push(input instanceof Request ? input.url : String(input));
+			return Response.json({ output: [{ type: "image_generation_call", result: "UklGRgAAAABXRUJQ" }] });
+		}) as typeof globalThis.fetch;
+		const result = await generateImage(image, { prompt: "probe" }, { apiKey: "RUNTIME_KEY", carrier, fetch });
+		expect({ images: result.images.length, urls }).toEqual({
+			images: 1,
+			urls: ["https://api.openai.com/v1/responses"],
+		});
+	});
+
+	test("a row from a second registration takes the URL the first one left", async () => {
+		// An omitted field keeps the earlier registration's override, and projection applies that
+		// URL; the row must not be judged against the second registration's absent one.
+		const relay = "https://relay.example.invalid/v1";
+		registry.registerProvider("split-registration", { baseUrl: relay, apiKey: "RUNTIME_KEY" }, "ext://runtime");
+		registry.registerProvider(
+			"split-registration",
+			{ api: "openai-completions", fetchDynamicModels: async () => [{ ...baseModel, id: "relay-model" }] },
+			"ext://runtime",
+		);
+		await registry.refreshRuntimeProviders("online");
+		const model = registry.find("split-registration", "relay-model");
+		const urls: string[] = [];
+		const fetch = (async (input: string | URL | Request) => {
+			urls.push(input instanceof Request ? input.url : String(input));
+			return new Response("{}", { status: 599 });
+		}) as typeof globalThis.fetch;
+		if (model) {
+			await stream(
+				model,
+				{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+				{ apiKey: "RUNTIME_KEY", fetch },
+			).result();
 		}
+		expect({ root: model?.baseUrl, first: urls[0] }).toEqual({
+			root: relay,
+			first: `${relay}/chat/completions`,
+		});
 	});
 
 	test.each([
@@ -307,12 +427,13 @@ describe("ModelRegistry runtime provider registration", () => {
 	});
 
 	test.each(["offline", "online-if-uncached"] as const)(
-		"extension rows b434e87c cached with blank and padded roots are published by the same rule (%s)",
+		"extension rows cached with blank and padded roots are published by the same rule (%s)",
 		async strategy => {
-			// b434e87c's runtime manager cached each fetched row with the root it came with: blank,
-			// empty, valid or padded. A restart restores those rows from the cache, and they must meet
-			// the rule a fresh fetch applies.
+			// An earlier release cached each fetched row with the root it came with: blank, empty,
+			// valid or padded. A restart restores those rows from the extension's cache, and they
+			// must meet the rule a fresh fetch applies.
 			const provider = "legacy-root-runtime";
+			const source = "ext://runtime";
 			const rows = [
 				{ id: "blank-url-model", baseUrl: "   " },
 				{ id: "empty-url-model", baseUrl: "" },
@@ -347,7 +468,6 @@ describe("ModelRegistry runtime provider registration", () => {
 				"online",
 			);
 
-			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			try {
 				registry.registerProvider(
 					provider,
@@ -358,7 +478,7 @@ describe("ModelRegistry runtime provider registration", () => {
 							throw new Error("extension endpoint down");
 						},
 					},
-					"ext://runtime",
+					source,
 				);
 				await registry.refreshRuntimeProviders(strategy);
 				const root = (id: string) => registry.find(provider, id)?.baseUrl;
@@ -368,13 +488,13 @@ describe("ModelRegistry runtime provider registration", () => {
 					own: root("own-url-model"),
 					padded: root("padded-url-model"),
 				}).toEqual({
-					blank: undefined,
-					empty: undefined,
+					blank: "",
+					empty: "",
 					own: "https://own.example.invalid/v1",
 					padded: "https://own.example.invalid/v1",
 				});
 			} finally {
-				warn.mockRestore();
+				registry.clearSourceRegistrations("ext://runtime");
 			}
 		},
 	);

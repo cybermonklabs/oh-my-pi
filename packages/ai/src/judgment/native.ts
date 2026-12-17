@@ -509,6 +509,11 @@ export class NativeJudge implements Judge {
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 	): Promise<unknown> {
+		// `baseUrl` already took the TypeSafe endpoint when the caller named none (the constructor).
+		// A caller that named a blank one leaves no root, so every target below would be relative.
+		if (!this.baseUrl) {
+			throw new AIError.ConfigurationError(`${this.label} did not resolve a base URL`);
+		}
 		const target = this.#wire.target(this.baseUrl, this.model, key);
 		const headers: Record<string, string> = {
 			...this.#headers,

@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Added
+### Fixed
 
-- `apiServesEmptyBaseUrl` (`providers/default-endpoint`) says whether an API's transport serves a model whose `baseUrl` is empty: by falling back to its own default endpoint (Google, Bedrock, Anthropic, Codex and the agent transports) or by never reading it. It answers `false` where every request would have no root (`openai-completions`, `openai-responses`, `openrouter`, the judgment and media runners). The table covers every catalog API and cites the code that decides each one.
+- An `openai-responses` request whose model has an empty base URL, and a judgment request (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`) with one, now fail with "did not resolve a base URL" instead of being sent to a relative URL. A model with no base URL of its own still reaches the transport's own endpoint.
 
 ## [18.18.4] - 2026-11-09
 
