@@ -943,6 +943,18 @@ function mergeDynamicModel<TApi extends Api>(
 		liveCompat !== undefined &&
 		"trustExplicitThinkingOnly" in liveCompat &&
 		liveCompat.trustExplicitThinkingOnly === true;
+	// A ladder an endpoint lists without a word on the lock keeps the fallback's
+	// lock: `reasoning_required` or `mandatory: true` would have set it, and a
+	// listed `none` is the endpoint's word that thinking may stop.
+	const liveThinking = dynamicModel.thinking;
+	const fallbackLock = existingModel.thinking?.requiresEffort;
+	const keepsFallbackLock =
+		authority.reasoning === "described" &&
+		!trustsOwnThinking &&
+		liveThinking !== undefined &&
+		liveThinking.requiresEffort === undefined &&
+		fallbackLock !== undefined &&
+		(liveCompat as { reasoningDisableMode?: string } | undefined)?.reasoningDisableMode !== "none-effort";
 	return buildModel({
 		...existingModel,
 		...dynamicModel,
@@ -951,6 +963,7 @@ function mergeDynamicModel<TApi extends Api>(
 			preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id),
 		reasoning,
 		...(trustsOwnThinking ? { thinking: dynamicModel.thinking } : {}),
+		...(keepsFallbackLock ? { thinking: { ...liveThinking, requiresEffort: fallbackLock } } : {}),
 		input: supportsImage ? ["text", "image"] : ["text"],
 		cost: {
 			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
