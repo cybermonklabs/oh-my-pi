@@ -684,6 +684,19 @@ function call(turn: number, messages: boolean, name: string, args: { i: string; 
 		: responsesToolCallAnswer(turn, name, args);
 }
 
+/**
+ * Moves the clock `minutes` ahead once the next reply has arrived, before its turn's maintenance runs: maintenance
+ * measures idle time from the newest message. Never while a request waits for its reply: a clock step there spends
+ * that request's first-event budget, and the provider sends the request again.
+ */
+function stepClockAfterNextReply({ session, setClock }: SessionFixture, minutes: number): void {
+	const stop = session.subscribe(event => {
+		if (event.type !== "message_end" || event.message.role !== "assistant") return;
+		stop();
+		setClock(minutes);
+	});
+}
+
 inventory("tool-removed", () => ({
 	count: 3,
 	reply(_request, turn, messages) {
@@ -759,17 +772,16 @@ inventory("declaration-changed", () => ({
 
 for (const idle of [false, true]) {
 	inventory(idle ? "idle-flush" : "per-turn-prune", () => {
-		let advanceDuringReply: (() => void) | undefined;
 		return {
 			count: idle ? 6 : 4,
 			options: { settings: Settings.isolated({ ...defaultSettings, "compaction.supersedeReads": true }) },
 			reply(_request, turn, messages) {
 				if (turn === 1 || turn === (idle ? 3 : 2))
 					return call(turn, messages, "read", { i: "Read the fixture", path: "note.txt" });
-				if (idle && turn === 5) advanceDuringReply?.();
 				return undefined;
 			},
-			async drive({ session, dir, setClock }) {
+			async drive(fixture) {
+				const { session, dir } = fixture;
 				await Bun.write(dir.join("note.txt"), "The original read result.\n".repeat(8));
 				if (!idle) {
 					await session.prompt("Read the same file twice in this run.");
@@ -781,8 +793,7 @@ for (const idle of [false, true]) {
 				await session.prompt(
 					`Read the fixture again.\n${"Retain this separation from the first tool result. ".repeat(1100)}`,
 				);
-				// Maintenance measures from the newest message, so move time after turn five starts streaming.
-				advanceDuringReply = () => setClock(91);
+				stepClockAfterNextReply(fixture, 91);
 				await session.prompt("Check the retained results before maintenance.");
 				await session.prompt("Resume after the idle flush interval.");
 			},
@@ -2519,7 +2530,6 @@ inventory(
 inventory(
 	"every request exceptional: the idle flush blanks no tool result",
 	() => {
-		let advanceDuringReply: (() => void) | undefined;
 		return {
 			count: 6,
 			customPrefix: true,
@@ -2530,18 +2540,17 @@ inventory(
 			reply(_request, turn, messages) {
 				if (turn === 1 || turn === 3)
 					return call(turn, messages, "read", { i: "Read the fixture", path: "note.txt" });
-				if (turn === 5) advanceDuringReply?.();
 				return undefined;
 			},
-			async drive({ session, dir, setClock }) {
+			async drive(fixture) {
+				const { session, dir } = fixture;
 				await Bun.write(dir.join("note.txt"), "The original read result.\n".repeat(8));
 				await session.prompt("Read the fixture.");
 				// Keep the stale result outside the 8,000-token warm prune window.
 				await session.prompt(
 					`Read the fixture again.\n${"Retain this separation from the first tool result. ".repeat(1100)}`,
 				);
-				// Maintenance measures from the newest message, so move time after turn five starts streaming.
-				advanceDuringReply = () => setClock(91);
+				stepClockAfterNextReply(fixture, 91);
 				await session.prompt("Check the retained results before maintenance.");
 				await session.prompt("Resume after the idle flush interval.");
 			},
