@@ -332,10 +332,12 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 ## Validation rules (current)
 
 Every `baseUrl`, on a provider or a custom model, loses its surrounding whitespace first, in
-`models.yml` and in a runtime provider registration alike. A blank one (empty or only whitespace)
-then counts as unset. A custom model with a blank `baseUrl` uses its provider's, and a
-provider-level blank value meets none of the rules below that ask for `baseUrl`: they fail with
-the same message as an omitted one.
+`models.yml`, in a runtime provider registration and in the rows its `fetchDynamicModels` returns.
+A blank one (empty or only whitespace) then counts as unset. A custom model with a blank `baseUrl`
+uses its provider's, and a provider-level blank value meets none of the rules below that ask for
+`baseUrl`: they fail with the same message as an omitted one. A row from `fetchDynamicModels` with
+neither its own `baseUrl` nor its registration's has no request root, so it is dropped with a
+warning.
 
 ### Full custom provider (`models` is non-empty)
 

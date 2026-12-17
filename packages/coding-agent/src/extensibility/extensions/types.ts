@@ -2287,7 +2287,8 @@ export interface ProviderConfig {
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
 	 * provider name, default 24 h TTL). Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
-	 * alongside the live catalog.
+	 * alongside the live catalog. A returned row without a `baseUrl` of its own takes this
+	 * registration's; a row with neither is dropped with a warning.
 	 */
 	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
 }

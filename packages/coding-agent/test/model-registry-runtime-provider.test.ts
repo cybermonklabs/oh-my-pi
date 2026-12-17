@@ -188,6 +188,47 @@ describe("ModelRegistry runtime provider registration", () => {
 		},
 	);
 
+	test.each([
+		{ name: "no registration baseUrl", registration: {} },
+		{ name: "a whitespace registration baseUrl", registration: { baseUrl: "   " } },
+	])("a discovered row with no usable baseUrl is dropped, under $name", async ({ registration }) => {
+		// Without its own baseUrl or the registration's, a row has no request root: a relative one
+		// would send its requests nowhere, so it is dropped as a row with a mismatched kind is.
+		const ownRoot = "https://own.example.invalid/v1";
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			registry.registerProvider(
+				"blank-url-runtime",
+				{
+					...registration,
+					apiKey: "RUNTIME_KEY",
+					api: "openai-completions",
+					fetchDynamicModels: async () => [
+						{ ...baseModel, id: "blank-url-model", baseUrl: "   " },
+						{ ...baseModel, id: "no-url-model" },
+						{ ...baseModel, id: "own-url-model", baseUrl: ownRoot },
+						{ ...baseModel, id: "padded-url-model", baseUrl: ` ${ownRoot} ` },
+					],
+				},
+				"ext://runtime",
+			);
+			await registry.refreshRuntimeProviders("online");
+			const root = (id: string) => registry.find("blank-url-runtime", id)?.baseUrl;
+			expect({
+				blank: root("blank-url-model"),
+				none: root("no-url-model"),
+				own: root("own-url-model"),
+				padded: root("padded-url-model"),
+			}).toEqual({ blank: undefined, none: undefined, own: ownRoot, padded: ownRoot });
+			const dropped = warn.mock.calls
+				.filter(([message]) => String(message).includes("no baseUrl"))
+				.map(([, context]) => (context as { model?: string } | undefined)?.model);
+			expect(dropped.sort()).toEqual(["blank-url-model", "no-url-model"]);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	test("extension runner models keep their kind across refresh", async () => {
 		registry.registerProvider(
 			"my-gateway",

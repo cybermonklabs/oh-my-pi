@@ -4132,7 +4132,6 @@ export class ModelRegistry {
 
 		if (config.fetchDynamicModels) {
 			const fetcher = config.fetchDynamicModels;
-			const providerBaseUrl = config.baseUrl ?? "";
 			const providerApi = config.api;
 			const providerCompat = config.compat;
 			const managerOptions: ModelManagerOptions<Api> = {
@@ -4151,7 +4150,17 @@ export class ModelRegistry {
 					// registerProvider() config; track them so F5 / 401 can evict the cache.
 					this.#recordRuntimeModelHeaderCommands(providerName, modelDefs);
 					const results: Model<Api>[] = [];
-					for (const modelDef of modelDefs) {
+					for (const row of modelDefs) {
+						const modelDef = withTrimmedBaseUrl(row);
+						const baseUrl = modelDef.baseUrl ?? config.baseUrl;
+						// Without its own baseUrl or the registration's, a row has no request root.
+						if (baseUrl === undefined) {
+							logger.warn("fetchDynamicModels row dropped: it has no baseUrl and its registration names none", {
+								provider: providerName,
+								model: modelDef.id,
+							});
+							continue;
+						}
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
@@ -4159,7 +4168,7 @@ export class ModelRegistry {
 						// restorable rows and empty the catalog (#18227).
 						const overlay = buildCustomModelOverlay(
 							providerName,
-							modelDef.baseUrl ?? providerBaseUrl,
+							baseUrl,
 							modelDef.api ?? providerApi,
 							undefined,
 							undefined,
