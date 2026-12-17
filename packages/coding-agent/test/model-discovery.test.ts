@@ -3807,7 +3807,11 @@ describe("ModelRegistry runtime discovery", () => {
 			model,
 			{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
 			{
-				apiKey: "TEST_KEY",
+				// The Gemini CLI wire takes its OAuth credential as a JSON key.
+				apiKey:
+					model.api === "google-gemini-cli"
+						? JSON.stringify({ token: "TEST_TOKEN", projectId: "test-project" })
+						: "TEST_KEY",
 				fetch,
 				...options,
 				onPayload: sent => {
@@ -3819,9 +3823,13 @@ describe("ModelRegistry runtime discovery", () => {
 		return payload;
 	}
 
-	/** The `thinkingConfig` a Gemini API or Vertex request carries. */
+	/** The `thinkingConfig` a Gemini API, Vertex or Gemini CLI request carries. */
 	const googleThinkingConfig = (payload: Record<string, unknown>) =>
-		(payload.config as { thinkingConfig?: unknown } | undefined)?.thinkingConfig;
+		(
+			(payload.config ?? (payload.request as { generationConfig?: unknown } | undefined)?.generationConfig) as
+				| { thinkingConfig?: unknown }
+				| undefined
+		)?.thinkingConfig;
 
 	test("a listed none lets thinking stop for a locked model through proxy and models-list discovery", async () => {
 		// `o3` is locked by the catalog's rules; a gateway that lists `none` says thinking may stop,
@@ -3913,13 +3921,14 @@ describe("ModelRegistry runtime discovery", () => {
 		);
 	});
 
-	test("a custom Gemini API or Vertex provider never offers or sends minimal for Gemini 3.7+ Flash or Argon", async () => {
-		// Google rejects thinkingLevel MINIMAL for these models (400 THINKING_LEVEL_MINIMAL) on any
-		// Gemini API or Vertex host, so a thinking-off request, clamped to the lowest tier because
-		// Gemini 3+ cannot stop thinking, must send LOW.
+	test("a custom Gemini API, Gemini CLI or Vertex provider never offers or sends minimal for Gemini 3.7+ Flash or Argon", async () => {
+		// Google rejects thinkingLevel MINIMAL for these models (400 THINKING_LEVEL_MINIMAL), and all
+		// three wires send thinkingLevel, so a thinking-off request, clamped to the lowest tier because
+		// Gemini 3+ cannot stop thinking, must send LOW. These rows are not collapsed variants, so no
+		// effort routing maps minimal to LOW for them.
 		const rows: unknown[] = [];
 		for (const discovery of [{ type: "proxy" }, { type: "openai-models-list" }]) {
-			for (const api of ["google-generative-ai", "google-vertex"] as const) {
+			for (const api of ["google-generative-ai", "google-gemini-cli", "google-vertex"] as const) {
 				for (const id of ["gemini-3.7-flash", "gemini-4-argon"]) {
 					const model = await discoveredGatewayModel(discovery, api, id, undefined, "gemini");
 					const off = googleThinkingConfig(await sentPayload(model, { disableReasoning: true }));
@@ -3929,7 +3938,7 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 		expect(rows).toEqual(
 			["proxy", "openai-models-list"].flatMap(discovery =>
-				["google-generative-ai", "google-vertex"].flatMap(api =>
+				["google-generative-ai", "google-gemini-cli", "google-vertex"].flatMap(api =>
 					["gemini-3.7-flash", "gemini-4-argon"].map(id => [
 						discovery,
 						api,

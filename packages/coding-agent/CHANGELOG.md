@@ -10,8 +10,8 @@
 ### Fixed
 
 - CoreWeave and GMI Cloud now offer only the models their endpoint lists, at their own endpoint or another one, instead of also keeping catalog models it did not list; an unlisted model no longer resolves by its exact name, and a list is kept per endpoint, so moving `baseUrl` asks the new endpoint ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
-- A models.yml Bedrock provider whose discovered Claude row lists an effort ladder now sends Claude's thinking budget instead of the `reasoning.effort` field Bedrock's GPT models take ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
-- A models.yml provider on the Gemini API or Vertex now sends the catalog's thinking budgets for Gemini 2.5, so a thinking-off request to Gemini 2.5 Pro sends the lowest tier's budget instead of an unlimited one, and no longer sends Gemini 3.7+ Flash or Gemini 4 Argon the `MINIMAL` thinking level Google rejects ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
+- A models.yml Bedrock provider whose discovered rows list an effort ladder now keeps the catalog's thinking mode and lock for each, as the built-in Amazon Bedrock models do: Claude sends its thinking budget instead of the `reasoning.effort` field Bedrock's GPT models take, and a model that always thinks (such as MiniMax M2 or Kimi K2 Thinking) sends its lowest listed tier's budget on a thinking-off request instead of nothing ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
+- A models.yml provider on the Gemini API or Vertex now sends the catalog's thinking budgets for Gemini 2.5, so a thinking-off request to Gemini 2.5 Pro sends the lowest tier's budget instead of an unlimited one, and one on the Gemini API, Gemini CLI or Vertex no longer sends Gemini 3.7+ Flash or Gemini 4 Argon the `MINIMAL` thinking level Google rejects ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.18.6] - 2026-11-09
 

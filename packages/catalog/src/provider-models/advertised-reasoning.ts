@@ -289,9 +289,10 @@ export function withoutReasoning(spec: ModelSpec<Api>): ModelSpec<Api> {
  * ladder's own flag, so it locks only when true: an explicit
  * `reasoning_required` is the endpoint's word on the lock and outranks it. With
  * neither, the ladder states no lock; {@link withAdvertisedEfforts} then reads
- * a listed `none` on a row outside the Anthropic Messages and Gemini APIs as an
- * unlocked model, and otherwise the model manager's `"described"` merge keeps
- * the catalog's lock.
+ * a listed `none` on a row outside the Anthropic Messages API, the Gemini APIs
+ * and Bedrock Converse ({@link keepsThinkingWireMode}) as an unlocked model,
+ * and otherwise the model manager's `"described"` merge keeps the catalog's
+ * lock.
  */
 function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReasoning | undefined {
 	const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
@@ -357,7 +358,8 @@ export interface OwnFields {
  *   `reasoning_effort_map` (requested to served aliases) and
  *   `reasoning_required` (the effort lock, which outranks `mandatory: true`).
  *   With neither `reasoning_required` nor `mandatory: true`, a row outside the
- *   Anthropic Messages and Gemini APIs that lists `none` sends it as the
+ *   Anthropic Messages API, the Gemini APIs and Bedrock Converse
+ *   ({@link keepsThinkingWireMode}) that lists `none` sends it as the
  *   thinking-off value and is unlocked, whatever lock the catalog keeps; any
  *   other row states no lock, and the model manager's `"described"` merge keeps
  *   the catalog's. A default must be on the ladder: else the catalog's default
