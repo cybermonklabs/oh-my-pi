@@ -224,6 +224,24 @@ fn a_trapped_signal_still_runs_its_trap_after_exec() {
 	assert_eq!(plain.stdout, b"caught\nafter 20\n");
 }
 
+/// The `CHLD` runs a trap the check between commands started holds for the
+/// next child's end (`VprocRare::chld_held`, kept in the root's store
+/// record) outlive each snapshot: restored in this process (`step`) and in
+/// a new one (`exec`), the run prints what bash 5.3.20 prints, as the plain
+/// run does. A restore that dropped them printed `chld mid chld end`.
+#[test]
+fn a_held_chld_run_survives_each_restore() {
+	const HELD: &str =
+		"trap \"echo chld; /usr/bin/true\" CHLD; /usr/bin/true; echo mid; /usr/bin/true; echo end";
+	for (fault, mode) in
+		[("1:1", "step"), ("1:2", "step"), ("1:1", "exec"), ("1:2", "exec"), ("1:3", "exec")]
+	{
+		let (plain, line) = same_as_plain(HELD, fault, mode, &[]);
+		assert_eq!(String::from_utf8_lossy(&plain.stdout), "chld\nmid\nchld\nchld\nend\n");
+		assert!(num(&line, "restored") > 0, "{mode} {fault}: {line:?}");
+	}
+}
+
 /// A bash EXIT trap makes the restored process catch bash's terminating
 /// signals again, every one the platform has: `EMT`, which Linux lacks
 /// (number 0), is not asked for, or the restore fails with `could not

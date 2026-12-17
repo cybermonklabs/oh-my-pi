@@ -1037,6 +1037,7 @@ impl Shell {
 				vp.last_bg = loaded.last_bg;
 				vp.set_getopts(loaded.getopts().clone());
 				vp.set_rlimits(loaded.rlimits().to_vec());
+				vp.set_chld_held(loaded.chld_held());
 				vp
 			};
 			vp.out = p.out.into();
@@ -1638,5 +1639,26 @@ mod tests {
 		assert!(r.poll_read(&mut cx, &mut buf).is_pending(), "the duplicate writer keeps it open");
 		drop(w2);
 		assert!(matches!(r.poll_read(&mut cx, &mut buf), Poll::Ready(Ok(0))), "then EOF");
+	}
+
+	/// The root's held `CHLD` runs ([`VprocRare::chld_held`]) survive a
+	/// snapshot and full frames restore, and a second one: the restore
+	/// keeps them in the root vproc, so the sync after it does not delete
+	/// their record.
+	///
+	/// [`VprocRare::chld_held`]: crate::bash::vm::proc::VprocRare::chld_held
+	#[test]
+	fn the_roots_held_chld_runs_survive_a_restore() {
+		use crate::{
+			bash::Script,
+			testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+		};
+		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(b":".to_vec()), Fault::None), 0);
+		rig.shell().procs[0].set_chld_held(2);
+		for round in 1..=2 {
+			rig.snapshot();
+			assert_eq!(rig.shell().procs[0].chld_held(), 2, "after restore {round}");
+		}
 	}
 }
