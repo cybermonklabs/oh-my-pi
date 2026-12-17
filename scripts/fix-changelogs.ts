@@ -86,12 +86,18 @@ export interface ReleaseOptions {
 	date?: string;
 }
 
+/** A released bullet a later member edited: `from` is the released commit's text, `to` the tree's, which moved. */
+export interface EditedItem {
+	from: string;
+	to: string;
+}
+
 export interface ReleaseSummary {
 	title: string;
 	date: string;
 	commit: string;
-	/** Every changelog with the number of bullets moved into the release's section (0 included). */
-	files: { path: string; movedItems: number }[];
+	/** Every changelog with the number of bullets moved into the release's section (0 included), edited ones among them. */
+	files: { path: string; movedItems: number; editedItems: EditedItem[] }[];
 }
 
 export interface RunChangelogFixerOptions {
@@ -117,9 +123,25 @@ interface CliOptions {
 	recover: boolean;
 	pin: boolean;
 	help: boolean;
+	backfill: boolean;
 	release?: string;
 	releasedAt?: string;
 	releasedOn?: string;
+}
+
+export interface SamiBackfillFile {
+	path: string;
+	/** Bullets moved out of `[Unreleased]` into sami sections. */
+	placedItems: number;
+	/** The sami sections created, newest first, with the bullets each received. */
+	sections: { title: string; items: number }[];
+	/** Every bullet `[Unreleased]` still holds, one entry each: no sami release carried its text (that copy of it). */
+	leftItems: string[];
+}
+
+export interface SamiBackfillResult {
+	tags: number;
+	files: SamiBackfillFile[];
 }
 
 interface HistoricalReleaseRecovery {
@@ -316,10 +338,22 @@ function subsectionHasItem(subsection: Subsection, itemLines: readonly string[])
 	return false;
 }
 
+/** A fork release's title, `<version>-sami.<YYYYMMDD>-<HHMMSS>`, as `--release` and `--backfill-sami-sections` name it. */
+function isSamiReleaseTitle(title: string): boolean {
+	return /^\d+\.\d+\.\d+-sami\.\d{8}-\d{6}$/.test(title);
+}
+
+/**
+ * Item texts of the released sections a stale `[Unreleased]` copy can come from: every released section but a
+ * sami one. A sami section only ever receives bullets moved out of `[Unreleased]` (`--release` and
+ * `--backfill-sami-sections` move a multiset and check it), never copied, so for each text the copies
+ * `[Unreleased]` still holds are exactly the copies newer text added: the released commit had c copies, the
+ * section holds the c that moved, and `[Unreleased]` + section - c is `[Unreleased]`'s own count. Each stays.
+ */
 function collectReleasedItemKeys(document: ChangelogDocument): Set<string> {
 	const keys = new Set<string>();
 	for (const section of document.sections) {
-		if (section.title === "Unreleased") continue;
+		if (section.title === "Unreleased" || isSamiReleaseTitle(section.title)) continue;
 		for (const subsection of section.subsections) {
 			for (const item of parseItems(subsection.lines)) {
 				const key = itemTextKey(item.lines);
@@ -332,10 +366,11 @@ function collectReleasedItemKeys(document: ChangelogDocument): Set<string> {
 
 /**
  * Drop items from [Unreleased] that already appear verbatim in a released
- * section — the residue of a release that copied [Unreleased] into the new
- * version section without clearing it. The released copy is authoritative, so
- * the Unreleased duplicate is removed. Runs before promotion (while parse line
- * numbers are still real) and only ever mutates the Unreleased section.
+ * section other than a sami one — the residue of a release that copied
+ * [Unreleased] into the new version section without clearing it. The released
+ * copy is authoritative, so the Unreleased duplicate is removed. Runs before
+ * promotion (while parse line numbers are still real) and only ever mutates the
+ * Unreleased section.
  */
 function dropUnreleasedDuplicatesOfReleased(
 	document: ChangelogDocument,
@@ -669,7 +704,15 @@ export function fixChangelogContent(
 		if (section.title === "Unreleased") continue;
 
 		for (const subsection of section.subsections) {
-			const items = parseItems(subsection.lines).filter(item => promotableAddedItemStartLines.has(item.startLine));
+			// Promotion merges an item into an [Unreleased] copy of its text. In a sami section that copy is a
+			// newer one, not this item (see collectReleasedItemKeys): a diff can show the released copy as the
+			// added line when [Unreleased] keeps the same count, and merging it would drop one copy. It stays.
+			const unreleasedTwin = unreleased?.subsections.find(candidate => candidate.title === subsection.title);
+			const items = parseItems(subsection.lines).filter(
+				item =>
+					promotableAddedItemStartLines.has(item.startLine) &&
+					!(isSamiReleaseTitle(section.title) && unreleasedTwin && subsectionHasItem(unreleasedTwin, item.lines)),
+			);
 			if (items.length === 0) continue;
 
 			const linesToRemove = lineRangeSet(items);
@@ -705,70 +748,157 @@ export function fixChangelogContent(
 	};
 }
 
-/** Item texts of `content`'s `[Unreleased]`, one per item, in file order. */
-function unreleasedItemKeys(content: string): string[] {
+/** `content`'s `[Unreleased]` items under a category heading, in file order, numbered by their lines in `content`. */
+function unreleasedItems(content: string): ParsedItem[] {
 	const unreleased = parseChangelog(splitArchiveFooter(content).body).sections.find(
 		section => section.title === "Unreleased",
 	);
-	return (unreleased?.subsections ?? []).flatMap(subsection =>
-		parseItems(subsection.lines).map(item => itemTextKey(item.lines)),
-	);
+	return (unreleased?.subsections ?? []).flatMap(subsection => parseItems(subsection.lines));
+}
+
+/** One hunk of a single file's `git diff --unified=0`: inclusive line ranges (`end < start` for an empty side) and its text. */
+interface DiffHunk {
+	oldStart: number;
+	oldEnd: number;
+	newStart: number;
+	newEnd: number;
+	text: string;
+}
+
+function parseDiffHunks(diffText: string): DiffHunk[] {
+	const hunks: { range: Omit<DiffHunk, "text">; lines: string[] }[] = [];
+	for (const line of diffText.replace(/\r\n/g, "\n").split("\n")) {
+		const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+		if (match) {
+			const oldStart = Number(match[1]);
+			const newStart = Number(match[3]);
+			hunks.push({
+				range: {
+					oldStart,
+					oldEnd: oldStart + Number(match[2] ?? 1) - 1,
+					newStart,
+					newEnd: newStart + Number(match[4] ?? 1) - 1,
+				},
+				lines: [line],
+			});
+		} else if (/^[-+ \\]/.test(line)) {
+			hunks.at(-1)?.lines.push(line);
+		}
+	}
+	return hunks.map(({ range, lines }) => ({ ...range, text: lines.join("\n") }));
+}
+
+/** What `git diff <commit> -- <file>` says became of the released commit's `[Unreleased]` items. */
+export interface ReleasedItemEdits {
+	/** Released item text -> tree item texts that took its place in one hunk, one entry per pairing. */
+	candidates: Map<string, string[]>;
+	/** Released item text -> each hunk that touches an item of that text. */
+	hunks: Map<string, string[]>;
+}
+
+/**
+ * Pair the released commit's `[Unreleased]` items with the tree's by the hunks of `git diff --unified=0
+ * <commit> -- <file>` (`diffText`), as {@link collectPromotableAddedItemLines} pairs a hunk's additions with its
+ * removals: an item text on both sides of a hunk is unchanged or moved; the hunk's other released items pair, in
+ * order, with its other tree items, each an edit of the released one.
+ */
+export function pairReleasedItemEdits(
+	diffText: string,
+	releasedContent: string,
+	treeContent: string,
+): ReleasedItemEdits {
+	const releasedItems = unreleasedItems(releasedContent);
+	const treeItems = unreleasedItems(treeContent);
+	const keysIn = (items: readonly ParsedItem[], start: number, end: number) =>
+		items
+			.filter(item => item.startLine <= end && start <= item.startLine + item.lines.length - 1)
+			.map(item => itemTextKey(item.lines));
+	const edits: ReleasedItemEdits = { candidates: new Map(), hunks: new Map() };
+	for (const hunk of parseDiffHunks(diffText)) {
+		const removed = keysIn(releasedItems, hunk.oldStart, hunk.oldEnd);
+		const added = keysIn(treeItems, hunk.newStart, hunk.newEnd);
+		for (const key of removed) edits.hunks.set(key, [...(edits.hunks.get(key) ?? []), hunk.text]);
+		const unpairedRemoved = removed.filter(key => {
+			const index = added.indexOf(key);
+			if (index !== -1) added.splice(index, 1);
+			return index === -1;
+		});
+		unpairedRemoved.forEach((key, index) => {
+			const to = added[index];
+			if (to !== undefined) edits.candidates.set(key, [...(edits.candidates.get(key) ?? []), to]);
+		});
+	}
+	return edits;
 }
 
 export interface ReleasedChangelogContent {
 	content: string;
 	movedItems: number;
-	/** One entry for each released item text no `[Unreleased]` item matched. */
+	/** The released items no `[Unreleased]` item matched, and whose edit, if any, moved in their place. */
+	editedItems: EditedItem[];
+	/** One entry for each released item text no `[Unreleased]` item matched and no edit stood for. */
 	missingItemKeys: string[];
 }
 
 /**
  * Move the `[Unreleased]` items whose texts match `releasedItemKeys`, as a multiset, into a new
  * `## [title] - date` section: each released key takes one matching item, in file order, under the same
- * category heading. Items no key takes stay in `[Unreleased]`. `missingItemKeys` holds one entry for each
- * released key no item matched; the content is unchanged when nothing moved. Throws when the changelog
- * already has a `[title]` section: that release's bullets left `[Unreleased]` before.
+ * category heading. A released key no item matched takes instead the first of its `editCandidates` (a later
+ * member's edit of it, from {@link pairReleasedItemEdits}) still in `[Unreleased]`: the newer phrasing moves.
+ * Items no key takes stay in `[Unreleased]`. `missingItemKeys` holds one entry for each released key that took
+ * nothing; the content is unchanged when nothing moved. Throws when the changelog already has a `[title]`
+ * section: that release's bullets left `[Unreleased]` before.
  */
 export function releaseChangelogContent(
 	content: string,
 	releasedItemKeys: readonly string[],
 	title: string,
 	date: string,
+	editCandidates: ReadonlyMap<string, readonly string[]> = new Map(),
 ): ReleasedChangelogContent {
-	const wanted = new Map<string, number>();
-	for (const key of releasedItemKeys) wanted.set(key, (wanted.get(key) ?? 0) + 1);
-
 	const document = parseChangelog(content);
 	if (document.sections.some(section => section.title === title)) {
 		throw new Error(`a [${title}] section already exists`);
 	}
 	const unreleased = document.sections.find(section => section.title === "Unreleased");
+	const items = (unreleased?.subsections ?? []).flatMap(subsection =>
+		parseItems(subsection.lines).map(item => ({ subsection, item, key: itemTextKey(item.lines) })),
+	);
+	const chosen = new Set<(typeof items)[number]>();
+	const take = (key: string): boolean => {
+		const entry = items.find(candidate => !chosen.has(candidate) && candidate.key === key);
+		if (entry) chosen.add(entry);
+		return entry !== undefined;
+	};
+	const unmatched = releasedItemKeys.filter(key => !take(key));
+	const editedItems: EditedItem[] = [];
+	const missingItemKeys: string[] = [];
+	for (const key of unmatched) {
+		const to = editCandidates.get(key)?.find(take);
+		if (to === undefined) missingItemKeys.push(key);
+		else editedItems.push({ from: key, to });
+	}
+
 	const release: ReleaseSection = { heading: `## [${title}] - ${date}`, title, leadingLines: [], subsections: [] };
-	let movedItems = 0;
 	for (const subsection of unreleased?.subsections ?? []) {
-		const moved = parseItems(subsection.lines).filter(item => {
-			const key = itemTextKey(item.lines);
-			const remaining = wanted.get(key) ?? 0;
-			if (remaining === 0) return false;
-			wanted.set(key, remaining - 1);
-			return true;
-		});
+		const moved = items
+			.filter(entry => entry.subsection === subsection && chosen.has(entry))
+			.map(entry => entry.item);
 		if (moved.length === 0) continue;
 		const linesToRemove = lineRangeSet(moved);
 		subsection.lines = subsection.lines.filter(line => !linesToRemove.has(line.lineNumber));
 		const target = getOrCreateSubsection(release, subsection.title);
 		for (const item of moved) appendSubsectionLines(target, item.lines);
-		movedItems += moved.length;
 	}
 
-	const missingItemKeys = [...wanted].flatMap(([key, count]) => Array.from({ length: count }, () => key));
-	if (!unreleased || movedItems === 0) return { content, movedItems, missingItemKeys };
+	const movedItems = chosen.size;
+	if (!unreleased || movedItems === 0) return { content, movedItems, editedItems, missingItemKeys };
 
 	normalizeSection(unreleased);
 	normalizeSection(release);
 	document.sections.splice(document.sections.indexOf(unreleased) + 1, 0, release);
 	sortReleaseSections(document);
-	return { content: renderChangelog(document), movedItems, missingItemKeys };
+	return { content: renderChangelog(document), movedItems, editedItems, missingItemKeys };
 }
 
 function hunkKey(hunk: HunkRef): string {
@@ -1077,23 +1207,55 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		);
 
 		let body = result.content;
+		/** The section --release made in this file: the collapse keeps it, as it keeps [Unreleased]. */
+		let newSectionTitle: string | undefined;
 		if (releaseSummary) {
+			const { commit, title } = releaseSummary;
 			// The file as the published release left it; a file it did not have released nothing.
-			const releasedContent = await gitMaybe(["show", `${releaseSummary.commit}:${changelogPath}`], repoRoot);
+			const releasedContent = await gitMaybe(["show", `${commit}:${changelogPath}`], repoRoot);
+			const edits =
+				releasedContent === undefined
+					? undefined
+					: pairReleasedItemEdits(
+							(await gitMaybe(
+								["diff", "--unified=0", "--no-color", "--no-ext-diff", commit, "--", changelogPath],
+								repoRoot,
+							)) ?? "",
+							releasedContent,
+							rawContent,
+						);
 			let released: ReleasedChangelogContent;
 			try {
 				released = releaseChangelogContent(
 					body,
-					releasedContent === undefined ? [] : unreleasedItemKeys(releasedContent),
-					releaseSummary.title,
+					releasedContent === undefined
+						? []
+						: unreleasedItems(releasedContent).map(item => itemTextKey(item.lines)),
+					title,
 					releaseSummary.date,
+					edits?.candidates,
 				);
 			} catch (error) {
 				throw new Error(`${changelogPath}: ${error instanceof Error ? error.message : String(error)}`);
 			}
-			for (const key of released.missingItemKeys)
-				missingReleasedItems.push(`${changelogPath}: ${key.split("\n")[0]}`);
-			releaseSummary.files.push({ path: changelogPath, movedItems: released.movedItems });
+			for (const key of released.missingItemKeys) {
+				const hunks = edits?.hunks.get(key) ?? [];
+				missingReleasedItems.push(
+					[
+						`${changelogPath}: ${key.replaceAll("\n", "\n    ")}`,
+						hunks.length === 0
+							? `    (no hunk of git diff ${commit.slice(0, 12)} -- ${changelogPath} touches it)`
+							: `    git diff ${commit.slice(0, 12)} -- ${changelogPath}:`,
+						...hunks.flatMap(hunk => hunk.split("\n").map(line => `      ${line}`)),
+					].join("\n"),
+				);
+			}
+			releaseSummary.files.push({
+				path: changelogPath,
+				movedItems: released.movedItems,
+				editedItems: released.editedItems,
+			});
+			if (released.movedItems > 0) newSectionTitle = title;
 			body = released.content;
 		}
 		let archiveLink = existingArchiveLink;
@@ -1102,18 +1264,31 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		const projectedBytes =
 			Buffer.byteLength(body, "utf8") + (archiveLink ? Buffer.byteLength(`\n${archiveLink}\n`, "utf8") : 0);
 		if (projectedBytes > maxBytes) {
-			// The last commit touching this file still holds every section being
-			// collapsed (plus any earlier footer, chaining further back).
+			// The last commit touching this file must hold every section being collapsed
+			// (plus any earlier footer, chaining further back); it is checked below.
 			const archiveCommit = (await gitMaybe(["rev-list", "-1", "HEAD", "--", changelogPath], repoRoot))?.trim();
 			if (archiveCommit) {
 				const candidateLink = archiveLinkLine(changelogPath, archiveCommit);
+				const newSectionIndex =
+					newSectionTitle === undefined
+						? -1
+						: parseChangelog(body).sections.findIndex(section => section.title === newSectionTitle);
 				const collapsed = collapseChangelogTail(
 					body,
 					candidateLink,
 					maxBytes,
-					MIN_KEPT_RELEASES_BY_PATH[changelogPath],
+					Math.max(MIN_KEPT_RELEASES_BY_PATH[changelogPath] ?? 1, newSectionIndex),
 				);
 				if (collapsed.collapsedReleases > 0) {
+					const archived = (await gitMaybe(["show", `${archiveCommit}:${changelogPath}`], repoRoot)) ?? "";
+					const unheld = sectionsMissingFromArchive(body, collapsed.content, archived);
+					if (unheld.length > 0) {
+						throw new Error(
+							`${changelogPath}: the collapse would archive ${unheld.map(title => `[${title}]`).join(", ")}, which ` +
+								`${archiveCommit.slice(0, 12)} (the last commit to touch the file, the archive link's target) ` +
+								"does not hold; commit the changelog, then run again. Nothing was written.",
+						);
+					}
 					body = collapsed.content;
 					collapsedReleases = collapsed.collapsedReleases;
 					archiveLink = candidateLink;
@@ -1139,7 +1314,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	if (releaseSummary && missingReleasedItems.length > 0) {
 		throw new Error(
 			[
-				`--release ${releaseSummary.title}: ${missingReleasedItems.length} bullet(s) of ${releaseSummary.commit.slice(0, 12)}'s [Unreleased] are not in this tree's [Unreleased]; nothing was written:`,
+				`--release ${releaseSummary.title}: ${missingReleasedItems.length} bullet(s) of ${releaseSummary.commit.slice(0, 12)}'s [Unreleased] are not in this tree's [Unreleased], and no edit in their diff hunk stands for them (deleted); nothing was written:`,
 				...missingReleasedItems.map(item => `  ${item}`),
 			].join("\n"),
 		);
@@ -1149,6 +1324,223 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	}
 
 	return { since, changedFiles, release: releaseSummary };
+}
+
+/** Add each item of `section` to `counts` as `(category) text`; an item above any category heading counts under `()`. */
+function addSectionItemCounts(section: ReleaseSection, counts: Map<string, number>): Map<string, number> {
+	const blocks: [category: string, lines: readonly NumberedLine[]][] = [
+		["", section.leadingLines],
+		...section.subsections.map((subsection): [string, NumberedLine[]] => [subsection.title, subsection.lines]),
+	];
+	for (const [category, lines] of blocks) {
+		for (const item of parseItems(lines)) {
+			const key = `(${category}) ${itemTextKey(item.lines)}`;
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+	}
+	return counts;
+}
+
+/**
+ * Titles of the sections `body` holds and `collapsedBody` does not (what a collapse archives) for which
+ * `archived`, the archive link's target, has no same-titled section holding each of their bullets.
+ */
+function sectionsMissingFromArchive(body: string, collapsedBody: string, archived: string): string[] {
+	const kept = new Set(parseChangelog(collapsedBody).sections.map(section => section.title));
+	const archivedSections = parseChangelog(splitArchiveFooter(archived).body).sections;
+	return parseChangelog(body)
+		.sections.filter(section => {
+			if (kept.has(section.title)) return false;
+			const target = archivedSections.find(candidate => candidate.title === section.title);
+			if (!target) return true;
+			const held = addSectionItemCounts(target, new Map());
+			return [...addSectionItemCounts(section, new Map())].some(([key, count]) => (held.get(key) ?? 0) < count);
+		})
+		.map(section => section.title);
+}
+
+/**
+ * How the bullets of `after` differ from `before`'s, each file counted as one multiset over all its sections (the
+ * archive footer aside): one line per `(category) text` whose count changed, sorted. Empty when bullets only
+ * moved between sections.
+ */
+export function bulletMultisetChanges(before: string, after: string): string[] {
+	const [beforeCounts, afterCounts] = [before, after].map(content => {
+		const counts = new Map<string, number>();
+		for (const section of parseChangelog(splitArchiveFooter(content).body).sections) {
+			addSectionItemCounts(section, counts);
+		}
+		return counts;
+	}) as [Map<string, number>, Map<string, number>];
+	return [...new Set([...beforeCounts.keys(), ...afterCounts.keys()])]
+		.filter(key => beforeCounts.get(key) !== afterCounts.get(key))
+		.sort()
+		.map(key => `${key}: ${beforeCounts.get(key) ?? 0} before, ${afterCounts.get(key) ?? 0} after`);
+}
+
+const SAMI_TAG_PATTERN = /^v(\d+\.\d+\.\d+-sami\.(\d{4})(\d{2})(\d{2})-(\d{6}))$/;
+
+/** The contents of `blobs`, by id, from one `git cat-file --batch`. */
+async function readBlobs(repoRoot: string, blobs: readonly string[]): Promise<Map<string, string>> {
+	const contents = new Map<string, string>();
+	if (blobs.length === 0) return contents;
+	const request = Buffer.from(blobs.map(blob => `${blob}\n`).join(""));
+	const output = Buffer.from(
+		await $`git -c core.fsmonitor=false cat-file --batch < ${request}`.cwd(repoRoot).quiet().arrayBuffer(),
+	);
+	let offset = 0;
+	for (const blob of blobs) {
+		const headerEnd = output.indexOf(10, offset);
+		const [, type, size] = output.toString("utf8", offset, headerEnd).split(" ");
+		if (type !== "blob") throw new Error(`git cat-file --batch: ${blob} is not a blob`);
+		const start = headerEnd + 1;
+		contents.set(blob, output.toString("utf8", start, start + Number(size)));
+		offset = start + Number(size) + 1;
+	}
+	return contents;
+}
+
+/**
+ * Split each changelog's `[Unreleased]` into sami sections, once, before `--release` takes over: each bullet
+ * moves into `## [<version>-sami.<stamp>] - <date>`, named for the earliest `v<version>-sami.<YYYYMMDD-HHMMSS>`
+ * tag (by its stamp) whose own `[Unreleased]` held its text, under any category heading, at least as many times
+ * as this copy's place among the copies: the n-th copy of a text goes to the first release that carried n. A
+ * bullet no tag carried (a newer one, or an edit no release carried) stays in `[Unreleased]`. Text, not blame,
+ * places a bullet, so a line a merge or a squash rewrote takes the release that first carried its text. Refuses a
+ * changelog that already has a sami section, and a repository with no sami tag; before anything is written it
+ * checks that each file keeps every bullet ({@link bulletMultisetChanges}) and its archive footer. It does not
+ * collapse: commit its output, then a plain run collapses behind a link to that commit.
+ */
+export async function runSamiSectionBackfill(
+	options: { repoRoot?: string; write?: boolean } = {},
+): Promise<SamiBackfillResult> {
+	const repoRoot = await resolveRepoRoot(options.repoRoot);
+	const paths = await changelogPaths(repoRoot);
+	const tags = (await git(["tag", "-l", "v*-sami.*"], repoRoot))
+		.split("\n")
+		.flatMap(line => {
+			const tag = line.trim();
+			const match = tag.match(SAMI_TAG_PATTERN);
+			if (!match) return [];
+			const [, title = "", year, month, day, time] = match;
+			return [{ tag, title, date: `${year}-${month}-${day}`, stamp: `${year}${month}${day}${time}` }];
+		})
+		.sort((left, right) => left.stamp.localeCompare(right.stamp) || left.tag.localeCompare(right.tag));
+	if (tags.length === 0)
+		throw new Error(`no v<version>-sami.<YYYYMMDD-HHMMSS> tag in ${repoRoot}: fetch the tags first`);
+	if (paths.length === 0) throw new Error(`no ${CHANGELOG_GLOB} in ${repoRoot}`);
+
+	// Each tag's blob of each changelog, then each distinct blob's [Unreleased] text counts.
+	const blobsByTag: Map<string, string>[] = [];
+	for (const { tag } of tags) {
+		const blobs = new Map<string, string>();
+		for (const line of (await git(["ls-tree", tag, "--", ...paths], repoRoot)).split("\n")) {
+			const match = line.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/);
+			if (match?.[1] && match[2]) blobs.set(match[2], match[1]);
+		}
+		blobsByTag.push(blobs);
+	}
+	const countsByBlob = new Map<string, Map<string, number>>();
+	for (const [blob, content] of await readBlobs(repoRoot, [
+		...new Set(blobsByTag.flatMap(blobs => [...blobs.values()])),
+	])) {
+		const counts = new Map<string, number>();
+		for (const item of unreleasedItems(content)) {
+			const key = itemTextKey(item.lines);
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+		countsByBlob.set(blob, counts);
+	}
+
+	const files: SamiBackfillFile[] = [];
+	const writes: { absolutePath: string; content: string }[] = [];
+	for (const changelogPath of paths) {
+		const absolutePath = path.join(repoRoot, changelogPath);
+		const rawContent = await Bun.file(absolutePath).text();
+		const { body, archiveLink } = splitArchiveFooter(rawContent);
+		const document = parseChangelog(body);
+		const existing = document.sections.find(section => isSamiReleaseTitle(section.title));
+		if (existing) {
+			throw new Error(
+				`${changelogPath}: already has the sami section [${existing.title}]; the backfill runs once, then --release ` +
+					"makes each release's section. Nothing was written.",
+			);
+		}
+		const unreleased = document.sections.find(section => section.title === "Unreleased");
+		const sectionsByTag = new Map<number, ReleaseSection>();
+		const copiesSeen = new Map<string, number>();
+		let placedItems = 0;
+		for (const subsection of unreleased?.subsections ?? []) {
+			const placed: ParsedItem[] = [];
+			for (const item of parseItems(subsection.lines)) {
+				const key = itemTextKey(item.lines);
+				const copy = (copiesSeen.get(key) ?? 0) + 1;
+				copiesSeen.set(key, copy);
+				const tagIndex = blobsByTag.findIndex(blobs => {
+					const blob = blobs.get(changelogPath);
+					return blob !== undefined && (countsByBlob.get(blob)?.get(key) ?? 0) >= copy;
+				});
+				const tag = tags[tagIndex];
+				if (!tag) continue;
+				let section = sectionsByTag.get(tagIndex);
+				if (!section) {
+					section = {
+						heading: `## [${tag.title}] - ${tag.date}`,
+						title: tag.title,
+						leadingLines: [],
+						subsections: [],
+					};
+					sectionsByTag.set(tagIndex, section);
+				}
+				appendSubsectionLines(getOrCreateSubsection(section, subsection.title), item.lines);
+				placed.push(item);
+			}
+			if (placed.length === 0) continue;
+			const linesToRemove = lineRangeSet(placed);
+			subsection.lines = subsection.lines.filter(line => !linesToRemove.has(line.lineNumber));
+			placedItems += placed.length;
+		}
+
+		if (unreleased && placedItems > 0) {
+			normalizeSection(unreleased);
+			for (const section of sectionsByTag.values()) normalizeSection(section);
+			document.sections.splice(document.sections.indexOf(unreleased) + 1, 0, ...sectionsByTag.values());
+			sortReleaseSections(document);
+			const rendered = archiveLink
+				? appendArchiveFooter(renderChangelog(document), archiveLink)
+				: renderChangelog(document);
+			const changes = bulletMultisetChanges(rawContent, rendered);
+			if (changes.length > 0 || splitArchiveFooter(rendered).archiveLink !== archiveLink) {
+				throw new Error(
+					[
+						`${changelogPath}: the backfill would change the file's bullets or archive footer, not only their sections; nothing was written:`,
+						...changes.map(change => `  ${change}`),
+					].join("\n"),
+				);
+			}
+			writes.push({ absolutePath, content: rendered });
+		}
+		files.push({
+			path: changelogPath,
+			placedItems,
+			sections: [...sectionsByTag]
+				.sort(([left], [right]) => right - left)
+				.map(([, section]) => ({
+					title: section.title,
+					items: section.subsections.reduce((total, subsection) => total + parseItems(subsection.lines).length, 0),
+				})),
+			leftItems: unreleased
+				? [unreleased.leadingLines, ...unreleased.subsections.map(subsection => subsection.lines)].flatMap(lines =>
+						parseItems(lines).map(item => itemTextKey(item.lines)),
+					)
+				: [],
+		});
+	}
+
+	if (options.write !== false) {
+		for (const { absolutePath, content } of writes) await Bun.write(absolutePath, content);
+	}
+	return { tags: tags.length, files };
 }
 
 async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
@@ -1161,7 +1553,7 @@ async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
 }
 
 function parseCliArgs(args: readonly string[]): CliOptions {
-	const options: CliOptions = { mode: "write", recover: false, pin: false, help: false };
+	const options: CliOptions = { mode: "write", recover: false, pin: false, help: false, backfill: false };
 	for (let index = 0; index < args.length; index++) {
 		const arg = args[index];
 		switch (arg) {
@@ -1176,6 +1568,9 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				break;
 			case "--pin":
 				options.pin = true;
+				break;
+			case "--backfill-sami-sections":
+				options.backfill = true;
 				break;
 			case "--since": {
 				const value = args[index + 1];
@@ -1222,6 +1617,16 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 	if (options.release !== undefined && (options.recover || options.pin)) {
 		throw new Error("--release does not combine with --recover or --pin");
 	}
+	if (
+		options.backfill &&
+		(options.release !== undefined ||
+			options.recover ||
+			options.pin ||
+			options.since !== undefined ||
+			options.mode === "check")
+	) {
+		throw new Error("--backfill-sami-sections combines only with --dry-run and --repo-root");
+	}
 	return options;
 }
 
@@ -1229,6 +1634,7 @@ function usage(): string {
 	return [
 		"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>] [--recover] [--pin]",
 		"       bun scripts/fix-changelogs.ts --release <version> --released-at <commit> [--released-on <date>] [--dry-run|--check]",
+		"       bun scripts/fix-changelogs.ts --backfill-sami-sections [--dry-run]",
 		"",
 		"Moves changelog items added since the baseline from released sections into [Unreleased],",
 		"drops [Unreleased] items that already appear verbatim in a released section, removes",
@@ -1252,9 +1658,19 @@ function usage(): string {
 		"",
 		"With --release, after the fixes above and before the collapse, each changelog's [Unreleased]",
 		"bullets that <commit>'s own [Unreleased] holds (whole item text, counted as a multiset) move",
-		"into a new '## [<version>] - <date>' section; the other bullets stay in [Unreleased]. If any",
-		"of <commit>'s bullets is not in this tree's [Unreleased], or a changelog already has a",
-		"[<version>] section, it says which and writes nothing.",
+		"into a new '## [<version>] - <date>' section; the other bullets stay in [Unreleased]. A bullet",
+		"of <commit> that a later member edited moves with its newer text when one hunk of",
+		"`git diff <commit> -- <file>` holds both, and is printed as edited. If a bullet of <commit> is",
+		"neither in this tree's [Unreleased] nor edited there (deleted), or a changelog already has a",
+		"[<version>] section, it says which, with the hunk that removed it, and writes nothing. The",
+		"collapse keeps the new section, and refuses to archive a section the last commit touching",
+		"the file does not hold.",
+		"",
+		"With --backfill-sami-sections (once, before the first --release), each [Unreleased] bullet",
+		"moves into a section named for the earliest v<version>-sami.<YYYYMMDD-HHMMSS> tag whose own",
+		"[Unreleased] carried its text (the n-th copy: the first tag that carried n); the others stay.",
+		"It refuses a changelog that has a sami section, checks that every file keeps the same bullets",
+		"before writing, and does not collapse: commit its output, then run without flags.",
 		"",
 		"Options:",
 		"  --dry-run          Print what would change without writing files.",
@@ -1275,7 +1691,19 @@ function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"])
 	if (result.release) {
 		const { title, date, commit, files } = result.release;
 		console.log(`Released ${title} (${date}): the bullets of ${commit.slice(0, 12)}'s [Unreleased]${suffix}:`);
-		for (const file of files) console.log(`  ${file.path}: ${file.movedItems} bullet(s) moved`);
+		for (const file of files) {
+			if (file.editedItems.length === 0) {
+				console.log(`  ${file.path}: ${file.movedItems} bullet(s) moved`);
+				continue;
+			}
+			console.log(
+				`  ${file.path}: ${file.movedItems} bullet(s) moved, ${file.editedItems.length} of them edited since ${commit.slice(0, 12)}:`,
+			);
+			for (const { from, to } of file.editedItems) {
+				console.log(`    was: ${from.replaceAll("\n", "\n         ")}`);
+				console.log(`    now: ${to.replaceAll("\n", "\n         ")}`);
+			}
+		}
 	}
 	if (result.changedFiles.length === 0) {
 		console.log(`Changelogs already clean since ${result.since}.`);
@@ -1294,6 +1722,18 @@ function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"])
 			parts.push(`${file.collapsedReleases} collapsed release(s)`);
 		}
 		console.log(`  ${file.path}: ${parts.join(", ")}`);
+	}
+}
+
+function printBackfillSummary(result: SamiBackfillResult, mode: CliOptions["mode"]): void {
+	const suffix = mode === "write" ? "" : ` (${mode}, not written)`;
+	console.log(`Backfilled sami sections from ${result.tags} sami tag(s)${suffix}:`);
+	for (const file of result.files) {
+		const left = file.leftItems.length;
+		console.log(
+			`  ${file.path}: ${file.placedItems} bullet(s) into ${file.sections.length} section(s), ${left} left in [Unreleased]${left > 0 ? ":" : ""}`,
+		);
+		for (const item of file.leftItems) console.log(`    ${item.split("\n")[0]}`);
 	}
 }
 
@@ -1318,6 +1758,15 @@ async function main(): Promise<void> {
 			console.log(
 				`Pinned changelog baseline '${CHANGELOG_BASELINE_NAME}' (${CHANGELOG_BASELINE_REF}) to ${head.slice(0, 12)}.`,
 			);
+			return;
+		}
+
+		if (cliOptions.backfill) {
+			const backfill = await runSamiSectionBackfill({
+				repoRoot: cliOptions.repoRoot,
+				write: cliOptions.mode === "write",
+			});
+			printBackfillSummary(backfill, cliOptions.mode);
 			return;
 		}
 
