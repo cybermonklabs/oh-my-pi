@@ -3,6 +3,7 @@ import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { ListingRoster } from "../discovery/own-prefix";
+import { lentReferenceThinking } from "../identity/reference";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
 
 export interface OllamaCloudModelManagerConfig {
@@ -171,8 +172,9 @@ export function ollamaCloudModelManagerOptions(
 					// over the KDL, so a fabricated `minimal..high` ladder overrode the
 					// DeepSeek V4 `low/high/max` contract and silently clamped `max`
 					// down to `high` (#8334 regression). Models whose ladder the rules
-					// do not know still fall back to the generic four-tier default.
-					const thinking = capabilities ? undefined : reference?.thinking;
+					// do not know still fall back to the generic four-tier default. A
+					// reference from another host lends its ladder, not its routed effort ids.
+					const thinking = capabilities ? undefined : lentReferenceThinking(reference, "ollama-cloud");
 					const input = capabilities
 						? capabilities.includes("vision")
 							? (["text", "image"] as Array<"text" | "image">)

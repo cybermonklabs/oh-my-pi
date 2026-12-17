@@ -13,10 +13,20 @@
  */
 import { describe, expect, test } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
+import { resolveModelReference } from "@oh-my-pi/pi-catalog/identity/reference";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import {
+	createBundledReferenceMap,
+	createReferenceResolver,
+} from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import { ollamaCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import {
 	aimlApiModelManagerOptions,
 	commandCodeModelManagerOptions,
+	fireworksModelManagerOptions,
+	gmiCloudModelManagerOptions,
+	litellmModelManagerOptions,
 	nanoGptModelManagerOptions,
 	opencodeZenModelManagerOptions,
 	openaiModelManagerOptions,
@@ -251,6 +261,109 @@ describe("a bundled reference from another provider lends no wire ids", () => {
 		expect(row && (row.requestModelId ?? row.id)).toBe("gpt-5.6-sol-fast");
 		expect(row?.thinking?.effortRouting).toBeUndefined();
 	});
+
+	// Each case borrows a real bundled row of another provider that routes its efforts to that
+	// provider's own ids, which this endpoint did not list. The row keeps the ladder, sent as listed.
+	const FIVE_EFFORTS = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
+	const urlOf = (input: string | URL | Request) =>
+		typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+	test.each([
+		{
+			provider: "gmi-cloud",
+			listed: "arcee-ai/Trinity-Large",
+			high: "arcee-ai/trinity-large-thinking",
+			// GMI's shared-reference fallback.
+			reference: () => resolveModelReference("arcee-ai/Trinity-Large", getBundledModelReferenceIndex()),
+			discover: () =>
+				gmiCloudModelManagerOptions({
+					apiKey: "k",
+					fetch: async () => Response.json({ data: [{ id: "arcee-ai/Trinity-Large" }] }),
+				}).fetchDynamicModels?.(),
+		},
+		{
+			provider: "fireworks",
+			listed: "kimi-k2",
+			high: "kimi-k2-thinking",
+			// No models.dev row, so Fireworks falls back to the bundled references.
+			reference: () => createReferenceResolver(() => createBundledReferenceMap("fireworks"))("kimi-k2"),
+			discover: () =>
+				fireworksModelManagerOptions({
+					apiKey: "k",
+					fetch: async input =>
+						urlOf(input).includes("/v1/accounts/fireworks/models")
+							? Response.json({
+									models: [
+										{
+											name: "accounts/fireworks/models/kimi-k2",
+											displayName: "Kimi K2",
+											contextLength: 131072,
+											supportsTools: true,
+											supportsServerless: true,
+											state: "READY",
+										},
+									],
+								})
+							: Response.json({}),
+				}).fetchDynamicModels?.(),
+		},
+		{
+			provider: "litellm",
+			listed: "kimi-k2",
+			high: "kimi-k2-thinking",
+			// The management endpoint's row replaces the listed one; no models.dev row.
+			reference: () => createReferenceResolver(new Map())("kimi-k2"),
+			discover: () =>
+				litellmModelManagerOptions({
+					apiKey: "k",
+					baseUrl: "http://proxy:4000/v1",
+					fetch: async input => {
+						const url = urlOf(input);
+						if (url === "http://proxy:4000/v1/models") return Response.json({ data: [{ id: "kimi-k2" }] });
+						if (url === "http://proxy:4000/model_group/info") {
+							return Response.json({
+								data: [
+									{ model_group: "kimi-k2", mode: "chat", supports_vision: false, supports_reasoning: true },
+								],
+							});
+						}
+						return new Response("{}", { status: 404 });
+					},
+				}).fetchDynamicModels?.(),
+		},
+		{
+			provider: "ollama-cloud",
+			listed: "kimi-k2",
+			high: "kimi-k2-thinking",
+			// `/api/show` unavailable, so the reference supplies the capabilities.
+			reference: () => createReferenceResolver(() => createBundledReferenceMap("ollama-cloud"))("kimi-k2"),
+			discover: () =>
+				ollamaCloudModelManagerOptions({
+					apiKey: "k",
+					fetch: async input =>
+						urlOf(input).endsWith("/api/tags")
+							? Response.json({ models: [{ name: "kimi-k2", model: "kimi-k2" }] })
+							: new Response("{}", { status: 404 }),
+				}).fetchDynamicModels?.(),
+		},
+	])(
+		"$provider keeps the effort ladder of $listed but not another provider's routes",
+		async ({ provider, listed, high, reference, discover }) => {
+			const borrowed = reference();
+			expect({
+				foreign: borrowed !== undefined && borrowed.provider !== provider,
+				high: borrowed?.thinking?.effortRouting?.high,
+				efforts: borrowed?.thinking?.efforts,
+			}).toEqual({ foreign: true, high, efforts: FIVE_EFFORTS });
+			const rows: readonly ModelSpec[] = (await discover()) ?? [];
+			const row = rows.find(candidate => candidate.id === listed);
+			expect({
+				wire: row && (row.requestModelId ?? row.id),
+				routes: row?.thinking?.effortRouting,
+				reasoning: row?.reasoning,
+				efforts: row?.thinking?.efforts,
+			}).toEqual({ wire: listed, routes: undefined, reasoning: true, efforts: FIVE_EFFORTS });
+		},
+	);
 });
 
 describe("an authored seed row at a redirected endpoint is offered only when listed", () => {

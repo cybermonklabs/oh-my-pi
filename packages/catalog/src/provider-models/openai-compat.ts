@@ -29,7 +29,7 @@ import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
-import { resolveModelReference } from "../identity/reference";
+import { lentReferenceThinking, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModels } from "../models";
 import {
@@ -523,12 +523,13 @@ function mapWithBundledReference<TApi extends Api>(
 	// Another provider's row lends its metadata but not its wire ids: its alias
 	// target and routed effort ids (Cursor's `gpt-5.6-sol-none-fast`) name models
 	// on that provider's endpoint, not ones this endpoint listed.
-	const { kind: _inheritedKind, requestModelId, thinking, ...chatReference } = reference;
+	const { kind: _inheritedKind, requestModelId, thinking: _referenceThinking, ...chatReference } = reference;
 	const borrowed = reference.provider !== defaults.provider;
+	const thinking = lentReferenceThinking(reference, defaults.provider);
 	return {
 		...chatReference,
 		...(!borrowed && requestModelId !== undefined && { requestModelId }),
-		...(thinking && { thinking: borrowed ? withoutEffortRouting(thinking) : thinking }),
+		...(thinking && { thinking }),
 		id: defaults.id,
 		name,
 		api: defaults.api,
@@ -537,12 +538,6 @@ function mapWithBundledReference<TApi extends Api>(
 		contextWindow: toPositiveNumber(entry.context_length, reference.contextWindow),
 		maxTokens: toPositiveNumber(entry.max_completion_tokens, reference.maxTokens),
 	};
-}
-
-/** `thinking` without its routed effort ids. */
-function withoutEffortRouting(thinking: ThinkingConfig): ThinkingConfig {
-	const { effortRouting: _routing, ...unrouted } = thinking;
-	return unrouted;
 }
 
 /**
@@ -1214,7 +1209,8 @@ export interface GmiCloudModelManagerConfig {
  * ladder — are recovered from any bundled upstream entry via the canonical
  * reference index. Pricing is deliberately never borrowed across providers:
  * GMI's per-model tariff is unknown for these ids, so cost stays zeroed rather
- * than inheriting another provider's rate.
+ * than inheriting another provider's rate. Nor are that entry's routed effort
+ * ids: they name models on its own provider's endpoint, which GMI did not list.
  */
 function mapGmiCloudModel(
 	entry: OpenAICompatibleModelRecord,
@@ -1230,6 +1226,7 @@ function mapGmiCloudModel(
 	if (!canonical) {
 		return { ...defaults, name: toModelName(entry.name, defaults.name) };
 	}
+	const thinking = lentReferenceThinking(canonical, defaults.provider);
 	const contextWindow = canonical.contextWindow ?? defaults.contextWindow;
 	const maxTokens =
 		canonical.maxTokens != null && contextWindow != null
@@ -1240,7 +1237,7 @@ function mapGmiCloudModel(
 		name: toModelName(entry.name, canonical.name ?? defaults.name),
 		reasoning: canonical.reasoning,
 		input: canonical.input,
-		...(canonical.thinking && { thinking: canonical.thinking }),
+		...(thinking && { thinking }),
 		contextWindow,
 		maxTokens,
 	};
@@ -2565,6 +2562,8 @@ function mapFireworksControlPlaneModel(
 		baseUrl,
 		name,
 		cost: cost ?? base.cost,
+		// Another host's reference lends its effort ladder, not its routed effort ids.
+		...(base.thinking && { thinking: lentReferenceThinking(base, "fireworks") }),
 		// The control plane exposes capability flags but no reasoning bit. Every
 		// serverless chat LLM Fireworks ships reasons, and `buildModel` derives
 		// the Fireworks effort map from the id at build time — so default
@@ -6120,7 +6119,9 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 					? ["text"]
 					: (reference?.input ?? ["text"]),
 		reasoning: typeof supportsReasoning === "boolean" ? supportsReasoning : (reference?.reasoning ?? false),
-		thinking: reference?.thinking,
+		// The effort ladder, without another host's routed effort ids: rich rows
+		// replace the listed ones after the listing roster checked their wire ids.
+		thinking: lentReferenceThinking(reference, options.provider),
 		cost: getLiteLLMCost(entry) ?? reference?.cost ?? UNKNOWN_PROXY_COST,
 		...(supportsTools !== undefined ? { supportsTools } : {}),
 		compat: compat as ModelSpec<TApi>["compat"],
