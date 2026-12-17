@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
+import { seedModels } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { readModelCache, writeModelCache } from "./model-cache";
 import { type GeneratedProvider, getBundledModels } from "./models";
@@ -86,8 +87,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
-	 * Ids offered only when the endpoint lists them: the provider's authored seed rows at an
-	 * endpoint redirected away from its own (`listedOnlySeedIds`). After the static, cache and
+	 * Ids offered only when the endpoint lists them: authored seeds whose API is routed to
+	 * the redirected endpoint (`listedOnlySeedIds`). After the static, cache and
 	 * dynamic merge such a row stays only when this cycle's listing holds it or, with no
 	 * successful fetch, the cached snapshot does; the static catalog alone never keeps it.
 	 */
@@ -280,11 +281,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		restorableHeaderFallback,
 		options.restoreCachedHeaders,
 	);
-	const cacheProvesListings = !!cache?.staticFingerprint.endsWith(listingTag);
+	const incompatibleSeeds = incompatibleSeedIds(
+		options.providerId,
+		options.listedOnlyModelIds,
+		cache?.staticFingerprint,
+		listingTag,
+	);
 	const usableCachedModels = restoredCache.models.filter(
-		model =>
-			!restoredCache.unresolvedModelIds.has(model.id) &&
-			(cacheProvesListings || !options.listedOnlyModelIds?.has(model.id)),
+		model => !restoredCache.unresolvedModelIds.has(model.id) && !incompatibleSeeds?.has(model.id),
 	);
 	const cacheHasUnresolvedHeaders = restoredCache.unresolvedModelIds.size > 0;
 	const mergeAuthority: DynamicMergeAuthority = {
@@ -468,11 +472,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				options.restoreCachedHeaders,
 			);
-			const latestProvesListings = (latestCache ?? cache)?.staticFingerprint.endsWith(listingTag);
+			const latestIncompatibleSeeds = incompatibleSeedIds(
+				options.providerId,
+				options.listedOnlyModelIds,
+				(latestCache ?? cache)?.staticFingerprint,
+				listingTag,
+			);
 			const latestUsableCacheModels = latestRestoredCache.models.filter(
-				model =>
-					!latestRestoredCache.unresolvedModelIds.has(model.id) &&
-					(latestProvesListings || !options.listedOnlyModelIds?.has(model.id)),
+				model => !latestRestoredCache.unresolvedModelIds.has(model.id) && !latestIncompatibleSeeds?.has(model.id),
 			);
 			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
 				latestUsableCacheModels,
@@ -745,14 +752,25 @@ function withoutUnlistedModels<TApi extends Api>(
 	listedModels: readonly Model<TApi>[],
 	listedOnlyIds: ReadonlySet<string> | undefined,
 ): readonly Model<TApi>[] {
-	if (!listedOnlyIds || models.length === 0) return models;
+	if (!listedOnlyIds?.size || models.length === 0) return models;
 	const listedIds = new Set(listedModels.map(model => model.id));
 	return models.filter(model => !listedOnlyIds.has(model.id) || listedIds.has(model.id));
 }
 
 /** Older snapshots may contain these rows from the bundle rather than the listing. */
 export function listedModelCacheTag(ids: ReadonlySet<string> | undefined): string {
-	return ids?.size ? `:listed:${Bun.hash([...ids].join("\0")).toString(36)}` : "";
+	return ids ? `:listed:${Bun.hash([...ids].join("\0")).toString(36)}` : "";
+}
+
+/** After an API-scope change, neither a gateway row nor a vendor row proves the other endpoint lists its seed. */
+export function incompatibleSeedIds(
+	provider: string,
+	required: ReadonlySet<string> | undefined,
+	fingerprint: string | undefined,
+	tag: string,
+): ReadonlySet<string> | undefined {
+	if (!required || fingerprint === undefined || fingerprint.endsWith(tag)) return undefined;
+	return new Set([...required, ...seedModels(provider).map(seed => seed.id)]);
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;

@@ -193,3 +193,134 @@ describe("a redirected endpoint's resolved roster offers a seed only when the en
 		});
 	});
 });
+
+describe("an api-scoped endpoint override sends only the seeds of the APIs it names to the endpoint", () => {
+	type Scoped = (baseUrlApis: readonly Api[], fetch: FetchImpl) => ModelManagerOptions<Api>;
+	const scoped: Record<"commandcode" | "opencode-zen" | "openai", Scoped> = {
+		commandcode: (baseUrlApis, fetch) =>
+			commandCodeModelManagerOptions({ apiKey: "k", baseUrl: PROXY, baseUrlApis, fetch }),
+		"opencode-zen": (baseUrlApis, fetch) =>
+			opencodeZenModelManagerOptions({ apiKey: "k", baseUrl: PROXY, baseUrlApis, fetch }),
+		openai: (baseUrlApis, fetch) => openaiModelManagerOptions({ apiKey: "k", baseUrl: PROXY, baseUrlApis, fetch }),
+	};
+	/** Each judge at its vendor root, sent under its authored id. */
+	const vendorJudges = {
+		commandcode: { "typesafe/jev": ["typesafe/jev", "https://api.commandcode.ai/provider"] },
+		"opencode-zen": {
+			"jev-1.13": ["jev-1.13", "https://opencode.ai/zen"],
+			"jev-1.13-free": ["jev-1.13-free", "https://opencode.ai/zen"],
+		},
+		openai: { "gpt-6-luna-decisions": ["gpt-6-luna", "https://api.openai.com/v1"] },
+	} as const;
+
+	/** Each judge row `models` offers: the id it is sent under and its request root. */
+	function offeredJudges(models: readonly Model[]): Partial<Record<string, readonly [string, string]>> {
+		return Object.fromEntries(
+			models
+				.filter(model => model.kind === "judge")
+				.map(model => [model.id, [model.requestModelId ?? model.id, model.baseUrl] as const]),
+		);
+	}
+
+	test.each([
+		{ provider: "commandcode", listing: ["glm-5"] },
+		{ provider: "commandcode", listing: ["glm-5", "typesafe/jev"] },
+		{ provider: "opencode-zen", listing: ["glm-5"] },
+		{ provider: "opencode-zen", listing: ["glm-5", "jev-1.13", "opencode-zen/jev-1.13-free"] },
+		{ provider: "openai", listing: ["gpt-4o"] },
+		{ provider: "openai", listing: ["gpt-4o", "gpt-6-luna-decisions", "openai/gpt-6-luna"] },
+	] as const)(
+		"a completions-scoped proxy listing $listing leaves $provider's judges at the vendor, live and cached",
+		async ({ provider, listing }) => {
+			// The judges' APIs (Decisions, System One) stay at the vendor root, which serves them listed or
+			// not; a row the proxy lists under a judge's id neither hosts it nor renames its wire id.
+			await withCacheDb(async cacheDbPath => {
+				const endpoint = { down: false };
+				const options = {
+					...scoped[provider](["openai-completions"], listingFetch(listing, endpoint)),
+					cacheDbPath,
+				};
+				expect(options.listedOnlyModelIds?.size ?? 0).toBe(0);
+				const live = await resolveProviderModels(options, "online");
+				expect(live.source).toBe("provider");
+				expect(offeredJudges(live.models)).toEqual(vendorJudges[provider]);
+				endpoint.down = true;
+				for (const strategy of ["online", "offline"] as const) {
+					const cached = await resolveProviderModels(options, strategy);
+					expect({ strategy, judges: offeredJudges(cached.models) }).toEqual({
+						strategy,
+						judges: vendorJudges[provider],
+					});
+				}
+			});
+		},
+	);
+
+	test("a Responses-scoped proxy gates OpenAI's Responses seeds and leaves its Decisions judge at the vendor", async () => {
+		await withCacheDb(async cacheDbPath => {
+			const fetch = listingFetch(["gpt-4o", "daybreak-red-latest"]);
+			const options = { ...scoped.openai(["openai-responses"], fetch), cacheDbPath };
+			expect([...(options.listedOnlyModelIds ?? [])].sort()).toEqual([
+				"daybreak-blue-latest",
+				"daybreak-red-latest",
+				"gpt-5.6-cyber",
+			]);
+			const { models } = await resolveProviderModels(options, "online");
+			const responsesSeeds = models.filter(
+				model => model.id.startsWith("daybreak-") || model.id === "gpt-5.6-cyber",
+			);
+			expect(responsesSeeds.map(model => model.id)).toEqual(["daybreak-red-latest"]);
+			expect(offeredJudges(models)).toEqual(vendorJudges.openai);
+		});
+	});
+
+	test.each([
+		{ provider: "commandcode", api: "typesafe", listing: ["glm-5"], expected: {} },
+		{
+			provider: "commandcode",
+			api: "typesafe",
+			listing: ["glm-5", "commandcode/typesafe/jev"],
+			expected: { "typesafe/jev": "commandcode/typesafe/jev" },
+		},
+		{
+			provider: "opencode-zen",
+			api: "typesafe",
+			listing: ["glm-5", "opencode-zen/jev-1.13"],
+			expected: { "jev-1.13": "opencode-zen/jev-1.13" },
+		},
+		{ provider: "openai", api: "openai-decisions", listing: ["gpt-4o"], expected: {} },
+		{
+			provider: "openai",
+			api: "openai-decisions",
+			listing: ["gpt-4o", "openai/gpt-6-luna"],
+			expected: { "gpt-6-luna-decisions": "openai/gpt-6-luna" },
+		},
+	] as const)(
+		"a proxy scoped to $provider's judge API $api offers the judge only as listed: $listing",
+		async ({ provider, api, listing, expected }) => {
+			// Control: a scope naming the judge's API sends the judge to the proxy, which offers it only
+			// as listed, as with an unscoped URL. Its request root is the registry's to apply.
+			await withCacheDb(async cacheDbPath => {
+				const options = { ...scoped[provider]([api], listingFetch(listing)), cacheDbPath };
+				expect(options.listedOnlyModelIds?.size).toBeGreaterThan(0);
+				const { models } = await resolveProviderModels(options, "online");
+				const judges = models.filter(model => model.kind === "judge");
+				const wires: Partial<Record<string, string>> = Object.fromEntries(
+					judges.map(model => [model.id, model.requestModelId ?? model.id]),
+				);
+				expect(wires).toEqual(expected);
+
+				// The cache still names this gateway, but the new scope sends its judges
+				// back to the vendor. Never replay the old gateway's spelling or request root.
+				const narrowed = await resolveProviderModels(
+					{
+						...scoped[provider](["openai-completions"], listingFetch([])),
+						cacheDbPath,
+					},
+					"offline",
+				);
+				expect(offeredJudges(narrowed.models)).toEqual(vendorJudges[provider]);
+			});
+		},
+	);
+});

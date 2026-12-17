@@ -24,7 +24,7 @@ import {
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
 import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
-import { ListingRoster, listedOnlySeedIds, seedsServedAt } from "../discovery/own-prefix";
+import { ListingRoster, listedOnlySeedIds, seedsServedAt, vendorSeedIds } from "../discovery/own-prefix";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
@@ -1091,6 +1091,8 @@ const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 export interface OpenAIModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
+	/** The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 }
 
@@ -1106,36 +1108,38 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
 	const baseUrl = configuredBaseUrl(config?.baseUrl);
-	const listedOnlyModelIds = listedOnlySeedIds("openai", baseUrl);
+	const apis = config?.baseUrlApis;
+	const listedOnlyModelIds = listedOnlySeedIds("openai", baseUrl, apis);
 	if (!fetchDiscovered) return { ...options, listedOnlyModelIds };
+	// A seed a scoped override leaves at the vendor keeps its bundled row there: a proxy's
+	// same-id row would host it at the proxy or send it under the proxy's spelling.
+	const vendorSeeds = vendorSeedIds("openai", baseUrl, apis);
 	return {
 		...options,
 		listedOnlyModelIds,
 		fetchDynamicModels: async () => {
-			const discovered = await fetchDiscovered();
-			if (!discovered) return null;
+			const listed = await fetchDiscovered();
+			if (!listed) return null;
+			const discovered = vendorSeeds ? listed.filter(model => !vendorSeeds.has(model.id)) : listed;
 			const known = new Set(discovered.map(model => model.id));
-			// At the vendor, bundled seeds already come from the static catalog.
-			// A proxy must instead supply listing evidence, even for a bundled seed:
-			// its local selector need not appear when the actual request target does.
-			if (!listedOnlyModelIds) {
-				for (const model of getBundledModels("openai")) known.add(model.id);
+			// The static catalog already supplies each bundled seed served without a listing: every
+			// one at the vendor, and at a proxy the ones a scoped override leaves at the vendor. A
+			// seed whose requests go to a proxy needs listing evidence even when bundled: its local
+			// selector need not appear when the actual request target does.
+			for (const model of getBundledModels("openai")) {
+				if (!listedOnlyModelIds?.has(model.id)) known.add(model.id);
 			}
 			const seeds = seedsServedAt(
 				"openai",
-				baseUrl,
+				{ baseUrl, root: baseUrl, apis },
 				seedModels("openai").filter(seed => !known.has(seed.id)),
 				discovered,
 			);
 			if (!seeds.length) return discovered;
 			return [
 				...discovered,
-				...seeds.map(seed => ({
-					...seed,
-					// This is an authored runner, not a same-id row from a chat list.
-					kind: seed.kind ?? runnerApiKind(seed.api),
-					baseUrl: baseUrl ?? seed.baseUrl,
-				})),
+				// This is an authored runner, not a same-id row from a chat list.
+				...seeds.map(seed => ({ ...seed, kind: seed.kind ?? runnerApiKind(seed.api) })),
 			];
 		},
 	};
@@ -3320,6 +3324,8 @@ export function mistralModelManagerOptions(
 export interface OpenCodeModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
+	/** The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 }
 
@@ -3425,7 +3431,8 @@ function openCodeModelManagerOptions(
 		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey, baseUrl: discoveryBaseUrl }),
 		dynamicModelsAuthoritative: true,
 		// A proxy serves only the seeds it lists: a bundled seed row alone is not offered there.
-		listedOnlyModelIds: listedOnlySeedIds(providerId, discoveryBaseUrl),
+		// A seed a scoped override leaves at the vendor is served there, listed or not.
+		listedOnlyModelIds: listedOnlySeedIds(providerId, discoveryBaseUrl, config?.baseUrlApis),
 		// Per-id route pins and capability migrations are cache identity:
 		// without this, rows cached before a correction keep the stale route or
 		// thinking surface until TTL expiry (#8957, #9960, #10543).
@@ -3508,11 +3515,12 @@ function openCodeModelManagerOptions(
 					fetch: config?.fetch,
 				});
 				if (!discovered) return null;
-				// A proxy in front of the gateway serves only the seeds it lists.
+				// A proxy in front of the gateway serves only the seeds it lists; a seed a scoped
+				// override leaves at the vendor is served there as authored.
 				const seeds = seedsServedAt(
 					providerId,
-					discoveryBaseUrl,
-					seedModels(providerId).map(seed => ({ ...seed, baseUrl: basePath })),
+					{ baseUrl: discoveryBaseUrl, root: basePath, apis: config?.baseUrlApis },
+					seedModels(providerId),
 					discovered,
 				);
 				const seedIds = new Set(seeds.map(seed => seed.id));
@@ -7926,6 +7934,8 @@ export function modelsDevCatalogFallback(
 export interface CommandCodeModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
+	/** The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 }
 
@@ -7963,7 +7973,8 @@ export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerC
 		}),
 		dynamicModelsAuthoritative: true,
 		// A proxy serves only the seeds it lists: a bundled seed row alone is not offered there.
-		listedOnlyModelIds: listedOnlySeedIds("commandcode", baseUrl),
+		// A seed a scoped override leaves at the vendor is served there, listed or not.
+		listedOnlyModelIds: listedOnlySeedIds("commandcode", baseUrl, config?.baseUrlApis),
 		fetchDynamicModels: async () => {
 			const discovered = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
@@ -8007,11 +8018,12 @@ export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerC
 				fetch: config?.fetch,
 			});
 			if (!discovered) return null;
-			// A proxy in front of Command Code serves only the seeds it lists.
+			// A proxy in front of Command Code serves only the seeds it lists; a seed a scoped
+			// override leaves at the vendor is served there as authored.
 			const seeds = seedsServedAt(
 				"commandcode",
-				baseUrl,
-				seedModels("commandcode").map(seed => ({ ...seed, baseUrl: basePath })),
+				{ baseUrl, root: basePath, apis: config?.baseUrlApis },
+				seedModels("commandcode"),
 				discovered,
 			);
 			const seedIds = new Set(seeds.map(seed => seed.id));

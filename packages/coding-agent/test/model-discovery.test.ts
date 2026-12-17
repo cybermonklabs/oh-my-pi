@@ -1381,6 +1381,75 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test.each([
+		{ provider: "openai", listing: ["gpt-4o"] },
+		{ provider: "openai", listing: ["gpt-4o", "gpt-6-luna-decisions", "openai/gpt-6-luna"] },
+		{ provider: "opencode-zen", listing: ["glm-5"] },
+		{ provider: "opencode-zen", listing: ["glm-5", "jev-1.13", "opencode-zen/jev-1.13-free"] },
+		{ provider: "commandcode", listing: ["glm-5"] },
+		{ provider: "commandcode", listing: ["glm-5", "typesafe/jev"] },
+	])(
+		"a completions-scoped gateway listing $listing keeps $provider's judges at the vendor, cold, refreshed and restarted",
+		async ({ provider, listing }) => {
+			// `api: openai-completions` sends only completions to the gateway (docs/models.md). A Decisions
+			// or System One judge keeps its vendor root, which serves it listed or not: a row the gateway
+			// lists under the judge's id neither hosts it nor renames its wire id.
+			const vendorJudges: Record<string, readonly { id: string; wire: string; baseUrl: string }[]> = {
+				openai: [{ id: "gpt-6-luna-decisions", wire: "gpt-6-luna", baseUrl: "https://api.openai.com/v1" }],
+				"opencode-zen": [
+					{ id: "jev-1.13", wire: "jev-1.13", baseUrl: "https://opencode.ai/zen" },
+					{ id: "jev-1.13-free", wire: "jev-1.13-free", baseUrl: "https://opencode.ai/zen" },
+				],
+				commandcode: [{ id: "typesafe/jev", wire: "typesafe/jev", baseUrl: "https://api.commandcode.ai/provider" }],
+			};
+			const config = {
+				api: "openai-completions",
+				baseUrl: "https://gateway.example/v1",
+				["api" + "Key"]: "gateway-key",
+			};
+			writeRawModelsJson({ [provider]: config });
+			const fetch: FetchImpl = async input =>
+				new URL(String(input)).host === "gateway.example"
+					? Response.json({ data: listing.map(id => ({ id })) })
+					: Response.json({}, { status: 503 });
+			const offline: FetchImpl = async input => {
+				throw new Error(`Unexpected request: ${String(input)}`);
+			};
+			const offered = (
+				stage: string,
+				registry: ModelRegistry,
+			): { stage: string; judges: readonly { id: string; wire: string; baseUrl: string }[] } => ({
+				stage,
+				judges: registry
+					.getAvailable("judge")
+					.filter(model => model.provider === provider)
+					.map(model => ({ id: model.id, wire: model.requestModelId ?? model.id, baseUrl: model.baseUrl }))
+					.sort((left, right) => left.id.localeCompare(right.id)),
+			});
+			const judges = vendorJudges[provider]!;
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			expect(offered("cold", registry)).toEqual({ stage: "cold", judges });
+			await registry.refreshProvider(provider, "online");
+			expect(offered("refreshed", registry)).toEqual({ stage: "refreshed", judges });
+			const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+			expect(offered("restarted", restarted)).toEqual({ stage: "restarted", judges });
+			// The same URL with pi-native is provider-wide: a judge then needs a gateway listing.
+			writeRawModelsJson({ [provider]: { ...config, transport: "pi-native" } });
+			const wide = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			await wide.refreshProvider(provider, "online");
+			const wideJudges = offered("pi-native", wide).judges;
+			expect(wideJudges.length).toBe(listing.length === 1 ? 0 : judges.length);
+			for (const judge of wideJudges) expect(judge.baseUrl).toBe(config.baseUrl);
+
+			// Return to the narrower scope without refreshing. Its cache must not restore
+			// a gateway root or a gateway spelling for the vendor's judge.
+			writeRawModelsJson({ [provider]: config });
+			const narrowed = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+			expect(offered("scope changed", narrowed)).toEqual({ stage: "scope changed", judges });
+		},
+	);
+
 	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
 		// lm-studio is not a generated provider, so the redirect filter must skip
 		// it (the isGeneratedProvider gate). Removing the gate filters its roster

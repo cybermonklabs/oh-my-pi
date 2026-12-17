@@ -38,10 +38,32 @@ const listedSeedProviders: Record<string, true> = {
 };
 const seedIdSets = new Map<string, ReadonlySet<string>>();
 
-/** Seed rows that only the endpoint (not the bundle or the shared catalog) may offer. */
-export function listedOnlySeedIds(provider: string, baseUrl: string | undefined): ReadonlySet<string> | undefined {
-	if (listedSeedProviders[provider] !== true) return undefined;
-	if (baseUrl === undefined || isProviderCatalogEndpointUrl(provider, baseUrl)) return undefined;
+/** Whether `baseUrl` is an endpoint redirected away from the provider's own. */
+function isRedirected(provider: string, baseUrl: string | undefined): baseUrl is string {
+	return baseUrl !== undefined && !isProviderCatalogEndpointUrl(provider, baseUrl);
+}
+
+function seedIds(provider: string, keep: (seed: ModelSpec<Api>) => boolean): ReadonlySet<string> {
+	const ids = new Set<string>();
+	for (const seed of seedModels(provider)) if (keep(seed)) ids.add(seed.id);
+	return ids;
+}
+
+/**
+ * Seed rows that only the endpoint (not the bundle or the shared catalog) may offer: at an
+ * endpoint redirected away from the provider's own, each seed whose requests go there. An
+ * override scoped to `apis` (a models.yml provider `api`) sends only those APIs there; a seed of
+ * another API keeps its authored vendor root, which serves it listed or not.
+ */
+export function listedOnlySeedIds(
+	provider: string,
+	baseUrl: string | undefined,
+	apis?: readonly Api[],
+): ReadonlySet<string> | undefined {
+	if (listedSeedProviders[provider] !== true || !isRedirected(provider, baseUrl)) return undefined;
+	// Even an empty subset is a cache scope: a previous scope may have sent these
+	// seeds to the gateway, whereas the current one sends all of them to the vendor.
+	if (apis !== undefined && seedModels(provider).length) return seedIds(provider, seed => apis.includes(seed.api));
 	let ids = seedIdSets.get(provider);
 	if (ids === undefined) {
 		ids = new Set(seedModels(provider).map(seed => seed.id));
@@ -51,25 +73,60 @@ export function listedOnlySeedIds(provider: string, baseUrl: string | undefined)
 }
 
 /**
- * The authored seed rows a provider's discovery appends after its listing, as served
- * at `baseUrl`. At the provider's own endpoint every seed is served, listed or not. An
- * endpoint redirected away from it (a proxy) serves a seed only when its wire id (its
- * own id, or an alias's target) is a row discovered from that endpoint's listing, and
- * the seed is sent as that row is: under the provider's prefix when listed that way.
+ * The seeds an override scoped to `apis` leaves at their authored vendor root while discovery
+ * reads `baseUrl`, an endpoint redirected away from the provider's own. The vendor serves them as
+ * authored, so a row that endpoint lists under one of their ids neither hosts one nor renames its
+ * wire id.
+ */
+export function vendorSeedIds(
+	provider: string,
+	baseUrl: string | undefined,
+	apis: readonly Api[] | undefined,
+): ReadonlySet<string> | undefined {
+	if (apis === undefined || listedSeedProviders[provider] !== true || !isRedirected(provider, baseUrl)) {
+		return undefined;
+	}
+	const ids = seedIds(provider, seed => !apis.includes(seed.api));
+	return ids.size ? ids : undefined;
+}
+
+/** Where a provider's discovery reads its listing, and where its requests go. */
+export interface SeedEndpoint {
+	/** The endpoint discovery reads; undefined or the provider's own when it is not redirected. */
+	baseUrl: string | undefined;
+	/** The request root of a seed whose requests go to the endpoint; undefined keeps its authored root. */
+	root: string | undefined;
+	/** The APIs an override scoped to them sends to the endpoint; undefined sends every API. */
+	apis: readonly Api[] | undefined;
+}
+
+/**
+ * The authored seed rows a provider's discovery appends after its listing, as served at
+ * `endpoint`. A seed of an API the endpoint's override does not send there keeps its authored
+ * vendor root and is served as authored. Every other seed moves to the endpoint's root. At the
+ * provider's own endpoint it is served, listed or not. An endpoint redirected away from it (a
+ * proxy) serves it only when its wire id (its own id, or an alias's target) is a row discovered
+ * from that endpoint's listing, and the seed is sent as that row is: under the provider's prefix
+ * when listed that way.
  */
 export function seedsServedAt<TApi extends Api>(
 	provider: string,
-	baseUrl: string | undefined,
+	endpoint: SeedEndpoint,
 	seeds: readonly ModelSpec<TApi>[],
 	discovered: readonly ModelSpec<TApi>[],
 ): ModelSpec<TApi>[] {
-	if (baseUrl === undefined || isProviderCatalogEndpointUrl(provider, baseUrl)) return [...seeds];
-	const wireIds = new Map(discovered.map(row => [row.id, row.requestModelId ?? row.id]));
+	const { root, apis } = endpoint;
+	const wireIds = isRedirected(provider, endpoint.baseUrl)
+		? new Map(discovered.map(row => [row.id, row.requestModelId ?? row.id]))
+		: undefined;
 	return seeds.flatMap(seed => {
+		if (apis !== undefined && !apis.includes(seed.api)) return [seed];
+		const rooted = root === undefined ? seed : { ...seed, baseUrl: root };
+		if (!wireIds) return [rooted];
 		const target = seed.requestModelId ?? seed.id;
 		const wireId = wireIds.get(target);
 		if (wireId === undefined) return [];
-		return [wireId === target ? seed : { ...seed, requestModelId: wireId }];
+		return [wireId === target ? rooted : { ...rooted, requestModelId: wireId }];
 	});
 }
 

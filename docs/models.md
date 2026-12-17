@@ -460,6 +460,9 @@ effort variant or an alias's target goes out as the endpoint lists it; an effort
 endpoint does not list is not offered, and an alias whose target it does not list is not offered.
 A proxy can serve an authored seed such as the Decisions judge by listing its request target
 (`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
+If the URL override applies only to a particular API, only seeds using that API need a proxy
+listing. A judge that still calls the vendor keeps its vendor URL and target, regardless of
+the proxy's listing. A provider-wide `pi-native` override still redirects all APIs.
 
 If discovery removes all routed efforts, the base model offers no reasoning by default. A
 `modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this

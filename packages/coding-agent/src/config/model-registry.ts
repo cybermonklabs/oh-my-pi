@@ -32,6 +32,7 @@ import { getModelCacheWriteStats, readModelCache, retainModelCacheConnection } f
 import {
 	createModelManager,
 	fingerprintStaticModels,
+	incompatibleSeedIds,
 	listedModelCacheTag,
 	type ModelManagerOptions,
 	type ModelRefreshStrategy,
@@ -1575,6 +1576,7 @@ export class ModelRegistry {
 			const listedOnly = listedOnlySeedIds(
 				provider,
 				this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? providerOverride?.baseUrl,
+				this.#endpointApis(provider, providerOverride),
 			);
 			if (listedOnly) models = models.filter(model => !listedOnly.has(model.id));
 
@@ -1661,6 +1663,16 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * The APIs whose requests `provider`'s configured URL moves, as `resolveProviderBaseUrl`
+	 * applies it; undefined when it moves every API. A runtime registration's URL and the
+	 * `pi-native` transport move every API; a models.yml `api` scope moves only its own.
+	 */
+	#endpointApis(provider: string, override: ProviderOverride | undefined): readonly Api[] | undefined {
+		if (this.#runtimeProviderOverrides.get(provider)?.baseUrl !== undefined) return undefined;
+		return override?.transport === "pi-native" ? undefined : override?.baseUrlApis;
+	}
+
+	/**
 	 * Credential-less cache namespace. Wrong for credential-scoped providers
 	 * (`isCredentialScopedModelCacheProvider`), whose discovery writes hash the
 	 * credential in; those load only through their model manager.
@@ -1723,9 +1735,13 @@ export class ModelRegistry {
 				omittedHeaderIds.size > 0 || sharedCatalogProvider
 					? (getBundledModels(providerId as Parameters<typeof getBundledModels>[0]) as Model<Api>[])
 					: undefined;
-			const listedOnly = listedOnlySeedIds(providerId, this.#descriptorBaseUrl(providerId));
+			const listedOnly = listedOnlySeedIds(
+				providerId,
+				this.#descriptorBaseUrl(providerId),
+				this.#endpointApis(providerId, this.#providerOverrides.get(providerId)),
+			);
 			const listingTag = listedModelCacheTag(listedOnly);
-			const legacySeedIds = cache.staticFingerprint.endsWith(listingTag) ? undefined : listedOnly;
+			const incompatibleSeeds = incompatibleSeedIds(providerId, listedOnly, cache.staticFingerprint, listingTag);
 			// Every shared-catalog manager layers the catalog additively
 			// (`#collectBuiltInModelManagerOptions`), authoritative or not.
 			const bundledFingerprint = bundledModels
@@ -1749,7 +1765,7 @@ export class ModelRegistry {
 				: undefined;
 			const models: Model<Api>[] = [];
 			for (const cachedModel of cache.models) {
-				if (legacySeedIds?.has(cachedModel.id)) continue;
+				if (incompatibleSeeds?.has(cachedModel.id)) continue;
 				// Shared catalog rows can be projected under another provider id.
 				// That changes policy inputs, so only this projection is rebuilt;
 				// same-provider materialized cache rows stay on the zero-build path.
@@ -2871,6 +2887,10 @@ export class ModelRegistry {
 				const discoveryConfig = {
 					apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 					baseUrl: providerBaseUrl,
+					baseUrlApis: this.#endpointApis(
+						descriptor.providerId,
+						this.#providerOverrides.get(descriptor.providerId),
+					),
 					fetch: this.#fetch,
 					region: identity?.region,
 					inferenceRegion: identity?.inferenceRegion,
