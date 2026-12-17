@@ -872,7 +872,8 @@ function printableModelId(
 	model: Model<Api>,
 	registry: HeldModelRegistry,
 ): { id: string | undefined; idHidden?: "suffix" | "id" } {
-	const held = registry.getAll().filter(candidate => candidate.provider === model.provider);
+	// Every kind: a held judge or image model is as printable as a chat model (`getAll()` alone is chat-only).
+	const held = registry.getAll("all").filter(candidate => candidate.provider === model.provider);
 	if (held.some(candidate => candidate.id === model.id)) return { id: model.id };
 	if (model.provider.toLowerCase() === AMAZON_BEDROCK_PROVIDER && BEDROCK_INFERENCE_PROFILE_ARN.test(model.id)) {
 		return { id: model.id };

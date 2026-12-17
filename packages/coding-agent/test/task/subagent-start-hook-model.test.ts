@@ -370,6 +370,23 @@ it("does not name a chain key the requested model does not already name", async 
 	expectNoCanary(result.error);
 }, 30_000);
 
+// A model key is quoted only as spelled in the request: a thinking suffix only the key holds is configuration text.
+for (const [label, requested, key] of [
+	["a thinking level the request does not hold", UNRESOLVED, `${UNRESOLVED}:auto`],
+	["a suffix other than the requested one", `${UNRESOLVED}:high`, `${UNRESOLVED}:hi`],
+] as const) {
+	it(`does not name a chain key with ${label}`, async () => {
+		const flat = flatOpenaiId();
+		const { result } = await runKeyedOpenai({
+			modelOverride: [requested],
+			settings: { "retry.fallbackChains": { [key]: [flat] } },
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.error).toContain(`(fallback chain entry "${flat}" of a chain whose key is not shown matched `);
+		expect(result.error).not.toContain(`"${key}"`);
+	}, 30_000);
+}
+
 // The refusal of a spawn whose absent model's own chain names nothing prints that chain's key by the same rule.
 for (const [label, chain] of [
 	["an empty chain", []],

@@ -968,9 +968,10 @@ async function chooseColdReviveModel(args: {
 		return { kind: "model", model, thinkingLevel };
 	}
 	if (args.held) {
-		// Named without its route, which configuration gave it: the model the registry holds for the identity
-		// (a disabled provider's), else the identity alone.
-		const named = describeModelIdentity(identity, resolveSpawnModelIdentity(identity, modelRegistry), modelRegistry);
+		// Named without its route, which configuration gave it: the model of any kind the registry holds for the
+		// identity (a disabled provider's), else the identity alone.
+		const held = resolveSpawnModelIdentity(identity, { getAll: () => modelRegistry.getAll("all") });
+		const named = describeModelIdentity(identity, held, modelRegistry);
 		throw new Error(
 			`Cannot revive subagent "${id}": its named model ${named} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
 		);
@@ -1042,7 +1043,7 @@ async function choosePerCallModel(args: {
 	// Named without its route, as the held named model's refusal names its model.
 	const named = describeModelIdentity(
 		identity,
-		saved ?? resolveSpawnModelIdentity(identity, modelRegistry),
+		saved ?? resolveSpawnModelIdentity(identity, { getAll: () => modelRegistry.getAll("all") }),
 		modelRegistry,
 	);
 	throw new PerCallModelError(

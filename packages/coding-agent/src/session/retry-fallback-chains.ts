@@ -837,23 +837,25 @@ export type FallbackChainProvenance =
 	| { kind: "role"; role: string; selector: string };
 
 /**
- * A chain key or role name a message may print, else undefined: `default` and the built-in roles, or a key whose text
- * the requested patterns (which the message prints already) hold: a role they name (`@role` or `role`), a model key
- * equal to one of them but for a thinking suffix, a wildcard key whose prefix one of them starts with. Any other role
- * name is configuration text: a role found through its assigned model can have any name.
+ * A chain key or role name a message may print, else undefined: `default` and the built-in roles, or a key spelled
+ * exactly as text the requested patterns (which the message prints already) hold: a requested pattern, or its part
+ * before a thinking suffix; for a role, that text with or without its `@`. A wildcard key prints where a requested
+ * pattern starts with its prefix. A key whose spelling differs from that text in any way, a thinking suffix only the
+ * key holds included, is configuration text, and so is any other role name: a role found through its assigned model
+ * can have any name.
  */
 export function quotableChainKey(key: string, requested: readonly string[]): string | undefined {
 	if (key === "default" || MODEL_ROLE_IDS.some(role => role === key)) return key;
 	const patterns = requested.flatMap(pattern => pattern.split(",").map(selector => selector.trim()));
-	const bases = patterns.map(pattern => splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base);
 	if (isRetryFallbackWildcardKey(key)) {
 		const prefix = key.slice(0, -1);
 		return patterns.some(pattern => pattern.startsWith(prefix)) ? key : undefined;
 	}
-	if (isRetryFallbackModelKey(key)) {
-		return bases.includes(splitThinkingSuffix(key, -1, MAX_THINKING_SUFFIX_OPTIONS).base) ? key : undefined;
-	}
-	return bases.some(base => base === key || base === `@${key}`) ? key : undefined;
+	const spelled = new Set(
+		patterns.flatMap(pattern => [pattern, splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base]),
+	);
+	if (isRetryFallbackModelKey(key)) return spelled.has(key) ? key : undefined;
+	return spelled.has(key) || spelled.has(`@${key}`) ? key : undefined;
 }
 
 /**

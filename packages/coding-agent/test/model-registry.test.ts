@@ -20,7 +20,11 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
 import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-patch";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	describeModelIdentity,
+	formatModelStringWithRouting,
+	resolveRoleChain,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -261,6 +265,17 @@ describe("ModelRegistry", () => {
 			expect(registry.find("local", "falcon-h1-90m")).toMatchObject({ kind: "tiny" });
 			expect(registry.find("web", "duckduckgo")).toMatchObject({ kind: "search" });
 			expect(registry.find("typesafe", "jev-latest")).toMatchObject({ kind: "judge" });
+		});
+
+		test("an error names a held model of any kind by its id, an @ id in full", () => {
+			// A judge model is held but not chat: a printer that asks only for chat models would hide its id.
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const judge = registry.find("cloudflare-workers-ai", "@cf/cloudflare/clef");
+			if (!judge) throw new Error("Expected the bundled cloudflare-workers-ai/@cf/cloudflare/clef model");
+			expect(modelKind(judge)).toBe("judge");
+			expect(describeModelIdentity(formatModelStringWithRouting(judge), judge, registry)).toBe(
+				"cloudflare-workers-ai/@cf/cloudflare/clef",
+			);
 		});
 
 		test("all and kind pools expose keyless runners and authenticated TypeSafe models", () => {
