@@ -4824,7 +4824,7 @@ fn settle_builtin(
 			});
 			if !w.any && !w.all {
 				let targets = e.wait_for.clone();
-				super::trap_waits(vp, &targets, k.engine.config().platform);
+				super::trap_waits(vp, &targets);
 			}
 			e.stage = Stage::Await;
 			None

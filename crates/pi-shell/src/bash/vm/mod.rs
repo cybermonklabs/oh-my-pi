@@ -4642,9 +4642,9 @@ pub fn trap_waited(p: &mut Vproc) {
 /// trap the runs of the children such a wait reaps are dropped. For a job
 /// still running it reaps every child that has ended ([`trap_waited`]);
 /// for one that ended unreaped, one zombie per `waitpid(-1)` until it has
-/// that job, in the kernel's order ([`reap_through`]); for one that ended
-/// before the trap, none, and the runs stay owed.
-pub fn trap_waits(p: &mut Vproc, targets: &[Vpid], platform: crate::bash::Platform) {
+/// that job, the older first ([`reap_through`]); for one that ended before
+/// the trap, none, and the runs stay owed.
+pub fn trap_waits(p: &mut Vproc, targets: &[Vpid]) {
 	for &v in targets {
 		if p
 			.jobs
@@ -4653,7 +4653,7 @@ pub fn trap_waits(p: &mut Vproc, targets: &[Vpid], platform: crate::bash::Platfo
 		{
 			trap_waited(p);
 		} else if p.rare().chld_unreaped.contains(&v) {
-			reap_through(p, v, platform);
+			reap_through(p, v);
 		}
 	}
 }
@@ -4662,19 +4662,19 @@ pub fn trap_waits(p: &mut Vproc, targets: &[Vpid], platform: crate::bash::Platfo
 /// ended unreaped, takes one zombie per `waitpid(-1)` until it has `v`.
 /// Linux returns the oldest child first (`copy_process` adds a child at the
 /// tail of the parent's list, `do_wait` walks it from the head), so the
-/// wait takes the children forked before `v`; XNU returns the newest first
-/// (`pinsertchild` adds it at the head of `p_children`, `wait4` walks it
-/// from there), so the children forked after it. Vpids count up as the
-/// shell forks, so they give that order. The runs of the children taken are
+/// wait takes the children forked before `v`. Vpids count up as the shell
+/// forks, so they give that order. On macOS bash 5.3.20 takes them in
+/// either order (200 runs each of a wait for the older and for the newer of
+/// two zombies: each output in both, platform checks run 50075179555), so
+/// the one order serves there too. The runs of the children taken are
 /// dropped; the others stay owed ([`owe_chld`]).
-fn reap_through(p: &mut Vproc, v: Vpid, platform: crate::bash::Platform) {
+fn reap_through(p: &mut Vproc, v: Vpid) {
 	let Some(t) = p.chld_trap() else {
 		return;
 	};
-	let newest_first = platform == crate::bash::Platform::MacOs;
 	let unreaped = &mut p.rare_mut().chld_unreaped;
 	let before = unreaped.len();
-	unreaped.retain(|&u| if newest_first { u < v } else { u > v });
+	unreaped.retain(|&u| u > v);
 	let taken = u16::try_from(before - unreaped.len()).unwrap_or(u16::MAX);
 	if let FrameKind::Script { what: ScriptKind::Trap { frozen: true, chld_deferred, .. }, .. } =
 		&mut p.frames[t].kind
@@ -5521,14 +5521,15 @@ mod chld_trap_substitution {
 	}
 
 	/// In that trap, a `wait` for one of the jobs that ended while it ran
-	/// takes the zombies in the kernel's order up to that job (Linux the
-	/// oldest first, XNU the newest first, [`reap_through`]): the runs of
-	/// the others stay owed. `$b` is forked before `$c`. bash 5.3.20 on
-	/// Linux: `chld chld end` for `wait $b`, `chld end` for `wait $c`
+	/// takes the zombies oldest first up to that job ([`reap_through`]): the
+	/// runs of the others stay owed. `$b` is forked before `$c`. bash 5.3.20
+	/// on Linux: `chld chld end` for `wait $b`, `chld end` for `wait $c`
 	/// (`process_signals`'
-	/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`).
+	/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`). On
+	/// macOS bash gives either output in either row (200 runs each, platform
+	/// checks run 50075179555), so obash keeps the one order there too.
 	#[test]
-	fn a_wait_for_a_job_left_unreaped_takes_the_zombies_in_the_kernels_order() {
+	fn a_wait_for_a_job_left_unreaped_takes_the_older_zombies_first() {
 		use crate::bash::Platform::{Linux, MacOs};
 		let run = |platform, job: &str| {
 			let cfg = crate::bash::EngineConfig { platform, ..crate::bash::EngineConfig::default() };
@@ -5544,8 +5545,8 @@ mod chld_trap_substitution {
 		};
 		assert_eq!(run(Linux, "b"), "chld\nchld\nend\n");
 		assert_eq!(run(Linux, "c"), "chld\nend\n");
-		assert_eq!(run(MacOs, "b"), "chld\nend\n");
-		assert_eq!(run(MacOs, "c"), "chld\nchld\nend\n");
+		assert_eq!(run(MacOs, "b"), "chld\nchld\nend\n");
+		assert_eq!(run(MacOs, "c"), "chld\nend\n");
 	}
 }
 

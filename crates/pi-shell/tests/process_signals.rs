@@ -2872,10 +2872,12 @@ fn bash_runs_the_chld_trap_for_a_command_that_fails_to_run() {
 /// `wait` for a job still running or left unreaped, a `$( )`), whose runs
 /// the check after it drops (`run_pending_traps` finds the trap's slot busy
 /// and warns `bad value in trap_list[N]`, N the platform's `SIGCHLD`), or
-/// `wait` once the trap is over, which runs the trap for it. That wait takes
-/// the zombies in the kernel's order, oldest first on Linux and newest first
-/// on macOS: a trap's own child that has ended when bash waits goes first
-/// there, alone (the `$( )` row; the other rows' own child still runs). The
+/// `wait` once the trap is over, which runs the trap for it. A `$( )`'s wait
+/// takes the zombies in the kernel's order, oldest first on Linux and newest
+/// first on macOS: a trap's own child that has ended when bash waits goes
+/// first there, alone (the `$( )` row; the other rows' own child still
+/// runs). A `wait "$b"` among two zombies takes them oldest first on Linux;
+/// on macOS bash takes either first (the Linux-only rows). The
 /// trap the check between commands starts (`run_pending_traps`,
 /// `SIG_INPROGRESS`) keeps every run owed while it runs, its own children's
 /// too, for the next check a caught signal starts once it is over (the next
@@ -2890,8 +2892,8 @@ fn bash_runs_the_chld_trap_for_a_command_that_fails_to_run() {
 /// The rows are the shapes the round-2 and round-3 reviews of
 /// `fix/sami-checks-macos` probed. Each is gated, not timed
 /// ([`trap_running_run`]); its golden was measured so on Linux, and the
-/// `$( )` row's also on macOS, and each is compared live with a bash 5.3 or
-/// later ([`real_bash_golden`]) and a zsh 5.9.
+/// `$( )` and late-job rows' also on macOS, and each is compared live with
+/// a bash 5.3 or later ([`real_bash_golden`]) and a zsh 5.9.
 #[test]
 fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 	let lines = |words: &str| format!("{}\n", words.replace(' ', "\n"));
@@ -2913,7 +2915,7 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 	let fn_writes = |tail: &str| format!("TRAPCHLD() {{ {zt}; print chld{tail}; }}; ");
 	let three = lines("chld chld chld end");
 	let one = lines("chld end");
-	let rows: Vec<(&'static str, String, String)> = vec![
+	let mut rows: Vec<(&'static str, String, String)> = vec![
 		// The trap a `wait` started, waiting in builtins: each child counts.
 		("bash", format!("{}{jobs}", trap(&format!("{bt}; echo chld"))), three.clone()),
 		("bash", format!("{}{pipe}", trap(&format!("{bt}; echo chld"))), three.clone()),
@@ -2992,39 +2994,20 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 			),
 			lines("chld chld end"),
 		),
-		// A `wait` for one of the jobs that ended while the trap ran: bash's
-		// `wait_for` takes one zombie per `waitpid(-1)` until it has that job,
-		// in the kernel's order (Linux the oldest first, so `B` alone, then
-		// `B` and `C`; XNU the newest first, so `C` and `B`, then `C` alone);
-		// the runs of the jobs it reaped are dropped, the others stay owed.
-		// bash 5.3.20 on Linux: `chld chld end`, `chld end`, 3 of 3 runs each.
+		// A `wait` for a job that ended while the trap ran reaps it, and its
+		// run is dropped; a job that ends after (`{L}`) keeps its run. The
+		// only zombie there is `B`, so the kernel's order does not matter:
+		// bash 5.3.20 on macOS printed `chld chld end` in 200 of 200 runs,
+		// obash in 40 of 40 (platform checks run 50075179555).
 		(
 			"bash",
 			format!(
-				"{}{{B}} & b=$!; {{C}} & {{A}} & wait; echo end",
+				"{}{{B}} & b=$!; {{L}} & {{A}} & wait; echo end",
 				trap(&format!(
 					r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; wait "$b"; }}; echo chld"#
 				))
 			),
-			if cfg!(target_os = "macos") {
-				one.clone()
-			} else {
-				lines("chld chld end")
-			},
-		),
-		(
-			"bash",
-			format!(
-				"{}{{B}} & {{C}} & c=$!; {{A}} & wait; echo end",
-				trap(&format!(
-					r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; wait "$c"; }}; echo chld"#
-				))
-			),
-			if cfg!(target_os = "macos") {
-				lines("chld chld end")
-			} else {
-				one.clone()
-			},
+			lines("chld chld end"),
 		),
 		// Between commands: kept until the next child is reaped, or for ever.
 		(
@@ -3076,8 +3059,33 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 			lines("chld more end"),
 		),
 		("zsh", format!("{}{jobs}", fn_writes("; :")), one.clone()),
-		("zsh", format!("{}{busy}", trap(&format!("{zt}; print chld; :"))), one),
+		("zsh", format!("{}{busy}", trap(&format!("{zt}; print chld; :"))), one.clone()),
 	];
+	// A `wait` for one of two jobs that ended while the trap ran: bash's
+	// `wait_for` takes one zombie per `waitpid(-1)` until it has that job,
+	// on Linux the oldest first (so `B` alone, then `B` and `C`); the runs
+	// of the jobs it reaped are dropped, the others stay owed. bash 5.3.20
+	// on Linux: `chld chld end`, `chld end`, 3 of 3 runs each. On macOS bash
+	// gives either output in either row, also once each child is a zombie
+	// ([`pty_support::ExitWatch`]): `chld end` 132 and `chld chld end` 68
+	// times in 200 runs of `wait "$b"`, 91 and 109 of `wait "$c"` (platform
+	// checks run 50075179555), so they run on Linux alone.
+	if cfg!(target_os = "linux") {
+		for (job, set, want) in
+			[("b", "{B} & b=$!; {C} &", lines("chld chld end")), ("c", "{B} & {C} & c=$!;", one)]
+		{
+			rows.push((
+				"bash",
+				format!(
+					"{}{set} {{A}} & wait; echo end",
+					trap(&format!(
+						r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; wait "${job}"; }}; echo chld"#
+					))
+				),
+				want,
+			));
+		}
+	}
 	let bash = real_bash_golden();
 	let zsh = zsh_oracle::version_is_5_9().then(zsh_oracle::path);
 	let obash = OsStr::new(env!("CARGO_BIN_EXE_obash"));
