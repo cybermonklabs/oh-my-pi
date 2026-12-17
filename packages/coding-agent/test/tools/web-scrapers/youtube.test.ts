@@ -8,6 +8,19 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 const SKIP = !Bun.env.WEB_FETCH_INTEGRATION;
 
 describe.skipIf(SKIP)("handleYouTube", () => {
+	let settingsState: SettingsTestState;
+
+	// handleYouTube reads the fetch provider from the global settings, which no
+	// preload initializes; the defaults pick Parallel extract or yt-dlp.
+	beforeEach(async () => {
+		settingsState = beginSettingsTest();
+		await Settings.init({ inMemory: true });
+	});
+
+	afterEach(() => {
+		restoreSettingsTestState(settingsState);
+	});
+
 	it("returns null for non-YouTube URLs", async () => {
 		const result = await handleYouTube("https://example.com", 10);
 		expect(result).toBeNull();
@@ -334,5 +347,15 @@ describe("handleYouTube yt-dlp captions", () => {
 		expect(result?.notes).toContain("No subtitles/captions available");
 		// No caption maps parsed, so the automatic-caption fallback never spawns.
 		expect(calls).toHaveLength(1);
+	});
+
+	it("names the canonical video URL when yt-dlp cannot be installed", async () => {
+		vi.spyOn(toolsManager, "ensureTool").mockResolvedValue(undefined);
+
+		const result = await handleYouTube("https://youtu.be/dQw4w9WgXcQ?si=share", 30);
+
+		expect(result?.method).toBe("youtube-no-ytdlp");
+		expect(result?.url).toBe("https://youtu.be/dQw4w9WgXcQ?si=share");
+		expect(result?.finalUrl).toBe(VIDEO_URL);
 	});
 });

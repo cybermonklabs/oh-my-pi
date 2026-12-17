@@ -152,7 +152,7 @@ export const handleYouTube: SpecialHandler = async (
 	if (!ytdlp) {
 		return {
 			url,
-			finalUrl: url,
+			finalUrl: videoUrl,
 			contentType: "text/plain",
 			method: "youtube-no-ytdlp",
 			content: "YouTube video detected but yt-dlp could not be installed.",
