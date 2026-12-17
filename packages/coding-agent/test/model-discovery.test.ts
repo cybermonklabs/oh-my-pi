@@ -1256,6 +1256,45 @@ describe("ModelRegistry runtime discovery", () => {
 		]);
 	});
 
+	test.each([
+		{
+			provider: "commandcode",
+			listUrl: "https://api.commandcode.ai/provider/v1/models",
+			listed: "glm-5",
+			judge: "typesafe/jev",
+			root: "https://api.commandcode.ai/provider",
+		},
+		{
+			provider: "openai",
+			listUrl: "https://api.openai.com/v1/models",
+			listed: "gpt-4o",
+			judge: "gpt-6-luna-decisions",
+			root: "https://api.openai.com/v1",
+		},
+	])(
+		"a blank $provider URL uses its vendor listing and cached judge",
+		async ({ provider, listUrl, listed, judge, root }) => {
+			writeRawModelsJson({ [provider]: { baseUrl: "   ", ["api" + "Key"]: "fixture-key" } });
+			const urls: string[] = [];
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = String(input);
+					if (url.startsWith("https://catalog.stencil.so/")) return Response.json({}, { status: 503 });
+					urls.push(url);
+					return Response.json({ data: [{ id: listed }] });
+				},
+			});
+			await registry.refreshProvider(provider, "online");
+			expect(urls).toEqual([listUrl]);
+			expect(
+				readModelCache(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.models.some(m => m.id === judge),
+			).toBe(true);
+			for (const view of [registry, new ModelRegistry(authStorage, modelsJsonPath)]) {
+				expect(view.find(provider, judge)?.baseUrl).toBe(root);
+			}
+		},
+	);
+
 	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
 		// lm-studio is not a generated provider, so the redirect filter must skip
 		// it (the isGeneratedProvider gate). Removing the gate filters its roster

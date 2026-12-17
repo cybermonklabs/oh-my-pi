@@ -38,6 +38,7 @@ import {
 } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import {
+	configuredBaseUrl,
 	googleAntigravityModelManagerOptions,
 	googleGeminiCliModelManagerOptions,
 	isCredentialScopedModelCacheProvider,
@@ -2142,10 +2143,10 @@ export class ModelRegistry {
 				baseUrlApis.add(providerConfig.api);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
-			// OpenCode discovery treats a blank URL as omitted. Do not override the
-			// vendor's per-API request roots with whitespace after discovery.
+			// Blank built-in URLs select the manager's default rather than overriding
+			// the request roots on every model it returns.
 			const baseUrl =
-				providerName === "opencode-zen" || providerName === "opencode-go"
+				BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerName] === true
 					? providerConfig.baseUrl?.trim() || undefined
 					: providerConfig.baseUrl;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
@@ -4227,7 +4228,10 @@ export class ModelRegistry {
 			config.transport !== undefined
 		) {
 			const transportOverride = {
-				baseUrl: config.baseUrl,
+				baseUrl:
+					BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerName] === true
+						? configuredBaseUrl(config.baseUrl)
+						: config.baseUrl,
 				headers: config.headers,
 				apiKey: config.apiKey,
 				authHeader: config.authHeader,

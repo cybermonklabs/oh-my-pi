@@ -103,6 +103,11 @@ function jwtCredentialSubject(apiKey: string): string | undefined {
 	}
 }
 
+/** A blank URL selects no override. Leave nonblank values to the provider's URL normalizer. */
+export function configuredBaseUrl(value: string | undefined): string | undefined {
+	return value?.trim() ? value : undefined;
+}
+
 /** Resolve the cache namespace used by a provider's model-manager options without constructing those options. */
 export function resolveModelCacheProviderId(providerId: string, options: ModelCacheProviderIdOptions = {}): string {
 	switch (providerId) {
@@ -125,7 +130,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// from the KDL rate card; v4 keys the scope on the token's stable
 			// account subject instead of the rotating JWT; v5 drops rows that still
 			// mark the account default `isProviderDefault`, which startup now honors.
-			const baseUrl = (options.baseUrl ?? CURSOR_DEFAULT_BASE_URL).replace(/\/+$/, "");
+			const baseUrl = (configuredBaseUrl(options.baseUrl) ?? CURSOR_DEFAULT_BASE_URL).replace(/\/+$/, "");
 			const apiKey = options.apiKey ?? "";
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `cursor:rich-models-v5:${Bun.hash(scope).toString(36)}`;
@@ -153,7 +158,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// credential would serve the previous plan's roster for the full TTL,
 			// including ids the current plan cannot call. OAuth access tokens rotate on
 			// refresh, so the scope is the token's account subject, not the token.
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const apiKey = options.apiKey ?? "";
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `kimi-code:models-v1:${Bun.hash(scope).toString(36)}`;
@@ -162,7 +167,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		// configurable endpoint: scope by both so switching either re-runs discovery.
 		case "muse-code":
 		case "otari": {
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
@@ -188,7 +193,9 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
 		case "litellm": {
-			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
+			const baseUrl = (configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!)
+				.trim()
+				.replace(/\/+$/, "");
 			// The selectable roster is issued per virtual key; old rich-only
 			// snapshots must not survive the switch to scoped discovery. Bump the
 			// version whenever the LiteLLM mappers change, or warm caches keep
@@ -206,8 +213,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "opencode-zen": {
 			// v3: gateway-first rows cached before stencil enrichment carry null
 			// limits and `reasoning: false`; use a fresh namespace so they refetch.
-			const configuredBaseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
-			const trimmedBaseUrl = configuredBaseUrl.endsWith("/") ? configuredBaseUrl.slice(0, -1) : configuredBaseUrl;
+			const configured = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const trimmedBaseUrl = configured.endsWith("/") ? configured.slice(0, -1) : configured;
 			const discoveryBaseUrl = trimmedBaseUrl.endsWith("/v1") ? trimmedBaseUrl : `${trimmedBaseUrl}/v1`;
 			const scope = `${options.apiKey ?? ""}\u0000${discoveryBaseUrl}`;
 			return `${providerId}:models-v3:${Bun.hash(scope).toString(36)}`;
@@ -226,7 +233,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// so they refetch instead of serving the poisoned rows. Listing ids
 			// cannot cover this class — any enterprise-only sibling can carry
 			// another provider's routing — so version the namespace instead.
-			const baseUrl = options.baseUrl ?? PERSONAL_GITHUB_COPILOT_BASE_URL;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? PERSONAL_GITHUB_COPILOT_BASE_URL;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `github-copilot:models-v2:${Bun.hash(scope).toString(36)}`;
 		}
@@ -237,7 +244,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "vllm": {
 			// v2: qwen3.8 rows cached before the reasoning/template-effort upgrade
 			// carry `reasoning: false` and must be refetched.
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			return `vllm:models-v2:${Bun.hash(baseUrl).toString(36)}`;
 		}
 		case "devin":
