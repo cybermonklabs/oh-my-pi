@@ -1670,6 +1670,8 @@ fn own_empty_table() -> bool {
 	/// `CLOSE_RANGE_UNSHARE` (`<linux/close_range.h>`): the caller's
 	/// descriptor table is unshared before the range is closed.
 	const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
+	#[cfg(test)]
+	seam::note_own_table();
 	// SAFETY: close_range takes scalars; it gives this thread a descriptor
 	// table of its own and closes nothing of the process's.
 	let rc = unsafe {
@@ -1709,15 +1711,21 @@ fn as_first_thread() {
 }
 
 /// Opens `node`'s peer on the calling thread, which has a table of its own,
-/// tells `opened` how that went (`Ok(false)`: the node has no peer, nothing
-/// pinned or another FIFO; `Err`: the open failed), and holds it until
-/// `release` disconnects.
+/// tells `opened` how that went, and holds it until `release` disconnects.
+/// `Ok(false)`: no peer, as the node has none (nothing pinned, another FIFO)
+/// or the open fails as it would in any table (a FIFO this process may not
+/// open for reading and writing); `Err`: this table is full (`EMFILE`), and
+/// a table of its own may serve. Making that table takes a reference to the
+/// process's first descriptors for a moment ([`own_empty_table`]), so a drop
+/// does it only where it can help: an open refused for its permissions,
+/// which every drop of such a FIFO meets, took that moment each time.
 #[cfg(target_os = "linux")]
 fn hold_peer(node: &Node, opened: &mpsc::Sender<Result<bool, ()>>, release: &mpsc::Receiver<()>) {
 	let peer = node.try_peer();
 	let told = match &peer {
 		Ok(end) => Ok(end.is_some()),
-		Err(_) => Err(()),
+		Err(e) if e.raw_os_error() == Some(libc::EMFILE) => Err(()),
+		Err(_) => Ok(false),
 	};
 	if opened.send(told).is_ok() && matches!(peer, Ok(Some(_))) {
 		let _ = release.recv();
@@ -1979,10 +1987,25 @@ pub(crate) mod seam {
 	static AFTER_CHECK: Mutex<Option<(std::sync::mpsc::Sender<()>, bool)>> = Mutex::new(None);
 	static WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 	#[cfg(target_os = "linux")]
+	static OWN_TABLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+	#[cfg(target_os = "linux")]
 	static STEPPERS: Mutex<std::collections::BTreeSet<libc::c_long>> =
 		Mutex::new(std::collections::BTreeSet::new());
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	static FAIL_RESTORE: AtomicBool = AtomicBool::new(false);
+
+	/// Counts a descriptor table a thread makes its own
+	/// ([`super::own_empty_table`]).
+	#[cfg(target_os = "linux")]
+	pub(super) fn note_own_table() {
+		OWN_TABLES.fetch_add(1, Ordering::SeqCst);
+	}
+
+	/// The descriptor tables threads of this process have made their own.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn own_tables() -> usize {
+		OWN_TABLES.load(Ordering::SeqCst)
+	}
 
 	/// Counts a watch thread ([`super::Watch`]) that starts.
 	pub(super) fn note_watcher() {
@@ -2863,6 +2886,61 @@ mod tests {
 			kept, 0,
 			"{kept} of {PAIRS} writes after the only reader's close found a reader ({drops} drops)"
 		);
+	}
+
+	/// A drop whose end this process may not open for reading and writing (a
+	/// FIFO of mode 0400) makes no descriptor table for itself: that open
+	/// fails in every table, and making one takes a reference to each of the
+	/// process's first descriptors for a moment ([`own_empty_table`]), in
+	/// which a FIFO end another thread closes outlives its close. The releaser
+	/// starts first, so no other drop makes a table while this one runs. As
+	/// root the open succeeds, and the case cannot arise.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_drop_refused_its_end_makes_no_table_of_its_own() {
+		use std::os::unix::fs::PermissionsExt as _;
+		const LIMIT: Duration = Duration::from_secs(10);
+		let (_dir, path) = new_fifo();
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+		let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `c_path` is a NUL-terminated string alive for the call.
+		if unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) }
+			== 0
+		{
+			eprintln!(
+				"skipped: this process may write a mode 0400 FIFO (root), so the case cannot arise"
+			);
+			return;
+		}
+		let deadline = std::time::Instant::now() + LIMIT;
+		while releaser().is_none() {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the releaser had not started after {LIMIT:?}"
+			);
+			thread::yield_now();
+		}
+		let opened = opening(&path, false, read_end);
+		let shared = Arc::clone(&opened.shared);
+		let before = seam::own_tables();
+		drop(opened);
+		let made = seam::own_tables() - before;
+		// The drop could not release the helper: a writer does, once the mode
+		// lets one open.
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+		let _writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path);
+		let deadline = std::time::Instant::now() + LIMIT;
+		while Arc::strong_count(&shared) > 1 {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the left helper had not ended after {LIMIT:?}"
+			);
+			thread::sleep(Duration::from_millis(5));
+		}
+		assert_eq!(made, 0, "descriptor tables made for a drop whose end every table refuses");
 	}
 
 	/// A drop whose end cannot be opened on the shared table of the threads
