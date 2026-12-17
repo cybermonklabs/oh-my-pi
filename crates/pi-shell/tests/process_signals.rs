@@ -2947,10 +2947,11 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 		// dropped), XNU the newest (`pinsertchild` puts a new child at the
 		// head of `p_children`, `wait4` walks it from there), so on macOS the
 		// substitution's child goes alone and `wait` later takes the jobs,
-		// each with its run. The child (`{S}`) is gated, and the shell held
-		// still until it has exited ([`trap_running_run`]): with `x=$(:)`,
-		// bash 5.3.20 on macOS printed `chld chld chld end` in 242 of 250
-		// runs and `chld chld end` in 8 (platform checks run 50030166477).
+		// each with its run, whose `$( )` again goes alone. Each child (`{S}`,
+		// one per run) is gated, and the shell held still until it is a
+		// zombie ([`trap_running_run`]): with `x=$(:)`, bash 5.3.20 on macOS
+		// printed `chld chld chld end` in 242 of 250 runs and `chld chld end`
+		// in 8 (platform checks run 50030166477).
 		(
 			"bash",
 			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$({{S}})"))),
@@ -3121,8 +3122,9 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 /// `SS_CANTRCVMORE`), so a second reader of a shared one never ends (the
 /// macOS hang of runs 49939506067 and 49942187812). `{D}` is the trap's own
 /// program, so it has no single quotes: the trap's text is in single quotes.
-/// `{S}` is the body of a `$( )` of the trap's: the shell's own fork writes
-/// its `$BASHPID` and reads its FIFO.
+/// `{S}` is the body of a `$( )` of the trap's, run once per trap run: the
+/// shell's own fork adds its `$BASHPID` to `$F.s` and reads one line of its
+/// FIFO, which this test keeps open and gives one line per `S`.
 ///
 /// The steps, each a fact the test waits for rather than a time: every
 /// child but `D` holds its FIFO, and a shell that waits for its jobs blocks
@@ -3137,9 +3139,10 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 /// makes `$F.end`, gives `$F.go` its lines and reads the output to its end.
 /// With a `D`, once `D` holds its FIFO and all are blocked again (the shell
 /// in its wait for `D`, having reaped every child that had ended), `D`'s
-/// FIFO goes too. With an `S`, once it holds its FIFO and all are blocked,
-/// the shell is stopped (`SIGSTOP`), `S`'s FIFO goes, and once `S` has
-/// exited the shell goes on (`SIGCONT`). With an `L`, a job that ends later:
+/// FIFO goes too. For each `S`, once it is there and all are blocked, the
+/// shell is stopped (`SIGSTOP`), `S`'s FIFO gets its line, and once `S` is a
+/// zombie the shell goes on (`SIGCONT`), until the shell ends. With an `L`,
+/// a job that ends later:
 /// once `D` has exited and all are blocked, `L`'s FIFO goes, and once `L`
 /// has exited and all are blocked again, the FIFO `$F.late` gets a line.
 /// Bounded: a failed
@@ -3188,8 +3191,9 @@ fn trap_running_run(
 				'D' => {
 					format!(r#"/bin/sh -c "exec 3<\"\$F.g{x}\"; echo \$\$ >\"\$F.{x}\"; read y <&3""#)
 				},
-				// The body of a `$( )`, run by the shell's own fork.
-				'S' => format!(r#"echo $BASHPID >"$F.{x}"; read -r y <"$F.g{x}""#),
+				// The body of a `$( )`, run by the shell's own fork, once per
+				// trap run: each adds its `$BASHPID` and reads one line.
+				'S' => format!(r#"echo $BASHPID >>"$F.{x}"; read -r y <"$F.g{x}""#),
 				_ => format!("/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3'"),
 			};
 			script = script.replace(&mark, &child);
@@ -3333,25 +3337,60 @@ fn trap_running_run(
 			kill_group();
 		}
 	}
-	// The shell is held still (`SIGSTOP`) from before the substitution's
-	// child ends to after it has exited: XNU closes a process's descriptors
+	// Each `$( )` of the trap's (`S`, one per trap run) is let go with a line
+	// of its own on its FIFO, which this test keeps open, so every one finds
+	// a writer and reads its line, and the shell is held still (`SIGSTOP`)
+	// from before that line to after `S` is a zombie
+	// ([`pty_support::ExitWatch`]): XNU closes a process's descriptors
 	// before it makes it a zombie (`proc_exit`: `fdt_invalidate`, then
 	// `p_stat = SZOMB`), so a bash that ran on could read the end of the
-	// output and wait in between, while the child was not yet a zombie
-	// (`chld chld end` in 8 of 250 runs on macOS, platform checks run
-	// 50030166477). Held still, it reads the end and waits once the child is
-	// one, on either system.
+	// output and wait in between, while `S` was not yet a zombie (`chld chld
+	// end` in 8 of 250 runs of `x=$(:)` on macOS, platform checks run
+	// 50030166477). Held still, it reads the end and waits once `S` is one,
+	// on either system. The steps end with the shell.
 	if subst && stepped.is_ok() {
 		stepped = caught(&mut || {
-			until(&mut child, "the substitution's child holding its FIFO", &|| marked(".s"))?;
-			watch('s')?;
-			quiet_below(pid);
-			let still =
-				pty_support::HeldStill::stop_one(pid).map_err(|e| format!("hold the shell: {e}"))?;
-			gates.retain(|(x, _)| *x != 's');
-			until(&mut child, "the substitution's child's exit", &|| exited(&['s']))?;
-			drop(still);
-			Ok(())
+			let mut released = 0;
+			loop {
+				// Whole lines only: a line still being written is no pid yet.
+				let pids: Vec<libc::pid_t> = fs::read_to_string(at(".s"))
+					.unwrap_or_default()
+					.split_inclusive('\n')
+					.filter_map(|l| l.strip_suffix('\n')?.trim().parse().ok())
+					.collect();
+				if let Some(&s) = pids.get(released) {
+					released += 1;
+					// SAFETY: kill with signal 0 only checks that the process is
+					// there.
+					let w = if unsafe { libc::kill(s, 0) } == 0 {
+						Some(
+							pty_support::ExitWatch::new(s)
+								.map_err(|e| format!("watch S number {released} ({s}): {e}"))?,
+						)
+					} else {
+						None
+					};
+					quiet_below(pid);
+					let still = pty_support::HeldStill::stop_one(pid)
+						.map_err(|e| format!("hold the shell: {e}"))?;
+					let (_, gate) = gates
+						.iter()
+						.find(|(x, _)| *x == 's')
+						.expect("the gate of S");
+					let mut gate: &fs::File = gate;
+					gate.write_all(b"go\n").expect("let S go");
+					until(&mut child, &format!("the exit of S number {released}"), &|| {
+						w.as_ref().is_none_or(pty_support::ExitWatch::exited)
+					})?;
+					drop(still);
+				} else if child.try_wait().is_ok_and(|s| s.is_some()) {
+					return Ok(());
+				} else if Instant::now() >= deadline {
+					return Err(format!("no end after {EVENT_LIMIT:?}, {released} S let go"));
+				} else {
+					std::thread::sleep(Duration::from_millis(5));
+				}
+			}
 		});
 		if stepped.is_err() {
 			kill_group();
