@@ -1554,32 +1554,47 @@ describe("model cache materialized round trip", () => {
 	it("keeps a DeepInfra image runner when the chat roster repeats its id", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-deepinfra-runner-collision-"));
 		try {
-			const resolved = await resolveProviderModels(
-				{
-					...deepinfraModelManagerOptions({
-						fetch: async () =>
-							Response.json({
-								data: [
-									{
-										id: "black-forest-labs/FLUX-2-pro",
-										metadata: {
-											tags: ["chat"],
-											context_length: 32_000,
-											pricing: { input_tokens: 1, output_tokens: 2 },
-										},
+			const options = {
+				...deepinfraModelManagerOptions({
+					fetch: async () =>
+						Response.json({
+							data: [
+								{
+									id: "deepinfra/black-forest-labs/FLUX-2-pro",
+									metadata: {
+										tags: ["chat"],
+										context_length: 32_000,
+										pricing: { input_tokens: 1, output_tokens: 2 },
 									},
-								],
-							}),
-					}),
-					cacheDbPath: path.join(tempDir, "models.db"),
-				},
-				"online",
-			);
+								},
+							],
+						}),
+				}),
+				cacheDbPath: path.join(tempDir, "models.db"),
+			};
+			const resolved = await resolveProviderModels(options, "online");
 
 			expect(resolved.models.find(model => model.id === "black-forest-labs/FLUX-2-pro")).toMatchObject({
 				api: "openai-images",
 				kind: "image",
 				supportsTools: false,
+				requestModelId: "deepinfra/black-forest-labs/FLUX-2-pro",
+			});
+
+			// The bundle changes while the endpoint is offline. Its new runner metadata
+			// wins, but the last successful listing still determines the wire id.
+			const runner = getBundledModel("deepinfra", "black-forest-labs/FLUX-2-pro")!;
+			const offline = await resolveProviderModels(
+				{
+					...options,
+					staticModels: [{ ...toModelSpec(runner), name: "Updated image runner" }],
+				},
+				"offline",
+			);
+			expect(offline.models.find(model => model.id === runner.id)).toMatchObject({
+				name: "Updated image runner",
+				kind: "image",
+				requestModelId: "deepinfra/black-forest-labs/FLUX-2-pro",
 			});
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });
