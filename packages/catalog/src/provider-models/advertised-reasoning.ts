@@ -319,12 +319,16 @@ export interface OwnFields {
  * - reasoning: the row's `reasoning: false` (under `metadata` when the row puts
  *   `reasoning` there, else top level), else `supports_reasoning`, else whether
  *   `supported_parameters` lists `reasoning`
- * - effort levels, unless the answer above is no: the row's ladder
- *   ({@link extractAdvertisedLadder}: `supported_reasoning_levels` with
- *   `default_reasoning_level`, under `metadata` or top level, read past the
- *   row's `reasoning: false` so a stated `own.reasoning` of true keeps it), else
- *   the `reasoning.supported_efforts` object with `default_effort` and
- *   `mandatory`, under `metadata` or top level ({@link mapOpenRouterThinking})
+ * - effort levels, unless the answer above is no: `supported_reasoning_levels`
+ *   with `default_reasoning_level` ({@link extractAdvertisedLadder}), else the
+ *   `reasoning` object's `supported_efforts` with `default_effort` and
+ *   `mandatory` ({@link reasoningObjectLadder}). Either ladder also takes
+ *   `reasoning_effort_map` (requested to served aliases) and `reasoning_required`
+ *   (the effort lock, which outranks `mandatory`); on an OpenAI-shaped row a
+ *   listed `none` becomes the thinking-off value. Each field is read under
+ *   `metadata` when the row puts it there, else at the top level. The ladder is
+ *   read past the row's `reasoning: false`, so a stated `own.reasoning` of true
+ *   keeps it.
  *
  * `own` gives what the provider's list states under its own field names; it
  * outranks the table for each field it gives.
