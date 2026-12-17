@@ -888,17 +888,22 @@ fn notice_pid(out: &[u8]) -> Option<u64> {
 /// before it opens the file, as bash's child does: no file is left. And a
 /// job stopped before it decided, then continued, runs its command then,
 /// as bash's child does once continued: the error line, status 127. Each
-/// form runs as a `-c` string and in a script file. The first form, the
-/// function forms and the stopped ones are compared live with bash 5.3.20
-/// (pids masked), bash's side of a row run until it shows none of bash's own
-/// races ([`bash_without_its_races`]); the others with its goldens only. The
-/// real bash sometimes loses the signal to its child (the error line and no
-/// notice; measured over three runs of 10 on gVisor, up to 3 for
-/// `nosuchcmd` and `/no/such/file`, 6 for `./f` and 8 for the pipeline; on
-/// runc, once in 10 for the `set -x` form): bash's own race, made wider by
-/// the gVisor defect of google/gvisor#17983 (a signal sent to a process in
-/// `execve` is dropped; filed for `SIGSTOP`). Compare them live again once
-/// gVisor fixes it.
+/// form runs as a `-c` string and in a script file, against its golden.
+///
+/// The first form, the function forms, the stopped ones and the notice's
+/// pid are compared live with bash 5.3.20 (pids masked) through gated twins,
+/// one run each: bash's own `kill` races its child, which can reach its
+/// error, its trace or its end before the signal, and bash's reap of the
+/// killed job races the `wait` that prints its notice (no notice in all 5
+/// tries of the macOS row of sami checks run 49942187812). A twin's job
+/// first opens the FIFO `$G`, which no process writes, so it blocks before
+/// its command or its trace; bash's twin has no `kill`, and the test kills
+/// the job once bash waits for it ([`killed_once_it_waits`]), so bash reaps
+/// it in `wait`, which prints the notice. obash's job may be no process at
+/// all, so obash runs the twin with its own `kill`, and the two must print
+/// the same but for that `kill`'s trace line. The stopped form's twin takes
+/// its stop blocked there too, and the test opens `$G` once the shell waits
+/// for the continued job ([`released_once_it_waits`]).
 ///
 /// Each row writes its output to a regular file, which every platform
 /// writes at once, and prints it at its end: nothing the shell writes
@@ -919,35 +924,16 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	let obash = env!("CARGO_BIN_EXE_obash");
 	let bash = real_bash_golden();
 	let mut wrong = Vec::new();
-	let mut check = |script: &str, want: &dyn Fn(&str) -> String, group: bool, live: bool| {
+	let mut check = |script: &str, want: &dyn Fn(&str) -> String, group: bool| {
 		let log = dir.path().join("row.log").display().to_string();
 		let script =
 			format!("exec 3>&1 >'{log}' 2>&1; {script}; {{ set +x; }} 2>/dev/null; cat '{log}' >&3");
 		fs::write(&path, format!("{script}\n")).expect("write the script");
-		let runs = [
-			(
-				"bash",
-				Run::script(obash, "bash", &script),
-				bash
-					.as_ref()
-					.filter(|_| live)
-					.map(|b| Run::script(b, "bash", &script)),
-			),
-			(
-				file.as_str(),
-				Run::new(obash, "bash", &[&path]),
-				bash
-					.as_ref()
-					.filter(|_| live)
-					.map(|b| Run::new(b, "bash", &[&path])),
-			),
-		];
-		for (name, ours, theirs) in runs {
-			let (ours, theirs) = if group {
-				(ours.own_group(), theirs.map(Run::own_group))
-			} else {
-				(ours, theirs)
-			};
+		for (name, ours) in [
+			("bash", Run::script(obash, "bash", &script)),
+			(file.as_str(), Run::new(obash, "bash", &[&path])),
+		] {
+			let ours = if group { ours.own_group() } else { ours };
 			let ours = ours.go();
 			let got = (
 				String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&ours.stdout))).into_owned(),
@@ -956,10 +942,6 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			let out = want(name);
 			if got != (out.clone(), Some(Exit(0))) {
 				wrong.push(format!("{name}: {script:?}\n  got:  {got:?}\n  want: {out:?}"));
-			}
-			if let Some(theirs) = theirs {
-				let theirs = bash_without_its_races(&theirs, &out);
-				assert_eq!(masked_stages(&ours), masked_stages(&theirs), "{name}: {script:?}");
 			}
 		}
 	};
@@ -975,16 +957,15 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		": ${u?unset}",
 		"/bin/true > /no/such/dir/f",
 	];
-	for (i, cmd) in forms.into_iter().enumerate() {
+	for cmd in forms {
 		let script = format!("{cmd} & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"");
-		check(&script, &|name| killed(name, cmd), false, i == 0);
+		check(&script, &|name| killed(name, cmd), false);
 	}
 	let k = desc(libc::SIGKILL);
 	let stages = [(k.as_str(), "nosuchcmd"), (k.as_str(), "nosuch2")];
 	check(
 		"nosuchcmd | nosuch2 & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"",
 		&|name| format!("st=0\n{}w=0\n", job_notice(name, 1, &stages, "")),
-		false,
 		false,
 	);
 	// A redirection the job's program would have opened: no file is left.
@@ -996,7 +977,6 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		),
 		&|name| format!("{}out=absent\n", killed(name, &format!("/bin/true > {out}"))),
 		false,
-		false,
 	);
 	// Under `set -x` the job's trace line goes with it: it never traced.
 	check(
@@ -1006,7 +986,6 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			let notice = notice.lines().nth(1).expect("the notice line");
 			format!("+ kill -KILL %1\n+ echo st=0\nst=0\n+ wait\n{notice}\n+ echo w=0\nw=0\n")
 		},
-		false,
 		false,
 	);
 	// A function job traces its call in an op before the one that takes the
@@ -1020,11 +999,9 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		"f() { nosuchcmd; }; set -x; f & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"",
 		&|name| killed_with_xtrace(name, "f"),
 		false,
-		false,
 	);
-	for (before, body) in
-		[("", "(( 1 ))"), ("", "case x in x) ;; esac"), ("g() { (( 1 )); }; ", "g")]
-	{
+	let functions = [("", "(( 1 ))"), ("", "case x in x) ;; esac"), ("g() { (( 1 )); }; ", "g")];
+	for (before, body) in functions {
 		check(
 			&format!(
 				"{before}f() {{ {body}; }}; set -x; f & kill -KILL %1; echo \"st=$?\"; wait; echo \
@@ -1032,7 +1009,6 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			),
 			&|name| killed_with_xtrace(name, "f"),
 			false,
-			true,
 		);
 	}
 	// A job's command substitution takes the signal before it traces.
@@ -1041,42 +1017,22 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			&format!("set -x; {cmd} & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\""),
 			&|name| killed_with_xtrace(name, cmd),
 			false,
-			false,
 		);
 	}
 	let not_found = |name: &str| format!("{name}: line 1: nosuchcmd: command not found\nw=127\n");
-	check(
-		"nosuchcmd & kill -STOP %1; kill -CONT %1; wait %1; echo \"w=$?\"",
-		&not_found,
-		false,
-		true,
-	);
+	let stop_cont = "nosuchcmd & kill -STOP %1; kill -CONT %1; wait %1; echo \"w=$?\"";
+	check(stop_cont, &not_found, false);
 	check(
 		"set -m; nosuchcmd & kill -STOP %1; /bin/sleep 0.3; jobs; kill -CONT %1; wait %1; echo \
 		 \"w=$?\"",
 		&|name| format!("[1]+  {:<27}nosuchcmd\n{}", "Stopped", not_found(name)),
 		true,
-		true,
 	);
 	// Its notice names `$!`.
 	let script = "exec 2>&1; nosuchcmd & kill -KILL %1; echo \"bang=$!\"; wait";
-	let shells = std::iter::once(std::path::PathBuf::from(obash)).chain(bash.clone());
-	for (i, shell) in shells.enumerate() {
-		let run = Run::script(&shell, "bash", script);
-		let outcome = if i == 0 {
-			run.go()
-		} else {
-			bash_without_its_races(&run, &killed("bash", "nosuchcmd"))
-		};
-		let out = outcome.stdout;
-		let text = String::from_utf8_lossy(&out);
-		let bang = text
-			.lines()
-			.find_map(|l| l.strip_prefix("bang=")?.parse::<u64>().ok());
-		if bang.is_none() || bang != notice_pid(&out) {
-			wrong
-				.push(format!("{shell:?}: {script:?}\n  the notice does not name $!\n  out: {text:?}"));
-		}
+	bang_named("obash", script, &Run::script(obash, "bash", script).go().stdout, &mut wrong);
+	if let Some(bash) = &bash {
+		killed_job_twins(obash.as_ref(), bash.as_os_str(), dir.path(), &mut wrong);
 	}
 	// Across the shell's own snapshot and restore at every op.
 	let script = "exec 2>&1; nosuchcmd & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"";
@@ -1098,131 +1054,143 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// One of the real bash's own races that a live row's run of it can show,
-/// known by its mark in bash's output where the row's golden has none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BashRace {
-	/// The child reached its error before the parent's `kill`: no `Killed`
-	/// notice.
-	LostKill,
-	/// The child reached its error before the parent's `kill` took it: its
-	/// `command not found` line, where the golden has none, and then its
-	/// `Killed` notice.
-	LateKill,
-	/// bash reaped the killed job only after `wait` returned: its `w=` line
-	/// comes before its `Killed` notice.
-	LateReap,
-	/// The child reached its error before the parent's `kill -STOP`: its
-	/// `command not found` line comes before its `Stopped` line, or no
-	/// `Stopped` line comes.
-	LostStop,
-	/// The child traced under `set -x` before the parent's `kill` took it: a
-	/// trace line the golden lacks, and then its `Killed` notice.
-	LateTrace,
+/// A run of `script` by `shell` printed `out`: its notice must name the pid
+/// `$!` showed (its `bang=` line); else a line goes into `wrong`.
+fn bang_named(shell: &str, script: &str, out: &[u8], wrong: &mut Vec<String>) {
+	let text = String::from_utf8_lossy(out);
+	let bang = text
+		.lines()
+		.find_map(|l| l.strip_prefix("bang=")?.parse::<u64>().ok());
+	if bang.is_none() || bang != notice_pid(out) {
+		wrong.push(format!("{shell}: {script:?}\n  the notice does not name $!\n  out: {text:?}"));
+	}
 }
 
-impl BashRace {
-	/// The race `out`, a run of the real bash, shows where `want`, the row's
-	/// golden, shows none; `None` when it shows none.
-	fn in_run(want: &str, out: &[u8]) -> Option<Self> {
-		fn first(text: &str, mark: fn(&str) -> bool) -> Option<usize> {
-			text.lines().position(mark)
-		}
-		fn killed(line: &str) -> bool {
-			line.contains("Killed")
-		}
-		fn waited(line: &str) -> bool {
-			line.starts_with("w=")
-		}
-		fn stopped(line: &str) -> bool {
-			line.contains("Stopped")
-		}
-		fn not_found(line: &str) -> bool {
-			line.contains("command not found")
-		}
-		fn traced(line: &str) -> bool {
-			line.starts_with('+')
-		}
-		let text = String::from_utf8_lossy(out);
-		if let Some(notice) = first(want, killed) {
-			let Some(theirs) = first(&text, killed) else {
-				return Some(Self::LostKill);
+/// The gated twins of the live rows of
+/// [`bash_reports_a_job_killed_before_its_program_fails_to_start`], run by
+/// `bash` (the test kills the job once bash waits, [`killed_once_it_waits`])
+/// and by `obash` (its own `kill`), each as a `-c` string and in a script
+/// file in `dir`, one run each: their outputs (pids masked) must match but
+/// for obash's `+ kill -KILL %1` trace line, and each notice must name the
+/// pid `$!` showed ([`bang_named`]). A difference goes into `wrong`.
+fn killed_job_twins(obash: &OsStr, bash: &OsStr, dir: &Path, wrong: &mut Vec<String>) {
+	let gate = dir.join("gate");
+	let name = CString::new(gate.as_os_str().as_bytes()).expect("a path with no NUL");
+	// SAFETY: a NUL-terminated path that lives across the call.
+	assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "make the FIFO $G");
+	let path = dir.join("twin.sh");
+	let log = dir.join("twin.log").display().to_string();
+	let wrapped =
+		|s: &str| format!("exec 3>&1 >'{log}' 2>&1; {s}; {{ set +x; }} 2>/dev/null; cat '{log}' >&3");
+	let runs = |shell: &OsStr, script: &str| {
+		fs::write(&path, format!("{script}\n")).expect("write the script");
+		[Run::script(shell, "bash", script), Run::new(shell, "bash", &[&path])]
+			.map(|run| run.env("G", &gate).env("F", dir.join("slept")).own_group())
+	};
+	// The job blocks opening `$G` before its command, or its call's trace.
+	let rows = [
+		"nosuchcmd <\"$G\" & {K}echo \"st=$?\"; wait; echo \"w=$?\"",
+		"f() { (( 1 )); }; set -x; { f; } <\"$G\" & {K}echo \"st=$?\"; wait; echo \"w=$?\"",
+		"f() { case x in x) ;; esac; }; set -x; { f; } <\"$G\" & {K}echo \"st=$?\"; wait; echo \
+		 \"w=$?\"",
+		"g() { (( 1 )); }; f() { g; }; set -x; { f; } <\"$G\" & {K}echo \"st=$?\"; wait; echo \
+		 \"w=$?\"",
+	];
+	for row in rows {
+		let theirs = wrapped(&row.replace("{K}", ""));
+		let ours = wrapped(&row.replace("{K}", "kill -KILL %1; "));
+		for form in 0..2 {
+			let bash_run = runs(bash, &theirs)
+				.into_iter()
+				.nth(form)
+				.expect("two forms");
+			let theirs_out = killed_once_it_waits(bash_run, &theirs, 1, libc::SIGKILL);
+			let obash_run = runs(obash, &ours).into_iter().nth(form).expect("two forms");
+			let ours_out = obash_run.spawn().end_within(EVENT_LIMIT, &ours);
+			let ours_out = Outcome {
+				stdout: String::from_utf8_lossy(&ours_out.stdout)
+					.replace("+ kill -KILL %1\n", "")
+					.into_bytes(),
+				..ours_out
 			};
-			if first(want, not_found).is_none() && first(&text, not_found).is_some() {
-				return Some(Self::LateKill);
-			}
-			if text
-				.lines()
-				.any(|line| traced(line) && !want.lines().any(|wanted| wanted == line))
-			{
-				return Some(Self::LateTrace);
-			}
-			let after = first(want, waited).is_none_or(|w| w > notice);
-			if after && first(&text, waited).is_some_and(|w| w < theirs) {
-				return Some(Self::LateReap);
+			if masked_stages(&ours_out) != masked_stages(&theirs_out) {
+				wrong.push(format!(
+					"twin {row:?} ({}):\n  obash: {:?}\n  bash:  {:?}",
+					["-c", "file"][form],
+					masked_stages(&ours_out),
+					masked_stages(&theirs_out)
+				));
 			}
 		}
-		if let Some(stop) = first(want, stopped) {
-			let theirs = first(&text, stopped);
-			let after = first(want, not_found).is_none_or(|e| e > stop);
-			if after && first(&text, not_found).is_some_and(|e| theirs.is_none_or(|s| e < s)) {
-				return Some(Self::LostStop);
-			}
-		}
-		None
 	}
-
-	/// What bash's output showed.
-	const fn what(self) -> &'static str {
-		match self {
-			Self::LostKill => "no `Killed` notice: its child reached its error before the kill",
-			Self::LateKill => {
-				"its `command not found` line came with its `Killed` notice: its child reached its \
-				 error before the kill took it"
-			},
-			Self::LateTrace => {
-				"a trace line its golden lacks came with its `Killed` notice: its child traced before \
-				 the kill took it"
-			},
-			Self::LateReap => "its `w=` line came before its `Killed` notice: it reaped the job late",
-			Self::LostStop => {
-				"its `command not found` line came before `Stopped`: its child reached its error \
-				 before the stop"
-			},
+	// The notice names `$!`.
+	let bang = "exec 2>&1; nosuchcmd <\"$G\" & {K}echo \"bang=$!\"; wait";
+	let theirs = bang.replace("{K}", "");
+	let [bash_run, _] = runs(bash, &theirs);
+	bang_named(
+		"bash",
+		&theirs,
+		&killed_once_it_waits(bash_run, &theirs, 1, libc::SIGKILL).stdout,
+		wrong,
+	);
+	let ours = bang.replace("{K}", "kill -KILL %1; ");
+	let [obash_run, _] = runs(obash, &ours);
+	bang_named("obash", &ours, &obash_run.spawn().end_within(EVENT_LIMIT, &ours).stdout, wrong);
+	// Stopped and continued, blocked before its command: the test opens `$G`
+	// once the shell waits for the continued job, which then fails.
+	let stopped = wrapped(
+		"set -m; nosuchcmd <\"$G\" & kill -STOP %1; /bin/sleep 0.3; : >\"$F\"; jobs; kill -CONT %1; \
+		 wait %1; echo \"w=$?\"",
+	);
+	for form in 0..2 {
+		let [ours, theirs] = [obash, bash].map(|shell| {
+			let run = runs(shell, &stopped)
+				.into_iter()
+				.nth(form)
+				.expect("two forms");
+			released_once_it_waits(run, &stopped, &gate, &dir.join("slept"))
+		});
+		if masked_stages(&ours) != masked_stages(&theirs) {
+			wrong.push(format!(
+				"twin {stopped:?} ({}):\n  obash: {:?}\n  bash:  {:?}",
+				["-c", "file"][form],
+				masked_stages(&ours),
+				masked_stages(&theirs)
+			));
 		}
 	}
 }
 
-/// Run bash's side of a live row `run` until a run shows none of bash's own
-/// races ([`BashRace`]) where the row's golden `want` shows none, at most 5
-/// times, and give that run. The real bash loses the signal or the stop to
-/// its child in some runs (the child reaches its error before the parent's
-/// `kill`; seen once in 10 runs on runc, and up to 8 in 10 for a pipeline on
-/// gVisor, google/gvisor#17983), its child prints its error before the kill
-/// takes it (seen on runc), its child traces under `set -x` before the kill
-/// takes it (seen on runc and gVisor), and it reaps a killed job before or
-/// after `wait` returns (its notice before or after the `w=` line; seen on
-/// runc); a row compares what bash prints once none of that happened. A bash
-/// that shows a race in all 5 runs fails the test, naming the race: a row
-/// never passes without a run of bash it compared. obash's side runs once and
-/// must equal its golden: its job takes a held signal before it acts, in
-/// every run.
-fn bash_without_its_races(run: &Run, want: &str) -> Outcome {
-	let mut races = Vec::new();
-	let mut last = String::new();
-	for _ in 0..5 {
-		let theirs = run.go();
-		let Some(race) = BashRace::in_run(want, &theirs.stdout) else {
-			return theirs;
-		};
-		races.push(format!("{race:?} ({})", race.what()));
-		last = String::from_utf8_lossy(&theirs.stdout).into_owned();
+/// `run`, whose job blocks opening the FIFO `gate`, once the shell made
+/// `mark` and the shell and all below it are blocked ([`quiet_below`]): the
+/// test opens `gate` for writing, as soon as the job opens it to read, and
+/// closes it, and the job goes on. Bounded by [`EVENT_LIMIT`] at each step.
+fn released_once_it_waits(run: Run, what: &str, gate: &Path, mark: &Path) -> Outcome {
+	let _ = fs::remove_file(mark);
+	let started = run.spawn();
+	let pid = libc::pid_t::try_from(started.child.id()).expect("a pid");
+	let deadline = Instant::now() + EVENT_LIMIT;
+	while !mark.exists() {
+		assert!(Instant::now() < deadline, "{what:?}: no {} after {EVENT_LIMIT:?}", mark.display());
+		std::thread::sleep(Duration::from_millis(5));
 	}
-	panic!(
-		"the real bash showed one of its own races in all 5 runs, so the row compared none: {}\n  \
-		 want: {want:?}\n  bash's last run: {last:?}",
-		races.join("; ")
-	);
+	quiet_below(pid);
+	// An open of the write end that does not block fails with `ENXIO` until
+	// the job opens it to read.
+	loop {
+		match fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(gate)
+		{
+			Ok(writer) => break drop(writer),
+			Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+				std::thread::sleep(Duration::from_millis(5));
+			},
+			Err(e) => panic!("{what:?}: open {} to write: {e}", gate.display()),
+		}
+	}
+	started.end_within(EVENT_LIMIT, what)
 }
 
 /// A job `kill` named before obash spawned its program keeps its notice, and
@@ -2562,12 +2530,11 @@ fn a_subshells_notice_names_the_pid_the_shell_shows_for_it() {
 /// counts them for `run_sigchld_trap`): for each process of a pipeline job,
 /// not once for the job. Checked-in goldens: bash 5.2.21 and 5.3.20 print
 /// the same lines here, the notice padded to 24 and 27 columns (compared
-/// live only with a bash 5.3 or later, [`real_bash_golden`]). A process
-/// that ends while the trap runs is not counted (`run_pending_traps` warns
-/// `bad value in trap_list[17]`), so each stage after the first ends only
-/// once the trap has run for the one before it (`W1`, `W2`: the trap's
-/// lines in `$F`; or once the shell is gone or a zombie, so that a shell
-/// killed at the limit leaves no process holding its output). Each first
+/// live only with a bash 5.3 or later, [`real_bash_golden`]). Each stage
+/// after the first ends only once the trap has run for the one before it
+/// (`W1`, `W2`: the trap's lines in `$F`; or once the shell is gone or a
+/// zombie, so that a shell killed at the limit leaves no process holding its
+/// output), so each run is one `wait` reaped. Each first
 /// stage ends only once the shell sleeps, in `wait` ([`KILLER`]'s test):
 /// bash runs the trap in `wait` for a child it reaps there, while one that
 /// ended before `wait` may get its trap only once `wait` returns (bash on
@@ -2580,8 +2547,10 @@ fn a_subshells_notice_names_the_pid_the_shell_shows_for_it() {
 /// timing: bash on macOS sometimes reaps a stage `kill %1` ended only while
 /// its trap runs, and drops its run (the macOS row of sami-checks run
 /// 49761507979: Homebrew bash 5.3 printed one `chld` for the two-stage row,
-/// two on the retry). bash's side of those rows runs until it prints the
-/// golden, at most 5 times; obash's side runs once and must print it.
+/// two on the retry). So bash and obash also run a twin of those rows, one
+/// run each, whose job the test kills once the shell waits
+/// ([`killed_once_it_waits`]); obash's side runs the row itself too, and
+/// must print the golden.
 #[test]
 fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	use stage::{E0, PF, R0};
@@ -2681,8 +2650,9 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 				let twin = script.replace(" kill -TERM %1;", "");
 				let stages = twin.matches("/bin/sleep").count();
 				let obash = OsStr::new(env!("CARGO_BIN_EXE_obash"));
-				let theirs = killed_once_it_waits(bash.as_os_str(), &twin, stages);
-				(killed_once_it_waits(obash, &twin, stages), theirs)
+				let run = |shell: &OsStr| Run::script(shell, "bash", &twin);
+				let theirs = killed_once_it_waits(run(bash.as_os_str()), &twin, stages, libc::SIGTERM);
+				(killed_once_it_waits(run(obash), &twin, stages, libc::SIGTERM), theirs)
 			} else {
 				let theirs = Run::script(bash.as_os_str(), "bash", &script)
 					.env("F", dir.path().join(format!("{n}.bash")))
@@ -2699,15 +2669,17 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// `script` run by `shell` as bash, the `stages` processes of its job
-/// killed with `TERM` from here once the shell and all below it are
-/// blocked: the shell in `wait`, each stage started. bash's own `kill %1`
-/// can end the first stage before bash waits, and bash then takes its end
+/// `run`, a shell, the `stages` processes of its job killed with `sig`
+/// from here once the shell and all below it are blocked: the shell in
+/// `wait`, each stage started (or blocked before its command). bash's own
+/// `kill %1` can end the job before bash waits, and bash then takes its end
 /// in at the next check of its traps, inside the trap `wait` started for
-/// the next one, which drops that run; killed while bash waits, every stage
-/// is reaped by `wait` itself, which runs the trap once for each.
-fn killed_once_it_waits(shell: &OsStr, script: &str, stages: usize) -> Outcome {
-	let started = Run::script(shell, "bash", script).spawn();
+/// the next one, which drops that run, or reaps it outside `wait`, which
+/// then prints no notice of it; killed while bash waits, every stage is
+/// reaped by `wait` itself, which runs the trap once for each and prints
+/// the notice. `what` names the run in a failure.
+fn killed_once_it_waits(run: Run, what: &str, stages: usize, sig: libc::c_int) -> Outcome {
+	let started = run.spawn();
 	let pid = libc::pid_t::try_from(started.child.id()).expect("a pid");
 	let deadline = Instant::now() + EVENT_LIMIT;
 	let kids = loop {
@@ -2718,14 +2690,14 @@ fn killed_once_it_waits(shell: &OsStr, script: &str, stages: usize) -> Outcome {
 				break kids;
 			}
 		}
-		assert!(Instant::now() < deadline, "{script:?}: no {stages} stages below {pid}");
+		assert!(Instant::now() < deadline, "{what:?}: no {stages} stages below {pid}");
 		std::thread::sleep(Duration::from_millis(5));
 	};
 	for kid in kids {
 		// SAFETY: kill takes integer ids; the shell has not reaped its stage.
-		assert_eq!(unsafe { libc::kill(kid, libc::SIGTERM) }, 0, "kill stage {kid}");
+		assert_eq!(unsafe { libc::kill(kid, sig) }, 0, "kill stage {kid}");
 	}
-	started.end_within(EVENT_LIMIT, script)
+	started.end_within(EVENT_LIMIT, what)
 }
 
 /// A `CHLD` trap that runs while other children of the shell end, and the
