@@ -134,7 +134,7 @@ fn attach(path: String, matches: impl Iterator<Item = Match>, out: &mut Vec<Matc
 /// instead of trusting it, unless every change to the file yields another
 /// version (fine local timestamps, [`File::stable_stamps`]) and the version
 /// names a real inode and ctime ([`FileVersion::is_distinct`]).
-fn version_of(file: &File, info: FileInfo) -> Option<FileVersion> {
+pub(super) fn version_of(file: &File, info: FileInfo) -> Option<FileVersion> {
 	let version = FileVersion::from(info);
 	(version.is_distinct() && file.stable_stamps(&info.stamp)).then_some(version)
 }
@@ -221,6 +221,8 @@ async fn file_root<M: Matcher + Sync>(
 		return Ok(GrepResult::default());
 	};
 	let mut version = version_of(&file, info);
+	#[cfg(test)]
+	crate::fs::seam::fire(crate::fs::seam::last(root), crate::fs::seam::Open::Read);
 	let mut buf = Vec::new();
 	let haystack = if info.size > MAX_FILE_BYTES {
 		if search.multiline {

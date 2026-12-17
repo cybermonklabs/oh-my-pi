@@ -1475,3 +1475,52 @@ async fn matches_carry_a_version_only_where_it_tells_reads_apart() {
 	no_ctime.stamp.ctime = 0;
 	assert!(!no_inode.is_distinct() && !no_ctime.is_distinct());
 }
+
+/// An open file's matches carry its version only when that version names a
+/// real inode and ctime: the same open with either set to 0 marks no match.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_file_reporting_no_inode_or_ctime_marks_no_match() {
+	let dir = TempDir::new();
+	let path = dir.write("a.txt", "needle\n");
+	let mut session = Fs::native().session();
+	let (file, info) = session.open_file(&path).await.expect("open the file");
+	assert_eq!(super::run::version_of(&file, info), Some(info.into()));
+	let mut no_inode = info;
+	no_inode.stamp.ino = 0;
+	assert_eq!(super::run::version_of(&file, no_inode), None);
+	let mut no_ctime = info;
+	no_ctime.stamp.ctime = 0;
+	assert_eq!(super::run::version_of(&file, no_ctime), None);
+}
+
+/// A file root empty at its open (a size of 0 reads on to end of file, as for
+/// a pseudo file) that grows past 4 MiB before its first read is opened again
+/// and streamed: its matches carry the version of that second open, not the
+/// first one's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_root_regrown_before_its_read_carries_the_reopened_version() {
+	use std::os::unix::fs::MetadataExt as _;
+	let dir = TempDir::new();
+	let path = dir.write("regrown.txt", "");
+	let grown = path.clone();
+	crate::fs::seam::before_read("regrown.txt", move |_| {
+		let tail = "x".repeat(1023) + "\n";
+		let mut text = String::from("needle\n");
+		while text.len() < 5 * 1024 * 1024 {
+			text.push_str(&tail);
+		}
+		let mut file = fs::OpenOptions::new()
+			.append(true)
+			.open(&grown)
+			.expect("open to append");
+		std::io::Write::write_all(&mut file, text.as_bytes()).expect("grow the file");
+	});
+	let res = run(&path, &options(&needle())).await;
+	let meta = fs::metadata(&path).expect("stat the grown file");
+	assert!(meta.len() > MAX_FILE_BYTES, "the hook grew the file past the window");
+	let version = res.matches[0]
+		.version
+		.expect("the streamed match carries a version");
+	assert_eq!((version.size, version.stamp.ino), (meta.len(), meta.ino()));
+}

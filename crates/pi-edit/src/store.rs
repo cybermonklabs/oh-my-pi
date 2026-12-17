@@ -27,6 +27,19 @@ fn file_version(meta: &std::fs::Metadata) -> pi_walker::grep::FileVersion {
 	}
 }
 
+/// `version` when it can tell two reads of `file` apart, as grep's can
+/// (pi-walker's `version_of`): it names a real inode and ctime, and `file`'s
+/// filesystem keeps fine local timestamps. `None` otherwise, so grep compares
+/// rows instead of trusting them.
+#[cfg(unix)]
+fn trusted_version(
+	file: &std::fs::File,
+	version: pi_walker::grep::FileVersion,
+) -> Option<pi_walker::grep::FileVersion> {
+	(version.is_distinct() && pi_vfs::dir_handle::host::stable_stamps_of(file, &version.stamp))
+		.then_some(version)
+}
+
 /// Retained path count before LRU eviction.
 pub const DEFAULT_MAX_PATHS: usize = 256;
 /// Full-file versions retained per path.
@@ -317,11 +330,7 @@ impl EditStore {
 		let version = file
 			.metadata()
 			.ok()
-			.map(|meta| file_version(&meta))
-			.filter(|version| {
-				version.is_distinct()
-					&& pi_vfs::dir_handle::host::stable_stamps_of(&file, &version.stamp)
-			});
+			.and_then(|meta| trusted_version(&file, file_version(&meta)));
 		// No file identity off Unix: grep compares rows instead of trusting them.
 		#[cfg(not(unix))]
 		let version = None;
@@ -961,6 +970,26 @@ mod tests {
 			.record_file_versioned(Path::new("/proc/self/status"), None)
 			.expect("procfs is readable");
 		assert_eq!(version, None);
+	}
+
+	/// The store gives a file no version when its version names no inode or
+	/// no ctime, as some FUSE and virtual filesystems report: every version
+	/// of such a file looks the same.
+	#[cfg(unix)]
+	#[test]
+	fn a_version_naming_no_inode_or_ctime_is_not_trusted() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("a.txt");
+		std::fs::write(&path, "text\n").unwrap();
+		let file = std::fs::File::open(&path).unwrap();
+		let version = file_version(&file.metadata().unwrap());
+		assert_eq!(trusted_version(&file, version), Some(version));
+		let mut no_inode = version;
+		no_inode.stamp.ino = 0;
+		assert_eq!(trusted_version(&file, no_inode), None);
+		let mut no_ctime = version;
+		no_ctime.stamp.ctime = 0;
+		assert_eq!(trusted_version(&file, no_ctime), None);
 	}
 
 	#[test]

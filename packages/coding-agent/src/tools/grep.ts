@@ -539,9 +539,17 @@ function searchTimeoutError(err: unknown): ToolError | undefined {
 	);
 }
 
-/** `text` without trailing Unicode white space, as native grep (Rust's `trim_end`) prints a line. */
+const WHITE_SPACE_UNIT = /\p{White_Space}/u;
+
+/**
+ * `text` without trailing Unicode white space, as native grep (Rust's `trim_end`) prints a line.
+ * A backward scan, one test per UTF-16 unit, since every White_Space character is one unit; an
+ * end-anchored regex retries at each position of an inner run and is quadratic in it.
+ */
 function trimEndWhiteSpace(text: string): string {
-	return text.replace(/\p{White_Space}+$/u, "");
+	let end = text.length;
+	while (end > 0 && WHITE_SPACE_UNIT.test(text[end - 1]!)) end--;
+	return end === text.length ? text : text.slice(0, end);
 }
 
 /** Names of the files a per-file cap trimmed: the first few, then a count. */

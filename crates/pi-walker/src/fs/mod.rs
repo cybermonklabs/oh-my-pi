@@ -823,6 +823,27 @@ pub(crate) mod seam {
 		Parent,
 		/// A stat by path; only [`before_stat`] hooks run here.
 		Stat,
+		/// The first read of a grep file root just opened by path; only
+		/// [`before_read`] hooks run here.
+		Read,
+	}
+
+	/// Which calls a hook waits for.
+	#[derive(Clone, Copy, PartialEq, Eq)]
+	enum Waits {
+		Open,
+		Stat,
+		Read,
+	}
+
+	impl Waits {
+		const fn of(open: Open) -> Self {
+			match open {
+				Open::Stat => Self::Stat,
+				Open::Read => Self::Read,
+				Open::Path | Open::At | Open::Beneath | Open::Parent => Self::Open,
+			}
+		}
 	}
 
 	type Fail = Box<dyn FnMut(Open) -> Option<io::Error>>;
@@ -861,15 +882,15 @@ pub(crate) mod seam {
 
 	type Hook = Box<dyn FnOnce(Open) + Send>;
 
-	/// Hooks by entry name, and whether they wait for a stat.
-	static HOOKS: Mutex<Vec<(Vec<u8>, bool, Hook)>> = Mutex::new(Vec::new());
+	/// Hooks by entry name, and which calls they wait for.
+	static HOOKS: Mutex<Vec<(Vec<u8>, Waits, Hook)>> = Mutex::new(Vec::new());
 
 	/// Runs `hook` just before the first open of an entry named `name`.
 	#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix swap tests register hooks"))]
 	pub(crate) fn before_open(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
 		HOOKS
 			.lock()
-			.push((name.as_bytes().to_vec(), false, Box::new(hook)));
+			.push((name.as_bytes().to_vec(), Waits::Open, Box::new(hook)));
 	}
 
 	/// Runs `hook` just before the first stat of an entry named `name`.
@@ -877,18 +898,27 @@ pub(crate) mod seam {
 	pub(crate) fn before_stat(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
 		HOOKS
 			.lock()
-			.push((name.as_bytes().to_vec(), true, Box::new(hook)));
+			.push((name.as_bytes().to_vec(), Waits::Stat, Box::new(hook)));
+	}
+
+	/// Runs `hook` after grep opens a file root named `name` by path and
+	/// before it first reads it.
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only a Unix test regrows a file root"))]
+	pub(crate) fn before_read(name: &str, hook: impl FnOnce(Open) + Send + 'static) {
+		HOOKS
+			.lock()
+			.push((name.as_bytes().to_vec(), Waits::Read, Box::new(hook)));
 	}
 
 	/// Runs (once) the hook registered for `name` and this kind of call, if
 	/// any.
 	pub(crate) fn fire(name: &[u8], open: Open) {
-		let stat = open == Open::Stat;
+		let waits = Waits::of(open);
 		let hook = {
 			let mut hooks = HOOKS.lock();
 			let found = hooks
 				.iter()
-				.position(|(hooked, on_stat, _)| hooked == name && *on_stat == stat);
+				.position(|(hooked, on, _)| hooked == name && *on == waits);
 			found.map(|index| hooks.swap_remove(index).2)
 		};
 		if let Some(hook) = hook {
