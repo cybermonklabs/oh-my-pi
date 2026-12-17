@@ -913,14 +913,8 @@ function knownIds(ids: Iterable<string>): (candidate: string) => string | undefi
 }
 
 /**
- * What a message may print of `model`'s own id: the id where the registry holds that exact `provider/id`, or one id
- * that matches it without regard to case ({@link knownIds}; the id then prints as the model holds it, since nothing is
- * left out), or where it is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such a model
- * from. Otherwise the model prints as the longest held id its id starts with up to a `:` or `@`
- * ({@link longestKnownPrefix}, the rule a gone identity follows too), and an OpenRouter requested-id clone whose id
- * holds no such id (a date stripped from it) as the held model it was cloned from, with its suffix only where that is
- * one of {@link OPENROUTER_VARIANTS} and an `@` part as a route left out. A held id that is cut prints in its own
- * spelling. Any other id is not printed.
+ * What a message may print of `model`'s own id. A name that leaves nothing out (no hidden id, suffix or route) is the
+ * id exactly as the model holds it; a catalog spelling prints only where the id is cut ({@link cutModelId}).
  */
 function printableModelId(
 	model: Model<Api>,
@@ -931,7 +925,22 @@ function printableModelId(
 		.getAll("all")
 		.filter(candidate => candidate.provider === model.provider)
 		.map(candidate => candidate.id);
-	const known = knownIds(held);
+	const printed = cutModelId(model, knownIds(held));
+	return printed.idHidden === undefined && printed.routeHidden !== true ? { id: model.id } : printed;
+}
+
+/**
+ * Where {@link printableModelId} cuts `model`'s id: nowhere where the registry holds the id (`known`, {@link knownIds})
+ * or where it is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such a model from;
+ * otherwise after the longest held id it starts with up to a `:` or `@` ({@link longestKnownPrefix}, the rule a gone
+ * identity follows too), and for an OpenRouter requested-id clone whose id holds no such id (a date stripped from it)
+ * after the held model it was cloned from, with its suffix kept only where that is one of {@link OPENROUTER_VARIANTS}
+ * and an `@` part left out as a route. Any other id is not printed.
+ */
+function cutModelId(
+	model: Model<Api>,
+	known: (candidate: string) => string | undefined,
+): { id: string | undefined; routeHidden?: boolean; idHidden?: "suffix" | "id" } {
 	if (known(model.id) !== undefined) return { id: model.id };
 	if (model.provider.toLowerCase() === AMAZON_BEDROCK_PROVIDER && BEDROCK_INFERENCE_PROFILE_ARN.test(model.id)) {
 		return { id: model.id };
@@ -956,15 +965,25 @@ function printableModelId(
 }
 
 /**
- * What a message may print of the identity of a model the registry no longer holds: the identity exactly as stored,
- * where it is a bundled catalog `provider/id` ({@link knownIds}) and so leaves nothing out; else the longest bundled id
- * it starts with up to a `:` or `@` ({@link longestKnownPrefix}, as a held model prints), in that id's own spelling;
- * else the identity cut at the first `@` that can start a route (one after the provider segment and the id's first
- * character, since an id is never empty), whatever the route holds, and an OpenRouter id cut again at its first `:`
- * unless what follows is one of {@link OPENROUTER_VARIANTS} (a requested-id clone's suffix). What comes before that
- * `@` still prints. An identity with no provider segment, which this code never writes, prints none of its text.
+ * What a message may print of the identity of a model the registry no longer holds. A name that leaves nothing out (no
+ * hidden id, suffix or route) is the identity exactly as stored; a catalog spelling prints only where the identity is
+ * cut ({@link cutGoneIdentity}).
  */
 function printableGoneIdentity(identity: string): PrintedSelector {
+	const printed = cutGoneIdentity(identity);
+	return printed.idHidden === undefined && !printed.routeHidden ? { selector: identity, routeHidden: false } : printed;
+}
+
+/**
+ * Where {@link printableGoneIdentity} cuts an identity: nowhere where it is a bundled catalog `provider/id`
+ * ({@link knownIds}), so a catalog id that holds a `:` or `@` stays whole; else after the longest bundled id it starts
+ * with up to a `:` or `@` ({@link longestKnownPrefix}, as a held model is cut), in that id's own spelling; else at the
+ * first `@` that can start a route (one after the provider segment and the id's first character, since an id is never
+ * empty), whatever the route holds, and an OpenRouter id again at its first `:` unless what follows is one of
+ * {@link OPENROUTER_VARIANTS} (a requested-id clone's suffix). What comes before that `@` still prints. An identity
+ * with no provider segment, which this code never writes, prints none of its text.
+ */
+function cutGoneIdentity(identity: string): PrintedSelector {
 	const slash = identity.indexOf("/");
 	if (slash <= 0) return { selector: "an unknown model", routeHidden: false, idHidden: "id" };
 	const provider = identity.slice(0, slash);

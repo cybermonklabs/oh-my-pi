@@ -3295,6 +3295,16 @@ describe("model names in errors returned to a parent", () => {
 		);
 	});
 
+	// A known variant after a catalog id hides nothing, so the stored identity prints as written, case included.
+	test.each(["openrouter/OPENAI/GPT-5.4-PRO:free", "openrouter/openai/gpt-5.4-pro:FREE"])(
+		"a gone catalog id with a variant prints exactly as stored: %s",
+		identity => {
+			expect(getBundledModel("openrouter", "openai/gpt-5.4-pro" as never)).toBeDefined();
+			expect(getBundledModel("openrouter", "openai/gpt-5.4-pro:free" as never)).toBeUndefined();
+			expect(describeModelIdentity(identity, undefined, empty)).toBe(identity);
+		},
+	);
+
 	test("a route after a suffix that is no variant is left out and said so", () => {
 		expect(getBundledModel("openrouter", "alibaba/happyhorse-1.0" as never)).toBeDefined();
 		expect(

@@ -1249,6 +1249,33 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(result.error).not.toContain("probehost.example");
 	});
 
+	it("names a named clone with a variant and no credential exactly as requested", async () => {
+		// The resolver clones the bundled `ai21/jamba-large-1.7` into `AI21/JAMBA-LARGE-1.7:free`; nothing is hidden.
+		const bundled = getBundledModel("openrouter", "ai21/jamba-large-1.7" as never);
+		if (!bundled) throw new Error("Expected the bundled openrouter/ai21/jamba-large-1.7 model");
+		expect(getBundledModel("openrouter", "ai21/jamba-large-1.7:free" as never)).toBeUndefined();
+		const base = model("openrouter", "ai21/jamba-large-1.7");
+		const parent = workerModel(OTHER, false);
+		const result = await withoutAmbientCredentials(() =>
+			runNamedWorker(
+				"NamedVariantCloneNoCredOff",
+				[base, parent],
+				namedWorkerSettings({ "task.namedModelFallback": false }),
+				{
+					agentModel: ["openrouter/AI21/JAMBA-LARGE-1.7:free"],
+					parentActiveModelPattern: OTHER,
+					authedProviders: ["google"],
+				},
+			),
+		);
+		expect(parent.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.error).toContain(
+			"No working credentials for named subagent model: openrouter/AI21/JAMBA-LARGE-1.7:free",
+		);
+		expect(result.error).not.toContain("openrouter/AI21/JAMBA-LARGE-1.7:free (");
+	});
+
 	it("still substitutes the parent's model on missing spawn credentials by default", async () => {
 		const named = workerModel(NAMED, false);
 		const parent = workerModel(OTHER, false);
