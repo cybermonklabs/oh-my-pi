@@ -6,6 +6,7 @@ mod xkb;
 
 use std::{
 	cell::OnceCell,
+	ffi::OsString,
 	os::{fd::AsRawFd, unix::net::UnixStream},
 	path::PathBuf,
 };
@@ -25,8 +26,8 @@ use crate::desktop::{
 	},
 };
 
-/// Logical monitor geometry from the portal ScreenCast stream, paired with the
-/// physical PipeWire buffer size.
+/// Logical monitor geometry from the portal `ScreenCast` stream, paired with
+/// the physical `PipeWire` buffer size.
 ///
 /// The captured buffer is in physical pixels, while libei and AT-SPI address
 /// the monitor in the compositor's logical coordinate space. On a scaled
@@ -131,6 +132,11 @@ impl PortalGeometry {
 	}
 }
 
+/// Reads `LIBEI_SOCKET`. [`WaylandBackend::new`] reads the environment; a
+/// test names its own socket and writes no environment, which every thread
+/// reads.
+type LibeiSocketReader = Box<dyn Fn() -> Option<OsString> + Send>;
+
 pub struct WaylandBackend {
 	#[cfg_attr(
 		not(feature = "wayland-pipewire"),
@@ -143,6 +149,7 @@ pub struct WaylandBackend {
 	/// Why native input can never work here, probed once without a prompt;
 	/// `None` when it may.
 	input_unavailable: OnceCell<Option<String>>,
+	libei_socket:      LibeiSocketReader,
 	displays:          Vec<DesktopDisplay>,
 	/// The PID that listens on the Wayland socket: gnome-shell on GNOME, whose
 	/// own AT-SPI frames never count as the focused application window. On
@@ -190,15 +197,17 @@ impl WaylandBackend {
 			ax_error,
 			input: None,
 			input_unavailable: OnceCell::new(),
+			libei_socket: Box::new(|| std::env::var_os("LIBEI_SOCKET")),
 			displays: Vec::new(),
 			compositor_pid: compositor_pid(),
 		}
 	}
 
-	/// Read on every call: a `LIBEI_SOCKET` set later in the session reaches
-	/// EIS directly, whatever the cached portal probe found.
-	fn input_unavailable(&self) -> Option<&str> {
-		if std::env::var_os("LIBEI_SOCKET").is_some() {
+	/// `direct_eis`: `LIBEI_SOCKET` is set, which the caller reads on every
+	/// call. A socket set later in the session reaches EIS directly, whatever
+	/// the cached portal probe found.
+	fn input_unavailable(&self, direct_eis: bool) -> Option<&str> {
+		if direct_eis {
 			return None;
 		}
 		self
@@ -227,10 +236,12 @@ impl WaylandBackend {
 		control::check()?;
 		Self::window_input_error(target, kind)?;
 		if self.input.is_none() {
-			if let Some(reason) = self.input_unavailable() {
+			// One read for both: the portal check and libei see the same value.
+			let libei_socket = (self.libei_socket)();
+			if let Some(reason) = self.input_unavailable(libei_socket.is_some()) {
 				return Err(DesktopError::permission_denied(reason));
 			}
-			self.input = Some(libei::Libei::new()?);
+			self.input = Some(libei::Libei::new(libei_socket)?);
 		}
 		let input = self.input.as_mut().expect("libei was initialized");
 		let result = action(input);
@@ -256,7 +267,10 @@ impl WaylandBackend {
 
 impl Backend for WaylandBackend {
 	fn capabilities(&mut self) -> DesktopCapabilities {
-		let input_unavailable = self.input.is_none() && self.input_unavailable().is_some();
+		let input_unavailable = self.input.is_none()
+			&& self
+				.input_unavailable((self.libei_socket)().is_some())
+				.is_some();
 		let input_permission = if self.input.is_some() {
 			"granted"
 		} else if input_unavailable {
@@ -497,15 +511,23 @@ impl Backend for WaylandBackend {
 #[cfg(test)]
 mod tests {
 	use std::{
+		collections::BTreeMap,
+		ffi::OsStr,
 		io::ErrorKind,
-		os::unix::net::UnixListener,
-		sync::{Mutex, mpsc},
+		os::unix::{
+			fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+			net::UnixListener,
+		},
+		path::Path,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, AtomicUsize, Ordering},
+			mpsc,
+		},
 		thread,
 	};
 
 	use super::*;
-
-	static LIBEI_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 	fn backend_without_services() -> WaylandBackend {
 		WaylandBackend {
@@ -514,119 +536,138 @@ mod tests {
 			ax_error:          None,
 			input:             None,
 			input_unavailable: OnceCell::from(None),
+			libei_socket:      Box::new(|| None),
 			displays:          Vec::new(),
 			compositor_pid:    None,
 		}
 	}
-	/// Holds `LIBEI_ENV_LOCK` with `LIBEI_SOCKET` set to a test's value (removed
-	/// for `None`) and puts the previous value back when dropped, also while a
-	/// failing test unwinds, so no later test sees a leaked value.
-	struct LibeiSocket {
-		previous: Option<std::ffi::OsString>,
-		_lock:    std::sync::MutexGuard<'static, ()>,
+
+	/// A backend that reads `LIBEI_SOCKET` through `libei_socket` and opens no
+	/// desktop service: no AT-SPI bus, compositor or restore token.
+	fn backend_reading(libei_socket: LibeiSocketReader) -> WaylandBackend {
+		WaylandBackend { libei_socket, ..backend_without_services() }
 	}
 
-	impl LibeiSocket {
-		fn set(value: Option<&std::ffi::OsStr>) -> Self {
-			let lock = LIBEI_ENV_LOCK
-				.lock()
-				.unwrap_or_else(std::sync::PoisonError::into_inner);
-			let previous = std::env::var_os("LIBEI_SOCKET");
-			// SAFETY: LIBEI_ENV_LOCK is held, and every test that writes
-			// LIBEI_SOCKET or asserts on what it reads takes it first; std
-			// serializes the other env reads.
-			unsafe {
-				match value {
-					Some(value) => std::env::set_var("LIBEI_SOCKET", value),
-					None => std::env::remove_var("LIBEI_SOCKET"),
-				}
-			}
-			Self { previous, _lock: lock }
-		}
+	/// A path of this test's own in the temporary directory; nothing is there
+	/// until a test creates it.
+	fn private_path() -> PathBuf {
+		static NEXT: AtomicUsize = AtomicUsize::new(0);
+		std::env::temp_dir().join(format!(
+			"omp-libei-test-{}-{}",
+			std::process::id(),
+			NEXT.fetch_add(1, Ordering::Relaxed)
+		))
 	}
 
-	impl Drop for LibeiSocket {
+	/// A [`LibeiSocketReader`] that always names `socket`.
+	fn libei_socket_at(socket: PathBuf) -> LibeiSocketReader {
+		Box::new(move || Some(socket.clone().into_os_string()))
+	}
+
+	/// Removes a file, socket or directory when dropped, also while a failed
+	/// assertion unwinds.
+	struct RemoveOnDrop(PathBuf);
+
+	impl Drop for RemoveOnDrop {
 		fn drop(&mut self) {
-			// SAFETY: as in `set`; the lock field is released only after this
-			// body.
-			unsafe {
-				match self.previous.take() {
-					Some(previous) => std::env::set_var("LIBEI_SOCKET", previous),
-					None => std::env::remove_var("LIBEI_SOCKET"),
-				}
-			}
+			let _ = if self.0.is_dir() {
+				std::fs::remove_dir_all(&self.0)
+			} else {
+				std::fs::remove_file(&self.0)
+			};
 		}
 	}
 
-	fn with_fake_libei(action: impl FnOnce(&mut WaylandBackend)) -> bool {
-		let socket = std::env::temp_dir().join(format!("omp-libei-test-{}", std::process::id()));
-		let _env = LibeiSocket::set(Some(socket.as_os_str()));
-		let _ = std::fs::remove_file(&socket);
-		let listener = UnixListener::bind(&socket).expect("bind fake libei socket");
-		listener
-			.set_nonblocking(true)
-			.expect("make fake libei socket nonblocking");
-		let (stop_tx, stop_rx) = mpsc::channel();
-		let accepted = thread::spawn(move || {
-			loop {
-				match listener.accept() {
-					Ok(_) => return true,
-					Err(err) if err.kind() == ErrorKind::WouldBlock => {
-						if !matches!(
-							stop_rx.recv_timeout(std::time::Duration::from_millis(10)),
-							Err(mpsc::RecvTimeoutError::Timeout)
-						) {
-							return false;
-						}
-					},
-					Err(err) => panic!("fake libei listener: {err}"),
+	/// A listener on a socket that counts the connections to it. Dropping it,
+	/// also while a failed assertion unwinds, stops the listener and removes
+	/// the socket.
+	struct FakeLibei {
+		connections: Arc<AtomicUsize>,
+		_stop:       mpsc::Sender<()>,
+		_socket:     RemoveOnDrop,
+	}
+
+	impl FakeLibei {
+		fn listen(socket: PathBuf) -> Self {
+			let _ = std::fs::remove_file(&socket);
+			let listener = UnixListener::bind(&socket).expect("bind fake libei socket");
+			// Owned from here, so a failure in the rest of the setup removes it.
+			let socket = RemoveOnDrop(socket);
+			listener
+				.set_nonblocking(true)
+				.expect("make fake libei socket nonblocking");
+			let connections = Arc::new(AtomicUsize::new(0));
+			let (stop, stop_rx) = mpsc::channel::<()>();
+			let counter = Arc::clone(&connections);
+			thread::spawn(move || {
+				loop {
+					match listener.accept() {
+						// Counted before the stream closes: a client that saw it
+						// close is already counted.
+						Ok(_stream) => {
+							counter.fetch_add(1, Ordering::SeqCst);
+						},
+						Err(err) if err.kind() == ErrorKind::WouldBlock => {
+							if !matches!(
+								stop_rx.recv_timeout(std::time::Duration::from_millis(10)),
+								Err(mpsc::RecvTimeoutError::Timeout)
+							) {
+								return;
+							}
+						},
+						Err(err) => panic!("fake libei listener: {err}"),
+					}
 				}
-			}
-		});
-		let mut backend = WaylandBackend::new(DisplaySelector::All);
+			});
+			Self { connections, _stop: stop, _socket: socket }
+		}
+
+		fn connections(&self) -> usize {
+			self.connections.load(Ordering::SeqCst)
+		}
+
+		fn connected(&self) -> bool {
+			self.connections() > 0
+		}
+	}
+
+	/// Builds a backend whose `LIBEI_SOCKET` names a [`FakeLibei`], runs
+	/// `action` on it, and says whether anything connected to the fake.
+	fn with_fake_libei(action: impl FnOnce(&mut WaylandBackend)) -> bool {
+		let socket = private_path();
+		let libei = FakeLibei::listen(socket.clone());
+		let mut backend = backend_reading(libei_socket_at(socket));
 		action(&mut backend);
-		let _ = stop_tx.send(());
-		let connected = accepted.join().expect("fake libei listener");
-		let _ = std::fs::remove_file(socket);
-		connected
+		libei.connected()
 	}
 
 	#[test]
-	fn readonly_backend_creation_does_not_connect_to_libei() {
+	fn a_capability_query_does_not_connect_to_libei() {
 		let mut capabilities = None;
 		let connected = with_fake_libei(|backend| capabilities = Some(backend.capabilities()));
-		assert!(!connected, "read-only backend construction connected to libei");
+		assert!(!connected, "a capability query connected to libei");
 		let capabilities = capabilities.expect("Wayland capabilities");
 		assert!(capabilities.input);
 		assert_eq!(capabilities.input_permission, "prompt-or-granted");
 	}
 
-	/// Runs `action` with `LIBEI_SOCKET` unset, under the same lock as
-	/// `with_fake_libei`: `input_unavailable` reads the variable on every call,
-	/// so a fake socket from a test on another thread would otherwise report
-	/// input as reachable.
-	fn without_libei_socket(action: impl FnOnce()) {
-		let _env = LibeiSocket::set(None);
-		action();
-	}
-
+	/// `LIBEI_SOCKET` is unset for this backend: a socket would report input
+	/// as reachable whatever the portal probe found.
 	#[test]
 	fn a_desktop_without_a_remote_desktop_portal_reports_and_refuses_input() {
-		without_libei_socket(|| {
-			let mut backend = backend_without_services();
-			backend.input_unavailable = OnceCell::from(Some("no RemoteDesktop portal".to_owned()));
-			let capabilities = backend.capabilities();
-			assert!(!capabilities.input);
-			assert!(!capabilities.held_input);
-			assert_eq!(capabilities.input_permission, "unavailable");
-			let source = control::CancellationSource::default();
-			let error = backend
-				.type_text(&Target::Desktop, "x", DeliveryMode::Foreground, &source.token())
-				.unwrap_err();
-			assert_eq!(error.code.as_str(), "PermissionDenied");
-			assert!(error.message.contains("no RemoteDesktop portal"), "{}", error.message);
-			assert!(backend.input.is_none());
-		});
+		let mut backend = backend_without_services();
+		backend.input_unavailable = OnceCell::from(Some("no RemoteDesktop portal".to_owned()));
+		let capabilities = backend.capabilities();
+		assert!(!capabilities.input);
+		assert!(!capabilities.held_input);
+		assert_eq!(capabilities.input_permission, "unavailable");
+		let source = control::CancellationSource::default();
+		let error = backend
+			.type_text(&Target::Desktop, "x", DeliveryMode::Foreground, &source.token())
+			.unwrap_err();
+		assert_eq!(error.code.as_str(), "PermissionDenied");
+		assert!(error.message.contains("no RemoteDesktop portal"), "{}", error.message);
+		assert!(backend.input.is_none());
 	}
 
 	#[test]
@@ -659,37 +700,219 @@ mod tests {
 		assert!(connected, "a cached portal absence blocked the LIBEI_SOCKET route");
 	}
 
+	/// `LIBEI_SOCKET` names a path where nothing listens until the test
+	/// switches it to a different path with a listener. The first request
+	/// fails, the capability query still reads the dead path, and the request
+	/// after the switch must connect to the new path, not to an address read
+	/// before it.
 	#[test]
 	fn failed_input_request_allows_another_connection_attempt() {
-		let connected = with_fake_libei(|backend| {
-			let socket = std::env::var_os("LIBEI_SOCKET").expect("fake libei socket");
-			unsafe {
-				std::env::set_var(
-					"LIBEI_SOCKET",
-					std::path::Path::new(&socket).with_extension("missing"),
-				)
+		let missing = private_path();
+		let listening = private_path();
+		let libei = FakeLibei::listen(listening.clone());
+		let live = Arc::new(AtomicBool::new(false));
+		let mut backend = backend_reading({
+			let live = Arc::clone(&live);
+			Box::new(move || {
+				let socket = if live.load(Ordering::Relaxed) {
+					&listening
+				} else {
+					&missing
+				};
+				Some(socket.clone().into_os_string())
+			})
+		});
+		let first = backend
+			.type_text(
+				&Target::Desktop,
+				"hello",
+				DeliveryMode::Foreground,
+				&control::CancellationSource::default().token(),
+			)
+			.expect_err("missing socket must fail");
+		assert_eq!(first.code.as_str(), "PermissionDenied");
+		let caps = backend.capabilities();
+		assert!(caps.input);
+		assert_eq!(caps.input_permission, "prompt-or-granted");
+		live.store(true, Ordering::Relaxed);
+		let _ = backend.type_text(
+			&Target::Desktop,
+			"hello",
+			DeliveryMode::Foreground,
+			&control::CancellationSource::default().token(),
+		);
+		assert!(libei.connected(), "a failed input request prevented the next connection attempt");
+	}
+
+	/// The portal check and libei share one read of `LIBEI_SOCKET`, so the two
+	/// cannot see different values.
+	#[test]
+	fn an_input_request_reads_libei_socket_once() {
+		let socket = private_path();
+		let libei = FakeLibei::listen(socket.clone());
+		let reads = Arc::new(AtomicUsize::new(0));
+		let mut backend = backend_reading({
+			let reads = Arc::clone(&reads);
+			Box::new(move || {
+				reads.fetch_add(1, Ordering::SeqCst);
+				Some(socket.clone().into_os_string())
+			})
+		});
+		let _ = backend.type_text(
+			&Target::Desktop,
+			"hello",
+			DeliveryMode::Foreground,
+			&control::CancellationSource::default().token(),
+		);
+		assert!(libei.connected(), "desktop input did not connect to libei");
+		assert_eq!(
+			reads.load(Ordering::SeqCst),
+			1,
+			"an input request read LIBEI_SOCKET more than once"
+		);
+	}
+
+	/// The marker of the child process that
+	/// [`the_backend_reads_libei_socket_from_the_environment`] launches; its
+	/// value is a nonce.
+	const LIBEI_TEST_CHILD: &str = "PI_WAYLAND_LIBEI_TEST_CHILD";
+
+	/// The directories the parent makes in the child's private directory.
+	const CHILD_DIRS: [&str; 3] = ["home", "runtime", "state"];
+
+	/// The whole environment the parent gives the child: the marker with the
+	/// nonce, `LIBEI_SOCKET`, and state and runtime directories, home and a
+	/// session bus inside the private directory `dir`. Nothing listens on the
+	/// bus: a build that misses `LIBEI_SOCKET` asks the portal there and gets
+	/// no answer.
+	fn child_environment(dir: &Path, nonce: &str) -> BTreeMap<OsString, OsString> {
+		[
+			(LIBEI_TEST_CHILD, OsString::from(nonce)),
+			("LIBEI_SOCKET", dir.join("libei").into()),
+			("XDG_STATE_HOME", dir.join("state").into()),
+			("XDG_RUNTIME_DIR", dir.join("runtime").into()),
+			("HOME", dir.join("home").into()),
+			("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", dir.join("bus").display()).into()),
+		]
+		.into_iter()
+		.map(|(key, value)| (OsString::from(key), value))
+		.collect()
+	}
+
+	/// The nonce, when `vars` is the environment the parent builds: exactly
+	/// the variables of [`child_environment`], whose private directory exists,
+	/// is owned by this user with mode 0700, and holds only the empty
+	/// [`CHILD_DIRS`] and a `nonce` file that holds the marker's nonce. In any
+	/// other environment, such as one that inherited a marker from whatever
+	/// launched the tests, the process is the parent.
+	fn child_nonce(vars: &BTreeMap<OsString, OsString>) -> Option<String> {
+		let nonce = vars.get(OsStr::new(LIBEI_TEST_CHILD))?.to_str()?.to_owned();
+		let dir = Path::new(vars.get(OsStr::new("HOME"))?).parent()?;
+		if *vars != child_environment(dir, &nonce) {
+			return None;
+		}
+		let metadata = std::fs::symlink_metadata(dir).ok()?;
+		// SAFETY: geteuid has no preconditions.
+		let uid = unsafe { libc::geteuid() };
+		if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
+			return None;
+		}
+		let mut entries = 0;
+		for entry in std::fs::read_dir(dir).ok()? {
+			let entry = entry.ok()?;
+			let kind = entry.file_type().ok()?;
+			let name = entry.file_name();
+			let expected = if name == "nonce" {
+				kind.is_file() && std::fs::read(entry.path()).ok()? == nonce.as_bytes()
+			} else {
+				CHILD_DIRS.iter().any(|child| name == *child)
+					&& kind.is_dir()
+					&& std::fs::read_dir(entry.path()).ok()?.next().is_none()
 			};
-			let first = backend
-				.type_text(
-					&Target::Desktop,
-					"hello",
-					DeliveryMode::Foreground,
-					&control::CancellationSource::default().token(),
-				)
-				.expect_err("missing socket must fail");
-			assert_eq!(first.code.as_str(), "PermissionDenied");
-			let caps = backend.capabilities();
-			assert!(caps.input);
-			assert_eq!(caps.input_permission, "prompt-or-granted");
-			unsafe { std::env::set_var("LIBEI_SOCKET", socket) };
+			if !expected {
+				return None;
+			}
+			entries += 1;
+		}
+		(entries == CHILD_DIRS.len() + 1).then_some(nonce)
+	}
+
+	/// [`WaylandBackend::new`] reads `LIBEI_SOCKET` from the environment and
+	/// connects to it only for input. The test runs again in a child process
+	/// that gets the variable from `Command::env`, so no process writes an
+	/// environment its other threads read. The child gets nothing else from
+	/// the environment of the desktop that runs the tests: its state and
+	/// runtime directories, home and session bus are in a private directory,
+	/// and it has no `WAYLAND_DISPLAY`, so it reaches no compositor, portal or
+	/// restore token of that desktop. Only a process in exactly that
+	/// environment ([`child_nonce`]) acts as the child; every other process
+	/// launches one and checks that it ran.
+	#[test]
+	fn the_backend_reads_libei_socket_from_the_environment() {
+		if let Some(nonce) = child_nonce(&std::env::vars_os().collect()) {
+			let socket = std::env::var_os("LIBEI_SOCKET").expect("the parent sets LIBEI_SOCKET");
+			let libei = FakeLibei::listen(PathBuf::from(socket));
+			let mut backend = WaylandBackend::new(DisplaySelector::All);
+			let capabilities = backend.capabilities();
+			assert_eq!(libei.connections(), 0, "read-only backend construction connected to libei");
+			assert!(capabilities.input);
+			assert_eq!(capabilities.input_permission, "prompt-or-granted");
 			let _ = backend.type_text(
 				&Target::Desktop,
 				"hello",
 				DeliveryMode::Foreground,
 				&control::CancellationSource::default().token(),
 			);
-		});
-		assert!(connected, "a failed input request prevented the next connection attempt");
+			assert_eq!(libei.connections(), 1, "WaylandBackend::new did not read LIBEI_SOCKET");
+			println!("{LIBEI_TEST_CHILD} ran: {nonce}");
+			return;
+		}
+		let dir = private_path();
+		std::fs::DirBuilder::new()
+			.mode(0o700)
+			.create(&dir)
+			.expect("create the child's private directory");
+		let dir = RemoveOnDrop(dir);
+		// Set again: a umask that clears owner bits would narrow the mode.
+		std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
+			.expect("make the child's private directory 0700");
+		for name in CHILD_DIRS {
+			std::fs::create_dir(dir.0.join(name)).expect("create a private directory for the child");
+		}
+		let nonce = format!(
+			"{}-{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.expect("the clock is after 1970")
+				.as_nanos()
+		);
+		std::fs::write(dir.0.join("nonce"), &nonce).expect("write the child's nonce");
+		let environment = child_environment(&dir.0, &nonce);
+		// A child that rejected its environment would launch a child of its
+		// own, and that one another.
+		assert_eq!(
+			child_nonce(&environment).as_deref(),
+			Some(nonce.as_str()),
+			"the child would reject the environment built for it"
+		);
+		let test = concat!(module_path!(), "::the_backend_reads_libei_socket_from_the_environment");
+		let name = test.split_once("::").map_or(test, |(_, rest)| rest);
+		let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+			.args([name, "--exact", "--test-threads=1", "--nocapture"])
+			.env_clear()
+			.envs(&environment)
+			.output()
+			.expect("run the test in a child process");
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		assert!(
+			output.status.success()
+				&& stdout.contains(" 1 passed;")
+				&& stdout.contains(&format!("{LIBEI_TEST_CHILD} ran: {nonce}")),
+			"the child did not run the test ({}):\n{stdout}\n{}",
+			output.status,
+			String::from_utf8_lossy(&output.stderr)
+		);
 	}
 
 	#[test]

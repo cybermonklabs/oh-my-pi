@@ -77,7 +77,7 @@ fn parse_anchored_forms() {
 	let m = one("r:a|b=c");
 	assert_eq!(m.flags, f::RIGHT);
 	assert_eq!(
-		(m.line.clone(), m.right.clone(), m.word.clone()),
+		(m.line.clone(), m.right.clone(), m.word),
 		(vec![ch('a')], vec![ch('b')], vec![ch('c')])
 	);
 	let m = one("R:|=*");
@@ -148,7 +148,7 @@ fn ranges() {
 	// pattern_match1's 1 + index unchanged, as zsh 5.9 does.
 	assert_eq!(pattern_match_equivalence(&up, 0, 21, 'a'), Some('A'));
 	assert_eq!(pattern_match_equivalence(&up, 1, 21, 'a'), Some('B'));
-	assert!(pattern_match_full(&[p.clone()], b"b", &[up.clone()], b"B"));
+	assert!(pattern_match_full(std::slice::from_ref(&p), b"b", std::slice::from_ref(&up), b"B"));
 	assert!(!pattern_match_full(&[p], b"b", &[up], b"C"));
 }
 

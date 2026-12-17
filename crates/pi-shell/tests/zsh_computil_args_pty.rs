@@ -20,7 +20,7 @@
 mod pty_support;
 mod zsh_oracle;
 
-use std::{io, ops::Range, time::Duration};
+use std::{fmt::Write as _, io, ops::Range, time::Duration};
 
 use pty_support::{Pty, Spawn, TIMEOUT, ZLE_SYNC_SCRIPT, have_real_zsh, vt::Screen};
 
@@ -77,7 +77,7 @@ fn compare(labels: &[String], ours: &[Vec<String>], real: Option<&[Vec<String>]>
 			.iter()
 			.zip(r)
 			.position(|(a, b)| a != b)
-			.unwrap_or(o.len().min(r.len()));
+			.unwrap_or_else(|| o.len().min(r.len()));
 		bad.push(format!(
 			"=== {label}: screen {k} of {}/{} differs\n--- obash:\n{}\n--- zsh:\n{}",
 			o.len(),
@@ -521,7 +521,7 @@ fn completion_cases(table: &[Case], cases: Range<usize>) {
 			rc.push_str(s);
 			rc.push('\n');
 		}
-		rc.push_str(&format!("y{i}() {{\n{}\nprint -r -- @@{i}@@\n}}\n", table[i].setup.join("\n")));
+		write!(rc, "y{i}() {{\n{}\nprint -r -- @@{i}@@\n}}\n", table[i].setup.join("\n")).unwrap();
 		let mark = format!("@@{i}@@");
 		let run = |real: bool| -> io::Result<Vec<String>> {
 			let mut pty = spawn(real, &rc, 24, 80).spawn()?;

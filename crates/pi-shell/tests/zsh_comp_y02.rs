@@ -1196,31 +1196,32 @@ fn c014_documentation_example_for_options_input_nolistbee() {
 	run_case(&SUITE, 13);
 }
 
-/// Documentation example for options, input "list_bee"
+/// Documentation example for options, input `"list_bee"`
 #[test]
 fn c015_documentation_example_for_options_input_list_bee() {
 	run_case(&SUITE, 14);
 }
 
-/// Documentation example for options, input "ListBee"
+/// Documentation example for options, input `"ListBee"`
 #[test]
 fn c016_documentation_example_for_options_input_listbee() {
 	run_case(&SUITE, 15);
 }
 
-/// Documentation example for options, input "NOList"
+/// Documentation example for options, input `"NOList"`
 #[test]
 fn c017_documentation_example_for_options_input_nolist() {
 	run_case(&SUITE, 16);
 }
 
-/// Documentation example for options, input "NO_List\t__\tB\t"
+/// Documentation example for options, input `"NO_List\t__\tB\t"`
 #[test]
 fn c018_documentation_example_for_options_input_no_list_t_tb_t() {
 	run_case(&SUITE, 17);
 }
 
-/// Documentation example for options, input "__\tN\t__o\t___\tlist_\tbeep__\t"
+/// Documentation example for options, input
+/// `"__\tN\t__o\t___\tlist_\tbeep__\t"`
 #[test]
 fn c019_documentation_example_for_options_input_tn_t_o_t_tlist_tbeep() {
 	run_case(&SUITE, 18);
@@ -1238,13 +1239,13 @@ fn c021_documentation_example_for_options_input_tlist_tbeep_t() {
 	run_case(&SUITE, 20);
 }
 
-/// Documentation example for options, input "__no_listbe"
+/// Documentation example for options, input `"__no_listbe"`
 #[test]
 fn c022_documentation_example_for_options_input_no_listbe() {
 	run_case(&SUITE, 21);
 }
 
-/// Documentation example for options, input "nonono_listbe"
+/// Documentation example for options, input `"nonono_listbe"`
 #[test]
 fn c023_documentation_example_for_options_input_nonono_listbe() {
 	run_case(&SUITE, 22);
@@ -1359,7 +1360,7 @@ fn c040_documentation_example_using_r_a_z0_9_r_input_2() {
 }
 
 /// r:[^A-Z0-9]||[A-Z0-9]=** should not complete H, FH, 2 or 52, but should
-/// complete FoH and 5b2. (zsh 5.9 itself fails upstream's expectation: `f`
+/// complete `FoH` and 5b2. (zsh 5.9 itself fails upstream's expectation: `f`
 /// flag; pinned to its actual report)
 #[test]
 fn c041_r_a_z0_9_a_z0_9_should_not_complete_h_fh_2_or_52_but_should() {
@@ -1387,7 +1388,7 @@ fn c044_bug_from_workers_7311() {
 	run_case(&SUITE, 43);
 }
 
-/// Bug from workers_7311
+/// Bug from `workers_7311`
 #[test]
 fn c045_bug_from_workers_7311() {
 	run_case(&SUITE, 44);

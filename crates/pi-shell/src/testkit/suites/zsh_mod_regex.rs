@@ -37,9 +37,9 @@ fn regex_match_sets_match_variables() {
 		zsh(r#"[[ xyz =~ "(q)?y" ]]; echo $? $MATCH "[$match]" "[$mbegin]" "[$mend]""#),
 		ok("0 y [] [-1] [-1]\n")
 	);
-	assert_eq!(zsh(r#"[[ abc =~ x ]]; echo $? ${+MATCH}"#), ok("1 0\n"));
+	assert_eq!(zsh(r"[[ abc =~ x ]]; echo $? ${+MATCH}"), ok("1 0\n"));
 	assert_eq!(zsh(r#"[[ abc =~ b ]] && echo yes; [[ abc =~ "^b" ]] || echo no"#), ok("yes\nno\n"));
-	assert_eq!(zsh(r#"x='a.c'; [[ abc =~ $x ]]; echo $? $MATCH"#), ok("0 abc\n"));
+	assert_eq!(zsh(r"x='a.c'; [[ abc =~ $x ]]; echo $? $MATCH"), ok("0 abc\n"));
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn regex_match_options() {
 		ok("0 3 b b ''\n")
 	);
 	assert_eq!(
-		zsh(r#"[[ ABC =~ b ]]; echo $?; setopt nocasematch; [[ ABC =~ b ]]; echo $? $MATCH"#),
+		zsh(r"[[ ABC =~ b ]]; echo $?; setopt nocasematch; [[ ABC =~ b ]]; echo $? $MATCH"),
 		ok("1\n0 B\n")
 	);
 	assert_eq!(

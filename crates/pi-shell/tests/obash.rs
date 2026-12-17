@@ -196,7 +196,10 @@ show "$1"
 fn externals_start_where_read_stopped() {
 	let dir = tempfile::tempdir().unwrap();
 	let file = dir.path().join("lines");
-	let text: String = (1..=5000).map(|i| format!("line {i}\n")).collect();
+	let text = (1..=5000).fold(String::new(), |mut text, i| {
+		writeln!(text, "line {i}").unwrap();
+		text
+	});
 	fs::write(&file, text).unwrap();
 	let script = r#"{ read -r a; /usr/bin/true; read -r b; /usr/bin/wc -l | /usr/bin/tr -d ' '; } < "$1"
 exec 3< "$1"

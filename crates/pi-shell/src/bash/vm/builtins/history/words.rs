@@ -252,6 +252,10 @@ mod tests {
 
 	/// Goldens: zsh 5.9 `$historywords` of the same lines read with `-i`.
 	#[test]
+	#[expect(
+		clippy::literal_string_with_formatting_args,
+		reason = "Bash parameter expansion is intentional fixture syntax, not Rust formatting."
+	)]
 	fn lexer_words_match_zsh() {
 		assert_eq!(words(": a;b|c>d 2>&1 &&e \"x y\" 'q' $(ls -l) ${x:-y} `pwd` x=1 a\\[1]=2"), [
 			":", "a", ";", "b", "|", "c", ">", "d", "2>&", "1", "&&", "e", "\"x y\"", "'q'",

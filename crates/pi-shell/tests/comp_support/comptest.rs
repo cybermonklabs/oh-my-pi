@@ -219,7 +219,7 @@ pub fn report(log: &str) -> Vec<String> {
 				Marker::Description(text) => lines.push(format!("DESCRIPTION:{{{text}}}")),
 				Marker::Message(text) => lines.push(format!("MESSAGE:{{{text}}}")),
 				Marker::Compadd(text) => {
-					lines.push(format!("COMPADD:{{{}}}", text.replace(['\r', '\n'], "")))
+					lines.push(format!("COMPADD:{{{}}}", text.replace(['\r', '\n'], "")));
 				},
 				Marker::InsertPositions(text) => {
 					lines.push(format!("INSERT_POSITIONS:{{{}}}", text.replace(['\r', '\n'], "")));

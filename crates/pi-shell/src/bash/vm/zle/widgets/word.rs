@@ -521,8 +521,7 @@ mod tests {
 		let cut: String = zle
 			.cutbuf
 			.as_ref()
-			.map(|c| c.buf.iter().collect())
-			.unwrap_or_default();
+			.map_or_default(|c| c.buf.iter().collect());
 		assert_eq!(cut, "two three");
 		e.cs = 0;
 		e.lastcmd = 0;

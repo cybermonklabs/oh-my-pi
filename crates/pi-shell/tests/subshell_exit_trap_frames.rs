@@ -44,64 +44,64 @@ async fn a_subshells_exit_trap_runs_above_the_function_frames() {
 	check(&[
 		// The reported row: a `( … )` subshell forked inside a function.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT; exit 4; }
 f() { ( report OWN ARG ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"EXIT=[OWN ARG] F=[report f]\nrc=4\n",
 			0,
 		),
 		// A nested function: the innermost frame is the one the trap sees.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 inner() { trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT; exit 4; }
 outer() { inner IN1 IN2; }
 f() { ( outer OUT1 ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"EXIT=[IN1 IN2] F=[inner outer f]\nrc=4\n",
 			0,
 		),
 		// A command substitution's subshell.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT; exit 4; }
 f() { x=$( report OWN ARG ); echo "rc=$? x=[$x]"; }
-f F1 F2"##,
+f F1 F2"#,
 			"rc=4 x=[EXIT=[OWN ARG] F=[report f]]\n",
 			0,
 		),
 		// A pipeline stage's subshell.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT; exit 4; }
 f() { report OWN ARG | cat; echo "rc=${PIPESTATUS[0]}"; }
-f F1 F2"##,
+f F1 F2"#,
 			"EXIT=[OWN ARG] F=[report f]\nrc=4\n",
 			0,
 		),
 		// A background job's subshell.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT; exit 4; }
 f() { ( report OWN ARG & wait $! ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"EXIT=[OWN ARG] F=[report f]\nrc=4\n",
 			0,
 		),
 		// A subshell nested in a subshell: the inner trap reports the
 		// function's arguments, the outer subshell survives with status 0.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT; exit 4; }
 f() { ( ( report OWN ARG ); echo "mid=$?" ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"EXIT=[OWN ARG] F=[report f]\nmid=4\nrc=0\n",
 			0,
 		),
 		// `exit` from a `.` file inside the subshell: the sourced level is on
 		// `FUNCNAME` too.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 d=$(mktemp -d)
 cat > "$d/src.sh" <<'EOF'
 trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT
@@ -110,16 +110,16 @@ EOF
 report() { . "$d/src.sh"; }
 f() { ( report OWN ARG ); echo "rc=$?"; }
 f F1 F2
-rm -rf "$d""##,
+rm -rf "$d""#,
 			"EXIT=[OWN ARG] F=[source report f]\nrc=4\n",
 			0,
 		),
 		// A subshell forked outside any function keeps the shell's own
 		// parameters: the rule is about frames, not about subshells.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 f() { ( trap 'echo "EXIT=[$*] F=[${FUNCNAME[*]}]"' EXIT; exit 4 ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"EXIT=[F1 F2] F=[f]\nrc=4\n",
 			0,
 		),
@@ -135,29 +135,29 @@ f F1 F2"##,
 async fn an_exit_inside_the_subshells_exit_trap_does_not_restart_it() {
 	check(&[
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap 'echo "T1=[$*] F=[${FUNCNAME[*]}]"; exit 9' EXIT; exit 4; }
 f() { ( report OWN ARG ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"T1=[OWN ARG] F=[report f]\nrc=9\n",
 			0,
 		),
 		// A fatal expansion error inside that trap ends it with the status the
 		// trap started with, the same rule the root shell's trap follows.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap ': ${nope?boom}' EXIT; exit 4; }
 f() { ( report OWN ARG ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"rc=4\n",
 			0,
 		),
 		// `set -e; false` inside the trap decides the status, once.
 		(
-			r##"set -- s1 s2
+			r#"set -- s1 s2
 report() { trap 'echo "T1=[$*]"; set -e; false; echo NOPE' EXIT; exit 4; }
 f() { ( report OWN ARG ); echo "rc=$?"; }
-f F1 F2"##,
+f F1 F2"#,
 			"T1=[OWN ARG]\nrc=1\n",
 			0,
 		),
