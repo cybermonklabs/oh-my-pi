@@ -885,8 +885,6 @@ type PromptDispatchOutcome = { sessionClaimed: boolean };
  * record of it is queued yet, so `agent_end` must not be published as terminal.
  */
 type TurnRequestingAsideAdmission = {
-	/** {@link AgentSession} `#userInterruptCount` when the send was made; a later interrupt folds the aside. */
-	userInterruptCount: number;
 	/** {@link AgentSession} `#sessionGeneration` of the session the record is sent to; a committed transition drops the aside. */
 	sessionGeneration: number;
 	/** Closes the window; safe to call more than once. */
@@ -1438,10 +1436,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  enqueue and fold/resume normally across an in-session interrupt, only a session identity
 	 *  change should drop them. */
 	#sessionGeneration = 0;
-	/** Bumped by every user interrupt (abort with {@link USER_INTERRUPT_LABEL}), live run or not. */
-	#userInterruptCount = 0;
-	/** Extension asides sent with `triggerTurn`, each mapped to {@link #userInterruptCount} when it was sent. */
-	readonly #turnRequestingAsides = new WeakMap<AgentMessage, number>();
+	/** Extension asides sent with `triggerTurn` (see {@link #strandedRecordWakes}). */
+	readonly #turnRequestingAsides = new WeakSet<AgentMessage>();
 	/** `triggerTurn` asides sent but not yet queued, folded or prompted (see {@link #admitTurnRequestingAside}). */
 	readonly #admittedTurnRequestingAsides = new Set<TurnRequestingAsideAdmission>();
 	/** Records out of every IRC queue and not yet given to a turn (see {@link RecordCustody}). */
@@ -1761,14 +1757,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Hands one aside record to a transition that has disconnected the agent, from any
 	 * {@link #dispatchCustomMessage} branch that can no longer deliver it itself. The
 	 * `triggerTurn` marker travels with it: without it a restored record is an ordinary aside,
-	 * which plan mode or an earlier interrupt's suppression folds instead of giving it the turn it
+	 * which plan mode or an interrupt's suppression folds instead of giving it the turn it
 	 * was promised ({@link #strandedRecordWakes}).
 	 */
 	#parkAsideForSessionTransition(
 		record: AgentMessage,
-		options: { triggerTurn: boolean; userInterruptCount: number; sessionGeneration: number },
+		options: { triggerTurn: boolean; sessionGeneration: number },
 	): void {
-		if (options.triggerTurn) this.#turnRequestingAsides.set(record, options.userInterruptCount);
+		if (options.triggerTurn) this.#turnRequestingAsides.add(record);
 		this.#irc.queueAside([record]);
 		this.#resumeIrcRecordsAfterSessionTransition(options.sessionGeneration);
 	}
@@ -1786,15 +1782,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether a stranded IRC/aside record starts a turn, or folds into context when no earlier record starts one. */
 	#strandedRecordWakes(record: AgentMessage): boolean {
 		// An extension aside sent with `triggerTurn` asked for a turn, the way a steer or follow-up
-		// with `triggerTurn` does. It gets one unless a user interrupt happened after it was sent;
-		// an earlier interrupt still in effect, or plan mode, does not fold it.
-		const requestedAtInterruptCount = this.#turnRequestingAsides.get(record);
-		if (requestedAtInterruptCount !== undefined) {
-			// A user interrupt since the send folds it, whether or not that interrupt latched
-			// suppression: since #17243 an Esc on an idle session latches none, and the gates below
-			// would then start the very turn the user stopped.
-			return requestedAtInterruptCount === this.#userInterruptCount;
-		}
+		// with `triggerTurn` does, so neither plan mode nor a user interrupt, before or after the
+		// send, folds it: a user who does not want that turn interrupts it once it runs.
+		if (this.#turnRequestingAsides.has(record)) return true;
 		// Plan mode: fold stranded IRC asides into context without waking an
 		// autonomous turn. Convergence to ask/resolve stays user-driven.
 		if (this.#planModeState?.enabled) return false;
@@ -1845,8 +1835,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  queue, so {@link #ircContinuationOwed} can no longer see the `agent_end` they carry as a
 	 *  pending record — the custody stands in for them, which is both why no other path may decide
 	 *  that end while the wake lives and why the single release below is where it is decided.
-	 *  Every way {@link #runIrcWake} can end reaches that release: a park, a drop, a deferral, an
-	 *  interrupt that folds the records, a prompt that fails. */
+	 *  Every way {@link #runIrcWake} can end reaches that release: a park, a drop, a deferral, a
+	 *  fold of every record, a prompt that fails. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
 		const custody = this.#takeRecordCustody();
 		void this.#runIrcWake(wakeRecords, custody)
@@ -1958,12 +1948,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// this wake — otherwise the wait would follow a successor turn (a queued
 		// follow-up or another stranded IRC wake started by abort cleanup),
 		// delaying the observation's finish and mis-attributing the successor's RPC
-		// progress to this now-dead wake monitor.
-		const generation = this.#promptGeneration;
+		// progress to this now-dead wake monitor. Re-taken when the turn starts below.
+		let generation = this.#promptGeneration;
 		// Captured with the records: a session transition that commits during the wait below owns
-		// them no more, and a user interrupt during it folds them (both rechecked before dispatch).
+		// them no more (rechecked before dispatch).
 		const sessionGeneration = this.#sessionGeneration;
-		const userInterruptCount = this.#userInterruptCount;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
 		try {
@@ -2022,12 +2011,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.debug("IRC wake turn deferred to the ACP client's next turn");
 				return;
 			}
-			// A user interrupt during the wait above folds the records it would have folded
-			// had it come first: a triggerTurn aside sent before it no longer starts this turn.
-			if (this.#userInterruptCount !== userInterruptCount) {
-				records = this.#foldStrandedIrcAsidesBeforeWake(records);
-				if (records.length === 0) return;
-			}
+			// An abort during the wait above came before this turn and does not supersede it: the
+			// recovery wait follows this turn, so its own `agent_end` settles before the custody
+			// release in #wakeForIrc decides any end an earlier run left open.
+			generation = this.#promptGeneration;
 			observation = this.#startTurnObservation(records);
 			// The turn owns the records from here, and its own `agent_end` is what a subscriber
 			// waits for. Hand the custody over before the prompt rather than holding it across the
@@ -2254,9 +2241,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// subscribers wait through the queued steer/follow-up or stranded IRC wake.
 		// An abort flushes here before its own `finally` drain, which delivers a queued steer
 		// (interrupt-and-send) and wakes the stranded records #strandedRecordWakes decides for,
-		// so both count during an abort: a send that reaches the session while the abort unwinds
-		// (an extension timer, an `agent_end` handler, an SDK caller) carries the interrupt count
-		// abort() took before its awaits, so the drain starts the turn that send asked for.
+		// so both count during an abort, including a `triggerTurn` aside that reaches the session
+		// while the abort unwinds (an extension timer, an `agent_end` handler, an SDK caller).
 		// What the IRC side still owes is #ircContinuationOwed's single rule, shared with the
 		// decision that later publishes this end terminal. A mode exit
 		// (#modeExitDrainSuppressionDepth) suppresses the queue drain only for the length of its
@@ -2371,17 +2357,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Whether a `triggerTurn` aside admitted in this session still owes it a turn. An admission of
-	 * a session the transcript replaced, or one a later user interrupt overtook, promises nothing
-	 * here: its own send folds or drops it.
+	 * a session the transcript replaced promises nothing here: its own send drops it.
 	 */
 	#hasAdmittedAsideTurn(): boolean {
 		for (const aside of this.#admittedTurnRequestingAsides) {
-			if (
-				aside.userInterruptCount === this.#userInterruptCount &&
-				aside.sessionGeneration === this.#sessionGeneration
-			) {
-				return true;
-			}
+			if (aside.sessionGeneration === this.#sessionGeneration) return true;
 		}
 		return false;
 	}
@@ -2394,9 +2374,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a committed `/new` or `switchSession` holds no `agent_end` of the replacement
 	 * transcript open, since its own record is dropped by the generation check.
 	 */
-	#admitTurnRequestingAside(userInterruptCount: number): TurnRequestingAsideAdmission {
+	#admitTurnRequestingAside(): TurnRequestingAsideAdmission {
 		const admission: TurnRequestingAsideAdmission = {
-			userInterruptCount,
 			sessionGeneration: this.#sessionGeneration,
 			settle: () => this.#admittedTurnRequestingAsides.delete(admission),
 		};
@@ -11122,22 +11101,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 		},
 	): Promise<boolean> {
-		// Taken here, before #admitSubmission, which can await startup-deferred extension loading
-		// first: an interrupt during that load came after this send, so it must fold a `triggerTurn`
-		// aside instead of being read as an interrupt that preceded it.
-		const userInterruptCount = this.#userInterruptCount;
 		// A `triggerTurn` aside is promised a turn from this point on, but its record only becomes
 		// visible to #flushPendingAgentEnd once the awaits ahead land it in a queue, a fold or a
 		// turn. Hold the promise open across that window so the run it was sent from does not
 		// publish a terminal agent_end while the turn it asked for is still being prepared.
 		const admission =
-			options?.deliverAs === "aside" && options.triggerTurn === true
-				? this.#admitTurnRequestingAside(userInterruptCount)
-				: undefined;
+			options?.deliverAs === "aside" && options.triggerTurn === true ? this.#admitTurnRequestingAside() : undefined;
 		try {
-			return await this.#admitSubmission(() =>
-				this.#sendCustomMessage(message, options, userInterruptCount, admission),
-			);
+			return await this.#admitSubmission(() => this.#sendCustomMessage(message, options, admission));
 		} finally {
 			if (admission) {
 				admission.settle();
@@ -11160,7 +11131,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					acceptTerminalEmptyStop?: boolean;
 			  }
 			| undefined,
-		userInterruptCount: number,
 		admission: TurnRequestingAsideAdmission | undefined,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
@@ -11171,9 +11141,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome, userInterruptCount, admission);
+		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission);
 		try {
-			return await this.#dispatchCustomMessage(message, options, outcome, userInterruptCount, admission);
+			return await this.#dispatchCustomMessage(message, options, outcome, admission);
 		} finally {
 			release(outcome.sessionClaimed);
 		}
@@ -11190,7 +11160,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
-		userInterruptCount: number,
 		admission: TurnRequestingAsideAdmission | undefined,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
@@ -11198,8 +11167,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The record belongs to the session current here, after any startup-deferred extension load
 		// the send waited for: count its admission in that session too.
 		if (admission) admission.sessionGeneration = sessionGeneration;
-		// `userInterruptCount` is the caller's parameter, taken at the public send (see
-		// sendCustomMessage): a triggerTurn aside folds only for a user interrupt after that point.
 		// A turn-triggering message waits out context replacement; plain appends do not.
 		const contextReplacement =
 			options?.triggerTurn || options?.deliverAs === "aside"
@@ -11274,7 +11241,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// registration in the constructor) picks this up without interrupting the current tool
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
 				// scheduling here.
-				if (options.triggerTurn) this.#turnRequestingAsides.set(normalizedAppMessage, userInterruptCount);
+				if (options.triggerTurn) this.#turnRequestingAsides.add(normalizedAppMessage);
 				this.#irc.queueAside([normalizedAppMessage]);
 				// The generation await above can span the run's settle, leaving no loop to drain the
 				// record; resuming is a no-op while streaming (see #queueCustomMessage's aside branch).
@@ -11330,7 +11297,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.isSessionTransitioning) {
 				this.#parkAsideForSessionTransition(normalizedAppMessage, {
 					triggerTurn: options.triggerTurn === true,
-					userInterruptCount,
 					sessionGeneration,
 				});
 				admission?.settle();
@@ -11339,21 +11305,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Past the awaits above the record lands below, where agent_end can see it (same as the
 			// busy branch): close the admission window.
 			admission?.settle();
-			// `triggerTurn` asks for a turn: plan mode and an earlier interrupt's suppression do not
-			// fold it, the way they do not stop a steer or follow-up sent with `triggerTurn`. A user
-			// interrupt since the send (the normalization await above, and any deferred extension
-			// load before it) still folds it.
-			const turnRequested = options.triggerTurn === true && userInterruptCount === this.#userInterruptCount;
-			if (options.triggerTurn === true && !turnRequested) {
-				// The user interrupted after the send, during the awaits above. Since #17243 such an
-				// interrupt latches auto-resume suppression only when it stops a run or queued work,
-				// so the suppression branch below misses an Esc on an otherwise idle session: fold
-				// the turn the user overtook. The end that fold leaves open is decided by the
-				// send's own `finally` (sendCustomMessage), which every triggerTurn aside exits
-				// through, so no branch here repeats it.
-				this.#recordWithoutTurn([normalizedAppMessage]);
-				return false;
-			}
+			// `triggerTurn` asks for a turn: plan mode and interrupt suppression do not fold it, the
+			// way they do not stop a steer or follow-up sent with `triggerTurn`.
+			const turnRequested = options.triggerTurn === true;
 			if (!turnRequested && this.#planModeState?.enabled) {
 				// Plan mode stays user-driven: fold into context without an autonomous turn, same as
 				// IrcBridge.deliver()/#resumeStrandedIrcAsides do in plan mode. Routed through the
@@ -11384,7 +11338,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				// Keep the turn request, as the streaming branch does, in case that turn ends
 				// before its aside poll and the settle drain has to decide.
-				if (options.triggerTurn) this.#turnRequestingAsides.set(normalizedAppMessage, userInterruptCount);
+				if (options.triggerTurn) this.#turnRequestingAsides.add(normalizedAppMessage);
 				this.#irc.queueAside([normalizedAppMessage]);
 				return false;
 			}
@@ -11409,7 +11363,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (this.#unsubscribeAgent === undefined) {
 						this.#parkAsideForSessionTransition(normalizedAppMessage, {
 							triggerTurn: options.triggerTurn === true,
-							userInterruptCount,
 							sessionGeneration,
 						});
 					} else this.#recordWithoutTurn([normalizedAppMessage]);
@@ -12544,9 +12497,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}): Promise<void> {
 		const userInterrupt = options?.reason === USER_INTERRUPT_LABEL;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
-		// Counted for every user interrupt, live run or not: a `triggerTurn` aside sent before
-		// this point must not start a turn the interrupt has since overtaken.
-		if (userInterrupt) this.#userInterruptCount++;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session.
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages())) {

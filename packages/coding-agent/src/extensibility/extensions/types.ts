@@ -2133,8 +2133,8 @@ export interface ExtensionAPI {
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
 	 * the in-flight tool batch; when the session is idle it starts a turn (plan mode, or a user
 	 * interrupt's auto-resume suppression, folds it into context instead). With `triggerTurn: true`,
-	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression;
-	 * only a user interrupt after the send folds it.
+	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression,
+	 * also when the user interrupts after the send.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -2376,7 +2376,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn (plan mode or
-	 * interrupt suppression folds into context unless `triggerTurn` is set and no user interrupt came after the send).
+	 * interrupt suppression folds into context unless `triggerTurn` is set).
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 ) => void;
