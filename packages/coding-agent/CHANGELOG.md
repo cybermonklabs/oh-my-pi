@@ -14,6 +14,8 @@
 - With `tools.artifactSpillThreshold` below 50 KB, `grep` caps its own result at that threshold instead of having it spilled after its rows were recorded as seen
 - In a session, `ast_grep` caps a result past `tools.artifactSpillThreshold` itself, saves the full text as an artifact the notice links (`Read artifact://N for full output`), and records as seen only the rows its view shows; before, the spill cut its rows after they were recorded as seen
 - `grep`'s byte-cap notice no longer ends with a `Use :N to continue` read selector, which named a line of no file
+- `grep` and `ast_grep` give no edit tag for a file holding a lone CR (one no LF follows); their line numbers would name other lines of the edit snapshot, so an edit could replace a line never shown
+- `grep` records a row as seen only when its file was not written since the search started, or the row still matches its line in the snapshot it tagged; before, a file written in between had the old rows recorded against the new text
 
 ## [18.18.6] - 2026-11-09
 

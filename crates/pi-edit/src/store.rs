@@ -254,12 +254,22 @@ impl EditStore {
 	}
 
 	/// Read, normalize, and record a file if it is readable and at most 4 MiB.
-	pub fn record_file(&self, absolute: &Path, seen_lines: Option<&[u32]>) -> Option<String> {
+	/// With `refuse_lone_cr`, a file holding a lone `\r` is not recorded either:
+	/// the snapshot ends a line there, so a caller that numbers lines at `\n`
+	/// alone (grep, ast-grep) would name other snapshot lines.
+	pub fn record_file(
+		&self,
+		absolute: &Path,
+		seen_lines: Option<&[u32]>,
+		refuse_lone_cr: bool,
+	) -> Option<String> {
 		if std::fs::metadata(absolute).ok()?.len() > MAX_SNAPSHOT_FILE_BYTES {
 			return None;
 		}
 		let raw = std::fs::read_to_string(absolute).ok()?;
-		if raw.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
+		if raw.len() as u64 > MAX_SNAPSHOT_FILE_BYTES
+			|| (refuse_lone_cr && crate::text::has_lone_cr(&raw))
+		{
 			return None;
 		}
 		let (_, without_bom) = crate::text::strip_bom(&raw);
@@ -770,6 +780,19 @@ mod tests {
 		let path = dir.path().join("large");
 		let file = std::fs::File::create(&path).unwrap();
 		file.set_len(MAX_SNAPSHOT_FILE_BYTES + 1).unwrap();
-		assert!(EditStore::new().record_file(&path, None).is_none());
+		assert!(EditStore::new().record_file(&path, None, false).is_none());
+	}
+
+	#[test]
+	fn a_lone_cr_file_is_recorded_only_when_allowed() {
+		let dir = tempfile::tempdir().unwrap();
+		let lone = dir.path().join("lone");
+		std::fs::write(&lone, "one\rtwo\nthree\n").unwrap();
+		let crlf = dir.path().join("crlf");
+		std::fs::write(&crlf, "one\r\ntwo\r\n").unwrap();
+		let store = EditStore::new();
+		assert!(store.record_file(&lone, None, true).is_none());
+		assert!(store.record_file(&lone, None, false).is_some());
+		assert!(store.record_file(&crlf, None, true).is_some());
 	}
 }

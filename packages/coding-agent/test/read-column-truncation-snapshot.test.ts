@@ -9,7 +9,7 @@
  * `tools.outputMaxColumns` failed with a permanent hash-mismatch loop
  * (`Section is bound to #XYZ, but the current file hashes to #ABC`).
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,7 +26,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
+import { RACY_STAMP_WINDOW_MS } from "@oh-my-pi/pi-coding-agent/tools/racy-stamp";
 import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import * as piNatives from "@oh-my-pi/pi-natives";
 
 const HASHLINE_HEADER_LINE = /^\[([^#\r\n]+)#([0-9A-F]{4})\]$/m;
 const COLUMN_CAP = 64;
@@ -433,8 +435,10 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		});
 	}
 
-	// The snapshot's text is copied out of the store only to judge a context line ending in `...`;
-	// a grep with no such line copies nothing. The dotted line is the control.
+	// The snapshot's text is copied out of the store only to judge a context line ending in `...`,
+	// for a file not written since the search started (one written since is checked row by row; see
+	// "a file that changes between the search and the tag"). The clock is set past the racy window
+	// from the file's change time. The dotted line is the control.
 	for (const [label, lines, contextBefore, reads] of [
 		["no context lines", ["note: plain", "needle"], 0, false],
 		["context lines, none ending in `...`", ["note: plain", "needle"], 1, false],
@@ -443,10 +447,16 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		it(`reads the tagged snapshot's text only for a dotted context line: ${label}`, async () => {
 			const filePath = path.join(tmpDir, `grep-snapshot-reads-${contextBefore}-${reads}.txt`);
 			await fs.writeFile(filePath, `${lines.join("\n")}\n`);
-			const session = createSession(tmpDir, { "grep.contextBefore": contextBefore, "grep.contextAfter": 0 });
-			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
-			await new GrepTool(session).execute("grep-snapshot-reads", { pattern: "^needle$", path: filePath });
-			expect(byHashText.mock.calls.length > 0).toBe(reads);
+			const { ctimeMs } = await fs.stat(filePath);
+			setSystemTime(new Date(Math.ceil(ctimeMs) + RACY_STAMP_WINDOW_MS + 200));
+			try {
+				const session = createSession(tmpDir, { "grep.contextBefore": contextBefore, "grep.contextAfter": 0 });
+				const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+				await new GrepTool(session).execute("grep-snapshot-reads", { pattern: "^needle$", path: filePath });
+				expect(byHashText.mock.calls.length > 0).toBe(reads);
+			} finally {
+				setSystemTime();
+			}
 		});
 	}
 
@@ -888,5 +898,147 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		});
 
 		expect(await fs.readFile(filePath, "utf8")).toBe("first\nlast\n");
+	});
+
+	// A lone CR (one no LF follows) ends a line in the edit snapshot but not in grep's or ast_grep's
+	// numbering, so their row numbers would name other snapshot lines: such a file gets no tag.
+	describe("a file holding a lone CR", () => {
+		const probe = "one\ntwo\nthree\rthree-b\nfour\nfive SECRET-UNSEEN\nneedle six\n";
+		const crlf = "one\r\ntwo\r\nthree\r\nfour\r\nfive SECRET-UNSEEN\r\nneedle six\r\n";
+		for (const [label, content, tagged] of [
+			["a lone CR before the match", probe, false],
+			["a lone CR at the end of the file", "one\nneedle two\nlast\r", false],
+			["CRLF line ends (control)", crlf, true],
+		] as const) {
+			it(`grep ${tagged ? "tags" : "mints no tag for"} ${label}`, async () => {
+				const filePath = path.join(tmpDir, `lone-cr-grep-${label.replaceAll(/\W+/g, "-")}.txt`);
+				await fs.writeFile(filePath, content);
+				const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+				const grepText = textOutput(
+					await new GrepTool(session).execute("grep-lone-cr", { pattern: "needle", path: filePath }),
+				);
+				expect(grepText).toContain("needle");
+				expect(HASHLINE_HEADER_LINE.test(grepText)).toBe(tagged);
+				expect(getEditStore(session).headHash(filePath) !== null).toBe(tagged);
+			});
+		}
+
+		it("in a CRLF file, the line grep showed is the line an edit replaces (control)", async () => {
+			const filePath = path.join(tmpDir, "lone-cr-control-edit.txt");
+			await fs.writeFile(filePath, crlf);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const grepText = textOutput(
+				await new GrepTool(session).execute("grep-crlf", { pattern: "needle", path: filePath }),
+			);
+			expect(grepText).toContain("6:needle six");
+			await applyEditWithTag({ session, header: extractHeader(grepText).header, patchBody: "PUT 6.=6:\n+EDITED\n" });
+			expect(await fs.readFile(filePath, "utf8")).toBe(crlf.replace("needle six", "EDITED"));
+		});
+
+		for (const [label, content, tagged] of [
+			["a lone CR before the match", "const a = 1;\rconst b = 2;\nfoo(1);\n", false],
+			["CRLF line ends (control)", "const a = 1;\r\nconst b = 2;\r\nfoo(1);\r\n", true],
+		] as const) {
+			it(`ast_grep ${tagged ? "tags" : "mints no tag for"} ${label}`, async () => {
+				const filePath = path.join(tmpDir, `lone-cr-ast-${tagged}.ts`);
+				await fs.writeFile(filePath, content);
+				const session = createSession(tmpDir);
+				const astText = textOutput(
+					await new AstGrepTool(session).execute("ast-lone-cr", { pat: "foo($A)", path: filePath }),
+				);
+				expect(astText).toContain("foo(1)");
+				expect(HASHLINE_HEADER_LINE.test(astText)).toBe(tagged);
+				expect(getEditStore(session).headHash(filePath) !== null).toBe(tagged);
+			});
+		}
+	});
+
+	// grep's rows come from its search, its tag from a later read of the file. A file that changes in
+	// between must not have the earlier rows recorded as seen against the newer snapshot.
+	describe("a file that changes between the search and the tag", () => {
+		afterEach(() => {
+			vi.restoreAllMocks();
+			setSystemTime();
+		});
+
+		/** Greps `^needle`, running `change` after each native search returns. */
+		async function grepWhileChanging(
+			filePath: string,
+			change?: () => Promise<void>,
+		): Promise<{ session: ToolSession; grepText: string }> {
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			if (change) {
+				const realGrep = piNatives.grep;
+				vi.spyOn(piNatives, "grep").mockImplementation(async (options, ...rest) => {
+					const result = await realGrep(options, ...rest);
+					await change();
+					return result;
+				});
+			}
+			const grepText = textOutput(
+				await new GrepTool(session).execute("grep-race", { pattern: "^needle", path: filePath }),
+			);
+			return { session, grepText };
+		}
+
+		async function editLine2(session: ToolSession, filePath: string): Promise<void> {
+			const tag = getEditStore(session).headHash(filePath);
+			expect(tag).not.toBeNull();
+			await new EditTool(session, "hashline").execute("edit-race", {
+				input: `[${filePath}#${tag}]\nPUT 2.=2:\n+EDITED\n`,
+			});
+		}
+
+		it("does not treat a row as seen when its line changed after the search", async () => {
+			const filePath = path.join(tmpDir, "race-changed.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			const { session, grepText } = await grepWhileChanging(filePath, () =>
+				fs.writeFile(filePath, "keep\nneedle new\nkeep\n"),
+			);
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("treats the row as seen when the file did not change (control)", async () => {
+			const filePath = path.join(tmpDir, "race-unchanged.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			const { session } = await grepWhileChanging(filePath);
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nEDITED\nkeep\n");
+		});
+
+		// A file last written before the search start minus the racy window is trusted on its change
+		// time alone; one written during the search is checked against its snapshot. The clock is set
+		// just past that window from the file's own change time instead of waiting it out.
+		async function ageFile(filePath: string, byMs: number): Promise<void> {
+			const { ctimeMs } = await fs.stat(filePath);
+			setSystemTime(new Date(Math.ceil(ctimeMs) + RACY_STAMP_WINDOW_MS + byMs));
+		}
+
+		it("checks a file written before the search that changes during it", async () => {
+			const filePath = path.join(tmpDir, "race-old-changed.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageFile(filePath, 200);
+			// The write during the search is stamped with the moved clock's "now", after the search start.
+			const { session } = await grepWhileChanging(filePath, async () => {
+				await fs.writeFile(filePath, "keep\nneedle new\nkeep\n");
+				await fs.utimes(filePath, new Date(), new Date());
+			});
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("trusts a file written before the search without copying its snapshot", async () => {
+			const filePath = path.join(tmpDir, "race-old-unchanged.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageFile(filePath, 200);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+			await new GrepTool(session).execute("grep-race-old", { pattern: "^needle", path: filePath });
+			expect(byHashText).not.toHaveBeenCalled();
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nEDITED\nkeep\n");
+		});
 	});
 });

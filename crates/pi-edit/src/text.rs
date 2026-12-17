@@ -35,6 +35,15 @@ pub fn detect_line_ending(content: &str) -> LineEnding {
 	}
 }
 
+/// Whether `text` holds a `\r` no `\n` follows: [`normalize_to_lf`] ends a line
+/// there, a search that splits lines at `\n` alone does not.
+pub fn has_lone_cr(text: &str) -> bool {
+	let bytes = text.as_bytes();
+	text
+		.match_indices('\r')
+		.any(|(at, _)| bytes.get(at + 1) != Some(&b'\n'))
+}
+
 /// Normalize every `\r\n` and lone `\r` to `\n`. Borrows when nothing changes.
 pub fn normalize_to_lf(text: &str) -> std::borrow::Cow<'_, str> {
 	if !text.contains('\r') {
@@ -452,6 +461,15 @@ mod tests {
 		assert_eq!(normalize_to_lf("a\r\nb\rc\n"), "a\nb\nc\n");
 		assert_eq!(restore_line_endings("a\nb", LineEnding::CrLf), "a\r\nb");
 		assert_eq!(strip_bom("\u{FEFF}x"), (BOM, "x"));
+	}
+
+	#[test]
+	fn lone_cr_is_a_cr_no_lf_follows() {
+		assert!(has_lone_cr("a\rb\n"));
+		assert!(has_lone_cr("a\nb\r"));
+		assert!(has_lone_cr("a\r\r\nb"));
+		assert!(!has_lone_cr("a\r\nb\r\n"));
+		assert!(!has_lone_cr("a\nb\n"));
 	}
 
 	#[test]

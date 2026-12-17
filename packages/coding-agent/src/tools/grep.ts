@@ -409,7 +409,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		const st = stats[index];
 		if (!st) {
 			stamps.delete(filePath);
-			return store.recordSnapshotFile(filePath);
+			return store.recordSnapshotFile(filePath, undefined, true);
 		}
 		const prior = stamps.get(filePath);
 		if (
@@ -422,7 +422,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		) {
 			return prior.tag;
 		}
-		const tag = store.recordSnapshotFile(filePath);
+		const tag = store.recordSnapshotFile(filePath, undefined, true);
 		const changedNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
 		if (tag && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
 			stamps.set(filePath, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, tag });
@@ -483,6 +483,11 @@ function searchTimeoutError(err: unknown): ToolError | undefined {
 	return new ToolError(
 		`Grep timed out after ${SEARCH_GREP_TIMEOUT_MS / 1000}s; narrow paths or pattern, or scope with \`glob\` first`,
 	);
+}
+
+/** `text` without trailing Unicode white space, as native grep (Rust's `trim_end`) prints a line. */
+function trimEndWhiteSpace(text: string): string {
+	return text.replace(/\p{White_Space}+$/u, "");
 }
 
 /** Names of the files a per-file cap trimmed: the first few, then a count. */
@@ -869,6 +874,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// Native sets `limitReached` for the per-file cap too; only the total cap
 				// stops the walk before every file has been surfaced.
 				let totalCapReached = false;
+				// A tagged file not written since this moment (less the racy window, for file systems with
+				// coarse timestamps) holds the text this search read.
+				const searchStartNs = BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n;
 				// Only a glob spelled without a directory prefix matches at any depth.
 				// The parsed base alone cannot distinguish `*.ts` from `./*.ts`.
 				try {
@@ -1301,6 +1309,17 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
 					}
 				}
+				// Each tagged file's snapshot lines, copied out of the store (byHashText copies the whole text)
+				// at most once per file, and only when a row has to be judged against them.
+				const snapshotLinesByPath = new Map<string, string[] | null>();
+				const snapshotLinesOf = (tag: { tag: string; path: string }): string[] | null => {
+					let lines = snapshotLinesByPath.get(tag.path);
+					if (lines === undefined) {
+						lines = getEditStore(this.session).byHashText(tag.path, tag.tag)?.split("\n") ?? null;
+						snapshotLinesByPath.set(tag.path, lines);
+					}
+					return lines;
+				};
 				// Each file's rows, judged only once the byte cap below has decided which of them the
 				// model gets: a row the cap leaves out was never shown, so it is not recorded as seen and
 				// its cut does not raise the column notice.
@@ -1308,14 +1327,17 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					relativePath: string;
 					hashContext: { tag: string; path: string } | undefined;
 					rowLines: Array<number | undefined>;
+					rowTexts: Array<string | undefined>;
 					cutLines: Set<number> | undefined;
 					cutMatchRows: Array<{ index: number; width: number }>;
 				}> = [];
 				const renderMatchesForFile = (relativePath: string): FileMatchSection => {
 					const modelOut: string[] = [];
 					const displayOut: string[] = [];
-					// The source line number of each `modelOut` row; undefined for a `...` gap.
+					// The source line number of each `modelOut` row, and the text native grep printed for it;
+					// undefined for a `...` gap.
 					const rowLines: Array<number | undefined> = [];
+					const rowTexts: Array<string | undefined> = [];
 					let cutLines: Set<number> | undefined;
 					// The `modelOut` index of each match row native grep cut, and the width it was cut at.
 					const cutMatchRows: Array<{ index: number; width: number }> = [];
@@ -1326,15 +1348,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					// a line longer than `fetchColumns`, so a context line ending in `...` counts as whole only
 					// when its line in the tagged snapshot fits that width and, trailing whitespace trimmed as
 					// native grep prints it, is the printed text. The length test does not depend on which
-					// characters each side trims (JavaScript trims U+FEFF, Rust keeps it). The snapshot's
-					// text is copied out of the store once per file, and only for such a line. Without a tag
+					// characters each side trims (JavaScript trims U+FEFF, Rust keeps it). Without a tag
 					// nothing is recorded as seen, so nothing needs judging.
-					let snapshotLines: string[] | null | undefined;
 					const isWholeContextLine = (tag: { tag: string; path: string }, lineNumber: number, line: string) => {
-						if (snapshotLines === undefined) {
-							snapshotLines = getEditStore(this.session).byHashText(tag.path, tag.tag)?.split("\n") ?? null;
-						}
-						const source = snapshotLines?.[lineNumber - 1];
+						const source = snapshotLinesOf(tag)?.[lineNumber - 1];
 						if (source === undefined) return false;
 						// The snapshot drops a byte-order mark that native grep reads as part of line 1.
 						const bom = lineNumber === 1 && line.startsWith("\uFEFF");
@@ -1354,14 +1371,16 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					let lastEmittedLine: number | undefined;
 					const gutterPad = " ".repeat(lineNumberWidth + 1);
 					for (const match of fileMatches) {
-						const pushLine = (lineNumber: number, line: string, isMatch: boolean) => {
+						const pushLine = (lineNumber: number, line: string, isMatch: boolean, printed = line) => {
 							if (lastEmittedLine !== undefined && lineNumber > lastEmittedLine + 1) {
 								modelOut.push("...");
 								rowLines.push(undefined);
+								rowTexts.push(undefined);
 								displayOut.push(`${gutterPad}│...`);
 							}
 							modelOut.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines }));
 							rowLines.push(lineNumber);
+							rowTexts.push(printed);
 							if (
 								!isMatch &&
 								hashContext &&
@@ -1381,7 +1400,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						// A cut line shows a window around its first match; name where that match sits.
 						const matchLine = match.column === undefined ? match.line : `${match.line} [col ${match.column}]`;
 						if (match.truncated) (cutLines ??= new Set()).add(match.lineNumber);
-						pushLine(match.lineNumber, matchLine, true);
+						pushLine(match.lineNumber, matchLine, true, match.line);
 						if (match.truncated) {
 							cutMatchRows.push({
 								index: modelOut.length - 1,
@@ -1395,7 +1414,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						}
 						fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 					}
-					renderedFiles.push({ relativePath, hashContext, rowLines, cutLines, cutMatchRows });
+					renderedFiles.push({ relativePath, hashContext, rowLines, rowTexts, cutLines, cutMatchRows });
 					return { model: modelOut, display: displayOut, tag: hashContext?.tag };
 				};
 				const matchOutput = formatFileMatches(fileList, isDirectory || isMultiScope, renderMatchesForFile);
@@ -1451,9 +1470,32 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (Buffer.byteLength(suffix) <= reserved) break;
 				}
 				const keptPhysical = truncation.truncated ? (truncation.outputLines ?? 0) : physicalLines;
+				// grep printed each row from its search, but minted the tag from a later read of the file. A file
+				// whose change time is older than the search start (less the racy window) was not written
+				// since, so both reads saw the same text; any other tagged file has each row it would record
+				// as seen compared with its snapshot line first.
+				const changedSinceSearch = new Set<string>();
+				await Promise.all(
+					renderedFiles.map(async ({ relativePath, hashContext }) => {
+						if (!hashContext) return;
+						const st = await stat(hashContext.path, { bigint: true }).catch(() => null);
+						const changedNs = st ? (st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs) : undefined;
+						if (changedNs === undefined || changedNs >= searchStartNs) changedSinceSearch.add(relativePath);
+					}),
+				);
+				// Native grep prints a line trimmed of trailing Unicode white space (Rust's `trim_end`), with a
+				// byte-order mark on line 1 that the snapshot drops; a row spanning lines is checked by its
+				// first line, the only one it records as seen.
+				const rowMatchesSnapshot = (tag: { tag: string; path: string }, lineNumber: number, printed: string) => {
+					const source = snapshotLinesOf(tag)?.[lineNumber - 1];
+					if (source === undefined) return false;
+					let firstLine = printed.split("\n", 1)[0] ?? "";
+					if (lineNumber === 1) firstLine = firstLine.replace(/^\uFEFF/, "");
+					return trimEndWhiteSpace(source) === trimEndWhiteSpace(firstLine);
+				};
 				// The narrowest width a cut row the model sees was cut at, for the column notice.
 				let shownCutWidth: number | undefined;
-				for (const { relativePath, hashContext, rowLines, cutLines, cutMatchRows } of renderedFiles) {
+				for (const { relativePath, hashContext, rowLines, rowTexts, cutLines, cutMatchRows } of renderedFiles) {
 					const end = matchOutput.modelEnds.get(relativePath);
 					if (end === undefined) continue;
 					// A file's rows end its section; the cap keeps whole lines from the top.
@@ -1478,11 +1520,19 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					// must not count as line 7.
 					const seenLines: number[] = [];
 					let anyUnseen = false;
+					const checkRows = changedSinceSearch.has(relativePath);
 					for (let index = 0; index < rowLines.length; index++) {
 						const lineNumber = rowLines[index];
 						if (lineNumber === undefined) continue;
-						if (index < shownRows && !cutLines?.has(lineNumber)) seenLines.push(lineNumber);
-						else anyUnseen = true;
+						if (
+							index < shownRows &&
+							!cutLines?.has(lineNumber) &&
+							(!checkRows || rowMatchesSnapshot(hashContext, lineNumber, rowTexts[index] ?? ""))
+						) {
+							seenLines.push(lineNumber);
+						} else {
+							anyUnseen = true;
+						}
 					}
 					if (anyUnseen) seenLines.push(NO_FULL_LINE);
 					getEditStore(this.session).recordSeenLines(hashContext.path, hashContext.tag, seenLines);
