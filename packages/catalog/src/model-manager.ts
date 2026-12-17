@@ -2,7 +2,6 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
-import { isSentUnderOwnPrefix, prefixedEffortRouting, underPrefix } from "./discovery/listed-wire-id";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { readModelCache, writeModelCache } from "./model-cache";
 import { type GeneratedProvider, getBundledModels } from "./models";
@@ -403,6 +402,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		dynamicModels,
 		mergeAuthority,
 		fetchedDynamicModels?.explicitKindModels,
+		true,
 	);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
@@ -613,11 +613,17 @@ interface DynamicMergeAuthority {
 	readonly staticNames: ReadonlyMap<string, string> | undefined;
 }
 
+/**
+ * `dynamicModels` laid over `baseModels`. `takesWireIds` says the dynamic rows
+ * name the ids the provider's endpoint listed (a discovery result, or a cached
+ * one), so an authored runner they keep takes its wire ids from them.
+ */
 function mergeDynamicModels<TApi extends Api>(
 	baseModels: readonly Model<TApi>[],
 	dynamicModels: readonly Model<TApi>[],
 	authority: DynamicMergeAuthority,
 	explicitKindModels?: ReadonlySet<Model<TApi>>,
+	takesWireIds = false,
 ): Model<TApi>[] {
 	// Empty-side fast paths: `mergeDynamicModels(base, [])` is the common shape
 	// after we've already merged the first pair, and `(...)` with no base
@@ -637,15 +643,10 @@ function mergeDynamicModels<TApi extends Api>(
 		// A policy-derived kind on a chat row is not permission to replace an
 		// authored runner. Only a kind present before materialization can do so.
 		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) {
-			// The runner keeps its route and fields, but the endpoint listed the model under
-			// its provider's own prefix, so the runner is sent under that prefix too.
-			// A cached runner already sent that way (its own id or an alias's) stays as it is.
-			if (isSentUnderOwnPrefix(dynamicModel)) {
-				const prefix = `${existingModel.provider}/`;
-				if (!(existingModel.requestModelId ?? existingModel.id).startsWith(prefix)) {
-					merged.set(dynamicModel.id, sentUnderOwnPrefix(existingModel));
-				}
-			}
+			// The runner keeps its route and fields, but it is sent under the ids the
+			// endpoint listed: the discovered row's wire id and routed effort ids, which
+			// replace a cached runner's earlier ones in either direction.
+			if (takesWireIds) merged.set(dynamicModel.id, sentAsListed(existingModel, dynamicModel));
 			continue;
 		}
 		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
@@ -654,19 +655,29 @@ function mergeDynamicModels<TApi extends Api>(
 }
 
 /**
- * `model` sent under its provider's own prefix: its wire id (its own id, or the id an
- * authored alias sends) and each routed effort id take the prefix the endpoint listed.
+ * `runner` sent under the wire ids of `listed`, the row its endpoint listed: its
+ * own id or an alias's target, and each routed effort id when `listed` carries
+ * routes. `runner` itself when they already match.
  */
-function sentUnderOwnPrefix<TApi extends Api>(model: Model<TApi>): Model<TApi> {
-	const prefix = `${model.provider}/`;
+function sentAsListed<TApi extends Api>(runner: Model<TApi>, listed: Model<TApi>): Model<TApi> {
+	const requestModelId = listed.requestModelId === runner.id ? undefined : listed.requestModelId;
+	const routing = listed.thinking?.effortRouting;
+	const runnerRouting = runner.thinking?.effortRouting;
+	const wireChanged = (runner.requestModelId ?? runner.id) !== (requestModelId ?? runner.id);
+	const routingChanged =
+		routing !== undefined &&
+		runner.thinking !== undefined &&
+		(Object.keys(routing).length !== Object.keys(runnerRouting ?? {}).length ||
+			Object.entries(routing).some(
+				([effort, wireId]) => runnerRouting?.[effort as keyof typeof routing] !== wireId,
+			));
+	if (!wireChanged && !routingChanged) return runner;
 	// Rebuilt from spec stage, so the sparse authored compat stays sparse.
-	const spec = toModelSpec(model);
-	const routing = spec.thinking?.effortRouting;
+	const spec = toModelSpec(runner);
 	return buildModel({
 		...spec,
-		requestModelId: underPrefix(spec.requestModelId ?? spec.id, prefix),
-		...(spec.thinking &&
-			routing && { thinking: { ...spec.thinking, effortRouting: prefixedEffortRouting(routing, prefix) } }),
+		requestModelId,
+		...(routingChanged && spec.thinking && { thinking: { ...spec.thinking, effortRouting: routing } }),
 	});
 }
 
@@ -682,7 +693,7 @@ function mergeCachedModels<TApi extends Api>(
 	cacheModels: readonly Model<TApi>[],
 	options: { authority: DynamicMergeAuthority; matchesStatic: boolean },
 ): Model<TApi>[] {
-	if (!options.matchesStatic) return mergeDynamicModels(staticModels, cacheModels, options.authority);
+	if (!options.matchesStatic) return mergeDynamicModels(staticModels, cacheModels, options.authority, undefined, true);
 	const merged = new Map<string, Model<TApi>>(staticModels.map(model => [model.id, model]));
 	for (const cachedModel of cacheModels) merged.set(cachedModel.id, cachedModel);
 	return Array.from(merged.values());

@@ -23,17 +23,3 @@ export function isSentUnderOwnPrefix(spec: WireIdentity): boolean {
 	const prefix = `${spec.provider}/`;
 	return spec.requestModelId?.startsWith(prefix) === true && !spec.id.startsWith(prefix);
 }
-
-/** `wireId` under `prefix`, once: a wire id already sent under it stays as it is. */
-export function underPrefix(wireId: string, prefix: string): string {
-	return wireId.startsWith(prefix) ? wireId : `${prefix}${wireId}`;
-}
-
-/** `routing` with each wire id under `prefix`: a model's routed effort variants are listed as it is. */
-export function prefixedEffortRouting(
-	routing: Readonly<Record<string, string>>,
-	prefix: string,
-): Record<string, string> {
-	const prefixed = Object.entries(routing).map(([effort, wireId]) => [effort, underPrefix(wireId, prefix)] as const);
-	return Object.fromEntries(prefixed);
-}

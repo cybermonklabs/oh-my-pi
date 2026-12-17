@@ -629,6 +629,63 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test.each([
+		{
+			runner: "OpenAI's decisions judge, its target listed prefixed then bare",
+			provider: "openai",
+			id: "gpt-6-luna-decisions",
+			before: ["gpt-6-luna-decisions", "openai/gpt-6-luna"],
+			after: ["gpt-6-luna-decisions", "gpt-6-luna"],
+			wire: "gpt-6-luna",
+		},
+		{
+			runner: "OpenAI's decisions judge, its target listed bare then prefixed",
+			provider: "openai",
+			id: "gpt-6-luna-decisions",
+			before: ["gpt-6-luna-decisions", "gpt-6-luna"],
+			after: ["gpt-6-luna-decisions", "openai/gpt-6-luna"],
+			wire: "openai/gpt-6-luna",
+		},
+		{
+			runner: "DeepInfra's TTS runner, listed prefixed then bare",
+			provider: "deepinfra",
+			id: "hexgrad/Kokoro-82M",
+			before: ["deepinfra/hexgrad/Kokoro-82M"],
+			after: ["hexgrad/Kokoro-82M"],
+			wire: "hexgrad/Kokoro-82M",
+		},
+	])(
+		"sends $runner as the endpoint lists it now, with the shared catalog down",
+		async ({ provider, id, before, after, wire }) => {
+			// With the shared catalog down, a restart merges the runner from the cache. The
+			// endpoint's current listing, not the cached wire id, says what the runner is sent as.
+			const bundled = getBundledModel(provider, id);
+			expect(bundled).toBeDefined();
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({
+				[provider]: { baseUrl: "https://gateway.example/v1", ...credentials },
+			});
+			const registry = (listed: readonly string[]) =>
+				new ModelRegistry(authStorage, modelsJsonPath, {
+					fetch: async input => {
+						const url = new URL(String(input));
+						if (url.host === "catalog.stencil.so") return Response.json({}, { status: 503 });
+						if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+						return Response.json({
+							data: listed.map(listedId => ({ id: listedId, metadata: { tags: ["chat"] } })),
+						});
+					},
+				});
+
+			await registry(before).refreshProvider(provider, "online");
+			const restarted = registry(after);
+			await restarted.refreshProvider(provider, "online");
+			const model = restarted.find(provider, id);
+			expect(model?.api).toBe(bundled?.api);
+			expect(model?.requestModelId ?? model?.id).toBe(wire);
+		},
+	);
+
 	/** The `model` field of the first request `model` sends; the request is answered with an error. */
 	async function sentWireModel(model: Model, reasoning?: Effort): Promise<unknown> {
 		const sent: unknown[] = [];
