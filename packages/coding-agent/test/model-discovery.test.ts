@@ -1307,6 +1307,35 @@ describe("ModelRegistry runtime discovery", () => {
 	);
 
 	test.each([
+		"amazon-bedrock",
+		"azure",
+		"gitlab-duo",
+		"minimax",
+		"minimax-cn",
+		"minimax-code",
+		"minimax-code-cn",
+		"modular",
+		"snowflake",
+	])("a blank %s URL keeps its bundled request roots, configured or registered", provider => {
+		// These built-in providers have bundled models but no model manager. A blank URL is no
+		// override: each model keeps the root it has when the field is omitted, never the whitespace.
+		const credentials = { ["api" + "Key"]: "fixture-key" };
+		const roots = (registry: ModelRegistry) =>
+			Object.fromEntries(getModelsForProvider(registry, provider).map(model => [model.id, model.baseUrl]));
+		writeRawModelsJson({ [provider]: credentials });
+		const omitted = roots(new ModelRegistry(authStorage, modelsJsonPath));
+		expect(Object.keys(omitted).length).toBeGreaterThan(0);
+		expect(Object.values(omitted).some(root => root.trim() !== root)).toBe(false);
+
+		writeRawModelsJson({ [provider]: { baseUrl: "   ", ...credentials } });
+		const configured = roots(new ModelRegistry(authStorage, modelsJsonPath));
+		writeRawModelsJson({ [provider]: credentials });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		registry.registerProvider(provider, { baseUrl: "   " });
+		expect({ configured, registered: roots(registry) }).toEqual({ configured: omitted, registered: omitted });
+	});
+
+	test.each([
 		{ provider: "openai", listing: ["gpt-4o"] },
 		{ provider: "openai", listing: ["gpt-4o", "gpt-6-luna-decisions", "openai/gpt-6-luna"] },
 		{ provider: "opencode-zen", listing: ["glm-5"] },

@@ -167,6 +167,11 @@ const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Obje
 		),
 	),
 );
+/** Providers OMP ships: each has a built-in model manager, bundled models, or both. */
+const BUILT_IN_PROVIDER_IDS: Readonly<Record<string, true>> = Object.freeze({
+	...BUILT_IN_MODEL_MANAGER_PROVIDER_IDS,
+	...Object.fromEntries(getBundledProviders().map(providerId => [providerId, true as const])),
+});
 const MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, true>> = Object.freeze(
 	Object.fromEntries(MODELS_DEV_CATALOG_PROVIDER_IDS.map(providerId => [providerId, true as const])),
 );
@@ -2118,10 +2123,10 @@ export class ModelRegistry {
 				baseUrlApis.add(providerConfig.api);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
-			// Blank built-in URLs select the manager's default rather than overriding
-			// the request roots on every model it returns.
+			// A blank built-in URL is no override: the manager's default endpoint
+			// and every model's bundled request root stay in place.
 			const baseUrl =
-				BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerName] === true
+				BUILT_IN_PROVIDER_IDS[providerName] === true
 					? providerConfig.baseUrl?.trim() || undefined
 					: providerConfig.baseUrl;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
@@ -4203,10 +4208,7 @@ export class ModelRegistry {
 			config.transport !== undefined
 		) {
 			const transportOverride = {
-				baseUrl:
-					BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerName] === true
-						? configuredBaseUrl(config.baseUrl)
-						: config.baseUrl,
+				baseUrl: BUILT_IN_PROVIDER_IDS[providerName] === true ? configuredBaseUrl(config.baseUrl) : config.baseUrl,
 				headers: config.headers,
 				apiKey: config.apiKey,
 				authHeader: config.authHeader,

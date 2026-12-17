@@ -9,7 +9,7 @@
 ### Fixed
 
 - A configured `reasoning` or `thinking` override can enable reasoning on a listed base model even when the endpoint omits its bundled effort variants. A provider's configured `trustExplicitThinkingOnly` restriction still applies.
-- A blank base URL on a built-in provider no longer replaces its normal request URLs or points discovery at a different cache.
+- A blank base URL on any built-in provider, with or without a model manager, no longer replaces its normal request URLs or points discovery at a different cache.
 
 ## [18.18.6] - 2026-11-09
 

@@ -449,8 +449,9 @@ Remote rows can supply current limits, pricing, modalities, and capability flags
 
 Fresh cached snapshots avoid a network request. If refresh fails, OMP keeps the last usable cached snapshot and marks it stale; without a cache, it falls back to the bundled catalog. Provider discovery state records `source` (`bundled`, `models.dev`, `provider`, or `cache`) and `fetchedAt` so callers can distinguish current remote data from an offline fallback.
 
-For a built-in model manager, an empty or whitespace-only `baseUrl` means no URL override.
-Discovery uses the same endpoint, cache and seed models as when the field is omitted.
+For every built-in provider, an empty or whitespace-only `baseUrl` means no URL override. Its
+models keep their bundled request URLs, and discovery, where the provider has it, uses the same
+endpoint, cache and seed models as when the field is omitted.
 
 When a built-in provider uses a `baseUrl` outside its own catalog endpoints, discovery calls that
 configured endpoint and stores the result under an endpoint-scoped cache key. Its dynamic rows are
