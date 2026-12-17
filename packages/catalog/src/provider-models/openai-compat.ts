@@ -24,7 +24,7 @@ import {
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
 import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
-import { ListingRoster } from "../discovery/own-prefix";
+import { ListingRoster, seedsServedAt } from "../discovery/own-prefix";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
@@ -1113,7 +1113,7 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 	if (!fetchDiscovered) return options;
 	return {
 		...options,
-		fetchDynamicModels: async () => appendUnbundledSeedModels("openai", await fetchDiscovered()),
+		fetchDynamicModels: async () => appendUnbundledSeedModels("openai", config?.baseUrl, await fetchDiscovered()),
 	};
 }
 
@@ -1122,16 +1122,20 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
  * carries yet: a seed added since the last models.json regeneration (the
  * Decisions judge row) reaches runtime through a successful discovery. Seeds
  * already bundled keep resolving through the bundled slice, and the static
- * catalog (and with it the cache fingerprint) stays the bundled one.
+ * catalog (and with it the cache fingerprint) stays the bundled one. An
+ * endpoint redirected away from the provider's own serves only the seeds it
+ * lists ({@link seedsServedAt}).
  */
 function appendUnbundledSeedModels(
 	providerId: GeneratedProvider,
+	baseUrl: string | undefined,
 	discovered: readonly ModelSpec<Api>[] | null,
 ): readonly ModelSpec<Api>[] | null {
 	if (!discovered) return null;
 	const known = new Set(getBundledModels(providerId).map(model => model.id));
 	for (const model of discovered) known.add(model.id);
-	const seeds = seedModels(providerId).filter(seed => !known.has(seed.id));
+	const unbundled = seedModels(providerId).filter(seed => !known.has(seed.id));
+	const seeds = seedsServedAt(providerId, baseUrl, unbundled, discovered);
 	return seeds.length === 0 ? discovered : [...discovered, ...seeds.map(seed => ({ ...seed }))];
 }
 
@@ -3496,7 +3500,13 @@ function openCodeModelManagerOptions(
 					fetch: config?.fetch,
 				});
 				if (!discovered) return null;
-				const seeds = seedModels(providerId).map(seed => ({ ...seed, baseUrl: basePath }));
+				// A proxy in front of the gateway serves only the seeds it lists.
+				const seeds = seedsServedAt(
+					providerId,
+					config?.baseUrl,
+					seedModels(providerId).map(seed => ({ ...seed, baseUrl: basePath })),
+					discovered,
+				);
 				const seedIds = new Set(seeds.map(seed => seed.id));
 				return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
 			},
@@ -7980,7 +7990,13 @@ export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerC
 				fetch: config?.fetch,
 			});
 			if (!discovered) return null;
-			const seeds = seedModels("commandcode").map(seed => ({ ...seed, baseUrl: basePath }));
+			// A proxy in front of Command Code serves only the seeds it lists.
+			const seeds = seedsServedAt(
+				"commandcode",
+				config?.baseUrl,
+				seedModels("commandcode").map(seed => ({ ...seed, baseUrl: basePath })),
+				discovered,
+			);
 			const seedIds = new Set(seeds.map(seed => seed.id));
 			return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
 		},

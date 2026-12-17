@@ -1,3 +1,4 @@
+import { isProviderCatalogEndpointUrl } from "../compat/catalog-endpoint";
 import { getBundledModel, getBundledModels, isGeneratedProvider } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { Api, ModelSpec, ThinkingConfig } from "../types";
@@ -25,6 +26,29 @@ export function bareListingId(provider: string, listedId: string): string | unde
 		ownPrefixedCatalogs.set(provider, ownPrefixed);
 	}
 	return ownPrefixed ? undefined : listedId.slice(prefix.length);
+}
+
+/**
+ * The authored seed rows a provider's discovery appends after its listing, as served
+ * at `baseUrl`. At the provider's own endpoint every seed is served, listed or not. An
+ * endpoint redirected away from it (a proxy) serves a seed only when its wire id (its
+ * own id, or an alias's target) is a row discovered from that endpoint's listing, and
+ * the seed is sent as that row is: under the provider's prefix when listed that way.
+ */
+export function seedsServedAt<TApi extends Api>(
+	provider: string,
+	baseUrl: string | undefined,
+	seeds: readonly ModelSpec<TApi>[],
+	discovered: readonly ModelSpec<TApi>[],
+): ModelSpec<TApi>[] {
+	if (baseUrl === undefined || isProviderCatalogEndpointUrl(provider, baseUrl)) return [...seeds];
+	const wireIds = new Map(discovered.map(row => [row.id, row.requestModelId ?? row.id]));
+	return seeds.flatMap(seed => {
+		const target = seed.requestModelId ?? seed.id;
+		const wireId = wireIds.get(target);
+		if (wireId === undefined) return [];
+		return [wireId === target ? seed : { ...seed, requestModelId: wireId }];
+	});
 }
 
 /**
