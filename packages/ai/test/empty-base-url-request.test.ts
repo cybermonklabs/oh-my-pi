@@ -14,6 +14,7 @@ import { ConfigurationError } from "@oh-my-pi/pi-ai/error";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 
 const request = {
@@ -153,6 +154,44 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 			});
 		}
 		expect(urls).toEqual([]);
+	});
+
+	it.each(["openai-images", "openrouter-images"] as const)(
+		"an %s request with a whitespace root throws and sends nothing",
+		async api => {
+			const urls: string[] = [];
+			const fetch = (async (input: string | URL | Request) => {
+				urls.push(input instanceof Request ? input.url : String(input));
+				return new Response("{}", { status: 599 });
+			}) as typeof globalThis.fetch;
+			const model = { ...rootlessModel(api, "rootless-probe"), baseUrl: "   ", kind: "image" as const };
+			const failure = await generateImage(model, { prompt: "probe" }, { apiKey: "probe-key", fetch }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect({ configuration: failure instanceof ConfigurationError, message: String(failure), urls }).toEqual({
+				configuration: true,
+				message: expect.stringContaining("did not resolve a base URL"),
+				urls: [],
+			});
+		},
+	);
+
+	it("a hosted image whose carrier root is whitespace uses the carrier's vendor endpoint", async () => {
+		// The carrier names the endpoint; a blank one is unset, as everywhere else, so the request
+		// takes OpenAI's own root instead of a relative URL.
+		const urls: string[] = [];
+		const fetch = (async (input: string | URL | Request) => {
+			urls.push(input instanceof Request ? input.url : String(input));
+			return Response.json({ output: [{ type: "image_generation_call", result: "UklGRgAAAABXRUJQ" }] });
+		}) as typeof globalThis.fetch;
+		const carrier = { ...rootlessModel("openai-responses", "openai"), id: "gpt-6-luna", baseUrl: "   " };
+		const image = { ...rootlessModel("openai-responses", "openai"), id: "gpt-image-2", kind: "image" as const };
+		const result = await generateImage(image, { prompt: "probe" }, { apiKey: "probe-key", carrier, fetch });
+		expect({ images: result.images.length, urls }).toEqual({
+			images: 1,
+			urls: ["https://api.openai.com/v1/responses"],
+		});
 	});
 
 	it("a judge with no configured base URL still uses the TypeSafe endpoint", async () => {
