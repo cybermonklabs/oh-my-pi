@@ -880,8 +880,9 @@ export function quotableFallbackChainSource(
 	const entry = provenance.entry.trim();
 	if (!isRetryFallbackWildcardKey(entry)) {
 		const named = printableModelSelector(entry, model, registry);
-		// An entry printable as written needs no second form; one with a route or a hidden suffix is named by position.
-		return named && !named.routeHidden && named.idHidden === undefined
+		// An entry printable exactly as written needs no second form. One with a route, a hidden suffix or a thinking
+		// level, which the printed catalog id leaves out, is named by its position.
+		return named && !named.routeHidden && named.idHidden === undefined && named.selector === entry
 			? { kind: "entry", key, position: provenance.position, spelling: named.selector, named: undefined }
 			: { kind: "entry", key, position: provenance.position, spelling: undefined, named };
 	}

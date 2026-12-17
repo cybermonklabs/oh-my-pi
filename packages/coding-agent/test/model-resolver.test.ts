@@ -3274,4 +3274,39 @@ describe("model names in errors returned to a parent", () => {
 			`No working credentials for named subagent models: openrouter/${base.id} (2 routes not shown)`,
 		);
 	});
+
+	test("an identity with no provider segment prints none of it, and returns", () => {
+		// No identity this code writes lacks a `/`; a malformed or hand-edited record can.
+		const printed = describeModelIdentity("@MARKERVALUE123", undefined, empty);
+		expect(printed).not.toContain("MARKERVALUE123");
+	});
+
+	test("a gone model whose id starts with @ prints in full when the catalog no longer has it", () => {
+		// An id is never empty, so an `@` right after the provider's `/` cannot start a route.
+		const id = "cloudflare-workers-ai/@cf/MARKERVALUE123/x";
+		expect(getBundledModel("cloudflare-workers-ai", "@cf/MARKERVALUE123/x" as never)).toBeUndefined();
+		expect(describeModelIdentity(id, undefined, empty)).toBe(id);
+	});
+
+	test("a requested-id clone typed in another case prints the held base's own id", () => {
+		const base = routerModel("fixture-lab/fixture-case");
+		const clone = parseModelPattern("openrouter/FIXTURE-LAB/FIXTURE-CASE:https://u:pw@host.example/v1", [
+			base,
+		]).model!;
+		expect(clone.id).toBe("FIXTURE-LAB/FIXTURE-CASE:https://u:pw@host.example/v1");
+		expect(describeModelIdentity(formatModelStringWithRouting(clone), clone, { getAll: () => [base] })).toBe(
+			`openrouter/${base.id} (suffix not shown)`,
+		);
+	});
+
+	test("two clones of one base print the base once with the count of their suffixes", () => {
+		const base = routerModel("fixture-lab/fixture-clones");
+		const clones = ["MARKERA", "MARKERB"].map(
+			suffix => parseModelPattern(`openrouter/${base.id}:${suffix}`, [base]).model!,
+		);
+		expect(clones.map(clone => clone.id)).toEqual([`${base.id}:MARKERA`, `${base.id}:MARKERB`]);
+		expect(formatUnauthenticatedNamedModelsError(clones, { getAll: () => [base] })).toBe(
+			`No working credentials for named subagent models: openrouter/${base.id} (2 suffixes not shown)`,
+		);
+	});
 });

@@ -3872,7 +3872,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			if (!model) {
 				// A refused swap is named in the message, with the part of a chain that asked for it (`refusedSwapNote`).
-				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels, refusedSwap);
+				modelFallbackMessage = modelNotFoundMessage(
+					deferredModelPatterns,
+					allEnabledModels,
+					refusedSwap && { match: refusedSwap, registry: modelRegistry },
+				);
 			}
 		}
 

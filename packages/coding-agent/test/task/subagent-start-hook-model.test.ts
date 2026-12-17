@@ -74,6 +74,8 @@ interface SpawnInputs {
 	/** Key the bundled `openai` provider, so a match on another provider's flat id is a refused swap. */
 	openaiKey?: boolean;
 	settings?: Parameters<typeof Settings.isolated>[0];
+	/** A models.yml the registry reads. */
+	modelsYml?: string;
 }
 
 async function runWithStartHook(
@@ -83,7 +85,12 @@ async function runWithStartHook(
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	if (spawn.openaiKey) authStorage.keys.setRuntime("openai", "openai-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelsPath = path.join(root, "models.yml");
+	if (spawn.modelsYml !== undefined) await fs.writeFile(modelsPath, spawn.modelsYml);
+	const modelRegistry =
+		spawn.modelsYml === undefined
+			? new ModelRegistry(authStorage)
+			: new ModelRegistry(authStorage, modelsPath, { fetch: async () => new Response("", { status: 404 }) });
 	let requests = 0;
 	const mock = createMockModel({
 		handler: () => {
@@ -380,3 +387,60 @@ for (const [label, chain] of [
 		expectNoCanary(result.error);
 	}, 30_000);
 }
+
+it("names a refused requested-id clone by its base model where it says what matched", async () => {
+	// `OpenRouter/<id>:<suffix>` names a keyed models.yml `OpenRouter`; the resolver clones the bundled `openrouter`
+	// model, which has no key, into a model whose id carries the suffix.
+	const base = getBundledModels("openrouter").find(model => !/[:@]/.test(model.id));
+	if (!base) throw new Error("Expected a bundled openrouter model with a plain id");
+	const modelsYml = [
+		"providers:",
+		"  OpenRouter:",
+		"    api: openai-completions",
+		"    baseUrl: http://127.0.0.1:1/v1",
+		'    apiKey: "custom-key"',
+		"    models:",
+		"      - id: gateway-only",
+		"        name: Gateway Only",
+		"        contextWindow: 128000",
+		"        maxTokens: 4096",
+	].join("\n");
+	const { result } = await withoutAmbientCredentials(() =>
+		runWithStartHook(undefined, {
+			modelOverride: [UNRESOLVED],
+			modelsYml,
+			settings: { "retry.fallbackChains": { [UNRESOLVED]: [`OpenRouter/${base.id}:${SECRET_URL}`] } },
+		}),
+	);
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(
+		`(fallback chain entry 1 of "${UNRESOLVED}" (openrouter/${base.id}, suffix not shown) matched openrouter/${base.id} (suffix not shown), but openrouter has no credentials`,
+	);
+	expectNoCanary(result.error);
+}, 30_000);
+
+// A thinking level is configured text the catalog id does not hold: the entry is named by position with its id.
+it("names a chain entry with a thinking level by position, with its catalog id alone", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: { "retry.fallbackChains": { [UNRESOLVED]: [`${flat}:high`] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry 1 of "${UNRESOLVED}" (${flat}) matched `);
+	expect(result.error).not.toContain(":high");
+}, 30_000);
+
+it("names a role's model with a thinking level by its catalog id alone", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: {
+			modelRoles: { default: `${flat}:high` },
+			"retry.fallbackChains": { default: ["openai/gpt-planted-unserved-7"] },
+		},
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(model role "default" ("${flat}") matched `);
+	expect(result.error).not.toContain(":high");
+}, 30_000);
