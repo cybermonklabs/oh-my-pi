@@ -835,6 +835,8 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>(
 	const filterModel = options.filterModel;
 	return {
 		providerId: options.providerId,
+		// A configured endpoint's listing is its own, not the vendor's: it caches apart.
+		...(configuredBaseUrl(options.config?.baseUrl) && { cacheBaseUrl: configuredBaseUrl(options.config?.baseUrl) }),
 		...(options.cacheProviderId && { cacheProviderId: options.cacheProviderId }),
 		...(options.dynamicModelsAuthoritative && { dynamicModelsAuthoritative: true }),
 		...(options.dropCachedModelIdsOnStaticMismatch && {
@@ -7079,6 +7081,8 @@ export function anthropicModelManagerOptions(
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
 	return {
 		providerId: "anthropic",
+		// A configured endpoint's listing is its own, not the vendor's: it caches apart.
+		...(configuredBaseUrl(config?.baseUrl) && { cacheBaseUrl: configuredBaseUrl(config?.baseUrl) }),
 		modelsDev: {
 			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(config?.fetch),
 			map: payload => mapAnthropicModelsDev(payload, baseUrl),

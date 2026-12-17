@@ -84,6 +84,8 @@ export function googleModelManagerOptions(
 	const apiKey = config?.apiKey;
 	return {
 		providerId: "google",
+		// A configured endpoint's listing is its own, not the vendor's: it caches apart.
+		...(configuredBaseUrl(config?.baseUrl) && { cacheBaseUrl: configuredBaseUrl(config?.baseUrl) }),
 		dropCachedModelIdsOnStaticMismatch: GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS,
 		...(apiKey
 			? {
@@ -94,6 +96,8 @@ export function googleModelManagerOptions(
 	};
 }
 
+// Vertex builds its host from the project and location; `ModelManagerConfig.baseUrl` is not read
+// here, and the descriptor factory names the configured endpoint for the cache.
 export function googleVertexModelManagerOptions(_config?: GoogleVertexModelManagerConfig): ModelManagerOptions {
 	return {
 		providerId: "google-vertex",

@@ -1713,12 +1713,21 @@ export class ModelRegistry {
 				}
 				continue;
 			}
-			// The bare id is the vendor's own namespace: a row cached there with another root is an
-			// older release's gateway listing. An extension's manager writes its own rows there.
+			// The bare id is the provider's own endpoints' namespace: a row cached there with another
+			// root is an older release's gateway listing. An extension's manager writes its own rows there.
 			const foreignRoots =
 				cacheProviderId === providerId && !this.#runtimeModelManagers.has(providerId)
 					? foreignVendorCacheModelIds(providerId, cache.models)
 					: undefined;
+			if (foreignRoots) {
+				logger.warn("cached models dropped: their base URL is another endpoint's", {
+					provider: providerId,
+					cacheProviderId,
+					models: cache.models
+						.filter(model => foreignRoots.has(model.id))
+						.map(model => ({ id: model.id, baseUrl: model.baseUrl })),
+				});
+			}
 			if (cache.fresh && cache.authoritative && !foreignRoots) {
 				authoritativeFreshProviders.add(providerId);
 			}

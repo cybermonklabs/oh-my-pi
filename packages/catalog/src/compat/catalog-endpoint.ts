@@ -52,32 +52,52 @@ export function isProviderCatalogEndpointUrl(provider: string, url: string | und
 	return getBundledModels(provider).some(model => isCatalogEndpointUrl(model, url));
 }
 
-/**
- * Providers whose discovery keys each endpoint's cache apart (`ModelManagerOptions.cacheBaseUrl`,
- * set by `openaiModelManagerOptions`), so their bare cache id holds only rows from their own catalog
- * endpoints. A release before that key wrote a gateway's listing under the bare id. A provider
- * whose own discovery rows carry other roots (Vertex's project URLs) is not listed.
- */
-const ENDPOINT_KEYED_VENDOR_CACHES: Readonly<Record<string, true>> = { openai: true };
+/** A provider's bundled base URLs, its seed endpoints (`local://inference`, Azure's empty one) included. */
+const bundledRoots = new Map<string, ReadonlySet<string>>();
 
 /**
- * The rows of `provider`'s bare cache namespace whose base URL is not one of its catalog
- * endpoints, for a provider whose discovery keys each endpoint's cache apart: another endpoint's
- * listing that an older release wrote there. Undefined when there is none, and for any other
- * provider.
+ * Whether `provider`'s own discovery gives rows a root that is neither a catalog endpoint nor a
+ * bundled one, so that such a root does not say the row came from another endpoint. A templated
+ * bundled root is the mark: the provider substitutes it per request, as google-vertex does from
+ * the location and project (`providers/google-vertex.ts:70-91`) and bedrock-mantle from the
+ * region. Their bare caches are left as they are.
+ */
+function substitutesBundledRoots(provider: string): boolean {
+	for (const root of ownRoots(provider)) {
+		if (root.includes("{")) return true;
+	}
+	return false;
+}
+
+function ownRoots(provider: string): ReadonlySet<string> {
+	let roots = bundledRoots.get(provider);
+	if (!roots) {
+		roots = new Set(getBundledModels(provider as Parameters<typeof getBundledModels>[0]).map(model => model.baseUrl));
+		bundledRoots.set(provider, roots);
+	}
+	return roots;
+}
+
+/**
+ * The rows of `provider`'s bare cache namespace whose base URL is none of its own: neither a
+ * catalog endpoint nor a bundled row's root. The bare id is the namespace of the provider's own
+ * endpoints (`resolveModelCacheProviderId`), so such a row is another endpoint's listing, written
+ * there by a release that did not key each endpoint's cache apart. Undefined when there is none,
+ * for a provider the catalog does not generate, and for one that substitutes its bundled roots.
  */
 export function foreignVendorCacheModelIds(
 	provider: string,
 	models: readonly Pick<Model, "id" | "baseUrl">[],
 ): ReadonlySet<string> | undefined {
-	if (!Object.hasOwn(ENDPOINT_KEYED_VENDOR_CACHES, provider)) return undefined;
+	if (!isGeneratedProvider(provider) || substitutesBundledRoots(provider)) return undefined;
+	const roots = ownRoots(provider);
 	// Rows share a few roots; each distinct one is checked once.
 	const ownRoot = new Map<string, boolean>();
 	let foreign: Set<string> | undefined;
 	for (const model of models) {
 		let own = ownRoot.get(model.baseUrl);
 		if (own === undefined) {
-			own = isProviderCatalogEndpointUrl(provider, model.baseUrl);
+			own = roots.has(model.baseUrl) || isProviderCatalogEndpointUrl(provider, model.baseUrl);
 			ownRoot.set(model.baseUrl, own);
 		}
 		if (!own) (foreign ??= new Set()).add(model.id);
