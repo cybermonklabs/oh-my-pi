@@ -1375,6 +1375,66 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test.each([
+		{
+			name: "unscoped to Decisions-scoped",
+			from: {},
+			to: { api: "openai-decisions" },
+			daybreak: { before: "https://gateway.example/v1", after: "https://api.openai.com/v1" },
+		},
+		{
+			name: "Decisions-scoped to unscoped",
+			from: { api: "openai-decisions" },
+			to: {},
+			daybreak: { before: "https://api.openai.com/v1", after: undefined },
+		},
+	])(
+		"a restart after an OpenAI scope change, $name, keeps the judge the gateway still serves",
+		async ({ from, to, daybreak }) => {
+			// The Decisions judge goes to the gateway under both scopes, so the gateway's cached listing of
+			// its target still proves it after a restart. A Responses seed changes endpoint, so its cached
+			// row proves nothing at the other one: it comes from the bundle at the vendor, or needs a new
+			// gateway listing.
+			const gateway = "https://gateway.example/v1";
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			const fetch: FetchImpl = async input =>
+				new URL(String(input)).host === "gateway.example"
+					? Response.json({ data: [{ id: "gpt-4o" }, { id: "openai/gpt-6-luna" }, { id: "daybreak-red-latest" }] })
+					: Response.json({}, { status: 503 });
+			const offline: FetchImpl = async input => {
+				throw new Error(`Unexpected request: ${String(input)}`);
+			};
+			const offered = (stage: string, registry: ModelRegistry) => {
+				const judge = registry.find("openai", "gpt-6-luna-decisions");
+				return {
+					stage,
+					judge: judge && [judge.requestModelId ?? judge.id, judge.baseUrl],
+					available: registry
+						.getAvailable("judge")
+						.some(model => model.provider === "openai" && model.id === "gpt-6-luna-decisions"),
+					daybreak: registry.find("openai", "daybreak-red-latest")?.baseUrl,
+				};
+			};
+			const expected = (stage: string, daybreakRoot: string | undefined) => ({
+				stage,
+				judge: ["openai/gpt-6-luna", gateway],
+				available: true,
+				daybreak: daybreakRoot,
+			});
+
+			writeRawModelsJson({ openai: { ...from, baseUrl: gateway, ...credentials } });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			await registry.refreshProvider("openai", "online");
+			expect(offered("refreshed", registry)).toEqual(expected("refreshed", daybreak.before));
+
+			writeRawModelsJson({ openai: { ...to, baseUrl: gateway, ...credentials } });
+			const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+			expect(offered("restarted", restarted)).toEqual(expected("restarted", daybreak.after));
+			await restarted.refreshProvider("openai", "offline");
+			expect(offered("offline refresh", restarted)).toEqual(expected("offline refresh", daybreak.after));
+		},
+	);
+
 	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
 		// lm-studio is not a generated provider, so the redirect filter must skip
 		// it (the isGeneratedProvider gate). Removing the gate filters its roster

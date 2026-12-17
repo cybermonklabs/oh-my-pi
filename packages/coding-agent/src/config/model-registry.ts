@@ -33,9 +33,9 @@ import {
 	createModelManager,
 	fingerprintStaticModels,
 	incompatibleSeedIds,
-	listedModelCacheTag,
 	type ModelManagerOptions,
 	type ModelRefreshStrategy,
+	withoutListedModelCacheTag,
 } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -1725,8 +1725,7 @@ export class ModelRegistry {
 				this.#descriptorBaseUrl(providerId),
 				this.#endpointApis(providerId, this.#providerOverrides.get(providerId)),
 			);
-			const listingTag = listedModelCacheTag(listedOnly);
-			const incompatibleSeeds = incompatibleSeedIds(providerId, listedOnly, cache.staticFingerprint, listingTag);
+			const incompatibleSeeds = incompatibleSeedIds(providerId, listedOnly, cache.staticFingerprint);
 			// Every shared-catalog manager layers the catalog additively
 			// (`#collectBuiltInModelManagerOptions`), authoritative or not.
 			const bundledFingerprint = bundledModels
@@ -1738,11 +1737,12 @@ export class ModelRegistry {
 			// A matching cache may contain provider-endpoint overrides. Strip
 			// same-id rows only across a bundled-catalog upgrade, where the
 			// additive shared catalog must not replace the new bundled metadata.
+			// The listing tag records where seeds were sent, not the bundled catalog.
+			const cacheStaticFingerprint = withoutListedModelCacheTag(cache.staticFingerprint);
 			const cacheMatchesBundledFingerprint =
 				bundledFingerprint !== undefined &&
-				(cache.staticFingerprint === bundledFingerprint ||
-					cache.staticFingerprint === bundledFingerprint + listingTag ||
-					cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
+				(cacheStaticFingerprint === bundledFingerprint ||
+					cacheStaticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
 			const additiveCacheStaticMismatch =
 				additiveSharedCatalogProvider && bundledFingerprint !== undefined && !cacheMatchesBundledFingerprint;
 			const bundledById = bundledModels

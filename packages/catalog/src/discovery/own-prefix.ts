@@ -61,7 +61,7 @@ export function listedOnlySeedIds(
 	apis?: readonly Api[],
 ): ReadonlySet<string> | undefined {
 	if (listedSeedProviders[provider] !== true || !isRedirected(provider, baseUrl)) return undefined;
-	// Even an empty subset is a cache scope: a previous scope may have sent these
+	// Even an empty subset is recorded in the cache tag: a previous scope may have sent these
 	// seeds to the gateway, whereas the current one sends all of them to the vendor.
 	if (apis !== undefined && seedModels(provider).length) return seedIds(provider, seed => apis.includes(seed.api));
 	let ids = seedIdSets.get(provider);

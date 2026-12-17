@@ -9,6 +9,7 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ModelManagerOptions, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
@@ -320,6 +321,68 @@ describe("an api-scoped endpoint override sends only the seeds of the APIs it na
 					"offline",
 				);
 				expect(offeredJudges(narrowed.models)).toEqual(vendorJudges[provider]);
+			});
+		},
+	);
+
+	/** Every OpenAI seed except the Decisions judge, at its vendor root under its authored id. */
+	const openaiVendorSeeds = Object.fromEntries(
+		seedModels("openai")
+			.filter(seed => seed.api !== "openai-decisions")
+			.map(seed => [seed.id, [seed.requestModelId ?? seed.id, seed.baseUrl] as const]),
+	);
+	const proxyJudge = { "gpt-6-luna-decisions": ["openai/gpt-6-luna", PROXY] } as const;
+
+	/** Each OpenAI seed row `models` offers: the id it is sent under and its request root. */
+	function offeredOpenAISeeds(models: readonly Model[]): Partial<Record<string, readonly [string, string]>> {
+		const seedIds = new Set(seedModels("openai").map(seed => seed.id));
+		return Object.fromEntries(
+			models
+				.filter(model => seedIds.has(model.id))
+				.map(model => [model.id, [model.requestModelId ?? model.id, model.baseUrl] as const]),
+		);
+	}
+
+	test.each([
+		{
+			name: "unscoped to Decisions-scoped",
+			from: undefined,
+			to: ["openai-decisions"],
+			before: { ...proxyJudge, "daybreak-red-latest": ["daybreak-red-latest", PROXY] },
+			after: { ...openaiVendorSeeds, ...proxyJudge },
+		},
+		{
+			name: "Decisions-scoped to unscoped",
+			from: ["openai-decisions"],
+			to: undefined,
+			before: { ...openaiVendorSeeds, ...proxyJudge },
+			after: proxyJudge,
+		},
+	] as const)(
+		"an OpenAI scope change, $name, keeps the cached listing of each seed whose endpoint stays",
+		async ({ from, to, before, after }) => {
+			// The Decisions judge goes to the proxy under both scopes, so the proxy's cached listing of its
+			// target still proves it. Every other seed changes endpoint: a proxy row does not show how the
+			// vendor serves it, and a vendor row does not show that the proxy lists it.
+			await withCacheDb(async cacheDbPath => {
+				const listing = ["gpt-4o", "openai/gpt-6-luna", "daybreak-red-latest"];
+				const endpoint = { down: false };
+				const options = (baseUrlApis: readonly Api[] | undefined) => ({
+					...openaiModelManagerOptions({
+						apiKey: "k",
+						baseUrl: PROXY,
+						baseUrlApis,
+						fetch: listingFetch(listing, endpoint),
+					}),
+					cacheDbPath,
+				});
+				const live = await resolveProviderModels(options(from), "online");
+				expect(offeredOpenAISeeds(live.models)).toEqual(before);
+				endpoint.down = true;
+				for (const strategy of ["online", "offline"] as const) {
+					const changed = await resolveProviderModels(options(to), strategy);
+					expect({ strategy, seeds: offeredOpenAISeeds(changed.models) }).toEqual({ strategy, seeds: after });
+				}
 			});
 		},
 	);

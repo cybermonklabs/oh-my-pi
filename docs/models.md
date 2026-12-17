@@ -434,6 +434,10 @@ and must be restored from trusted local metadata or configuration.
 array's current contents, not stored on the array. When a fresh authoritative cache matches and no
 headers remain unresolved, `resolveProviderModels` can skip the full merge. Additive shared-catalog
 caches still reapply static rows, and returned models pass through variant collapsing.
+At an endpoint redirected away from the provider's own, the fingerprint ends with a listing tag
+that records which seed models the endpoint's listing gated. The static match ignores that tag. A
+seed whose recorded endpoint differs from its current one loses its cached row, and the full merge
+runs.
 The model-manager default cache TTL is two hours (individual providers can override it);
 non-authoritative snapshots use a five-minute retry interval.
 
@@ -462,7 +466,9 @@ A proxy can serve an authored seed such as the Decisions judge by listing its re
 (`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
 If the URL override applies only to a particular API, only seeds using that API need a proxy
 listing. A judge that still calls the vendor keeps its vendor URL and target, regardless of
-the proxy's listing. A provider-wide `pi-native` override still redirects all APIs.
+the proxy's listing. A provider-wide `pi-native` override still redirects all APIs. When the
+scope changes, a seed still sent to the same endpoint keeps its cached listing. A seed moved to
+the proxy waits for a proxy listing, and a seed moved to the vendor uses its bundled row.
 
 If discovery removes all routed efforts, the base model offers no reasoning by default. A
 `modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this
