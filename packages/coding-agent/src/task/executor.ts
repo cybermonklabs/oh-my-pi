@@ -4719,7 +4719,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			}
 			const resolution: ModelOverrideAuthResolution = await awaitAbortable(preflight);
 			if (resolution.unauthenticatedModels && resolution.unauthenticatedModels.length > 0) {
-				throw new Error(formatUnauthenticatedNamedModelsError(resolution.unauthenticatedModels, modelRegistry));
+				throw new Error(formatUnauthenticatedNamedModelsError(resolution.unauthenticatedModels));
 			}
 			// A requested model without working credentials is left to
 			// createAgentSession's deferred resolution, the one place that applies

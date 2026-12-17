@@ -3,7 +3,6 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { kNoAuth } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
-	formatModelStringWithRouting,
 	type ModelLookupRegistry,
 	resolveModelOverrideWithAuthFallback,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -256,10 +255,7 @@ describe("issue #985: subagent dispatch auth fallback", () => {
 		);
 		expect(failed.model).toBeUndefined();
 		expect(failed.authFallbackUsed).toBe(false);
-		expect(failed.unauthenticatedModels?.map(formatModelStringWithRouting)).toEqual([
-			"opencode-zen/qwen3.6-plus-free",
-			"anthropic/claude-opus-4",
-		]);
+		expect(failed.unauthenticatedModels).toEqual(["opencode-zen/qwen3.6-plus-free", "anthropic/claude-opus-4"]);
 	});
 });
 

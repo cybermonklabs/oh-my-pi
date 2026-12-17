@@ -923,7 +923,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 	}
 
 	/** An auth store with a key for each of `authedProviders`, and a registry that lists exactly `models`. */
-	function namedWorkerRegistry(models: Model<Api>[], authedProviders = models.map(mock => mock.provider)) {
+	function namedWorkerRegistry(models: MockModel[], authedProviders = models.map(mock => mock.provider)) {
 		const authStorage = createInMemoryAuthStorage();
 		for (const provider of authedProviders) authStorage.keys.setRuntime(provider, "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -937,19 +937,13 @@ describe("subagent runtime fallback on a real provider error", () => {
 			provider => models.some(m => m.provider === provider) || hasProvider(provider),
 		);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
-		// The registry holds the listed models, as a real one holds every model it lists as available.
-		const getAll = modelRegistry.getAll.bind(modelRegistry);
-		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [
-			...models,
-			...getAll().filter(held => !models.some(m => m.provider === held.provider && m.id === held.id)),
-		]);
 		return { authStorage, modelRegistry };
 	}
 
 	/** Spawns a real child (`named-worker` unless `agentName` says otherwise) that can reach exactly `models`. */
 	async function runNamedWorker(
 		id: string,
-		models: Model<Api>[],
+		models: MockModel[],
 		settings: Settings,
 		spawn: {
 			agentName?: string;
@@ -1194,86 +1188,6 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(parent.calls).toHaveLength(0);
 		expect(result.exitCode).not.toBe(0);
 		expect(result.error).toContain(NAMED);
-	});
-
-	it("names a named model with no credential without its route when task.namedModelFallback is off", async () => {
-		// A key that is also a valid `@upstream` route name, on an aggregator model the spawn routes.
-		const routeCanary = "sk-proj-routecanary0123456789abcdef";
-		const routed = model("openrouter", "fixture-lab/fixture-named");
-		const parent = workerModel(OTHER, false);
-		const result = await withoutAmbientCredentials(() =>
-			runNamedWorker(
-				"NamedRoutedNoCredOff",
-				[routed, parent],
-				namedWorkerSettings({ "task.namedModelFallback": false }),
-				{
-					agentModel: [`openrouter/fixture-lab/fixture-named@${routeCanary}`],
-					parentActiveModelPattern: OTHER,
-					authedProviders: ["google"],
-				},
-			),
-		);
-		expect(parent.calls).toHaveLength(0);
-		expect(result.exitCode).not.toBe(0);
-		expect(result.error).toContain(
-			"No working credentials for named subagent model: openrouter/fixture-lab/fixture-named (route not shown)",
-		);
-		expect(result.error).not.toContain(routeCanary);
-		expect(result.error).not.toContain("fixture-named@");
-	});
-
-	it("names a named requested-id clone with no credential by its base model, without the suffix", async () => {
-		// OpenRouter clones `openrouter/<id>:<suffix>` into a model whose id carries the suffix, here a URL.
-		const urlCanary = "probeUrlS3cr3t";
-		const base = model("openrouter", "fixture-lab/fixture-named");
-		const parent = workerModel(OTHER, false);
-		const result = await withoutAmbientCredentials(() =>
-			runNamedWorker(
-				"NamedCloneNoCredOff",
-				[base, parent],
-				namedWorkerSettings({ "task.namedModelFallback": false }),
-				{
-					agentModel: [`openrouter/fixture-lab/fixture-named:https://user:${urlCanary}@probehost.example/v1`],
-					parentActiveModelPattern: OTHER,
-					authedProviders: ["google"],
-				},
-			),
-		);
-		expect(parent.calls).toHaveLength(0);
-		expect(result.exitCode).not.toBe(0);
-		// The `@` inside the URL suffix cannot be told from a route, so it is left out and said so.
-		expect(result.error).toContain(
-			"No working credentials for named subagent model: openrouter/fixture-lab/fixture-named (suffix not shown, route not shown)",
-		);
-		expect(result.error).not.toContain(urlCanary);
-		expect(result.error).not.toContain("probehost.example");
-	});
-
-	it("names a named clone with a variant and no credential exactly as requested", async () => {
-		// The resolver clones the bundled `ai21/jamba-large-1.7` into `AI21/JAMBA-LARGE-1.7:free`; nothing is hidden.
-		const bundled = getBundledModel("openrouter", "ai21/jamba-large-1.7" as never);
-		if (!bundled) throw new Error("Expected the bundled openrouter/ai21/jamba-large-1.7 model");
-		expect(getBundledModel("openrouter", "ai21/jamba-large-1.7:free" as never)).toBeUndefined();
-		const base = model("openrouter", "ai21/jamba-large-1.7");
-		const parent = workerModel(OTHER, false);
-		const result = await withoutAmbientCredentials(() =>
-			runNamedWorker(
-				"NamedVariantCloneNoCredOff",
-				[base, parent],
-				namedWorkerSettings({ "task.namedModelFallback": false }),
-				{
-					agentModel: ["openrouter/AI21/JAMBA-LARGE-1.7:free"],
-					parentActiveModelPattern: OTHER,
-					authedProviders: ["google"],
-				},
-			),
-		);
-		expect(parent.calls).toHaveLength(0);
-		expect(result.exitCode).not.toBe(0);
-		expect(result.error).toContain(
-			"No working credentials for named subagent model: openrouter/AI21/JAMBA-LARGE-1.7:free",
-		);
-		expect(result.error).not.toContain("openrouter/AI21/JAMBA-LARGE-1.7:free (");
 	});
 
 	it("still substitutes the parent's model on missing spawn credentials by default", async () => {

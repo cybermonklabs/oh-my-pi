@@ -1,17 +1,15 @@
 import { describe, expect, test, vi } from "bun:test";
 import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { logger } from "@oh-my-pi/pi-utils";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
-	describeModelIdentity,
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelStringWithRouting,
-	formatUnauthenticatedNamedModelsError,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	resolveAgentAdvisorRolePattern,
@@ -1623,33 +1621,12 @@ describe("resolveCliModel", () => {
 				settings: Settings.isolated({ modelRoles: { review: "openai/gpt-unbundled-9" } }),
 			});
 
-		// The fixture id is no bundled catalog id, so the note names the refused model's provider, not its id.
-		const hiddenKiloNote =
-			"(kilo (model id not shown) matched, but kilo has no credentials; add them, then select it by its full id)";
-
-		test("does not resolve to a bundled aggregator's flat id, and says which provider it refused", () => {
+		test("does not resolve to a bundled aggregator's flat id, and says which one it refused", () => {
 			expect(usable.length).toBeGreaterThan(0);
 			const result = resolveRole(mirror("kilo"));
-			expect([result.model, result.error]).toEqual([undefined, expect.stringContaining(hiddenKiloNote)]);
-		});
-
-		test("names the refused model where its id is a bundled catalog id", () => {
-			const flat = (getBundledModels("kilo") as Model<Api>[]).find(
-				candidate =>
-					candidate.id.startsWith("openai/") && !getBundledModel("openai", candidate.id.slice(7) as never),
-			);
-			if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
-			const result = resolveCliModel({
-				cliModel: "@review",
-				modelRegistry: { getAll: () => [...usable, flat], getAvailable: () => usable },
-				availableModels: usable,
-				settings: Settings.isolated({ modelRoles: { review: flat.id } }),
-			});
 			expect([result.model, result.error]).toEqual([
 				undefined,
-				expect.stringContaining(
-					`(kilo/${flat.id} matched, but kilo has no credentials; add them, then select it by that name)`,
-				),
+				expect.stringContaining("(kilo/openai/gpt-unbundled-9 matched, but kilo has no credentials;"),
 			]);
 		});
 
@@ -1712,7 +1689,7 @@ describe("resolveCliModel", () => {
 			});
 			expect([direct.model, direct.error, named.model?.provider]).toEqual([
 				undefined,
-				expect.stringContaining(hiddenKiloNote),
+				expect.stringContaining("(kilo/openai/gpt-unbundled-9 matched, but kilo has no credentials;"),
 				"kilo",
 			]);
 		});
@@ -3235,141 +3212,5 @@ describe("Devin selector parity", () => {
 	test("a live raw model still wins over the collapsed carrier routing to it", () => {
 		const withRaw = [...devinModels, devinModel("claude-mythos-9-high")];
 		expect(resolveProviderModelReference("devin", "claude-mythos-9-high", withRaw)?.id).toBe("claude-mythos-9-high");
-	});
-});
-
-describe("model names in errors returned to a parent", () => {
-	const routerModel = (id: string): Model<Api> =>
-		buildModel({
-			id,
-			name: id,
-			api: "openai-completions",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-		});
-	const empty = { getAll: (): Model<Api>[] => [] };
-
-	// The registry no longer holds the model: the identity alone decides what prints.
-	test.each([
-		["a route that is not a slug", "openrouter/fixture-lab/x@sk_live_canary123", "sk_live_canary123"],
-		["a URL route with a password", "openrouter/fixture-lab/x@https://user:pw@host.example/v1", "host.example"],
-	])("a gone model's identity with %s prints the model without the route", (_label, identity, canary) => {
-		const printed = describeModelIdentity(identity, undefined, empty);
-		expect(printed).toBe("openrouter/fixture-lab/x (route not shown)");
-		expect(printed).not.toContain(canary);
-		expect(printed).not.toContain("pw");
-	});
-
-	test("a gone requested-id clone's identity prints its base without the suffix", () => {
-		const printed = describeModelIdentity(
-			"openrouter/fixture-lab/x:https://user:pw@host.example/v1",
-			undefined,
-			empty,
-		);
-		expect(printed).toStartWith("openrouter/fixture-lab/x (suffix not shown");
-		expect(printed).not.toContain("pw");
-		expect(printed).not.toContain("host.example");
-	});
-
-	test("a gone model whose bundled catalog id holds an @ prints that id in full", () => {
-		const id = "cloudflare-workers-ai/@cf/cloudflare/clef";
-		expect(getBundledModel("cloudflare-workers-ai", "@cf/cloudflare/clef")).toBeDefined();
-		expect(describeModelIdentity(id, undefined, empty)).toBe(id);
-	});
-
-	test("two routes of one model print the model once with their count", () => {
-		const base = routerModel("fixture-lab/fixture-routes");
-		const routes = ["route-a", "route-b"].map(
-			upstream => parseModelPattern(`openrouter/${base.id}@${upstream}`, [base]).model!,
-		);
-		expect(routes.map(formatModelStringWithRouting)).toEqual([
-			`openrouter/${base.id}@route-a`,
-			`openrouter/${base.id}@route-b`,
-		]);
-		expect(formatUnauthenticatedNamedModelsError(routes, { getAll: () => [base] })).toBe(
-			`No working credentials for named subagent models: openrouter/${base.id} (2 routes not shown)`,
-		);
-	});
-
-	test("an identity with no provider segment prints none of it, and returns", () => {
-		// No identity this code writes lacks a `/`; a malformed or hand-edited record can.
-		const printed = describeModelIdentity("@MARKERVALUE123", undefined, empty);
-		expect(printed).not.toContain("MARKERVALUE123");
-	});
-
-	test("a gone model whose id starts with @ prints in full when the catalog no longer has it", () => {
-		// An id is never empty, so an `@` right after the provider's `/` cannot start a route.
-		const id = "cloudflare-workers-ai/@cf/MARKERVALUE123/x";
-		expect(getBundledModel("cloudflare-workers-ai", "@cf/MARKERVALUE123/x" as never)).toBeUndefined();
-		expect(describeModelIdentity(id, undefined, empty)).toBe(id);
-	});
-
-	test("a gone identity that omits nothing prints exactly as stored, in any case", () => {
-		expect(getBundledModel("openrouter", "arcee-ai/trinity-mini" as never)).toBeDefined();
-		expect(describeModelIdentity("openrouter/ARCEE-AI/TRINITY-MINI", undefined, empty)).toBe(
-			"openrouter/ARCEE-AI/TRINITY-MINI",
-		);
-	});
-
-	// A known variant after a catalog id hides nothing, so the stored identity prints as written, case included.
-	test.each(["openrouter/OPENAI/GPT-5.4-PRO:free", "openrouter/openai/gpt-5.4-pro:FREE"])(
-		"a gone catalog id with a variant prints exactly as stored: %s",
-		identity => {
-			expect(getBundledModel("openrouter", "openai/gpt-5.4-pro" as never)).toBeDefined();
-			expect(getBundledModel("openrouter", "openai/gpt-5.4-pro:free" as never)).toBeUndefined();
-			expect(describeModelIdentity(identity, undefined, empty)).toBe(identity);
-		},
-	);
-
-	// After an OpenRouter id the catalog does not hold, a known variant in either case hides nothing.
-	test.each([
-		"openrouter/qwen/qwen3-vl-235b-a22b-thinking-20250101:FREE",
-		"openrouter/qwen/qwen3-vl-235b-a22b-thinking-20250101:free",
-	])("a gone OpenRouter id the catalog lacks, with a variant, prints exactly as stored: %s", identity => {
-		expect(getBundledModel("openrouter", "qwen/qwen3-vl-235b-a22b-thinking-20250101" as never)).toBeUndefined();
-		expect(describeModelIdentity(identity, undefined, empty)).toBe(identity);
-	});
-
-	test("a variant before a hidden route prints as stored after a catalog id", () => {
-		expect(getBundledModel("openrouter", "qwen/qwen3-vl-235b-a22b-thinking" as never)).toBeDefined();
-		expect(getBundledModel("openrouter", "qwen/qwen3-vl-235b-a22b-thinking:free" as never)).toBeUndefined();
-		expect(
-			describeModelIdentity("openrouter/qwen/qwen3-vl-235b-a22b-thinking:FREE@ROUTEMARK", undefined, empty),
-		).toBe("openrouter/qwen/qwen3-vl-235b-a22b-thinking:FREE (route not shown)");
-	});
-
-	test("a route after a suffix that is no variant is left out and said so", () => {
-		expect(getBundledModel("openrouter", "alibaba/happyhorse-1.0" as never)).toBeDefined();
-		expect(
-			describeModelIdentity("openrouter/alibaba/happyhorse-1.0:MARKERVALUE123@deepinfra", undefined, empty),
-		).toBe("openrouter/alibaba/happyhorse-1.0 (suffix not shown, route not shown)");
-	});
-
-	test("a requested-id clone typed in another case prints the held base's own id", () => {
-		const base = routerModel("fixture-lab/fixture-case");
-		const clone = parseModelPattern("openrouter/FIXTURE-LAB/FIXTURE-CASE:https://u:pw@host.example/v1", [
-			base,
-		]).model!;
-		expect(clone.id).toBe("FIXTURE-LAB/FIXTURE-CASE:https://u:pw@host.example/v1");
-		// The `@` inside the URL suffix cannot be told from a route, so it is left out and said so.
-		expect(describeModelIdentity(formatModelStringWithRouting(clone), clone, { getAll: () => [base] })).toBe(
-			`openrouter/${base.id} (suffix not shown, route not shown)`,
-		);
-	});
-
-	test("two clones of one base print the base once with the count of their suffixes", () => {
-		const base = routerModel("fixture-lab/fixture-clones");
-		const clones = ["MARKERA", "MARKERB"].map(
-			suffix => parseModelPattern(`openrouter/${base.id}:${suffix}`, [base]).model!,
-		);
-		expect(clones.map(clone => clone.id)).toEqual([`${base.id}:MARKERA`, `${base.id}:MARKERB`]);
-		expect(formatUnauthenticatedNamedModelsError(clones, { getAll: () => [base] })).toBe(
-			`No working credentials for named subagent models: openrouter/${base.id} (2 suffixes not shown)`,
-		);
 	});
 });

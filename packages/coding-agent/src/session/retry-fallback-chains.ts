@@ -6,16 +6,8 @@ import {
 	formatModelSelectorValue,
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseModelString,
-	splitThinkingSuffix,
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import {
-	type FallbackChainSource,
-	formatModelString,
-	formatModelStringWithRouting,
-	type PrintedSelector,
-	printableModelSelector,
-	SHIPPED_CATALOG,
-} from "../config/model-resolver";
+import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	AUTO_THINKING,
@@ -25,7 +17,7 @@ import {
 	resolveThinkingLevelForModel,
 } from "@oh-my-pi/pi-tui/thinking";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
-import { getRoleInfo, isKindRole, MODEL_ROLE_IDS } from "../config/model-roles";
+import { getRoleInfo, isKindRole } from "../config/model-roles";
 import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
 import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
 
@@ -703,13 +695,12 @@ export function parseRetryFallbackChainEntry(
 
 /**
  * A candidate of an effective fallback chain, with where it came from: `entry` is the `retry.fallbackChains` entry as
- * configured (`text`, a wildcard before its expansion into `selector`, and its 1-based `position` in the chain), and
- * undefined for the chain's primary: the key's own model, a role key's model (`modelRoles.<role>`), or the current
- * model.
+ * configured (a wildcard before its expansion into `selector`), and undefined for the chain's primary: the key's own
+ * model, a role key's model (`modelRoles.<role>`), or the current model.
  */
 export interface RetryFallbackChainCandidate {
 	selector: RetryFallbackSelector;
-	entry: { text: string; position: number } | undefined;
+	entry: string | undefined;
 }
 
 /** Builds a fallback chain beginning with its effective primary selector. */
@@ -750,13 +741,11 @@ function getRetryFallbackEffectiveChain(
 			return [];
 		}
 	}
-	let position = 0;
 	for (const entry of context.chains[chainKey] ?? []) {
-		position += 1;
 		const parsed = parseRetryFallbackChainEntry(context, entry, parsedCurrent);
 		if (!parsed || seen.has(parsed.raw)) continue;
 		seen.add(parsed.raw);
-		chain.push({ selector: parsed, entry: { text: entry, position } });
+		chain.push({ selector: parsed, entry });
 	}
 	return chain;
 }
@@ -825,85 +814,6 @@ export function findRetryFallbackChainCandidates(
 		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, baseIndex)] : candidatesAfter;
 	}
 	return chain;
-}
-
-/**
- * Where in a fallback chain a candidate came from, as configured: an entry of `retry.fallbackChains[key]` (its text,
- * its 1-based position, and the selector a wildcard expanded to), or the model of a role whose chain it heads. This
- * is raw configuration text, which can hold a secret (a URL, a key in a suffix the resolver discarded or in an
- * `@upstream` route); a message prints it only through {@link quotableFallbackChainSource}.
- */
-export type FallbackChainProvenance =
-	| { kind: "entry"; key: string; entry: string; position: number; expanded: string }
-	| { kind: "role"; role: string; selector: string };
-
-/**
- * A chain key or role name a message may print, else undefined: `default` and the built-in roles, or a key spelled
- * exactly as text the requested patterns (which the message prints already) hold: a requested pattern, or its part
- * before a thinking suffix; for a role, that text with or without its `@`. A wildcard key prints where a requested
- * pattern starts with its prefix. A key whose spelling differs from that text in any way, a thinking suffix only the
- * key holds included, is configuration text, and so is any other role name: a role found through its assigned model
- * can have any name.
- */
-export function quotableChainKey(key: string, requested: readonly string[]): string | undefined {
-	if (key === "default" || MODEL_ROLE_IDS.some(role => role === key)) return key;
-	const patterns = requested.flatMap(pattern => pattern.split(",").map(selector => selector.trim()));
-	if (isRetryFallbackWildcardKey(key)) {
-		const prefix = key.slice(0, -1);
-		return patterns.some(pattern => pattern.startsWith(prefix)) ? key : undefined;
-	}
-	const spelled = new Set(
-		patterns.flatMap(pattern => [pattern, splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base]),
-	);
-	if (isRetryFallbackModelKey(key)) return spelled.has(key) ? key : undefined;
-	return spelled.has(key) || spelled.has(`@${key}`) ? key : undefined;
-}
-
-/**
- * What a not-found message may print of `provenance` for a refused match on `model`, given the patterns the session
- * was given (`requested`, which the message prints already). A model id prints only from the bundled catalog
- * ({@link SHIPPED_CATALOG}): an id the registry holds from models.yml, runtime registration or discovery is configured
- * text, which 9ae88b95 never put in this message. An entry prints by its spelling when that is printable as written,
- * else by its position with the printable part of what it named; its chain's key only when that is printable; a role
- * only when its name is, and its model only when that is. A wildcard entry is spelled only when its printable
- * expansion starts with the wildcard's prefix. Where no id may print, the entry or role is named without a model: the
- * note names the matched model's provider.
- */
-export function quotableFallbackChainSource(
-	provenance: FallbackChainProvenance,
-	model: Model,
-	requested: readonly string[],
-): FallbackChainSource {
-	const printable = (selector: string): PrintedSelector | undefined => {
-		const printed = printableModelSelector(selector, model, SHIPPED_CATALOG);
-		return printed?.idHidden === "id" ? undefined : printed;
-	};
-	if (provenance.kind === "role") {
-		return {
-			kind: "role",
-			role: quotableChainKey(provenance.role, requested),
-			model: printable(provenance.selector),
-		};
-	}
-	const key = quotableChainKey(provenance.key, requested);
-	const entry = provenance.entry.trim();
-	if (!isRetryFallbackWildcardKey(entry)) {
-		const named = printable(entry);
-		// An entry printable exactly as written needs no second form. One with a route, a hidden suffix or a thinking
-		// level, which the printed catalog id leaves out, is named by its position.
-		return named && !named.routeHidden && named.idHidden === undefined && named.selector === entry
-			? { kind: "entry", key, position: provenance.position, spelling: named.selector, named: undefined }
-			: { kind: "entry", key, position: provenance.position, spelling: undefined, named };
-	}
-	const expansion = printable(provenance.expanded);
-	const spelled = expansion !== undefined && expansion.selector.startsWith(entry.slice(0, -1));
-	return {
-		kind: "entry",
-		key,
-		position: provenance.position,
-		spelling: spelled ? entry : undefined,
-		named: spelled ? expansion : undefined,
-	};
 }
 
 /** Outcome of {@link resolveUnavailableModelReplacement} when the requested model's own chain owns it. */
