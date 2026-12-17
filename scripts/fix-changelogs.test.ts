@@ -35,7 +35,7 @@ describe("collectPromotableAddedItemLines", () => {
 
 		const lines = collectPromotableAddedItemLines(diff);
 
-		expect(lines.get("packages/example/CHANGELOG.md")).toEqual(new Set([12, 33]));
+		expect(lines).toEqual(new Set([12, 33]));
 	});
 
 	it("does not promote items from newly added release sections", () => {
@@ -56,7 +56,7 @@ describe("collectPromotableAddedItemLines", () => {
 
 		const lines = collectPromotableAddedItemLines(diff);
 
-		expect(lines.get("packages/example/CHANGELOG.md")).toBeUndefined();
+		expect(lines).toEqual(new Set());
 	});
 });
 
@@ -676,7 +676,7 @@ const RELEASED = {
 	bar: barChangelog("- C."),
 };
 
-/** v1.0.0 (both [Unreleased] empty), then the released commit (returned), then the candidate. */
+/** v1.0.0 (both [Unreleased] empty), then the released commit (returned, tagged as the published release), then the candidate. */
 async function releaseRepo(
 	candidate: { foo: string; bar: string },
 	releasedFiles: { foo: string; bar: string } = RELEASED,
@@ -694,6 +694,9 @@ async function releaseRepo(
 	await git("add", "-A");
 	await git("commit", "-m", "released");
 	const released = (await git("rev-parse", "HEAD")).text().trim();
+	// The published release's tag, as `git fetch --tags` brings it; "1.1.0" is the unstamped version one test gives.
+	await git("tag", RELEASE_VERSION);
+	await git("tag", "v1.1.0");
 	await Bun.write(path.join(repoRoot, FOO), candidate.foo);
 	await Bun.write(path.join(repoRoot, BAR), candidate.bar);
 	await git("add", "-A");
@@ -710,12 +713,23 @@ const CANDIDATE = {
 	bar: barChangelog("- C."),
 };
 
-async function runRelease(repoRoot: string, ...args: string[]) {
+/** The fixer's command line against `repoRoot`, reading no user or system git config, with `env` added. */
+async function runFixer(repoRoot: string, env: Record<string, string>, args: readonly string[]) {
 	const result =
 		await $`${process.execPath} ${path.join(import.meta.dir, "fix-changelogs.ts")} --repo-root ${repoRoot} ${args}`
+			.env({ ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", ...env })
 			.quiet()
 			.nothrow();
 	return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+}
+
+async function runRelease(repoRoot: string, ...args: string[]) {
+	return runFixer(repoRoot, {}, args);
+}
+
+/** `--verify-compose <merge> <args>` as the release owner runs it: OMP_REPO the fork, as for the collapse. */
+async function runVerify(repoRoot: string, merge: string, ...args: string[]) {
+	return runFixer(repoRoot, { OMP_REPO: FORK_REPO }, ["--verify-compose", merge, ...args]);
 }
 
 /** `text` as one POSIX shell word, the way the fixer prints a suggested `--edit`. */
@@ -1832,9 +1846,10 @@ const FORK_REPO = "cybermonklabs/oh-my-pi";
 
 /**
  * The backfill compose on backfillRepo: the composed commit is the merge; backfill, commit, collapse with a budget
- * for [Unreleased], the sections above the oldest sami section and the newest sami section, commit. Returns the merge.
+ * for [Unreleased], the sections above the oldest sami section and the newest sami section, commit. Returns what
+ * --verify-compose takes after it: the merge, then the step's arguments, the collapse's budget among them.
  */
-async function backfillCompose(repoRoot: string): Promise<string> {
+async function backfillCompose(repoRoot: string): Promise<[merge: string, ...step: string[]]> {
 	const git = fixtureGit(repoRoot);
 	const merge = (await git("rev-parse", "HEAD")).text().trim();
 	expect((await runRelease(repoRoot, "--backfill-sami-sections")).exitCode).toBe(0);
@@ -1847,16 +1862,16 @@ async function backfillCompose(repoRoot: string): Promise<string> {
 	const collapse = await runChangelogFixer({ repoRoot, maxBytes, archiveRepo: FORK_REPO });
 	expect(collapse.changedFiles.find(file => file.path === FOO)?.collapsedReleases).toBe(2);
 	await git("commit", "-am", "collapse");
-	return merge;
+	return [merge, "--backfill-sami-sections", "--max-bytes", String(maxBytes)];
 }
 
 describe("fix-changelogs --verify-compose", () => {
 	it("passes the backfill compose: sections kept or archived exactly, bullets conserved, footer the only addition", async () => {
 		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
 		try {
-			const merge = await backfillCompose(repoRoot);
+			const verify = await backfillCompose(repoRoot);
 
-			const run = await runRelease(repoRoot, "--verify-compose", merge);
+			const run = await runVerify(repoRoot, ...verify);
 
 			expect(run.stderr).toBe("");
 			expect(run.exitCode).toBe(0);
@@ -1877,7 +1892,7 @@ describe("fix-changelogs --verify-compose", () => {
 			),
 		);
 		try {
-			const merge = await backfillCompose(repoRoot);
+			const verify = await backfillCompose(repoRoot);
 			const foo = await Bun.file(path.join(repoRoot, FOO)).text();
 			await Bun.write(
 				path.join(repoRoot, FOO),
@@ -1886,7 +1901,7 @@ describe("fix-changelogs --verify-compose", () => {
 			await Bun.write(path.join(repoRoot, BAR.replace("CHANGELOG.md", "notes.txt")), "x\n");
 			await fixtureGit(repoRoot)("add", "-A");
 
-			const run = await runRelease(repoRoot, "--verify-compose", merge);
+			const run = await runVerify(repoRoot, ...verify);
 
 			expect(run.exitCode).toBe(1);
 			expect(run.stderr).toContain(`${FOO}: (Added) - New.: 1 at the merge, 2 after`);
@@ -1909,7 +1924,7 @@ describe("fix-changelogs --verify-compose", () => {
 			await git("commit", "-am", "backfill");
 			expect((await runChangelogFixer({ repoRoot, maxBytes: 400 })).changedFiles.length).toBe(1);
 
-			const run = await runRelease(repoRoot, "--verify-compose", merge);
+			const run = await runVerify(repoRoot, merge, "--backfill-sami-sections", "--max-bytes", "400");
 
 			expect(run.exitCode).toBe(1);
 			expect(run.stderr).toContain(`${FOO}: [1.0.0] is archived with other bytes than the merge's`);
@@ -1924,16 +1939,16 @@ describe("fix-changelogs --verify-compose structure", () => {
 	async function plantFaults(faults: [fault: (foo: string) => string, problem: string][]) {
 		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
 		try {
-			const merge = await backfillCompose(repoRoot);
+			const verify = await backfillCompose(repoRoot);
 			const clean = await Bun.file(path.join(repoRoot, FOO)).text();
-			const control = await runRelease(repoRoot, "--verify-compose", merge);
+			const control = await runVerify(repoRoot, ...verify);
 			expect(control.stderr).toBe("");
 			expect(control.exitCode).toBe(0);
 			for (const [fault, problem] of faults) {
 				const planted = fault(clean);
 				expect(planted).not.toBe(clean);
 				await Bun.write(path.join(repoRoot, FOO), planted);
-				const run = await runRelease(repoRoot, "--verify-compose", merge);
+				const run = await runVerify(repoRoot, ...verify);
 				expect(run.exitCode).toBe(1);
 				expect(run.stderr).toContain(problem);
 			}
@@ -1967,7 +1982,7 @@ describe("fix-changelogs --verify-compose structure", () => {
 	it("requires the archive footer to link the last commit before the tree that changed the file", async () => {
 		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
 		try {
-			const merge = await backfillCompose(repoRoot);
+			const verify = await backfillCompose(repoRoot);
 			const git = fixtureGit(repoRoot);
 			const backfill = (await git("rev-parse", "HEAD^")).text().trim();
 			// A commit holding the same tree as the backfill commit, which no branch has.
@@ -1980,7 +1995,7 @@ describe("fix-changelogs --verify-compose structure", () => {
 				foo.replace(backfill, twin).replace(backfill.slice(0, 12), twin.slice(0, 12)),
 			);
 
-			const run = await runRelease(repoRoot, "--verify-compose", merge);
+			const run = await runVerify(repoRoot, ...verify);
 
 			expect(run.exitCode).toBe(1);
 			expect(run.stderr).toContain(
@@ -2247,38 +2262,38 @@ describe("--verify-compose checks each --edit as --release does", () => {
 	});
 });
 
-/** The backfill compose without a collapse on backfillRepo: backfill, commit. Returns the merge. */
-async function backfillOnly(repoRoot: string): Promise<string> {
+/** The backfill compose without a collapse on backfillRepo: backfill, commit. Returns the merge and the step's arguments. */
+async function backfillOnly(repoRoot: string): Promise<[merge: string, ...step: string[]]> {
 	const git = fixtureGit(repoRoot);
 	const merge = (await git("rev-parse", "HEAD")).text().trim();
 	expect((await runRelease(repoRoot, "--backfill-sami-sections")).exitCode).toBe(0);
 	await git("commit", "-am", "backfill");
-	return merge;
+	return [merge, "--backfill-sami-sections"];
 }
 
 /**
- * backfillRepo(`composed`) after `compose` (which returns the merge), with each planted fault in foo in turn:
- * --verify-compose exits 0 on the clean tree, and 1 naming the fault's problem on each.
+ * backfillRepo(`composed`) after `compose` (which returns --verify-compose's arguments), with each planted fault in
+ * foo in turn: --verify-compose exits 0 on the clean tree, and 1 naming each of the fault's problems on each.
  */
 async function verifyPlantedFaults(
-	compose: (repoRoot: string) => Promise<string>,
-	faults: [fault: (foo: string) => string, problem: string][],
+	compose: (repoRoot: string) => Promise<[merge: string, ...step: string[]]>,
+	faults: [fault: (foo: string) => string, problems: string | string[]][],
 	composed = COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`),
 ): Promise<void> {
 	const repoRoot = await backfillRepo(composed);
 	try {
-		const merge = await compose(repoRoot);
+		const verify = await compose(repoRoot);
 		const clean = await Bun.file(path.join(repoRoot, FOO)).text();
-		const control = await runRelease(repoRoot, "--verify-compose", merge);
+		const control = await runVerify(repoRoot, ...verify);
 		expect(control.stderr).toBe("");
 		expect(control.exitCode).toBe(0);
-		for (const [fault, problem] of faults) {
+		for (const [fault, problems] of faults) {
 			const planted = fault(clean);
 			expect(planted).not.toBe(clean);
 			await Bun.write(path.join(repoRoot, FOO), planted);
-			const run = await runRelease(repoRoot, "--verify-compose", merge);
+			const run = await runVerify(repoRoot, ...verify);
 			expect(run.exitCode).toBe(1);
-			expect(run.stderr).toContain(problem);
+			for (const problem of [problems].flat()) expect(run.stderr).toContain(problem);
 		}
 	} finally {
 		await fs.rm(repoRoot, { recursive: true, force: true });
@@ -2341,9 +2356,9 @@ describe("--verify-compose compares the bytes between sections", () => {
 			),
 		);
 		try {
-			const merge = await backfillOnly(repoRoot);
+			const verify = await backfillOnly(repoRoot);
 
-			const run = await runRelease(repoRoot, "--verify-compose", merge);
+			const run = await runVerify(repoRoot, ...verify);
 
 			expect(run.exitCode).toBe(1);
 			expect(run.stderr).toContain(
@@ -2452,5 +2467,362 @@ describe("fix-changelogs --tags-remote peels a local tag fully", () => {
 			await fs.rm(remote, { recursive: true, force: true });
 			await fs.rm(clone, { recursive: true, force: true });
 		}
+	});
+});
+
+/** --verify-compose's problem for a changelog the compose step, rerun on the merge, writes otherwise. */
+const REPRODUCED = `${FOO}: is not the fixer's output`;
+
+/** --verify-compose's problem for a line of a new section that is neither a bullet nor a `###` heading. */
+function notABullet(title: string, line: string): string {
+	return `${FOO}: new section [${title}]: holds ${JSON.stringify(line)}, which is not a bullet or a ### heading`;
+}
+
+/** A repository of `changelogPath` alone, one commit per entry of `commits` (its content, then its tags). */
+async function taggedChangelogRepo(changelogPath: string, commits: [content: string, ...tags: string[]][]) {
+	const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-tagged-"));
+	const git = fixtureGit(repoRoot);
+	await git("init", "-b", "main");
+	for (const [content, ...tags] of commits) {
+		await Bun.write(path.join(repoRoot, changelogPath), content);
+		await git("add", "-A");
+		await git("commit", "-m", tags[0] ?? "composed");
+		for (const tag of tags) await git("tag", tag);
+	}
+	return repoRoot;
+}
+
+const SECTION_0103_TITLE = "1.0.0-sami.20260103-010000";
+const SECTION_0103_HEADING = `## [${SECTION_0103_TITLE}] - 2026-01-03\n\n`;
+
+describe("--verify-compose reruns the backfill and the collapse on the merge", () => {
+	it("refuses lines that are not bullets in a new section or [Unreleased], an empty heading, a blank line between bullets", async () => {
+		await verifyPlantedFaults(backfillCompose, [
+			[
+				foo => foo.replace(SECTION_0103_HEADING, `${SECTION_0103_HEADING}A planted paragraph.\n\n`),
+				[REPRODUCED, notABullet(SECTION_0103_TITLE, "A planted paragraph.")],
+			],
+			[
+				foo =>
+					foo.replace(
+						SECTION_0103,
+						SECTION_0103.replace("### Added\n\n", "### Added\n\nA planted paragraph.\n\n"),
+					),
+				[REPRODUCED, notABullet(SECTION_0103_TITLE, "A planted paragraph.")],
+			],
+			[
+				foo => foo.replace(SECTION_0103_HEADING, `${SECTION_0103_HEADING}<!-- planted: publish me -->\n\n`),
+				[REPRODUCED, notABullet(SECTION_0103_TITLE, "<!-- planted: publish me -->")],
+			],
+			[
+				foo => foo.replace("## [Unreleased]\n\n- Loose.", "## [Unreleased]\n\nA planted paragraph.\n\n- Loose."),
+				[
+					REPRODUCED,
+					`${FOO}: [Unreleased] holds "A planted paragraph." above the first category heading, a line that is not a bullet, 1 time(s); the merge's [Unreleased] holds it 0 time(s)`,
+				],
+			],
+			[
+				foo => foo.replace(SECTION_0103, `${SECTION_0103}\n### Security\n`),
+				[REPRODUCED, `${FOO}: new section [${SECTION_0103_TITLE}]: ### Security holds no bullet`],
+			],
+			[foo => foo.replace("- Dup.\n- New.\n", "- Dup.\n\n- New.\n"), REPRODUCED],
+		]);
+	});
+
+	it("refuses two bullets of a new section swapped", async () => {
+		// Composed with B2 too, which [1.0.0-sami.20260103-010000] carried after B.
+		await verifyPlantedFaults(
+			backfillCompose,
+			[
+				[
+					foo => foo.replace("- B.\n  second line of B.\n- B2.\n", "- B2.\n- B.\n  second line of B.\n"),
+					`${REPRODUCED} (--backfill-sami-sections, its commit, then the collapse, on the merge in a temporary worktree); the first difference, at line`,
+				],
+			],
+			COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`).replace("- Edited B2.", "- B2.\n- Edited B2."),
+		);
+	});
+
+	it("refuses an archive footer that archives the newest new section and keeps an older one", async () => {
+		await verifyPlantedFaults(backfillCompose, [
+			[
+				foo => foo.replace(SECTION_0103, SECTION_0102),
+				[
+					REPRODUCED,
+					`${FOO}: the archive footer archives [${SECTION_0103_TITLE}], newer than [1.0.0-sami.20260102-010000], which the tree keeps: a collapse archives only the oldest sections`,
+				],
+			],
+		]);
+	});
+
+	it("refuses a release's copy swapped with a newer identical copy in another category", async () => {
+		// Only 1.0.0-sami.20260102-010000 carried `- Same.`, under Fixed; the merge holds it under Added and Fixed.
+		const repoRoot = await taggedChangelogRepo(FOO, [
+			[samiChangelog(), "v1.0.0", "v1.0.0-sami.20260101-000000"],
+			[samiChangelog("### Fixed", "", "- Same."), "v1.0.0-sami.20260102-010000"],
+			[samiChangelog("### Added", "", "- Same.", "", "### Fixed", "", "- Same.")],
+		]);
+		try {
+			const verify = await backfillOnly(repoRoot);
+			const clean = await Bun.file(path.join(repoRoot, FOO)).text();
+			const placed =
+				"## [Unreleased]\n\n### Added\n\n- Same.\n\n## [1.0.0-sami.20260102-010000] - 2026-01-02\n\n### Fixed\n\n- Same.\n";
+			expect(clean).toContain(placed);
+			const control = await runVerify(repoRoot, ...verify);
+			expect(control.stderr).toBe("");
+			expect(control.exitCode).toBe(0);
+			const swapped = placed
+				.replace("### Added", "<added>")
+				.replace("### Fixed", "### Added")
+				.replace("<added>", "### Fixed");
+			await Bun.write(path.join(repoRoot, FOO), clean.replace(placed, swapped));
+
+			const run = await runVerify(repoRoot, ...verify);
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain(REPRODUCED);
+			expect(run.stderr).toContain(
+				`${FOO}: [1.0.0-sami.20260102-010000] holds 0 copy(ies) of - Same. under a category its tag carried that text under (Fixed); the backfill puts 1 there first`,
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("--verify-compose reruns --release on the merge", () => {
+	/** releaseRepo(`candidate`, `releasedFiles`) after `--release`: --verify-compose exits 0, then 1 naming each problem of each fault planted in foo. */
+	async function releaseFaults(
+		candidate: { foo: string; bar: string },
+		releasedFiles: { foo: string; bar: string },
+		faults: [fault: (foo: string) => string, problems: string[]][],
+	) {
+		const { repoRoot, released } = await releaseRepo(candidate, releasedFiles);
+		try {
+			const merge = (await fixtureGit(repoRoot)("rev-parse", "HEAD")).text().trim();
+			const release = ["--release", RELEASE_VERSION, "--released-at", released];
+			expect((await runRelease(repoRoot, ...release)).exitCode).toBe(0);
+			const clean = await Bun.file(path.join(repoRoot, FOO)).text();
+			const control = await runVerify(repoRoot, merge, ...release);
+			expect(control.stderr).toBe("");
+			expect(control.exitCode).toBe(0);
+			for (const [fault, problems] of faults) {
+				const planted = fault(clean);
+				expect(planted).not.toBe(clean);
+				await Bun.write(path.join(repoRoot, FOO), planted);
+				const run = await runVerify(repoRoot, merge, ...release);
+				expect(run.exitCode).toBe(1);
+				for (const problem of problems) expect(run.stderr).toContain(problem);
+			}
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	}
+	const heading = `## [${RELEASE_TITLE}] - 2026-01-06\n\n`;
+
+	it("refuses a paragraph in the release's section, and a member's note the step dropped from [Unreleased]", async () => {
+		const note = "Ships behind a flag.";
+		await releaseFaults(
+			{ ...CANDIDATE, foo: CANDIDATE.foo.replace("### Added\n\n", `### Added\n\n${note}\n\n`) },
+			RELEASED,
+			[
+				[
+					foo => foo.replace(heading, `${heading}A planted paragraph.\n\n`),
+					[REPRODUCED, notABullet(RELEASE_TITLE, "A planted paragraph.")],
+				],
+				[
+					foo => foo.replace(`${note}\n\n`, ""),
+					[
+						REPRODUCED,
+						`${FOO}: [Unreleased] holds "${note}" under ### Added, a line that is not a bullet, 0 time(s); the merge's [Unreleased] holds it 1 time(s)`,
+					],
+				],
+			],
+		);
+	});
+
+	it("keys a bullet by its category and text apart: a category and text that print alike are another bullet", async () => {
+		const published = "- Published) - Replacement.";
+		await releaseFaults(fixedOnly(published, BRAND_NEW), fixedOnly(published), [
+			[
+				foo =>
+					foo.replace(`${heading}### Fixed\n\n${published}`, `${heading}### Fixed) - Published\n\n- Replacement.`),
+				[REPRODUCED, `${FOO}: [${RELEASE_TITLE}] holds (Fixed) ${published} 0 time(s), expected 1`],
+			],
+		]);
+	});
+});
+
+describe("--release needs the published release's tag", () => {
+	it("refuses, in --release and --verify-compose, a tag that is missing or on another commit", async () => {
+		const { repoRoot, released } = await releaseRepo(CANDIDATE);
+		const git = fixtureGit(repoRoot);
+		try {
+			const merge = (await git("rev-parse", "HEAD")).text().trim();
+			const release = ["--release", RELEASE_VERSION, "--released-at", released];
+			const foo = await Bun.file(path.join(repoRoot, FOO)).text();
+			await git("tag", "-d", RELEASE_VERSION);
+			const missing = `--release ${RELEASE_VERSION}: no tag ${RELEASE_VERSION} in this clone; fetch the published release's tags first`;
+			const moved = `--release ${RELEASE_VERSION}: tag ${RELEASE_VERSION} is on ${merge.slice(0, 12)}, not on --released-at ${released.slice(0, 12)}`;
+
+			for (const [prepare, problem] of [
+				[async () => {}, missing],
+				[async () => void (await git("tag", RELEASE_VERSION, "HEAD")), moved],
+			] as const) {
+				await prepare();
+				const run = await runRelease(repoRoot, ...release);
+				expect(run.exitCode).not.toBe(0);
+				expect(run.stderr).toContain(problem);
+				expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(foo);
+				const verify = await runVerify(repoRoot, merge, ...release);
+				expect(verify.exitCode).toBe(1);
+				expect(verify.stderr).toContain(problem);
+			}
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+const CAFE = "packages/café/CHANGELOG.md";
+
+describe("a changelog path that git quotes (not ASCII)", () => {
+	it("--release and --verify-compose refuse a deleted published changelog", async () => {
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-cafe-"));
+		const git = fixtureGit(repoRoot);
+		try {
+			await git("init", "-b", "main");
+			await Bun.write(path.join(repoRoot, FOO), fooChangelog());
+			await Bun.write(path.join(repoRoot, CAFE), barChangelog());
+			await git("add", "-A");
+			await git("commit", "-m", "1.0.0");
+			await git("tag", "v1.0.0");
+			await Bun.write(path.join(repoRoot, CAFE), barChangelog("- Café fix."));
+			await git("commit", "-am", "released");
+			const released = (await git("rev-parse", "HEAD")).text().trim();
+			await git("tag", RELEASE_VERSION);
+			await git("rm", "--quiet", CAFE);
+			await git("commit", "-m", "a member deletes café");
+			const merge = (await git("rev-parse", "HEAD")).text().trim();
+			const release = ["--release", RELEASE_VERSION, "--released-at", released];
+			const gone = `${CAFE}: ${released.slice(0, 12)}'s [Unreleased] holds 1 bullet(s), and this tree has no such changelog`;
+
+			const run = await runRelease(repoRoot, ...release);
+			expect(run.exitCode).not.toBe(0);
+			expect(run.stderr).toContain(gone);
+
+			const verify = await runVerify(repoRoot, merge, ...release);
+			expect(verify.exitCode).toBe(1);
+			expect(verify.stderr).toContain(gone);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("the plain run promotes a bullet added to its released section", async () => {
+		const repoRoot = await changelogRepo(CAFE, fooChangelog());
+		try {
+			await Bun.write(path.join(repoRoot, CAFE), fooChangelog().replace("- Old.", "- Old.\n- Late."));
+
+			const run = await runRelease(repoRoot);
+
+			expect(run.exitCode).toBe(0);
+			expect(await Bun.file(path.join(repoRoot, CAFE)).text()).toBe(fooChangelog(["Fixed", ["- Late."]]));
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("the backfill places its bullets, and --verify-compose passes the compose", async () => {
+		const repoRoot = await taggedChangelogRepo(CAFE, [
+			[samiChangelog(), "v1.0.0", "v1.0.0-sami.20260101-000000"],
+			[samiChangelog("### Fixed", "", "- Café fix."), "v1.0.0-sami.20260102-010000"],
+			[samiChangelog("### Fixed", "", "- Café fix.", "- Newer.")],
+		]);
+		try {
+			const verify = await backfillOnly(repoRoot);
+			const cafe = await Bun.file(path.join(repoRoot, CAFE)).text();
+			expect(sectionBullets(cafe, "1.0.0-sami.20260102-010000")).toEqual(["(Fixed) - Café fix."]);
+			expect(sectionBullets(cafe, "Unreleased")).toEqual(["(Fixed) - Newer."]);
+
+			const run = await runVerify(repoRoot, ...verify);
+
+			expect(run.stderr).toBe("");
+			expect(run.exitCode).toBe(0);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("--verify-compose without a step reruns the plain fixer: the layout commit before a compose", () => {
+	it("passes a commit that is exactly the fixer's output and refuses one with more; the backfill compose on it passes", async () => {
+		const repoRoot = await backfillRepo(
+			COMPOSED.replace(
+				"## [1.0.0] - 2025-01-01",
+				"## [1.1.0] - 2025-06-01\n\n### Fixed\n\n- Upstream eleven.\n\n\n\n## [1.0.0] - 2025-01-01",
+			),
+		);
+		const git = fixtureGit(repoRoot);
+		try {
+			const merge = (await git("rev-parse", "HEAD")).text().trim();
+			expect((await runRelease(repoRoot, "--check")).exitCode).toBe(1);
+			expect((await runRelease(repoRoot)).exitCode).toBe(0);
+			const laidOut = await Bun.file(path.join(repoRoot, FOO)).text();
+			await Bun.write(path.join(repoRoot, FOO), laidOut.replace("- New.", "- New, edited."));
+			const edited = await runVerify(repoRoot, merge);
+			expect(edited.exitCode).toBe(1);
+			expect(edited.stderr).toContain(REPRODUCED);
+			await Bun.write(path.join(repoRoot, FOO), laidOut);
+			await git("commit", "-am", "layout");
+			const layout = (await git("rev-parse", "HEAD")).text().trim();
+
+			const control = await runVerify(repoRoot, merge);
+
+			expect(control.stderr).toBe("");
+			expect(control.exitCode).toBe(0);
+			expect((await runRelease(repoRoot, "--check")).exitCode).toBe(0);
+			const verify = await backfillOnly(repoRoot);
+			expect(verify[0]).toBe(layout);
+			const compose = await runVerify(repoRoot, ...verify);
+			expect(compose.stderr).toBe("");
+			expect(compose.exitCode).toBe(0);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("passes a merge already over the ceiling that the plain run cannot shrink, and names a file it grew past it", async () => {
+		// coding-agent keeps four releases, so 917b9ddd's 334,803-byte file is the plain run's output too.
+		const changelogPath = "packages/coding-agent/CHANGELOG.md";
+		const content = seventyKilobyteReleases(4);
+		const repoRoot = await changelogRepo(changelogPath, content);
+		try {
+			expect(Buffer.byteLength(content)).toBeGreaterThan(262_144);
+			const control = await runVerify(repoRoot, "HEAD");
+			expect(control.stderr).toBe("");
+			expect(control.exitCode).toBe(0);
+
+			await Bun.write(
+				path.join(repoRoot, changelogPath),
+				content.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n- A grown bullet.\n"),
+			);
+			const grown = await runVerify(repoRoot, "HEAD");
+			expect(grown.exitCode).toBe(1);
+			expect(grown.stderr).toContain(
+				`${changelogPath}: ${Buffer.byteLength(content) + 30} bytes, over the 262144-byte ceiling`,
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("bulletMultisetChanges keys a bullet by category and text", () => {
+	it("counts a category and text that print alike as another bullet", () => {
+		const before = fooChangelog(["Fixed", ["- Published) - Replacement."]]);
+		const after = fooChangelog(["Fixed) - Published", ["- Replacement."]]);
+
+		expect(bulletMultisetChanges(before, after)).toHaveLength(2);
 	});
 });
