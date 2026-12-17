@@ -180,9 +180,9 @@ export function mapOpenRouterThinking(entry: Record<string, unknown>): ThinkingC
  * the lowest tier, and, unless the row states its lock, records the model as
  * unlocked, whatever lock the catalog keeps.
  *
- * Rows served over the Anthropic Messages API or a Gemini API
+ * Rows served over the Anthropic Messages API, a Gemini API or Bedrock Converse
  * ({@link keepsThinkingWireMode}) keep their identity-derived mode — adaptive,
- * budget or level is a wire choice of their API — and ignore a listed `none`;
+ * budget, level or effort is a wire choice of their API — and ignore a listed `none`;
  * they take the rest of the ladder (tiers, default, alias map and a stated
  * lock). The API decides this, so every caller gives the same answer for the
  * same row.
@@ -239,15 +239,17 @@ export function withAdvertisedEfforts(
 
 /**
  * Whether a model served over `api` keeps its catalog thinking mode at another
- * endpoint: the Anthropic Messages API and the three Gemini APIs choose
- * adaptive, budget or level thinking on the wire, and send no `none` effort.
+ * endpoint: the Anthropic Messages API, the three Gemini APIs and Bedrock
+ * Converse choose adaptive, budget, level or (for the GPT models Bedrock
+ * serves) effort thinking on the wire, and send no `none` effort.
  */
 export function keepsThinkingWireMode(api: Api): boolean {
 	return (
 		api === "anthropic-messages" ||
 		api === "google-generative-ai" ||
 		api === "google-vertex" ||
-		api === "google-gemini-cli"
+		api === "google-gemini-cli" ||
+		api === "bedrock-converse-stream"
 	);
 }
 

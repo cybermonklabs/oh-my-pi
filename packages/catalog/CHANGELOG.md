@@ -15,6 +15,7 @@
 ### Fixed
 
 - The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name; their cache namespaces follow the configured endpoint
+- `keepsThinkingWireMode` covers `bedrock-converse-stream`, so a discovered Bedrock Claude row with an advertised ladder keeps Claude's budget or adaptive thinking instead of taking `effort` mode, which Bedrock sends as the GPT models' `reasoning.effort`
 
 ## [18.18.6] - 2026-11-09
 
