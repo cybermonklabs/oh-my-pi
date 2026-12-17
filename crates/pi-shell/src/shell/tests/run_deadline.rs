@@ -8,8 +8,8 @@
 //! The clock is paused, so every time below is the runtime's, not the
 //! machine's, and each line of output is read as a chunk of its own
 //! (`READ_LEN`), so the drain's length does not depend on how the pipe's
-//! bytes happen to be read. The close tests at the end are the exception
-//! (see there).
+//! bytes happen to be read. The drain-stall test and the close tests at the
+//! end are the exceptions (see there).
 
 use super::*;
 
@@ -140,7 +140,9 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// true, false, false)`; the same failure in 10 of 10 runs on Linux with
 /// that route forced). Its times are therefore the machine's: the command
 /// has `DEADLINE` to run, and the run ends once the drain has stalled,
-/// which a loaded machine reaches late but never early.
+/// which a loaded machine reaches late but never early. It ends before a
+/// second `DRAIN_STALL` has passed, so a drain that ends at a later bound
+/// than the stall, or not at all, fails.
 #[tokio::test]
 async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
 	let (tx, rx) = flume::bounded::<String>(0);
@@ -151,16 +153,21 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 		Some(tx),
 		deadline(),
 	);
-	let result = time::timeout(DEADLINE + DRAIN_STALL + Duration::from_secs(60), run)
+	let bound = DEADLINE + 2 * DRAIN_STALL;
+	let result = time::timeout(bound, run)
 		.await
-		.expect("the drain ended past the deadline")
+		.unwrap_or_else(|_| panic!("the drain did not end within {bound:?}"))
 		.expect("run");
 	let ran = started.elapsed();
 	assert_eq!(
 		(result.exit_code, result.timed_out, result.cancelled, result.output_dropped),
 		(Some(0), false, false, true)
 	);
-	assert!(ran >= DEADLINE + DRAIN_STALL, "the run ended after {ran:?}, before the stall");
+	assert!(
+		ran >= DEADLINE + DRAIN_STALL && ran < bound,
+		"the run ended after {ran:?}, not between the stall ({:?}) and {bound:?}",
+		DEADLINE + DRAIN_STALL
+	);
 	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
 }
 
