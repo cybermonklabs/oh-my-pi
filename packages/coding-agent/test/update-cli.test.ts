@@ -584,8 +584,14 @@ describe("update-cli package manager commands", () => {
 			url: `http://127.0.0.1:9/assets/${name}`,
 			browser_download_url: `http://127.0.0.1:9/download/${name}`,
 		}));
+		// The tool entry's minimum_release_age (30 days) hides 2.0.0, released two days ago, and
+		// keeps 1.0.0, so the configured "1" resolves to an installable version. An age that hid
+		// every release would leave the configured request with no version, which mise 2026.12
+		// reports before it looks for an upgrade at all ("no versions found ... matching
+		// minimum_release_age"), whatever the command line overrides.
+		const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
 		const releases = [
-			{ tag_name: "v2.0.0", draft: false, prerelease: false, created_at: "2026-09-09T00:00:00Z", assets },
+			{ tag_name: "v2.0.0", draft: false, prerelease: false, created_at: twoDaysAgo, assets },
 			{ tag_name: "v1.0.0", draft: false, prerelease: false, created_at: "2020-01-01T00:00:00Z", assets },
 		];
 		const server = Bun.serve({
@@ -602,7 +608,7 @@ describe("update-cli package manager commands", () => {
 			await Bun.write(
 				path.join(root, "mise.toml"),
 				`[tools]
-"github:can1357/oh-my-pi" = { version = "1", minimum_release_age = "999y", api_url = "${server.url}" }
+"github:can1357/oh-my-pi" = { version = "1", minimum_release_age = "30d", api_url = "${server.url}" }
 `,
 			);
 			const env = {
@@ -612,6 +618,9 @@ describe("update-cli package manager commands", () => {
 				MISE_CONFIG_DIR: path.join(root, "config"),
 				MISE_DATA_DIR: path.join(root, "data"),
 				MISE_STATE_DIR: path.join(root, "state"),
+				// mise refuses a project config nobody trusted; it trusts every one only when `CI` is set,
+				// which a developer's shell and the scrubbed test environment do not set.
+				MISE_TRUSTED_CONFIG_PATHS: root,
 				HTTP_PROXY: "http://127.0.0.1:9",
 				HTTPS_PROXY: "http://127.0.0.1:9",
 				ALL_PROXY: "http://127.0.0.1:9",
