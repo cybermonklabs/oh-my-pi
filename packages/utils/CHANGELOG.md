@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `bun test` runs writing your real `~/.omp/plugins` and `~/.omp/marketplaces.json` (or their `$XDG_DATA_HOME/omp` equivalents), even from a test that timed out: test processes now keep that plugin state in an `omp-test-plugins-<pid>-<uuid>/` directory of their own under the OS temp dir.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added
