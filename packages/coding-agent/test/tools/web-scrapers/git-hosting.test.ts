@@ -14,12 +14,14 @@ describe.skipIf(SKIP)("handleGitHub", () => {
 		expect(result).toBeNull();
 	});
 
+	// facebook/react moved to react/react: the API follows the redirect, and the
+	// heading reports the repository's current full name, not the URL's.
 	it("fetches repository root", async () => {
 		const result = await handleGitHub("https://github.com/facebook/react", 20000);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-repo");
 		expect(result?.contentType).toBe("text/markdown");
-		expect(result?.content).toContain("facebook/react");
+		expect(result?.content).toStartWith("# react/react\n");
 		expect(result?.content).toContain("Stars:");
 		expect(result?.content).toContain("Forks:");
 	});
@@ -47,7 +49,7 @@ describe.skipIf(SKIP)("handleGitHub", () => {
 		const result = await handleGitHub("https://github.com/facebook/react/tree/main", 20000);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-tree");
-		expect(result?.content).toContain("facebook/react");
+		expect(result?.content).toStartWith("# react/react/(root)\n");
 	});
 
 	it("fetches issue", async () => {
