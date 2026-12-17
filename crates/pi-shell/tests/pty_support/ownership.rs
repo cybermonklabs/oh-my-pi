@@ -1,7 +1,8 @@
 //! The processes of one run of a shell (`process_support`'s
-//! `Run::go_signalled`): the run's shell starts a session of its own
-//! (`setsid`), whose id is its pid, so every process of the run, and no
-//! other, is of that session, and the run's end kills each of them.
+//! `Run::go_signalled`, and a shell on a pty, which `Pty`'s drop ends): the
+//! run's shell starts a session of its own (`setsid`), whose id is its pid,
+//! so every process of the run, and no other, is of that session, and the
+//! run's end kills each of them.
 //!
 //! Only a process the run started is of its session: a session can only be
 //! started (`setsid`), not joined, and its members are the leader's

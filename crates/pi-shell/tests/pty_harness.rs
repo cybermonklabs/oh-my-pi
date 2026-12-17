@@ -12,8 +12,8 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use pi_shell::sys::proc;
-use pty_support::{Pty, Screen, Spawn, TIMEOUT, differential, have_real_zsh};
+use pi_shell::{bash::signal::Signal, sys::proc};
+use pty_support::{Pty, REAP_GRACE, Screen, Spawn, TIMEOUT, differential, have_real_zsh};
 
 #[test]
 fn the_screen_model_prints_wraps_and_erases() {
@@ -226,6 +226,232 @@ fn ctrl_c_ends_a_foreground_command_like_zsh() -> io::Result<()> {
 	}
 	assert_eq!(statuses, [Some(libc::SIGINT), Some(libc::SIGINT)]);
 	Ok(())
+}
+
+/// A dropped [`Pty`] leaves no process of the shell's session. An
+/// interactive shell runs each job in a process group of its own, in its
+/// session, so a signal to the shell's group misses them, and nothing else
+/// ends them when the shell dies: Linux hangs up a stopped job whose group
+/// the shell's death orphans (`kill_orphaned_pgrp`), but not a running one,
+/// and gVisor neither (it counts a group's parents again at `setsid`,
+/// `setpgid` and a member's exit, not when the shell's children move to
+/// init). Two shells: one still running, with a job running in the
+/// background and one stopped (`SIGSTOP`); one that exited (`exit`,
+/// [`Pty::wait`], which leaves it unreaped) with a job running in the
+/// background. Each job ignores `TERM`, which obash's process host sends
+/// what it started as it exits, so the job outlives the shell that exited
+/// and only the drop can end it.
+///
+/// The job processes are named (pid and start time) before the drop, and
+/// after it each one still there is a leftover, killed through that
+/// identity ([`proc::signal_pinned`]): the shell is reaped by then, so its
+/// session id may name another session, and nothing is looked for by it.
+/// On Linux the kill goes through a pidfd of that process; on macOS
+/// `signal_pinned` checks the start time and then calls `kill(2)`, so a
+/// leftover that ends, and whose pid another process takes, between the
+/// two gets the `SIGKILL` meant for it.
+#[test]
+fn a_dropped_shell_leaves_no_process_of_its_session() -> io::Result<()> {
+	let job = |secs: u32| format!("/bin/sh -c 'trap \"\" TERM; exec /bin/sleep {secs}' &");
+	let mut left = Vec::new();
+	for exits in [false, true] {
+		let mut shell = Spawn::obash_as("bash")
+			.args(["--norc", "--noprofile", "-i"])
+			.env("PS1", "P$ ")
+			.spawn()?;
+		let sid = shell.pid();
+		let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+		let jobs = if exits {
+			job(30)
+		} else {
+			format!("{} {}", job(30), job(31))
+		};
+		shell.write(format!("{jobs}\r"))?;
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+		// Each job's process runs `sleep`.
+		let sleeps = |members: &[proc::ProcInfo]| {
+			members
+				.iter()
+				.filter(|p| p.name == "sleep" && p.state != proc::ProcState::Zombie)
+				.cloned()
+				.collect::<Vec<_>>()
+		};
+		let count = if exits { 1 } else { 2 };
+		wait_for_members(sid, "the jobs never ran", |members| sleeps(members).len() == count)?;
+		let named = sleeps(&proc::session_members(sid)?);
+		// One of the two stopped, as `^Z` or `kill -STOP` would: sent once it
+		// runs `sleep`, so the stop finds no `/bin/sh` between its trap and
+		// its `exec`.
+		if let [_, second] = named.as_slice() {
+			proc::signal_pinned(second, Signal::Stop)?;
+			let pid = second.pid;
+			wait_for_members(sid, "the second job never stopped", |members| {
+				members
+					.iter()
+					.any(|p| p.pid == pid && p.state == proc::ProcState::Stopped)
+			})?;
+		}
+		if exits {
+			shell.write("exit\r")?;
+			shell.wait(TIMEOUT)?;
+		}
+		drop(shell);
+		for p in named {
+			// The same process (pid and start time), and alive.
+			if proc::info(p.pid)
+				.is_some_and(|now| now.start == p.start && now.state != proc::ProcState::Zombie)
+			{
+				proc::signal_pinned(&p, Signal::Kill)?;
+				left.push((exits, p));
+			}
+		}
+	}
+	assert!(left.is_empty(), "job processes left after the drop (shell exited, process): {left:?}");
+	Ok(())
+}
+
+/// Wait until `done` holds for the processes of session `sid`, or fail
+/// saying `what` ([`TIMEOUT`]).
+fn wait_for_members(
+	sid: i32,
+	what: &str,
+	done: impl Fn(&[proc::ProcInfo]) -> bool,
+) -> io::Result<()> {
+	let deadline = Instant::now() + TIMEOUT;
+	while !done(&proc::session_members(sid)?) {
+		if Instant::now() >= deadline {
+			return Err(io::Error::new(io::ErrorKind::TimedOut, what.to_owned()));
+		}
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	Ok(())
+}
+
+/// The variable that makes this test binary, run again, the process of
+/// [`a_drop_that_cannot_read_the_processes_fails_and_reaps_the_shell`]: the
+/// file it writes the shell's pid to.
+#[cfg(target_os = "linux")]
+const NO_FDS: &str = "PI_SHELL_TEST_DROP_NO_FDS";
+
+/// A [`Pty`] dropped where the process table cannot be read fails, and
+/// still ends and reaps its shell within its bound: it reads no failure as
+/// an empty session, and it does not wait for a shell it never signalled.
+/// This test binary, run again, starts an interactive obash, writes its pid
+/// and start time to a file, lowers its own descriptor limit to its lowest
+/// free descriptor (`RLIMIT_NOFILE`), so that `/proc` cannot be opened
+/// (`EMFILE`), and drops the [`Pty`], timing the drop. Before that run
+/// exits it asks the kernel whether the shell is still its child to reap
+/// (`waitpid` with `WNOHANG`: `ECHILD` once reaped), so a zombie counts as
+/// not reaped, and prints the answer and the drop's time (`DROP reaped=…
+/// ms=…`). The drop must fail naming the failed read (`os error 24`), have
+/// reaped the shell, and take at most [`TIMEOUT`], [`REAP_GRACE`] and 2 s
+/// for `end_session`'s two looks past its deadline (each fails at once
+/// here). The run as a whole gets three [`TIMEOUT`]s, after which the test
+/// ends it and the shell (that pid with that start time).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_drop_that_cannot_read_the_processes_fails_and_reaps_the_shell() {
+	const NAME: &str = "a_drop_that_cannot_read_the_processes_fails_and_reaps_the_shell";
+	if let Some(file) = std::env::var_os(NO_FDS) {
+		let shell = Spawn::obash_as("bash")
+			.args(["--norc", "--noprofile", "-i"])
+			.spawn()
+			.expect("start the shell");
+		let start = proc::info(shell.pid())
+			.expect("the shell's start time")
+			.start;
+		std::fs::write(&file, format!("{} {start}", shell.pid()))
+			.expect("write the shell's identity");
+		// The lowest free descriptor: with the limit there, every number a
+		// new descriptor could take is in use (a count of the open ones
+		// misses the holes below the highest).
+		// SAFETY: F_DUPFD on stdin returns the lowest free descriptor.
+		let lowest = unsafe { libc::fcntl(0, libc::F_DUPFD, 0) };
+		assert!(lowest >= 0, "no free descriptor: {}", io::Error::last_os_error());
+		// SAFETY: the descriptor just made, closed once.
+		unsafe { libc::close(lowest) };
+		let limit = libc::rlim_t::try_from(lowest).expect("a descriptor number");
+		let lim = libc::rlimit { rlim_cur: limit, rlim_max: limit };
+		// SAFETY: one valid rlimit.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) }, 0);
+		assert!(std::fs::read_dir("/proc").is_err(), "/proc can still be opened");
+		let pid = shell.pid();
+		let began = Instant::now();
+		let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(shell)));
+		let ms = began.elapsed().as_millis();
+		let mut status = 0;
+		// SAFETY: `status` is writable; WNOHANG returns at once.
+		let rc = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+		let reaped = rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+		eprintln!("DROP reaped={} ms={ms}", u8::from(reaped));
+		if let Err(panic) = dropped {
+			std::panic::resume_unwind(panic);
+		}
+		return;
+	}
+	let dir = tempfile::tempdir().expect("a directory");
+	let file = dir.path().join("pid");
+	let mut run = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+		.args(["--exact", NAME, "--nocapture"])
+		.env(NO_FDS, &file)
+		.stdout(std::process::Stdio::piped())
+		.stderr(std::process::Stdio::piped())
+		.spawn()
+		.expect("run this test binary again");
+	let deadline = Instant::now() + 3 * TIMEOUT;
+	let ended = loop {
+		if let Some(status) = run.try_wait().expect("wait for the run") {
+			break Some(status);
+		}
+		if Instant::now() >= deadline {
+			break None;
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	};
+	// The shell as it was: its pid and start time, if it is still there.
+	let named = std::fs::read_to_string(&file).ok();
+	let shell = named.as_deref().and_then(|text| {
+		let (pid, start) = text.trim().split_once(' ')?;
+		Some((pid.parse::<i32>().ok()?, start.parse::<u64>().ok()?))
+	});
+	let there = || {
+		shell.and_then(|(pid, start)| {
+			proc::info(pid).filter(|p| p.start == start && p.state != proc::ProcState::Zombie)
+		})
+	};
+	if ended.is_none() {
+		// The run and the shell it started, ended so that the test leaves
+		// neither: the shell by its identity, the run is this process's child.
+		let _ = run.kill();
+		if let Some(p) = there() {
+			let _ = proc::signal_pinned(&p, Signal::Kill);
+		}
+	}
+	let out = run.wait_with_output().expect("the run's output");
+	let text =
+		String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+	let shell_there = there().is_some();
+	// The run's own reading of its drop: whether it reaped the shell, and
+	// how long the drop took.
+	let drop_line = text.lines().find_map(|line| line.strip_prefix("DROP "));
+	let reading = drop_line.and_then(|rest| {
+		let (reaped, ms) = rest.split_once(' ')?;
+		Some((reaped.strip_prefix("reaped=")? == "1", ms.strip_prefix("ms=")?.parse::<u128>().ok()?))
+	});
+	let bound = (TIMEOUT + REAP_GRACE + Duration::from_secs(2)).as_millis();
+	assert_eq!(
+		(
+			ended.is_some(),
+			ended.is_some_and(|s| s.success()),
+			text.contains("os error 24"),
+			shell_there,
+			reading.map(|(reaped, ms)| (reaped, ms <= bound)),
+		),
+		(true, false, true, false, Some((true, true))),
+		"(the run ended in time, it passed, it names EMFILE, the shell {shell:?} is there, (the \
+		 drop reaped it, within {bound} ms)) from {drop_line:?}: {text}"
+	);
 }
 
 /// Wait until `sleep` has exec'd in the terminal's session (forked by the

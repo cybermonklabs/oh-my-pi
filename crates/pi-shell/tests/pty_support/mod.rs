@@ -17,7 +17,8 @@
 //! also answers cursor position requests), [`Pty::resize`] (the kernel
 //! sends `SIGWINCH`), [`Pty::signal`], [`Pty::wait`] for the exit status.
 //! Every wait is bounded; a timeout reports the output so far. Dropping a
-//! [`Pty`] kills the session's process group.
+//! [`Pty`] kills every process of the shell's session, each of its jobs
+//! too.
 //!
 //! No wait guesses that a shell is done because its output paused: a
 //! zsh-like shell says so. [`Spawn::zle_sync`] adds a `zle -F` handler
@@ -393,8 +394,24 @@ impl Spawn {
 				Ok(())
 			});
 		}
-		let child = cmd.spawn()?;
+		#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
+		let mut child = cmd.spawn()?;
 		drop(cmd);
+		// The shell named for good (pid and start time), read while it is an
+		// unreaped child, so its pid is its own; the drop ends its session by
+		// it ([`end_session`]).
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
+		let leader = {
+			let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
+			let Some(leader) = process_id(pid) else {
+				let _ = child.kill();
+				let reaped = reap_within(&mut child, TIMEOUT);
+				return Err(io::Error::other(format!(
+					"the shell {pid}'s start time cannot be read (reaped: {reaped:?})"
+				)));
+			};
+			leader
+		};
 		let shared = Arc::new(Shared::default());
 		let reader = fs::File::from(master.try_clone()?);
 		let sink = Arc::clone(&shared);
@@ -405,6 +422,8 @@ impl Spawn {
 			master: fs::File::from(master),
 			tty: PathBuf::from(OsStr::from_bytes(&tty_name)),
 			child,
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
+			leader,
 			shared,
 			fed: 0,
 			mark: 0,
@@ -448,6 +467,9 @@ pub struct Pty {
 	/// The terminal side's device.
 	tty:    PathBuf,
 	child:  Child,
+	/// The shell's pid and start time ([`Spawn::spawn`]).
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	leader: Id,
 	shared: Arc<Shared>,
 	/// Output bytes fed to the screen.
 	fed:    usize,
@@ -993,7 +1015,10 @@ impl Pty {
 		tty::attrs(self.master.as_raw_fd())
 	}
 
-	/// Wait for the shell to exit (its output is fed to the screen).
+	/// Wait for the shell to exit (its output is fed to the screen). The
+	/// exit is read without reaping the shell ([`exited`]): until the drop
+	/// reaps it, its pid, the id of its session, names no other process
+	/// ([`end_session`]).
 	///
 	/// # Errors
 	///
@@ -1005,7 +1030,7 @@ impl Pty {
 			if let Some(status) = self.status {
 				return Ok(status);
 			}
-			if let Some(status) = self.child.try_wait()? {
+			if let Some(status) = exited(self.pid())? {
 				self.status = Some(status);
 				// Let the reader drain what the shell wrote last.
 				let _ = self.wait_output(Duration::from_millis(500), |_, hung_up, _| hung_up);
@@ -1020,15 +1045,117 @@ impl Pty {
 	}
 }
 
+/// Dropping a [`Pty`] ends every process of the session the shell leads
+/// ([`end_session`], by the shell's pid and start time), then reaps the
+/// shell. A job of an interactive shell runs in a process group of its own,
+/// in that session: a signal to the shell's group misses it, and nothing
+/// else ends it when the shell dies (Linux hangs up only a stopped job
+/// whose group the shell's death orphans, gVisor not even that). The shell
+/// is not reaped yet ([`Pty::wait`] leaves it a zombie), so its pid names
+/// its session and no newer one.
+///
+/// A process of the session still live at the deadline, or a read of the
+/// process table that failed, fails the test (unless it already fails): no
+/// failed read counts as an empty session. Either way the shell itself, an
+/// unreaped child whose pid no other process can have, is killed and
+/// reaped. The session's end has [`TIMEOUT`], and the reap what is left of
+/// it and [`REAP_GRACE`]; `end_session` runs its first look, and a look
+/// that follows a clean one, to their ends, past its deadline, so the whole
+/// drop takes at most [`TIMEOUT`], two looks of the process table and
+/// [`REAP_GRACE`]. Its jobs
+/// end only where the session could be read. Where no session can be read
+/// (neither Linux nor macOS), the shell's own group is killed, as before.
 impl Drop for Pty {
 	fn drop(&mut self) {
-		if self.status.is_none() {
-			// SAFETY: kill takes integer ids; the group is the session the
-			// child leads.
+		let deadline = Instant::now() + TIMEOUT;
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
+		let ended = end_session(self.leader, deadline);
+		#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+		let ended: Result<(), String> = {
+			// SAFETY: kill takes integer ids; the group is the shell's.
 			unsafe { libc::kill(-self.pid(), libc::SIGKILL) };
-			let _ = self.child.wait();
+			Ok(())
+		};
+		if ended.is_err() {
+			// SAFETY: kill takes integer ids; the shell is this process's
+			// unreaped child, so its pid is its own.
+			unsafe { libc::kill(self.pid(), libc::SIGKILL) };
+		}
+		let reaped = reap_within(
+			&mut self.child,
+			deadline.saturating_duration_since(Instant::now()) + REAP_GRACE,
+		);
+		if thread::panicking() {
+			return;
+		}
+		match (ended, reaped) {
+			(Ok(()), Ok(())) => {},
+			(Err(e), _) => panic!("{e}"),
+			(Ok(()), Err(e)) => panic!("{e}"),
 		}
 	}
+}
+
+/// What a [`Pty`]'s drop gives the reap of its shell beyond the session's
+/// deadline: the shell got `SIGKILL` by then (from `end_session`, or from
+/// the drop itself), so only the kernel's teardown of it is left.
+pub const REAP_GRACE: Duration = Duration::from_secs(1);
+
+/// Reap `child` once it has exited, waiting at most `bound`.
+///
+/// # Errors
+///
+/// A failed wait, or the child still running after `bound`.
+fn reap_within(child: &mut Child, bound: Duration) -> Result<(), String> {
+	let deadline = Instant::now() + bound;
+	loop {
+		match child.try_wait() {
+			Ok(Some(_)) => return Ok(()),
+			Ok(None) if Instant::now() >= deadline => {
+				return Err(format!("the shell {} still runs after {bound:?}", child.id()));
+			},
+			Ok(None) => thread::sleep(Duration::from_millis(5)),
+			Err(e) => return Err(format!("the shell {}: wait: {e}", child.id())),
+		}
+	}
+}
+
+/// The exit status of child `pid` once it has exited, read without reaping
+/// it (`waitid` with `WNOWAIT`); `None` while it runs.
+///
+/// # Errors
+///
+/// A failed `waitid`.
+fn exited(pid: i32) -> io::Result<Option<ExitStatus>> {
+	use std::os::unix::process::ExitStatusExt as _;
+	let id = libc::id_t::try_from(pid).map_err(io::Error::other)?;
+	// SAFETY: siginfo_t is plain data, valid zeroed.
+	let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+	loop {
+		// SAFETY: `info` is writable; WNOWAIT leaves the child waitable.
+		let rc = unsafe {
+			libc::waitid(libc::P_PID, id, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+		};
+		if rc == 0 {
+			break;
+		}
+		let e = io::Error::last_os_error();
+		if e.kind() != io::ErrorKind::Interrupted {
+			return Err(e);
+		}
+	}
+	// SAFETY: a valid siginfo_t, whose pid stays 0 while the child runs.
+	let (from, status) = unsafe { (info.si_pid(), info.si_status()) };
+	if from == 0 {
+		return Ok(None);
+	}
+	// The status as `waitpid` encodes it.
+	let raw = match info.si_code {
+		libc::CLD_EXITED => (status & 0xff) << 8,
+		libc::CLD_DUMPED => status | 0x80,
+		_ => status,
+	};
+	Ok(Some(ExitStatus::from_raw(raw)))
 }
 
 /// The foreground process group of the terminal whose master is `master`
