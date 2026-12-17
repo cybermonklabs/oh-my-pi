@@ -337,3 +337,109 @@ fn wait_blocked_waits_for_each_thread_of_the_process() {
 	child.wait().expect("reap the process");
 	assert!(done, "wait_blocked returned while a thread of process {pid} ran");
 }
+
+/// The variable that makes this test binary, run again, the process of
+/// [`wait_blocked_waits_for_one_moment_when_every_thread_is_blocked`]: the
+/// file it makes once its threads hand off.
+const HANDOFF: &str = "PI_SHELL_TEST_HANDOFF";
+
+/// A look that finds each thread blocked is not one moment when all are:
+/// the threads are read one after another, and a thread read asleep can
+/// be woken by one read later, which has gone back to sleep by then. obash
+/// does that at each spawn: its thread waits on a futex in `Launcher::run`
+/// until the launcher thread (`serve`, `launch`) hands the spawn back and
+/// sleeps again, and the woken thread has yet to begin its wait for the
+/// command. The process, this test binary run again, has two threads that
+/// pass a token back and forth for a second, each asleep for a millisecond
+/// while it holds it and asleep waiting for it otherwise, so nearly every
+/// look finds both asleep while one of them wakes every millisecond. Then
+/// it makes the file with the extension `done` and both sleep for good.
+///
+/// Held where the system counts a thread's context switches, as the
+/// `SigIgn` rows of `process_signals`'
+/// `an_asynchronous_command_ignores_int_and_quit` are held where
+/// `/proc/PID/status` shows `SigIgn`: gVisor reports every count as 0 (also
+/// this thread's, after it slept), and its CPU clocks move in 10 ms ticks, so
+/// nothing it shows marks a thread's brief run, and
+/// [`pty_support::wait_blocked`] can prove no more than two looks with
+/// every thread blocked (build Job `builds/infra-psigint-probe-gvisor-v8szj`).
+/// There the run is made and its end not asserted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn wait_blocked_waits_for_one_moment_when_every_thread_is_blocked() {
+	const NAME: &str = "wait_blocked_waits_for_one_moment_when_every_thread_is_blocked";
+	if let Some(file) = std::env::var_os(HANDOFF) {
+		let file = std::path::PathBuf::from(file);
+		// The token's holder: 0 or 1, and 2 once the handoffs are over.
+		let token = std::sync::Arc::new((std::sync::Mutex::new(0u8), std::sync::Condvar::new()));
+		let until = Instant::now() + Duration::from_secs(1);
+		let pass = move |me: u8, token: &(std::sync::Mutex<u8>, std::sync::Condvar)| {
+			let (held, moved) = token;
+			let mut holder = held.lock().expect("the token");
+			loop {
+				while *holder != me && *holder != 2 {
+					holder = moved.wait(holder).expect("the token");
+				}
+				if *holder == 2 {
+					break;
+				}
+				drop(holder);
+				std::thread::sleep(Duration::from_millis(1));
+				holder = held.lock().expect("the token");
+				*holder = if Instant::now() < until { 1 - me } else { 2 };
+				moved.notify_all();
+			}
+			drop(holder);
+		};
+		let other = std::sync::Arc::clone(&token);
+		let thread = std::thread::spawn(move || pass(1, &other));
+		std::fs::write(&file, "").expect("make the file");
+		pass(0, &token);
+		let _ = thread.join();
+		std::fs::write(file.with_extension("done"), "").expect("make the done file");
+		let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
+		return;
+	}
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let file = dir.path().join("handing");
+	let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+		.args(["--exact", NAME, "--nocapture"])
+		.env(HANDOFF, &file)
+		.stdin(std::process::Stdio::piped())
+		.stdout(std::process::Stdio::null())
+		.spawn()
+		.expect("run this test binary again");
+	let deadline = Instant::now() + TIMEOUT;
+	while !file.exists() {
+		assert!(Instant::now() < deadline, "the threads never started");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let pid = i32::try_from(child.id()).expect("a pid");
+	pty_support::wait_blocked(pid);
+	let done = file.with_extension("done").exists();
+	child.kill().expect("kill the process");
+	child.wait().expect("reap the process");
+	assert!(
+		done || !switches_counted(),
+		"wait_blocked returned while the threads of process {pid} handed off"
+	);
+}
+
+/// Whether the system counts this thread's context switches: after a
+/// sleep, its `voluntary_ctxt_switches` (`/proc/thread-self/status`) is
+/// more than 0. macOS's count (`pti_csw`) always moves.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn switches_counted() -> bool {
+	if cfg!(target_os = "macos") {
+		return true;
+	}
+	std::thread::sleep(Duration::from_millis(1));
+	std::fs::read_to_string("/proc/thread-self/status").is_ok_and(|status| {
+		status.lines().any(|line| {
+			line
+				.strip_prefix("voluntary_ctxt_switches:")
+				.and_then(|n| n.trim().parse::<u64>().ok())
+				.is_some_and(|n| n > 0)
+		})
+	})
+}

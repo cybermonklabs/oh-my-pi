@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
 	pty_support::{
-		TIMEOUT, every_signal_at_its_default, kill_holding, wait_blocked, wait_until_it_waits,
+		Known, TIMEOUT, every_signal_at_its_default, kill_holding, wait_blocked, wait_until_it_waits,
 	},
 	zsh_oracle,
 };
@@ -291,7 +291,7 @@ impl Run {
 	/// `started` in its environment (`F`), which each process it starts
 	/// inherits.
 	pub fn go_signalled(&self, started: &Path, sig: libc::c_int, group: bool) -> Outcome {
-		let _leftovers = Leftovers::of(self, started);
+		let mut leftovers = Leftovers::of(self, started);
 		let fifo = make_fifo(&started.with_extension("fifo"));
 		let (mut cmd, _link_dir) = self.command();
 		let mut child = cmd
@@ -299,6 +299,7 @@ impl Run {
 			.stderr(Stdio::piped())
 			.spawn()
 			.expect("start the shell");
+		leftovers.shell = i32::try_from(child.id()).ok();
 		while !started.exists() {
 			if let Some(status) = child.try_wait().expect("look at the shell") {
 				let out = child.wait_with_output().expect("read the shell's output");
@@ -314,6 +315,9 @@ impl Run {
 		} else if self.forks {
 			wait_until_it_waits(pid);
 		}
+		// What the run has started by now, each blocked: seen before the
+		// signal ends the shell and its children lose their parent.
+		leftovers.look();
 		// SAFETY: kill takes integer ids; the child is not reaped yet.
 		let sent = unsafe { libc::kill(if group { -pid } else { pid }, sig) };
 		assert_eq!(sent, 0, "signal the shell: {}", std::io::Error::last_os_error());
@@ -343,16 +347,35 @@ impl Run {
 /// its output elsewhere and nothing waiting for it, would otherwise wait
 /// for `$F.sent` once the run's directory is gone, for ever (the real
 /// bash's `& wait` rows of `process_signals`' INT test left thousands
-/// over repeated runs). While a process of the session has an empty
-/// environment, as one in its `execve` has, the look is made again, for at
-/// most [`SETTLE`]: a command that ends its output and then `exec`s
-/// (`exec /bin/sleep 3 >/dev/null 2>&1`) is in that window just as the run
-/// sees the end of its output, and a single look missed it.
-struct Leftovers(Vec<u8>);
+/// over repeated runs).
+///
+/// The entry names the run alone: `started` is in a directory each caller
+/// makes for the run (`tempfile::tempdir`), so a process holds it only by
+/// inheriting the run's environment (or by being given it on purpose),
+/// and the shell, the test runner and other tests' processes do not. A
+/// process of the run that clears its environment, or starts a session of
+/// its own, is missed: a leak, never a kill of another's process.
+///
+/// A process that may be the run's, one with an empty environment (in its
+/// `execve`, or started with none) seen as a child of the shell or of a
+/// process of the run, is looked at again, for at most [`SETTLE`]; one
+/// still unread then fails the test, named: it is neither known to be the
+/// run's nor let go. The processes are remembered by pid and start time
+/// ([`Known`]) from a first look made before the signal, while the shell
+/// lives and all it started is blocked: a command that ends its output
+/// and then `exec`s (`exec /bin/sleep 3 >/dev/null 2>&1`) is in its
+/// `execve` just as the run sees the end of that output, with no
+/// environment, and its parent, the shell, has ended; it is the run's as
+/// it was. Orphans of other runs are none of these.
+struct Leftovers {
+	entry: Vec<u8>,
+	/// The run's shell, once started.
+	shell: Option<i32>,
+	known: Known,
+}
 
-/// How long [`Leftovers`] looks again while a process of the session has
-/// an empty environment: one that stays so (started with none) costs each
-/// run this much.
+/// How long [`Leftovers`] looks again at a process that may be the run's
+/// while its environment reads empty.
 const SETTLE: Duration = Duration::from_secs(2);
 
 impl Leftovers {
@@ -368,7 +391,12 @@ impl Leftovers {
 		};
 		let mut entry = format!("{name}=").into_bytes();
 		entry.extend_from_slice(started.as_os_str().as_bytes());
-		Self(entry)
+		Self { entry, shell: None, known: Known::default() }
+	}
+
+	/// Note the run's processes, killing none.
+	fn look(&mut self) {
+		kill_holding(&self.entry, self.shell, &mut self.known, false);
 	}
 }
 
@@ -376,16 +404,18 @@ impl Drop for Leftovers {
 	fn drop(&mut self) {
 		let start = Instant::now();
 		loop {
-			let holding = kill_holding(&self.0);
-			let settled = holding.unread == 0 || start.elapsed() >= SETTLE;
-			if holding.killed.is_empty() && settled {
+			let holding = kill_holding(&self.entry, self.shell, &mut self.known, true);
+			if holding.killed.is_empty() && holding.unread.is_empty() {
 				return;
 			}
-			if start.elapsed() >= TIMEOUT {
+			let late = start.elapsed();
+			if (!holding.unread.is_empty() && late >= SETTLE) || late >= TIMEOUT {
 				assert!(
 					std::thread::panicking(),
-					"after {TIMEOUT:?}, processes of the run still run (pid, command): {:?}",
-					holding.killed
+					"after {late:?}, processes of the run still run (pid, command): killed {:?}; its \
+					 environment unread, so neither known as the run's nor killed: {:?}",
+					holding.killed,
+					holding.unread
 				);
 				return;
 			}

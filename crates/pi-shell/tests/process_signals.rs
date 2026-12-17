@@ -5042,7 +5042,8 @@ fn sent(
 /// theirs, thousands of them over repeated runs. The shell is `/bin/sh`,
 /// which leaves its background command running as bash does (obash ends
 /// its own with itself). The command writes its pid to `$F.pid` first; a
-/// process ended by then is gone once its new parent has reaped it.
+/// process ended by then is gone, or a zombie its new parent has yet to
+/// reap ([`pty_support::live`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_signalled_run_leaves_none_of_its_processes_running() {
@@ -5062,8 +5063,7 @@ fn a_signalled_run_leaves_none_of_its_processes_running() {
 		.parse()
 		.expect("a pid");
 	let deadline = Instant::now() + TIMEOUT;
-	// SAFETY: kill with signal 0 only checks that the process exists.
-	while unsafe { libc::kill(pid, 0) } == 0 {
+	while pty_support::live(pid) {
 		if Instant::now() >= deadline {
 			// SAFETY: the command this test started; it outlived the run.
 			unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -5071,6 +5071,46 @@ fn a_signalled_run_leaves_none_of_its_processes_running() {
 		}
 		std::thread::sleep(Duration::from_millis(5));
 	}
+}
+
+/// A process of a signalled run whose environment cannot be read once the
+/// shell has ended fails the run, named, rather than outliving it unseen:
+/// the run cannot tell whether it holds the run's mark, so it neither
+/// kills it nor lets it go ([`Run::go_signalled`]). The shell is
+/// `/bin/sh`, whose background command (`env -i`, so with no environment
+/// at all) outlives it; it writes the command's pid to `$F.pid`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_that_leaves_a_process_it_cannot_read_fails_naming_it() {
+	let script = "trap 'exit 0' INT; env -i /bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \
+	              \"$F.pid\"; : > \"$F\"; wait";
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let run = Run::script("/bin/sh", "sh", script)
+		.env("F", &started)
+		.when_blocked();
+	let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		run.go_signalled(&started, libc::SIGINT, false)
+	}));
+	let pid: libc::pid_t = fs::read_to_string(started.with_extension("pid"))
+		.expect("the command's pid")
+		.trim()
+		.parse()
+		.expect("a pid");
+	// SAFETY: the command this test started, with its pid read above.
+	unsafe { libc::kill(pid, libc::SIGKILL) };
+	let failure = match ended {
+		Ok(out) => panic!("the run returned while its process {pid} ran unread: {out:?}"),
+		Err(failure) => failure
+			.downcast_ref::<String>()
+			.cloned()
+			.or_else(|| failure.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+			.unwrap_or_default(),
+	};
+	assert!(
+		failure.contains(&pid.to_string()) && failure.contains("sleep 30"),
+		"the run's failure names no process {pid} (/bin/sleep 30): {failure}"
+	);
 }
 
 /// Run each case under obash and, where it exists, the real shell: both
