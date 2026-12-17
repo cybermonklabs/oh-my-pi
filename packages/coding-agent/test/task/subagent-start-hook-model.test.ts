@@ -153,6 +153,24 @@ function flatOpenaiId(): string {
 	return flat.id;
 }
 
+// Sami, dispatch://INFRA-5923/comment/6575b010-8d5c-4bc1-abbf-605309d72439: refusing another provider's copy must
+// not skip the chain of the model the spawn asked for.
+it("starts a spawn on the requested model's chain entry when its only match is refused", async () => {
+	// The harness's mock model, by the selector a chain entry names it with.
+	const probe = createMockModel({ handler: () => ({}) });
+	const entry = `${probe.provider}/${probe.id}`;
+	const flat = flatOpenaiId();
+	const { result, requests } = await withoutAmbientCredentials(() =>
+		runWithStartHook(undefined, {
+			modelOverride: [flat],
+			openaiKey: true,
+			settings: { "retry.fallbackChains": { [flat]: [entry] } },
+		}),
+	);
+	// One request, served by the chain entry: the refused kilo copy has no handler and answers none.
+	expect([result.exitCode, requests]).toEqual([0, 1]);
+}, 30_000);
+
 /**
  * The list `[UNRESOLVED, openai/<id>]` with `openai` keyed and no other provider keyed: the catalog lacks the first
  * model, whose `retry.fallbackChains` entry is empty, and the second matches only another provider's flat id, a

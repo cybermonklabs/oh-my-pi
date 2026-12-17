@@ -689,7 +689,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const startOn = (
 			adjust: (registry: ModelRegistry) => void,
 			modelPattern = flat.id,
-			options: { modelsYml?: string; keyOpenai?: boolean } = {},
+			options: { modelsYml?: string; keyOpenai?: boolean; settings?: Parameters<typeof Settings.isolated>[0] } = {},
 		) =>
 			withoutAmbientCredentials(async () => {
 				const authStorage = createInMemoryAuthStorage();
@@ -701,7 +701,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					agentDir: tempDir,
 					authStorage,
 					modelRegistry,
-					settings: Settings.isolated({}),
+					settings: Settings.isolated(options.settings ?? {}),
 					sessionManager: SessionManager.inMemory(),
 					disableExtensionDiscovery: true,
 					extensions: [],
@@ -810,6 +810,113 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await roleOn(flat.id, { modelsYml }),
 				await roleOn(`OpenRouter/${flat.id}`, { modelsYml }),
 			]).toEqual([undefined, undefined, undefined, undefined]);
+		});
+
+		// Sami, dispatch://INFRA-5923/comment/6575b010-8d5c-4bc1-abbf-605309d72439: a refusal must not break the
+		// fallback chain of the model the user asked for. The session starts on the chain, and says it did.
+		describe("reads the requested model's own fallback chain", () => {
+			/** A keyed `openai` chat model the chain can serve from, which is not the refused copy. */
+			const keyedEntry = getBundledModels("openai").find(
+				model => model.id.startsWith("gpt-") && !/[:@]/.test(model.id) && model.id !== bare,
+			);
+			if (!keyedEntry) throw new Error("Expected a second bundled openai chat model");
+			const entrySelector = `openai/${keyedEntry.id}`;
+			const startWithChain = (chain: string[], modelPattern = flat.id) =>
+				withoutAmbientCredentials(async () => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					const { session, modelFallbackMessage } = await createAgentSession({
+						cwd: tempDir,
+						agentDir: tempDir,
+						authStorage,
+						modelRegistry,
+						settings: Settings.isolated({ "retry.fallbackChains": { [flat.id]: chain } }),
+						sessionManager: SessionManager.inMemory(),
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						rules: [],
+						preloadedCustomToolPaths: [],
+						toolNames: ["read"],
+						modelPattern,
+					});
+					try {
+						return {
+							started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+							message: modelFallbackMessage,
+						};
+					} finally {
+						await session.dispose();
+						vi.restoreAllMocks();
+					}
+				});
+
+			test("starts on the first usable entry and says the refused model was not started", async () => {
+				// `openai` is keyed but lists nothing, so only the unkeyed kilo copy matches the selector.
+				const { started, message } = await startWithChain([entrySelector]);
+				expect(started).toBe(entrySelector);
+				expect(message).toContain(`Model "${flat.id}" not started`);
+				expect(message).toContain("served by its retry.fallbackChains entry");
+			});
+
+			test("still refuses where the chain is empty", async () => {
+				const { started, message } = await startWithChain([]);
+				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
+			});
+
+			test("still refuses where every entry is unusable", async () => {
+				const { started, message } = await startWithChain(["openai/gpt-planted-unserved-9", flat.id]);
+				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
+			});
+
+			test("a role with its own chain still serves it, unchanged", async () => {
+				// The control: a refused role model already reached its role's chain, through `configuredRole`.
+				const { started, message } = await withoutAmbientCredentials(async () => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					const { session, modelFallbackMessage } = await createAgentSession({
+						cwd: tempDir,
+						agentDir: tempDir,
+						authStorage,
+						modelRegistry,
+						settings: Settings.isolated({
+							modelRoles: { review: flat.id },
+							"retry.fallbackChains": { review: [entrySelector] },
+						}),
+						sessionManager: SessionManager.inMemory(),
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						rules: [],
+						preloadedCustomToolPaths: [],
+						toolNames: ["read"],
+						modelPattern: "@review",
+					});
+					try {
+						return {
+							started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+							message: modelFallbackMessage,
+						};
+					} finally {
+						await session.dispose();
+					}
+				});
+				expect([started, message]).toEqual([entrySelector, undefined]);
+			});
 		});
 	});
 

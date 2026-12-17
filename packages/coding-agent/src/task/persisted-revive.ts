@@ -1175,7 +1175,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		if (identity !== expected) {
 			await session.dispose();
 			throw new PerCallModelError(
-				`Cannot revive subagent "${spec.id}": its per-call model ${expected ?? "the model it was approved on"} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+				`Cannot revive subagent "${spec.id}": its per-call model${expected ? ` ${expected}` : ""} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
 			);
 		}
 		// An explicit unset selector must not inherit a new default while reviving.

@@ -834,8 +834,8 @@ export function swapsToUncredentialedProvider(
 
 /**
  * The part of a fallback chain that asked for a match: an entry of `retry.fallbackChains["<key>"]`, as configured
- * (`expanded` is the model it named, which differs from `entry` for a wildcard), or the model of a role whose chain
- * it heads (`modelRoles.<role>`).
+ * (`expanded` is the model it named, which differs from `entry` for a wildcard, and for an entry written with
+ * surrounding spaces), or the model of a role whose chain it heads (`modelRoles.<role>`).
  */
 export type FallbackChainSource =
 	| { kind: "entry"; key: string; entry: string; expanded: string }
