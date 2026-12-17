@@ -428,6 +428,50 @@ fn the_typed_ahead_wait_does_not_count_while_the_kernel_would_retype() {
 	assert_eq!(pty_support::keys_unread(&tty).expect("the count"), Some(3), "the keys typed ahead");
 }
 
+/// The shell may turn canonical mode on between the typed-ahead wait's
+/// reading of the modes and its count ([`pty_support::keys_unread`]): the
+/// count is then not used, as one taken while the kernel would retype is
+/// not. `keys_unread_around` changes the modes there, where the shell
+/// would. On macOS that count has retyped the keys by then, which no reader
+/// can stop; the wait asks only the one count there, so the window is as
+/// short as it can be.
+#[test]
+fn the_typed_ahead_wait_drops_a_count_the_modes_changed_under() {
+	use std::{io::Write as _, os::fd::AsRawFd};
+
+	let (master, slave) = pty_support::open_pty(24, 80).expect("a pty");
+	let mut master = std::fs::File::from(master);
+	let tty = std::fs::File::from(slave);
+	let modes = |tty: &std::fs::File| {
+		let mut t = std::mem::MaybeUninit::<libc::termios>::zeroed();
+		// SAFETY: tcgetattr writes one termios through the valid pointer.
+		assert_eq!(unsafe { libc::tcgetattr(tty.as_raw_fd(), t.as_mut_ptr()) }, 0);
+		// SAFETY: tcgetattr succeeded.
+		unsafe { t.assume_init() }
+	};
+	let set = |tty: &std::fs::File, t: &libc::termios| {
+		// SAFETY: a valid termios of this terminal.
+		let rc = unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, std::ptr::from_ref(t)) };
+		assert_eq!(rc, 0);
+	};
+	let mut t = modes(&tty);
+	t.c_lflag &= !(libc::ICANON | libc::ECHO);
+	set(&tty, &t);
+	master.write_all(b"fi\r").expect("type ahead");
+	let landed = std::time::Instant::now();
+	while pty_support::keys_unread(&tty).expect("the count") != Some(3) {
+		assert!(landed.elapsed() < TIMEOUT, "the keys never reached the terminal");
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+	let mut canonical = t;
+	canonical.c_lflag |= libc::ICANON | libc::ECHO;
+	let got = pty_support::keys_unread_around(&tty, || set(&tty, &canonical)).expect("the count");
+	assert_eq!(got, None, "a count across a change of the modes was used");
+	// The modes held still: the count is used.
+	set(&tty, &t);
+	assert_eq!(pty_support::keys_unread_around(&tty, || {}).expect("the count"), Some(3));
+}
+
 /// The same keys a key at a time, 60 ms apart ([`Pty::type_keys`]): the
 /// keys after the accepting key reach the terminal while the accepted line
 /// may still run, in the shell's modes or in the next editor's.

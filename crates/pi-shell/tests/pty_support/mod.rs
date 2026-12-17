@@ -1481,6 +1481,13 @@ pub fn differential(
 /// goes once the shell reads or leaves canonical mode. Linux never sets
 /// `PENDIN` and retypes nothing.
 ///
+/// The shell may change the modes between the reading of them and the
+/// count, which no reader can stop: the modes are read again after the
+/// count, and a count whose modes changed meanwhile is `None` too. That
+/// keeps a count taken across the change from being used; it cannot take
+/// back an echo the count caused, so the window is kept to the one
+/// `FIONREAD`: macOS asks no poll first.
+///
 /// On Linux a write to the pty's other side reaches the terminal's input
 /// queue through a kernel worker, later: `FIONREAD` counts only what
 /// reached the queue, so right after a write it can read 0 while keys are
@@ -1489,25 +1496,43 @@ pub fn differential(
 /// so for the short writes of these tests (far below the queue's 4096
 /// bytes) the count after it includes what was written before. It is not a
 /// fence in general: a worker stopped for a full queue goes on later.
-/// Elsewhere the poll changes nothing.
 ///
 /// # Errors
 ///
 /// When the terminal's modes or its count cannot be read.
 pub fn keys_unread(tty: &fs::File) -> io::Result<Option<usize>> {
-	let mut modes = std::mem::MaybeUninit::<libc::termios>::zeroed();
-	// SAFETY: tcgetattr writes one termios through the valid pointer.
-	if unsafe { libc::tcgetattr(tty.as_raw_fd(), modes.as_mut_ptr()) } == -1 {
-		return Err(io::Error::last_os_error());
-	}
-	// SAFETY: tcgetattr succeeded.
-	if unsafe { modes.assume_init() }.c_lflag & libc::PENDIN != 0 {
+	keys_unread_around(tty, || {})
+}
+
+/// [`keys_unread`], running `between` after the first reading of the modes
+/// and before the count: a test's stand-in for the shell changing them
+/// there.
+///
+/// # Errors
+///
+/// As [`keys_unread`].
+pub fn keys_unread_around(tty: &fs::File, between: impl FnOnce()) -> io::Result<Option<usize>> {
+	let lflag = || -> io::Result<libc::tcflag_t> {
+		let mut modes = std::mem::MaybeUninit::<libc::termios>::zeroed();
+		// SAFETY: tcgetattr writes one termios through the valid pointer.
+		if unsafe { libc::tcgetattr(tty.as_raw_fd(), modes.as_mut_ptr()) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: tcgetattr succeeded.
+		Ok(unsafe { modes.assume_init() }.c_lflag)
+	};
+	let before = lflag()?;
+	if before & libc::PENDIN != 0 {
 		return Ok(None);
 	}
-	let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-	// SAFETY: one valid pollfd, no wait.
-	if unsafe { libc::poll(&raw mut fd, 1, 0) } == -1 {
-		return Err(io::Error::last_os_error());
+	between();
+	#[cfg(target_os = "linux")]
+	{
+		let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+		// SAFETY: one valid pollfd, no wait.
+		if unsafe { libc::poll(&raw mut fd, 1, 0) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
 	}
 	let mut n: libc::c_int = 0;
 	// The ioctl request's integer type differs between platforms.
@@ -1515,6 +1540,9 @@ pub fn keys_unread(tty: &fs::File) -> io::Result<Option<usize>> {
 	// SAFETY: FIONREAD stores an int through the pointer.
 	if unsafe { libc::ioctl(tty.as_raw_fd(), fionread, &raw mut n) } == -1 {
 		return Err(io::Error::last_os_error());
+	}
+	if lflag()? != before {
+		return Ok(None);
 	}
 	Ok(Some(usize::try_from(n).unwrap_or(0)))
 }
