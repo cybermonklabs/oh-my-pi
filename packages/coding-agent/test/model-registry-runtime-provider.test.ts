@@ -418,6 +418,85 @@ describe("ModelRegistry runtime provider registration", () => {
 		},
 	);
 
+	test.each(
+		(
+			[
+				{
+					name: "the scope moves to another API",
+					later: { api: "anthropic-messages" },
+					host: "generativelanguage.googleapis.com",
+				},
+				{ name: "the models.yml entry is removed", later: undefined, host: "generativelanguage.googleapis.com" },
+				{
+					name: "the scope is unchanged",
+					later: { api: "google-generative-ai" },
+					host: "scoped-proxy.example.invalid",
+				},
+			] as const
+		).flatMap(entry => (["offline", "online-if-uncached"] as const).map(strategy => ({ ...entry, strategy }))),
+	)(
+		"a restored row takes the URL models.yml applies now, not the one its cache was written under: $name ($strategy)",
+		async ({ later, host, strategy }) => {
+			// The cache keeps a row's own root, so a row that had none takes the provider's effective
+			// URL at each read. A URL the config has since scoped away or removed must not survive in
+			// an extension's cached row for the cache's whole lifetime.
+			const provider = "restored-scope-runtime";
+			const source = "ext://restored-scope-runtime";
+			const proxy = "https://scoped-proxy.example.invalid/v1beta";
+			const config = (entry: { api: string } | undefined) =>
+				fs.writeFileSync(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: entry ? { [provider]: { baseUrl: proxy, ...entry, apiKey: "CONFIG_KEY" } } : {},
+					}),
+				);
+			const registration = (
+				fetchDynamicModels: NonNullable<ProviderConfigInput["fetchDynamicModels"]>,
+			): ProviderConfigInput => ({ api: "google-generative-ai", apiKey: "RUNTIME_KEY", fetchDynamicModels });
+
+			config({ api: "google-generative-ai" });
+			const fetched = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
+			fetched.registerProvider(
+				provider,
+				registration(async () => [{ ...baseModel, id: "gemini-probe" }]),
+				source,
+			);
+			await fetched.refreshRuntimeProviders("online");
+			expect(fetched.find(provider, "gemini-probe")?.baseUrl).toBe(proxy);
+
+			config(later);
+			let extensionFetches = 0;
+			const restored = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
+			restored.registerProvider(
+				provider,
+				registration(async () => {
+					extensionFetches += 1;
+					throw new Error("extension endpoint down");
+				}),
+				source,
+			);
+			await restored.refreshRuntimeProviders(strategy);
+			const model = restored.find(provider, "gemini-probe");
+			const urls: string[] = [];
+			const fetch = (async (input: string | URL | Request) => {
+				urls.push(input instanceof Request ? input.url : String(input));
+				return new Response("{}", { status: 599 });
+			}) as typeof globalThis.fetch;
+			if (model) {
+				await stream(
+					model,
+					{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+					{ apiKey: "K", fetch },
+				).result();
+			}
+			expect({ offered: model !== undefined, host: urls[0] && new URL(urls[0]).host, extensionFetches }).toEqual({
+				offered: true,
+				host,
+				extensionFetches: 0,
+			});
+		},
+	);
+
 	test.each([
 		{ name: "no registration baseUrl", registration: {} },
 		{ name: "a whitespace registration baseUrl", registration: { baseUrl: "   " } },

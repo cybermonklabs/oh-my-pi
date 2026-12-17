@@ -340,10 +340,11 @@ unset too; in `models.yml` the schema still requires a string. A custom model wi
 ask for `baseUrl`: they fail with the same message as an omitted one. A row from
 `fetchDynamicModels`, fetched or restored from its cache, with no `baseUrl` of its own takes the
 provider's effective one for the row's API (the registration's API when the row names none): a
-`models.yml` URL scoped by `api` moves only that API's rows. A row with neither is offered with no
-root: whether its request has one is known only when it is sent, where the transport resolves a
-root from its own endpoint, an environment variable or a credential. A transport that resolves
-none then refuses the request instead of sending it to a relative URL.
+`models.yml` URL scoped by `api` moves only that API's rows, and the cache keeps a row's own root
+alone, so the URL in force at each read applies. A row with neither is offered with no root:
+whether its request has one is known only when it is sent, where the transport resolves a root
+from its own endpoint, an environment variable or a credential. A transport that resolves none
+then refuses the request instead of sending it to a relative URL.
 
 ### Full custom provider (`models` is non-empty)
 

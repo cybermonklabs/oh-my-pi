@@ -4182,7 +4182,10 @@ export class ModelRegistry {
 						// A row with no API of its own or the registration's builds no model.
 						const api = row.api ?? providerApi;
 						if (!api) continue;
-						const modelDef = { ...row, baseUrl: this.#runtimeRowBaseUrl(providerName, row, api) };
+						// Only the row's own root is cached. The provider's effective URL is applied to
+						// every fetched and restored row as it is published (`#discoverWithModelManager`),
+						// so a models.yml URL since scoped away or removed cannot survive in the cache.
+						const modelDef = { ...row, baseUrl: withTrimmedBaseUrl(row).baseUrl ?? "" };
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
