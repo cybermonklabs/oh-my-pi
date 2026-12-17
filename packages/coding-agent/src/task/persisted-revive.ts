@@ -929,6 +929,19 @@ function retryFallbackChain(
 }
 
 /**
+ * The model a revive refusal names for a stored `identity`: the chat model the registry resolves it to (a disabled
+ * provider's too), else the model of any other kind whose own identity it is exactly, else none, so the gone-identity
+ * rule names it. An identity derived from a non-chat model (a route, a clone) is not that model's: resolving it among
+ * every kind could name another catalog model.
+ */
+function refusedModel(identity: string, modelRegistry: ModelRegistry): Model | undefined {
+	return (
+		resolveSpawnModelIdentity(identity, modelRegistry) ??
+		modelRegistry.getAll("all").find(model => formatModelStringWithRouting(model) === identity)
+	);
+}
+
+/**
  * The model a cold revive of a record with a spawn spec starts on: the spec's model as the registry holds
  * it, after its discovery ran; else the first model of the subagent's retry-fallback chain that the live
  * retry walk would switch to (its provider enabled and credentialed, within the effort ceiling); else
@@ -968,10 +981,8 @@ async function chooseColdReviveModel(args: {
 		return { kind: "model", model, thinkingLevel };
 	}
 	if (args.held) {
-		// Named without its route, which configuration gave it: the model of any kind the registry holds for the
-		// identity (a disabled provider's), else the identity alone.
-		const held = resolveSpawnModelIdentity(identity, { getAll: () => modelRegistry.getAll("all") });
-		const named = describeModelIdentity(identity, held, modelRegistry);
+		// Named without its route, which configuration gave it.
+		const named = describeModelIdentity(identity, refusedModel(identity, modelRegistry), modelRegistry);
 		throw new Error(
 			`Cannot revive subagent "${id}": its named model ${named} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
 		);
@@ -1041,11 +1052,7 @@ async function choosePerCallModel(args: {
 			? `, nor is any model of its retry-fallback chain (${unknown.length === 1 ? "entry" : "entries"} ${unknown.join(", ")} of the subagent's fallback list name${unknown.length === 1 ? "s" : ""} no model the registry knows)`
 			: "";
 	// Named without its route, as the held named model's refusal names its model.
-	const named = describeModelIdentity(
-		identity,
-		saved ?? resolveSpawnModelIdentity(identity, { getAll: () => modelRegistry.getAll("all") }),
-		modelRegistry,
-	);
+	const named = describeModelIdentity(identity, saved ?? refusedModel(identity, modelRegistry), modelRegistry);
 	throw new PerCallModelError(
 		`Cannot revive subagent "${id}": its per-call model ${named} is no longer available${chain}. The agent was not revived.`,
 	);
