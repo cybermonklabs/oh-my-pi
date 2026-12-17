@@ -5064,52 +5064,90 @@ fn a_signalled_run_leaves_none_of_its_processes_running() {
 		.expect("a pid");
 	let deadline = Instant::now() + TIMEOUT;
 	while pty_support::live(pid) {
-		if Instant::now() >= deadline {
-			// SAFETY: the command this test started; it outlived the run.
-			unsafe { libc::kill(pid, libc::SIGKILL) };
-			panic!("process {pid} of the run still ran {TIMEOUT:?} after the run returned: {out:?}");
-		}
+		assert!(
+			Instant::now() < deadline,
+			"process {pid} of the run still ran {TIMEOUT:?} after the run returned: {out:?}"
+		);
 		std::thread::sleep(Duration::from_millis(5));
 	}
 }
 
-/// A process of a signalled run whose environment cannot be read once the
-/// shell has ended fails the run, named, rather than outliving it unseen:
-/// the run cannot tell whether it holds the run's mark, so it neither
-/// kills it nor lets it go ([`Run::go_signalled`]). The shell is
-/// `/bin/sh`, whose background command (`env -i`, so with no environment
-/// at all) outlives it; it writes the command's pid to `$F.pid`.
+/// A FIFO at `path`, held open for reading and writing: a process that
+/// reads it blocks until the returned file is dropped, then reads its end
+/// and ends, with no signal sent to it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn held_fifo(path: &Path) -> fs::File {
+	let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+	// SAFETY: a NUL-ended path.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", path.display());
+	fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(path)
+		.expect("hold the FIFO open")
+}
+
+/// Run `script` under `/bin/sh` with `F` naming the start file and `H` a
+/// FIFO held open ([`held_fifo`]), signalled once the start file exists,
+/// and return the end of the run's cleanup ([`Run::go_signalled_ending`]),
+/// the FIFO dropped once the run has returned.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_of(script: &str) -> (Outcome, Result<(), String>) {
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let ended = Run::script("/bin/sh", "sh", script)
+		.env("F", &started)
+		.env("H", &hold)
+		.when_blocked()
+		.go_signalled_ending(&started, libc::SIGINT, false);
+	drop(held);
+	ended
+}
+
+/// A process of a signalled run whose environment cannot be told once the
+/// shell has ended fails the run's cleanup, named, rather than outliving it
+/// unseen: the cleanup cannot tell whether it holds the run's mark, so it
+/// neither kills it nor lets it go ([`Run::go_signalled_ending`]). The
+/// shell is `/bin/sh`, whose background `env -i /bin/sh` (its own
+/// environment empty; the variables it exports, `PWD`, go only to what it
+/// starts) outlives it, in a `read` of the held FIFO; it makes `$F.ready`
+/// (named in its arguments) before the shell makes the start file, so the
+/// run's first look sees it as it stays.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_run_that_leaves_a_process_it_cannot_read_fails_naming_it() {
-	let script = "trap 'exit 0' INT; env -i /bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \
-	              \"$F.pid\"; : > \"$F\"; wait";
-	let dir = tempfile::tempdir().expect("a directory for the start file");
-	let started = dir.path().join("started");
-	let run = Run::script("/bin/sh", "sh", script)
-		.env("F", &started)
-		.when_blocked();
-	let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-		run.go_signalled(&started, libc::SIGINT, false)
-	}));
-	let pid: libc::pid_t = fs::read_to_string(started.with_extension("pid"))
-		.expect("the command's pid")
-		.trim()
-		.parse()
-		.expect("a pid");
-	// SAFETY: the command this test started, with its pid read above.
-	unsafe { libc::kill(pid, libc::SIGKILL) };
-	let failure = match ended {
-		Ok(out) => panic!("the run returned while its process {pid} ran unread: {out:?}"),
-		Err(failure) => failure
-			.downcast_ref::<String>()
-			.cloned()
-			.or_else(|| failure.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-			.unwrap_or_default(),
-	};
+	let (out, ended) = cleanup_of(
+		"trap 'exit 0' INT; env -i /bin/sh -c ': > \"$1\"; read x' sh \"$F.ready\" <\"$H\" \
+		 >/dev/null 2>&1 & until [ -e \"$F.ready\" ]; do /bin/sleep 0.01; done; : > \"$F\"; wait",
+	);
+	let failure = ended
+		.expect_err(&format!("the cleanup ended clean while its `env -i` shell ran unread: {out:?}"));
+	assert!(failure.contains("read x"), "the cleanup's failure names no `read x` shell: {failure}");
+}
+
+/// A process below one the cleanup may not tell, with no mark of its own,
+/// is the run's to wait on too: the shell's background `env -i /bin/sh`
+/// starts another `env -i /bin/sh`, both with empty environments, both
+/// reading the held FIFO (the second through fd 3: a background command's
+/// standard input is `/dev/null` before its own redirections, so `<&0`
+/// would read that), and the cleanup's failure names the second, whose
+/// lineage reaches the run through the first ([`Run::go_signalled_ending`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_that_leaves_an_unmarked_grandchild_fails_naming_it() {
+	let (out, ended) = cleanup_of(
+		"trap 'exit 0' INT; env -i /bin/sh -c 'exec 3<&0; /usr/bin/env -i /bin/sh -c \"read y\" <&3 \
+		 3<&- & : > \"$1\"; wait' sh \"$F.ready\" <\"$H\" >/dev/null 2>&1 & until [ -e \"$F.ready\" \
+		 ]; do /bin/sleep 0.01; done; : > \"$F\"; wait",
+	);
+	let failure = ended.expect_err(&format!(
+		"the cleanup ended clean while its `env -i` shells ran unread: {out:?}"
+	));
 	assert!(
-		failure.contains(&pid.to_string()) && failure.contains("sleep 30"),
-		"the run's failure names no process {pid} (/bin/sleep 30): {failure}"
+		failure.contains("\"/bin/sh -c read y\""),
+		"the cleanup's failure names no `read y` shell below the first: {failure}"
 	);
 }
 
