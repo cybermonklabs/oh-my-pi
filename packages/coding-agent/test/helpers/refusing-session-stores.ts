@@ -147,6 +147,8 @@ export class RefusingSqlClient implements SqlSessionStorageClient {
 	refused = 0;
 	/** The session paths of every write statement asked for, refused or not, in order. */
 	readonly writes: string[] = [];
+	/** Woken by each write statement asked for (see {@link untilWrites}). */
+	readonly #writeWaiters = new Set<() => void>();
 	readonly #client: InstanceType<typeof SQL>;
 
 	constructor(client: InstanceType<typeof SQL>) {
@@ -185,9 +187,28 @@ export class RefusingSqlClient implements SqlSessionStorageClient {
 		const sessionPath = values?.find(value => typeof value === "string" && value.endsWith(".jsonl")) as
 			| string
 			| undefined;
-		if (sessionPath !== undefined && /^\s*(INSERT|UPDATE|DELETE)\b/i.test(query)) this.writes.push(sessionPath);
+		if (sessionPath !== undefined && /^\s*(INSERT|UPDATE|DELETE)\b/i.test(query)) {
+			this.writes.push(sessionPath);
+			for (const wake of this.#writeWaiters) wake();
+			this.#writeWaiters.clear();
+		}
 		if (this.#refuses(query, sessionPath)) throw this.#error();
 		return (await this.#client.unsafe(query, values)) as SqlSessionStorageResult;
+	}
+
+	/**
+	 * Resolves once `done()` holds, checked now and after each write statement asked for, refused or not:
+	 * a wait on the store's own statements, with no count or clock of its own. A send can wait off the
+	 * event loop before its first statement (the SQL store spools a full rewrite's body to a file first),
+	 * for as many turns as the machine's load makes it, so a count of turns is no bound on it. A statement
+	 * that never comes leaves this waiting, and the test's own timeout fails it.
+	 */
+	async untilWrites(done: () => boolean): Promise<void> {
+		while (!done()) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#writeWaiters.add(resolve);
+			await promise;
+		}
 	}
 
 	async transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> {
@@ -260,7 +281,9 @@ export function nextTurn(): Promise<void> {
 
 /**
  * Yield to the event loop until `done()` holds, at most `turns` times; a counted wait, never a timed
- * one. Throws naming `what` when it never holds.
+ * one. Throws naming `what` when it never holds. The count bounds work that runs within the event loop;
+ * work that waits off it (a file or a spool) takes as many turns as the machine's load makes it, so a
+ * wait for a SQL store's write is on the store's own statements ({@link RefusingSqlClient.untilWrites}).
  */
 export async function until(done: () => boolean, what: string, turns = 2000): Promise<void> {
 	for (let turn = 0; turn < turns; turn++) {
