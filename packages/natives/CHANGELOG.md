@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed omp on Linux making every file lock on the machine wait (about 10 ms each with many omp processes running, which stalled startup for minutes): the SQLite lock shim no longer reads `/proc/locks` when a connection takes its first lock on a file.
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed
