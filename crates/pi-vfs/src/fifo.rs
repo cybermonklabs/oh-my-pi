@@ -394,6 +394,10 @@ struct Slot<T> {
 	/// Test hook: the looks made.
 	#[cfg(test)]
 	looks:     usize,
+	/// Test hook: the thread that made the last look (Linux only).
+	#[cfg(test)]
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux records it"))]
+	looker:    Option<libc::c_long>,
 	/// Test hook: after its check, the helper waits until the drop is about
 	/// to join it.
 	#[cfg(test)]
@@ -461,6 +465,8 @@ impl<T> Default for Slot<T> {
 			looking:                false,
 			#[cfg(test)]
 			looks:                  0,
+			#[cfg(test)]
+			looker:                 None,
 			#[cfg(test)]
 			hold:                   false,
 			#[cfg(test)]
@@ -973,6 +979,10 @@ impl<T: Send + 'static> Shared<T> {
 			#[cfg(test)]
 			{
 				s.looks += 1;
+				#[cfg(target_os = "linux")]
+				{
+					s.looker = Some(crate::tests::thread_id());
+				}
 			}
 			s.looking = true;
 			(node, held)
@@ -1534,19 +1544,29 @@ impl<T> FifoOpen<T> {
 /// has ended or been left.
 ///
 /// On Linux it is opened and held on a thread of its own, whose descriptor
-/// table is its own and starts empty (`close_range` with
-/// `CLOSE_RANGE_UNSHARE`). A process another thread forks copies that
-/// thread's table, so it gets no copy of this end. A copy would outlive the
-/// drop in the child, until its `exec` or its exit: the FIFO's next reader
-/// would then open against it as against a writer and read end of file once
-/// it closed, and the next real writer would wait for a reader that has gone.
-/// The table starts empty, so the thread holds no copy of another descriptor
-/// of the process either. `/proc/self/fd/N` still reaches the pin there: it
-/// goes by the table of the process's first thread. Where that table cannot
-/// be had or serve (off Linux, a thread that cannot start, a kernel or filter
-/// without `close_range`'s unshare, a FIFO reached only through a directory's
-/// descriptor: `Node::peer_needs_no_descriptor`), the end is opened and
-/// held on the dropping thread, open to such a fork.
+/// table is not the process's: the threads of the [`RELEASER`], which share
+/// one table that the releaser made its own once, when it started
+/// (`close_range` with `CLOSE_RANGE_UNSHARE`), and that holds nothing else
+/// but such ends. A process another thread forks copies that thread's
+/// table, so it gets no copy of this end. A copy would outlive the drop in
+/// the child, until its `exec` or its exit: the FIFO's next reader would
+/// then open against it as against a writer and read end of file once it
+/// closed, and the next real writer would wait for a reader that has gone.
+/// `/proc/self/fd/N` still reaches the pin there: it goes by the table of
+/// the process's first thread. Where that table cannot be had or serve (off
+/// Linux, a thread that cannot start, a kernel or filter without
+/// `close_range`'s unshare, a FIFO reached only through a directory's
+/// descriptor: `Node::peer_needs_no_descriptor`), the end is opened and held
+/// on the dropping thread, open to such a fork.
+///
+/// The table is made once, not for each drop: `close_range`'s unshare takes
+/// a reference to each of the process's first 64 descriptors (the least the
+/// kernel copies, `NR_OPEN_DEFAULT`) and drops it again before it returns.
+/// A descriptor another thread closes meanwhile is released only then, so
+/// for that moment the file outlives its close: a FIFO end that another
+/// thread closed is still a reader or a writer of its FIFO. Made for each
+/// drop, that moment came on every drop; made once, it comes once, when the
+/// first drop starts the releaser.
 enum Peer {
 	/// Held on its own thread; dropping it closes it there and waits.
 	Private { release: Option<mpsc::Sender<()>>, thread: Option<thread::JoinHandle<()>> },
@@ -1554,31 +1574,28 @@ enum Peer {
 	Shared { _end: fs::File },
 }
 
-impl Peer {
-	/// Opens the drop's end of `node`; `None` as for [`Node::peer`].
-	fn open(node: &Arc<Node>) -> Option<Self> {
-		#[cfg(target_os = "linux")]
-		if node.peer_needs_no_descriptor()
-			&& let Ok(held) = Self::private(node)
-		{
-			return held;
-		}
-		node.peer().map(|end| Self::Shared { _end: end })
-	}
+/// What runs on a thread of the [`RELEASER`], and where the releaser sends
+/// that thread's handle, or why it could not start it.
+#[cfg(target_os = "linux")]
+type ReleaseJob = (Box<dyn FnOnce() + Send>, mpsc::Sender<io::Result<thread::JoinHandle<()>>>);
 
-	/// [`Peer::open`] on a thread with a private, empty descriptor table;
-	/// `Err` when that table cannot be had.
-	#[cfg(target_os = "linux")]
-	fn private(node: &Arc<Node>) -> Result<Option<Self>, ()> {
+/// The thread that starts the threads holding the drops' ends ([`Peer`]):
+/// its descriptor table is its own, made once when it starts, and the
+/// threads it starts share it. `None` when it could not start or could not
+/// have a table of its own. It starts with every signal blocked but those a
+/// fault raises ([`SignalsBlocked`]), as the threads it starts then do, so a
+/// signal sent to the process never goes to one of them.
+#[cfg(target_os = "linux")]
+static RELEASER: std::sync::LazyLock<Option<mpsc::Sender<ReleaseJob>>> =
+	std::sync::LazyLock::new(|| {
 		/// `CLOSE_RANGE_UNSHARE` (`<linux/close_range.h>`): the caller's
-		/// descriptor table is unshared before the range is closed, and the
-		/// kernel copies none of the range into the new table.
+		/// descriptor table is unshared before the range is closed.
 		const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
-		let (opened_tx, opened_rx) = mpsc::channel::<Option<bool>>();
-		let (release, released) = mpsc::channel::<()>();
-		let node = Arc::clone(node);
-		let thread = thread::Builder::new()
-			.name("fifo-release".to_owned())
+		let (jobs, queue) = mpsc::channel::<ReleaseJob>();
+		let (ready_tx, ready) = mpsc::channel::<bool>();
+		let _blocked = SignalsBlocked::new();
+		thread::Builder::new()
+			.name("fifo-releaser".to_owned())
 			.stack_size(64 << 10)
 			.spawn(move || {
 				// SAFETY: close_range takes scalars; it gives this thread a
@@ -1592,31 +1609,60 @@ impl Peer {
 						CLOSE_RANGE_UNSHARE,
 					)
 				} == 0;
+				let _ = ready_tx.send(own);
 				if !own {
-					let _ = opened_tx.send(None);
 					return;
 				}
-				let peer = node.peer();
-				if opened_tx.send(Some(peer.is_some())).is_ok() && peer.is_some() {
-					// Until the drop is done with it: the sender's drop ends
-					// the wait.
-					let _ = released.recv();
+				for (job, started) in queue {
+					let _ = started.send(
+						thread::Builder::new()
+							.name("fifo-release".to_owned())
+							.stack_size(64 << 10)
+							.spawn(job),
+					);
 				}
-				drop(peer);
 			})
-			.map_err(|_| ())?;
-		match opened_rx.recv() {
-			Ok(Some(true)) => {
-				Ok(Some(Self::Private { release: Some(release), thread: Some(thread) }))
-			},
-			Ok(Some(false)) => {
-				let _ = thread.join();
-				Ok(None)
-			},
-			Ok(None) | Err(_) => {
-				let _ = thread.join();
-				Err(())
-			},
+			.ok()?;
+		ready.recv().unwrap_or(false).then_some(jobs)
+	});
+
+impl Peer {
+	/// Opens the drop's end of `node`; `None` as for [`Node::peer`].
+	fn open(node: &Arc<Node>) -> Option<Self> {
+		#[cfg(target_os = "linux")]
+		if node.peer_needs_no_descriptor()
+			&& let Ok(held) = Self::private(node)
+		{
+			return held;
+		}
+		node.peer().map(|end| Self::Shared { _end: end })
+	}
+
+	/// [`Peer::open`] on a thread of the [`RELEASER`]; `Err` when the
+	/// releaser or its thread cannot be had.
+	#[cfg(target_os = "linux")]
+	fn private(node: &Arc<Node>) -> Result<Option<Self>, ()> {
+		let releaser = RELEASER.as_ref().ok_or(())?;
+		let (opened_tx, opened_rx) = mpsc::channel::<bool>();
+		let (release, released) = mpsc::channel::<()>();
+		let node = Arc::clone(node);
+		let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+			let peer = node.peer();
+			if opened_tx.send(peer.is_some()).is_ok() && peer.is_some() {
+				// Until the drop is done with it: the sender's drop ends the
+				// wait.
+				let _ = released.recv();
+			}
+			drop(peer);
+		});
+		let (started_tx, started) = mpsc::channel();
+		releaser.send((job, started_tx)).map_err(|_| ())?;
+		let thread = started.recv().map_err(|_| ())?.map_err(|_| ())?;
+		if opened_rx.recv() == Ok(true) {
+			Ok(Some(Self::Private { release: Some(release), thread: Some(thread) }))
+		} else {
+			let _ = thread.join();
+			Ok(None)
 		}
 	}
 }
@@ -2460,8 +2506,10 @@ mod tests {
 	}
 
 	/// The looks of every open are made by one thread for the process, not
-	/// a thread per open: four opens that have each been looked at leave
-	/// one thread named `fifo-watch`.
+	/// a thread per open: four opens that have each been looked at were each
+	/// looked at by the same thread, the one named `fifo-watch`. Each look
+	/// records the id of its thread; a listing of `/proc/self/task` would not
+	/// do, as it can skip a thread while other threads start and end.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn one_thread_looks_at_every_open() {
@@ -2477,13 +2525,18 @@ mod tests {
 				thread::sleep(Duration::from_millis(10));
 			}
 		}
-		let watchers = fs::read_dir("/proc/self/task")
-			.unwrap()
-			.filter_map(|task| fs::read_to_string(task.ok()?.path().join("comm")).ok())
-			.filter(|comm| comm.trim_end() == "fifo-watch")
-			.count();
+		let lookers: Vec<_> = opens
+			.iter()
+			.map(|open| open.shared.slot.lock().looker)
+			.collect();
 		drop(opens);
-		assert_eq!(watchers, 1, "threads named fifo-watch while four opens are looked at");
+		let looker = lookers[0].expect("a look recorded no thread");
+		assert!(
+			lookers.iter().all(|other| *other == Some(looker)),
+			"the four opens were looked at by threads {lookers:?}"
+		);
+		let name = fs::read_to_string(format!("/proc/self/task/{looker}/comm")).unwrap();
+		assert_eq!(name.trim_end(), "fifo-watch", "the thread that looked at the opens");
 	}
 
 	/// Lets a helper the `stay` hook holds go when dropped, so a test that
