@@ -429,15 +429,21 @@ fn the_typed_ahead_wait_does_not_count_while_the_kernel_would_retype() {
 }
 
 /// The shell may turn canonical mode on between the typed-ahead wait's
-/// reading of the modes and its count ([`pty_support::keys_unread`]): the
-/// count is then not used, as one taken while the kernel would retype is
-/// not. `keys_unread_around` changes the modes there, where the shell
-/// would. On macOS that count has retyped the keys by then, which no reader
-/// can stop; the wait asks only the one count there, so the window is as
-/// short as it can be.
+/// reading of the modes and its count ([`pty_support::keys_unread`]), and a
+/// BSD kernel (macOS) then sets `PENDIN`: the wait reads the modes again
+/// before it counts, and asks no count once they changed, as a count would
+/// retype and echo the keys. `keys_unread_around` changes the modes there,
+/// where the shell would, and records whether the count was asked; the
+/// terminal must echo nothing. A change during the count itself makes the
+/// count `None` too. Linux retypes nothing, so the record of the count is
+/// what fails there.
 #[test]
-fn the_typed_ahead_wait_drops_a_count_the_modes_changed_under() {
-	use std::{io::Write as _, os::fd::AsRawFd};
+fn the_typed_ahead_wait_asks_no_count_once_the_modes_changed() {
+	use std::{
+		cell::Cell,
+		io::{Read as _, Write as _},
+		os::fd::AsRawFd,
+	};
 
 	let (master, slave) = pty_support::open_pty(24, 80).expect("a pty");
 	let mut master = std::fs::File::from(master);
@@ -463,13 +469,46 @@ fn the_typed_ahead_wait_drops_a_count_the_modes_changed_under() {
 		assert!(landed.elapsed() < TIMEOUT, "the keys never reached the terminal");
 		std::thread::sleep(std::time::Duration::from_millis(5));
 	}
+	// The shell's modes between the lines of an unfinished command, with the
+	// `PENDIN` a BSD kernel sets as `ICANON` comes back on.
 	let mut canonical = t;
-	canonical.c_lflag |= libc::ICANON | libc::ECHO;
-	let got = pty_support::keys_unread_around(&tty, || set(&tty, &canonical)).expect("the count");
+	canonical.c_lflag |= libc::ICANON | libc::ECHO | libc::PENDIN;
+	let asked = Cell::new(false);
+	let counting = |tty: &std::fs::File| {
+		asked.set(true);
+		pty_support::fionread(tty)
+	};
+	let got =
+		pty_support::keys_unread_around(&tty, || set(&tty, &canonical), counting).expect("the count");
+	assert_eq!((got, asked.get()), (None, false), "the count was asked once the modes had changed");
+	let echoed = {
+		let mut p = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+		// SAFETY: one valid pollfd, a bounded wait.
+		assert!(unsafe { libc::poll(&raw mut p, 1, 200) } >= 0);
+		let mut buf = [0u8; 64];
+		if p.revents & libc::POLLIN == 0 {
+			Vec::new()
+		} else {
+			let n = master.read(&mut buf).unwrap_or(0);
+			buf[..n].to_vec()
+		}
+	};
+	assert!(echoed.is_empty(), "the terminal echoed the keys typed ahead: {echoed:?}");
+	// Modes changed while the count is taken: it is not used.
+	set(&tty, &t);
+	let changing = |tty: &std::fs::File| {
+		let n = pty_support::fionread(tty);
+		set(tty, &canonical);
+		n
+	};
+	let got = pty_support::keys_unread_around(&tty, || {}, changing).expect("the count");
 	assert_eq!(got, None, "a count across a change of the modes was used");
 	// The modes held still: the count is used.
 	set(&tty, &t);
-	assert_eq!(pty_support::keys_unread_around(&tty, || {}).expect("the count"), Some(3));
+	assert_eq!(
+		pty_support::keys_unread_around(&tty, || {}, pty_support::fionread).expect("the count"),
+		Some(3)
+	);
 }
 
 /// The same keys a key at a time, 60 ms apart ([`Pty::type_keys`]): the

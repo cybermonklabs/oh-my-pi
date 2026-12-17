@@ -1482,11 +1482,12 @@ pub fn differential(
 /// `PENDIN` and retypes nothing.
 ///
 /// The shell may change the modes between the reading of them and the
-/// count, which no reader can stop: the modes are read again after the
-/// count, and a count whose modes changed meanwhile is `None` too. That
-/// keeps a count taken across the change from being used; it cannot take
-/// back an echo the count caused, so the window is kept to the one
-/// `FIONREAD`: macOS asks no poll first.
+/// count. The modes are read again right before the count, and a change
+/// there (`PENDIN` set, as the shell's `ICANON` makes a BSD kernel do) is
+/// `None` with no count asked, so the count does not retype the keys; the
+/// modes are read once more after the count, and a count they changed
+/// under is `None` too. A change in the instant between the second reading
+/// and the count no reader can see.
 ///
 /// On Linux a write to the pty's other side reaches the terminal's input
 /// queue through a kernel worker, later: `FIONREAD` counts only what
@@ -1501,17 +1502,38 @@ pub fn differential(
 ///
 /// When the terminal's modes or its count cannot be read.
 pub fn keys_unread(tty: &fs::File) -> io::Result<Option<usize>> {
-	keys_unread_around(tty, || {})
+	keys_unread_around(tty, || {}, fionread)
 }
 
-/// [`keys_unread`], running `between` after the first reading of the modes
-/// and before the count: a test's stand-in for the shell changing them
-/// there.
+/// The bytes typed on terminal `tty` that no reader has taken yet
+/// (`FIONREAD`), which on a BSD kernel retypes them while `PENDIN` is set.
+///
+/// # Errors
+///
+/// When the count cannot be read.
+pub fn fionread(tty: &fs::File) -> io::Result<usize> {
+	let mut n: libc::c_int = 0;
+	// The ioctl request's integer type differs between platforms.
+	let request = libc::FIONREAD as _;
+	// SAFETY: FIONREAD stores an int through the pointer.
+	if unsafe { libc::ioctl(tty.as_raw_fd(), request, &raw mut n) } == -1 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// [`keys_unread`], running `between` after the first reading of the modes,
+/// a test's stand-in for the shell changing them there, and taking the
+/// count with `count` ([`fionread`]).
 ///
 /// # Errors
 ///
 /// As [`keys_unread`].
-pub fn keys_unread_around(tty: &fs::File, between: impl FnOnce()) -> io::Result<Option<usize>> {
+pub fn keys_unread_around(
+	tty: &fs::File,
+	between: impl FnOnce(),
+	count: impl FnOnce(&fs::File) -> io::Result<usize>,
+) -> io::Result<Option<usize>> {
 	let lflag = || -> io::Result<libc::tcflag_t> {
 		let mut modes = std::mem::MaybeUninit::<libc::termios>::zeroed();
 		// SAFETY: tcgetattr writes one termios through the valid pointer.
@@ -1534,17 +1556,14 @@ pub fn keys_unread_around(tty: &fs::File, between: impl FnOnce()) -> io::Result<
 			return Err(io::Error::last_os_error());
 		}
 	}
-	let mut n: libc::c_int = 0;
-	// The ioctl request's integer type differs between platforms.
-	let fionread = libc::FIONREAD as _;
-	// SAFETY: FIONREAD stores an int through the pointer.
-	if unsafe { libc::ioctl(tty.as_raw_fd(), fionread, &raw mut n) } == -1 {
-		return Err(io::Error::last_os_error());
-	}
 	if lflag()? != before {
 		return Ok(None);
 	}
-	Ok(Some(usize::try_from(n).unwrap_or(0)))
+	let n = count(tty)?;
+	if lflag()? != before {
+		return Ok(None);
+	}
+	Ok(Some(n))
 }
 
 /// The terminal side of a fresh pty, for tests that need a bare one.
