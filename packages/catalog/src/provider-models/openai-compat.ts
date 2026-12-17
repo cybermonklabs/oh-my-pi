@@ -2150,11 +2150,9 @@ function applyXAIOAuthCuration(
 
 	const template = redirected ? undefined : filtered[0];
 	if (template) {
-		// A template lends its transport fields, never what its own endpoint said of it.
-		const { endpointDescription: _description, ...shared } = template;
 		for (const curated of curatedModels) {
 			if (!byId.has(curated.id)) {
-				const base: ModelSpec<"openai-responses"> = { ...shared, id: curated.id, name: curated.id };
+				const base: ModelSpec<"openai-responses"> = { ...template, id: curated.id, name: curated.id };
 				byId.set(curated.id, mergeCuratedIntoModel(base, curated));
 			}
 		}
