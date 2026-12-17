@@ -528,6 +528,11 @@ export const cfgGrepMaxColumns = register({
 	id: "grep.maxColumns",
 	type: "number",
 	default: 512,
+	// A negative or fractional value would floor to 0 and turn the cut off without saying so.
+	validate: raw => {
+		if (raw === undefined || raw === null || (typeof raw === "number" && Number.isInteger(raw) && raw >= 0)) return;
+		throw new Error(`grep.maxColumns must be a non-negative integer, got ${Bun.inspect(raw)}`);
+	},
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",

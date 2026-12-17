@@ -413,6 +413,26 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		expect(await fs.readFile(filePath, "utf8")).toBe("EDITED 1\nneedle\n");
 	});
 
+	// A context line native grep did not cut can still end in `...` and come close to the fetch
+	// width; it is judged against the tagged snapshot, so it stays editable.
+	for (const [label, dotted, overrides] of [
+		["510 bytes, at the default width", `note: ${"x".repeat(501)}...`, {}],
+		["512 bytes, at the default width", `note: ${"x".repeat(503)}...`, {}],
+		["3 bytes, at grep.maxColumns 4", "...", { "grep.maxColumns": 4 }],
+	] as const) {
+		it(`treats a whole context line ending in \`...\` as seen: ${label}`, async () => {
+			const { grepText, filePath } = await grepThenEdit(
+				`grep-dotted-${Buffer.byteLength(dotted)}.txt`,
+				[dotted, "needle"],
+				"^needle$",
+				{ "grep.contextBefore": 1, "grep.contextAfter": 0, ...overrides },
+				[1],
+			);
+			expect(grepText).toContain(dotted);
+			expect(await fs.readFile(filePath, "utf8")).toBe("EDITED 1\nneedle\n");
+		});
+	}
+
 	it("does not treat a context line over 512 bytes as seen at grep.maxColumns 0", async () => {
 		const line = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
 		const original = `${line}\nneedle\n`;

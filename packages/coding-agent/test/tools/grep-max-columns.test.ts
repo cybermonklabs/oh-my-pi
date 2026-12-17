@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,8 +7,11 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { GrepTool, wideningRunEnd } from "../../src/tools/grep";
+import { cfgGrepMaxColumns } from "../../src/tools/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import * as piNatives from "@oh-my-pi/pi-natives";
+import * as streamingOutput from "@oh-my-pi/pi-tui/tools/streaming-output";
 
 /** A ustar archive holding one regular file. */
 function tarWithOneMember(name: string, content: string): Buffer {
@@ -319,7 +322,83 @@ describe("grep.maxColumns", () => {
 			expect(lineContent(textOf(result), 1)).toContain('"id":"needle"');
 			expect(formatOutputNotice(result.details?.meta)).toContain("Some lines truncated to 6144 bytes");
 		});
+
+		// A threshold below zero leaves no room at all; the byte cap gets a budget of 0, not less.
+		it("never hands the byte cap a negative budget under a negative threshold", async () => {
+			await Bun.write(path.join(cwd, "records.jsonl"), `${record("needle")}\n`);
+			const truncateHead = vi.spyOn(streamingOutput, "truncateHead");
+			try {
+				await grepWithSpill(-1, {}, { pattern: '"id":"needle"', path: "records.jsonl" });
+				expect(truncateHead).toHaveBeenCalled();
+				for (const [, options] of truncateHead.mock.calls) expect(options?.maxBytes ?? 0).toBeGreaterThanOrEqual(0);
+			} finally {
+				truncateHead.mockRestore();
+			}
+		});
 	});
+
+	// A file that changes between the first fetch and the full-width one keeps the first fetch's cut
+	// rows; a timeout of the second fetch fails the grep as a timeout of the first does.
+	describe("when the full-width fetch fails", () => {
+		const realGrep = piNatives.grep;
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		/** Runs `onWiden` in place of the full-width fetch of `file` (the one call with an `offset`). */
+		function failWidening(file: string, onWiden: () => Promise<never> | never): void {
+			vi.spyOn(piNatives, "grep").mockImplementation((options, ...rest) =>
+				options.offset !== undefined && options.path === path.join(cwd, file)
+					? Promise.resolve().then(onWiden)
+					: realGrep(options, ...rest),
+			);
+		}
+
+		it("at 0, keeps the cut rows of a file deleted before its full-width fetch and widens the rest", async () => {
+			await Bun.write(path.join(cwd, "gone.jsonl"), `${record("needle-gone")}\n`);
+			await Bun.write(path.join(cwd, "kept.jsonl"), `${record("needle-kept")}\n`);
+			failWidening("gone.jsonl", async () => {
+				await fs.rm(path.join(cwd, "gone.jsonl"));
+				return realGrep({ pattern: "x", path: path.join(cwd, "gone.jsonl") }) as Promise<never>;
+			});
+
+			const result = await newTool({ "grep.maxColumns": 0 }).execute("deleted", {
+				pattern: '"id":"needle-',
+				path: ".",
+			});
+
+			const text = textOf(result);
+			expect(text).toContain(record("needle-kept"));
+			expect(text).not.toContain(record("needle-gone"));
+			expect(text).toContain('{"id":"needle-gone"');
+			expect(formatOutputNotice(result.details?.meta)).toContain("Some lines truncated to ");
+		});
+
+		it("at 0, reports a timeout of the full-width fetch as grep's timeout", async () => {
+			await Bun.write(path.join(cwd, "records.jsonl"), `${record("needle")}\n`);
+			failWidening("records.jsonl", () => {
+				throw new Error("Aborted: Timeout");
+			});
+
+			await expect(
+				newTool({ "grep.maxColumns": 0 }).execute("timeout", { pattern: '"id":"needle"', path: "records.jsonl" }),
+			).rejects.toThrow("Grep timed out after 30s");
+		});
+	});
+
+	// Below zero or a fraction would turn the cut off silently once floored to 0; such a value is refused.
+	for (const value of [-1, 0.5, 10.5]) {
+		it(`refuses grep.maxColumns ${value}`, () => {
+			expect(() => Settings.isolated({ "grep.maxColumns": value })).toThrow(
+				"grep.maxColumns must be a non-negative integer",
+			);
+		});
+	}
+	for (const value of [0, 512, 2 ** 32 + 1]) {
+		it(`accepts grep.maxColumns ${value}`, () => {
+			expect(cfgGrepMaxColumns.get(Settings.isolated({ "grep.maxColumns": value }))).toBe(value);
+		});
+	}
 
 	it("at 0, keeps a long match row its long neighbours would otherwise push out", async () => {
 		const big = (id: string): string => `{"id":"${id}","text":"${"x".repeat(30_000)}"}`;

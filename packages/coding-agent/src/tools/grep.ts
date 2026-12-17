@@ -477,6 +477,14 @@ export function wideningRunEnd(
 	return end;
 }
 
+/** grep's error for a native search that ran out of time, or `undefined` for any other failure. */
+function searchTimeoutError(err: unknown): ToolError | undefined {
+	if (!(err instanceof Error) || !err.message.includes("Aborted: Timeout")) return undefined;
+	return new ToolError(
+		`Grep timed out after ${SEARCH_GREP_TIMEOUT_MS / 1000}s; narrow paths or pattern, or scope with \`glob\` first`,
+	);
+}
+
 /** Names of the files a per-file cap trimmed: the first few, then a count. */
 function formatCappedFiles(paths: readonly string[]): string {
 	const shown = paths.slice(0, 5).join(", ");
@@ -752,7 +760,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// applies (`spillLargeResultToArtifact` reads it from the same context), so the spill never
 				// cuts a result whose rows grep has already recorded as seen.
 				const resultBytes = toolContext?.sessionManager
-					? Math.min(DEFAULT_MAX_BYTES, Math.floor(resolveArtifactSpillThreshold(toolContext.settings)))
+					? Math.max(
+							0,
+							Math.min(DEFAULT_MAX_BYTES, Math.floor(resolveArtifactSpillThreshold(toolContext.settings))),
+						)
 					: DEFAULT_MAX_BYTES;
 				// Bytes of each reported match line kept before it is cut. No line can be longer than the
 				// room the result leaves for one, so 0 (no cut) and any larger value cut there: such a
@@ -960,11 +971,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (err instanceof Error && /^regex(?: parse)? error/i.test(err.message)) {
 						throw new ToolError(err.message.replace(/^regex(?: parse)? error:?\s*/i, "Invalid regex: "));
 					}
-					if (err instanceof Error && err.message.includes("Aborted: Timeout")) {
-						throw new ToolError(
-							`Grep timed out after ${SEARCH_GREP_TIMEOUT_MS / 1000}s; narrow paths or pattern, or scope with \`glob\` first`,
-						);
-					}
+					const timeout = searchTimeoutError(err);
+					if (timeout) throw timeout;
 					throw err;
 				}
 				// Each match's place among its file's native matches, and whether the first fetch cut it,
@@ -1221,27 +1229,36 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							const end = known ? wideningRunEnd(ordinals as number[], cuts, start, roomRows) : cut.length;
 							const offset = known ? ordinals[start]! : 0;
 							const maxCount = known ? ordinals[end - 1]! - offset + 1 : nativeMaxCountPerFile;
-							const wide = await grep(
-								{
-									pattern: normalizedPattern,
-									path: nativePath,
-									ignoreCase,
-									multiline: effectiveMultiline,
-									hidden: true,
-									gitignore: useGitignore,
-									offset,
-									maxCount,
-									contextBefore: 0,
-									contextAfter: 0,
-									maxColumns,
-									mode: effectiveOutputMode,
-									signal,
-									timeoutMs: SEARCH_GREP_TIMEOUT_MS,
-									filesystem,
-								},
-								undefined,
-								ovnfs,
-							);
+							let wide: GrepResult;
+							try {
+								wide = await grep(
+									{
+										pattern: normalizedPattern,
+										path: nativePath,
+										ignoreCase,
+										multiline: effectiveMultiline,
+										hidden: true,
+										gitignore: useGitignore,
+										offset,
+										maxCount,
+										contextBefore: 0,
+										contextAfter: 0,
+										maxColumns,
+										mode: effectiveOutputMode,
+										signal,
+										timeoutMs: SEARCH_GREP_TIMEOUT_MS,
+										filesystem,
+									},
+									undefined,
+									ovnfs,
+								);
+							} catch (err) {
+								const timeout = searchTimeoutError(err);
+								if (timeout) throw timeout;
+								if (signal?.aborted || (err instanceof Error && err.message.startsWith("Aborted"))) throw err;
+								// A file deleted or made unreadable since the first fetch keeps that fetch's cut rows.
+								continue widen;
+							}
 							const wideByLine = new Map(wide.matches.map(match => [match.lineNumber, match]));
 							for (const match of cut.slice(start, end)) {
 								const full = wideByLine.get(match.lineNumber);
@@ -1304,6 +1321,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const fileMatches = matchesByFile.get(relativePath) ?? [];
 					const hashContext = hashContexts.get(relativePath);
 					const useHashLines = hashContext !== undefined;
+					// The tagged snapshot's lines: a context line native grep cut ends in `...`, but so can a
+					// whole one, so a context line ending in `...` counts as whole only when it is its
+					// snapshot line (trailing whitespace trimmed, as native grep prints it). Without a
+					// snapshot nothing is recorded as seen, so nothing needs judging.
+					const snapshotLines = hashContext
+						? getEditStore(this.session).byHashText(hashContext.path, hashContext.tag)?.split("\n")
+						: undefined;
 					const lineNumberWidth = fileMatches.reduce((width, match) => {
 						let nextWidth = Math.max(width, String(match.lineNumber).length);
 						for (const ctx of match.contextBefore ?? []) {
@@ -1325,8 +1349,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							}
 							modelOut.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines }));
 							rowLines.push(lineNumber);
-							if (!isMatch && line.endsWith("...") && Buffer.byteLength(line) >= fetchColumns - 6) {
-								(cutLines ??= new Set()).add(lineNumber);
+							if (!isMatch && line.endsWith("...")) {
+								const source = snapshotLines?.[lineNumber - 1];
+								const printed = lineNumber === 1 ? line.replace(/^\uFEFF/, "") : line;
+								if (source === undefined || source.trimEnd() !== printed)
+									(cutLines ??= new Set()).add(lineNumber);
 							}
 							displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
 							lastEmittedLine = lineNumber;
@@ -1390,7 +1417,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const reserved = Buffer.byteLength(suffix);
 					truncation = truncateHead(rawOutput, {
 						maxLines: Number.MAX_SAFE_INTEGER,
-						maxBytes: resultBytes - reserved,
+						maxBytes: Math.max(0, resultBytes - reserved),
 					});
 					const keptPhysical = truncation.truncated ? (truncation.outputLines ?? 0) : physicalLines;
 					const shownCapped = isMultiScope
