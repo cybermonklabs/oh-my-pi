@@ -1042,6 +1042,33 @@ describe("persisted subagent revival", () => {
 		expect(create).not.toHaveBeenCalled();
 	});
 
+	it("names a gone per-call identity with a trailing space byte for byte, as 9ae88b95 does", async () => {
+		// A stored identity is not configured text: where nothing is hidden it prints as stored, untrimmed.
+		const identity = "openrouter/fixture-lab/fixture-percall-space ";
+		const create = vi.spyOn(sdkModule, "createAgentSession");
+		const cwd = makeTempDir("@pi-revive-per-call-space-");
+		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
+			perCallModel: true,
+			resolvedModel: identity,
+			perCallModelIdentity: identity,
+			perCallThinkingLevel: null,
+		});
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd, undefined, {
+			settings: Settings.isolated({ modelRoles: { review: identity } }),
+			modelRegistry: stubRegistry([]),
+		})(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+
+		const failure = await reviver(ref).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(failure).toBeInstanceOf(PerCallModelError);
+		expect((failure as Error).message).toContain(`its per-call model ${identity} is no longer available`);
+		expect(create).not.toHaveBeenCalled();
+	});
+
 	// A real registry: the refusal names the chat model the registry resolves the identity to, else the model of any
 	// other kind whose own identity it is exactly, else the gone-identity rule; either way the longest held id the
 	// identity starts with, up to a `:` or `@`, is the model it names.

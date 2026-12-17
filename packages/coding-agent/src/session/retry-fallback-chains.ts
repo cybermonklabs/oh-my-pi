@@ -12,8 +12,9 @@ import {
 	type FallbackChainSource,
 	formatModelString,
 	formatModelStringWithRouting,
-	type HeldModelRegistry,
+	type PrintedSelector,
 	printableModelSelector,
+	SHIPPED_CATALOG,
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
@@ -860,35 +861,41 @@ export function quotableChainKey(key: string, requested: readonly string[]): str
 
 /**
  * What a not-found message may print of `provenance` for a refused match on `model`, given the patterns the session
- * was given (`requested`, which the message prints already) and the models `registry` holds: an entry by its
- * spelling when it is printable as written, else by its position with the printable part of what it named; its
- * chain's key only when that is printable; a role only when its name is, and its model only when that is. A wildcard
- * entry is spelled only when its printable expansion starts with the wildcard's prefix.
+ * was given (`requested`, which the message prints already). A model id prints only from the bundled catalog
+ * ({@link SHIPPED_CATALOG}): an id the registry holds from models.yml, runtime registration or discovery is configured
+ * text, which 9ae88b95 never put in this message. An entry prints by its spelling when that is printable as written,
+ * else by its position with the printable part of what it named; its chain's key only when that is printable; a role
+ * only when its name is, and its model only when that is. A wildcard entry is spelled only when its printable
+ * expansion starts with the wildcard's prefix. Where no id may print, the entry or role is named without a model: the
+ * note names the matched model's provider.
  */
 export function quotableFallbackChainSource(
 	provenance: FallbackChainProvenance,
 	model: Model,
 	requested: readonly string[],
-	registry: HeldModelRegistry,
 ): FallbackChainSource {
+	const printable = (selector: string): PrintedSelector | undefined => {
+		const printed = printableModelSelector(selector, model, SHIPPED_CATALOG);
+		return printed?.idHidden === "id" ? undefined : printed;
+	};
 	if (provenance.kind === "role") {
 		return {
 			kind: "role",
 			role: quotableChainKey(provenance.role, requested),
-			model: printableModelSelector(provenance.selector, model, registry),
+			model: printable(provenance.selector),
 		};
 	}
 	const key = quotableChainKey(provenance.key, requested);
 	const entry = provenance.entry.trim();
 	if (!isRetryFallbackWildcardKey(entry)) {
-		const named = printableModelSelector(entry, model, registry);
+		const named = printable(entry);
 		// An entry printable exactly as written needs no second form. One with a route, a hidden suffix or a thinking
 		// level, which the printed catalog id leaves out, is named by its position.
 		return named && !named.routeHidden && named.idHidden === undefined && named.selector === entry
 			? { kind: "entry", key, position: provenance.position, spelling: named.selector, named: undefined }
 			: { kind: "entry", key, position: provenance.position, spelling: undefined, named };
 	}
-	const expansion = printableModelSelector(provenance.expanded, model, registry);
+	const expansion = printable(provenance.expanded);
 	const spelled = expansion !== undefined && expansion.selector.startsWith(entry.slice(0, -1));
 	return {
 		kind: "entry",

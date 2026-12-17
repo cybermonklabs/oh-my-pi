@@ -462,3 +462,76 @@ it("names a role's model with a thinking level by its catalog id alone", async (
 	expect(result.error).toContain(`(model role "default" ("${flat}") matched `);
 	expect(result.error).not.toContain(":high");
 }, 30_000);
+
+// The release owner's probe: models.yml registers a literal OpenRouter model id with a credential URL inside it, and
+// the registry holds it with no working credentials. Holding an id does not make it safe to print: only the bundled
+// catalog's ids print in the refused-swap note, so the note names the provider and the chain position instead.
+const LITERAL_CANARY = "LITERALCANARY";
+const LITERAL_ID = `openai/gpt-planted-literal:https://u:${LITERAL_CANARY}@literalhost.example/v1`;
+const LITERAL_MODELS_YML = [
+	"providers:",
+	"  openrouter:",
+	"    api: openai-completions",
+	"    baseUrl: https://openrouter.ai/api/v1",
+	"    auth: oauth",
+	"    models:",
+	`      - id: "${LITERAL_ID}"`,
+	"        name: Literal",
+	"        contextWindow: 128000",
+	"        maxTokens: 4096",
+].join("\n");
+
+function runLiteral(spawn: Pick<SpawnInputs, "modelOverride" | "settings">) {
+	return withoutAmbientCredentials(() =>
+		runWithStartHook(undefined, { ...spawn, openaiKey: true, modelsYml: LITERAL_MODELS_YML }),
+	);
+}
+
+/** The note after `not found`: what this branch added to the message. */
+function refusedSwapNoteOf(error: string | undefined): string {
+	const start = error?.indexOf(" not found (") ?? -1;
+	if (start === -1) throw new Error(`Expected a refused-swap note in: ${error}`);
+	return error!.slice(start);
+}
+
+it("names a refused literal models.yml id in a chain entry by provider and position, without the id", async () => {
+	const { result } = await runLiteral({
+		modelOverride: [UNRESOLVED],
+		settings: { "retry.fallbackChains": { [UNRESOLVED]: [LITERAL_ID] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(
+		`(fallback chain entry 1 of "${UNRESOLVED}" matched openrouter (model id not shown), but openrouter has no credentials`,
+	);
+	expect(result.error).not.toContain(LITERAL_CANARY);
+	expect(result.error).not.toContain("literalhost.example");
+}, 30_000);
+
+it("names a refused literal models.yml id as a role's model by provider, without the id", async () => {
+	const { result } = await runLiteral({
+		modelOverride: [UNRESOLVED],
+		settings: {
+			modelRoles: { default: LITERAL_ID },
+			"retry.fallbackChains": { default: ["openai/gpt-planted-unserved-7"] },
+		},
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain('(model role "default" matched openrouter (model id not shown), but openrouter');
+	expect(result.error).not.toContain(LITERAL_CANARY);
+	expect(result.error).not.toContain("literalhost.example");
+}, 30_000);
+
+it("names a refused literal models.yml id as a wildcard expansion by provider, without the id", async () => {
+	// A wildcard expands the requested id, so the request (which the message echoes, as 9ae88b95 does) holds the
+	// canary; the note may hold it only as that echoed text, the chain key, and never as the expansion or the model.
+	const requested = `anthropic/${LITERAL_ID.slice("openai/".length)}`;
+	const { result } = await runLiteral({
+		modelOverride: [requested],
+		settings: { "retry.fallbackChains": { [requested]: ["openai/*"] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	const note = refusedSwapNoteOf(result.error);
+	expect(note).toContain(`(fallback chain entry 1 of "${requested}" matched openrouter (model id not shown), but`);
+	expect(note.slice(note.indexOf(" matched "))).not.toContain(LITERAL_CANARY);
+	expect(note).not.toContain(`(openai/gpt-planted-literal`);
+}, 30_000);

@@ -34,7 +34,12 @@ import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-cata
 import { modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { type GeneratedProvider, getBundledModels, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import {
+	type GeneratedProvider,
+	getBundledModels,
+	getBundledProviders,
+	modelsAreEqual,
+} from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { fuzzyMatch } from "@oh-my-pi/pi-tui";
@@ -843,8 +848,23 @@ const OPENROUTER_VARIANTS: Readonly<Record<string, true>> = {
 	floor: true,
 };
 
-/** The models a message checks a model's id against: the registry's, by exact `provider/id`. */
+/** The models a message checks a model's id against, by exact `provider/id`: a registry's, or {@link SHIPPED_CATALOG}. */
 export type HeldModelRegistry = Pick<ModelRegistry, "getAll">;
+
+let shippedModels: Model<Api>[] | undefined;
+
+/**
+ * The bundled catalog that ships with omp, every provider and kind: the only ids a diagnostic this branch added (the
+ * refused-swap note and its fallback-chain parts) may print. A registry also holds ids a person configured or a
+ * provider listed (models.yml, runtime registration, discovery), and such an id can hold a credential, so holding an
+ * id does not make it safe to print there. Message sites that 9ae88b95 already printed keep the registry.
+ */
+export const SHIPPED_CATALOG: HeldModelRegistry = {
+	getAll: () => {
+		shippedModels ??= getBundledProviders().flatMap(provider => getBundledModels(provider));
+		return shippedModels;
+	},
+};
 
 /**
  * A selector as a message prints it ({@link printableModelSelector}): a `provider/id` with a thinking level, never a
@@ -884,9 +904,10 @@ function longestKnownPrefix(id: string, known: (candidate: string) => string | u
 		if (mark === "@") return { id: base, routeHidden: true };
 		const rest = id.slice(end + 1);
 		const at = rest.indexOf("@");
-		const variant = (at === -1 ? rest : rest.slice(0, at)).toLowerCase();
-		return OPENROUTER_VARIANTS[variant] === true
-			? { id: `${base}:${variant}`, routeHidden: at !== -1 }
+		const word = at === -1 ? rest : rest.slice(0, at);
+		// The word prints as stored; only the check is without regard to case.
+		return OPENROUTER_VARIANTS[word.toLowerCase()] === true
+			? { id: `${base}:${word}`, routeHidden: at !== -1 }
 			: { id: base, routeHidden: at !== -1, idHidden: "suffix" };
 	}
 	return undefined;
@@ -913,8 +934,9 @@ function knownIds(ids: Iterable<string>): (candidate: string) => string | undefi
 }
 
 /**
- * What a message may print of `model`'s own id. A name that leaves nothing out (no hidden id, suffix or route) is the
- * id exactly as the model holds it; a catalog spelling prints only where the id is cut ({@link cutModelId}).
+ * What a message may print of `model`'s own id, checked against `registry`'s ids. A name that leaves nothing out (no
+ * hidden id, suffix or route) is the id exactly as the model holds it; a catalog spelling prints only where the id is
+ * cut ({@link cutModelId}).
  */
 function printableModelId(
 	model: Model<Api>,
@@ -925,24 +947,31 @@ function printableModelId(
 		.getAll("all")
 		.filter(candidate => candidate.provider === model.provider)
 		.map(candidate => candidate.id);
-	const printed = cutModelId(model, knownIds(held));
+	// A Bedrock inference-profile ARN is no catalog id: it prints only where the registry, not the shipped catalog,
+	// decides, as 9ae88b95's message sites printed it.
+	const printed = cutModelId(model, knownIds(held), registry !== SHIPPED_CATALOG);
 	return printed.idHidden === undefined && printed.routeHidden !== true ? { id: model.id } : printed;
 }
 
 /**
- * Where {@link printableModelId} cuts `model`'s id: nowhere where the registry holds the id (`known`, {@link knownIds})
- * or where it is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such a model from;
- * otherwise after the longest held id it starts with up to a `:` or `@` ({@link longestKnownPrefix}, the rule a gone
- * identity follows too), and for an OpenRouter requested-id clone whose id holds no such id (a date stripped from it)
- * after the held model it was cloned from, with its suffix kept only where that is one of {@link OPENROUTER_VARIANTS}
- * and an `@` part left out as a route. Any other id is not printed.
+ * Where {@link printableModelId} cuts `model`'s id: nowhere where the ids hold it (`known`, {@link knownIds}) or, with
+ * `trustInferenceProfiles`, where it is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such
+ * a model from; otherwise after the longest held id it starts with up to a `:` or `@` ({@link longestKnownPrefix}, the
+ * rule a gone identity follows too), and for an OpenRouter requested-id clone whose id holds no such id (a date
+ * stripped from it) after the held model it was cloned from, with its suffix kept only where that is one of
+ * {@link OPENROUTER_VARIANTS} and an `@` part left out as a route. Any other id is not printed.
  */
 function cutModelId(
 	model: Model<Api>,
 	known: (candidate: string) => string | undefined,
+	trustInferenceProfiles: boolean,
 ): { id: string | undefined; routeHidden?: boolean; idHidden?: "suffix" | "id" } {
 	if (known(model.id) !== undefined) return { id: model.id };
-	if (model.provider.toLowerCase() === AMAZON_BEDROCK_PROVIDER && BEDROCK_INFERENCE_PROFILE_ARN.test(model.id)) {
+	if (
+		trustInferenceProfiles &&
+		model.provider.toLowerCase() === AMAZON_BEDROCK_PROVIDER &&
+		BEDROCK_INFERENCE_PROFILE_ARN.test(model.id)
+	) {
 		return { id: model.id };
 	}
 	const prefixed = longestKnownPrefix(model.id, known);
@@ -1006,54 +1035,30 @@ function cutGoneIdentity(identity: string): PrintedSelector {
 }
 
 /**
- * What a message may print of `selector`, else undefined: a `provider/id`, never an `@upstream` route, which is
- * dropped whatever it holds (a key can be a valid route name), and of a model id only what {@link printableModelId}
- * allows.
- * - `selector` is the identity this code writes for `model` ({@link formatModelStringWithRouting}): the model's
- *   printable `provider/id`.
- * - `selector` is configured text that matched `model`: a held model's own catalog id (`model.id` for another
- *   provider's flat id, else `provider/id`) where the text spells it, without the text's thinking level, which is
- *   configuration the catalog id does not hold; a suffix the resolver discarded, a URL, or other text it did not
- *   match leaves the selector unprinted. A model whose id is not printable as it stands prints as
- *   {@link printableModelId} allows, whatever the text.
- * - No `model`: `selector` is the identity this code wrote for a model the registry no longer holds
- *   ({@link printableGoneIdentity}).
+ * What a message may print of configured `selector` text that matched `model` (a fallback-chain entry, a role's model,
+ * a wildcard's expansion), checked against `registry`'s ids, else undefined: a `provider/id`, never an `@upstream`
+ * route, which is dropped whatever it holds (a key can be a valid route name), and of a model id only what
+ * {@link printableModelId} allows. The text is trimmed, as the resolver reads it. A model whose id is printable as it
+ * stands prints as its own catalog id (`model.id` for another provider's flat id, else `provider/id`) where the text
+ * spells it, without the text's thinking level, which is configuration the catalog id does not hold; a suffix the
+ * resolver discarded, a URL, or other text it did not match leaves the selector unprinted. A model whose id is not
+ * printable as it stands prints as {@link printableModelId} allows, whatever the text.
  */
 export function printableModelSelector(
 	selector: string,
 	model: Model<Api>,
 	registry: HeldModelRegistry,
-): PrintedSelector | undefined;
-export function printableModelSelector(
-	identity: string,
-	model: undefined,
-	registry: HeldModelRegistry,
-): PrintedSelector;
-export function printableModelSelector(
-	selector: string,
-	model: Model<Api> | undefined,
-	registry: HeldModelRegistry,
 ): PrintedSelector | undefined {
 	const trimmed = selector.trim();
-	if (!model) return printableGoneIdentity(trimmed);
 	const own = printableModelId(model, registry);
-	const ownSelector = own.id === undefined ? model.provider : `${model.provider}/${own.id}`;
-	const plain = formatModelString(model);
-	if (trimmed === formatModelStringWithRouting(model)) {
-		return {
-			selector: ownSelector,
-			routeHidden: trimmed !== plain || own.routeHidden === true,
-			idHidden: own.idHidden,
-		};
-	}
 	if (own.id !== model.id || own.idHidden !== undefined || own.routeHidden === true) {
 		return {
-			selector: ownSelector,
+			selector: own.id === undefined ? model.provider : `${model.provider}/${own.id}`,
 			routeHidden: own.routeHidden === true || splitUpstreamRouting(trimmed) !== undefined,
 			idHidden: own.idHidden,
 		};
 	}
-	const catalogIds = [model.id, plain];
+	const catalogIds = [model.id, formatModelString(model)];
 	if (catalogIds.includes(trimmed)) return { selector: trimmed, routeHidden: false };
 	const parsed = parseModelString(trimmed, MAX_THINKING_SUFFIX_OPTIONS);
 	if (!parsed) return undefined;
@@ -1065,18 +1070,35 @@ export function printableModelSelector(
 }
 
 /**
- * {@link printableModelSelector} for the identity this code wrote for a model ({@link formatModelStringWithRouting}),
- * `model` being the model it names where the registry still holds one.
+ * What a message may print of a stored `identity`, the identity this code wrote for a model
+ * ({@link formatModelStringWithRouting}), `model` being the model it names where the registry still holds one, checked
+ * against `registry`'s ids ({@link printableModelId}), else the gone-identity rule ({@link printableGoneIdentity}). A
+ * stored identity is not configured text: the printers read it without surrounding whitespace, so a catalog id stays
+ * whole, and where nothing is hidden it prints byte for byte, as stored.
  */
 export function printableModelIdentity(
 	identity: string,
 	model: Model<Api> | undefined,
 	registry: HeldModelRegistry,
 ): PrintedSelector {
-	return (
-		(model && printableModelSelector(identity, model, registry)) ??
-		printableModelSelector(identity, undefined, registry)
-	);
+	const trimmed = identity.trim();
+	const printed = model ? printableHeldIdentity(trimmed, model, registry) : printableGoneIdentity(trimmed);
+	return printed.idHidden === undefined && !printed.routeHidden && printed.selector === trimmed
+		? { selector: identity, routeHidden: false }
+		: printed;
+}
+
+function printableHeldIdentity(identity: string, model: Model<Api>, registry: HeldModelRegistry): PrintedSelector {
+	if (identity !== formatModelStringWithRouting(model)) {
+		// An identity in another spelling than the model's own reads as text that matched it.
+		return printableModelSelector(identity, model, registry) ?? printableGoneIdentity(identity);
+	}
+	const own = printableModelId(model, registry);
+	return {
+		selector: own.id === undefined ? model.provider : `${model.provider}/${own.id}`,
+		routeHidden: identity !== formatModelString(model) || own.routeHidden === true,
+		idHidden: own.idHidden,
+	};
 }
 
 /**
@@ -1164,13 +1186,16 @@ function describeFallbackChainSource(via: FallbackChainSource): string {
 
 /**
  * The clause a "not found" message adds for a match {@link swapsToUncredentialedProvider} refused, naming the part
- * of a fallback chain that asked for it when one did, and the match as {@link describeModelIdentity} names a model
- * `registry` holds or was cloned from.
+ * of a fallback chain that asked for it when one did, and the match as {@link describeModelIdentity} names it against
+ * {@link SHIPPED_CATALOG}: a model id from the bundled catalog, else its provider alone. 9ae88b95 printed none of this
+ * clause, so a configured or discovered id never prints in it, whatever registry holds it.
  */
-export function refusedSwapNote(model: Model<Api>, registry: HeldModelRegistry, via?: FallbackChainSource): string {
-	const name = describeModelIdentity(formatModelString(model), model, registry);
+export function refusedSwapNote(model: Model<Api>, via?: FallbackChainSource): string {
+	const printed = printableModelIdentity(formatModelString(model), model, SHIPPED_CATALOG);
+	const name = describePrinted(printed);
 	const matched = via ? `${describeFallbackChainSource(via)} matched ${name}` : `${name} matched`;
-	return ` (${matched}, but ${model.provider} has no credentials; add them, then select it by that name)`;
+	const select = printed.idHidden === "id" ? "by its full id" : "by that name";
+	return ` (${matched}, but ${model.provider} has no credentials; add them, then select it ${select})`;
 }
 
 /**
@@ -1379,18 +1404,17 @@ export function providerModelHint(selector: string, models: readonly Model<Api>[
  * `Model one of "<a>", "<b>" not found`; a single provider-qualified pattern also names its
  * provider's closest ids ({@link providerModelHint} over `models`). `refused`, a match
  * {@link swapsToUncredentialedProvider} refused, is named with the part of a fallback chain that
- * asked for it, if one did ({@link refusedSwapNote}, against the models its `registry` holds), so a
- * user who meant it can select it outright.
+ * asked for it, if one did ({@link refusedSwapNote}), so a user who meant it can select it outright.
  */
 export function modelNotFoundMessage(
 	patterns: readonly string[],
 	models: readonly Model<Api>[],
-	refused?: { match: RefusedMatch; registry: HeldModelRegistry },
+	refused?: RefusedMatch,
 ): string {
 	const requested =
 		patterns.length === 1 ? `"${patterns[0]}"` : `one of ${patterns.map(pattern => `"${pattern}"`).join(", ")}`;
 	const hint = patterns.length === 1 ? providerModelHint(patterns[0], models) : "";
-	const note = refused ? refusedSwapNote(refused.match.model, refused.registry, refused.match.via) : "";
+	const note = refused ? refusedSwapNote(refused.model, refused.via) : "";
 	return `Model ${requested} not found${note}${hint ? `.${hint}` : ""}`;
 }
 
@@ -2816,7 +2840,7 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: result.warning,
-					error: `Model "${cliModel.trim()}" not found${refusedSwapNote(result.model, modelRegistry)}. Run "omp models" to see available models.`,
+					error: `Model "${cliModel.trim()}" not found${refusedSwapNote(result.model)}. Run "omp models" to see available models.`,
 					refusedSwap: { model: result.model, thinkingLevel: result.thinkingLevel },
 				};
 	const disabled = disabledProviderIds(settings);
@@ -2980,7 +3004,7 @@ function resolveCliModelInScope(
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: resolved.warning,
-					error: `Model "${trimmedModel}" not found${refusedSwap ? refusedSwapNote(refusedSwap, modelRegistry) : ""}. Run "omp models" to see available models.`,
+					error: `Model "${trimmedModel}" not found${refusedSwap ? refusedSwapNote(refusedSwap) : ""}. Run "omp models" to see available models.`,
 				};
 			}
 		}

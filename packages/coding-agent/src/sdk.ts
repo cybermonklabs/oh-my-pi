@@ -3775,7 +3775,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (swapsToUncredentialedProvider(pattern, primary.model, swapCredentials)) {
 					refusedSwap ??= {
 						model: primary.model,
-						via: via && quotableFallbackChainSource(via, primary.model, deferredModelPatterns, modelRegistry),
+						via: via && quotableFallbackChainSource(via, primary.model, deferredModelPatterns),
 					};
 					continue;
 				}
@@ -3872,11 +3872,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			if (!model) {
 				// A refused swap is named in the message, with the part of a chain that asked for it (`refusedSwapNote`).
-				modelFallbackMessage = modelNotFoundMessage(
-					deferredModelPatterns,
-					allEnabledModels,
-					refusedSwap && { match: refusedSwap, registry: modelRegistry },
-				);
+				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels, refusedSwap);
 			}
 		}
 

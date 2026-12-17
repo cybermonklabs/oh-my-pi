@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
 import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { logger } from "@oh-my-pi/pi-utils";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
@@ -1623,12 +1623,33 @@ describe("resolveCliModel", () => {
 				settings: Settings.isolated({ modelRoles: { review: "openai/gpt-unbundled-9" } }),
 			});
 
-		test("does not resolve to a bundled aggregator's flat id, and says which one it refused", () => {
+		// The fixture id is no bundled catalog id, so the note names the refused model's provider, not its id.
+		const hiddenKiloNote =
+			"(kilo (model id not shown) matched, but kilo has no credentials; add them, then select it by its full id)";
+
+		test("does not resolve to a bundled aggregator's flat id, and says which provider it refused", () => {
 			expect(usable.length).toBeGreaterThan(0);
 			const result = resolveRole(mirror("kilo"));
+			expect([result.model, result.error]).toEqual([undefined, expect.stringContaining(hiddenKiloNote)]);
+		});
+
+		test("names the refused model where its id is a bundled catalog id", () => {
+			const flat = (getBundledModels("kilo") as Model<Api>[]).find(
+				candidate =>
+					candidate.id.startsWith("openai/") && !getBundledModel("openai", candidate.id.slice(7) as never),
+			);
+			if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+			const result = resolveCliModel({
+				cliModel: "@review",
+				modelRegistry: { getAll: () => [...usable, flat], getAvailable: () => usable },
+				availableModels: usable,
+				settings: Settings.isolated({ modelRoles: { review: flat.id } }),
+			});
 			expect([result.model, result.error]).toEqual([
 				undefined,
-				expect.stringContaining("(kilo/openai/gpt-unbundled-9 matched, but kilo has no credentials;"),
+				expect.stringContaining(
+					`(kilo/${flat.id} matched, but kilo has no credentials; add them, then select it by that name)`,
+				),
 			]);
 		});
 
@@ -1691,7 +1712,7 @@ describe("resolveCliModel", () => {
 			});
 			expect([direct.model, direct.error, named.model?.provider]).toEqual([
 				undefined,
-				expect.stringContaining("(kilo/openai/gpt-unbundled-9 matched, but kilo has no credentials;"),
+				expect.stringContaining(hiddenKiloNote),
 				"kilo",
 			]);
 		});
@@ -3312,6 +3333,14 @@ describe("model names in errors returned to a parent", () => {
 	])("a gone OpenRouter id the catalog lacks, with a variant, prints exactly as stored: %s", identity => {
 		expect(getBundledModel("openrouter", "qwen/qwen3-vl-235b-a22b-thinking-20250101" as never)).toBeUndefined();
 		expect(describeModelIdentity(identity, undefined, empty)).toBe(identity);
+	});
+
+	test("a variant before a hidden route prints as stored after a catalog id", () => {
+		expect(getBundledModel("openrouter", "qwen/qwen3-vl-235b-a22b-thinking" as never)).toBeDefined();
+		expect(getBundledModel("openrouter", "qwen/qwen3-vl-235b-a22b-thinking:free" as never)).toBeUndefined();
+		expect(
+			describeModelIdentity("openrouter/qwen/qwen3-vl-235b-a22b-thinking:FREE@ROUTEMARK", undefined, empty),
+		).toBe("openrouter/qwen/qwen3-vl-235b-a22b-thinking:FREE (route not shown)");
 	});
 
 	test("a route after a suffix that is no variant is left out and said so", () => {
