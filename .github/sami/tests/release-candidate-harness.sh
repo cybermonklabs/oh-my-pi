@@ -14,15 +14,18 @@ WF="${RC_WORKFLOW:-$(dirname -- "$RC")/../workflows/sami-build.yml}"
 # not by matching lines: text inside another value is not a key. It prints the
 # value, or prints why not and returns 1: no yq v4; anything yq prints on
 # stderr; a YAML merge key (<<) anywhere in the workflow, named by its path
-# (what it merges depends on yq's merge precedence, which yq warns about); no
-# publish job; no env mapping; the document, jobs, the publish job or its env
-# in flow style (the check takes the publish env as a block mapping only); no
-# declaration there; a step's env that sets RELEASE_TARGETS or is not a
-# mapping (a step's env overrides the job's); a value that is not a
-# plain-style string (quoted, a block scalar, a number, empty), or one that is
-# not target names. yq collects whole step objects and jq names them: yq
-# 4.44.3 turns an empty selection into ["a step"] when a name fallback is
-# applied inside it.
+# (what it merges depends on yq's merge precedence, which yq warns about); any
+# node under jobs.publish, keys included, that is not in default style with a
+# standard tag (!!map, !!seq, !!str, !!int, !!float, !!bool, !!null): quoted,
+# a block scalar, folded, flow, an explicit or custom tag, an alias (the
+# release owner's rule); no publish job; no env mapping; the document or jobs
+# in flow style; no declaration there; a step's env that sets RELEASE_TARGETS
+# or is not a mapping (a step's env overrides the job's); a value that is not
+# a string, or not target names. One node is exempt, as today's workflow has
+# it: the body input of the sami-release step, a literal block (the release
+# notes), and only as a literal !!str there. yq collects whole step objects
+# and jq names them: yq 4.44.3 turns an empty selection into ["a step"] when
+# a name fallback is applied inside it.
 yq_read() { # <expression> <file>: yq's JSON answer; a failure or any stderr is printed and returns 1
   local err out rc
   err="$(mktemp)"
@@ -38,11 +41,21 @@ publish_targets() {
   case "$ver" in *mikefarah*" version v4."*) ;; *) echo "the yq on PATH is not mikefarah's yq v4: [$ver]"; return 1 ;; esac
   out="$(yq_read '[.. | select(key == "<<") | path | join(".")]' "$1")" || { printf '%s\n' "$out"; return 1; }
   [ "$out" = '[]' ] || { echo "the workflow has a YAML merge key (<<) at $(jq -r 'join(", ")' <<<"$out" 2>&1), which this check refuses: what it merges depends on yq's merge precedence"; return 1; }
+  out="$(yq_read '{
+      "exempt": [(.jobs.publish.steps // [])[] | select(.uses != null) | select(.uses | test("^sjawhar/\\.github/\\.github/actions/sami-release@")) | .with.body | path | join(".")],
+      "nodes": [.jobs.publish | ... | {"at": (path | join(".")), "style": style, "tag": tag, "kind": kind}]
+    }' "$1")" || { printf '%s\n' "$out"; return 1; }
+  out="$(jq -r '
+    .exempt as $ex |
+    [.nodes[] | select(.style != "" or (.tag | test("^!!(map|seq|str|int|float|bool|null)$") | not))
+     | select((.at as $at | ($ex | index($at)) != null and .kind == "scalar" and .style == "literal" and .tag == "!!str") | not)
+     | "\(.at) (\(.kind), style \(if .style == "" then "default" else .style end), tag \(if .tag == "" then "none" else .tag end))"]
+    | join("; ")' <<<"$out" 2>&1)" || { echo "jq cannot read what yq printed: $out"; return 1; }
+  [ -z "$out" ] || { echo "the publish job has nodes not in default style with a standard tag, which this check refuses: $out"; return 1; }
   out="$(yq_read 'explode(.) | .jobs.publish as $p | {
       "job": ($p | tag), "env": ($p.env | tag),
-      "flow": [{"at": "the document", "style": (. | style)}, {"at": "jobs", "style": (.jobs | style)},
-               {"at": "jobs.publish", "style": ($p | style)}, {"at": "jobs.publish.env", "style": ($p.env | style)}],
-      "tag": ($p.env.RELEASE_TARGETS | tag), "style": ($p.env.RELEASE_TARGETS | style), "value": $p.env.RELEASE_TARGETS,
+      "flow": [{"at": "the document", "style": (. | style)}, {"at": "jobs", "style": (.jobs | style)}],
+      "tag": ($p.env.RELEASE_TARGETS | tag), "value": $p.env.RELEASE_TARGETS,
       "sets": [($p.steps // [])[] | select((.env | tag) == "!!map") | select(.env | has("RELEASE_TARGETS"))],
       "opaque": [($p.steps // [])[] | select(has("env")) | select((.env | tag) != "!!map")]
     }' "$1")" || { printf '%s\n' "$out"; return 1; }
@@ -51,11 +64,11 @@ publish_targets() {
     [.flow[] | select(.style == "flow") | .at] as $flow |
     if .job != "!!map" then "the workflow has no publish job"
     elif .env != "!!map" then "the publish job has no env mapping (its env is \(.env))"
-    elif ($flow | length) > 0 then "flow style at \($flow | join(", ")): this check takes the publish job env only as a block mapping"
+    elif ($flow | length) > 0 then "flow style at \($flow | join(", ")): this check takes the workflow down to the publish env only as block mappings"
     elif .tag == "!!null" then "the publish job env mapping does not declare RELEASE_TARGETS, or declares it empty"
     elif (.sets | length) > 0 then "a step of the publish job sets RELEASE_TARGETS in its own env, which overrides the job env: \(.sets | names)"
     elif (.opaque | length) > 0 then "a step of the publish job has an env that is not a mapping, so it could set RELEASE_TARGETS: \(.opaque | names)"
-    elif .tag != "!!str" or .style != "" then "the publish job RELEASE_TARGETS is not a plain-style string (tag \(.tag), style [\(.style)])"
+    elif .tag != "!!str" then "the publish job RELEASE_TARGETS is not a string (tag \(.tag))"
     elif (.value | test("^[a-z0-9-]+( [a-z0-9-]+)*$") | not) then "the publish job RELEASE_TARGETS is not target names: [\(.value)]"
     else "OK \(.value)" end' <<<"$out" 2>&1)" || { echo "jq cannot read what yq printed: $out"; return 1; }
   case "$out" in "OK "*) printf '%s\n' "${out#OK }" ;; *) printf '%s\n' "$out"; return 1 ;; esac
@@ -218,21 +231,27 @@ fcase F4-dispatch 1 'no green sami-build run' "{\"total_count\":1,\"workflow_run
 fcase F5-red 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 $SHA push release-candidate failure)]}"
 fcase F6-other-sha 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 0000000000000000000000000000000000000000 push release-candidate success)]}"
 # publish_targets reads jobs.publish.env.RELEASE_TARGETS: T0 the workflow as
-# it is; moved to the job's outputs (T1) or to the verify step's env (T2),
-# where the verify step does not get it from the job's env; a second
-# declaration in a step's env (T3); none (T4); a quoted value (T5); the line
-# inside another variable's multi-line quoted value (T6) or literal block
-# (T7), where it is text, not a key; a step env from an expression (T8); the
-# publish env (T9) or the publish job (T10) in flow style; a merge key (T11);
-# a warning on yq's stderr (T12).
+# it is (it passes, its release body exempt); moved to the job's outputs (T1)
+# or to the verify step's env (T2), where the verify step does not get it from
+# the job's env; a second declaration in a step's env (T3); none (T4); a step
+# env from an expression (T8); a merge key (T11); a warning on yq's stderr
+# (T12). The release owner's rule, every node under jobs.publish in default
+# style with a standard tag, refuses each non-default form: a double-quoted
+# value (T5), the line inside another variable's multi-line quoted value (T6)
+# or literal block (T7), the publish env (T9) or job (T10) in flow style, a
+# single-quoted value (T13), a folded value (T14), an explicit !!str tag
+# (T15), a custom tag (T16), an alias (T17), a quoted key (T18); and its one
+# exemption is that node alone: the release body folded (T19), another input
+# of that step as a literal block (T20), and the literal body under a step
+# that is not sami-release (T21) are refused.
 # Each mutation is checked to have made the change it names before its
 # verdict counts: the mutated file differs from the workflow, a yq expression
 # about it is true, and (for T6, T7, T9) a line of it reads as the text the
 # case is about. A mutation that matched nothing fails its case as UNKNOWN,
 # so a workflow written another way cannot turn a case into a pass by
 # accident. Structural mutations are made with yq, so they hold whatever the
-# workflow's layout; T6, T7 and T11 are made with sed, since what they test
-# is text.
+# workflow's layout; the text ones (T6, T7, T11, T14 to T18) with sed that
+# takes the declaration at any indentation.
 tcase() { # name want(0|1) msg-regex none|yq|sed [script yq-check [text-ERE]]
   local name="$1" want="$2" msg="$3" kind="$4" script="${5:-}" check="${6:-}" text="${7:-}" out rc ok=1 why=""
   case "$kind" in
@@ -268,27 +287,52 @@ tcase T3-second-declaration-in-a-step-env 1 "a step of the publish job sets RELE
   ".jobs.publish.env.RELEASE_TARGETS == $V and ([$VSTEP | .env.RELEASE_TARGETS] | length) == 1 and ([$VSTEP | .env.RELEASE_TARGETS] | .[0]) == \"linux-x64\""
 tcase T4-declaration-missing 1 'does not declare RELEASE_TARGETS' yq \
   'del(.jobs.publish.env.RELEASE_TARGETS)' "$NOENV and (.jobs.publish.env | length) > 0"
-tcase T5-quoted-value 1 'is not a plain-style string \(tag !!str, style \[double\]\)' yq \
+tcase T5-quoted-value 1 'not in default style with a standard tag, which this check refuses: jobs\.publish\.env\.RELEASE_TARGETS \(scalar, style double, tag !!str\)$' yq \
   '.jobs.publish.env.RELEASE_TARGETS style="double"' "(.jobs.publish.env.RELEASE_TARGETS | style) == \"double\" and .jobs.publish.env.RELEASE_TARGETS == $V"
-tcase T6-declaration-inside-another-quoted-value 1 'does not declare RELEASE_TARGETS' sed \
+tcase T6-declaration-inside-another-quoted-value 1 'refuses: jobs\.publish\.env\.PUBLISH_DESCRIPTION \(scalar, style double, tag !!str\)$' sed \
   "$P"'{s/^\( *\)RELEASE_TARGETS: \(.*\)$/\1PUBLISH_DESCRIPTION: "the release\n\1RELEASE_TARGETS: \2\n\1  is described here"/;}' \
   "$NOENV and (.jobs.publish.env.PUBLISH_DESCRIPTION | style) == \"double\" and (.jobs.publish.env.PUBLISH_DESCRIPTION | test(\"RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\"))" \
   '^ +RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64$'
-tcase T7-declaration-inside-a-literal-block 1 'does not declare RELEASE_TARGETS' sed \
+tcase T7-declaration-inside-a-literal-block 1 'refuses: jobs\.publish\.env\.PUBLISH_DESCRIPTION \(scalar, style literal, tag !!str\)$' sed \
   "$P"'{s/^\( *\)RELEASE_TARGETS: \(.*\)$/\1PUBLISH_DESCRIPTION: |\n\1  RELEASE_TARGETS: \2/;}' \
   "$NOENV and (.jobs.publish.env.PUBLISH_DESCRIPTION | style) == \"literal\" and (.jobs.publish.env.PUBLISH_DESCRIPTION | test(\"^RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\"))" \
   '^ +RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64$'
 tcase T8-a-step-env-from-an-expression 1 'has an env that is not a mapping, so it could set RELEASE_TARGETS: Find the candidate run' yq \
   '(.jobs.publish.steps[] | select(.id == "candidate") | .env) = "${{ fromJSON(vars.PUBLISH_ENV) }}"' \
   '([.jobs.publish.steps[] | select(.id == "candidate") | .env] | length) == 1 and ([.jobs.publish.steps[] | select(.id == "candidate") | .env | tag] | .[0]) == "!!str"'
-tcase T9-publish-env-in-flow-style 1 'flow style at jobs\.publish\.env: ' yq \
+tcase T9-publish-env-in-flow-style 1 'refuses: jobs\.publish\.env \(map, style flow, tag !!map\)' yq \
   '.jobs.publish.env style="flow"' "(.jobs.publish.env | style) == \"flow\" and .jobs.publish.env.RELEASE_TARGETS == $V" \
   '^    env: \{'
-tcase T10-publish-job-in-flow-style 1 'flow style at jobs\.publish, jobs\.publish\.env: ' yq \
+tcase T10-publish-job-in-flow-style 1 'refuses: jobs\.publish \(map, style flow, tag !!map\);.* jobs\.publish\.env \(map, style flow, tag !!map\)' yq \
   '.jobs.publish style="flow"' "(.jobs.publish | style) == \"flow\" and .jobs.publish.env.RELEASE_TARGETS == $V"
 tcase T11-merge-key 1 'has a YAML merge key \(<<\) at jobs\.publish\.env\.<<, which this check refuses' sed \
   '1s/^name: .*$/x-publish-env: \&publish_env\n  RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\n&/;'"$P"'{s/^\( *\)RELEASE_TARGETS: .*$/\1<<: *publish_env/;}' \
   '[.. | select(key == "<<")] | length == 1'
+RS='.jobs.publish.steps[] | select(.uses != null) | select(.uses | test("^sjawhar/\\.github/\\.github/actions/sami-release@"))'
+tcase T13-single-quoted-value 1 'refuses: jobs\.publish\.env\.RELEASE_TARGETS \(scalar, style single, tag !!str\)$' yq \
+  '.jobs.publish.env.RELEASE_TARGETS style="single"' "(.jobs.publish.env.RELEASE_TARGETS | style) == \"single\" and .jobs.publish.env.RELEASE_TARGETS == $V"
+tcase T14-folded-value 1 'refuses: jobs\.publish\.env\.PUBLISH_NOTE \(scalar, style folded, tag !!str\)$' sed \
+  "$P"'{s/^\( *\)RELEASE_TARGETS: \(.*\)$/&\n\1PUBLISH_NOTE: >\n\1  a folded note/;}' \
+  "(.jobs.publish.env.PUBLISH_NOTE | style) == \"folded\" and .jobs.publish.env.RELEASE_TARGETS == $V"
+tcase T15-explicit-str-tag 1 'refuses: jobs\.publish\.env\.RELEASE_TARGETS \(scalar, style tagged, tag !!str\)$' sed \
+  "$P"'{s/^\( *\)RELEASE_TARGETS: \(.*\)$/\1RELEASE_TARGETS: !!str \2/;}' \
+  "(.jobs.publish.env.RELEASE_TARGETS | style) == \"tagged\" and .jobs.publish.env.RELEASE_TARGETS == $V"
+tcase T16-custom-tag 1 'refuses: jobs\.publish\.env\.PUBLISH_NOTE \(scalar, style tagged, tag !note\)$' sed \
+  "$P"'{s/^\( *\)RELEASE_TARGETS: \(.*\)$/&\n\1PUBLISH_NOTE: !note a note/;}' \
+  "(.jobs.publish.env.PUBLISH_NOTE | tag) == \"!note\" and .jobs.publish.env.RELEASE_TARGETS == $V"
+tcase T17-alias 1 'refuses: jobs\.publish\.env\.RELEASE_TARGETS \(alias, style default, tag none\)$' sed \
+  '1s/^name: .*$/x-targets: \&targets linux-x64 darwin-arm64 linux-arm64\n&/;'"$P"'{s/^\( *\)RELEASE_TARGETS: .*$/\1RELEASE_TARGETS: *targets/;}' \
+  '[.jobs.publish.env | ... | select(kind == "alias")] | length == 1'
+tcase T18-quoted-key 1 'refuses: jobs\.publish\.env\.GH_TOKEN \(scalar, style double, tag !!str\)$' sed \
+  "$P"'{s/^\( *\)GH_TOKEN: /\1"GH_TOKEN": /;}' \
+  '([.jobs.publish | ... | select(style == "double")] | length) == 1 and (.jobs.publish.env | has("GH_TOKEN"))'
+tcase T19-release-body-folded 1 'refuses: jobs\.publish\.steps\.[0-9]+\.with\.body \(scalar, style folded, tag !!str\)$' yq \
+  "($RS | .with.body) style=\"folded\"" "([$RS | .with.body | style] | .[0]) == \"folded\""
+tcase T20-literal-in-another-input 1 'refuses: jobs\.publish\.steps\.[0-9]+\.with\.files \(scalar, style literal, tag !!str\)$' yq \
+  "($RS | .with.files) style=\"literal\"" "([$RS | .with.files | style] | .[0]) == \"literal\" and ([$RS | .with.body | style] | .[0]) == \"literal\""
+tcase T21-literal-body-of-another-action 1 'refuses: jobs\.publish\.steps\.[0-9]+\.with\.body \(scalar, style literal, tag !!str\)$' yq \
+  "($RS | .uses) = \"example/release-action@v1\"" \
+  "([$RS] | length) == 0 and ([.jobs.publish.steps[] | select(.uses == \"example/release-action@v1\") | .with.body | style] | .[0]) == \"literal\""
 # T12: a yq that prints a warning on stderr beside a good answer is refused,
 # with the warning, not read as the answer.
 REAL_YQ="$(command -v yq)"; mkdir -p "$W/warnbin"
