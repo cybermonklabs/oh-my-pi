@@ -1130,15 +1130,17 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// blocks does not wait so ([`wait_until_it_waits`]). Bounded as every
 /// wait ([`TIMEOUT`]): then it fails, naming the processes still running.
 ///
-/// Blocked is read per platform ([`running_below`]): on Linux the state in
-/// `/proc/PID/stat`, on macOS the threads `proc_pidinfo` counts as
-/// running. A wait that returns at once is no wait: where a caller gets
-/// the promise on one platform and nothing on another, a signal lands at
-/// an arbitrary point of the command there, and a command that polls (a
-/// loop around `/bin/sleep 0.01`) takes an `INT` as its own child's
-/// business — the macOS failures of `process_signals`'
-/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`, 10 of
-/// 40 runs at Cut18 where the Linux legs of the same trees showed none.
+/// Blocked is read per platform ([`running_below`]), for each thread of a
+/// process: on Linux the state in `/proc/PID/task/TID/stat`, on macOS the
+/// threads `proc_pidinfo` counts as running. A wait that returns at once
+/// is no wait: where a caller gets the promise on one platform and nothing
+/// on another, a signal lands at an arbitrary point of the command there,
+/// and a command that polls (a loop around `/bin/sleep 0.01`) takes an
+/// `INT` as its own child's business — the macOS failures of
+/// `process_signals`'
+/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`,
+/// 10 of 40 runs at Cut18 where the Linux legs of the same trees showed
+/// none.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked(pid: i32) {
 	let deadline = Instant::now() + TIMEOUT;
@@ -1206,6 +1208,133 @@ pub fn wait_until_it_waits(pid: i32) {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const fn wait_until_it_waits(_pid: i32) {}
 
+/// Kill with `SIGKILL` each process of this process's session, but this
+/// one, whose environment holds `entry` (a whole `NAME=value`), read just
+/// before its kill: each one killed, by its pid and command line. Each
+/// process a test starts is of its session (no shell of these tests
+/// starts a session of its own), and the session is asked of each process
+/// first (`getsid`, no file to read): a machine runs tens of thousands of
+/// processes, whose environments take seconds to read. A process whose
+/// environment cannot be read is none of them: another user's, one that
+/// has gone, and a zombie, whose environment is gone with its memory.
+/// Read per platform ([`environment`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn kill_holding(entry: &[u8]) -> Vec<(i32, String)> {
+	let this = i32::try_from(std::process::id()).unwrap_or(0);
+	// SAFETY: getsid takes an integer id.
+	let session = unsafe { libc::getsid(0) };
+	let mut buf = Vec::new();
+	let mut killed = Vec::new();
+	for pid in all_pids() {
+		// SAFETY: as above; a gone process reads -1.
+		if pid == this || unsafe { libc::getsid(pid) } != session {
+			continue;
+		}
+		let Some((env, command)) = environment(pid, &mut buf) else {
+			continue;
+		};
+		if !env.split(|&b| b == 0).any(|e| e == entry) {
+			continue;
+		}
+		// SAFETY: kill takes integer ids.
+		if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+			killed.push((pid, command));
+		}
+	}
+	killed
+}
+
+/// `kill_holding` where no process's environment can be read: it kills
+/// none.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn kill_holding(_entry: &[u8]) -> Vec<(i32, String)> {
+	Vec::new()
+}
+
+/// Every process's pid (the numbered entries of `/proc`).
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<i32> {
+	fs::read_dir("/proc")
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+		.collect()
+}
+
+/// The environment of process `pid`, its `NAME=value` entries each ended
+/// by a NUL (`/proc/PID/environ`), and its command line, its arguments
+/// joined by spaces (`/proc/PID/cmdline`); `None` where it cannot be read.
+/// `_buf` is macOS's.
+#[cfg(target_os = "linux")]
+fn environment(pid: i32, _buf: &mut Vec<u8>) -> Option<(Vec<u8>, String)> {
+	let env = fs::read(format!("/proc/{pid}/environ")).ok()?;
+	let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+	Some((env, args_line(command.split(|&b| b == 0).filter(|a| !a.is_empty()))))
+}
+
+/// Every process's pid (`proc_listallpids`).
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<i32> {
+	// SAFETY: a null buffer asks only for the count.
+	let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+	// Room for the processes started since the count.
+	let mut pids = vec![0 as libc::pid_t; usize::try_from(count).unwrap_or(0) + 256];
+	let size = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
+	// SAFETY: `pids` has room for `size` bytes.
+	let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+	pids.truncate(usize::try_from(n).unwrap_or(0).min(pids.len()));
+	pids
+}
+
+/// The environment of process `pid`, its `NAME=value` entries each ended
+/// by a NUL, and its command line, its arguments joined by spaces, from
+/// `KERN_PROCARGS2` (into `buf`): the argument count, the program's path
+/// and the NULs after it, each argument and each environment entry ended
+/// by a NUL, then a NUL. `None` where it cannot be read.
+#[cfg(target_os = "macos")]
+fn environment(pid: i32, buf: &mut Vec<u8>) -> Option<(Vec<u8>, String)> {
+	// `ARG_MAX`: the most the arguments and environment take.
+	buf.resize(1 << 20, 0);
+	let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+	let mut len = buf.len();
+	// SAFETY: `mib` names 3 levels; `buf` has room for `len` bytes.
+	let read = unsafe {
+		libc::sysctl(
+			mib.as_mut_ptr(),
+			3,
+			buf.as_mut_ptr().cast(),
+			&raw mut len,
+			std::ptr::null_mut(),
+			0,
+		)
+	};
+	if read != 0 || len < 4 {
+		return None;
+	}
+	let argc = usize::try_from(i32::from_ne_bytes(buf[..4].try_into().ok()?)).ok()?;
+	let mut fields = buf[4..len].split(|&b| b == 0);
+	// The program's path, then the NULs after it.
+	fields.next()?;
+	let mut fields = fields.skip_while(|f| f.is_empty());
+	let command = args_line(fields.by_ref().take(argc));
+	let mut env = Vec::new();
+	for entry in fields.take_while(|f| !f.is_empty()) {
+		env.extend_from_slice(entry);
+		env.push(0);
+	}
+	Some((env, command))
+}
+
+/// `args` joined by spaces.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn args_line<'a>(args: impl Iterator<Item = &'a [u8]>) -> String {
+	args
+		.map(String::from_utf8_lossy)
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
 /// The program process `pid` runs (`/proc/PID/exe`); `None` where it
 /// cannot be read, which is a process that has gone and anything else
 /// that refuses the read.
@@ -1245,8 +1374,8 @@ pub fn wait_shell_blocked(pid: i32) {
 /// The threads of `pid` running now (`pti_numrunning` of `proc_pidinfo`'s
 /// `PROC_PIDTASKINFO`); `None` where that cannot be read: a process that
 /// has gone, a zombie whose task is gone, and anything else that refuses
-/// the read. macOS's reading of blocked, which `/proc/PID/stat` gives on
-/// Linux.
+/// the read. macOS's reading of blocked, which each thread's
+/// `/proc/PID/task/TID/stat` gives on Linux.
 #[cfg(target_os = "macos")]
 fn running_threads(pid: i32) -> Option<i32> {
 	let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
@@ -1274,20 +1403,35 @@ fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	}
 }
 
-/// `pid`, into `out` with its state and name, if it is running or in an
-/// uninterruptible wait (state `R` or `D`); whether it is there at all
-/// ([`wait_until_it_waits`], [`running_below`]).
+/// `pid`, into `out` with the id, state and name of each thread of it that
+/// is running or in an uninterruptible wait (state `R` or `D`); whether it
+/// is there at all ([`wait_until_it_waits`], [`running_below`]). Each
+/// thread, not only the first one, whose state `/proc/PID/stat` gives:
+/// obash's thread waits on a futex (`S`) while its launcher thread
+/// finishes the spawn of a command that has already started, before obash
+/// begins its wait for that command.
 #[cfg(target_os = "linux")]
 fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
-	let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return false;
 	};
-	let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-		return false;
-	};
-	let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
-	if matches!(state, "R" | "D") {
-		out.push((pid, state.to_owned(), stat[open + 1..close].to_owned()));
+	for task in tasks.flatten() {
+		// A thread may have ended meanwhile.
+		let Ok(stat) = fs::read_to_string(task.path().join("stat")) else {
+			continue;
+		};
+		let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+			continue;
+		};
+		let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
+		if matches!(state, "R" | "D") {
+			let tid = task
+				.file_name()
+				.to_str()
+				.and_then(|t| t.parse().ok())
+				.unwrap_or(pid);
+			out.push((tid, state.to_owned(), stat[open + 1..close].to_owned()));
+		}
 	}
 	true
 }
@@ -1340,7 +1484,7 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 /// Each of `pid` and the processes below it that has a thread running now
 /// ([`running_threads`]), into `out` with that count and its name
 /// ([`wait_blocked`]); one gone is none. The Linux reading is the state
-/// `R` or `D` of `/proc/PID/stat`.
+/// `R` or `D` of each thread's `/proc/PID/task/TID/stat`.
 #[cfg(target_os = "macos")]
 fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	if running_itself(pid, out) {

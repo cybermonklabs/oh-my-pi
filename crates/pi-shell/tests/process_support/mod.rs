@@ -16,7 +16,9 @@ use std::{
 };
 
 use crate::{
-	pty_support::{every_signal_at_its_default, wait_blocked, wait_until_it_waits},
+	pty_support::{
+		TIMEOUT, every_signal_at_its_default, kill_holding, wait_blocked, wait_until_it_waits,
+	},
 	zsh_oracle,
 };
 
@@ -282,7 +284,14 @@ impl Run {
 	/// `process_signals`' `SENT`). A command still running once the mark is
 	/// released reads the end of the FIFO and ends, so a row it fails ends
 	/// at once rather than at a timeout.
+	///
+	/// Once the shell has ended, or the run fails, each process of the run
+	/// still running is ended ([`Leftovers`]): a command the shell left in
+	/// the background, or the shell itself after a failure. The run names
+	/// `started` in its environment (`F`), which each process it starts
+	/// inherits.
 	pub fn go_signalled(&self, started: &Path, sig: libc::c_int, group: bool) -> Outcome {
+		let _leftovers = Leftovers::of(self, started);
 		let fifo = make_fifo(&started.with_extension("fifo"));
 		let (mut cmd, _link_dir) = self.command();
 		let mut child = cmd
@@ -323,6 +332,49 @@ impl Run {
 			.spawn()
 			.expect("start the shell");
 		Started { child, group: self.group, _link_dir: link_dir }
+	}
+}
+
+/// The processes of a run of [`Run::go_signalled`], ended when this drops:
+/// each one whose environment holds the run's `NAME=started` entry is
+/// killed ([`kill_holding`]) until none is left, for at most [`TIMEOUT`],
+/// past which the test fails (unless it fails already). So none outlives
+/// its test: a command the shell left running in the background, with
+/// its output elsewhere and nothing waiting for it, would otherwise wait
+/// for `$F.sent` once the run's directory is gone, for ever (the real
+/// bash's `& wait` rows of `process_signals`' INT test left thousands
+/// over repeated runs).
+struct Leftovers(Vec<u8>);
+
+impl Leftovers {
+	/// Those of `run`, which names `started` in its environment.
+	fn of(run: &Run, started: &Path) -> Self {
+		use std::os::unix::ffi::OsStrExt as _;
+		let Some((name, _)) = run
+			.env
+			.iter()
+			.find(|(_, value)| value.as_deref() == Some(started.as_os_str()))
+		else {
+			panic!("the run names {} in no variable of its environment", started.display());
+		};
+		let mut entry = format!("{name}=").into_bytes();
+		entry.extend_from_slice(started.as_os_str().as_bytes());
+		Self(entry)
+	}
+}
+
+impl Drop for Leftovers {
+	fn drop(&mut self) {
+		let deadline = Instant::now() + TIMEOUT;
+		let mut found = kill_holding(&self.0);
+		while !found.is_empty() && Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(5));
+			found = kill_holding(&self.0);
+		}
+		assert!(
+			found.is_empty() || std::thread::panicking(),
+			"after {TIMEOUT:?}, processes of the run still run (pid, command): {found:?}"
+		);
 	}
 }
 

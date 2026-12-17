@@ -169,16 +169,21 @@ fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
 					.is_ok_and(|c| !c.trim().is_empty())
 			})
 	}
-	/// Whether `pid` is blocked, stopped or gone: not running and not in an
-	/// uninterruptible wait (state `R` or `D` in `/proc/PID/stat`).
+	/// Whether `pid` is blocked, stopped or gone: no thread of it running or
+	/// in an uninterruptible wait (state `R` or `D` in
+	/// `/proc/PID/task/TID/stat`).
 	fn blocked(pid: i32) -> bool {
-		let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+		let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
 			return true;
 		};
-		let state = stat
-			.rfind(')')
-			.and_then(|close| stat[close + 1..].split_whitespace().next());
-		!matches!(state, Some("R" | "D"))
+		!tasks.flatten().any(|task| {
+			std::fs::read_to_string(task.path().join("stat")).is_ok_and(|stat| {
+				let state = stat
+					.rfind(')')
+					.and_then(|close| stat[close + 1..].split_whitespace().next());
+				matches!(state, Some("R" | "D"))
+			})
+		})
 	}
 	let script = "stty size; read x; stty size";
 	let (obash, zsh) = differential(
@@ -276,4 +281,59 @@ fn a_resize_while_the_shell_waits_for_a_child_is_seen_by_both() -> io::Result<()
 	)?;
 	assert_eq!(obash, zsh);
 	Ok(())
+}
+
+/// The variable that makes this test binary, run again, the process of
+/// [`wait_blocked_waits_for_each_thread_of_the_process`]: the file its
+/// running thread makes as it starts.
+const RUNNING_THREAD: &str = "PI_SHELL_TEST_RUNNING_THREAD";
+
+/// A process is blocked only once each of its threads is, not only its
+/// first: obash's thread waits on a futex while its launcher thread
+/// finishes the spawn of a command that has already started, and a signal
+/// sent then came before obash's wait for the command began (the
+/// intermittent failures of `process_signals`'
+/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`). The
+/// process, this test binary run again, starts a thread that makes the
+/// file, runs for a second without a system call, makes the file with the
+/// extension `done`, then blocks reading its standard input; the rest of
+/// its threads are blocked all the while.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn wait_blocked_waits_for_each_thread_of_the_process() {
+	const NAME: &str = "wait_blocked_waits_for_each_thread_of_the_process";
+	if let Some(file) = std::env::var_os(RUNNING_THREAD) {
+		let file = std::path::PathBuf::from(file);
+		let thread = std::thread::spawn(move || {
+			std::fs::write(&file, "").expect("make the file");
+			let until = Instant::now() + Duration::from_secs(1);
+			while Instant::now() < until {
+				std::hint::spin_loop();
+			}
+			std::fs::write(file.with_extension("done"), "").expect("make the done file");
+			let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
+		});
+		let _ = thread.join();
+		return;
+	}
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let file = dir.path().join("running");
+	let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+		.args(["--exact", NAME, "--nocapture"])
+		.env(RUNNING_THREAD, &file)
+		.stdin(std::process::Stdio::piped())
+		.stdout(std::process::Stdio::null())
+		.spawn()
+		.expect("run this test binary again");
+	let deadline = Instant::now() + TIMEOUT;
+	while !file.exists() {
+		assert!(Instant::now() < deadline, "the thread never ran");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let pid = i32::try_from(child.id()).expect("a pid");
+	pty_support::wait_blocked(pid);
+	let done = file.with_extension("done").exists();
+	child.kill().expect("kill the process");
+	child.wait().expect("reap the process");
+	assert!(done, "wait_blocked returned while a thread of process {pid} ran");
 }

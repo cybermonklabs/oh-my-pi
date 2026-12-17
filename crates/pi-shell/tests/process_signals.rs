@@ -5033,6 +5033,46 @@ fn sent(
 	run.go_signalled(&started, sig, group)
 }
 
+/// A signalled run leaves no process of its own running once it has
+/// returned ([`Run::go_signalled`]): the command the shell starts in the
+/// background outlives the shell, its output goes elsewhere, and nothing
+/// waits for it, so it would wait for `$F.sent` after the run's directory
+/// is gone, or sleep on, as the real bash's `& wait` rows of
+/// [`bash_acts_on_int_only_once_its_foreground_command_died_of_it`] left
+/// theirs, thousands of them over repeated runs. The shell is `/bin/sh`,
+/// which leaves its background command running as bash does (obash ends
+/// its own with itself). The command writes its pid to `$F.pid` first; a
+/// process ended by then is gone once its new parent has reaped it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_signalled_run_leaves_none_of_its_processes_running() {
+	let script = format!(
+		"trap 'echo t' INT; /bin/sh -c 'echo $$ > \"$F.pid\"; : > \"$F\"; {SENT}; exec /bin/sleep \
+		 30' >/dev/null 2>&1 & wait; echo w=$?"
+	);
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let out = Run::script("/bin/sh", "sh", &script)
+		.env("F", &started)
+		.when_blocked()
+		.go_signalled(&started, libc::SIGINT, false);
+	let pid: libc::pid_t = fs::read_to_string(started.with_extension("pid"))
+		.expect("the command's pid")
+		.trim()
+		.parse()
+		.expect("a pid");
+	let deadline = Instant::now() + TIMEOUT;
+	// SAFETY: kill with signal 0 only checks that the process exists.
+	while unsafe { libc::kill(pid, 0) } == 0 {
+		if Instant::now() >= deadline {
+			// SAFETY: the command this test started; it outlived the run.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+			panic!("process {pid} of the run still ran {TIMEOUT:?} after the run returned: {out:?}");
+		}
+		std::thread::sleep(Duration::from_millis(5));
+	}
+}
+
 /// Run each case under obash and, where it exists, the real shell: both
 /// print the same and end the same.
 fn run_sent(cases: Vec<SentCase>) {
@@ -5772,8 +5812,9 @@ fn a_second_terminating_signal_ends_the_exit_trap_at_once() {
 /// as for a job (`wait_for`), and goes on where the process caught it. The
 /// substitution ignores `INT` and makes `$F`. In the first row it closes its
 /// output once the run has sent the signal ([`SENT`]), then waits for
-/// `$F.checked`, which the test makes once the shell has ended: a shell that
-/// waited for the substitution's process would never end. In the second it
+/// `$F.checked`, which nothing makes: a shell that waited for the
+/// substitution's process would never end, and the run ends that process
+/// once the shell has ended ([`Run::go_signalled`]). In the second it
 /// closes its output first, then waits for the signal, and ends.
 #[test]
 fn bash_acts_on_a_held_int_once_the_substitutions_output_ends() {
@@ -5798,7 +5839,6 @@ fn bash_acts_on_a_held_int_once_the_substitutions_output_ends() {
 				.env("F", &started)
 				.when_blocked()
 				.go_signalled(&started, libc::SIGINT, false);
-			fs::File::create(started.with_extension("checked")).expect("let the substitution end");
 			(String::from_utf8_lossy(&out.stdout).into_owned(), out.end())
 		};
 		assert_eq!(run(OsStr::new(env!("CARGO_BIN_EXE_obash"))), ended, "{script}");
