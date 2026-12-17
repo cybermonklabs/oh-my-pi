@@ -316,11 +316,14 @@ export interface OwnFields {
  * - maximum output: `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens`,
  *   else Gemini's `outputTokenLimit`
  * - input types: `architecture.input_modalities`, else `input_modalities`
- * - reasoning: the row's `reasoning: false` (top level or under `metadata`), else
- *   `supports_reasoning`, else whether `supported_parameters` lists `reasoning`
- * - effort levels: the row's ladder ({@link extractAdvertisedLadder}, which a
- *   `reasoning: false` does not hide, else the `reasoning.supported_efforts`
- *   object {@link mapOpenRouterThinking} reads)
+ * - reasoning: the row's `reasoning: false` (under `metadata` when the row puts
+ *   `reasoning` there, else top level), else `supports_reasoning`, else whether
+ *   `supported_parameters` lists `reasoning`
+ * - effort levels, unless the answer above is no: the row's ladder
+ *   ({@link extractAdvertisedLadder}: `supported_reasoning_levels`, under
+ *   `metadata` or top level, read past the row's `reasoning: false` so a stated
+ *   `own.reasoning` of true keeps it), else the `reasoning.supported_efforts`
+ *   object {@link mapOpenRouterThinking} reads
  *
  * `own` gives what the provider's list states under its own field names; it
  * outranks the table for each field it gives.
