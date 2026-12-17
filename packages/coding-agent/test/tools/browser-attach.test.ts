@@ -536,10 +536,13 @@ describe("pickElectronTarget", () => {
 					cdpUrl: `http://127.0.0.1:${cdp.port}`,
 					pid: child.pid,
 				});
-				// Another Chromium-family browser holding the profile is refused, not adopted.
+				// Another Chromium-family browser holding the profile is refused, not adopted. The message is built
+				// before the lookup starts: bun fails a test whose promise rejects before `.rejects` takes it, and the
+				// lookup can reject while `fs.realpath` is still out.
+				const holder = `held by another browser, ${await fs.realpath(browser)} (pid ${child.pid})`;
 				await expect(
 					findReusableCdp(path.join(root, "chrome"), { appArgs: [`--user-data-dir=${profile}`] }),
-				).rejects.toThrow(`held by another browser, ${await fs.realpath(browser)} (pid ${child.pid})`);
+				).rejects.toThrow(holder);
 				// A stale lock whose pid now belongs to a browser on another profile.
 				await fs.symlink(`${os.hostname()}-${child.pid}`, path.join(staleProfile, "SingletonLock"));
 				expect(await findReusableCdp(launcher, { appArgs: [`--user-data-dir=${staleProfile}`] })).toBeNull();
