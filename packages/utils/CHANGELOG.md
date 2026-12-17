@@ -7,6 +7,10 @@
 - ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 - ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 
+### Fixed
+
+- Fixed `bun test` runs writing your real `~/.omp/plugins` and `~/.omp/marketplaces.json` (or their `$XDG_DATA_HOME/omp` equivalents), even from a test that timed out: test processes now keep that plugin state in an `omp-test-plugins-<pid>-<uuid>/` directory of their own under the OS temp dir ([#23307](https://github.com/can1357/oh-my-pi/pull/23307) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.8.16] - 2026-12-29
 
 ### Changed
