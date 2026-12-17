@@ -563,10 +563,36 @@ const ALONE_FOR: Duration = Duration::from_secs(120);
 /// tests share the test's process. The process is killed and reaped where
 /// it outlasts [`ALONE_FOR`], and ends with this one.
 fn alone(name: &str) -> bool {
+	let Some((status, said)) = alone_run(name) else {
+		return true;
+	};
+	assert!(status.success(), "the test alone failed: {said}");
+	assert!(said.contains("1 passed"), "the process ran no test: {said}");
+	false
+}
+
+/// [`alone`] for a test whose process must end by `SIGABRT`: what that
+/// process wrote, or `None` in that process, where the caller runs the body.
+#[cfg(target_os = "linux")]
+fn alone_aborts(name: &str) -> Option<String> {
+	use std::os::unix::process::ExitStatusExt as _;
+
+	let (status, said) = alone_run(name)?;
+	assert_eq!(
+		status.signal(),
+		Some(libc::SIGABRT),
+		"the test alone did not abort ({status}): {said}"
+	);
+	Some(said)
+}
+
+/// Test `name` run again in a process of its own ([`alone`]): how that
+/// process ended and what it wrote; `None` in that process.
+fn alone_run(name: &str) -> Option<(std::process::ExitStatus, String)> {
 	use std::{io::Read as _, process::Stdio, sync::mpsc};
 
 	if std::env::var_os(ALONE).is_some() {
-		return true;
+		return None;
 	}
 	let mut command = std::process::Command::new(std::env::current_exe().unwrap());
 	command
@@ -626,9 +652,7 @@ fn alone(name: &str) -> bool {
 		}
 	}
 	let status = status.unwrap_or_else(|| panic!("the test alone ran past {ALONE_FOR:?}: {said}"));
-	assert!(status.success(), "the test alone failed: {said}");
-	assert!(said.contains("1 passed"), "the process ran no test: {said}");
-	false
+	Some((status, said))
 }
 
 /// Failure mode: a program that cannot start spawns anyway (the engine then
@@ -3349,6 +3373,572 @@ fn a_terminal_handover_keeps_the_threads_block_on_signals_32_and_33() {
 	assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
 }
 
+/// Failure mode: a forked child's terminal handover (`attach_tty`, in the
+/// `pre_exec` of the fork path) whose restore of its mask fails ends the
+/// child with `abort`: the program's redirected standard error gets the
+/// message, and `Command::spawn` reports a started child (killed by
+/// `SIGABRT`) instead of the error. The restore must fail the spawn.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_restore_in_a_forked_childs_terminal_handover_fails_its_spawn() {
+	use std::os::unix::process::CommandExt as _;
+
+	let null = std::fs::File::open("/dev/null").unwrap();
+	let tty = null.as_raw_fd();
+	crate::sys::fail_restores(libc::ENOTRECOVERABLE, true);
+	let mut cmd = std::process::Command::new("/bin/true");
+	// SAFETY: attach_tty is async-signal-safe, as `pre_exec` requires.
+	unsafe {
+		cmd.pre_exec(move || super::attach_tty(tty, libc::getpgrp()));
+	}
+	let spawned = cmd.spawn();
+	crate::sys::fail_restores(0, false);
+	match spawned {
+		Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ENOTRECOVERABLE), "{err}"),
+		Ok(mut child) => panic!("the spawn reported a child, which ended {:?}", child.wait()),
+	}
+}
+
+/// The descriptor [`on_abort`] writes to.
+#[cfg(target_os = "linux")]
+static ABORT_MARK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// A host's `SIGABRT` handler (a crash reporter's): it writes `H` to
+/// [`ABORT_MARK`].
+#[cfg(target_os = "linux")]
+extern "C" fn on_abort(_: libc::c_int) {
+	let fd = ABORT_MARK.load(std::sync::atomic::Ordering::SeqCst);
+	// SAFETY: write is async-signal-safe and reads one static byte.
+	unsafe { libc::write(fd, b"H".as_ptr().cast(), 1) };
+}
+
+/// Failure mode: the child of the fork with redirections hands a foreground
+/// job's terminal over with the restore of a mask it does not need (every
+/// signal is blocked across the fork already), and where a restore fails it
+/// calls `abort` before its dispositions are the program's: the host's
+/// `SIGABRT` handler then runs in a fork of the host, and the job ends by
+/// `SIGABRT`. The child hands the terminal over with no restore, and the
+/// one restore it needs, the unblock before the exec, fails the start as
+/// its other steps do (status 126), with no `abort`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_child_hands_its_terminal_over_without_a_restore() {
+	if !alone("a_forked_child_hands_its_terminal_over_without_a_restore") {
+		return;
+	}
+	let mut fds = [0; 2];
+	// SAFETY: `fds` is valid for two descriptors.
+	assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
+	ABORT_MARK.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+	// SAFETY: `action` is plain data, filled before use; the handler is
+	// async-signal-safe.
+	unsafe {
+		let mut action: libc::sigaction = std::mem::zeroed();
+		action.sa_sigaction = on_abort as extern "C" fn(libc::c_int) as libc::sighandler_t;
+		libc::sigemptyset(&raw mut action.sa_mask);
+		assert_eq!(libc::sigaction(libc::SIGABRT, &raw const action, std::ptr::null_mut()), 0);
+	}
+	let null = std::fs::File::open("/dev/null").unwrap();
+	let terminal = Some(OsHandle(null.as_raw_fd() as u64));
+	let a = sh(":");
+	let env = EnvView::default();
+	let mut sp = spec(&a, &env, PgroupSpec::Job { join: None, terminal });
+	sp.redirs = Some(ChildRedirs {
+		list:      vec![ChildRedir::Close { fd: 9 }],
+		exec_diag: BString::from("test: /bin/sh: "),
+	});
+	crate::sys::fail_restores(libc::ENOTRECOVERABLE, true);
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	let status = s.spawn(sp).map(|mut p| wait(&mut p));
+	crate::sys::fail_restores(0, false);
+	let mut mark = [0u8; 8];
+	// SAFETY: `mark` is valid for its length; the read end does not block.
+	let marked = unsafe { libc::read(fds[0], mark.as_mut_ptr().cast(), mark.len()) };
+	assert_eq!(
+		(status.map_err(|e| e.to_string()), marked),
+		(Ok(ExitStatus::Exited(126)), -1),
+		"the job's end, and the bytes the host's SIGABRT handler wrote"
+	);
+}
+
+/// Failure mode: a terminal handover outside a spawn
+/// (`crate::sys::tty::set_foreground`, which blocks `SIGTTOU` alone) whose
+/// restore of the thread's mask fails ends the whole process, the host of
+/// an embedded shell too. It must return the error instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_restore_after_a_terminal_handover_is_its_error() {
+	if !alone("a_failed_restore_after_a_terminal_handover_is_its_error") {
+		return;
+	}
+	let null = std::fs::File::open("/dev/null").unwrap();
+	crate::sys::fail_restores(libc::ENOTRECOVERABLE, false);
+	// SAFETY: getpgrp only reads this process's group.
+	let handed = crate::sys::tty::set_foreground(null.as_raw_fd(), unsafe { libc::getpgrp() });
+	crate::sys::fail_restores(0, false);
+	assert_eq!(handed.map_err(|e| e.raw_os_error()), Err(Some(libc::ENOTRECOVERABLE)));
+}
+
+/// A new session for this process, run [`alone`], with a new
+/// pseudo-terminal as its controlling terminal, whose foreground group is
+/// this process's: the master and the slave, and this process's group.
+/// The process ignores the hangup the close of the terminal sends its
+/// session's leader at the end.
+#[cfg(unix)]
+fn controlling_pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd, libc::pid_t) {
+	use std::os::fd::{FromRawFd as _, OwnedFd};
+
+	let (mut master, mut slave) = (-1, -1);
+	// SAFETY: openpty fills two new descriptors; the null pointers ask for
+	// no name and the default modes and size.
+	let opened = unsafe {
+		libc::openpty(
+			&raw mut master,
+			&raw mut slave,
+			std::ptr::null_mut(),
+			std::ptr::null_mut(),
+			std::ptr::null_mut(),
+		)
+	};
+	assert_eq!(opened, 0, "openpty: {}", io::Error::last_os_error());
+	// SAFETY: openpty returned both descriptors; nothing else owns them.
+	let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+	let tty = slave.as_raw_fd();
+	// SAFETY: this process runs alone and leads no group (its parent's
+	// spawn placed it in the parent's group), so it may start a session,
+	// which has no controlling terminal until the ioctl gives it `tty`.
+	unsafe {
+		libc::signal(libc::SIGHUP, libc::SIG_IGN);
+		assert!(libc::setsid() > 0, "setsid: {}", io::Error::last_os_error());
+		assert_eq!(
+			libc::ioctl(tty, libc::TIOCSCTTY as _, 0),
+			0,
+			"TIOCSCTTY: {}",
+			io::Error::last_os_error()
+		);
+	}
+	// SAFETY: getpgrp and tcgetpgrp only read.
+	let (ours, foreground) = unsafe { (libc::getpgrp(), libc::tcgetpgrp(tty)) };
+	assert_eq!(foreground, ours, "the session's terminal is ours to begin with");
+	(master, slave, ours)
+}
+
+/// The foreground group of terminal `tty`.
+#[cfg(unix)]
+fn foreground(tty: std::os::fd::RawFd) -> libc::pid_t {
+	// SAFETY: tcgetpgrp only reads.
+	unsafe { libc::tcgetpgrp(tty) }
+}
+
+/// That this process has no child left.
+#[cfg(unix)]
+fn no_child_left() {
+	// SAFETY: plain syscall; `WNOHANG` does not wait.
+	let left = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+	assert_eq!(left, -1, "the failed spawn left a child (pid {left})");
+}
+
+/// Failure mode: a foreground job's child takes its terminal, then a later
+/// step of its start fails (here its `chdir`). The spawn reports the error,
+/// the shell never registers the job, and the terminal stays with the dead
+/// child's group: the shell's next read of it gets `EIO`. The spawn must
+/// give the terminal back to the group that had it. Read with a
+/// controlling pseudo-terminal: `/dev/null` has no foreground group to
+/// lose.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_spawn_that_fails_after_its_terminal_handover_gives_the_terminal_back() {
+	if !alone("a_spawn_that_fails_after_its_terminal_handover_gives_the_terminal_back") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let a = sh(":");
+	let env = EnvView::default();
+	let terminal = Some(OsHandle(tty as u64));
+	let mut sp = spec(&a, &env, PgroupSpec::Job { join: None, terminal });
+	sp.cwd = b"/a-directory-this-test-never-made".as_bstr();
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	let spawned = s.spawn(sp).map(drop).map_err(|e| e.raw_os_error());
+	assert_eq!(
+		(spawned, foreground(tty)),
+		(Err(Some(libc::ENOENT)), ours),
+		"the spawn's error, and the terminal's foreground group (ours: {ours})"
+	);
+	no_child_left();
+}
+
+/// Failure mode: a foreground job's child takes its terminal, then its
+/// exec fails with `ETXTBSY` (a process holds the program open for
+/// writing): the spawn is kept for another try, and the terminal stays with
+/// the dead child's group meanwhile; a try after that one would read that
+/// group as the one to give it back to. The busy try must give it back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_spawn_gives_the_terminal_back_while_it_waits() {
+	use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
+
+	if !alone("a_busy_spawn_gives_the_terminal_back_while_it_waits") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let dir = tempfile::tempdir().unwrap();
+	let program = dir.path().join("busy");
+	let mut held = std::fs::File::create(&program).unwrap();
+	held.write_all(b"#!/bin/sh\n:\n").unwrap();
+	std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let a = argv(&[program.to_str().unwrap()]);
+	let env = EnvView::default();
+	let terminal = Some(OsHandle(tty as u64));
+	let sp = spec(&a, &env, PgroupSpec::Job { join: None, terminal });
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	let spawned = s.spawn(sp).map(drop).map_err(|e| e.raw_os_error());
+	drop(held);
+	assert_eq!(
+		(spawned, foreground(tty)),
+		(Err(Some(libc::ETXTBSY)), ours),
+		"the spawn's error, and the terminal's foreground group (ours: {ours})"
+	);
+	no_child_left();
+}
+
+/// Failure mode: a job that took the terminal after a spawn read its
+/// foreground group loses it to that spawn's failure, when the spawn's own
+/// child never had the terminal, or no longer has it: the give-back takes
+/// it from whatever group has it now. Only a terminal the failed attempt's
+/// group still has goes back: here the group of a failed attempt whose
+/// processes are gone does not give the job's terminal away. (No caller
+/// passes a live job's group: a child records only a group it leads.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_spawn_leaves_the_terminal_to_a_job_that_took_it_since() {
+	if !alone("a_failed_spawn_leaves_the_terminal_to_a_job_that_took_it_since") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let handover = super::Handover::of(Some(tty)).expect("the terminal's group");
+	// A live job takes the terminal: its spawn hands it over.
+	let a = sh("sleep 30");
+	let env = EnvView::default();
+	let terminal = Some(OsHandle(tty as u64));
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	let mut job = s
+		.spawn(spec(&a, &env, PgroupSpec::Job { join: None, terminal }))
+		.expect("the job");
+	let live = foreground(tty);
+	assert_ne!(live, ours, "the job took the terminal");
+	// The group of a failed attempt whose processes are gone.
+	let mut gone = std::process::Command::new("/bin/true");
+	std::os::unix::process::CommandExt::process_group(&mut gone, 0);
+	let mut gone = gone.spawn().expect("a short-lived group");
+	let gone_group = gone.id() as libc::pid_t;
+	let _ = gone.wait();
+	handover.give_back(gone_group);
+	let after = foreground(tty);
+	// SAFETY: plain syscalls on the test's own job and terminal.
+	unsafe {
+		libc::kill(-live, libc::SIGKILL);
+	}
+	let _ = wait(&mut job);
+	assert_eq!(
+		after, live,
+		"the terminal's foreground group after the give-back: the job's {live}, ours {ours}"
+	);
+}
+
+/// Failure mode: on the fork path (off Linux) the child takes the terminal
+/// in its `pre_exec`, then a later step fails (the restore of its mask
+/// right after the handover, a `dup2`, `setsid`, a limit, the exec):
+/// `Command::spawn` reports the error and the terminal stays with the dead
+/// child's group. The child must give it back before it reports. Run with
+/// std's `Command`, as the fork path is, on a controlling pseudo-terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pre_exec_that_fails_after_its_terminal_handover_gives_the_terminal_back() {
+	use std::os::unix::process::CommandExt as _;
+
+	if !alone("a_pre_exec_that_fails_after_its_terminal_handover_gives_the_terminal_back") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let mut seen = Vec::new();
+	for (case, failing_restore) in [("a later step", false), ("the handover's restore", true)] {
+		let mut cmd = std::process::Command::new("/bin/true");
+		cmd.process_group(0);
+		if failing_restore {
+			crate::sys::fail_restores(libc::ENOTRECOVERABLE, true);
+		}
+		// SAFETY: hand_over_in_child is async-signal-safe with a `rest` that
+		// is, as `pre_exec` requires.
+		unsafe {
+			cmd.pre_exec(move || {
+				super::hand_over_in_child(tty, tty + 1, Some(ours), || {
+					Err(io::Error::from_raw_os_error(libc::EIO))
+				})
+			});
+		}
+		let spawned = cmd.spawn().map(drop).map_err(|e| e.raw_os_error());
+		crate::sys::fail_restores(0, false);
+		seen.push((case, spawned, foreground(tty)));
+		if foreground(tty) != ours {
+			let _ = crate::sys::tty::set_foreground(tty, ours);
+		}
+	}
+	assert_eq!(
+		seen,
+		vec![
+			("a later step", Err(Some(libc::EIO)), ours),
+			("the handover's restore", Err(Some(libc::ENOTRECOVERABLE)), ours)
+		],
+		"each case's error, and the terminal's foreground group after it (ours: {ours})"
+	);
+}
+
+/// Failure mode: on the fork path (off Linux) a redirection of the job
+/// (`/nonexistent 10>/dev/null`) replaces, in the child, the descriptor of
+/// the terminal it took, before a later step fails: the child's give-back
+/// asks the redirected file, not the terminal, and the terminal stays with
+/// the dead child's group. The child must give it back through a copy no
+/// redirection replaces.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pre_exec_whose_redirection_replaced_the_terminal_still_gives_it_back() {
+	use std::os::unix::process::CommandExt as _;
+
+	if !alone("a_pre_exec_whose_redirection_replaced_the_terminal_still_gives_it_back") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let null = std::fs::File::open("/dev/null").unwrap();
+	let null = null.as_raw_fd();
+	let mut cmd = std::process::Command::new("/bin/true");
+	cmd.process_group(0);
+	// SAFETY: hand_over_in_child and dup2 are async-signal-safe, as
+	// `pre_exec` requires.
+	unsafe {
+		cmd.pre_exec(move || {
+			super::hand_over_in_child(tty, tty + 1, Some(ours), || {
+				libc::dup2(null, tty);
+				Err(io::Error::from_raw_os_error(libc::ENOENT))
+			})
+		});
+	}
+	let spawned = cmd.spawn().map(drop).map_err(|e| e.raw_os_error());
+	let after = foreground(tty);
+	if after != ours {
+		let _ = crate::sys::tty::set_foreground(tty, ours);
+	}
+	assert_eq!(
+		(spawned, after),
+		(Err(Some(libc::ENOENT)), ours),
+		"the spawn's error, and the terminal's foreground group (ours: {ours})"
+	);
+}
+
+/// Failure mode: a later member of a pipeline joins the live job's group
+/// (`PgroupSpec::Job { join: Some(..) }`) after the shell read the
+/// terminal's group as its own (it had the terminal back for a moment), and
+/// its start fails after its handover (here its `chdir`): the give-back
+/// takes the terminal from the live job and gives it to the shell. Only a
+/// group the failed child made itself is given back. The Linux counterpart
+/// of [`a_pre_exec_that_joined_a_live_job_leaves_it_the_terminal`].
+#[cfg(target_os = "linux")]
+#[test]
+fn a_spawn_that_joined_a_live_job_leaves_it_the_terminal() {
+	if !alone("a_spawn_that_joined_a_live_job_leaves_it_the_terminal") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let a = sh("sleep 30");
+	let env = EnvView::default();
+	let terminal = Some(OsHandle(tty as u64));
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	let mut job = s
+		.spawn(spec(&a, &env, PgroupSpec::Job { join: None, terminal }))
+		.expect("the job");
+	let live = foreground(tty);
+	assert_ne!(live, ours, "the job took the terminal");
+	// The shell has the terminal back when the next member starts.
+	crate::sys::tty::set_foreground(tty, ours).expect("the terminal back");
+	let b = sh(":");
+	let join = Some(u32::try_from(live).expect("a group id"));
+	let mut sp = spec(&b, &env, PgroupSpec::Job { join, terminal });
+	sp.cwd = b"/a-directory-this-test-never-made".as_bstr();
+	let spawned = s.spawn(sp).map(drop).map_err(|e| e.raw_os_error());
+	let after = foreground(tty);
+	// SAFETY: plain syscall on the test's own job.
+	unsafe { libc::kill(-live, libc::SIGKILL) };
+	let _ = wait(&mut job);
+	assert_eq!(
+		(spawned, after),
+		(Err(Some(libc::ENOENT)), live),
+		"the spawn's error, and the terminal's foreground group: the job's {live}, ours {ours}"
+	);
+}
+
+/// Failure mode: on the fork path (off Linux) a child that joins a live
+/// job's group (a later member of a pipeline) fails after it read the
+/// terminal's group as the shell's (the job took the terminal since): its
+/// give-back takes the terminal from the live job. A child gives back only
+/// a group it made itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pre_exec_that_joined_a_live_job_leaves_it_the_terminal() {
+	use std::os::unix::process::CommandExt as _;
+
+	if !alone("a_pre_exec_that_joined_a_live_job_leaves_it_the_terminal") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let a = sh("sleep 30");
+	let env = EnvView::default();
+	let terminal = Some(OsHandle(tty as u64));
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	let mut job = s
+		.spawn(spec(&a, &env, PgroupSpec::Job { join: None, terminal }))
+		.expect("the job");
+	let live = foreground(tty);
+	assert_ne!(live, ours, "the job took the terminal");
+	let mut cmd = std::process::Command::new("/bin/true");
+	cmd.process_group(live);
+	// SAFETY: hand_over_in_child is async-signal-safe with a `rest` that
+	// is, as `pre_exec` requires.
+	unsafe {
+		cmd.pre_exec(move || {
+			super::hand_over_in_child(tty, tty + 1, Some(ours), || {
+				Err(io::Error::from_raw_os_error(libc::ENOENT))
+			})
+		});
+	}
+	let spawned = cmd.spawn().map(drop).map_err(|e| e.raw_os_error());
+	let after = foreground(tty);
+	// SAFETY: plain syscall on the test's own job.
+	unsafe { libc::kill(-live, libc::SIGKILL) };
+	let _ = wait(&mut job);
+	assert_eq!(
+		(spawned, after),
+		(Err(Some(libc::ENOENT)), live),
+		"the spawn's error, and the terminal's foreground group: the job's {live}, ours {ours}"
+	);
+}
+
+/// The body of the tests of a foreground job whose program is missing and
+/// whose redirection (`/nonexistent 10>/dev/null`) replaces the descriptor
+/// number of its terminal in the child: the spawn fails, and the terminal
+/// goes back to this process's group. Run alone, on a controlling
+/// pseudo-terminal.
+#[cfg(unix)]
+fn a_missing_program_with_its_terminal_redirected_gives_the_terminal_back() {
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let a = argv(&["/a-program-this-test-never-made"]);
+	let env = EnvView::default();
+	let terminal = Some(OsHandle(tty as u64));
+	let mut sp = spec(&a, &env, PgroupSpec::Job { join: None, terminal });
+	sp.extra_fds = vec![(tty, StdioSpec::Null)];
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	let spawned = s.spawn(sp).map(drop).map_err(|e| e.raw_os_error());
+	assert_eq!(
+		(spawned, foreground(tty)),
+		(Err(Some(libc::ENOENT)), ours),
+		"the spawn's error, and the terminal's foreground group (ours: {ours})"
+	);
+	no_child_left();
+}
+
+/// [`a_missing_program_with_its_terminal_redirected_gives_the_terminal_back`]
+/// on the vfork path.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_program_with_its_terminal_redirected_gives_the_terminal_back_by_vfork() {
+	if alone("a_missing_program_with_its_terminal_redirected_gives_the_terminal_back_by_vfork") {
+		a_missing_program_with_its_terminal_redirected_gives_the_terminal_back();
+	}
+}
+
+/// [`a_missing_program_with_its_terminal_redirected_gives_the_terminal_back`]
+/// on the fork path, whose child gives the terminal back itself; macOS
+/// only, so the macOS row runs it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_missing_program_with_its_terminal_redirected_gives_the_terminal_back_by_fork() {
+	if alone("a_missing_program_with_its_terminal_redirected_gives_the_terminal_back_by_fork") {
+		a_missing_program_with_its_terminal_redirected_gives_the_terminal_back();
+	}
+}
+
+/// Failure mode: a foreground job the shell undoes because no waiter thread
+/// could start for it (`watch` failed) is killed, group and all, but its
+/// terminal stays with its group: the group's other process (here the
+/// `sleep` its shell forked) is dying or a zombie when the give-back asks
+/// whether the group is empty, so the give-back passes, and once that
+/// process is gone the terminal is left with a dead group. This process
+/// reaps its orphans (`PR_SET_CHILD_SUBREAPER`), so the killed `sleep`
+/// stays its zombie until the test has looked.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_undone_for_want_of_a_waiter_gives_the_terminal_back() {
+	if !alone("a_job_undone_for_want_of_a_waiter_gives_the_terminal_back") {
+		return;
+	}
+	// SAFETY: plain prctl on this process, run alone.
+	let subreaper = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+	assert_eq!(subreaper, 0, "{}", io::Error::last_os_error());
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let a = sh("sleep 30; :");
+	let env = EnvView::default();
+	let terminal = Some(OsHandle(tty as u64));
+	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	super::FAIL_WATCH.set(true);
+	let spawned = s.spawn(spec(&a, &env, PgroupSpec::Job { join: None, terminal }));
+	super::FAIL_WATCH.set(false);
+	let spawned = spawned.map(drop).map_err(|e| e.raw_os_error());
+	let after = foreground(tty);
+	// The killed `sleep`, this process's zombie now.
+	// SAFETY: plain syscall; reaps this process's own children.
+	while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
+	assert_eq!(
+		(spawned, after),
+		(Err(Some(libc::EAGAIN)), ours),
+		"the spawn's error, and the terminal's foreground group (ours: {ours})"
+	);
+}
+
+/// Failure mode: the spawn's threads (`omp-reap`; `omp-spawn` before its
+/// `serve` blocks every signal) open a fault signal their creator blocked
+/// on purpose (an embedding host that takes `SIGTRAP` itself with
+/// `sigtimedwait`): a process-directed one then goes to the reaper, and its
+/// handler runs, instead of staying pending for the host. They keep every
+/// block their creator had.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_spawns_threads_keep_the_fault_signals_their_creator_blocked() {
+	let (sent, got) = std::sync::mpsc::channel();
+	thread::spawn(move || {
+		change_mask(libc::SIG_BLOCK, (1 << (libc::SIGTRAP - 1)) | (1 << (libc::SIGSEGV - 1)));
+		super::vfork::spawn_blocked("test-blocked", move || {
+			let _ = sent.send(thread_mask());
+		})
+		.expect("start the thread");
+	})
+	.join()
+	.expect("the creating thread returns");
+	let mask = got.recv().expect("the thread's mask");
+	let blocked = |sig: libc::c_int| mask & (1 << (sig - 1)) != 0;
+	assert_eq!(
+		[libc::SIGTRAP, libc::SIGSEGV, libc::SIGINT].map(blocked),
+		[true, true, true],
+		"TRAP, SEGV and INT blocked on the thread (mask {mask:#x})"
+	);
+}
+
 /// System calls a seccomp filter refuses, as a container's or a sandbox's
 /// syscall filter may. The vfork child shares the host's memory: the spawn
 /// must not clone while its launcher's signals stay deliverable, nor start
@@ -3678,6 +4268,147 @@ mod refused_calls {
 		super::alone(&format!("refused_calls::{name}"))
 	}
 
+	/// [`super::alone_aborts`] for test `name` of this module.
+	fn alone_aborts(name: &str) -> Option<String> {
+		super::alone_aborts(&format!("refused_calls::{name}"))
+	}
+
+	/// The filter of the restore tests: every `SIG_SETMASK` whose set lies on
+	/// the thread's stack `stack` is refused, as a thread's restore of the mask
+	/// it saved there before it started another thread is (glibc's own restore
+	/// after `pthread_create` too).
+	fn refuse_restores(stack: Range<u64>) -> Filter {
+		let restore = [Cond::Is(0, libc::SIG_SETMASK as u32), Cond::In(1, stack)];
+		Filter::default().refuse(libc::SYS_rt_sigprocmask, &restore, REFUSED)
+	}
+
+	/// Failure mode: the thread that starts the process's reaper and its own
+	/// launcher, which blocks the host's signals around each start, goes on
+	/// once its restore of its mask was refused: it would keep the shell's
+	/// signals blocked, and in `obash` no signal sent to the shell would reach
+	/// it. The process must end there, naming the error, and spawn nothing.
+	#[test]
+	fn a_refused_restore_after_the_spawns_threads_start_ends_the_process() {
+		let Some(said) =
+			alone_aborts("a_refused_restore_after_the_spawns_threads_start_ends_the_process")
+		else {
+			let spawned = spawn_under(&[], false, refuse_restores);
+			panic!(
+				"the thread went on with mask {:#x} after its restore was refused: {:?}",
+				spawned.mask, spawned.result
+			);
+		};
+		assert!(said.contains("the signal mask could not be restored"), "{said}");
+	}
+
+	/// Failure mode: a thread that starts a helper thread
+	/// ([`crate::sys::thread::spawn_helper`]), with every signal blocked
+	/// around the start, goes on once its restore of its mask was refused.
+	#[test]
+	fn a_refused_restore_after_a_helper_threads_start_ends_the_process() {
+		let Some(said) =
+			alone_aborts("a_refused_restore_after_a_helper_threads_start_ends_the_process")
+		else {
+			let started = under(false, refuse_restores, || {
+				crate::sys::thread::spawn_helper(thread::Builder::new(), || {}).map(|t| t.join())
+			});
+			panic!(
+				"the thread went on with mask {:#x} after its restore was refused: {:?}",
+				started.mask,
+				started.result.is_ok()
+			);
+		};
+		assert!(said.contains("the signal mask could not be restored"), "{said}");
+	}
+
+	/// The filter of the block tests: every `SIG_BLOCK` whose set lies on
+	/// the thread's stack `stack` is refused, as a thread's block of the
+	/// signals it masks around a thread start, a fork or a terminal handover
+	/// is (glibc's own block in `pthread_create` reads a set of the library).
+	fn refuse_blocks(stack: Range<u64>) -> Filter {
+		let block = [Cond::Is(0, libc::SIG_BLOCK as u32), Cond::In(1, stack)];
+		Filter::default().refuse(libc::SYS_rt_sigprocmask, &block, REFUSED)
+	}
+
+	/// The errno of a refused block, and the thread's mask after it.
+	fn refused<T>(under: &Under<io::Result<T>>) -> (Option<c_int>, u64) {
+		(
+			under
+				.result
+				.as_ref()
+				.err()
+				.and_then(io::Error::raw_os_error),
+			under.mask,
+		)
+	}
+
+	/// Failure mode: a helper thread starts although the block of the signals
+	/// it must not take was refused, so it takes them; and the caller's
+	/// restore of the zeroed set it read nothing into clears its mask.
+	#[test]
+	fn a_refused_block_before_a_helper_threads_start_fails_the_start() {
+		if !alone("a_refused_block_before_a_helper_threads_start_fails_the_start") {
+			return;
+		}
+		let started = under(false, refuse_blocks, || {
+			crate::sys::thread::spawn_helper(thread::Builder::new(), || {}).map(drop)
+		});
+		assert_eq!(
+			refused(&started),
+			(Some(REFUSED), THREAD_MASK),
+			"the start's errno and the thread's mask"
+		);
+	}
+
+	/// Failure mode: a terminal handover goes on although its block of
+	/// `SIGTTOU` was refused, and its restore of the zeroed set clears the
+	/// thread's mask.
+	#[test]
+	fn a_refused_block_before_a_terminal_handover_fails_the_handover() {
+		if !alone("a_refused_block_before_a_terminal_handover_fails_the_handover") {
+			return;
+		}
+		use std::os::fd::AsRawFd as _;
+
+		let null = std::fs::File::open("/dev/null").unwrap();
+		let handed = under(false, refuse_blocks, || {
+			// SAFETY: getpgrp only reads this process's group.
+			crate::sys::tty::set_foreground(null.as_raw_fd(), unsafe { libc::getpgrp() })
+		});
+		assert_eq!(
+			refused(&handed),
+			(Some(REFUSED), THREAD_MASK),
+			"the handover's errno and the thread's mask"
+		);
+	}
+
+	/// Failure mode: the fork with redirections forks although its block of
+	/// every signal was refused, so a signal can run a host handler in the
+	/// child, and the parent's restore of the zeroed set clears its mask.
+	#[test]
+	fn a_refused_block_before_the_fork_with_redirections_fails_the_spawn() {
+		if !alone("a_refused_block_before_the_fork_with_redirections_fails_the_spawn") {
+			return;
+		}
+		let a = super::sh(":");
+		let env = super::EnvView::default();
+		let s = super::spawner(super::Sessions::Share, Duration::from_millis(100));
+		let spawned = under(false, refuse_blocks, || {
+			let mut sp = super::spec(&a, &env, super::NEW);
+			sp.redirs = Some(super::ChildRedirs {
+				list:      vec![super::ChildRedir::Close { fd: 9 }],
+				exec_diag: super::BString::from("test: /bin/sh: "),
+			});
+			s.spawn(sp).map(|mut p| super::wait(&mut p))
+		});
+		assert_eq!(
+			refused(&spawned),
+			(Some(REFUSED), THREAD_MASK),
+			"the spawn's errno and the thread's mask"
+		);
+		assert_no_child();
+	}
+
 	/// That this process has no child: the test runs alone in it.
 	fn assert_no_child() {
 		// SAFETY: plain syscall; `WNOHANG` does not wait.
@@ -3860,6 +4591,209 @@ mod refused_calls {
 		assert_eq!(mask, THREAD_MASK, "the spawning thread's mask");
 		assert!(launcher_ended, "the launcher did not reap the program and end");
 		assert_no_child();
+	}
+
+	/// The spawn, on [`under`]'s thread with `refuse` (waiting for its
+	/// launchers to end where `retires`), of the foreground job `script`, in
+	/// `cwd` where given, on the controlling terminal `tty`: whether it
+	/// failed, and the terminal's foreground group right after it.
+	fn job_under(
+		tty: c_int,
+		script: &str,
+		cwd: Option<&'static [u8]>,
+		retires: bool,
+		refuse: impl FnOnce(Range<u64>) -> Filter + Send,
+	) -> Under<(bool, libc::pid_t)> {
+		let a = super::sh(script);
+		let env = super::EnvView::default();
+		let s = super::spawner(super::Sessions::Share, Duration::from_millis(100));
+		under(retires, refuse, || {
+			let terminal = Some(super::OsHandle(tty as u64));
+			let mut sp = super::spec(&a, &env, super::PgroupSpec::Job { join: None, terminal });
+			if let Some(cwd) = cwd {
+				sp.cwd = bstr::ByteSlice::as_bstr(cwd);
+			}
+			let failed = s.spawn(sp).is_err();
+			(failed, super::foreground(tty))
+		})
+	}
+
+	/// Failure mode: a foreground job whose program exec'd and was then
+	/// ended by its launcher (the launcher's unblock refused) fails, and the
+	/// terminal stays with the ended program's group. The spawn gives it
+	/// back, as for a failure before the exec.
+	#[test]
+	fn a_job_whose_program_ran_and_was_ended_gives_the_terminal_back() {
+		if !alone("a_job_whose_program_ran_and_was_ended_gives_the_terminal_back") {
+			return;
+		}
+		let (_master, slave, ours) = super::controlling_pty();
+		let tty = std::os::fd::AsRawFd::as_raw_fd(&slave);
+		let spawned = job_under(tty, "exec sleep 30", None, true, |_| refuse_unblock(false));
+		assert_eq!(
+			spawned.result,
+			(true, ours),
+			"whether the spawn failed, and the terminal's foreground group (ours: {ours})"
+		);
+		assert!(spawned.launcher_ended, "the launcher did not end");
+		assert_no_child();
+	}
+
+	/// Failure mode: a foreground job whose program exec'd and could not be
+	/// ended (the launcher's unblock and kill refused) fails while the
+	/// program runs, and the give-back takes the terminal from the running
+	/// program: its next read of the terminal stops it. The terminal stays
+	/// with a group that still has a process.
+	#[test]
+	fn a_job_whose_program_still_runs_keeps_the_terminal() {
+		if !alone("a_job_whose_program_still_runs_keeps_the_terminal") {
+			return;
+		}
+		let (_master, slave, ours) = super::controlling_pty();
+		let tty = std::os::fd::AsRawFd::as_raw_fd(&slave);
+		let spawned = job_under(tty, "exec sleep 30", None, false, |_| refuse_unblock(true));
+		let (failed, after) = spawned.result;
+		if after != ours {
+			// SAFETY: plain syscall on the group of the test's own program.
+			unsafe { libc::kill(-after, libc::SIGKILL) };
+		}
+		assert!(failed, "the spawn did not fail");
+		assert_ne!(after, ours, "the terminal went back from the running program");
+		assert!(launchers_down_to(0), "the launcher did not reap the program and end");
+		assert_no_child();
+	}
+
+	/// Failure mode: a foreground job whose program exec'd, forked (`sleep
+	/// 30; :` keeps its shell), and was ended by its launcher (the launcher's
+	/// unblock refused; it waits until the shell forked)
+	/// fails, but only the program's own process is ended: its child goes on
+	/// in the job's group, which keeps the terminal with no job of the
+	/// shell's to wait for it. The launcher ends the whole group the child
+	/// made, and the spawn gives the terminal back. This process reaps its
+	/// orphans (`PR_SET_CHILD_SUBREAPER`), so the killed `sleep` stays its
+	/// zombie until the test has looked.
+	#[test]
+	fn a_job_whose_forking_program_was_ended_gives_the_terminal_back() {
+		if !alone("a_job_whose_forking_program_was_ended_gives_the_terminal_back") {
+			return;
+		}
+		// SAFETY: plain prctl on this process, run alone.
+		assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+		let (_master, slave, ours) = super::controlling_pty();
+		let tty = std::os::fd::AsRawFd::as_raw_fd(&slave);
+		vfork::RAN_WAITS_FOR_A_CHILD.store(true, Ordering::Relaxed);
+		let spawned = job_under(tty, "sleep 30; :", None, true, |_| refuse_unblock(false));
+		vfork::RAN_WAITS_FOR_A_CHILD.store(false, Ordering::Relaxed);
+		let (failed, after) = spawned.result;
+		if after != ours {
+			// SAFETY: plain syscall on the group of the test's own program.
+			unsafe { libc::kill(-after, libc::SIGKILL) };
+		}
+		// SAFETY: plain syscall; reaps this process's own children.
+		while unsafe { libc::waitpid(-1, ptr::null_mut(), 0) } > 0 {}
+		assert_eq!(
+			(failed, after),
+			(true, ours),
+			"whether the spawn failed, and the terminal's foreground group (ours: {ours})"
+		);
+	}
+
+	/// Failure mode: a foreground job the shell undoes because no waiter
+	/// thread could start for it, whose kill of the job's group is refused,
+	/// gives the terminal back all the same once the job's first process
+	/// exits on its own: what that process forked still runs in the group
+	/// (here `sleep 30 &`), and its next read of the terminal stops it. The
+	/// terminal goes back only after a kill that took.
+	#[test]
+	fn a_job_undone_with_its_kill_refused_keeps_the_terminal() {
+		if !alone("a_job_undone_with_its_kill_refused_keeps_the_terminal") {
+			return;
+		}
+		// SAFETY: plain prctl on this process, run alone.
+		let subreaper = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+		assert_eq!(subreaper, 0, "{}", io::Error::last_os_error());
+		let (_master, slave, ours) = super::controlling_pty();
+		let tty = std::os::fd::AsRawFd::as_raw_fd(&slave);
+		let a = super::sh("sleep 30 & sleep 1");
+		let env = super::EnvView::default();
+		let s = super::spawner(super::Sessions::Share, Duration::from_millis(100));
+		let spawned = under(
+			false,
+			|_| {
+				Filter::default().refuse(libc::SYS_kill, &[Cond::Is(1, libc::SIGKILL as u32)], REFUSED)
+			},
+			|| {
+				let terminal = Some(super::OsHandle(tty as u64));
+				let sp = super::spec(&a, &env, super::PgroupSpec::Job { join: None, terminal });
+				super::super::FAIL_WATCH.set(true);
+				let failed = s.spawn(sp).is_err();
+				super::super::FAIL_WATCH.set(false);
+				(failed, super::foreground(tty))
+			},
+		);
+		let (failed, after) = spawned.result;
+		if after != ours {
+			// SAFETY: plain syscall on the group of the test's own job.
+			unsafe { libc::kill(-after, libc::SIGKILL) };
+		}
+		// SAFETY: plain syscall; reaps this process's own children.
+		while unsafe { libc::waitpid(-1, ptr::null_mut(), 0) } > 0 {}
+		assert!(failed, "the spawn did not fail");
+		assert_ne!(after, ours, "the terminal went back from the job's running process");
+	}
+
+	/// Failure mode: a foreground job whose program exec'd and was ended by
+	/// its launcher (the launcher's unblock refused), whose wait for it is
+	/// refused too, counts as not ended: the launcher reports no group, and
+	/// the terminal stays with the group it killed whole. The give-back is
+	/// decided on the kill, which reached every process of the group.
+	#[test]
+	fn a_job_whose_ended_program_could_not_be_waited_for_gives_the_terminal_back() {
+		if !alone("a_job_whose_ended_program_could_not_be_waited_for_gives_the_terminal_back") {
+			return;
+		}
+		let (_master, slave, ours) = super::controlling_pty();
+		let tty = std::os::fd::AsRawFd::as_raw_fd(&slave);
+		vfork::prepare().unwrap();
+		let spawned = job_under(tty, "exec sleep 30", None, true, |_| {
+			refuse_unblock(false)
+				.refuse(libc::SYS_wait4, &[], REFUSED)
+				.refuse(libc::SYS_waitid, &[], REFUSED)
+		});
+		assert!(childless_within_settle(), "the reaper did not collect the program");
+		assert_eq!(
+			spawned.result,
+			(true, ours),
+			"whether the spawn failed, and the terminal's foreground group (ours: {ours})"
+		);
+	}
+
+	/// Failure mode: a foreground job whose child failed before its exec
+	/// (its `chdir`) after it took the terminal, and whose launcher may not
+	/// wait for it (a filter refuses its waits), hands the child to the
+	/// process's reaper as a zombie: the give-back finds the group not
+	/// empty and passes, and once the reaper reaped the child, the terminal
+	/// is left with a dead group.
+	#[test]
+	fn a_job_whose_child_failed_unreaped_gives_the_terminal_back() {
+		if !alone("a_job_whose_child_failed_unreaped_gives_the_terminal_back") {
+			return;
+		}
+		let (_master, slave, ours) = super::controlling_pty();
+		let tty = std::os::fd::AsRawFd::as_raw_fd(&slave);
+		vfork::prepare().unwrap();
+		let spawned = job_under(tty, ":", Some(b"/a-directory-this-test-never-made"), true, |_| {
+			Filter::default()
+				.refuse(libc::SYS_wait4, &[], REFUSED)
+				.refuse(libc::SYS_waitid, &[], REFUSED)
+		});
+		assert!(childless_within_settle(), "the reaper did not collect the child");
+		assert_eq!(
+			(spawned.result, super::foreground(tty)),
+			((true, ours), ours),
+			"whether the spawn failed and the terminal's group right after it, and that group once \
+			 the child was reaped (ours: {ours})"
+		);
 	}
 
 	/// Failure mode: a spawn that joins a group fails after its program

@@ -133,10 +133,23 @@ struct Mailbox {
 /// stack) per external, about a tenth of a spawn's cost on Linux.
 static IDLE: Mutex<Vec<Arc<Mailbox>>> = Mutex::new(Vec::new());
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	/// Tests: [`watch`] on this thread fails with `EAGAIN`, as where no
+	/// waiter thread can start, once the process it was to wait for has a
+	/// child of its own ([`vfork::tests_wait_for_a_child`]).
+	pub(super) static FAIL_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Wait for the exit of `pid` on a parked waiter, or a new one: it records
 /// the status in `tracker` and reaps the process when nobody holds its
 /// `ExtProc` any more.
 fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()> {
+	#[cfg(all(test, target_os = "linux"))]
+	if FAIL_WATCH.get() {
+		vfork::tests_wait_for_a_child(pid);
+		return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+	}
 	let parked = IDLE.lock().pop();
 	if let Some(mb) = parked {
 		*mb.job.lock() = Some((pid, tracker, shared));
@@ -625,11 +638,21 @@ fn job_terminal(place: Place, pgroup: PgroupSpec) -> io::Result<Option<RawFd>> {
 
 /// Make `pgid` the foreground group of terminal `tty` (zsh `attachtty`),
 /// with `SIGTTOU` blocked: the caller may itself be in a background group
-/// by now (the shell after its job took the terminal). The mask goes back
-/// through `crate::sys::restore_mask`, which keeps a block of glibc's
-/// signals 32 and 33. Async-signal-safe: the forked child calls it before
-/// it execs.
-fn attach_tty(tty: RawFd, pgid: i32) {
+/// by now (the shell after its job took the terminal). The handover's own
+/// failure is harmless (the child has exec'd, or the descriptor is no
+/// terminal) and not reported. The mask goes back through
+/// `crate::sys::try_restore_mask`, which keeps a block of glibc's signals
+/// 32 and 33. Fails where the block or the restore is refused.
+/// Async-signal-safe: the fork path's `pre_exec` calls it through
+/// [`hand_over_in_child`], which gives the terminal back where a restore
+/// refused after the handover, or a later step, fails the spawn.
+fn attach_tty(tty: RawFd, pgid: i32) -> io::Result<()> {
+	attach_tty_reporting(tty, pgid, &mut false)
+}
+
+/// [`attach_tty`], setting `handed` where the `tcsetpgrp` took: a refused
+/// restore of the mask after it still fails the call.
+fn attach_tty_reporting(tty: RawFd, pgid: i32, handed: &mut bool) -> io::Result<()> {
 	// SAFETY: sigset_t is plain data; the calls only read and write the sets
 	// passed, and tcsetpgrp takes no pointers.
 	unsafe {
@@ -637,10 +660,110 @@ fn attach_tty(tty: RawFd, pgid: i32) {
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigemptyset(&raw mut ttou);
 		libc::sigaddset(&raw mut ttou, libc::SIGTTOU);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
-		libc::tcsetpgrp(tty, pgid);
-		crate::sys::restore_mask(&old);
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
+		if blocked != 0 {
+			return Err(io::Error::from_raw_os_error(blocked));
+		}
+		*handed = libc::tcsetpgrp(tty, pgid) == 0;
+		crate::sys::try_restore_mask(&old)
 	}
+}
+
+/// A foreground job's terminal and the group in its foreground before the
+/// spawn that hands it to the job's child ([`Handover::give_back`]).
+#[derive(Clone, Copy)]
+struct Handover {
+	tty:    RawFd,
+	before: libc::pid_t,
+}
+
+impl Handover {
+	/// The terminal `tty` a spawn hands its child, with its foreground group
+	/// now; none without a terminal, or where `tcgetpgrp` fails (a
+	/// descriptor that is no terminal: no group to lose).
+	fn of(tty: Option<RawFd>) -> Option<Self> {
+		let tty = tty?;
+		// SAFETY: tcgetpgrp takes no pointers.
+		let before = unsafe { libc::tcgetpgrp(tty) };
+		(before > 0).then_some(Self { tty, before })
+	}
+
+	/// After a spawn that failed once its child made `given_to`, a group the
+	/// child led and of which nothing can still run (the child failed before
+	/// its exec, or the shell ended the whole group), the terminal's
+	/// foreground group: give the terminal back to the group that had it
+	/// before, where `given_to` still has it. No job is registered for such
+	/// a group, so nothing else would give it back, and the shell's next
+	/// read of the terminal would get `EIO`. The callers pass no group the
+	/// child joined and none a program it could not end still runs in.
+	/// Whether the group is empty yet is not asked: a killed process stays
+	/// in it as a zombie until it is reaped, maybe by another thread or by
+	/// `init`, and nothing would ask again. A group that took the terminal
+	/// since (a job of the shell's) keeps it. Through
+	/// [`crate::sys::tty::set_foreground`], with `SIGTTOU` blocked: the
+	/// shell is in the background by then. A give-back that fails leaves the
+	/// terminal so; the caller reports the spawn's own error.
+	fn give_back(self, given_to: libc::pid_t) {
+		if given_to <= 0 || given_to == self.before {
+			return;
+		}
+		// SAFETY: tcgetpgrp takes no pointers.
+		if unsafe { libc::tcgetpgrp(self.tty) } == given_to {
+			let _ = crate::sys::tty::set_foreground(self.tty, self.before);
+		}
+	}
+}
+
+/// In a forked child, before its exec (the fork path's `pre_exec`): make
+/// the child's group the foreground of `tty` ([`attach_tty`]), then run
+/// `rest`, the steps up to the exec. Where the handover's restore of the
+/// mask or a step of `rest` fails, give the terminal back to `before`, the
+/// group that had it before the spawn, and return the error:
+/// `Command::spawn` reports it, and no job is registered for the child.
+/// The give-back is made only where the child leads its group (it made it:
+/// a group it joined is a live job's, and `before` may be older than that
+/// job's own handover), its handover took, and its group still has the
+/// terminal. It goes through a close-on-exec copy of `tty` numbered
+/// `floor` or above, made before `rest`, whose redirections may replace
+/// `tty` itself (`10>/dev/null`) but no descriptor from `floor` up; where
+/// no copy can be made, through `tty`. `SIGTTOU` is blocked for it, as the
+/// child is in the background group by then; the child exits after its
+/// error. Async-signal-safe when `rest` is.
+#[cfg(any(test, not(target_os = "linux")))]
+fn hand_over_in_child(
+	tty: RawFd,
+	floor: RawFd,
+	before: Option<libc::pid_t>,
+	rest: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+	// SAFETY: getpgrp and getpid take no arguments; fcntl duplicates a
+	// descriptor of this process.
+	let (mine, leads, copy) = unsafe {
+		let mine = libc::getpgrp();
+		let copy = libc::fcntl(tty, libc::F_DUPFD_CLOEXEC, floor.max(tty + 1));
+		(mine, mine == libc::getpid(), if copy < 0 { tty } else { copy })
+	};
+	let mut handed = false;
+	let result = attach_tty_reporting(tty, mine, &mut handed).and_then(|()| rest());
+	if result.is_err()
+		&& handed
+		&& leads
+		&& let Some(before) = before
+		&& before != mine
+	{
+		// SAFETY: sigset_t is plain data; the calls only read and write the
+		// sets passed, and tcgetpgrp and tcsetpgrp take no pointers.
+		unsafe {
+			let mut ttou = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigemptyset(&raw mut ttou);
+			libc::sigaddset(&raw mut ttou, libc::SIGTTOU);
+			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, std::ptr::null_mut());
+			if libc::tcgetpgrp(copy) == mine {
+				libc::tcsetpgrp(copy, before);
+			}
+		}
+	}
+	result
 }
 
 /// Whether to try joining group `pgid`: never when its leader lives in
@@ -956,6 +1079,7 @@ fn try_start(shared: &Arc<Shared>, spec: SpawnSpec<'_>) -> io::Result<Started> {
 	let pumps = Pumps::new(pumps, feeds, &tracker);
 	let program =
 		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
+	let handover = Handover::of(tty);
 	let launched = match &redirs {
 		Some(redirs) => fork_redirs(&program, &fds, place, redirs, None),
 		None => launch(&shared.state, &program, &fds, place),
@@ -971,6 +1095,8 @@ fn try_start(shared: &Arc<Shared>, spec: SpawnSpec<'_>) -> io::Result<Started> {
 			fork_redirs(&program, &fds, place, &waits, Some((&report, status)))
 		},
 		OnBusy::Retry | OnBusy::Child { .. } if redirs.is_none() && is_busy(&launched) => {
+			// A child that took the terminal before its exec was refused gave
+			// it back with its failure ([`vfork_exec`]).
 			at_busy_wait();
 			let kept = Kept { pgroup, lineage, tracker, pumps };
 			return Busy::keep(shared, &program, fds, place, kept)
@@ -982,7 +1108,12 @@ fn try_start(shared: &Arc<Shared>, spec: SpawnSpec<'_>) -> io::Result<Started> {
 	// (and what it forks) closes its own.
 	drop(fds);
 	let (pid, place) = launched?;
-	Ok(Started::Done(started(shared, pid, place, tty, Kept { pgroup, lineage, tracker, pumps })))
+	Ok(Started::Done(started(shared, pid, place, tty, handover, Kept {
+		pgroup,
+		lineage,
+		tracker,
+		pumps,
+	})))
 }
 
 /// What a spawn keeps from its preparation for the process it starts.
@@ -996,14 +1127,18 @@ struct Kept {
 }
 
 /// The external `pid`, spawned at `place`: placed, recorded and watched.
+/// `handover`: the job's terminal `tty` and its foreground group before the
+/// spawn, given back where the job is undone here.
 fn started(
 	shared: &Arc<Shared>,
 	pid: i32,
 	place: Place,
 	tty: Option<RawFd>,
+	handover: Option<Handover>,
 	kept: Kept,
 ) -> io::Result<Box<dyn ExtProc>> {
 	let Kept { pgroup, lineage, tracker, pumps } = kept;
+	let mut job_group = 0;
 	if let PgroupSpec::Job { .. } = pgroup
 		&& let Place::Group(pgid) = place
 	{
@@ -1012,10 +1147,21 @@ fn started(
 		// terminal's next read cannot come before the child is in it. After
 		// the child's exec this fails harmlessly (`EACCES`).
 		let want = if pgid == 0 { pid } else { pgid };
+		job_group = want;
 		// SAFETY: plain syscall without pointer arguments.
 		unsafe { libc::setpgid(pid, want) };
 		if let Some(tty) = tty {
-			attach_tty(tty, want);
+			// The job runs by now, so its spawn does not fail for this. A
+			// refused block skips this side of the handover: until the
+			// child's own `tcsetpgrp` runs (before its exec), the terminal
+			// stays the shell's, and a key such as `^C` typed then signals
+			// the shell's group, not the job's. A refused restore leaves
+			// `SIGTTOU` blocked on this thread: a write of its from the
+			// background is not stopped, and every process it starts after
+			// inherits the block (the shell's own forks, and off Linux each
+			// program the fork path starts: std's `Command` keeps the
+			// parent's mask).
+			let _ = attach_tty(tty, want);
 		}
 	}
 	let scope = Scope::of(place, pid);
@@ -1039,9 +1185,16 @@ fn started(
 	let parked = false;
 	if !parked && let Err(e) = watch(pid, Arc::clone(&tracker), Arc::clone(shared)) {
 		// Without a waiter nobody would observe the exit: undo the spawn
-		// (the child is unreaped, so its scope is still ours).
-		let _ = scope.signal(Signal::Kill);
+		// (the child is unreaped, so its scope is still ours), and the
+		// job's handover of its terminal where the kill took: it reached
+		// every process of the job's group, also of a group the job joined
+		// (whose registered members it ends too). A refused kill leaves the
+		// terminal with the group, whose other processes may still run.
+		let killed = scope.signal(Signal::Kill).is_ok();
 		shared.state.reap(pid);
+		if killed && let Some(handover) = handover {
+			handover.give_back(job_group);
+		}
 		return Err(e);
 	}
 	Ok(Box::new(UnixProc {
@@ -1118,6 +1271,9 @@ impl Busy {
 
 	/// The next try ([`super::Started::settle`]).
 	pub(super) fn retry(self) -> Started {
+		let handover = Handover::of(self.tty.as_ref().map(AsRawFd::as_raw_fd));
+		// A failed try gives back the terminal its own child took
+		// ([`vfork_exec`]), as a first try does.
 		let launched = launch(&self.shared.state, &self.program(), &self.fds, self.place);
 		if is_busy(&launched) {
 			at_busy_wait();
@@ -1127,7 +1283,7 @@ impl Busy {
 		// Our copies of the child's ends, as after a first try.
 		drop(fds);
 		Started::Done(launched.and_then(|(pid, place)| {
-			started(&shared, pid, place, tty.as_ref().map(AsRawFd::as_raw_fd), kept)
+			started(&shared, pid, place, tty.as_ref().map(AsRawFd::as_raw_fd), handover, kept)
 		}))
 	}
 
@@ -1303,7 +1459,8 @@ impl Exec {
 /// The Linux path: a vfork child (`vfork`) that sets up and execs the
 /// program from what is prepared here, before the clone. A spawn that failed
 /// after the program's exec fails with an error [`vfork::program_ran`] tells
-/// apart, and is not retried.
+/// apart, and is not retried. A failure after the child made its group the
+/// terminal's foreground gives the terminal back ([`Handover::give_back`]).
 #[cfg(target_os = "linux")]
 fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
@@ -1339,6 +1496,7 @@ fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Re
 	};
 	// The thread's launcher starts before the spawn: its start allocates.
 	vfork::prepare()?;
+	let handover = Handover::of(prog.tty);
 	retry_join(
 		place,
 		|p| {
@@ -1353,7 +1511,12 @@ fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Re
 		},
 		vfork::Failure::refused_join,
 	)
-	.map_err(io::Error::from)
+	.map_err(|failure| {
+		if let (Some(handover), Some(group)) = (handover, failure.handed()) {
+			handover.give_back(group);
+		}
+		io::Error::from(failure)
+	})
 }
 
 /// The fork path: std's `Command` (fork, stdio, cwd, process group) plus an
@@ -1387,50 +1550,65 @@ fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Res
 	let limits = limits(prog);
 	let session = place == Place::Session;
 	let tty = prog.tty;
+	let before = Handover::of(tty).map(|handover| handover.before);
+	// The least descriptor no redirection of the child's replaces or closes:
+	// the child's copy of its terminal for a give-back goes there or above.
+	let floor = extra
+		.iter()
+		.map(|&(target, _)| target)
+		.chain(closed.iter().copied())
+		.max()
+		.unwrap_or(2)
+		+ 1;
 	if let Place::Group(pgid) = place {
 		cmd.process_group(pgid);
 	}
 	// SAFETY: the hook runs in the forked child before exec and calls only
 	// async-signal-safe functions (umask, dup2, close, signal, setsid,
-	// execve) on data prepared before the fork, without allocating.
+	// execve, and the terminal's handover) on data prepared before the fork,
+	// without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
 			// Use the whole value: a closure naming only `exec.argv` would
 			// capture that field (a bare `Vec<*mut c_char>`, not `Send`) instead
 			// of the `Exec` whose `Send`/`Sync` covers the pointers.
 			let exec = &exec;
+			let rest = || {
+				libc::umask(mask);
+				for &(target, src) in &extra {
+					if libc::dup2(src, target) < 0 {
+						return Err(io::Error::last_os_error());
+					}
+				}
+				for &target in &closed {
+					libc::close(target);
+				}
+				for (n, &ign) in ignore.iter().enumerate().skip(1) {
+					let n = n as i32;
+					if n == libc::SIGKILL || n == libc::SIGSTOP {
+						continue;
+					}
+					libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
+				}
+				if session && libc::setsid() < 0 {
+					return Err(io::Error::last_os_error());
+				}
+				for (res, lim) in &limits {
+					if libc::setrlimit(*res, lim) != 0 {
+						return Err(io::Error::last_os_error());
+					}
+				}
+				libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
+				// Only reached when exec failed: std reports this errno.
+				Err(io::Error::last_os_error())
+			};
 			// std placed the child in its group already; it takes the
-			// terminal while it still has the shell's dispositions.
-			if let Some(tty) = tty {
-				attach_tty(tty, libc::getpgrp());
+			// terminal while it still has the shell's dispositions, and gives
+			// it back where a later step fails.
+			match tty {
+				Some(tty) => hand_over_in_child(tty, floor, before, rest),
+				None => rest(),
 			}
-			libc::umask(mask);
-			for &(target, src) in &extra {
-				if libc::dup2(src, target) < 0 {
-					return Err(io::Error::last_os_error());
-				}
-			}
-			for &target in &closed {
-				libc::close(target);
-			}
-			for (n, &ign) in ignore.iter().enumerate().skip(1) {
-				let n = n as i32;
-				if n == libc::SIGKILL || n == libc::SIGSTOP {
-					continue;
-				}
-				libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
-			}
-			if session && libc::setsid() < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			for (res, lim) in &limits {
-				if libc::setrlimit(*res, lim) != 0 {
-					return Err(io::Error::last_os_error());
-				}
-			}
-			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
-			// Only reached when exec failed: std reports this errno.
-			Err(io::Error::last_os_error())
 		});
 	}
 	// The child reports a failure only before its exec: a refused join
@@ -1840,14 +2018,18 @@ fn fork_redirs(
 	// host's handlers until it resets them, and a signal delivered then (a
 	// `kill $!` right after the spawn) would run host code and be lost
 	// while the child goes on to wait in a FIFO open. Blocked, it stays
-	// pending until the child's dispositions are the program's.
+	// pending until the child's dispositions are the program's. A refused
+	// block fails the spawn before the fork.
 	// SAFETY: sigset_t is plain data; the calls only read and write the
 	// sets passed.
 	let old = unsafe {
 		let mut all = std::mem::zeroed::<libc::sigset_t>();
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigfillset(&raw mut all);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+		if blocked != 0 {
+			return Err(io::Error::from_raw_os_error(blocked));
+		}
 		old
 	};
 	// SAFETY: the child calls only async-signal-safe functions on data
@@ -1879,8 +2061,11 @@ fn fork_redirs(
 					if libc::setpgid(0, pgid) < 0 && pgid != 0 {
 						libc::setpgid(0, 0);
 					}
+					// Every signal is blocked across the fork, `SIGTTOU` too:
+					// the handover needs no mask of its own (as the vfork
+					// child's).
 					if let Some(tty) = prog.tty {
-						attach_tty(tty, libc::getpgrp());
+						libc::tcsetpgrp(tty, libc::getpgrp());
 					}
 				},
 				Place::Inherit => {},
@@ -1919,8 +2104,12 @@ fn fork_redirs(
 			))]
 			internal::apply(glibc_ignored);
 			// Only now may pending signals arrive: they act as on the program.
+			// A refused unblock fails the start, as the program would run with
+			// every signal blocked.
 			let empty = std::mem::zeroed::<libc::sigset_t>();
-			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+			if let Err(err) = crate::sys::try_restore_mask(&empty) {
+				child_fail(&exec_diag, err.raw_os_error().unwrap_or(0), 126, texts);
+			}
 			for (res, lim) in &limits {
 				if libc::setrlimit(*res, lim) != 0 {
 					child_fail(&exec_diag, errno(), 126, texts);

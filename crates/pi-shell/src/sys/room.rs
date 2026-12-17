@@ -263,8 +263,12 @@ impl Room {
 	}
 }
 
-/// Make the room's thread. Fails as `pthread_create` does at the thread limit
-/// (`EAGAIN`), and in tests where `no_thread_on_this_thread` says so.
+/// Make the room's thread, with every signal blocked but the fault signals
+/// (`spawn_helper`): a signal meant for the shell must not land on it, a
+/// fault in it still runs the host's handler, and a `SIGPIPE` its write
+/// raises stays pending on it and is taken back ([`take_sigpipe`]). Fails
+/// as `pthread_create` does at the thread limit (`EAGAIN`), and in tests
+/// where `no_thread_on_this_thread` says so.
 fn spawn(inner: Arc<Inner>) -> io::Result<()> {
 	#[cfg(test)]
 	{
@@ -291,7 +295,6 @@ impl Drop for Room {
 /// The thread: make each write handed to it, until the room is dropped and no
 /// write is in hand.
 fn run(inner: &Inner) {
-	block_signals();
 	#[cfg(test)]
 	{
 		// SAFETY: gettid takes nothing and only returns this thread's id.
@@ -330,18 +333,6 @@ fn run(inner: &Inner) {
 		});
 	}
 	st.thread = false;
-}
-
-/// Block every signal in this thread: it makes blocking writes and nothing
-/// else, and a signal meant for the shell must not land here. A `SIGPIPE`
-/// its write raises stays pending on it and is taken back.
-fn block_signals() {
-	// SAFETY: a valid set filled by libc, applied to this thread only.
-	unsafe {
-		let mut all: libc::sigset_t = std::mem::zeroed();
-		libc::sigfillset(&raw mut all);
-		libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, ptr::null_mut());
-	}
 }
 
 /// Write all of `data` to the blocking `file`, waiting in the kernel for
@@ -923,6 +914,50 @@ mod tests {
 		let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap();
 		assert!(used * 20 <= hz, "the thread used {used} ticks of {hz} in 1 s with no write in hand");
 		assert!(room.thread_runs(), "it waits, it does not end, while its room lives");
+	}
+
+	// Failure mode: the thread blocks the fault signals (`ILL`, `TRAP`,
+	// `BUS`, `FPE`, `SEGV`, `SYS`), so a fault in it ends the process
+	// without the host's handler (Rust's stack-overflow report: it runs on a
+	// 128 KiB stack); or it leaves a signal meant for the shell open.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_thread_blocks_the_shells_signals_but_not_the_fault_signals() {
+		let (w, mut r) = full_pipe();
+		let room = Room::new(w.as_raw_fd()).unwrap();
+		let count = Arc::new(Count::default());
+		let waker = Waker::from(Arc::clone(&count));
+		let cx = Context::from_waker(&waker);
+		let mut key = WaitKey::default();
+		assert!(
+			room
+				.poll_write(&cx, &[5u8; 100], &mut key, |x| (&w).write(x))
+				.expect("a thread")
+				.is_pending()
+		);
+		let mut seen = Vec::new();
+		read_until(&mut r, &mut seen, || count.wakes() > 0);
+		let tid = room.0.tid.load(Ordering::SeqCst);
+		assert!(tid > 0, "the thread said its id");
+		let status =
+			std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).expect("the thread runs");
+		let blocked = status
+			.lines()
+			.find_map(|line| line.strip_prefix("SigBlk:"))
+			.and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+			.expect("the thread's blocked signals");
+		let is_blocked = |sig: libc::c_int| blocked & (1 << (sig - 1)) != 0;
+		let faults =
+			[libc::SIGILL, libc::SIGTRAP, libc::SIGBUS, libc::SIGFPE, libc::SIGSEGV, libc::SIGSYS];
+		let shells =
+			[libc::SIGINT, libc::SIGTERM, libc::SIGCHLD, libc::SIGPIPE, libc::SIGHUP, libc::SIGWINCH];
+		let faults_blocked: Vec<_> = faults.into_iter().filter(|&s| is_blocked(s)).collect();
+		let shells_open: Vec<_> = shells.into_iter().filter(|&s| !is_blocked(s)).collect();
+		assert_eq!(
+			(faults_blocked, shells_open),
+			(vec![], vec![]),
+			"mask {blocked:#x}: fault signals blocked, shell signals open"
+		);
 	}
 
 	/// A waker that notes that it woke and unparks the thread waiting on it.

@@ -361,20 +361,25 @@ mod unix {
 	/// (`tcsetpgrp`) with `SIGTTOU` blocked on this thread, so a caller in
 	/// a background group is not stopped by it.
 	///
-	/// The mask goes back through `crate::sys::restore_mask`, which keeps a
-	/// block of glibc's signals 32 and 33.
+	/// The mask goes back through `crate::sys::try_restore_mask`, which
+	/// keeps a block of glibc's signals 32 and 33. A refused block fails it
+	/// before the handover; a refused restore is its error even after a
+	/// handover that took (the thread then keeps `SIGTTOU` blocked).
 	pub fn set_foreground(fd: RawFd, pgid: i32) -> io::Result<()> {
-		// SAFETY: the sets are initialized by sigemptyset before use; the
-		// mask is restored before returning.
+		// SAFETY: the sets are initialized by sigemptyset or the kernel before
+		// use; the mask is restored before returning.
 		unsafe {
 			let mut block = MaybeUninit::<libc::sigset_t>::zeroed();
 			libc::sigemptyset(block.as_mut_ptr());
 			libc::sigaddset(block.as_mut_ptr(), libc::SIGTTOU);
 			let mut old = MaybeUninit::<libc::sigset_t>::zeroed();
-			libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
+			let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
+			if blocked != 0 {
+				return Err(io::Error::from_raw_os_error(blocked));
+			}
 			let rc = libc::tcsetpgrp(fd, pgid);
 			let err = io::Error::last_os_error();
-			crate::sys::restore_mask(old.assume_init_ref());
+			crate::sys::try_restore_mask(old.assume_init_ref())?;
 			if rc == -1 { Err(err) } else { Ok(()) }
 		}
 	}

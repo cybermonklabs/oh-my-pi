@@ -1201,8 +1201,9 @@ where
 	F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 {
 	// The new thread inherits the calling thread's mask, so it never runs
-	// with the signals open; the guard restores the caller's mask.
-	let _blocked = SignalsBlocked::new();
+	// with the signals open; the guard restores the caller's mask. A refused
+	// block fails the open: the thread would take the shell's signals.
+	let _blocked = SignalsBlocked::new()?;
 	thread::Builder::new()
 		.name("fifo-open".to_owned())
 		.stack_size(64 << 10)
@@ -1354,23 +1355,37 @@ impl SignalsBlocked {
 	const FAULTS: [libc::c_int; 6] =
 		[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS];
 
-	fn new() -> Self {
+	/// Block them, or the error that refused the block: the mask is then
+	/// unchanged, and no old mask was read to restore, so the caller starts
+	/// no thread that must not take the shell's signals.
+	fn new() -> io::Result<Self> {
 		// SAFETY: plain data, filled by sigfillset / pthread_sigmask.
 		let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
 		// SAFETY: as above.
 		let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
 		// SAFETY: both sets are valid for the calls, and each signal number
 		// is a valid one.
-		unsafe {
+		let rc = unsafe {
 			libc::sigfillset(&raw mut blocked);
 			for sig in Self::FAULTS {
 				libc::sigdelset(&raw mut blocked, sig);
 			}
-			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
+			#[cfg(test)]
+			let refused = seam::block_refused();
+			#[cfg(not(test))]
+			let refused = false;
+			if refused {
+				libc::EPERM
+			} else {
+				libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old)
+			}
+		};
+		if rc != 0 {
+			return Err(io::Error::from_raw_os_error(rc));
 		}
 		// `old` is the kernel's answer, glibc's signals 32 and 33 included:
 		// glibc leaves them out only of a set it sets.
-		Self(old)
+		Ok(Self(old))
 	}
 }
 
@@ -1384,9 +1399,11 @@ impl Drop for SignalsBlocked {
 /// On Linux with the system call on the kernel's 64-signal set, the first
 /// word of `old`: glibc's `pthread_sigmask` leaves its internal signals 32
 /// and 33 out of a set it sets, so it would drop a block of them the thread
-/// had (one made with the system call). The twin of
-/// `pi_shell::sys::restore_mask`, which this crate cannot call: pi-shell
-/// depends on it.
+/// had (one made with the system call). The system call of
+/// `pi_shell::sys::try_restore_mask`, which this crate cannot call
+/// (pi-shell depends on it); unlike that one it reports no error: a
+/// refused restore leaves the thread with every signal but the fault
+/// signals blocked ([`SignalsBlocked`]).
 fn restore_mask(old: &libc::sigset_t) {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
@@ -1570,7 +1587,14 @@ impl Peer {
 		let (opened_tx, opened_rx) = mpsc::channel::<Option<bool>>();
 		let (release, released) = mpsc::channel::<()>();
 		let node = Arc::clone(node);
-		let thread = thread::Builder::new()
+		// The thread holds the FIFO's end until the drop is done with it, so
+		// it must not take a signal meant for the shell: it starts with every
+		// signal but the fault signals blocked, as the helper does. The
+		// guard restores the caller's mask once the thread is started, before
+		// the wait below. A refused block starts no thread: the caller opens
+		// the end itself ([`Peer::open`]).
+		let blocked = SignalsBlocked::new().map_err(drop)?;
+		let spawned = thread::Builder::new()
 			.name("fifo-release".to_owned())
 			.stack_size(64 << 10)
 			.spawn(move || {
@@ -1596,8 +1620,9 @@ impl Peer {
 					let _ = released.recv();
 				}
 				drop(peer);
-			})
-			.map_err(|_| ())?;
+			});
+		drop(blocked);
+		let thread = spawned.map_err(|_| ())?;
 		match opened_rx.recv() {
 			Ok(Some(true)) => {
 				Ok(Some(Self::Private { release: Some(release), thread: Some(thread) }))
@@ -1765,6 +1790,23 @@ pub(crate) mod seam {
 	/// check what a drop opened, as without `/proc` (`on`), or not.
 	pub(crate) fn open_by_name(on: bool) {
 		BY_NAME.store(on, Ordering::SeqCst);
+	}
+
+	std::thread_local! {
+		/// Whether this thread's next blocks of its signals are refused.
+		static BLOCK_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	}
+
+	/// Refuse this thread's blocks of its signals ([`super::SignalsBlocked`])
+	/// from now on, as a syscall filter's refusal does (`on`), or not: the
+	/// kernel then changes no mask and returns no old one.
+	pub(crate) fn refuse_blocks(on: bool) {
+		BLOCK_REFUSED.with(|refused| refused.set(on));
+	}
+
+	/// Whether this thread's blocks are refused ([`refuse_blocks`]).
+	pub(super) fn block_refused() -> bool {
+		BLOCK_REFUSED.with(std::cell::Cell::get)
 	}
 
 	#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux reopens"))]
