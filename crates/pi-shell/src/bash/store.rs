@@ -1656,9 +1656,6 @@ pub enum MiscKey {
 	JobPrevious,
 	/// `SIGCHLD` trap runs owed (decimal); absent when zero.
 	ChldOwed,
-	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
-	/// (decimal, `VprocRare::chld_held`); absent when zero.
-	ChldHeld,
 	/// The next [`JobId`] (decimal).
 	NextJob,
 	/// The next vpid (decimal).
@@ -1809,6 +1806,9 @@ pub enum MiscKey {
 	/// takes it out (zsh `settrap`, `removetrap`: a handler, then the
 	/// default). An interactive zsh has none: its own handlers decide.
 	HeldIgnored,
+	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
+	/// (decimal, `VprocRare::chld_held`); absent when zero.
+	ChldHeld,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
