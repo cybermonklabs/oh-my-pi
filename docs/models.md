@@ -426,7 +426,8 @@ the discovered rows, so explicit user configuration remains effective.
 ### A built-in provider at another endpoint
 
 A built-in provider whose `baseUrl` points somewhere other than its vendor (a gateway, proxy or
-mirror) takes that endpoint's model list as its roster:
+mirror) takes that endpoint's model list as its roster, except for the providers named after
+this list:
 
 - When the endpoint's model list answers, its ids are what the provider offers, of every kind
   (chat, embedding, image, speech, judge): the endpoint's list is the authority for every kind it
@@ -473,11 +474,19 @@ mirror) takes that endpoint's model list as its roster:
   catalog is offered until the new endpoint answers.
 
 A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
-not that of its vendor's default discovery address or bundled models. At the vendor's own
-endpoint, for providers whose catalog entry or discovery already makes discovery authoritative
-(for example `typesafe`), and for a provider an extension registers with its own
-`fetchDynamicModels`, nothing changes. Google's native model list is asked of the configured
-`baseUrl` too.
+not that of its vendor's default discovery address or bundled models. Nothing changes at the
+vendor's own endpoint, nor for:
+
+- a provider whose catalog entry or discovery already makes discovery authoritative (for example
+  `typesafe`);
+- `github-copilot`, whose cached models belong to its credential: it keeps its catalog and adds
+  the models its list names;
+- `google-gemini-cli`, an OAuth provider with a model manager of its own;
+- `cloudflare-workers-ai`, `firepass`, `google-vertex`, `local`, `web` and `zai`, which read no
+  model list and offer their catalog wherever they point;
+- a provider an extension registers with its own `fetchDynamicModels`.
+
+Google's native model list is asked of the configured `baseUrl` too.
 
 A models.yml entry under a name of your own that sets `api` to `anthropic-messages`,
 `openai-responses`, `openai-completions` or `google-generative-ai` and a `baseUrl`, but declares
