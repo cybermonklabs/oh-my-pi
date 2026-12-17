@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
-import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ModelManagerOptions, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import {
@@ -383,128 +383,6 @@ describe("an api-scoped endpoint override sends only the seeds of the APIs it na
 					const changed = await resolveProviderModels(options(to), strategy);
 					expect({ strategy, seeds: offeredOpenAISeeds(changed.models) }).toEqual({ strategy, seeds: after });
 				}
-			});
-		},
-	);
-
-	test("a gateway move with a scope change never offers the old gateway's seed, and the vendor keeps the bare cache", async () => {
-		// Each endpoint has its own cache, so gateway B cannot read gateway A's listing of the judge's
-		// target, which would send the judge to A. The vendor endpoint keeps the bare `openai` cache
-		// that older releases wrote.
-		await withCacheDb(async cacheDbPath => {
-			const gatewayA = "https://gateway-a.example/v1";
-			const gatewayB = "https://gateway-b.example/v1";
-			const options = (baseUrl: string | undefined, baseUrlApis: readonly Api[] | undefined, fetch: FetchImpl) => ({
-				...openaiModelManagerOptions({ apiKey: "k", baseUrl, baseUrlApis, fetch }),
-				cacheDbPath,
-			});
-			const judge = (models: readonly Model[]) => {
-				const row = models.find(model => model.id === "gpt-6-luna-decisions");
-				return row && [row.requestModelId ?? row.id, row.baseUrl];
-			};
-			const live = await resolveProviderModels(
-				options(gatewayA, undefined, listingFetch(["gpt-4o", "openai/gpt-6-luna"])),
-				"online",
-			);
-			expect(judge(live.models)).toEqual(["openai/gpt-6-luna", gatewayA]);
-			const moved = await resolveProviderModels(
-				options(gatewayB, ["openai-decisions"], listingFetch([], { down: true })),
-				"offline",
-			);
-			expect(judge(moved.models)).toBeUndefined();
-
-			await resolveProviderModels(options(undefined, undefined, listingFetch(["gpt-9-cache-probe"])), "online");
-			expect(
-				readModelCache("openai", 3_600_000, Date.now, cacheDbPath)?.models.some(m => m.id === "gpt-9-cache-probe"),
-			).toBe(true);
-			const vendor = await resolveProviderModels(
-				options(undefined, undefined, listingFetch([], { down: true })),
-				"offline",
-			);
-			expect(vendor.models.some(model => model.id === "gpt-9-cache-probe")).toBe(true);
-		});
-	});
-});
-
-describe("the bare openai cache answers only for the vendor", () => {
-	const VENDOR = "https://api.openai.com/v1";
-	const LEGACY_GATEWAY = "https://old-gateway.example/v1";
-
-	/**
-	 * The OpenAI manager as b434e87c built it: with no endpoint cache key (`cacheBaseUrl`), so it
-	 * wrote every endpoint's listing under the bare `openai` id, a gateway's included.
-	 */
-	function b434e87cOptions(baseUrl: string | undefined, fetch: FetchImpl, cacheDbPath: string) {
-		const { cacheBaseUrl: _endpointKey, ...options } = openaiModelManagerOptions({ apiKey: "k", baseUrl, fetch });
-		return { ...options, cacheDbPath };
-	}
-
-	/** Counts the vendor's list requests; the vendor endpoint is down. */
-	function vendorDown(requests: { count: number }): FetchImpl {
-		return async input => {
-			if (new URL(String(input)).host === "catalog.stencil.so") return Response.json({}, { status: 503 });
-			requests.count += 1;
-			throw new Error("vendor down");
-		};
-	}
-
-	test.each(["offline", "online-if-uncached"] as const)(
-		"a gateway listing b434e87c cached under the bare id is not offered at the vendor (%s)",
-		async strategy => {
-			await withCacheDb(async cacheDbPath => {
-				const listing = ["gpt-4o", "gpt-9-old-gateway", "openai/gpt-6-luna"];
-				const written = await resolveProviderModels(
-					b434e87cOptions(LEGACY_GATEWAY, listingFetch(listing), cacheDbPath),
-					"online",
-				);
-				expect(written.models.some(model => model.baseUrl === LEGACY_GATEWAY)).toBe(true);
-				expect(readModelCache("openai", 3_600_000, Date.now, cacheDbPath)).not.toBeNull();
-
-				const requests = { count: 0 };
-				const vendor = await resolveProviderModels(
-					{ ...openaiModelManagerOptions({ apiKey: "k", fetch: vendorDown(requests) }), cacheDbPath },
-					strategy,
-				);
-				const roots = new Set(vendor.models.map(model => model.baseUrl));
-				const judge = vendor.models.find(model => model.id === "gpt-6-luna-decisions");
-				expect({
-					roots: [...roots],
-					gatewayOnly: vendor.models.some(model => model.id === "gpt-9-old-gateway"),
-					judge: judge && [judge.requestModelId ?? judge.id, judge.baseUrl],
-					// A snapshot holding another endpoint's rows does not count as a fresh vendor cache.
-					requests: requests.count,
-				}).toEqual({
-					roots: [VENDOR],
-					gatewayOnly: false,
-					judge: ["gpt-6-luna", VENDOR],
-					requests: strategy === "offline" ? 0 : 1,
-				});
-			});
-		},
-	);
-
-	test.each(["offline", "online-if-uncached"] as const)(
-		"a vendor listing b434e87c cached under the bare id stays readable at the vendor (%s)",
-		async strategy => {
-			await withCacheDb(async cacheDbPath => {
-				await resolveProviderModels(
-					b434e87cOptions(undefined, listingFetch(["gpt-4o", "gpt-9-vendor-probe"]), cacheDbPath),
-					"online",
-				);
-				const before = readModelCache("openai", 3_600_000, Date.now, cacheDbPath);
-				const requests = { count: 0 };
-				const vendor = await resolveProviderModels(
-					{ ...openaiModelManagerOptions({ apiKey: "k", fetch: vendorDown(requests) }), cacheDbPath },
-					strategy,
-				);
-				const probe = vendor.models.find(model => model.id === "gpt-9-vendor-probe");
-				expect({
-					probe: probe?.baseUrl,
-					source: vendor.source,
-					// A fresh vendor snapshot still answers without a list request.
-					requests: requests.count,
-					fingerprint: readModelCache("openai", 3_600_000, Date.now, cacheDbPath)?.staticFingerprint,
-				}).toEqual({ probe: VENDOR, source: "cache", requests: 0, fingerprint: before?.staticFingerprint });
 			});
 		},
 	);

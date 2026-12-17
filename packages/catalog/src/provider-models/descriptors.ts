@@ -12,7 +12,6 @@ import type { KnownProvider } from "../compat/provider-ids";
 import { providerEntries, providerEntry } from "../compat/providers";
 import type { Api } from "../types";
 import type { ModelManagerOptions } from "../model-manager";
-import { configuredBaseUrl } from "./cache-provider-id";
 import type { ModelManagerConfig, ProviderDescriptor } from "./descriptor-types";
 import { googleModelManagerOptions, googleVertexModelManagerOptions } from "./google";
 import { ollamaCloudModelManagerOptions } from "./ollama";
@@ -190,27 +189,12 @@ function isKnownProvider(id: string): id is KnownProvider {
 }
 
 /**
- * `factory`'s options, with the configured endpoint as the cache's namespace when the factory
- * names neither a namespace nor an endpoint of its own. A provider's bare cache id is its own
- * endpoints' namespace, so a gateway's listing must not be written there.
- */
-function withEndpointScopedCache(factory: ModelManagerFactory): ModelManagerFactory {
-	return config => {
-		const options = factory(config);
-		if (options.cacheProviderId !== undefined || options.cacheBaseUrl !== undefined) return options;
-		const baseUrl = configuredBaseUrl(config.baseUrl);
-		return baseUrl === undefined ? options : { ...options, cacheBaseUrl: baseUrl };
-	};
-}
-
-/**
  * Runtime model-discovery descriptors: every catalog provider with a
  * model-manager factory, paired with its compiled KDL entry.
  */
 export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = Object.values(providerEntries()).flatMap(entry => {
-	const factory = isKnownProvider(entry.id) ? MODEL_MANAGER_FACTORIES[entry.id] : undefined;
-	if (!factory) return [];
-	const createModelManagerOptions = withEndpointScopedCache(factory);
+	const createModelManagerOptions = isKnownProvider(entry.id) ? MODEL_MANAGER_FACTORIES[entry.id] : undefined;
+	if (!createModelManagerOptions) return [];
 	const discovery = entry.discovery;
 	return [
 		{

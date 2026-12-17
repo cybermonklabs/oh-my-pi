@@ -20,11 +20,7 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
 import { collapseBuiltVariants } from "@oh-my-pi/pi-catalog/compat/collapse";
-import {
-	foreignVendorCacheModelIds,
-	isProviderCatalogEndpointUrl,
-	providerOwnsModelId,
-} from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
+import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import {
 	clampCodexContextWindow,
 	clampsContextOverride,
@@ -1713,20 +1709,7 @@ export class ModelRegistry {
 				}
 				continue;
 			}
-			// The bare id is the provider's own endpoints' namespace: a row cached there with another
-			// root is an older release's gateway listing.
-			const foreignRoots =
-				cacheProviderId === providerId ? foreignVendorCacheModelIds(providerId, cache.models) : undefined;
-			if (foreignRoots) {
-				logger.warn("cached models dropped: their base URL is another endpoint's", {
-					provider: providerId,
-					cacheProviderId,
-					models: cache.models
-						.filter(model => foreignRoots.has(model.id))
-						.map(model => ({ id: model.id, baseUrl: model.baseUrl })),
-				});
-			}
-			if (cache.fresh && cache.authoritative && !foreignRoots) {
+			if (cache.fresh && cache.authoritative) {
 				authoritativeFreshProviders.add(providerId);
 			}
 			// The model cache never persists request headers (#5780): restore
@@ -1770,7 +1753,7 @@ export class ModelRegistry {
 				: undefined;
 			const models: Model<Api>[] = [];
 			for (const cachedModel of cache.models) {
-				if (incompatibleSeeds?.has(cachedModel.id) || foreignRoots?.has(cachedModel.id)) continue;
+				if (incompatibleSeeds?.has(cachedModel.id)) continue;
 				// Shared catalog rows can be projected under another provider id.
 				// That changes policy inputs, so only this projection is rebuilt;
 				// same-provider materialized cache rows stay on the zero-build path.
@@ -4183,11 +4166,6 @@ export class ModelRegistry {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
-				// An extension's rows are its own, not the provider's: they never go in the namespace
-				// the provider's own endpoints use, whose rows the startup read offers. An extension
-				// registers after that read, so a row of its own there would read as another
-				// endpoint's. The source keeps two extensions registering one provider apart.
-				cacheProviderId: `${providerName}:runtime-v2:${Bun.hash(sourceId ?? "").toString(36)}`,
 				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {

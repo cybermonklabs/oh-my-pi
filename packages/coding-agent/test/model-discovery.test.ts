@@ -13,11 +13,10 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { fingerprintStaticModels, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	cursorModelManagerOptions,
-	openaiModelManagerOptions,
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
@@ -1126,43 +1125,6 @@ describe("ModelRegistry runtime discovery", () => {
 		// The bare-id cache holds the foreign row, but startup must not read it
 		// because the entry's cache namespace is endpoint-scoped.
 		expect(registry.find("anthropic", "openai/gpt-6-astra")).toBeUndefined();
-	});
-
-	test("a gateway listing b434e87c cached under the bare openai id is not offered at the vendor", async () => {
-		// b434e87c's catalog manager had no endpoint cache key, so a direct caller at a gateway wrote
-		// the gateway's listing under the bare `openai` id the vendor reads.
-		const gateway = "https://old-gateway.example/v1";
-		const { cacheBaseUrl: _endpointKey, ...b434e87cOptions } = openaiModelManagerOptions({
-			apiKey: "gateway-key",
-			baseUrl: gateway,
-			fetch: async input =>
-				new URL(String(input)).host === "catalog.stencil.so"
-					? Response.json({}, { status: 503 })
-					: Response.json({ data: [{ id: "gpt-4o" }, { id: "gpt-9-old-gateway" }, { id: "openai/gpt-6-luna" }] }),
-		});
-		await resolveProviderModels({ ...b434e87cOptions, cacheDbPath }, "online");
-		expect(readModelCache("openai", 3_600_000, Date.now, cacheDbPath)?.models.some(m => m.baseUrl === gateway)).toBe(
-			true,
-		);
-
-		writeRawModelsJson({ openai: { ["api" + "Key"]: "vendor-key" } });
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
-			fetch: async input =>
-				new URL(String(input)).host === "catalog.stencil.so"
-					? Response.json({}, { status: 503 })
-					: Promise.reject(new Error("vendor down")),
-		});
-		const offered = (stage: string) => ({
-			stage,
-			gatewayRoots: getModelsForProvider(registry, "openai").filter(model => model.baseUrl === gateway).length,
-			judge: registry.find("openai", "gpt-6-luna-decisions")?.baseUrl,
-		});
-		const expected = (stage: string) => ({ stage, gatewayRoots: 0, judge: "https://api.openai.com/v1" });
-		expect(offered("startup")).toEqual(expected("startup"));
-		await registry.refreshProvider("openai", "online-if-uncached");
-		expect(offered("online-if-uncached")).toEqual(expected("online-if-uncached"));
-		await registry.refreshProvider("openai", "offline");
-		expect(offered("offline")).toEqual(expected("offline"));
 	});
 
 	test("a redirected built-in without a model list caches where the startup read looks", async () => {
