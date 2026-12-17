@@ -683,7 +683,7 @@ impl Pty {
 		let deadline = Instant::now() + timeout;
 		loop {
 			self.pump()?;
-			if keys_unread(&term, Some(self.pid()))? == Some(0) {
+			if keys_unread(&term)? == Some(0) {
 				break;
 			}
 			if Instant::now() >= deadline {
@@ -721,7 +721,7 @@ impl Pty {
 		let term = self.open_tty()?;
 		loop {
 			self.pump()?;
-			if keys_unread(&term, Some(self.pid()))? == Some(0) {
+			if keys_unread(&term)? == Some(0) {
 				break;
 			}
 			if Instant::now() >= deadline {
@@ -1595,9 +1595,9 @@ pub fn differential(
 
 /// Bytes typed on terminal `tty` that no reader has taken yet; `None`
 /// while the kernel would retype them for the count (the caller waits and
-/// asks again). `shell` is the process whose terminal it is: its process
-/// group is stopped while the modes are read and the keys counted
-/// ([`HeldStill`]); `None` for a terminal no process uses.
+/// asks again). It reads the terminal only: it stops no process (a hold
+/// of the shell's group at each count disturbed the pty suites' job
+/// control, sami checks run 50051105887).
 ///
 /// A BSD kernel (macOS) sets `PENDIN` when `ICANON` comes back on, which
 /// a shell does between the lines of an unfinished command, and the next
@@ -1608,19 +1608,26 @@ pub fn differential(
 /// goes once the shell reads or leaves canonical mode. Linux never sets
 /// `PENDIN` and retypes nothing.
 ///
-/// The shell cannot change the modes between their reading and the count:
-/// it is stopped. No order of calls could exclude that otherwise: XNU sets
-/// `PENDIN` in the shell's `tcsetattr` as `ICANON` comes on (`ttioctl`'s
-/// `TIOCSETA`, `bsd/kern/tty.c:1361` in xnu-12377.121.6), and `FIONREAD`
-/// (1150), `select` (1666) and the kqueue read filter (3422) all count
-/// through `ttnread`, which runs `ttypend` first when `PENDIN` is set
-/// (1730-1731), in one call, after any reading of ours. A process outside
-/// the shell's group (a job that has the terminal) can still change them:
-/// the modes are read again before the count (a change there is `None`
-/// with no count asked) and after it (a change across it is `None`, or an
-/// error when canonical mode came on and `PENDIN` is gone, which means the
-/// count retyped the keys); one that changes them and back across the
-/// count is not seen.
+/// The shell may change the modes between the reading of them and the
+/// count. The modes are read again right before the count, and a change
+/// there (`PENDIN` set, as the shell's `ICANON` makes a BSD kernel do) is
+/// `None` with no count asked, so the count does not retype the keys; the
+/// modes are read once more after the count, and a count they changed
+/// under is `None` too. No reading order closes the window between the
+/// second reading and the count: XNU sets `PENDIN` in the shell's
+/// `tcsetattr` as `ICANON` comes on (`ttioctl`'s `TIOCSETA`,
+/// `bsd/kern/tty.c:1361` in xnu-12377.121.6), and `FIONREAD` (1150),
+/// `select` (1666) and the kqueue read filter (3422) all count through
+/// `ttnread`, which runs `ttypend` first when `PENDIN` is set (1730-1731),
+/// in one call, so between two calls of ours the shell can always come. A
+/// count there retypes the keys and takes `PENDIN` back: canonical mode
+/// came on across the count and `PENDIN` is gone after it, which is an
+/// error here, not a `None`, so the test that asked fails and says why
+/// instead of reading a screen the count changed. A shell that turns
+/// canonical mode on and off again across the count leaves the readings
+/// equal and is not seen; a test that needs the count exact holds the
+/// shell still ([`keys_unread_around`], [`HeldStill`]). Linux keeps
+/// `PENDIN` as set and retypes nothing.
 ///
 /// On Linux a write to the pty's other side reaches the terminal's input
 /// queue through a kernel worker, later: `FIONREAD` counts only what
@@ -1633,17 +1640,16 @@ pub fn differential(
 ///
 /// # Errors
 ///
-/// When the terminal's modes or its count cannot be read, or the shell's
-/// group cannot be held still ([`HeldStill::stop`]).
-pub fn keys_unread(tty: &fs::File, shell: Option<i32>) -> io::Result<Option<usize>> {
-	keys_unread_around(tty, shell, || {}, fionread)
+/// When the terminal's modes or its count cannot be read.
+pub fn keys_unread(tty: &fs::File) -> io::Result<Option<usize>> {
+	keys_unread_around(tty, None, || {}, fionread)
 }
 
 /// The process group of a shell, or one process, stopped (`SIGSTOP`) until
 /// this is dropped, which continues it (`SIGCONT`): while it holds, no
-/// process of the group runs, so none changes the terminal
-/// ([`keys_unread`]), or the process does nothing (`process_signals`'
-/// substitution row, [`Self::stop_one`]).
+/// process of the group runs, so none changes the terminal (the
+/// typed-ahead test's count, [`keys_unread_around`]), or the process does
+/// nothing (`process_signals`' substitution row, [`Self::stop_one`]).
 pub struct HeldStill {
 	/// `kill`'s target: a group as its negated id.
 	target: i32,
@@ -1658,9 +1664,10 @@ impl HeldStill {
 	/// # Errors
 	///
 	/// When `shell` is gone, when a process of the group is stopped
-	/// already (the `SIGCONT` would continue it, which the test did not
-	/// ask for), or when the group is not stopped within [`TIMEOUT`]; the
-	/// group is continued then.
+	/// already ([`already_stopped`]: the `SIGCONT` would continue it, which
+	/// the test did not ask for; a zombie or a gone one is no such process),
+	/// or when the group is not stopped within [`TIMEOUT`]; the group is
+	/// continued then.
 	pub fn stop(shell: i32) -> io::Result<Self> {
 		// SAFETY: getpgid takes an integer id.
 		let group = unsafe { libc::getpgid(shell) };
@@ -1681,7 +1688,7 @@ impl HeldStill {
 			}
 			out
 		};
-		if let Some(p) = members().into_iter().find(|&p| stopped(p)) {
+		if let Some(p) = members().into_iter().find(|&p| already_stopped(p)) {
 			return Err(io::Error::other(format!(
 				"process {p} of the shell's group {group} is stopped already"
 			)));
@@ -1769,6 +1776,34 @@ const fn stopped(_pid: i32) -> bool {
 	true
 }
 
+/// Whether process `pid` is there and stopped already, before any hold of
+/// ours ([`HeldStill::stop`]): state `T` or `t`. A zombie or a gone one is
+/// not: it takes no `SIGCONT`.
+#[cfg(target_os = "linux")]
+fn already_stopped(pid: i32) -> bool {
+	fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+		let state = stat
+			.rfind(')')
+			.and_then(|close| stat[close + 1..].split_whitespace().next());
+		matches!(state, Some("T" | "t"))
+	})
+}
+
+/// Whether process `pid` is there and stopped already (`SSTOP`), before
+/// any hold of ours ([`HeldStill::stop`]); a zombie or a gone one is not.
+#[cfg(target_os = "macos")]
+fn already_stopped(pid: i32) -> bool {
+	/// `SSTOP` of `<sys/proc.h>`.
+	const SSTOP: u32 = 4;
+	bsd_info(pid).is_some_and(|info| info.pbi_status == SSTOP)
+}
+
+/// Elsewhere no process state can be read: none is known to be stopped.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const fn already_stopped(_pid: i32) -> bool {
+	false
+}
+
 /// The bytes typed on terminal `tty` that no reader has taken yet
 /// (`FIONREAD`), which on a BSD kernel retypes them while `PENDIN` is set.
 ///
@@ -1788,9 +1823,10 @@ pub fn fionread(tty: &fs::File) -> io::Result<usize> {
 
 /// [`keys_unread`], running `between` after the first reading of the modes
 /// and taking the count with `count` ([`fionread`]), both while `shell`'s
-/// group is held still: a test's stand-ins for a process that changes the
-/// modes there (outside the shell's group, or the shell itself, which the
-/// hold keeps from doing it).
+/// group, when one is given, is held still ([`HeldStill::stop`]): a test's
+/// stand-ins for a process that changes the modes there, and the hold that
+/// a test which needs the count exact puts on the shell, which no wait of
+/// [`Pty`] does.
 ///
 /// # Errors
 ///
@@ -1837,8 +1873,7 @@ pub fn keys_unread_around(
 		{
 			return Err(io::Error::other(
 				"the terminal went canonical just before the count, and the count retyped the unread \
-				 keys (BSD ttnread runs ttypend): a process outside the shell's group changed the \
-				 modes",
+				 keys (BSD ttnread runs ttypend): a process not held still changed the modes",
 			));
 		}
 		return Ok(None);

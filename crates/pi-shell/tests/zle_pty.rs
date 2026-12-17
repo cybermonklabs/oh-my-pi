@@ -389,16 +389,12 @@ fn the_typed_ahead_wait_does_not_count_while_the_kernel_would_retype() {
 	let mut t = modes(&tty);
 	t.c_lflag &= !(libc::ICANON | libc::ECHO);
 	set(&tty, &t);
-	assert_eq!(
-		pty_support::keys_unread(&tty, None).expect("the count"),
-		Some(0),
-		"no keys typed yet"
-	);
+	assert_eq!(pty_support::keys_unread(&tty).expect("the count"), Some(0), "no keys typed yet");
 	master.write_all(b"fi\r").expect("type ahead");
 	// The keys are in the terminal's input queue before the modes change:
 	// input the kernel takes in after it would be echoed as it arrives.
 	let landed = std::time::Instant::now();
-	while pty_support::keys_unread(&tty, None).expect("the count") != Some(3) {
+	while pty_support::keys_unread(&tty).expect("the count") != Some(3) {
 		assert!(landed.elapsed() < TIMEOUT, "the keys never reached the terminal");
 		std::thread::sleep(std::time::Duration::from_millis(5));
 	}
@@ -408,7 +404,7 @@ fn the_typed_ahead_wait_does_not_count_while_the_kernel_would_retype() {
 	t.c_lflag |= libc::ICANON | libc::ECHO | libc::PENDIN;
 	set(&tty, &t);
 	assert_eq!(
-		pty_support::keys_unread(&tty, None).expect("the count"),
+		pty_support::keys_unread(&tty).expect("the count"),
 		None,
 		"the count was asked while the kernel would retype the input"
 	);
@@ -429,16 +425,12 @@ fn the_typed_ahead_wait_does_not_count_while_the_kernel_would_retype() {
 	// Back in the editor's modes the keys are still there, and counted.
 	t.c_lflag &= !(libc::ICANON | libc::ECHO | libc::PENDIN);
 	set(&tty, &t);
-	assert_eq!(
-		pty_support::keys_unread(&tty, None).expect("the count"),
-		Some(3),
-		"the keys typed ahead"
-	);
+	assert_eq!(pty_support::keys_unread(&tty).expect("the count"), Some(3), "the keys typed ahead");
 }
 
-/// A process outside the shell's group, which the typed-ahead wait does
-/// not hold still ([`pty_support::keys_unread`]), may turn canonical mode
-/// on between the wait's reading of the modes and its count, and a BSD
+/// The shell, or another process, may turn canonical mode on between the
+/// typed-ahead wait's reading of the modes and its count
+/// ([`pty_support::keys_unread`], which holds no process still), and a BSD
 /// kernel (macOS) then sets `PENDIN`: the wait reads the modes again before
 /// it counts, and asks no count once they changed, as a count would retype
 /// and echo the keys. `keys_unread_around` changes the modes there and
@@ -482,7 +474,7 @@ fn the_typed_ahead_wait_asks_no_count_once_the_modes_changed() {
 	set(&tty, &t);
 	master.write_all(b"fi\r").expect("type ahead");
 	let landed = std::time::Instant::now();
-	while pty_support::keys_unread(&tty, None).expect("the count") != Some(3) {
+	while pty_support::keys_unread(&tty).expect("the count") != Some(3) {
 		assert!(landed.elapsed() < TIMEOUT, "the keys never reached the terminal");
 		std::thread::sleep(std::time::Duration::from_millis(5));
 	}
@@ -542,22 +534,23 @@ fn the_typed_ahead_wait_asks_no_count_once_the_modes_changed() {
 	);
 }
 
-/// The typed-ahead wait holds the shell's process group still while it
-/// reads the modes and counts ([`pty_support::HeldStill`]), so the shell
-/// cannot turn canonical mode on across the count, and the count retypes
-/// nothing. The shell here is a child of the test in a group of its own
-/// that turns canonical mode (with `ECHO`) on as soon as it reads a byte
-/// from a pipe. The count sends it that byte right before `FIONREAD` and
-/// gives it up to 200 ms to act: held still, it cannot, and the count is
-/// the 3 keys typed; once the wait is over, it does (the test waits for
-/// that, so a shell that could never act fails here too). A wait that let
-/// it run would count across the change: `None` on Linux, and on macOS,
-/// where the kernel sets `PENDIN` as `ICANON` comes on and the count runs
-/// `ttypend`, a count that retyped and echoed the keys, which
-/// `keys_unread_around` reports as an error. The terminal must echo
-/// nothing.
+/// A count that holds the shell's process group still while it reads the
+/// modes and counts ([`pty_support::keys_unread_around`] with the shell,
+/// [`pty_support::HeldStill`]) retypes nothing: the shell cannot turn
+/// canonical mode on across the count. The shell here is a child of the
+/// test in a group of its own that turns canonical mode (with `ECHO`) on as
+/// soon as it reads a byte from a pipe. The count sends it that byte right
+/// before `FIONREAD` and gives it up to 200 ms to act: held still, it
+/// cannot, and the count is the 3 keys typed; once the count is over, it
+/// does (the test waits for that, so a shell that could never act fails
+/// here too). A count that let it run would count across the change: `None`
+/// on Linux, and on macOS, where the kernel sets `PENDIN` as `ICANON` comes
+/// on and the count runs `ttypend`, a count that retyped and echoed the
+/// keys, which `keys_unread_around` reports as an error. The terminal must
+/// echo nothing. The waits of [`Pty`] hold nothing still
+/// ([`the_typed_ahead_wait_stops_nothing`]).
 #[test]
-fn the_typed_ahead_wait_holds_the_shell_still_so_the_count_retypes_nothing() {
+fn a_typed_ahead_count_that_holds_the_shell_still_retypes_nothing() {
 	use std::{
 		io::{Read as _, Write as _},
 		os::fd::AsRawFd,
@@ -598,7 +591,7 @@ fn the_typed_ahead_wait_holds_the_shell_still_so_the_count_retypes_nothing() {
 	set(&editor);
 	master.write_all(b"fi\r").expect("type ahead");
 	let landed = Instant::now();
-	while pty_support::keys_unread(&tty, None).expect("the count") != Some(3) {
+	while pty_support::keys_unread(&tty).expect("the count") != Some(3) {
 		assert!(landed.elapsed() < TIMEOUT, "the keys never reached the terminal");
 		std::thread::sleep(Duration::from_millis(5));
 	}
@@ -667,7 +660,130 @@ fn the_typed_ahead_wait_holds_the_shell_still_so_the_count_retypes_nothing() {
 		(Ok(Some(3)), Vec::new()),
 		"the count the shell could change the modes across"
 	);
-	assert_eq!(pty_support::keys_unread(&tty, None).expect("the count"), Some(3));
+	assert_eq!(pty_support::keys_unread(&tty).expect("the count"), Some(3));
+}
+
+/// `ps -o FIELD= -p PID` of process `pid`, trimmed; empty once it is gone
+/// (Linux and macOS alike).
+fn ps_field(pid: i32, field: &str) -> String {
+	std::process::Command::new("ps")
+		.args(["-o", &format!("{field}="), "-p", &pid.to_string()])
+		.output()
+		.map_or_default(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The state letters of process `pid` (`ps_field`'s `stat`).
+fn ps_state(pid: i32) -> String {
+	ps_field(pid, "stat")
+}
+
+/// Wait until `pid`'s state (`ps_state`) starts with one of `letters`.
+fn wait_state(pid: i32, letters: &[char]) {
+	let since = std::time::Instant::now();
+	while !ps_state(pid).starts_with(letters) {
+		assert!(since.elapsed() < TIMEOUT, "{pid} never reached a state in {letters:?}");
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+}
+
+/// The wait for the keys typed ahead ([`Pty::wait_keys_taken`], and
+/// [`Pty::zle_sync`] before its request) only reads the terminal: it stops
+/// and continues no process. The shell's process group here holds a stopped
+/// job, as one of a shell without job control is (`/bin/sh -c`: its jobs
+/// run in its own group). A wait that stopped the group at each count
+/// refused such a group (`process … of the shell's group … is stopped
+/// already`, sami checks run 50051105887,
+/// `zsh_computil_pty::compsys_ls_long_options`), and one that went on would
+/// have continued the job with its `SIGCONT`.
+#[test]
+fn the_typed_ahead_wait_stops_nothing() {
+	let spawn = Spawn::new("/bin/sh");
+	let job_file = spawn.home().join("job");
+	let mut pty = spawn
+		.args(["-c", r#"/bin/sleep 300 & echo $! >"$HOME/job"; kill -STOP $!; echo READY; read x"#])
+		.spawn()
+		.expect("spawn");
+	pty.read_until("READY", TIMEOUT).expect("the job started");
+	let job: i32 = std::fs::read_to_string(&job_file)
+		.expect("the job's pid")
+		.trim()
+		.parse()
+		.expect("a pid");
+	/// The job, killed when the test ends however it ends.
+	struct Job(i32);
+	impl Drop for Job {
+		fn drop(&mut self) {
+			// SAFETY: kill takes integer ids; the test's own job.
+			unsafe { libc::kill(self.0, libc::SIGKILL) };
+		}
+	}
+	let _job = Job(job);
+	wait_state(job, &['T']);
+	let waited = pty.wait_keys_taken(TIMEOUT);
+	let state = ps_state(job);
+	assert!(
+		waited.is_ok() && state.starts_with('T'),
+		"the wait: {waited:?}; the job's state after it: {state:?}"
+	);
+}
+
+/// The hold of the typed-ahead test ([`pty_support::HeldStill::stop`])
+/// refuses a group with a process stopped already, as its `SIGCONT` would
+/// continue it, and holds one with a zombie: a zombie runs no more and
+/// takes no signal. The group's leader is a `/bin/sleep` that `/bin/sh`
+/// became (`exec`) after it started its job, so nothing reaps the job: the
+/// test kills it once the leader is `/bin/sleep`, which makes the zombie.
+#[test]
+fn holding_a_group_still_refuses_only_a_process_stopped_already() {
+	use std::os::unix::process::CommandExt as _;
+	/// A group leader and its group, killed and reaped when dropped.
+	struct Group(std::process::Child);
+	impl Drop for Group {
+		fn drop(&mut self) {
+			let pid = i32::try_from(self.0.id()).expect("a pid");
+			// SAFETY: kill takes integer ids; the test's own group.
+			unsafe { libc::kill(-pid, libc::SIGKILL) };
+			let _ = self.0.wait();
+		}
+	}
+	let group = |script: &str| {
+		let child = std::process::Command::new("/bin/sh")
+			.args(["-c", script])
+			.process_group(0)
+			.spawn()
+			.expect("spawn");
+		Group(child)
+	};
+	// The leader and its one child, once the leader is `/bin/sleep`.
+	let job_of = |g: &Group| {
+		let leader = i32::try_from(g.0.id()).expect("a pid");
+		let since = std::time::Instant::now();
+		loop {
+			let comm = ps_field(leader, "comm");
+			if comm.ends_with("sleep")
+				&& let [kid] = pty_support::children(leader)[..]
+			{
+				return (leader, kid);
+			}
+			assert!(since.elapsed() < TIMEOUT, "the leader never became /bin/sleep: {comm:?}");
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+	};
+	let zombie = group("/bin/sleep 300 & exec /bin/sleep 300");
+	let (leader, kid) = job_of(&zombie);
+	// SAFETY: kill takes integer ids; the test's own process.
+	unsafe { libc::kill(kid, libc::SIGKILL) };
+	wait_state(kid, &['Z']);
+	let held = pty_support::HeldStill::stop(leader).map(|_| ());
+	assert!(held.is_ok(), "a group with a zombie ({kid}): {held:?}");
+	wait_state(leader, &['S']);
+	let stopped = group("/bin/sleep 300 & kill -STOP $!; exec /bin/sleep 300");
+	let (leader, kid) = job_of(&stopped);
+	wait_state(kid, &['T']);
+	let held = pty_support::HeldStill::stop(leader).map(|_| ());
+	let err = held.expect_err("a group with a process stopped already was held");
+	assert!(err.to_string().contains("stopped already"), "{err}");
+	assert!(ps_state(kid).starts_with('T') && ps_state(leader).starts_with('S'));
 }
 
 /// The same keys a key at a time, 60 ms apart ([`Pty::type_keys`]): the
