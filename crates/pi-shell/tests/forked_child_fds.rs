@@ -292,14 +292,15 @@ fn run(shell: &str, script: &str) -> Result<std::process::Output, String> {
 }
 
 /// The processes of process group `group`, each with its state, kernel
-/// wait channel, command line and fds (from `/proc`). `UNKNOWN` where they
-/// cannot be read, never an empty list.
+/// wait channel, command line and fds (from `/proc`). Where they cannot be
+/// read it says so in words no skip marker reads (the summary takes a line
+/// that starts `UNKNOWN:` for one), never an empty list.
 #[cfg(target_os = "linux")]
 fn processes(group: libc::pid_t) -> String {
 	use std::fmt::Write as _;
 
 	let Ok(dir) = std::fs::read_dir("/proc") else {
-		return "UNKNOWN: /proc cannot be read".to_owned();
+		return "process list unavailable: /proc cannot be read".to_owned();
 	};
 	let mut out = String::new();
 	for entry in dir.flatten() {
@@ -319,7 +320,7 @@ fn processes(group: libc::pid_t) -> String {
 		}
 		let read = |what: &str| {
 			std::fs::read(format!("/proc/{pid}/{what}")).map_or_else(
-				|e| format!("UNKNOWN ({e})"),
+				|e| format!("unreadable ({e})"),
 				|b| {
 					String::from_utf8_lossy(&b)
 						.replace('\0', " ")
@@ -343,7 +344,7 @@ fn processes(group: libc::pid_t) -> String {
 					.filter_map(|fd| {
 						let n = fd.file_name().to_string_lossy().parse().ok()?;
 						let to = std::fs::read_link(fd.path())
-							.map_or_else(|e| format!("UNKNOWN ({e})"), |p| p.display().to_string());
+							.map_or_else(|e| format!("unreadable ({e})"), |p| p.display().to_string());
 						Some((n, to))
 					})
 					.collect();
@@ -353,32 +354,36 @@ fn processes(group: libc::pid_t) -> String {
 				}
 			},
 			Err(e) => {
-				let _ = writeln!(out, "    fds UNKNOWN ({e})");
+				let _ = writeln!(out, "    fds unreadable ({e})");
 			},
 		}
 	}
 	if out.is_empty() {
-		format!("UNKNOWN: no process of group {group} in /proc")
+		format!("process list empty: no process of group {group} in /proc")
 	} else {
 		out
 	}
 }
 
 /// macOS, which has no `/proc`: the same from `ps` (each process's state,
-/// parent, wait channel and command line) and `lsof` (its fds).
+/// parent, wait channel and command line) and `lsof` (its fds), all within
+/// [`LISTING`], so the listing cannot hold back the hung group's kill.
 #[cfg(target_os = "macos")]
 fn processes(group: libc::pid_t) -> String {
 	use std::fmt::Write as _;
 
-	let ps = match Command::new("/bin/ps")
-		.args(["-A", "-o", "pid=,pgid=,ppid=,stat=,wchan=,command="])
-		.output()
-	{
-		Ok(out) if out.status.success() => out,
-		other => return format!("UNKNOWN: ps could not list group {group}: {other:?}"),
+	let deadline = std::time::Instant::now() + LISTING;
+	let ps = match output_by(
+		Command::new("/bin/ps").args(["-A", "-o", "pid=,pgid=,ppid=,stat=,wchan=,command="]),
+		deadline,
+	) {
+		Ok(out) => out,
+		Err(why) => {
+			return format!("process list unavailable: ps could not list group {group}: {why}");
+		},
 	};
 	let mut out = String::new();
-	for line in String::from_utf8_lossy(&ps.stdout).lines() {
+	for line in ps.lines() {
 		let mut f = line.split_whitespace();
 		let (Some(pid), Some(pgid), Some(ppid), Some(stat), Some(wchan)) =
 			(f.next(), f.next(), f.next(), f.next(), f.next())
@@ -390,37 +395,82 @@ fn processes(group: libc::pid_t) -> String {
 		}
 		let cmd = f.collect::<Vec<_>>().join(" ");
 		let _ = writeln!(out, "  pid {pid} state {stat} ppid {ppid} wchan {wchan} cmd {cmd}");
-		match Command::new("/usr/sbin/lsof")
-			.args(["-n", "-P", "-a", "-d", "0-1023", "-p", pid])
-			.output()
-		{
+		match output_by(
+			Command::new("/usr/sbin/lsof").args(["-n", "-P", "-a", "-d", "0-1023", "-p", pid]),
+			deadline,
+		) {
 			Ok(fds) => {
-				for fd in String::from_utf8_lossy(&fds.stdout).lines().skip(1) {
+				for fd in fds.lines().skip(1) {
 					let _ = writeln!(out, "    {fd}");
 				}
 			},
-			Err(e) => {
-				let _ = writeln!(out, "    fds UNKNOWN ({e})");
+			Err(why) => {
+				let _ = writeln!(out, "    fds unreadable ({why})");
 			},
 		}
 	}
 	if out.is_empty() {
-		format!("UNKNOWN: no process of group {group} in ps")
+		format!("process list empty: no process of group {group} in ps")
 	} else {
 		out
+	}
+}
+
+/// How long the macOS listing of a hung group may take, all of it.
+#[cfg(target_os = "macos")]
+const LISTING: Duration = Duration::from_secs(5);
+
+/// The stdout of `cmd` if it exits with success by `deadline`; else why
+/// not (killed at the deadline).
+#[cfg(target_os = "macos")]
+fn output_by(cmd: &mut Command, deadline: std::time::Instant) -> Result<String, String> {
+	use std::io::Read as _;
+
+	let mut child = cmd
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.spawn()
+		.map_err(|e| format!("could not start: {e}"))?;
+	let mut stdout = child.stdout.take().expect("stdout is piped");
+	let reader = std::thread::spawn(move || {
+		let mut text = Vec::new();
+		let _ = stdout.read_to_end(&mut text);
+		text
+	});
+	loop {
+		match child.try_wait() {
+			Ok(Some(status)) => {
+				let text = reader.join().unwrap_or_default();
+				return if status.success() {
+					Ok(String::from_utf8_lossy(&text).into_owned())
+				} else {
+					Err(format!("ended {status}"))
+				};
+			},
+			Ok(None) if std::time::Instant::now() < deadline => {
+				std::thread::sleep(Duration::from_millis(10));
+			},
+			Ok(None) => {
+				let _ = child.kill();
+				let _ = child.wait();
+				return Err("no end by the listing's deadline".to_owned());
+			},
+			Err(e) => return Err(format!("could not wait: {e}")),
+		}
 	}
 }
 
 /// Elsewhere: no `/proc` and no reader of this one's.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn processes(group: libc::pid_t) -> String {
-	format!("UNKNOWN: no process list here for group {group}")
+	format!("process list unavailable: no reader of processes here for group {group}")
 }
 
 /// The list of a process group that holds a process names it, with its
-/// command, and is no `UNKNOWN`: the list a hang prints (macOS printed
-/// `UNKNOWN: no /proc here to list group …`, which reads as a skip, in
-/// sami-checks run 49895517972).
+/// command; one with no process says so in words no skip marker reads (the
+/// list a hang prints: macOS printed `UNKNOWN: no /proc here to list group
+/// …`, which read as a skip, in sami-checks run 49895517972).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_process_list_of_a_group_names_its_processes() {
@@ -435,11 +485,15 @@ fn the_process_list_of_a_group_names_its_processes() {
 	let list = processes(pid);
 	let _ = child.kill();
 	let _ = child.wait();
+	assert!(list.contains(&format!("pid {pid} ")) && list.contains("sleep"), "{list}");
+	let gone = processes(pid);
+	assert!(gone.starts_with("process list empty: no process of group"), "{gone}");
 	assert!(
-		!list.starts_with("UNKNOWN")
-			&& list.contains(&format!("pid {pid} "))
-			&& list.contains("sleep"),
-		"{list}"
+		!list
+			.lines()
+			.chain(gone.lines())
+			.any(|l| l.trim_start().starts_with("UNKNOWN")),
+		"{list}{gone}"
 	);
 }
 
