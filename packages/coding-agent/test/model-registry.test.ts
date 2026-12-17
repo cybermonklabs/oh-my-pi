@@ -1924,12 +1924,12 @@ describe("ModelRegistry", () => {
 			},
 		);
 
-		test.each(blanks)(
-			"a custom provider's override-only entry with only a $kind baseUrl fails as an empty one does",
-			({ blank }) => {
-				const empty = load({ "blank-url-custom": {} }, "blank-url-custom").error;
-				expect(empty).toContain('Provider blank-url-custom: must specify "baseUrl"');
-				expect(load({ "blank-url-custom": { baseUrl: blank } }, "blank-url-custom").error).toBe(empty);
+		test.each(["openai", "blank-url-custom"].flatMap(provider => blanks.map(blank => ({ provider, ...blank }))))(
+			"an override-only $provider entry with only a $kind baseUrl fails as an empty one does",
+			({ provider, blank }) => {
+				const empty = load({ [provider]: {} }, provider).error;
+				expect(empty).toContain(`Provider ${provider}: must specify "baseUrl"`);
+				expect(load({ [provider]: { baseUrl: blank } }, provider).error).toBe(empty);
 			},
 		);
 
