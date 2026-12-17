@@ -1486,8 +1486,16 @@ pub fn differential(
 /// there (`PENDIN` set, as the shell's `ICANON` makes a BSD kernel do) is
 /// `None` with no count asked, so the count does not retype the keys; the
 /// modes are read once more after the count, and a count they changed
-/// under is `None` too. A change in the instant between the second reading
-/// and the count no reader can see.
+/// under is `None` too. No reading order closes the window between the
+/// second reading and the count: on XNU the shell's `tcsetattr` sets
+/// `PENDIN` as `ICANON` comes on (`ttioctl`'s `TIOCSETA`), and `FIONREAD`,
+/// `select` and the kqueue read filter all count through `ttnread`, which
+/// runs `ttypend` under the terminal's lock (`tty.c`), so between two
+/// calls of ours the shell can always come. A count there retypes the keys
+/// and takes `PENDIN` back: canonical mode came on across the count and
+/// `PENDIN` is gone after it, which is an error here, not a `None`, so the
+/// test that asked fails and says why instead of reading a screen the count
+/// changed. Linux keeps `PENDIN` as set and retypes nothing.
 ///
 /// On Linux a write to the pty's other side reaches the terminal's input
 /// queue through a kernel worker, later: `FIONREAD` counts only what
@@ -1560,7 +1568,18 @@ pub fn keys_unread_around(
 		return Ok(None);
 	}
 	let n = count(tty)?;
-	if lflag()? != before {
+	let after = lflag()?;
+	if after != before {
+		if cfg!(not(target_os = "linux"))
+			&& before & libc::ICANON == 0
+			&& after & libc::ICANON != 0
+			&& after & libc::PENDIN == 0
+		{
+			return Err(io::Error::other(
+				"the terminal went canonical just before the count, and the count retyped the unread \
+				 keys (BSD ttnread runs ttypend); no reading order of a test can exclude it",
+			));
+		}
 		return Ok(None);
 	}
 	Ok(Some(n))

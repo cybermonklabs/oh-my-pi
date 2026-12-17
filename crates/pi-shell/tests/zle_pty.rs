@@ -437,6 +437,15 @@ fn the_typed_ahead_wait_does_not_count_while_the_kernel_would_retype() {
 /// terminal must echo nothing. A change during the count itself makes the
 /// count `None` too. Linux retypes nothing, so the record of the count is
 /// what fails there.
+///
+/// No reading order closes the last window, between the final reading of
+/// the modes and the count: the count runs `ttypend` under the terminal's
+/// lock, and the shell's `tcsetattr` can come between the two calls (XNU
+/// `tty.c`: `TIOCSETA` sets `PENDIN`, `FIONREAD`, `select` and the kqueue
+/// filter all go through `ttnread`, which runs `ttypend`). A count that
+/// retyped the keys there is an error, not a `None`: canonical mode came on
+/// across it and the kernel took `PENDIN` back (macOS). Linux keeps the bit
+/// and retypes nothing: `None` there.
 #[test]
 fn the_typed_ahead_wait_asks_no_count_once_the_modes_changed() {
 	use std::{
@@ -503,6 +512,20 @@ fn the_typed_ahead_wait_asks_no_count_once_the_modes_changed() {
 	};
 	let got = pty_support::keys_unread_around(&tty, || {}, changing).expect("the count");
 	assert_eq!(got, None, "a count across a change of the modes was used");
+	// Canonical mode comes on in the last window, before the count: on macOS
+	// the count retypes the keys and takes `PENDIN` back, an error.
+	set(&tty, &t);
+	let late = |tty: &std::fs::File| {
+		set(tty, &canonical);
+		pty_support::fionread(tty)
+	};
+	let got = pty_support::keys_unread_around(&tty, || {}, late);
+	if cfg!(target_os = "macos") {
+		let err = got.expect_err("a count that retyped the keys passed for a count");
+		assert!(err.to_string().contains("retyped"), "{err}");
+	} else {
+		assert_eq!(got.expect("the count"), None, "Linux retypes nothing");
+	}
 	// The modes held still: the count is used.
 	set(&tty, &t);
 	assert_eq!(
