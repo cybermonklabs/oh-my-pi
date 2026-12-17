@@ -1628,6 +1628,47 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(explicit.find("google", "gemini-2.5-pro")?.thinking?.requiresEffort).toBe(false);
 			});
 
+			test("an effort ladder keeps a lock the catalog row carries when the row does not speak about it", async () => {
+				// OpenRouter's `openai/gpt-5` is locked on its catalog row itself, not by a rule.
+				expect(getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.requiresEffort).toBe(true);
+				let written = false;
+				const lockAt = async (row: Json) => {
+					const config = { openrouter: { baseUrl: GATEWAY, ...credentials } };
+					if (written) rewriteModelsJson(config);
+					else writeRawModelsJson(config);
+					written = true;
+					const registry = newRegistry(
+						routes({
+							"https://catalog.stencil.so/models.json.zstd": {},
+							// The chat list only: a catch-all route would list the row as an embedding too.
+							[`${GATEWAY}/models`]: {
+								data: [
+									{
+										id: "openai/gpt-5",
+										name: "GPT-5",
+										context_length: 400_000,
+										supported_parameters: ["reasoning", "tools"],
+										architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+										...row,
+									},
+								],
+							},
+						}),
+					);
+					await registry.refreshProvider("openrouter", "online");
+					return registry.find("openrouter", "openai/gpt-5")?.thinking?.requiresEffort;
+				};
+				expect([
+					await lockAt({ supported_reasoning_levels: ["low", "high"] }),
+					await lockAt({ reasoning: { supported_efforts: ["low", "high"] } }),
+					await lockAt({ reasoning: { supported_efforts: ["low", "high"], mandatory: false } }),
+					// The endpoint's own word on the lock still wins: an explicit `reasoning_required`,
+					// or a listed `none`, which says thinking may stop.
+					await lockAt({ supported_reasoning_levels: ["low", "high"], reasoning_required: false }),
+					await lockAt({ supported_reasoning_levels: ["none", "low", "high"] }),
+				]).toEqual([true, true, true, false, undefined]);
+			});
+
 			test("an effort ladder keeps its alias map, and a nested ladder is read", async () => {
 				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
 				const registry = newRegistry(

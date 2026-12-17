@@ -261,10 +261,12 @@ export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): 
 /**
  * The effort ladder a row's OpenRouter-shaped `reasoning` object advertises
  * ({@link mapOpenRouterThinking}), as an advertised ladder, with the row's own
- * alias map and lock beside it. The object may sit under `metadata`, as the
- * flat fields may. `mandatory` is a ladder's own flag, so it locks only when
- * true: an explicit `reasoning_required` is the endpoint's word on the lock and
- * outranks it, and neither one absent leaves the catalog's lock alone.
+ * alias map and lock beside it. The object is taken whole: `metadata.reasoning`
+ * when that is an object, else the top-level `reasoning`. `mandatory` is a
+ * ladder's own flag, so it locks only when true: an explicit
+ * `reasoning_required` is the endpoint's word on the lock and outranks it. With
+ * neither, the ladder states no lock, and the model manager's `"described"`
+ * merge keeps the catalog's.
  */
 function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReasoning | undefined {
 	const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
@@ -320,15 +322,21 @@ export interface OwnFields {
  *   `reasoning` there, else top level), else `supports_reasoning`, else whether
  *   `supported_parameters` lists `reasoning`
  * - effort levels, unless the answer above is no: `supported_reasoning_levels`
- *   with `default_reasoning_level` ({@link extractAdvertisedLadder}), else the
- *   `reasoning` object's `supported_efforts` with `default_effort` and
- *   `mandatory` ({@link reasoningObjectLadder}). Either ladder also takes
- *   `reasoning_effort_map` (requested to served aliases) and `reasoning_required`
- *   (the effort lock, which outranks `mandatory`); on an OpenAI-shaped row a
- *   listed `none` becomes the thinking-off value. Each field is read under
- *   `metadata` when the row puts it there, else at the top level. The ladder is
- *   read past the row's `reasoning: false`, so a stated `own.reasoning` of true
- *   keeps it.
+ *   (strings or `{ effort }` records) with `default_reasoning_level`
+ *   ({@link extractAdvertisedLadder}), else the `reasoning` object's
+ *   `supported_efforts` with `default_effort` and `mandatory`
+ *   ({@link reasoningObjectLadder}). The object is taken whole:
+ *   `metadata.reasoning` when that is an object, else the top-level
+ *   `reasoning`; every other field is read under `metadata` when the row puts
+ *   it there, else at the top level. Either ladder also takes
+ *   `reasoning_effort_map` (requested to served aliases) and
+ *   `reasoning_required` (the effort lock, which outranks `mandatory: true`).
+ *   With neither, the row states no lock and the model manager's `"described"`
+ *   merge keeps the catalog's; on an OpenAI-shaped row a listed `none` becomes
+ *   the thinking-off value, and the catalog row's own lock is not kept. A
+ *   default must be on the ladder: else the catalog's default if it is on it,
+ *   else the lowest tier. The ladder is read past the row's `reasoning: false`,
+ *   so a stated `own.reasoning` of true keeps it.
  *
  * `own` gives what the provider's list states under its own field names; it
  * outranks the table for each field it gives.
