@@ -1,6 +1,6 @@
-//! Programs a test writes and then runs: the spawn tests' script without
-//! `#!`, the shell tests' scripts and stand-in programs, and the worktree
-//! fixture's `post-checkout` hook.
+//! Programs a test writes and then runs: the spawn tests' programs, the
+//! shell tests' scripts and stand-in programs, and the worktree fixture's
+//! `post-checkout` hook.
 //!
 //! The test binary runs its tests as threads of one process. While this
 //! process holds a file open for writing, every child another thread forks

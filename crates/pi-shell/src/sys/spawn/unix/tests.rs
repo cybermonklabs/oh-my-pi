@@ -785,7 +785,7 @@ fn settle_now(
 #[cfg(target_os = "linux")]
 fn busy_exec_refused(dir: &std::path::Path) -> bool {
 	let program = dir.join("busy-probe");
-	write_program(&program, "#!/bin/sh\nexit 0\n");
+	crate::testprog::write(&program, "#!/bin/sh\nexit 0\n");
 	let held = std::fs::OpenOptions::new()
 		.append(true)
 		.open(&program)
@@ -805,14 +805,6 @@ fn say_not_run(test: &str) {
 		std::io::stderr(),
 		"NOT-RUN {test}: this kernel runs a program held open for writing"
 	);
-}
-
-/// Writes `text` to `path`, mode 0755.
-#[cfg(target_os = "linux")]
-fn write_program(path: &std::path::Path, text: &str) {
-	use std::os::unix::fs::PermissionsExt as _;
-	std::fs::write(path, text).expect("write the program");
-	std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
 /// A process that holds a program open for writing until it is killed (a
@@ -911,7 +903,7 @@ fn a_busy_program_runs_once_its_holder_lets_go() {
 	for kind in BUSY_PATHS {
 		let program = dir.path().join(kind);
 		let err = dir.path().join(format!("{kind}.err"));
-		write_program(&program, "#!/bin/sh\nexit 7\n");
+		crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
 		let holder = Holder::new(&program);
 		let a = vec![BString::from(program.as_os_str().as_encoded_bytes())];
 		let spawned = if kind == "deferred" {
@@ -958,7 +950,7 @@ fn a_program_that_stays_busy_fails_after_the_waits() {
 	for kind in BUSY_PATHS {
 		let program = dir.path().join(kind);
 		let err = dir.path().join(format!("{kind}.err"));
-		write_program(&program, "#!/bin/sh\nexit 7\n");
+		crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
 		let holder = Holder::new(&program);
 		let a = vec![BString::from(program.as_os_str().as_encoded_bytes())];
 		let failure = if kind == "deferred" {
@@ -1130,7 +1122,7 @@ fn a_busy_spawn_leaves_its_thread_to_other_tasks() {
 		return;
 	}
 	for kind in SESSION_PATHS {
-		write_program(&dir.path().join(kind), "#!/bin/sh\nexit 7\n");
+		crate::testprog::write(&dir.path().join(kind), "#!/bin/sh\nexit 7\n");
 		let holder = Holder::new(&dir.path().join(kind));
 		let mut sentinel = Sentinel::new();
 		let (host_reads, host_writes) = std::io::pipe().expect("a pipe of the host's");
@@ -1206,7 +1198,7 @@ fn an_abort_ends_a_run_whose_program_is_busy() {
 		return;
 	}
 	for kind in SESSION_PATHS {
-		write_program(&dir.path().join(kind), "#!/bin/sh\nexit 7\n");
+		crate::testprog::write(&dir.path().join(kind), "#!/bin/sh\nexit 7\n");
 		let holder = Holder::new(&dir.path().join(kind));
 		let mut sentinel = Sentinel::new();
 		let after = dir.path().join(format!("{kind}.after"));
@@ -1255,7 +1247,7 @@ fn a_timeout_ends_a_run_whose_program_is_busy() {
 		return;
 	}
 	for kind in SESSION_PATHS {
-		write_program(&dir.path().join(kind), "#!/bin/sh\nexit 7\n");
+		crate::testprog::write(&dir.path().join(kind), "#!/bin/sh\nexit 7\n");
 		let holder = Holder::new(&dir.path().join(kind));
 		let after = dir.path().join(format!("{kind}.after"));
 		let (chunks, said) = flume::unbounded();
@@ -1296,7 +1288,7 @@ fn a_deferred_child_waiting_for_a_busy_program_holds_no_host_descriptor() {
 	let dir = tempfile::tempdir().expect("the test's directory");
 	let program = dir.path().join("deferred");
 	let err = dir.path().join("deferred.err");
-	write_program(&program, "#!/bin/sh\nexit 7\n");
+	crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
 	let (mut host_reads, host_writes) = std::io::pipe().expect("a pipe of the host's");
 	let pipe = {
 		use std::os::fd::AsRawFd as _;
@@ -1401,7 +1393,10 @@ fn a_background_jobs_pid_is_known_while_its_program_is_busy() {
 	for kind in SESSION_PATHS {
 		let program = dir.path().join(kind);
 		let own = dir.path().join(format!("{kind}.pid"));
-		write_program(&program, &format!("#!/bin/sh\necho $$ > {}\nexit 7\n", own.display()));
+		crate::testprog::write(
+			&program,
+			&format!("#!/bin/sh\necho $$ > {}\nexit 7\n", own.display()),
+		);
 		let holder = Holder::new(&program);
 		let (chunks, said) = flume::unbounded();
 		let shell = crate::shell::Shell::new(None);
@@ -1448,7 +1443,7 @@ fn a_background_program_that_stays_busy_fails_as_in_the_foreground() {
 		return;
 	}
 	let program = dir.path().join("held");
-	write_program(&program, "#!/bin/sh\nexit 7\n");
+	crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
 	let holder = Holder::new(&program);
 	let (chunks, said) = flume::unbounded();
 	let shell = crate::shell::Shell::new(None);
@@ -1482,7 +1477,7 @@ fn a_busy_background_script_without_a_shebang_still_runs_as_a_script() {
 		return;
 	}
 	let program = dir.path().join("plain");
-	write_program(&program, "exit 7\n");
+	crate::testprog::write(&program, "exit 7\n");
 	let holder = Holder::new(&program);
 	let (chunks, said) = flume::unbounded();
 	super::KILL_AT_BUSY_WAIT.set(holder.pid());
