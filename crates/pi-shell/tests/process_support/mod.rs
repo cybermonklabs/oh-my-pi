@@ -343,8 +343,17 @@ impl Run {
 /// its output elsewhere and nothing waiting for it, would otherwise wait
 /// for `$F.sent` once the run's directory is gone, for ever (the real
 /// bash's `& wait` rows of `process_signals`' INT test left thousands
-/// over repeated runs).
+/// over repeated runs). While a process of the session has an empty
+/// environment, as one in its `execve` has, the look is made again, for at
+/// most [`SETTLE`]: a command that ends its output and then `exec`s
+/// (`exec /bin/sleep 3 >/dev/null 2>&1`) is in that window just as the run
+/// sees the end of its output, and a single look missed it.
 struct Leftovers(Vec<u8>);
+
+/// How long [`Leftovers`] looks again while a process of the session has
+/// an empty environment: one that stays so (started with none) costs each
+/// run this much.
+const SETTLE: Duration = Duration::from_secs(2);
 
 impl Leftovers {
 	/// Those of `run`, which names `started` in its environment.
@@ -365,16 +374,23 @@ impl Leftovers {
 
 impl Drop for Leftovers {
 	fn drop(&mut self) {
-		let deadline = Instant::now() + TIMEOUT;
-		let mut found = kill_holding(&self.0);
-		while !found.is_empty() && Instant::now() < deadline {
+		let start = Instant::now();
+		loop {
+			let holding = kill_holding(&self.0);
+			let settled = holding.unread == 0 || start.elapsed() >= SETTLE;
+			if holding.killed.is_empty() && settled {
+				return;
+			}
+			if start.elapsed() >= TIMEOUT {
+				assert!(
+					std::thread::panicking(),
+					"after {TIMEOUT:?}, processes of the run still run (pid, command): {:?}",
+					holding.killed
+				);
+				return;
+			}
 			std::thread::sleep(Duration::from_millis(5));
-			found = kill_holding(&self.0);
 		}
-		assert!(
-			found.is_empty() || std::thread::panicking(),
-			"after {TIMEOUT:?}, processes of the run still run (pid, command): {found:?}"
-		);
 	}
 }
 

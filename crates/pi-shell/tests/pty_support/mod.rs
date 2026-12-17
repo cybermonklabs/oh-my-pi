@@ -1208,23 +1208,37 @@ pub fn wait_until_it_waits(pid: i32) {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const fn wait_until_it_waits(_pid: i32) {}
 
+/// What [`kill_holding`] did: each process it killed, by its pid and
+/// command line, and how many processes of the session, zombies left out,
+/// had an empty environment.
+#[derive(Debug, Default)]
+pub struct Holding {
+	pub killed: Vec<(i32, String)>,
+	/// A process in its `execve` has no environment until the new program's
+	/// is set up (Linux reads an empty `/proc/PID/environ` then), and a
+	/// command that ends its output and then `exec`s
+	/// (`exec /bin/sleep 3 >/dev/null`) is in that window as the run that
+	/// waited for that output looks. So is a process started with no
+	/// environment at all.
+	pub unread: usize,
+}
+
 /// Kill with `SIGKILL` each process of this process's session, but this
 /// one, whose environment holds `entry` (a whole `NAME=value`), read just
-/// before its kill: each one killed, by its pid and command line. Each
-/// process a test starts is of its session (no shell of these tests
-/// starts a session of its own), and the session is asked of each process
-/// first (`getsid`, no file to read): a machine runs tens of thousands of
-/// processes, whose environments take seconds to read. A process whose
-/// environment cannot be read is none of them: another user's, one that
-/// has gone, and a zombie, whose environment is gone with its memory.
-/// Read per platform ([`environment`]).
+/// before its kill ([`Holding`]). Each process a test starts is of its
+/// session (no shell of these tests starts a session of its own), and the
+/// session is asked of each process first (`getsid`, no file to read): a
+/// machine runs tens of thousands of processes, whose environments take
+/// seconds to read. A process whose environment cannot be read is none of
+/// them: another user's, or one gone. Read per platform ([`environment`],
+/// [`zombie`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn kill_holding(entry: &[u8]) -> Vec<(i32, String)> {
+pub fn kill_holding(entry: &[u8]) -> Holding {
 	let this = i32::try_from(std::process::id()).unwrap_or(0);
 	// SAFETY: getsid takes an integer id.
 	let session = unsafe { libc::getsid(0) };
 	let mut buf = Vec::new();
-	let mut killed = Vec::new();
+	let mut holding = Holding::default();
 	for pid in all_pids() {
 		// SAFETY: as above; a gone process reads -1.
 		if pid == this || unsafe { libc::getsid(pid) } != session {
@@ -1233,22 +1247,48 @@ pub fn kill_holding(entry: &[u8]) -> Vec<(i32, String)> {
 		let Some((env, command)) = environment(pid, &mut buf) else {
 			continue;
 		};
+		if env.is_empty() {
+			if !zombie(pid) {
+				holding.unread += 1;
+			}
+			continue;
+		}
 		if !env.split(|&b| b == 0).any(|e| e == entry) {
 			continue;
 		}
 		// SAFETY: kill takes integer ids.
 		if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
-			killed.push((pid, command));
+			holding.killed.push((pid, command));
 		}
 	}
-	killed
+	holding
 }
 
 /// `kill_holding` where no process's environment can be read: it kills
 /// none.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn kill_holding(_entry: &[u8]) -> Vec<(i32, String)> {
-	Vec::new()
+pub fn kill_holding(_entry: &[u8]) -> Holding {
+	Holding::default()
+}
+
+/// Whether process `pid` is a zombie, or gone (state `Z` or `X` in
+/// `/proc/PID/stat`, or no such file).
+#[cfg(target_os = "linux")]
+fn zombie(pid: i32) -> bool {
+	let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+		return true;
+	};
+	let state = stat
+		.rfind(')')
+		.and_then(|close| stat[close + 1..].split_whitespace().next());
+	matches!(state, None | Some("Z" | "X"))
+}
+
+/// Whether process `pid` is a zombie (`SZOMB` of its `proc_bsdinfo`), or
+/// gone.
+#[cfg(target_os = "macos")]
+fn zombie(pid: i32) -> bool {
+	bsd_info(pid).is_none_or(|info| info.pbi_status == libc::SZOMB)
 }
 
 /// Every process's pid (the numbered entries of `/proc`).
