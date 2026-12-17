@@ -316,6 +316,17 @@ export class ModelRegistry {
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
+	// Unloading an extension is synchronous. A displaced account-scoped roster
+	// cannot be re-read there because resolving its cache key is asynchronous.
+	#displacedCredentialRosters = new Map<
+		string,
+		{
+			models: Model<Api>[];
+			authoritative: boolean;
+			state: ProviderDiscoveryState | undefined;
+			configMtime: number | null;
+		}
+	>();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
 	#catalogMetrics = new CatalogMetricsIndex();
@@ -1654,6 +1665,10 @@ export class ModelRegistry {
 		return resolveModelCacheProviderId(providerId, { baseUrl });
 	}
 
+	#providerCacheIdentity(provider: string): string {
+		return this.#resolveStartupModelCacheProviderId(provider);
+	}
+
 	#loadCachedStandardProviderModels(providerIds: readonly string[]): {
 		modelsByProvider: Map<string, Model<Api>[]>;
 		authoritativeFreshProviders: Set<string>;
@@ -1827,16 +1842,23 @@ export class ModelRegistry {
 		return models;
 	}
 
-	/**
-	 * Read `provider`'s standard cache slice again at its next composition: its endpoint
-	 * changed, so the slice and the cached authority read from the old startup cache key
-	 * no longer apply. Rows a discovery pass replaced stay replaced until the next refresh.
-	 */
-	#requeueStandardCacheSlice(provider: string): void {
+	/** Discard rows and authority belonging to the previous endpoint. */
+	#resetProviderCacheOnMove(provider: string): void {
+		if (isCredentialScopedModelCacheProvider(provider) && !this.#displacedCredentialRosters.has(provider)) {
+			this.#displacedCredentialRosters.set(provider, {
+				models: this.#runtimeDiscoveredModels.filter(model => model.provider === provider),
+				authoritative: this.#runtimeAuthoritativeProviders.has(provider),
+				state: this.#providerDiscoveryStates.get(provider),
+				configMtime: this.#lastStaticLoadMtime,
+			});
+		}
+		this.#replacedCacheProviders.delete(provider);
+		this.#runtimeAuthoritativeProviders.delete(provider);
+		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== provider);
+		this.#providerDiscoveryStates.delete(provider);
 		this.#cachedStandardModelsByProvider.delete(provider);
 		this.#cachedAuthoritativeProviders.delete(provider);
 		if (
-			this.#replacedCacheProviders.has(provider) ||
 			!STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(provider) ||
 			isCredentialScopedModelCacheProvider(provider) ||
 			this.#discoverableProviders.some(entry => entry.provider === provider)
@@ -3845,19 +3867,22 @@ export class ModelRegistry {
 		this.#runtimeModelManagers.delete(providerName);
 		this.#runtimeModelModifiers.delete(providerName);
 		this.#lastModelModifierWarnings.delete(providerName);
-		// A credential-scoped built-in provider (e.g. opencode-go) populates its
-		// slice of #runtimeDiscoveredModels from startup cache hydration, not from
-		// this extension. #reloadStaticModels excludes credential-scoped providers
-		// from synchronous cache loading and refreshRuntimeProviders only refetches
-		// registered managers, so neither restores that slice — discarding it here
-		// makes account-specific models vanish until a full refresh. Keep it for
-		// credential-scoped providers; discard for everyone else, where the slice is
-		// the extension's own discovery (or a non-credential-scoped built-in slice
-		// that baked this provider's now-removed override and must be recomposed).
-		if (!isCredentialScopedModelCacheProvider(providerName)) {
+		// Preserve a credential-scoped provider's hydrated rows across a no-move
+		// registration. On unload after a move, discard destination discoveries
+		// and put back the roster displaced by the first override.
+		const displaced = this.#displacedCredentialRosters.get(providerName);
+		if (displaced || !isCredentialScopedModelCacheProvider(providerName)) {
 			this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 			this.#runtimeAuthoritativeProviders.delete(providerName);
 			this.#providerDiscoveryStates.delete(providerName);
+			if (displaced) {
+				this.#displacedCredentialRosters.delete(providerName);
+				if (displaced.configMtime === this.#modelsConfigFile.getMtimeMs()) {
+					this.#runtimeDiscoveredModels.push(...displaced.models);
+					if (displaced.authoritative) this.#runtimeAuthoritativeProviders.add(providerName);
+					if (displaced.state) this.#providerDiscoveryStates.set(providerName, displaced.state);
+				}
+			}
 		}
 		this.#invalidateProviderModelCache(providerName);
 		this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
@@ -4032,6 +4057,7 @@ export class ModelRegistry {
 		if (config.usage && !this.#owner) {
 			this.authStorage.usage.setProvider(providerName, config.usage, config.apiKey);
 		}
+		const previousCacheIdentity = this.#providerCacheIdentity(providerName);
 		if (config.apiKey) {
 			// A provider that owns a /login flow must not let its default key
 			// reference shadow the credential that login stores. Its apiKey is
@@ -4193,7 +4219,6 @@ export class ModelRegistry {
 				remoteCompaction: config.remoteCompaction,
 				transport: config.transport,
 			};
-			const previousCacheProviderId = this.#resolveStartupModelCacheProviderId(providerName);
 			const nextRuntimeOverride = this.#mergeProviderOverride(
 				this.#runtimeProviderOverrides.get(providerName),
 				transportOverride,
@@ -4201,8 +4226,8 @@ export class ModelRegistry {
 			this.#runtimeProviderOverrides.set(providerName, nextRuntimeOverride);
 			// A new endpoint can move the provider's startup cache key: the slice read
 			// from the old key no longer applies, so it is read again from the new one.
-			const cacheMoved = this.#resolveStartupModelCacheProviderId(providerName) !== previousCacheProviderId;
-			if (cacheMoved) this.#requeueStandardCacheSlice(providerName);
+			const cacheMoved = this.#providerCacheIdentity(providerName) !== previousCacheIdentity;
+			if (cacheMoved) this.#resetProviderCacheOnMove(providerName);
 			if (this.#hasFullSnapshot && cacheMoved) {
 				const providers = new Set([providerName]);
 				this.#baseModels = this.#mergeResolvedModels(

@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A built-in provider an extension moves to another base URL after its models were first read now shows the models cached for that endpoint, without waiting for a refresh
+- When an extension moves a built-in provider after a lookup or discovery, the registry drops the old endpoint's models. It uses the new endpoint's cached models, or the bundled catalog if none are cached, without waiting for a refresh.
 
 ## [18.18.6] - 2026-11-09
 

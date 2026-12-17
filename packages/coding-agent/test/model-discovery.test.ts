@@ -1062,6 +1062,41 @@ describe("ModelRegistry runtime discovery", () => {
 		).toBe(true);
 	});
 
+	test.each([
+		{ lookup: "lazy", full: false, cached: true },
+		{ lookup: "full snapshot", full: true, cached: true },
+		{ lookup: "uncached destination", full: false, cached: false },
+	])("replaces a discovered roster after runtime registration: $lookup", async ({ full, cached }) => {
+		const from = "https://gateway-a.example/v1";
+		const to = "https://gateway-b.example/v1";
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			if (url.origin === new URL(from).origin) return Response.json({ data: [{ id: "gpt-a-only-1" }] });
+			if (url.origin === new URL(to).origin) return Response.json({ data: [{ id: "openai/gpt-6.3-astra" }] });
+			throw new Error(`Unexpected discovery host: ${url.host}`);
+		};
+		if (cached) {
+			writeRawModelsJson({ openai: { baseUrl: to, ...credentials } });
+			await new ModelRegistry(authStorage, modelsJsonPath, { fetch }).refreshProvider("openai", "online");
+		}
+		writeRawModelsJson({ openai: { baseUrl: from, ...credentials } });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		await registry.refreshProvider("openai", "online");
+		if (full) registry.getAll();
+		const before = registry.find("openai", "gpt-a-only-1");
+		expect(before?.baseUrl).toBe(from);
+		registry.registerProvider("openai", { ["api" + "Key"]: "replacement-key" });
+		expect(registry.find("openai", "gpt-a-only-1")).toEqual(before);
+		registry.registerProvider("openai", { baseUrl: to });
+		expect(registry.find("openai", "gpt-a-only-1")).toBeUndefined();
+		const restored = registry.find("openai", cached ? "gpt-6.3-astra" : "gpt-4o");
+		expect(restored?.baseUrl).toBe(to);
+		if (cached) expect(restored?.requestModelId).toBe("openai/gpt-6.3-astra");
+		expect(registry.getAll().some(model => model.provider === "openai" && model.id === "gpt-a-only-1")).toBe(false);
+	});
+
 	test("a redirected provider that pins its own cache id keeps its full roster", async () => {
 		// commandcode is a generated provider whose manager sets its own
 		// cacheProviderId. A redirected vendor is filtered to its families, but a
