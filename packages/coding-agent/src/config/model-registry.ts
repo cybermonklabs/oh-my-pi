@@ -141,7 +141,7 @@ import {
 	validateProviderConfiguration,
 } from "./models-config";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
-import { withoutBlankBaseUrl } from "./models-config-schema-bundle";
+import { withTrimmedBaseUrl } from "./models-config-schema-bundle";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -167,11 +167,6 @@ const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Obje
 		),
 	),
 );
-/** Providers OMP ships: each has a built-in model manager, bundled models, or both. */
-const BUILT_IN_PROVIDER_IDS: Readonly<Record<string, true>> = Object.freeze({
-	...BUILT_IN_MODEL_MANAGER_PROVIDER_IDS,
-	...Object.fromEntries(getBundledProviders().map(providerId => [providerId, true as const])),
-});
 const MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, true>> = Object.freeze(
 	Object.fromEntries(MODELS_DEV_CATALOG_PROVIDER_IDS.map(providerId => [providerId, true as const])),
 );
@@ -2123,13 +2118,9 @@ export class ModelRegistry {
 				baseUrlApis.add(providerConfig.api);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
-			// A built-in URL loses surrounding whitespace before it replaces request
-			// roots. A blank one is already unset (`withoutBlankBaseUrl`).
-			const baseUrl =
-				BUILT_IN_PROVIDER_IDS[providerName] === true ? providerConfig.baseUrl?.trim() : providerConfig.baseUrl;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
 			if (
-				baseUrl ||
+				providerConfig.baseUrl ||
 				providerConfig.headers ||
 				providerConfig.apiKey ||
 				providerConfig.authHeader !== undefined ||
@@ -2149,7 +2140,7 @@ export class ModelRegistry {
 							: providerConfig.discovery?.type === "openai-models-list" &&
 								  providerConfig.discovery.injectV1 === false
 								? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
-								: baseUrl,
+								: providerConfig.baseUrl,
 					headers: providerConfig.headers,
 					apiKey: providerConfig.apiKey,
 					authHeader: providerConfig.authHeader,
@@ -3992,8 +3983,8 @@ export class ModelRegistry {
 	}
 
 	#registerProvider(providerName: string, input: ProviderConfigInput, sourceId: string | undefined): void {
-		// A blank baseUrl means unset, as it does in models.yml.
-		const config = withoutBlankBaseUrl({ ...input, models: input.models?.map(withoutBlankBaseUrl) });
+		// A baseUrl loses surrounding space, and a blank one means unset, as in models.yml.
+		const config = withTrimmedBaseUrl({ ...input, models: input.models?.map(withTrimmedBaseUrl) });
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
 		}

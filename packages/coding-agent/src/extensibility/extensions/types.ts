@@ -2247,7 +2247,7 @@ export interface ExtensionAPI {
 
 /** Configuration for registering a provider via pi.registerProvider(). */
 export interface ProviderConfig {
-	/** Base URL for the API endpoint. Required when defining models; an empty or whitespace value counts as unset. */
+	/** Base URL for the API endpoint. Required when defining models. Surrounding whitespace is trimmed, and a blank value counts as unset. */
 	baseUrl?: string;
 	/**
 	 * API key or environment variable name. Required when defining models unless oauth is provided.

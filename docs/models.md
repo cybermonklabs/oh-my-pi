@@ -331,10 +331,11 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 
 ## Validation rules (current)
 
-A blank `baseUrl` (empty or only whitespace) on a provider or a custom model counts as unset, in
-`models.yml` and in a runtime provider registration alike. A custom model with a blank `baseUrl`
-uses its provider's, and a provider-level blank value meets none of the rules below that ask for
-`baseUrl`: they fail with the same message as an omitted one.
+Every `baseUrl`, on a provider or a custom model, loses its surrounding whitespace first, in
+`models.yml` and in a runtime provider registration alike. A blank one (empty or only whitespace)
+then counts as unset. A custom model with a blank `baseUrl` uses its provider's, and a
+provider-level blank value meets none of the rules below that ask for `baseUrl`: they fail with
+the same message as an omitted one.
 
 ### Full custom provider (`models` is non-empty)
 

@@ -1941,6 +1941,26 @@ describe("ModelRegistry", () => {
 				root: "https://api.openai.com/v1",
 			});
 		});
+
+		test("a padded baseUrl is trimmed on a built-in provider, a custom provider and a custom model", () => {
+			// A trailing space would reach every request as `%20` before the appended path.
+			writeRawModelsJson({
+				minimax: { baseUrl: ` ${providerRoot} `, ...credentials },
+				"blank-url-custom": {
+					baseUrl: ` ${providerRoot}\t`,
+					...credentials,
+					api: "openai-completions",
+					models: [{ id: "blank-url-model" }, { id: "own-url-model", baseUrl: `\n${ownRoot} ` }],
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			expect({
+				error: registry.getError()?.message,
+				minimax: registry.find("minimax", "MiniMax-M2")?.baseUrl,
+				custom: registry.find("blank-url-custom", "blank-url-model")?.baseUrl,
+				model: registry.find("blank-url-custom", "own-url-model")?.baseUrl,
+			}).toEqual({ error: undefined, minimax: providerRoot, custom: providerRoot, model: ownRoot });
+		});
 	});
 
 	describe("thinking metadata normalization", () => {

@@ -1335,6 +1335,25 @@ describe("ModelRegistry runtime discovery", () => {
 		expect({ configured, registered: roots(registry) }).toEqual({ configured: omitted, registered: omitted });
 	});
 
+	test("a padded registered openai URL is trimmed for its listing and its rows", async () => {
+		// A trailing space used to reach every request as `%20` before the appended path.
+		const urls: string[] = [];
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = String(input);
+				if (url.startsWith("https://catalog.stencil.so/")) return Response.json({}, { status: 503 });
+				urls.push(url);
+				return Response.json({ data: [{ id: "gpt-4o" }] });
+			},
+		});
+		registry.registerProvider("openai", { baseUrl: " https://gw.example/v1 ", apiKey: "fixture-key" });
+		await registry.refreshProvider("openai", "online");
+		expect({ urls, root: registry.find("openai", "gpt-4o")?.baseUrl }).toEqual({
+			urls: ["https://gw.example/v1/models"],
+			root: "https://gw.example/v1",
+		});
+	});
+
 	test.each([
 		{ provider: "openai", listing: ["gpt-4o"] },
 		{ provider: "openai", listing: ["gpt-4o", "gpt-6-luna-decisions", "openai/gpt-6-luna"] },
