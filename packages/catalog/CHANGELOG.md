@@ -5,7 +5,10 @@
 ### Fixed
 
 - Built-in provider discovery now uses its configured endpoint, keeps proxy model lists within the provider's own model families, and isolates those cached lists from the vendor endpoint; a model listed under the provider's own prefix (`anthropic/claude-opus-5-5`) appears under its bare id, sent under the listed id
-- Discovered models are sent only under ids the endpoint lists: an effort variant or an alias's target goes out bare when it is listed bare and under the provider's prefix when it is listed only that way; an effort route to an id the endpoint does not list is dropped, and an alias whose target it does not list is not offered
+- Discovered models are sent only under ids the endpoint lists: an effort variant or an alias's target goes out bare when it is listed bare and under the provider's prefix when it is listed only that way; an effort whose variant the endpoint does not list is not offered (a model left with no effort does not reason), an alias whose target it does not list is not offered, and a proxy offers an authored seed row (Command Code `typesafe/jev`, OpenCode Zen `jev-1.13`) only when it lists it
+- An authored runner (the Decisions judge, a speech model) is sent as its endpoint lists it now, also when the shared catalog is unreachable and the runner comes from the cache
+- A model a provider maps from another provider's catalog row (yolo-auto and nanogpt `gpt-5.6-sol-fast`, from Cursor's) is offered and sent under its own listed id instead of that provider's wire ids
+- Command Code's discovered models are read back at startup when its base URL is configured without `/v1`
 
 ## [18.18.6] - 2026-11-09
 

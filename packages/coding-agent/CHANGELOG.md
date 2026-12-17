@@ -6,6 +6,10 @@
 
 - Resuming a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with a message that names `--model` and the key to add; it no longer silently substitutes the default model
 
+### Fixed
+
+- A built-in provider an extension moves to another base URL after its models were first read now shows the models cached for that endpoint, without waiting for a refresh
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

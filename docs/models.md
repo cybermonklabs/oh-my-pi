@@ -451,6 +451,12 @@ limited to model families the built-in provider owns: an Anthropic entry cannot 
 row, for example. Configure a custom provider with `discovery.type: proxy` or
 `openai-models-list` when an aggregate proxy roster is intentional.
 
+Each discovered model is sent only under ids its endpoint lists. A model listed under the provider's
+own prefix (`openai/gpt-6.3-astra`) appears under its bare id and is sent under the listed id. An
+effort variant or an alias's target goes out as the endpoint lists it; an effort whose variant the
+endpoint does not list is not offered, an alias whose target it does not list is not offered, and a
+proxy offers an authored seed row only when it lists it.
+
 ## Provider and model identity
 
 The registry retains concrete `provider` + `id` identities. Use an exact
