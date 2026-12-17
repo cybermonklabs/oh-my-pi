@@ -560,7 +560,15 @@ impl<'e, 'c> Expander<'e, 'c> {
 	/// `a[~root]=1` is `a[~root]: bad array subscript`), a word for an
 	/// associative one.
 	pub fn assign_index(&mut self, unit: &Arc<Unit>, w: &Word, name: &[u8]) -> X<BString> {
-		if self.is_assoc(name)? {
+		// The array the name reaches, a reference followed as a compound
+		// assignment follows it (`declare -A m; declare -n r=m; r[~]=1` makes
+		// the key `$HOME`).
+		let assoc = match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
+			state::Deref::Plain => self.is_assoc(name)?,
+			state::Deref::To { name: target, index: None } => self.is_assoc(&target)?,
+			_ => false,
+		};
+		if assoc {
 			self.scalar(unit, w)
 		} else {
 			self.scalar_tilde(unit, w, false, Tilde::Off)
@@ -1055,14 +1063,15 @@ impl<'e, 'c> Expander<'e, 'c> {
 					// (`W_ASSIGNMENT`/`W_ASSIGNRHS`: an assignment statement, a
 					// declaration builtin's argument after its `=`, a here-string,
 					// or a word that is itself such a value), not an indexed
-					// array's element, and never in posix mode (subst.c:11452).
+					// array's element. In posix mode that word still has an
+					// assignment's leading prefix, but starts none after a `:`
+					// (subst.c:11452: it has no `W_TILDEEXP`).
 					let value = matches!(part, Part::Param(_))
 						&& !quoted
 						&& !self.indexed_element
 						&& (self.rhs_word
 							|| w.kind == WordKind::Assign
-							|| (w.kind == WordKind::DeclArg && eq_seen))
-						&& !state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Posix)?;
+							|| (w.kind == WordKind::DeclArg && eq_seen));
 					let outer = std::mem::replace(&mut self.assign_operand, value);
 					let done = self.part(unit, part, sink, quoted, rhs);
 					self.assign_operand = outer;
@@ -1542,8 +1551,13 @@ impl<'e, 'c> Expander<'e, 'c> {
 						self.scalar_tilde(unit, w, true, Tilde::Off)?
 					} else {
 						let outer = std::mem::replace(&mut self.rhs_word, true);
+						// The assignment's own word is no element of an indexed
+						// array (5.3.20: `a=([0]=${v:=${w:-a:~root}})` assigns
+						// `a:/root`).
+						let outer_element = std::mem::replace(&mut self.indexed_element, false);
 						let value = self.scalar_tilde(unit, w, false, Tilde::Lead);
 						self.rhs_word = outer;
+						self.indexed_element = outer_element;
 						value?
 					};
 					let name = name.clone();
@@ -1885,18 +1899,28 @@ impl<'e, 'c> Expander<'e, 'c> {
 		}
 		// In an assignment's value the word is an assignment value itself, a
 		// tilde-prefix also after each `:` (bash 5.3.20: `x=${v:-a:~root}` is
-		// `a:/root`), and so is a `${…}` in it; quoted it expands none.
+		// `a:/root`), and so is a `${…}` in it; in posix mode it keeps the
+		// leading prefix and starts none after a `:` (`set -o posix;
+		// x=${v:-~root:"x"}` is `/root:x`, `x=${v:-a:~root}` is `a:~root`);
+		// quoted it expands none. A word of its own is no element of an
+		// indexed array, whatever holds that array's element
+		// (`a=([0]=${v:=${w:-a:~root}})` is `a:/root`).
 		let value = !quoted && self.assign_operand;
 		let mode = if quoted {
 			Tilde::Off
-		} else if value {
-			Tilde::Colon
-		} else {
+		} else if !value {
 			self.tilde_mode(w.kind)?
+		} else if state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Posix)? {
+			Tilde::Lead
+		} else {
+			Tilde::Colon
 		};
 		let outer = std::mem::replace(&mut self.rhs_word, value);
+		let inner_element = self.indexed_element && !value;
+		let outer_element = std::mem::replace(&mut self.indexed_element, inner_element);
 		let done = self.word_tilde(unit, w, sink, quoted, !quoted, mode);
 		self.rhs_word = outer;
+		self.indexed_element = outer_element;
 		done
 	}
 
@@ -2397,7 +2421,16 @@ impl<'e, 'c> Expander<'e, 'c> {
 					self.scalar_tilde(unit, key, false, Tilde::Off)?
 				};
 				let outer = std::mem::replace(&mut self.assoc_value, assoc);
-				let value = self.scalar(unit, &unit.words[e.value as usize]);
+				// In posix mode an indexed array's keyed value expands no
+				// tilde-prefix (5.3.20: `set -o posix; a=([0]=a:~ [1]=~)` is
+				// `a:~ ~`, where an unkeyed `(a:~ ~)` is `a:~ $HOME`).
+				let value = if !assoc
+					&& state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Posix)?
+				{
+					self.scalar_tilde(unit, &unit.words[e.value as usize], false, Tilde::Off)
+				} else {
+					self.scalar(unit, &unit.words[e.value as usize])
+				};
 				self.assoc_value = outer;
 				out.push(CompoundElem { key: Some(key), append: e.append, value: value? });
 				continue;

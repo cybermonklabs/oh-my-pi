@@ -376,14 +376,18 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 		assert_eq!(ours, Run::script(&bash, "bash", more).go());
 	}
 	// bash starts a tilde-prefix after a `:` in a `${…}` word only in an
-	// assignment's value, outside posix mode (subst.c:11452: `W_ASSIGNMENT`
-	// or `W_ASSIGNRHS`, `W_TILDEEXP` in posix mode, which that word lacks):
-	// not in an ordinary argument that looks like one, not in an indexed
-	// array's element. A `${v:=w}` word is an assignment's value with no
-	// prefix after a `:` (`W_ASSIGNRHS|W_NOASSNTILDE`, subst.c:4494); in
-	// double quotes, a `${w:-~u}` inside it is quoted too. A here-string is
-	// an assignment's value (also in posix mode). bash 5.2.21 and 5.3.20
-	// agree on each.
+	// assignment's value (subst.c:11452: `W_ASSIGNMENT` or `W_ASSIGNRHS`),
+	// and in posix mode only where the word has `W_TILDEEXP`, which such a
+	// word lacks: not in an ordinary argument that looks like an assignment,
+	// not in an indexed array's element. The word keeps its leading prefix
+	// in posix mode (subst.c:11486-11493 take it with the assignment's
+	// rules). A `${v:=w}` word is an assignment's value with no prefix after
+	// a `:` (`W_ASSIGNRHS|W_NOASSNTILDE`, subst.c:4494), and is no element
+	// of the array its own element holds; in double quotes, a `${w:-~u}`
+	// inside it is quoted too. A here-string is an assignment's value (also
+	// in posix mode). In posix mode an indexed array's keyed value expands
+	// no prefix at all, where an unkeyed one keeps its leading one. bash
+	// 5.2.21 and 5.3.20 agree on each.
 	let values = [
 		(
 			"unset v; echo x=${v:-a:~root}; printf '<%s>\\n' x=${v:-a:~root}; f() { echo \"$@\"; }; \
@@ -412,8 +416,25 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 		(
 			"set -o posix; unset v; x=${v:-a:~root}; export y=${v:-a:~root}; declare \
 			 z=${v:-a:~root}; echo \"$x $y $z\"; x=a:~root; export w=a:~root; echo \"$x $w\"; cat \
-			 <<< a:~root; cat <<< ${v:-a:~root}\n",
-			["a:~root a:~root a:~root", "a:@ a:@", "a:@", "a:~root"].as_slice(),
+			 <<< a:~root; cat <<< ${v:-a:~root}\nunset v; x=${v:-~root:\"x\"}; local_in() { local \
+			 l=${v:-~root:\"x\"}; echo \"$l\"; }; readonly ro=${v:-~root:\"x\"}; echo \"$x $ro\"; \
+			 local_in\na=([0]=a:~root [1]=~root); declare -a b=([0]=a:~root); c=(a:~root ~root); \
+			 echo \"${a[0]} ${a[1]} ${b[0]} ${c[0]} ${c[1]}\"\n",
+			[
+				"a:~root a:~root a:~root",
+				"a:@ a:@",
+				"a:@",
+				"a:~root",
+				"@:x @:x",
+				"@:x",
+				"a:~root ~root a:~root a:~root @",
+			]
+			.as_slice(),
+		),
+		(
+			"unset v w; a=([0]=${v:=${w:-a:~root}}); printf '%s | %s\\n' \"${a[0]}\" \"$v\"\nunset v \
+			 w; declare -a b=([0]=${v:=${w:-a:~root}}); printf '%s | %s\\n' \"${b[0]}\" \"$v\"\n",
+			["a:@ | a:@", "a:@ | a:@"].as_slice(),
 		),
 	];
 	for (script, lines) in values {
@@ -433,27 +454,31 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 		}
 	}
 	// A keyed value of an associative array is expanded as an assignment's
-	// value, `~` after `:` too, a `${…}` in it as one too, and so is an
-	// associative array's key: bash 5.3 (arrayfunc.c:865 and :1062 call
+	// value, `~` after `:` too, a `${…}` in it as one too (in posix mode its
+	// leading prefix only), and so is an associative array's key, through a
+	// reference to it as well: bash 5.3 (arrayfunc.c:865 and :1062 call
 	// expand_assignment_string_to_string, whose expand_string_assignment sets
-	// W_TILDEEXP, subst.c:4375) prints `/root a:/root /root`, `a:/root` and
-	// the keys `/root`, 5.3.20 on Linux. An indexed array's subscript is no
-	// tilde-prefix but arithmetic: `[~root]` is `~root`, -1, a bad subscript
-	// of an empty array, and `[~]` a syntax error (5.3.20: `[~root]=1: bad
-	// array subscript`, `a[~root]: bad array subscript`, `~: arithmetic syntax
-	// error: operand expected (error token is "~")`, each ending the command
-	// list with 1). bash 5.2 (the Linux runners') keeps `~root` in the
-	// associative forms and words its errors otherwise, so these are obash's
-	// own expectations, not compared with the host's bash.
+	// W_TILDEEXP, subst.c:4375) prints `/root a:/root /root`, `a:/root`,
+	// `/root:x` and the keys `/root` and `/root/x`, 5.3.20 on Linux. An
+	// indexed array's subscript is no tilde-prefix but arithmetic: `[~root]`
+	// is `~root`, -1, a bad subscript of an empty array, and `[~]` a syntax
+	// error (5.3.20: `[~root]=1: bad array subscript`, `a[~root]: bad array
+	// subscript`, `~: arithmetic syntax error: operand expected (error token
+	// is "~")`, each ending the command list with 1). bash 5.2 (the Linux
+	// runners') keeps `~root` in the associative forms and words its errors
+	// otherwise, so these are obash's own expectations, not compared with
+	// the host's bash.
 	let assoc = "declare -A m=([k]=~root) q=([k]=a:~root) s=([~root]=1); declare -A n t u; \
 	             n=([k]=~root); t=([~root]=1); u[~root]=1; unset v; declare -A \
 	             c=([k]=${v:-a:~root}); echo \"${m[k]} ${q[k]} ${n[k]} ${!s[@]} ${!t[@]} ${!u[@]} \
-	             ${c[k]}\"";
+	             ${c[k]}\"; declare -A g; declare -n h=g; h[~root]=1; declare -n i=h; \
+	             i[~root/x]=2; for k in \"${!g[@]}\"; do echo \"<$k>\"; done | LC_ALL=C sort; set \
+	             -o posix; unset v; declare -A d=([k]=${v:-~root:\"x\"}); echo \"${d[k]}\"";
 	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", assoc).go();
 	let r = &root_home;
 	assert_eq!(
 		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
-		(format!("{r} a:{r} {r} {r} {r} {r} a:{r}\n"), Some(0)),
+		(format!("{r} a:{r} {r} {r} {r} {r} a:{r}\n<{r}/x>\n<{r}>\n{r}:x\n"), Some(0)),
 		"{}",
 		String::from_utf8_lossy(&ours.stderr)
 	);
