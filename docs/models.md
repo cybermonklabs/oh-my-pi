@@ -444,13 +444,13 @@ this list:
 - For a listed model, each field below that the endpoint gives wins over the catalog, and a field
   it omits keeps the catalog's value:
 
-  | Field          | Read from                                                                                                          |
-  | -------------- | ------------------------------------------------------------------------------------------------------------------ |
-  | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                              |
-  | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`) |
-  | Input types    | `architecture.input_modalities`, else `input_modalities`                                                           |
-  | Reasoning      | a `reasoning: false` on the row, else `supports_reasoning`, else whether `supported_parameters` lists `reasoning`  |
-  | Effort levels  | `reasoning.supported_efforts` (with `default_effort` and `mandatory`)                                              |
+  | Field          | Read from                                                                                                                                                                                                  |
+  | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                                                                                                                      |
+  | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`)                                                                                         |
+  | Input types    | `architecture.input_modalities`, else `input_modalities`                                                                                                                                                   |
+  | Reasoning      | a `reasoning: false` on the row (under `metadata` when the row puts it there), else `supports_reasoning`, else whether `supported_parameters` lists `reasoning`                                            |
+  | Effort levels  | unless the model does not reason: `supported_reasoning_levels` (under `metadata` or top level, with `default_reasoning_level`), else `reasoning.supported_efforts` (with `default_effort` and `mandatory`) |
 
   The wire protocol stays the provider's own. Anthropic and Gemini models keep the catalog's
   thinking mode and take only the endpoint's effort levels.
