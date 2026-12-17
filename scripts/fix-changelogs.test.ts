@@ -717,6 +717,11 @@ async function runRelease(repoRoot: string, ...args: string[]) {
 	return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
 
+/** `text` as one POSIX shell word, the way the fixer prints a suggested `--edit`. */
+function shellQuoted(text: string): string {
+	return `'${text.replaceAll("'", `'\\''`)}'`;
+}
+
 /**
  * Every bullet of a changelog as a sorted list of item texts: each section in the file, then each section
  * that only the archive link's target still holds, following that file's own link in turn (what a
@@ -817,7 +822,7 @@ describe("fix-changelogs --release", () => {
 		}
 	});
 
-	it("refuses, naming the file, the whole bullet and its diff hunk, when a released bullet was deleted", async () => {
+	it("refuses, naming the file, the whole bullet and its diff hunk, when a released bullet was deleted or changed", async () => {
 		// A later member dropped one copy of Dup (its own hunk, nothing added there) and reworded B's second
 		// line (its own hunk too: Newer fix went in above B, as unrelated additions mostly land elsewhere).
 		const candidate = {
@@ -835,8 +840,11 @@ describe("fix-changelogs --release", () => {
 			expect(run.stderr).toContain(`${FOO}: - Dup.`);
 			// The hunk that removed it, as `git diff <commit>` prints it.
 			expect(run.stderr).toMatch(/@@ -\d+(,\d+)? \+\d+(,\d+)? @@\n\s+-- Dup\./);
-			// B's rewording is the only removal and the only addition of its hunk, and keeps B's words: an edit.
-			expect(run.stderr).not.toContain(`${FOO}: - B.`);
+			// B's rewording is refused too: the diff only suggests it, with the --edit that would move it.
+			expect(run.stderr).toContain(`${FOO}: - B.\n`);
+			expect(run.stderr).toContain(
+				`--edit ${FOO} Fixed '- B.\n  second line of B.' Fixed '- B.\n  second line of B, reworded.'`,
+			);
 			expect(run.stderr).not.toContain(`${FOO}: - A.`);
 			// Nothing is written, not even the changelog that could be released.
 			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(candidate.foo);
@@ -985,7 +993,7 @@ describe("fix-changelogs --release", () => {
 		}
 	});
 
-	it("moves a released bullet a later member edited, with the newer text, and prints it as edited", async () => {
+	it("moves a released bullet a later member edited only under --edit, after printing the diff's suggestion", async () => {
 		// ea8ec0653dc extended the last bullet of coding-agent's [Unreleased] Fixed after 9ae88b95 released it. In
 		// `git diff 9ae88b95 917b9ddd` that edit is a hunk of its own (`@@ -742 +756 @@`); the new bullets went in
 		// elsewhere, as Newer fix does here.
@@ -994,17 +1002,41 @@ describe("fix-changelogs --release", () => {
 				(await Bun.file(path.join(import.meta.dir, "fixtures/fix-changelogs", name)).text()).trimEnd().split("\n"),
 			),
 		);
+		const releasedBullet = releasedBullets.at(-1)!;
 		const editedBullet = editedBullets.at(-1)!;
-		const { repoRoot, released } = await releaseRepo(
-			{ foo: fooChangelog(["Fixed", ["- Newer fix.", ...editedBullets]]), bar: barChangelog("- C.") },
-			{ foo: fooChangelog(["Fixed", releasedBullets]), bar: barChangelog("- C.") },
-		);
+		const candidate = { foo: fooChangelog(["Fixed", ["- Newer fix.", ...editedBullets]]), bar: barChangelog("- C.") };
+		const { repoRoot, released } = await releaseRepo(candidate, {
+			foo: fooChangelog(["Fixed", releasedBullets]),
+			bar: barChangelog("- C."),
+		});
 		try {
-			const run = await runRelease(repoRoot, "--release", version, "--released-at", released);
+			const refused = await runRelease(repoRoot, "--release", version, "--released-at", released);
+
+			expect(refused.exitCode).not.toBe(0);
+			expect(refused.stderr).toContain(`${FOO}: ${releasedBullet}`);
+			expect(refused.stderr).toContain("suggested, word overlap 0.93");
+			expect(refused.stderr).toContain(
+				`--edit ${FOO} Fixed ${shellQuoted(releasedBullet)} Fixed ${shellQuoted(editedBullet)}`,
+			);
+			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(candidate.foo);
+
+			const run = await runRelease(
+				repoRoot,
+				"--release",
+				version,
+				"--released-at",
+				released,
+				"--edit",
+				FOO,
+				"Fixed",
+				releasedBullet,
+				"Fixed",
+				editedBullet,
+			);
 
 			expect(run.exitCode).toBe(0);
 			expect(run.stdout).toContain(`  ${FOO}: 6 bullet(s) moved, 1 of them edited since ${released.slice(0, 12)}:`);
-			expect(run.stdout).toContain(`    was: ${releasedBullets.at(-1)}\n    now: ${editedBullet}\n`);
+			expect(run.stdout).toContain(`    was: ${releasedBullet}\n    now: ${editedBullet}\n    (paired by --edit)\n`);
 			const sections = parseChangelog(await Bun.file(path.join(repoRoot, FOO)).text()).sections;
 			const items = (title: string) =>
 				sections
@@ -1313,7 +1345,10 @@ describe("fix-changelogs --release edit pairing", () => {
 			[ALPHA],
 			[BRAND_NEW, ALPHA_EDITED],
 			"--edit",
+			FOO,
+			"Fixed",
 			ALPHA,
+			"Fixed",
 			ALPHA_EDITED,
 		);
 		try {
@@ -1380,10 +1415,16 @@ describe("fix-changelogs --release edit pairing", () => {
 			[ALPHA, BETA],
 			[BETA_EDITED, ALPHA_EDITED],
 			"--edit",
+			FOO,
+			"Fixed",
 			ALPHA,
+			"Fixed",
 			ALPHA_EDITED,
 			"--edit",
+			FOO,
+			"Fixed",
 			BETA,
+			"Fixed",
 			BETA_EDITED,
 		);
 		try {
@@ -1401,11 +1442,170 @@ describe("fix-changelogs --release edit pairing", () => {
 	});
 
 	it("refuses an --edit that maps no missing released bullet, and writes nothing", async () => {
-		const { repoRoot, run, foo } = await releaseFixed([ALPHA], [ALPHA, BRAND_NEW], "--edit", "- Nope.", BRAND_NEW);
+		const { repoRoot, run, foo } = await releaseFixed(
+			[ALPHA],
+			[ALPHA, BRAND_NEW],
+			"--edit",
+			FOO,
+			"Fixed",
+			"- Nope.",
+			"Fixed",
+			BRAND_NEW,
+		);
 		try {
 			expect(run.exitCode).not.toBe(0);
-			expect(run.stderr).toContain(`--edit '- Nope.' '${BRAND_NEW}'`);
+			expect(run.stderr).toContain(
+				`--edit ${FOO} Fixed '- Nope.' Fixed '${BRAND_NEW}': no released bullet of that category and text is left unmatched in ${FOO}`,
+			);
 			expect(foo).toBe(fixedOnly(ALPHA, BRAND_NEW).foo);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+const HTML_NOTE = "- The HTML preview keeps embedded images when the page reloads.";
+const PDF_NOTE = "- The PDF preview keeps embedded images when the page reloads.";
+
+describe("fix-changelogs --release moves a changed released bullet only under an explicit --edit", () => {
+	it("refuses a deletion beside a near-copy addition in one hunk, printing the pair, its score and the --edit", async () => {
+		// One commit deleted the HTML note, the next added the PDF note: `git diff <released>` shows one hunk.
+		const { repoRoot, run, foo } = await releaseFixed([HTML_NOTE], [PDF_NOTE]);
+		try {
+			expect(run.exitCode).not.toBe(0);
+			expect(run.stderr).toContain(`${FOO}: ${HTML_NOTE}`);
+			expect(run.stderr).toMatch(/@@ -\d+(,\d+)? \+\d+(,\d+)? @@\n\s+-- The HTML preview/);
+			expect(run.stderr).toContain("suggested, word overlap 0.90");
+			expect(run.stderr).toContain(`--edit ${FOO} Fixed '${HTML_NOTE}' Fixed '${PDF_NOTE}'`);
+			expect(foo).toBe(fixedOnly(PDF_NOTE).foo);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("moves the pair once the release owner gives that --edit", async () => {
+		const { repoRoot, run, foo } = await releaseFixed(
+			[HTML_NOTE],
+			[PDF_NOTE],
+			"--edit",
+			FOO,
+			"Fixed",
+			HTML_NOTE,
+			"Fixed",
+			PDF_NOTE,
+		);
+		try {
+			expect(run.exitCode).toBe(0);
+			expect(run.stdout).toContain(`    was: ${HTML_NOTE}\n    now: ${PDF_NOTE}\n    (paired by --edit)\n`);
+			expect(sectionBullets(foo, RELEASE_TITLE)).toEqual([`(Fixed) ${PDF_NOTE}`]);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("fix-changelogs --release binds each --edit to one file and one occurrence", () => {
+	/** foo's [Unreleased] Fixed and bar's [Unreleased] Removed hold HTML_NOTE at the released commit; the tree changed both. */
+	async function twoFileRepo(fooTree: string[], barTree: [category: string, bullets: string[]]) {
+		return releaseRepo(
+			{ foo: fooChangelog(["Fixed", fooTree]), bar: fooChangelog(barTree) },
+			{ foo: fooChangelog(["Fixed", [HTML_NOTE]]), bar: fooChangelog(["Removed", [HTML_NOTE]]) },
+		);
+	}
+
+	it("pairs only in the file it names: the same texts in another file, across categories, stay refused", async () => {
+		const { repoRoot, released } = await twoFileRepo([PDF_NOTE], ["Added", [PDF_NOTE]]);
+		try {
+			const before = await Promise.all([FOO, BAR].map(file => Bun.file(path.join(repoRoot, file)).text()));
+			const run = await runRelease(
+				repoRoot,
+				"--release",
+				RELEASE_VERSION,
+				"--released-at",
+				released,
+				"--edit",
+				FOO,
+				"Fixed",
+				HTML_NOTE,
+				"Fixed",
+				PDF_NOTE,
+			);
+
+			expect(run.exitCode).not.toBe(0);
+			expect(run.stderr).toContain(`${BAR}: ${HTML_NOTE}\n    (under ### Removed)`);
+			expect(run.stderr).not.toContain(`${FOO}: ${HTML_NOTE}`);
+			expect(await Promise.all([FOO, BAR].map(file => Bun.file(path.join(repoRoot, file)).text()))).toEqual(before);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("moves a category change only when the --edit names both categories", async () => {
+		const { repoRoot, released } = await twoFileRepo([PDF_NOTE], ["Added", [PDF_NOTE]]);
+		try {
+			const fooEdit = ["--edit", FOO, "Fixed", HTML_NOTE, "Fixed", PDF_NOTE];
+			const release = ["--release", RELEASE_VERSION, "--released-at", released];
+			const sameCategory = await runRelease(
+				repoRoot,
+				...release,
+				...fooEdit,
+				"--edit",
+				BAR,
+				"Removed",
+				HTML_NOTE,
+				"Removed",
+				PDF_NOTE,
+			);
+			expect(sameCategory.exitCode).not.toBe(0);
+			expect(sameCategory.stderr).toContain(
+				`--edit ${BAR} Removed '${HTML_NOTE}' Removed '${PDF_NOTE}': no [Unreleased] bullet of that category and text is left to take in ${BAR}`,
+			);
+
+			const run = await runRelease(
+				repoRoot,
+				...release,
+				...fooEdit,
+				"--edit",
+				BAR,
+				"Removed",
+				HTML_NOTE,
+				"Added",
+				PDF_NOTE,
+			);
+			expect(run.exitCode).toBe(0);
+			expect(run.stdout).toContain("    category: Removed -> Added\n");
+			const bar = await Bun.file(path.join(repoRoot, BAR)).text();
+			expect(sectionBullets(bar, RELEASE_TITLE)).toEqual([`(Added) ${PDF_NOTE}`]);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses an --edit whose tree bullet is two occurrences, or whose file is not a changelog", async () => {
+		const { repoRoot, released } = await twoFileRepo([PDF_NOTE, PDF_NOTE], ["Removed", [HTML_NOTE]]);
+		try {
+			const release = ["--release", RELEASE_VERSION, "--released-at", released];
+			const twice = await runRelease(repoRoot, ...release, "--edit", FOO, "Fixed", HTML_NOTE, "Fixed", PDF_NOTE);
+			expect(twice.exitCode).not.toBe(0);
+			expect(twice.stderr).toContain(
+				`--edit ${FOO} Fixed '${HTML_NOTE}' Fixed '${PDF_NOTE}': 2 [Unreleased] bullets of that category and text are left to take in ${FOO}; it must name exactly one`,
+			);
+
+			const elsewhere = await runRelease(
+				repoRoot,
+				...release,
+				"--edit",
+				"packages/foo/README.md",
+				"Fixed",
+				HTML_NOTE,
+				"Fixed",
+				PDF_NOTE,
+			);
+			expect(elsewhere.exitCode).not.toBe(0);
+			expect(elsewhere.stderr).toContain(
+				`--edit packages/foo/README.md Fixed '${HTML_NOTE}' Fixed '${PDF_NOTE}': not a changelog`,
+			);
+			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(fooChangelog(["Fixed", [PDF_NOTE, PDF_NOTE]]));
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
@@ -1552,6 +1752,34 @@ describe("the backfill matches a bullet's whole text, wherever it sits", () => {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("gives a release's copy to the bullet of the category it carried, before a newer copy in another category", async () => {
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-backfill-copies-"));
+		const git = fixtureGit(repoRoot);
+		try {
+			await git("init", "-b", "main");
+			await Bun.write(path.join(repoRoot, BAR), barChangelog());
+			await Bun.write(path.join(repoRoot, FOO), samiChangelog("### Fixed", "", "- Same."));
+			await git("add", "-A");
+			await git("commit", "-m", "first");
+			await git("tag", "v1.0.0-sami.20260101-000000");
+			// A later member added an identical bullet under Added, above the released Fixed one.
+			await Bun.write(
+				path.join(repoRoot, FOO),
+				samiChangelog("### Added", "", "- Same.", "", "### Fixed", "", "- Same."),
+			);
+			await git("commit", "-am", "composed");
+
+			const run = await runRelease(repoRoot, "--backfill-sami-sections");
+			const foo = await Bun.file(path.join(repoRoot, FOO)).text();
+
+			expect(run.exitCode).toBe(0);
+			expect(sectionBullets(foo, "1.0.0-sami.20260101-000000")).toEqual(["(Fixed) - Same."]);
+			expect(sectionBullets(foo, "Unreleased")).toEqual(["(Added) - Same."]);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("the collapse's archive target, exactly", () => {
@@ -1599,6 +1827,8 @@ describe("the collapse's archive target, exactly", () => {
 	});
 });
 
+const FORK_REPO = "cybermonklabs/oh-my-pi";
+
 /**
  * The backfill compose on backfillRepo: the composed commit is the merge; backfill, commit, collapse with a budget
  * for [Unreleased], the sections above the oldest sami section and the newest sami section, commit. Returns the merge.
@@ -1610,11 +1840,10 @@ async function backfillCompose(repoRoot: string): Promise<string> {
 	await git("commit", "-am", "backfill");
 	const backfilled = await Bun.file(path.join(repoRoot, FOO)).text();
 	const head = (await git("rev-parse", "HEAD")).text().trim();
-	const repo = process.env.OMP_REPO ?? process.env.GITHUB_REPOSITORY ?? "can1357/oh-my-pi";
-	const link = `Older entries are archived in [${FOO}@${head.slice(0, 12)}](https://github.com/${repo}/blob/${head}/${FOO}).`;
+	const link = `Older entries are archived in [${FOO}@${head.slice(0, 12)}](https://github.com/${FORK_REPO}/blob/${head}/${FOO}).`;
 	const maxBytes =
 		backfilled.indexOf("\n\n## [1.0.0-sami.20260102-010000]") + 1 + Buffer.byteLength(`\n${link}\n`, "utf8");
-	const collapse = await runChangelogFixer({ repoRoot, maxBytes });
+	const collapse = await runChangelogFixer({ repoRoot, maxBytes, archiveRepo: FORK_REPO });
 	expect(collapse.changedFiles.find(file => file.path === FOO)?.collapsedReleases).toBe(2);
 	await git("commit", "-am", "collapse");
 	return merge;
@@ -1689,6 +1918,141 @@ describe("fix-changelogs --verify-compose", () => {
 	});
 });
 
+describe("fix-changelogs --verify-compose structure", () => {
+	/** backfillCompose's tree with each planted fault in turn: --verify-compose exits 0 on the clean tree, 1 on each. */
+	async function plantFaults(faults: [fault: (foo: string) => string, problem: string][]) {
+		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
+		try {
+			const merge = await backfillCompose(repoRoot);
+			const clean = await Bun.file(path.join(repoRoot, FOO)).text();
+			const control = await runRelease(repoRoot, "--verify-compose", merge);
+			expect(control.stderr).toBe("");
+			expect(control.exitCode).toBe(0);
+			for (const [fault, problem] of faults) {
+				const planted = fault(clean);
+				expect(planted).not.toBe(clean);
+				await Bun.write(path.join(repoRoot, FOO), planted);
+				const run = await runRelease(repoRoot, "--verify-compose", merge);
+				expect(run.exitCode).toBe(1);
+				expect(run.stderr).toContain(problem);
+			}
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	}
+
+	it("requires a live [Unreleased], a new heading a sami tag placed, and the archive footer naming the fork", async () => {
+		await plantFaults([
+			[
+				foo =>
+					foo.slice(0, foo.indexOf("## [Unreleased]")) + foo.slice(foo.indexOf("## [1.0.0-sami.20260103-010000]")),
+				`${FOO}: [Unreleased] is in the merge, not in the tree`,
+			],
+			[
+				foo =>
+					foo.replace(
+						"## [1.0.0-sami.20260103-010000] - 2026-01-03",
+						"## [99.0.0-sami.20990101-000000] - 2099-01-01",
+					),
+				`${FOO}: new section [99.0.0-sami.20990101-000000]: no tag v99.0.0-sami.20990101-000000 here`,
+			],
+			[
+				foo => foo.replace("https://github.com/cybermonklabs/oh-my-pi/", "https://github.com/can1357/oh-my-pi/"),
+				`${FOO}: the archive footer links https://github.com/can1357/oh-my-pi, not https://github.com/${FORK_REPO}`,
+			],
+		]);
+	});
+
+	it("requires the archive footer to link the last commit before the tree that changed the file", async () => {
+		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
+		try {
+			const merge = await backfillCompose(repoRoot);
+			const git = fixtureGit(repoRoot);
+			const backfill = (await git("rev-parse", "HEAD^")).text().trim();
+			// A commit holding the same tree as the backfill commit, which no branch has.
+			const twin = (await git("commit-tree", `${backfill}^{tree}`, "-p", `${backfill}^`, "-m", "twin"))
+				.text()
+				.trim();
+			const foo = await Bun.file(path.join(repoRoot, FOO)).text();
+			await Bun.write(
+				path.join(repoRoot, FOO),
+				foo.replace(backfill, twin).replace(backfill.slice(0, 12), twin.slice(0, 12)),
+			);
+
+			const run = await runRelease(repoRoot, "--verify-compose", merge);
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain(
+				`${FOO}: the archive footer links ${twin.slice(0, 12)}, not ${backfill.slice(0, 12)} (the last commit to change the file before the collapse)`,
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("compares bytes exactly: a CR byte or an extra blank line between sections fails", async () => {
+		await plantFaults([
+			[foo => foo.replace("# Changelog\n", "# Changelog\r\n"), `${FOO}: holds a CR byte`],
+			[
+				foo => foo.replace("\n## [1.0.0-sami.20260103-010000]", "\n\n## [1.0.0-sami.20260103-010000]"),
+				`${FOO}: not laid out as the fixer writes a changelog`,
+			],
+		]);
+	});
+
+	it("with --release, holds the new section to the released [Unreleased] with the --edit pairs, bullet for bullet", async () => {
+		const { repoRoot, released } = await releaseRepo(
+			fixedOnly(ALPHA, PDF_NOTE, BRAND_NEW),
+			fixedOnly(ALPHA, HTML_NOTE),
+		);
+		try {
+			const merge = (await fixtureGit(repoRoot)("rev-parse", "HEAD")).text().trim();
+			const release = ["--release", RELEASE_VERSION, "--released-at", released];
+			const edit = ["--edit", FOO, "Fixed", HTML_NOTE, "Fixed", PDF_NOTE];
+			expect((await runRelease(repoRoot, ...release, ...edit)).exitCode).toBe(0);
+			const control = await runRelease(repoRoot, "--verify-compose", merge, ...release, ...edit);
+			expect(control.stderr).toBe("");
+			expect(control.exitCode).toBe(0);
+
+			const withoutEdit = await runRelease(repoRoot, "--verify-compose", merge, ...release);
+			expect(withoutEdit.exitCode).toBe(1);
+			expect(withoutEdit.stderr).toContain(
+				`${FOO}: [${RELEASE_TITLE}] holds (Fixed) ${PDF_NOTE} 1 time(s), expected 0`,
+			);
+
+			// A published bullet swapped with the one left in [Unreleased]: the same count, other bullets.
+			const foo = await Bun.file(path.join(repoRoot, FOO)).text();
+			await Bun.write(
+				path.join(repoRoot, FOO),
+				foo.replace(ALPHA, "<alpha>").replace(BRAND_NEW, ALPHA).replace("<alpha>", BRAND_NEW),
+			);
+			const swapped = await runRelease(repoRoot, "--verify-compose", merge, ...release, ...edit);
+			expect(swapped.exitCode).toBe(1);
+			expect(swapped.stderr).toContain(
+				`${FOO}: [${RELEASE_TITLE}] holds (Fixed) ${BRAND_NEW} 1 time(s), expected 0`,
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("a changelog with a CR byte", () => {
+	it("the fixer refuses it, writes nothing and fails --check, rather than rewrite it", async () => {
+		const crlf = fooChangelog(["Fixed", ["- Pending."]]).replaceAll("\n", "\r\n");
+		const repoRoot = await changelogRepo(FOO, crlf);
+		try {
+			const run = await runRelease(repoRoot);
+			expect(run.exitCode).not.toBe(0);
+			expect(run.stderr).toContain(`${FOO}: holds a CR byte`);
+			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(crlf);
+			expect((await runCheck(repoRoot)).exitCode).not.toBe(0);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("fix-changelogs --backfill-sami-sections --tags-remote", () => {
 	it("refuses when the clone's sami tags are not the remote's, and names the tag", async () => {
 		const remote = await backfillRepo();
@@ -1705,6 +2069,32 @@ describe("fix-changelogs --backfill-sami-sections --tags-remote", () => {
 			const passed = await runRelease(clone, "--backfill-sami-sections", "--dry-run", "--tags-remote", "origin");
 			expect(passed.exitCode).toBe(0);
 			expect(passed.stdout).toContain("from 4 sami tag(s), the same 4 as origin");
+		} finally {
+			await fs.rm(remote, { recursive: true, force: true });
+			await fs.rm(clone, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a tag of the same name that points at another commit, and takes an annotated tag by its commit", async () => {
+		const remote = await backfillRepo();
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-clone-"));
+		try {
+			await fixtureGit(remote)("tag", "-a", "-m", "annotated", "v1.0.0-sami.20260105-000000", "HEAD^");
+			await fixtureGit(clone)("clone", "--quiet", remote, ".");
+			const passed = await runRelease(clone, "--backfill-sami-sections", "--dry-run", "--tags-remote", "origin");
+			expect(passed.stderr).toBe("");
+			expect(passed.stdout).toContain("from 5 sami tag(s), the same 5 as origin");
+
+			const local = (await fixtureGit(clone)("rev-parse", "HEAD")).text().trim();
+			const remoteTarget = (await fixtureGit(clone)("rev-parse", "v1.0.0-sami.20260102-010000^{commit}"))
+				.text()
+				.trim();
+			await fixtureGit(clone)("tag", "-f", "v1.0.0-sami.20260102-010000", "HEAD");
+			const refused = await runRelease(clone, "--backfill-sami-sections", "--dry-run", "--tags-remote", "origin");
+			expect(refused.exitCode).not.toBe(0);
+			expect(refused.stderr).toContain(
+				`  v1.0.0-sami.20260102-010000: ${local.slice(0, 12)} in this clone, ${remoteTarget.slice(0, 12)} on origin`,
+			);
 		} finally {
 			await fs.rm(remote, { recursive: true, force: true });
 			await fs.rm(clone, { recursive: true, force: true });

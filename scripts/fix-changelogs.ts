@@ -84,24 +84,29 @@ export interface ReleaseOptions {
 	commit: string;
 	/** Section date, `YYYY-MM-DD`; defaults to the version's `-sami.YYYYMMDD-HHMMSS` stamp, else the commit's UTC commit date. */
 	date?: string;
-	/** Edits the release owner pairs by hand (`--edit`): a released bullet's whole text and the tree bullet that replaced it. */
+	/** The edits the release owner gives (`--edit`), the only way a changed released bullet moves. */
 	edits?: GivenEdit[];
 }
 
-/** `--edit '<from>' '<to>'`: the released bullet whose whole text is `from` was edited into the bullet whose whole text is `to`. */
+/**
+ * `--edit <changelog> <released category> <released text> <tree category> <tree text>`: in that one changelog, the
+ * released bullet of that category and whole text became the `[Unreleased]` bullet of the other category and whole
+ * text. Each side must name exactly one occurrence. A category is a `### ` heading's title, `""` above the first.
+ */
 export interface GivenEdit {
+	path: string;
+	fromCategory: string;
 	from: string;
+	toCategory: string;
 	to: string;
 }
 
-/** A released bullet a later member edited: `from` is the released commit's text, `to` the tree's, which moved. */
+/** A released bullet a later member edited, paired by an `--edit`: `from` is the released commit's text, `to` the tree's, which moved. */
 export interface EditedItem {
 	from: string;
 	to: string;
 	fromCategory: string;
 	toCategory: string;
-	/** Paired by an `--edit` the release owner gave, not by the diff. */
-	given: boolean;
 }
 
 export interface ReleaseSummary {
@@ -120,6 +125,8 @@ export interface RunChangelogFixerOptions {
 	/** Size ceiling override in bytes; defaults to {@link MAX_CHANGELOG_BYTES}. */
 	maxBytes?: number;
 	release?: ReleaseOptions;
+	/** The `owner/repo` a new archive footer links; defaults to `OMP_REPO`, else `GITHUB_REPOSITORY`, else upstream's. */
+	archiveRepo?: string;
 }
 
 export interface RunChangelogFixerResult {
@@ -665,9 +672,9 @@ export function renderChangelog(document: ChangelogDocument): string {
 	}
 	return `${output.join("\n")}\n`;
 }
-/** Markdown line pointing at the last commit whose blob still contains the collapsed sections. */
-function archiveLinkLine(changelogPath: string, commit: string): string {
-	return `Older entries are archived in [${changelogPath}@${commit.slice(0, 12)}](https://github.com/${ARCHIVE_REPO}/blob/${commit}/${changelogPath}).`;
+/** Markdown line pointing at the last commit whose blob still contains the collapsed sections, on GitHub's `repo`. */
+function archiveLinkLine(changelogPath: string, commit: string, repo: string): string {
+	return `Older entries are archived in [${changelogPath}@${commit.slice(0, 12)}](https://github.com/${repo}/blob/${commit}/${changelogPath}).`;
 }
 
 /**
@@ -866,15 +873,6 @@ function parseDiffHunks(diffText: string): DiffHunk[] {
 	}));
 }
 
-/**
- * The least {@link bulletSimilarity} at which `--release` reads a hunk's one removed released bullet and one added
- * bullet as an edit. ea8ec0653dc's real edit (a sentence added to a 180-word bullet) scores 0.93; a deletion beside
- * an unrelated addition ("Published documentation fix." / "Unrelated new parser fix.") scores 0.29. Of the 302,536
- * pairs of distinct bullets in one file's `[Unreleased]` at 917b9ddd, 3 score 0.8 or more (sibling bullets about one
- * fix) and 431 score 0.5 or more. A real edit below the floor is refused, and `--edit` pairs it.
- */
-const EDIT_MIN_SIMILARITY = 0.8;
-
 /** Dice coefficient of two bullets' lower-case word multisets: 1 for the same words, 0 for none in common. */
 function bulletSimilarity(left: string, right: string): number {
 	const [leftWords, rightWords] = [left, right].map(text => {
@@ -917,78 +915,81 @@ function hunkItems(
 	return items.filter(entry => entry.item.startLine <= start && start <= last(entry));
 }
 
-/** What `git diff <commit> -- <file>` says became of the released commit's `[Unreleased]` bullets. */
-export interface ReleasedItemEdits {
-	/** Released bullet's {@link categorizedKey} -> the tree bullet the diff establishes as its edit, one per hunk. */
-	candidates: Map<string, CategorizedText[]>;
+/** A tree bullet the diff suggests as a released bullet's edit, and how many of its words they share. */
+export interface SuggestedEdit extends CategorizedText {
+	score: number;
+}
+
+/** What `git diff <commit> -- <file>` says became of the released commit's `[Unreleased]` bullets: hints, never a move. */
+export interface ReleasedItemDiff {
 	/** Released bullet's {@link categorizedKey} -> each hunk that changes a bullet of that category and text. */
 	hunks: Map<string, string[]>;
+	/** Released bullet's {@link categorizedKey} -> for each such hunk that adds a bullet, the added bullet sharing most words. */
+	suggestions: Map<string, SuggestedEdit[]>;
 }
 
 /**
- * Pair the released commit's `[Unreleased]` bullets with the tree's by the hunks of `git diff --unified=0 <commit>
- * -- <file>` (`diffText`). A bullet of the same category and text on both sides of a hunk is moved, not edited.
- * The diff establishes an edit only when, past those, the hunk changes exactly one released bullet and exactly
- * one tree bullet, and the two share words ({@link EDIT_MIN_SIMILARITY}); the tree bullet may sit under another
- * category. Any other hunk pairs nothing: its released bullets read as deleted unless `--edit` pairs them.
+ * Read the hunks of `git diff --unified=0 <commit> -- <file>` (`diffText`) against the released commit's and the
+ * tree's `[Unreleased]` bullets. A bullet of the same category and text on both sides of a hunk moved. For each other
+ * released bullet a hunk changes, the hunk is kept, and the bullet the hunk adds that shares most of its words
+ * ({@link bulletSimilarity}) is suggested as its edit. A suggestion moves nothing: a deletion and an unrelated
+ * near-copy added in its place make the same hunk as an edit, so only an `--edit` the release owner gives, after
+ * reading the member's own diff, moves a changed bullet.
  */
-export function pairReleasedItemEdits(
-	diffText: string,
-	releasedContent: string,
-	treeContent: string,
-): ReleasedItemEdits {
+export function readReleasedItemDiff(diffText: string, releasedContent: string, treeContent: string): ReleasedItemDiff {
 	const releasedItems = unreleasedItems(releasedContent);
 	const treeItems = unreleasedItems(treeContent);
-	const edits: ReleasedItemEdits = { candidates: new Map(), hunks: new Map() };
+	const diff: ReleasedItemDiff = { hunks: new Map(), suggestions: new Map() };
 	for (const hunk of parseDiffHunks(diffText)) {
 		const removed = hunkItems(releasedItems, hunk.oldStart, hunk.oldEnd, hunk.firstAdded);
 		const added = hunkItems(treeItems, hunk.newStart, hunk.newEnd, hunk.firstRemoved);
 		for (const entry of removed) {
 			const key = categorizedKey(entry);
-			edits.hunks.set(key, [...(edits.hunks.get(key) ?? []), hunk.text]);
+			diff.hunks.set(key, [...(diff.hunks.get(key) ?? []), hunk.text]);
 		}
 		const unpairedRemoved = removed.filter(entry => {
 			const index = added.findIndex(candidate => categorizedKey(candidate) === categorizedKey(entry));
 			if (index !== -1) added.splice(index, 1);
 			return index === -1;
 		});
-		const [from] = unpairedRemoved;
-		const [to] = added;
-		if (unpairedRemoved.length !== 1 || added.length !== 1 || !from || !to) continue;
-		if (bulletSimilarity(from.text, to.text) < EDIT_MIN_SIMILARITY) continue;
-		const key = categorizedKey(from);
-		edits.candidates.set(key, [...(edits.candidates.get(key) ?? []), { category: to.category, text: to.text }]);
+		for (const from of unpairedRemoved) {
+			const [best] = added
+				.map(to => ({ category: to.category, text: to.text, score: bulletSimilarity(from.text, to.text) }))
+				.sort((left, right) => right.score - left.score);
+			if (!best) continue;
+			const key = categorizedKey(from);
+			diff.suggestions.set(key, [...(diff.suggestions.get(key) ?? []), best]);
+		}
 	}
-	return edits;
+	return diff;
 }
 
 export interface ReleasedChangelogContent {
 	content: string;
 	movedItems: number;
-	/** The released bullets no `[Unreleased]` bullet matched, and whose edit moved in their place. */
+	/** The released bullets no `[Unreleased]` bullet matched, each moved in by the `--edit` that paired it. */
 	editedItems: EditedItem[];
-	/** One entry for each released bullet no `[Unreleased]` bullet matched and no edit stood for. */
+	/** One entry for each released bullet no `[Unreleased]` bullet matched and no `--edit` paired. */
 	missingItems: CategorizedText[];
-	/** Indexes of the `givenEdits` that paired a bullet. */
-	usedEdits: Set<number>;
+	/** Each given edit that names no single occurrence, with the reason; it paired nothing. */
+	refusedEdits: { edit: GivenEdit; reason: string }[];
 }
 
 /**
  * Move the `[Unreleased]` bullets that match `releasedItems` (category and whole text, as a multiset) into a new
  * `## [title] - date` section: each released bullet takes one matching bullet, in file order, to the same place
- * (above the first category heading, or under the same category). A released bullet nothing matched takes instead
- * the tree bullet a `givenEdits` entry names for its text, else the first of its `editCandidates` (from
- * {@link pairReleasedItemEdits}) still in `[Unreleased]`: the newer phrasing moves, under its own category. Bullets
- * nothing takes stay in `[Unreleased]`. `missingItems` holds each released bullet that took nothing; the content is
- * unchanged when nothing moved. Throws when the changelog already has a `[title]` section: that release's bullets
- * left `[Unreleased]` before.
+ * (above the first category heading, or under the same category). Then each of `givenEdits` (this changelog's
+ * `--edit`s, in order) pairs the one released bullet still unmatched of its released category and text with the one
+ * `[Unreleased]` bullet still untaken of its tree category and text, which moves, under its own category; an edit
+ * that finds zero or more than one on either side pairs nothing and is refused. Bullets nothing takes stay in
+ * `[Unreleased]`. `missingItems` holds each released bullet that took nothing; the content is unchanged when nothing
+ * moved. Throws when the changelog already has a `[title]` section: that release's bullets left `[Unreleased]` before.
  */
 export function releaseChangelogContent(
 	content: string,
 	releasedItems: readonly CategorizedText[],
 	title: string,
 	date: string,
-	editCandidates: ReadonlyMap<string, readonly CategorizedText[]> = new Map(),
 	givenEdits: readonly GivenEdit[] = [],
 ): ReleasedChangelogContent {
 	const document = parseChangelog(content);
@@ -998,48 +999,46 @@ export function releaseChangelogContent(
 	const unreleased = document.sections.find(section => section.title === "Unreleased");
 	const items = sectionItems(unreleased);
 	const chosen = new Set<SectionItem>();
-	const take = (wanted: (entry: SectionItem) => boolean): SectionItem | undefined => {
-		const entry = items.find(candidate => !chosen.has(candidate) && wanted(candidate));
-		if (entry) chosen.add(entry);
-		return entry;
-	};
-	const unmatched = releasedItems.filter(
-		released => !take(entry => entry.category === released.category && entry.text === released.text),
-	);
-	const editedItems: EditedItem[] = [];
 	const missingItems: CategorizedText[] = [];
-	const usedEdits = new Set<number>();
-	for (const from of unmatched) {
-		const givenIndex = givenEdits.findIndex(
-			edit => edit.from === from.text && items.some(entry => !chosen.has(entry) && entry.text === edit.to),
+	for (const released of releasedItems) {
+		const entry = items.find(
+			candidate =>
+				!chosen.has(candidate) && candidate.category === released.category && candidate.text === released.text,
 		);
-		const given = givenEdits[givenIndex];
-		let to: SectionItem | undefined;
-		if (given) {
-			to = take(entry => entry.text === given.to);
-			usedEdits.add(givenIndex);
-		} else {
-			for (const candidate of editCandidates.get(categorizedKey(from)) ?? []) {
-				to = take(entry => entry.category === candidate.category && entry.text === candidate.text);
-				if (to) break;
-			}
-		}
-		if (!to) {
-			missingItems.push(from);
+		if (entry) chosen.add(entry);
+		else missingItems.push(released);
+	}
+	const editedItems: EditedItem[] = [];
+	const refusedEdits: { edit: GivenEdit; reason: string }[] = [];
+	for (const edit of givenEdits) {
+		const froms = missingItems.filter(
+			released => released.category === edit.fromCategory && released.text === edit.from,
+		);
+		const tos = items.filter(
+			entry => !chosen.has(entry) && entry.category === edit.toCategory && entry.text === edit.to,
+		);
+		const [from] = froms;
+		const [to] = tos;
+		if (froms.length !== 1 || tos.length !== 1 || !from || !to) {
+			const reason =
+				froms.length === 0
+					? `no released bullet of that category and text is left unmatched in ${edit.path}`
+					: froms.length > 1
+						? `${froms.length} released bullets of that category and text are left unmatched in ${edit.path}; it must name exactly one`
+						: tos.length === 0
+							? `no [Unreleased] bullet of that category and text is left to take in ${edit.path}`
+							: `${tos.length} [Unreleased] bullets of that category and text are left to take in ${edit.path}; it must name exactly one`;
+			refusedEdits.push({ edit, reason });
 			continue;
 		}
-		editedItems.push({
-			from: from.text,
-			to: to.text,
-			fromCategory: from.category,
-			toCategory: to.category,
-			given: given !== undefined,
-		});
+		chosen.add(to);
+		missingItems.splice(missingItems.indexOf(from), 1);
+		editedItems.push({ from: from.text, to: to.text, fromCategory: from.category, toCategory: to.category });
 	}
 
 	const moved = items.filter(entry => chosen.has(entry));
 	if (!unreleased || moved.length === 0) {
-		return { content, movedItems: 0, editedItems, missingItems, usedEdits };
+		return { content, movedItems: 0, editedItems, missingItems, refusedEdits };
 	}
 	const release: ReleaseSection = { heading: `## [${title}] - ${date}`, title, leadingLines: [], subsections: [] };
 	moveSectionItems(unreleased, release, moved);
@@ -1047,7 +1046,17 @@ export function releaseChangelogContent(
 	normalizeSection(release);
 	document.sections.splice(document.sections.indexOf(unreleased) + 1, 0, release);
 	sortReleaseSections(document);
-	return { content: renderChangelog(document), movedItems: moved.length, editedItems, missingItems, usedEdits };
+	return { content: renderChangelog(document), movedItems: moved.length, editedItems, missingItems, refusedEdits };
+}
+
+/** `text` as one POSIX shell word: as it is when only letters, digits and `_./-` make it, else single-quoted with each `'` written `'\''`. Newlines stay as they are. */
+function shellWord(text: string): string {
+	return /^[\w./-]+$/.test(text) ? text : `'${text.replaceAll("'", `'\\''`)}'`;
+}
+
+/** An `--edit` as the release owner types it. */
+function editArguments({ path: changelogPath, fromCategory, from, toCategory, to }: GivenEdit): string {
+	return ["--edit", ...[changelogPath, fromCategory, from, toCategory, to].map(shellWord)].join(" ");
 }
 
 function hunkKey(hunk: HunkRef): string {
@@ -1313,6 +1322,18 @@ async function releaseDate(repoRoot: string, release: ReleaseOptions): Promise<s
 	return new Date(committed).toISOString().slice(0, 10);
 }
 
+/**
+ * Refuse a changelog that holds a CR byte. The fixer reads and writes LF-only files, so it would rewrite every line
+ * of one; no package changelog has a CR byte, so one is a fault to fix in a commit of its own, not to normalize.
+ */
+function refuseCarriageReturn(changelogPath: string, content: string): void {
+	if (!content.includes("\r")) return;
+	throw new Error(
+		`${changelogPath}: holds a CR byte (CRLF line endings?). The fixer reads and writes LF-only changelogs and does ` +
+			"not rewrite this one: convert it to LF in a commit of its own, then run again. Nothing was written.",
+	);
+}
+
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const since = await resolveSince(repoRoot, options.since);
@@ -1327,7 +1348,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	const writes: { absolutePath: string; content: string }[] = [];
 	let releaseSummary: ReleaseSummary | undefined;
 	const missingReleasedItems: string[] = [];
-	const usedEdits = new Set<number>();
+	const refusedEdits: string[] = [];
 	if (options.release) {
 		const commit = (
 			await gitMaybe(["rev-parse", "--verify", "--quiet", `${options.release.commit}^{commit}`], repoRoot)
@@ -1340,10 +1361,17 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			files: [],
 		};
 	}
+	for (const edit of options.release?.edits ?? []) {
+		if (!paths.includes(edit.path)) {
+			refusedEdits.push(`${editArguments(edit)}: not a changelog (${CHANGELOG_GLOB}) of ${repoRoot}`);
+		}
+	}
+	const archiveRepo = options.archiveRepo ?? ARCHIVE_REPO;
 
 	for (const changelogPath of paths) {
 		const absolutePath = path.join(repoRoot, changelogPath);
 		const rawContent = await Bun.file(absolutePath).text();
+		refuseCarriageReturn(changelogPath, rawContent);
 		const { body: currentContent, archiveLink: existingArchiveLink } = splitArchiveFooter(rawContent);
 		const historicalRecovery = historicalRecoveryByPath.get(changelogPath);
 		const recoveredContent =
@@ -1363,10 +1391,10 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			const { commit, title } = releaseSummary;
 			// The file as the published release left it; a file it did not have released nothing.
 			const releasedContent = await gitMaybe(["show", `${commit}:${changelogPath}`], repoRoot);
-			const edits =
+			const diff =
 				releasedContent === undefined
 					? undefined
-					: pairReleasedItemEdits(
+					: readReleasedItemDiff(
 							(await gitMaybe(
 								["diff", "--unified=0", "--no-color", "--no-ext-diff", commit, "--", changelogPath],
 								repoRoot,
@@ -1383,15 +1411,15 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 						: unreleasedItems(releasedContent).map(({ category, text }) => ({ category, text })),
 					title,
 					releaseSummary.date,
-					edits?.candidates,
-					options.release?.edits,
+					(options.release?.edits ?? []).filter(edit => edit.path === changelogPath),
 				);
 			} catch (error) {
 				throw new Error(`${changelogPath}: ${error instanceof Error ? error.message : String(error)}`);
 			}
-			for (const index of released.usedEdits) usedEdits.add(index);
+			for (const { edit, reason } of released.refusedEdits) refusedEdits.push(`${editArguments(edit)}: ${reason}`);
 			for (const item of released.missingItems) {
-				const hunks = edits?.hunks.get(categorizedKey(item)) ?? [];
+				const key = categorizedKey(item);
+				const hunks = diff?.hunks.get(key) ?? [];
 				missingReleasedItems.push(
 					[
 						`${changelogPath}: ${item.text.replaceAll("\n", "\n    ")}`,
@@ -1400,6 +1428,10 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 							? `    (no hunk of git diff ${commit.slice(0, 12)} -- ${changelogPath} changes it)`
 							: `    git diff ${commit.slice(0, 12)} -- ${changelogPath}:`,
 						...hunks.flatMap(hunk => hunk.split("\n").map(line => `      ${line}`)),
+						...(diff?.suggestions.get(key) ?? []).flatMap(suggestion => [
+							`    suggested, word overlap ${suggestion.score.toFixed(2)} (check the member's own diff first):`,
+							`      ${editArguments({ path: changelogPath, fromCategory: item.category, from: item.text, toCategory: suggestion.category, to: suggestion.text })}`,
+						]),
 					].join("\n"),
 				);
 			}
@@ -1421,7 +1453,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			// (plus any earlier footer, chaining further back); it is checked below.
 			const archiveCommit = (await gitMaybe(["rev-list", "-1", "HEAD", "--", changelogPath], repoRoot))?.trim();
 			if (archiveCommit) {
-				const candidateLink = archiveLinkLine(changelogPath, archiveCommit);
+				const candidateLink = archiveLinkLine(changelogPath, archiveCommit, archiveRepo);
 				const newSectionIndex =
 					newSectionTitle === undefined
 						? -1
@@ -1464,21 +1496,17 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		writes.push({ absolutePath, content: finalContent });
 	}
 
-	const unusedEdits = (options.release?.edits ?? []).filter((_, index) => !usedEdits.has(index));
-	if (releaseSummary && (missingReleasedItems.length > 0 || unusedEdits.length > 0)) {
+	if (releaseSummary && (missingReleasedItems.length > 0 || refusedEdits.length > 0)) {
 		const { title, commit } = releaseSummary;
 		throw new Error(
 			[
 				...(missingReleasedItems.length === 0
 					? []
 					: [
-							`--release ${title}: ${missingReleasedItems.length} bullet(s) of ${commit.slice(0, 12)}'s [Unreleased] are not in this tree's [Unreleased] under the same category, and the diff does not establish an edit of them (a hunk whose only removed and only added bullet they are, sharing most words). A bullet a later member edited: give --edit '<released text>' '<tree text>'. A deleted one stops the compose:`,
+							`--release ${title}: ${missingReleasedItems.length} bullet(s) of ${commit.slice(0, 12)}'s [Unreleased] are not in this tree's [Unreleased] with the same category and text, and no --edit pairs them. --release moves a changed bullet only under an --edit; the diff below only suggests pairs. For a bullet a later member edited, check the member's own diff of the file, then give --edit <changelog> <released category> <released text> <tree category> <tree text>. A deleted bullet stops the compose:`,
 							...missingReleasedItems.map(item => `  ${item}`),
 						]),
-				...unusedEdits.map(
-					({ from, to }) =>
-						`--edit '${from}' '${to}': no changelog has a released bullet of the first text left unmatched and an [Unreleased] bullet of the second text left to take`,
-				),
+				...refusedEdits,
 				"Nothing was written.",
 			].join("\n"),
 		);
@@ -1542,18 +1570,35 @@ export function bulletMultisetChanges(before: string, after: string): string[] {
 		.map(key => `${key}: ${beforeCounts.get(key) ?? 0} before, ${afterCounts.get(key) ?? 0} after`);
 }
 
-/** A changelog body's text above its first release heading and each release section's text, heading to last non-blank line. */
-function rawSections(body: string): { prefix: string; sections: { title: string; text: string }[] } {
-	const lines = splitContentLines(body);
+/** One release section of a changelog body, byte for byte: its heading line and its text from the heading to its last non-empty line. */
+interface RawSection {
+	title: string;
+	heading: string;
+	text: string;
+}
+
+/**
+ * A changelog body split at its release headings, byte for byte (no line ending is normalized, no line trimmed): the
+ * text above the first heading and each section, both up to their last non-empty line. `canonical` says whether the
+ * body is exactly those parts joined by one empty line and ended by one newline, as {@link renderChangelog} writes
+ * it, so that no byte of the body lies outside them.
+ */
+function rawSections(body: string): { prefix: string; sections: RawSection[]; canonical: boolean } {
+	const lines = body.split("\n");
 	const starts = lines.flatMap((line, index) => (isReleaseHeading(line) ? [index] : []));
-	const text = (from: number, to: number) => trimBlankLines(lines.slice(from, to)).join("\n");
-	return {
-		prefix: text(0, starts[0] ?? lines.length),
-		sections: starts.map((start, index) => ({
-			title: parseReleaseTitle(lines[start] ?? ""),
-			text: text(start, starts[index + 1] ?? lines.length),
-		})),
+	const text = (from: number, to: number) => {
+		let end = to;
+		while (end > from && lines[end - 1] === "") end--;
+		return lines.slice(from, end).join("\n");
 	};
+	const prefix = text(0, starts[0] ?? lines.length);
+	const sections = starts.map((start, index) => ({
+		title: parseReleaseTitle(lines[start] ?? ""),
+		heading: lines[start] ?? "",
+		text: text(start, starts[index + 1] ?? lines.length),
+	}));
+	const parts = [...(prefix === "" ? [] : [prefix]), ...sections.map(section => section.text)];
+	return { prefix, sections, canonical: body === `${parts.join("\n\n")}\n` };
 }
 
 /** `(category) text` counts over every bullet of the given section texts. */
@@ -1596,15 +1641,94 @@ export interface ComposeVerification {
 	files: ComposeFileSummary[];
 }
 
+/** The repository a new archive footer must link for `--verify-compose`: the fork's compose publishes there. */
+const FORK_ARCHIVE_REPO = "cybermonklabs/oh-my-pi";
+
+/**
+ * The commit a collapse in this compose links: the newest commit reachable from HEAD that changed `changelogPath`
+ * and still ends in the merge's archive footer (`mergeFooter`), so before the collapse, committed or not.
+ */
+async function lastCommitBeforeCollapse(
+	repoRoot: string,
+	changelogPath: string,
+	mergeFooter: string | undefined,
+): Promise<string | undefined> {
+	for (const commit of (await git(["rev-list", "-n", "16", "HEAD", "--", changelogPath], repoRoot)).split("\n")) {
+		if (commit === "") continue;
+		const content = await gitMaybe(["show", `${commit}:${changelogPath}`], repoRoot);
+		if (content !== undefined && splitArchiveFooter(content).archiveLink === mergeFooter) return commit;
+	}
+	return undefined;
+}
+
+/**
+ * What is wrong with the sections a compose added to `changelogPath` (`added`, kept or archived). With
+ * `releaseTitle` (`--release`), the only new section allowed is `## [<releaseTitle>] - <date>`. Without it (the
+ * backfill), each must be `## [<version>-sami.<stamp>] - <the stamp's date>` for a `v<title>` tag of this clone,
+ * and hold no bullet text more times than that tag's own `[Unreleased]` did.
+ */
+async function newSectionProblems(
+	repoRoot: string,
+	changelogPath: string,
+	added: readonly RawSection[],
+	releaseTitle: string | undefined,
+): Promise<string[]> {
+	const problems: string[] = [];
+	const seen = new Set<string>();
+	for (const { title, heading, text } of added) {
+		const name = `new section [${title}]`;
+		if (seen.has(title)) problems.push(`${name}: there is more than one`);
+		seen.add(title);
+		if (releaseTitle !== undefined) {
+			if (title !== releaseTitle || !/^## \[[^\]]+\] - \d{4}-\d{2}-\d{2}$/.test(heading)) {
+				problems.push(
+					`${name}: with --release, the only new section is "## [${releaseTitle}] - <date>", not "${heading}"`,
+				);
+			}
+			continue;
+		}
+		const stamp = title.match(/^\d+\.\d+\.\d+-sami\.(\d{4})(\d{2})(\d{2})-\d{6}$/);
+		if (!stamp) {
+			problems.push(`${name}: not a <version>-sami.<YYYYMMDD-HHMMSS> title, so no sami tag placed it`);
+			continue;
+		}
+		const tagged = await gitMaybe(["show", `refs/tags/v${title}:${changelogPath}`], repoRoot);
+		if (tagged === undefined) {
+			problems.push(`${name}: no tag v${title} here (with ${changelogPath}), so the backfill did not place it`);
+			continue;
+		}
+		const expectedHeading = `## [${title}] - ${stamp[1]}-${stamp[2]}-${stamp[3]}`;
+		if (heading !== expectedHeading) problems.push(`${name}: heading "${heading}", not "${expectedHeading}"`);
+		const carried = new Map<string, number>();
+		for (const entry of unreleasedItems(tagged)) carried.set(entry.text, (carried.get(entry.text) ?? 0) + 1);
+		const held = new Map<string, number>();
+		for (const entry of sectionItems(parseChangelog(text).sections[0])) {
+			held.set(entry.text, (held.get(entry.text) ?? 0) + 1);
+		}
+		for (const [bullet, count] of held) {
+			if (count > (carried.get(bullet) ?? 0)) {
+				problems.push(
+					`${name} holds ${bullet} ${count} time(s); v${title}'s [Unreleased] held it ${carried.get(bullet) ?? 0}`,
+				);
+			}
+		}
+	}
+	return problems;
+}
+
 /**
  * Compare the tree (the working tree, committed or not) with `merge`, the release merge before the CHANGELOG step
  * (`--backfill-sami-sections` and its collapse, or `--release` and its collapse). It passes only when: no file but
- * a package `CHANGELOG.md` changed; each changelog keeps its text above the first release heading; each section of
- * the merge other than `[Unreleased]` is in the tree byte for byte, or, when the footer changed, byte for byte in
- * the new footer's target and not in the tree; that target ends in the merge's footer (the chain of archives holds);
- * the merge's `[Unreleased]` bullets equal, as a multiset of (category, whole text), the bullets of the tree's
- * `[Unreleased]` and of every new section, kept or archived; each file is at most {@link MAX_CHANGELOG_BYTES}; and,
- * with `release`, the release's new section holds as many bullets as its commit's `[Unreleased]` did.
+ * a package `CHANGELOG.md` changed; no changelog holds a CR byte, and each changed one is laid out exactly as the
+ * fixer writes it; each keeps its text above the first release heading byte for byte; `[Unreleased]` stays, first;
+ * each section of the merge other than `[Unreleased]` is in the tree byte for byte, in the merge's order, or, when
+ * the footer changed, byte for byte in the new footer's target and not in the tree; a new footer links
+ * {@link FORK_ARCHIVE_REPO} at the last commit to change the file before the collapse, archives at least one section,
+ * and its target ends in the merge's footer (the chain of archives holds); each new section is one the step may add
+ * ({@link newSectionProblems}); the merge's `[Unreleased]` bullets equal, as a multiset of (category, whole text),
+ * the bullets of the tree's `[Unreleased]` and of every new section, kept or archived; each file is at most
+ * {@link MAX_CHANGELOG_BYTES}; and, with `release`, the release's section holds exactly its commit's `[Unreleased]`
+ * bullets with each of the release's `--edit`s applied, as a multiset of (category, whole text).
  */
 export async function verifyCompose(options: {
 	repoRoot?: string;
@@ -1638,32 +1762,66 @@ export async function verifyCompose(options: {
 	for (const changelogPath of treePaths.filter(candidate => !mergePaths.includes(candidate))) {
 		problems.push(`${changelogPath}: in the tree, not in the merge`);
 	}
+	for (const edit of options.release?.edits ?? []) {
+		if (!treePaths.includes(edit.path)) problems.push(`${editArguments(edit)}: not a changelog of the tree`);
+	}
 
 	const files: ComposeFileSummary[] = [];
 	for (const changelogPath of treePaths.filter(candidate => mergePaths.includes(candidate))) {
 		const problem = (text: string) => problems.push(`${changelogPath}: ${text}`);
-		const mergeFile = splitArchiveFooter(await git(["show", `${merge}:${changelogPath}`], repoRoot));
+		const mergeRaw = await git(["show", `${merge}:${changelogPath}`], repoRoot);
 		const treeRaw = await Bun.file(path.join(repoRoot, changelogPath)).text();
+		const mergeFile = splitArchiveFooter(mergeRaw);
 		const treeFile = splitArchiveFooter(treeRaw);
 		const mergeDocument = rawSections(mergeFile.body);
 		const treeDocument = rawSections(treeFile.body);
+		if (treeRaw.includes("\r")) problem("holds a CR byte; no changelog the fixer writes has one");
+		else if (
+			treeRaw !== mergeRaw &&
+			(!treeDocument.canonical ||
+				treeRaw !==
+					(treeFile.archiveLink ? appendArchiveFooter(treeFile.body, treeFile.archiveLink) : treeFile.body))
+		) {
+			problem(
+				"not laid out as the fixer writes a changelog: the text above the first heading, each section and the archive footer, joined by one empty line, ending in one newline",
+			);
+		}
 		if (treeDocument.prefix !== mergeDocument.prefix) {
 			problem("the text above the first release heading differs from the merge's");
 		}
+		const treeUnreleased = treeDocument.sections.findIndex(section => section.title === "Unreleased");
+		if (treeUnreleased === -1 && mergeDocument.sections.some(section => section.title === "Unreleased")) {
+			problem("[Unreleased] is in the merge, not in the tree");
+		} else if (treeUnreleased > 0) problem("[Unreleased] is not the first section");
 		const treeTitles = new Set(treeDocument.sections.map(section => section.title));
 
-		// The sections the new footer replaces: its target's sections the tree no longer has.
-		let archived: { title: string; text: string }[] = [];
+		// The sections the new footer replaces: its target's released sections the tree no longer has.
+		let archived: RawSection[] = [];
+		let footerRead = false;
 		const footer = treeFile.archiveLink === mergeFile.archiveLink ? "unchanged" : "added";
 		if (footer === "added") {
 			const link = treeFile.archiveLink?.match(
-				/^Older entries are archived in \[([^\]]+)@[0-9a-f]+\]\(https:\/\/[^)]*\/blob\/([0-9a-f]{40})\/([^)]+)\)\.$/,
+				/^Older entries are archived in \[([^\]]+)@([0-9a-f]+)\]\((https:\/\/github\.com\/[^/]+\/[^/]+)\/blob\/([0-9a-f]{40})\/([^)]+)\)\.$/,
 			);
-			const target = link?.[2];
+			const target = link?.[4];
 			if (!treeFile.archiveLink) problem("the merge's archive footer is gone");
-			else if (!link || !target || link[1] !== changelogPath || link[3] !== changelogPath) {
+			else if (
+				!link ||
+				!target ||
+				link[1] !== changelogPath ||
+				link[5] !== changelogPath ||
+				!target.startsWith(link[2] ?? "-")
+			) {
 				problem(`the archive footer does not link a commit's ${changelogPath}: ${treeFile.archiveLink}`);
 			} else {
+				const forkUrl = `https://github.com/${FORK_ARCHIVE_REPO}`;
+				if (link[3] !== forkUrl) problem(`the archive footer links ${link[3]}, not ${forkUrl}`);
+				const expected = await lastCommitBeforeCollapse(repoRoot, changelogPath, mergeFile.archiveLink);
+				if (target !== expected) {
+					problem(
+						`the archive footer links ${target.slice(0, 12)}, not ${expected?.slice(0, 12) ?? "(no commit)"} (the last commit to change the file before the collapse)`,
+					);
+				}
 				const targetRaw = await gitMaybe(["show", `${target}:${changelogPath}`], repoRoot);
 				if (targetRaw === undefined) problem(`the archive footer's commit ${target.slice(0, 12)} is not here`);
 				else {
@@ -1673,7 +1831,10 @@ export async function verifyCompose(options: {
 							`the archive footer's commit ${target.slice(0, 12)} does not end in the merge's archive footer, so the chain of archived releases breaks`,
 						);
 					}
-					archived = rawSections(targetFile.body).sections.filter(section => !treeTitles.has(section.title));
+					footerRead = true;
+					archived = rawSections(targetFile.body).sections.filter(
+						section => section.title !== "Unreleased" && !treeTitles.has(section.title),
+					);
 				}
 			}
 		}
@@ -1682,23 +1843,39 @@ export async function verifyCompose(options: {
 		const treeLeft = treeDocument.sections.filter(section => section.title !== "Unreleased");
 		const archivedLeft = [...archived];
 		const earlier = mergeDocument.sections.filter(section => section.title !== "Unreleased");
-		let earlierKept = 0;
+		const keptTitles: string[] = [];
 		let earlierArchived = 0;
-		const takeFrom = (
-			sections: { title: string; text: string }[],
-			wanted: (title: string, text: string) => boolean,
-		) => {
-			const index = sections.findIndex(section => wanted(section.title, section.text));
+		const takeFrom = (sections: RawSection[], wanted: (section: RawSection) => boolean) => {
+			const index = sections.findIndex(wanted);
 			if (index !== -1) sections.splice(index, 1);
 			return index !== -1;
 		};
 		for (const { title, text } of earlier) {
-			if (takeFrom(treeLeft, (_, candidate) => candidate === text)) earlierKept++;
-			else if (takeFrom(archivedLeft, (_, candidate) => candidate === text)) earlierArchived++;
-			else if (takeFrom(treeLeft, candidate => candidate === title)) problem(`[${title}] differs from the merge's`);
-			else if (takeFrom(archivedLeft, candidate => candidate === title)) {
+			if (takeFrom(treeLeft, candidate => candidate.text === text)) keptTitles.push(title);
+			else if (takeFrom(archivedLeft, candidate => candidate.text === text)) earlierArchived++;
+			else if (takeFrom(treeLeft, candidate => candidate.title === title))
+				problem(`[${title}] differs from the merge's`);
+			else if (takeFrom(archivedLeft, candidate => candidate.title === title)) {
 				problem(`[${title}] is archived with other bytes than the merge's`);
 			} else problem(`[${title}] is in the merge, but neither in the tree nor in its archive footer's commit`);
+		}
+		const kept = new Set(keptTitles);
+		const treeOrder = treeDocument.sections.map(section => section.title).filter(title => kept.has(title));
+		if (treeOrder.join("\0") !== keptTitles.join("\0")) {
+			problem(
+				`the sections kept from the merge are in another order: ${treeOrder.map(title => `[${title}]`).join(", ")}`,
+			);
+		}
+		if (footerRead && earlierArchived === 0 && archivedLeft.length === 0) {
+			problem("the archive footer is new, but archives no section");
+		}
+		for (const text of await newSectionProblems(
+			repoRoot,
+			changelogPath,
+			[...treeLeft, ...archivedLeft],
+			releaseTitle,
+		)) {
+			problem(text);
 		}
 
 		const mergeUnreleased = sectionTextCounts(
@@ -1720,14 +1897,28 @@ export async function verifyCompose(options: {
 		}
 
 		if (options.release && releasedAt && releaseTitle !== undefined) {
+			// The release's section must hold its commit's [Unreleased], each --edit's released bullet replaced by its tree bullet.
+			const expected = new Map<string, number>();
+			const add = (category: string, text: string, count: number) => {
+				const key = `(${category}) ${text}`;
+				expected.set(key, (expected.get(key) ?? 0) + count);
+			};
 			const releasedRaw = await gitMaybe(["show", `${releasedAt}:${changelogPath}`], repoRoot);
-			const carried = releasedRaw === undefined ? 0 : unreleasedItems(releasedRaw).length;
+			for (const { category, text } of releasedRaw === undefined ? [] : unreleasedItems(releasedRaw))
+				add(category, text, 1);
+			for (const edit of options.release.edits ?? []) {
+				if (edit.path !== changelogPath) continue;
+				add(edit.fromCategory, edit.from, -1);
+				add(edit.toCategory, edit.to, 1);
+			}
 			const section = [...treeLeft, ...archivedLeft].find(candidate => candidate.title === releaseTitle);
-			const held = section ? countTotal(sectionTextCounts([section.text])) : 0;
-			if (held !== carried) {
-				problem(
-					`[${releaseTitle}] holds ${held} bullet(s); ${releasedAt.slice(0, 12)}'s [Unreleased] held ${carried}`,
-				);
+			const held = section ? sectionTextCounts([section.text]) : new Map<string, number>();
+			for (const key of [...new Set([...expected.keys(), ...held.keys()])].sort()) {
+				if ((expected.get(key) ?? 0) !== (held.get(key) ?? 0)) {
+					problem(
+						`[${releaseTitle}] holds ${key} ${held.get(key) ?? 0} time(s), expected ${expected.get(key) ?? 0}`,
+					);
+				}
 			}
 		}
 
@@ -1740,7 +1931,7 @@ export async function verifyCompose(options: {
 			unreleased: countTotal(unreleased),
 			archivedNew: countTotal(archivedNew),
 			earlier: earlier.length,
-			earlierKept,
+			earlierKept: keptTitles.length,
 			earlierArchived,
 			newSections: treeLeft.length + archivedLeft.length,
 			footer,
@@ -1776,15 +1967,17 @@ async function readBlobs(repoRoot: string, blobs: readonly string[]): Promise<Ma
  * Split each changelog's `[Unreleased]` into sami sections, once, before `--release` takes over: each bullet
  * moves into `## [<version>-sami.<stamp>] - <date>`, named for the earliest `v<version>-sami.<YYYYMMDD-HHMMSS>`
  * tag (by its stamp) whose own `[Unreleased]` held its text (above the first category heading or under any
- * category heading) at least as many times as this copy's place among the copies: the n-th copy goes to the first
- * release that carried n. The category does not take part: a bullet a later member moved to another category
- * keeps the release that first carried it (its first appearance), under its category now. A bullet no tag carried
- * (a newer one, or an edit no release carried) stays in `[Unreleased]`. Text, not blame, places a
- * bullet, so a line a merge or a squash rewrote takes the release that first carried its text. Refuses a
- * changelog that already has a sami section, a repository with no sami tag and, with `tagsRemote`, a clone whose
- * sami tags are not exactly that remote's; before anything is written it checks that each file keeps every bullet
- * ({@link bulletMultisetChanges}) and its archive footer. It does not collapse: commit its output, then a plain
- * run collapses behind a link to that commit.
+ * category heading) at least as many times as this copy's place among the copies: the n-th copy of a text goes to
+ * the first release that carried n. Which copy takes a release's place goes by category: the copies under a
+ * category the release carried that text under come first, then the others in file order. So a newer identical
+ * bullet in another category stays in `[Unreleased]` while the copy the release carried takes its section, and a
+ * bullet a later member moved to another category still keeps the release that first carried it (its first
+ * appearance), under its category now. A bullet no tag carried (a newer one, or an edit no release carried) stays
+ * in `[Unreleased]`. Text, not blame, places a bullet, so a line a merge or a squash rewrote takes the release that
+ * first carried its text. Refuses a changelog with a CR byte or a sami section, a repository with no sami tag and,
+ * with `tagsRemote`, a clone whose sami tags are not exactly that remote's by name and commit; before anything is
+ * written it checks that each file keeps every bullet ({@link bulletMultisetChanges}) and its archive footer. It
+ * does not collapse: commit its output, then a plain run collapses behind a link to that commit.
  */
 export async function runSamiSectionBackfill(
 	options: { repoRoot?: string; write?: boolean; tagsRemote?: string } = {},
@@ -1802,22 +1995,38 @@ export async function runSamiSectionBackfill(
 		})
 		.sort((left, right) => left.stamp.localeCompare(right.stamp) || left.tag.localeCompare(right.tag));
 	if (options.tagsRemote !== undefined) {
-		const remoteTags = new Set(
-			(await git(["ls-remote", "--tags", "--refs", options.tagsRemote], repoRoot))
-				.split("\n")
-				.map(line => line.split("\t")[1]?.replace(/^refs\/tags\//, "") ?? "")
-				.filter(tag => SAMI_TAG_PATTERN.test(tag)),
-		);
-		const localTags = new Set(tags.map(({ tag }) => tag));
-		const missing = [...remoteTags].filter(tag => !localTags.has(tag)).sort();
-		const extra = [...localTags].filter(tag => !remoteTags.has(tag)).sort();
-		if (missing.length > 0 || extra.length > 0) {
+		// A tag's commit: the peeled object of an annotated tag, the object itself of a lightweight one.
+		const localTargets = new Map<string, string>();
+		for (const line of (
+			await git(["for-each-ref", "--format=%(refname:strip=2) %(objectname) %(*objectname)", "refs/tags/"], repoRoot)
+		).split("\n")) {
+			const [name = "", object = "", peeled = ""] = line.split(" ");
+			if (SAMI_TAG_PATTERN.test(name)) localTargets.set(name, peeled || object);
+		}
+		const remoteTargets = new Map<string, string>();
+		for (const line of (await git(["ls-remote", "--tags", options.tagsRemote], repoRoot)).split("\n")) {
+			const [object = "", ref = ""] = line.split("\t");
+			const name = ref.replace(/^refs\/tags\//, "").replace(/\^\{\}$/, "");
+			if (!SAMI_TAG_PATTERN.test(name)) continue;
+			if (ref.endsWith("^{}") || !remoteTargets.has(name)) remoteTargets.set(name, object);
+		}
+		const missing = [...remoteTargets.keys()].filter(tag => !localTargets.has(tag)).sort();
+		const extra = [...localTargets.keys()].filter(tag => !remoteTargets.has(tag)).sort();
+		const moved = [...localTargets]
+			.filter(([tag, target]) => remoteTargets.has(tag) && remoteTargets.get(tag) !== target)
+			.map(([tag]) => tag)
+			.sort();
+		if (missing.length > 0 || extra.length > 0 || moved.length > 0) {
 			throw new Error(
 				[
-					`${options.tagsRemote} has ${remoteTags.size} sami tag(s), this clone ${localTags.size}; nothing was written.`,
+					`${options.tagsRemote} has ${remoteTargets.size} sami tag(s), this clone ${localTargets.size}, ${moved.length} of the same name on another commit; nothing was written.`,
 					...missing.map(tag => `  only on ${options.tagsRemote}: ${tag}`),
 					...extra.map(tag => `  only in this clone: ${tag}`),
-					`Fetch them (git fetch --tags ${options.tagsRemote}); delete a tag ${options.tagsRemote} does not have.`,
+					...moved.map(
+						tag =>
+							`  ${tag}: ${localTargets.get(tag)?.slice(0, 12)} in this clone, ${remoteTargets.get(tag)?.slice(0, 12)} on ${options.tagsRemote}`,
+					),
+					`Fetch them (git fetch --tags --force ${options.tagsRemote}); delete a tag ${options.tagsRemote} does not have.`,
 				].join("\n"),
 			);
 		}
@@ -1825,7 +2034,7 @@ export async function runSamiSectionBackfill(
 	if (tags.length === 0)
 		throw new Error(`no v<version>-sami.<YYYYMMDD-HHMMSS> tag in ${repoRoot}: fetch the tags first`);
 	if (paths.length === 0) throw new Error(`no ${CHANGELOG_GLOB} in ${repoRoot}`);
-	// Each tag's blob of each changelog, then each distinct blob's [Unreleased] text counts.
+	// Each tag's blob of each changelog, then each distinct blob's [Unreleased] counts by text and by (category, text).
 	const blobsByTag: Map<string, string>[] = [];
 	for (const { tag } of tags) {
 		const blobs = new Map<string, string>();
@@ -1835,16 +2044,17 @@ export async function runSamiSectionBackfill(
 		}
 		blobsByTag.push(blobs);
 	}
-	const countsByBlob = new Map<string, Map<string, number>>();
+	const countsByBlob = new Map<string, { byText: Map<string, number>; byCategory: Map<string, number> }>();
 	for (const [blob, content] of await readBlobs(repoRoot, [
 		...new Set(blobsByTag.flatMap(blobs => [...blobs.values()])),
 	])) {
-		const counts = new Map<string, number>();
+		const byText = new Map<string, number>();
+		const byCategory = new Map<string, number>();
 		for (const entry of unreleasedItems(content)) {
-			const key = entry.text;
-			counts.set(key, (counts.get(key) ?? 0) + 1);
+			byText.set(entry.text, (byText.get(entry.text) ?? 0) + 1);
+			byCategory.set(categorizedKey(entry), (byCategory.get(categorizedKey(entry)) ?? 0) + 1);
 		}
-		countsByBlob.set(blob, counts);
+		countsByBlob.set(blob, { byText, byCategory });
 	}
 
 	const files: SamiBackfillFile[] = [];
@@ -1852,6 +2062,7 @@ export async function runSamiSectionBackfill(
 	for (const changelogPath of paths) {
 		const absolutePath = path.join(repoRoot, changelogPath);
 		const rawContent = await Bun.file(absolutePath).text();
+		refuseCarriageReturn(changelogPath, rawContent);
 		const { body, archiveLink } = splitArchiveFooter(rawContent);
 		const document = parseChangelog(body);
 		const existing = document.sections.find(section => isSamiReleaseTitle(section.title));
@@ -1863,17 +2074,34 @@ export async function runSamiSectionBackfill(
 		}
 		const unreleased = document.sections.find(section => section.title === "Unreleased");
 		const placedByTag = new Map<number, SectionItem[]>();
-		const copiesSeen = new Map<string, number>();
+		const copiesByText = new Map<string, SectionItem[]>();
 		for (const entry of sectionItems(unreleased)) {
-			const key = entry.text;
-			const copy = (copiesSeen.get(key) ?? 0) + 1;
-			copiesSeen.set(key, copy);
-			const tagIndex = blobsByTag.findIndex(blobs => {
-				const blob = blobs.get(changelogPath);
-				return blob !== undefined && (countsByBlob.get(blob)?.get(key) ?? 0) >= copy;
-			});
-			if (tagIndex !== -1) placedByTag.set(tagIndex, [...(placedByTag.get(tagIndex) ?? []), entry]);
+			copiesByText.set(entry.text, [...(copiesByText.get(entry.text) ?? []), entry]);
 		}
+		for (const [text, copies] of copiesByText) {
+			const unplaced = [...copies];
+			for (let tagIndex = 0; tagIndex < blobsByTag.length && unplaced.length > 0; tagIndex++) {
+				const blob = blobsByTag[tagIndex]?.get(changelogPath);
+				const counts = blob === undefined ? undefined : countsByBlob.get(blob);
+				// The copies up to the n-th this tag carried go to it, past those an earlier tag took.
+				const places = Math.min(counts?.byText.get(text) ?? 0, copies.length) - (copies.length - unplaced.length);
+				if (!counts || places <= 0) continue;
+				const taken: SectionItem[] = [];
+				const carried = new Map<string, number>();
+				for (const entry of unplaced) {
+					const left = carried.get(entry.category) ?? counts.byCategory.get(categorizedKey(entry)) ?? 0;
+					carried.set(entry.category, left - 1);
+					if (left > 0 && taken.length < places) taken.push(entry);
+				}
+				for (const entry of unplaced) {
+					if (taken.length < places && !taken.includes(entry)) taken.push(entry);
+				}
+				for (const entry of taken) unplaced.splice(unplaced.indexOf(entry), 1);
+				placedByTag.set(tagIndex, [...(placedByTag.get(tagIndex) ?? []), ...taken]);
+			}
+		}
+		for (const entries of placedByTag.values())
+			entries.sort((left, right) => left.item.startLine - right.item.startLine);
 		const sectionsByTag = new Map<number, ReleaseSection>();
 		let placedItems = 0;
 		for (const [tagIndex, entries] of placedByTag) {
@@ -1978,11 +2206,14 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				break;
 			}
 			case "--edit": {
-				const from = args[index + 1];
-				const to = args[index + 2];
-				if (!from || !to) throw new Error("--edit requires the released bullet's text and the tree bullet's text");
-				options.edits.push({ from, to });
-				index += 2;
+				const [changelogPath, fromCategory, from, toCategory, to] = args.slice(index + 1, index + 6);
+				if (!changelogPath || fromCategory === undefined || !from || toCategory === undefined || !to) {
+					throw new Error(
+						"--edit requires five values: <changelog> <released category> <released text> <tree category> <tree text> (a category is '' above the first ### heading)",
+					);
+				}
+				options.edits.push({ path: changelogPath, fromCategory, from, toCategory, to });
+				index += 5;
 				break;
 			}
 			case "--release":
@@ -2016,8 +2247,8 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 	if (options.release !== undefined && (options.recover || options.pin)) {
 		throw new Error("--release does not combine with --recover or --pin");
 	}
-	if (options.edits.length > 0 && (options.release === undefined || options.verifyCompose !== undefined)) {
-		throw new Error("--edit needs --release (and not --verify-compose)");
+	if (options.edits.length > 0 && options.release === undefined) {
+		throw new Error("--edit needs --release");
 	}
 	if (options.tagsRemote !== undefined && !options.backfill) {
 		throw new Error("--tags-remote needs --backfill-sami-sections");
@@ -2041,7 +2272,7 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 			options.releasedOn !== undefined ||
 			options.mode !== "write")
 	) {
-		throw new Error("--verify-compose combines only with --release, --released-at and --repo-root");
+		throw new Error("--verify-compose combines only with --release, --released-at, --edit and --repo-root");
 	}
 	return options;
 }
@@ -2050,9 +2281,11 @@ function usage(): string {
 	return [
 		"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>] [--recover] [--pin]",
 		"       bun scripts/fix-changelogs.ts --release <version> --released-at <commit> [--released-on <date>]",
-		"                                     [--edit <released text> <tree text>]... [--dry-run|--check]",
+		"                                     [--edit <changelog> <released category> <released text>",
+		"                                             <tree category> <tree text>]... [--dry-run|--check]",
 		"       bun scripts/fix-changelogs.ts --backfill-sami-sections [--tags-remote <remote>] [--dry-run]",
-		"       bun scripts/fix-changelogs.ts --verify-compose <merge> [--release <version> --released-at <commit>]",
+		"       bun scripts/fix-changelogs.ts --verify-compose <merge> [--release <version> --released-at <commit>",
+		"                                     [--edit ...]...]",
 		"",
 		"Moves changelog items added since the baseline from released sections into [Unreleased],",
 		"drops [Unreleased] items that already appear verbatim in a released section, removes",
@@ -2077,29 +2310,38 @@ function usage(): string {
 		"With --release, after the fixes above and before the collapse, each changelog's [Unreleased]",
 		"bullets that <commit>'s own [Unreleased] holds (same category, whole item text, counted as a",
 		"multiset; bullets above the first category heading included) move into a new",
-		"'## [<version>] - <date>' section; the other bullets stay in [Unreleased]. A bullet of <commit>",
-		"that a later member edited moves with its newer text when the hunk of `git diff <commit> --",
-		"<file>` that changes it removes only that bullet and adds only one, sharing most of its words;",
-		"it is printed as edited. Any other released bullet missing from [Unreleased] (deleted, or an",
-		"edit the diff does not establish) is refused, with its hunk, and nothing is written; --edit",
-		"pairs such an edit by hand. A changelog that already has a [<version>] section is refused.",
-		"The collapse keeps the new section, and refuses to archive a section the last commit touching",
-		"the file does not hold with exactly the same bullets.",
+		"'## [<version>] - <date>' section; the other bullets stay in [Unreleased]. A released bullet",
+		"missing from [Unreleased] (deleted, or changed by a later member) is refused with the hunk of",
+		"`git diff <commit> -- <file>` that changes it, and nothing is written. Where that hunk adds a",
+		"bullet, the one sharing most words is printed with its score as a suggested --edit: only a",
+		"suggestion, as a deletion beside a near-copy addition makes the same hunk as an edit. A changed",
+		"bullet moves only under an --edit the release owner gives after checking the member's own diff;",
+		"each --edit names one changelog, and must match exactly one released bullet left unmatched and",
+		"one [Unreleased] bullet left untaken there, else it is refused. A changelog that already has a",
+		"[<version>] section is refused. The collapse keeps the new section, and refuses to archive a",
+		"section the last commit touching the file does not hold with exactly the same bullets.",
 		"",
 		"With --backfill-sami-sections (once, before the first --release), each [Unreleased] bullet",
 		"moves into a section named for the earliest v<version>-sami.<YYYYMMDD-HHMMSS> tag whose own",
 		"[Unreleased] carried its text, in any category (the n-th copy: the first tag that carried",
-		"n); the others stay. It refuses a changelog that has a sami section, checks that every file",
-		"keeps the same bullets before writing, and does not collapse: commit its output, then run",
-		"without flags.",
+		"n; of identical copies, those under a category the tag carried the text under go first); the",
+		"others stay. It refuses a changelog that has a sami section, checks that every file keeps the",
+		"same bullets before writing, and does not collapse: commit its output, then run without flags.",
+		"",
+		"Every mode refuses a changelog with a CR byte rather than rewrite its line endings.",
 		"",
 		"With --verify-compose <merge>, compare the tree with the release merge before the CHANGELOG",
-		"step and exit 1 on any difference: a changed file other than a package CHANGELOG.md; a section",
-		"of the merge neither kept byte for byte nor archived byte for byte by a new footer whose commit",
-		"carries the merge's footer; a changed text above the first release heading; [Unreleased] at the",
-		"merge not equal to [Unreleased] plus every new section, kept or archived (category and text, as",
-		"a multiset); a file over the ceiling; with --release, a new section whose bullet count is not",
-		"that of <commit>'s [Unreleased].",
+		"step and exit 1 on any difference: a changed file other than a package CHANGELOG.md; a CR byte,",
+		"or a changed changelog not laid out as the fixer writes one; a changed text above the first",
+		"release heading; no [Unreleased], or not first; a section of the merge neither kept byte for",
+		"byte, in the merge's order, nor archived byte for byte by a new footer; a new footer that does",
+		`not link ${FORK_ARCHIVE_REPO} at the last commit before the tree to change the file, archives`,
+		"nothing, or whose commit does not carry the merge's footer; a new section other than the",
+		"--release version's, or (without --release) one no local sami tag of that name placed, or that",
+		"holds a bullet text more often than its tag's [Unreleased] did; [Unreleased] at the merge not",
+		"equal to [Unreleased] plus every new section, kept or archived (category and text, as a",
+		"multiset); a file over the ceiling; with --release, a release section that does not hold",
+		"exactly <commit>'s [Unreleased] with the given --edits applied (category and text, as a multiset).",
 		"",
 		"Options:",
 		"  --dry-run          Print what would change without writing files.",
@@ -2112,9 +2354,12 @@ function usage(): string {
 		"  --released-at <commit>  The published release's commit.",
 		"  --released-on <date>    Section date, YYYY-MM-DD. Default: the version's -sami.YYYYMMDD-HHMMSS",
 		"                          stamp, else the commit's commit date in UTC.",
-		"  --edit <from> <to>      The released bullet whose whole text is <from> became the [Unreleased]",
-		"                          bullet whose whole text is <to> (repeatable; each must pair a bullet).",
-		"  --tags-remote <remote>  Refuse the backfill unless this clone's sami tags are exactly <remote>'s.",
+		"  --edit <changelog> <released category> <released text> <tree category> <tree text>",
+		"                          In <changelog> only, the released bullet of that ### category and whole",
+		"                          text became the [Unreleased] bullet of the other category and text; '' is",
+		"                          the category above the first heading (repeatable; each must name one of each).",
+		"  --tags-remote <remote>  Refuse the backfill unless this clone's sami tags are exactly <remote>'s,",
+		"                          by name and commit (an annotated tag's peeled commit).",
 		"  --verify-compose <merge>  Compare the tree with <merge> as above; exit 1 on any difference.",
 	].join("\n");
 }
@@ -2132,13 +2377,13 @@ function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"])
 			console.log(
 				`  ${file.path}: ${file.movedItems} bullet(s) moved, ${file.editedItems.length} of them edited since ${commit.slice(0, 12)}:`,
 			);
-			for (const { from, to, fromCategory, toCategory, given } of file.editedItems) {
+			for (const { from, to, fromCategory, toCategory } of file.editedItems) {
 				console.log(`    was: ${from.replaceAll("\n", "\n         ")}`);
 				console.log(`    now: ${to.replaceAll("\n", "\n         ")}`);
 				if (fromCategory !== toCategory) {
 					console.log(`    category: ${fromCategory || "(none)"} -> ${toCategory || "(none)"}`);
 				}
-				if (given) console.log("    (paired by --edit)");
+				console.log("    (paired by --edit)");
 			}
 		}
 	}
