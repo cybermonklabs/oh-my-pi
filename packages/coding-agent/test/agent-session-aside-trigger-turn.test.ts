@@ -1933,4 +1933,106 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(requestsContaining(mock, "CARD_PARKED_BY_SWITCH")).toBe(1);
 		expect(agentEnds).toEqual([false, true]);
 	});
+
+	/** Where the aside's own wake turn is held: mid-stream, or in the preparation the claimed turn
+	 *  runs before its model call. A held preparation ends only when an abort cancels it. */
+	type OwnTurnHold = "stream" | "preparation";
+
+	/**
+	 * Strands a `triggerTurn` aside after the extension turn's last aside poll and runs until the
+	 * aside's own wake turn is held at `hold`. With `escInWait`, an Esc lands first while that wake
+	 * waits for the work-pool yield change, before its turn starts.
+	 *
+	 * The extension turn spends a goal's whole token budget. A budget-limited goal keeps its
+	 * accounting through an Esc, so every later `agent_end` awaits the goal ledger before it
+	 * publishes the end, as a session with a goal does.
+	 */
+	async function holdOwnAsideTurn(
+		hold: OwnTurnHold,
+		escInWait: boolean,
+	): Promise<{ harness: Harness; releaseStream(): void }> {
+		let sent = false;
+		const harness = await createHarness(async () => {
+			if (sent) return;
+			sent = true;
+			await harness.session.sendCustomMessage(card("CARD_OWN_TURN"), { deliverAs: "aside", triggerTurn: true });
+		}, [{ content: ["Acknowledged."], usage: { input: 10, output: 5 } }]);
+		const { session, mock } = harness;
+		await session.goalRuntime.createGoal({ objective: "Ship it", tokenBudget: 1 });
+		const reached = Promise.withResolvers<void>();
+		const releaseStream = Promise.withResolvers<void>();
+		if (hold === "stream") {
+			mock.push(async () => {
+				reached.resolve();
+				await releaseStream.promise;
+				return { content: ["Woken."] };
+			});
+		} else {
+			let preparations = 0;
+			session.agent.addBeforeModelCallHook(async signal => {
+				// The extension turn's model call passes; the aside's own turn makes the second.
+				if (++preparations !== 2) return;
+				reached.resolve();
+				if (signal && !signal.aborted) {
+					const aborted = Promise.withResolvers<void>();
+					signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+					await aborted.promise;
+				}
+				signal?.throwIfAborted();
+			});
+		}
+		const yieldWait = holdWorkPoolYieldWait(session);
+		try {
+			const extensionTurn = session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			await yieldWait.reached;
+			if (escInWait) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			yieldWait.release();
+			await extensionTurn;
+			await reached.promise;
+		} finally {
+			yieldWait.release();
+			yieldWait.restore();
+		}
+		expect(session.getGoalModeState()?.goal.status).toBe("budget-limited");
+		return { harness, releaseStream: () => releaseStream.resolve() };
+	}
+
+	it("publishes one terminal end when an Esc stops the turn it got after an Esc in its wait", async () => {
+		const { harness, releaseStream } = await holdOwnAsideTurn("stream", true);
+		const { session, mock, agentEnds } = harness;
+		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+		releaseStream();
+		await aborted;
+		await settle(session);
+
+		expect(mock.calls).toHaveLength(2);
+		expect(requestsContaining(mock, "CARD_OWN_TURN")).toBe(1);
+		// The stopped turn's own end closes the run: the end held open for it must not also be
+		// published terminal ahead of it.
+		expect(agentEnds).toEqual([false, true]);
+	});
+
+	it("publishes one terminal end when an Esc stops that turn in its preparation before the model call", async () => {
+		const { harness } = await holdOwnAsideTurn("preparation", true);
+		const { session, mock, agentEnds } = harness;
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await settle(session);
+
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(session.agent.state.messages)).toContain("CARD_OWN_TURN");
+		expect(agentEnds).toEqual([false, true]);
+	});
+
+	it("publishes one terminal end when an Esc stops its turn with no earlier interrupt", async () => {
+		const { harness, releaseStream } = await holdOwnAsideTurn("stream", false);
+		const { session, mock, agentEnds } = harness;
+		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+		releaseStream();
+		await aborted;
+		await settle(session);
+
+		expect(mock.calls).toHaveLength(2);
+		expect(requestsContaining(mock, "CARD_OWN_TURN")).toBe(1);
+		expect(agentEnds).toEqual([false, true]);
+	});
 });

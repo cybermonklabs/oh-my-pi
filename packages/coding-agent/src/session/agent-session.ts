@@ -1898,7 +1898,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#promptGeneration !== promptGeneration) {
 					// An abort during the wait never saw this wake start, so it does not cancel it: the records
 					// take the stranded-aside path, which wakes for IRC messages as a delivery right after the
-					// abort would, and folds other asides while the user's interrupt holds.
+					// abort would, and folds asides without `triggerTurn` while the user's interrupt holds.
 					this.#irc.queueAside(wakeRecords);
 					this.#resumeStrandedIrcAsides();
 					return;
@@ -1955,6 +1955,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
+		let prompted = false;
 		try {
 			// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 			// in flight when the wake lands. Starting the turn on the stale prompt would
@@ -2012,14 +2013,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			// An abort during the wait above came before this turn and does not supersede it: the
-			// recovery wait follows this turn, so its own `agent_end` settles before the custody
-			// release in #wakeForIrc decides any end an earlier run left open.
+			// recovery wait, and the observation that finishes after it, follow this turn.
 			generation = this.#promptGeneration;
 			observation = this.#startTurnObservation(records);
 			// The turn owns the records from here, and its own `agent_end` is what a subscriber
 			// waits for. Hand the custody over before the prompt rather than holding it across the
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
 			custody.handOff();
+			prompted = true;
 			await this.agent.prompt(records);
 		} catch (error) {
 			if (error instanceof AgentBusyError) {
@@ -2038,6 +2039,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("IRC wake turn failed", { error: String(error) });
 			}
 		} finally {
+			// The agent emits a turn's `agent_end`, which registers its maintenance, before the
+			// prompt settles, so this holds this turn's maintenance and no successor's.
+			const ownAgentEndMaintenance = prompted ? [...this.#inFlightAgentEndMaintenance] : [];
 			try {
 				await this.#waitForPostPromptRecovery(generation);
 			} catch (error) {
@@ -2060,6 +2064,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Release the in-flight bracket BEFORE settling owned async work.
 			this.#endInFlight(inFlightEpoch);
 			await this.#finishTurnObservation(observation, turnError);
+			// An abort of this turn returns the recovery wait above at once, before that maintenance
+			// publishes this turn's own end. That end supersedes the one an earlier run left open, so
+			// it settles before #wakeForIrc releases the custody, whose decision would otherwise
+			// publish the earlier end terminal ahead of it.
+			await Promise.allSettled(ownAgentEndMaintenance);
 		}
 	}
 
@@ -11344,7 +11353,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// The record stays out of every queue until the branches below put it back or fold it,
 			// which outlasts #promptAgentInitiatedMessage's own custody: hold one across the whole
-			// window, and let its release make the decision the branches used to make by hand.
+			// window. Its release, not any branch below, decides the end an earlier run left open.
 			const custody = this.#takeRecordCustody();
 			custody.handOff();
 			try {
