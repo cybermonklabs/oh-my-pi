@@ -15,6 +15,7 @@ import {
 	releaseChangelogContent,
 	runChangelogFixer,
 	splitArchiveFooter,
+	verifyCompose,
 } from "./fix-changelogs";
 
 describe("collectPromotableAddedItemLines", () => {
@@ -3110,9 +3111,12 @@ const rerunRoot = (tmp: string) => path.join(tmp, "fix-changelogs-verify");
 const RERUN_MARKER = "fix-changelogs-verify.json";
 const twoHoursAgo = () => new Date(Date.now() - 2 * 60 * 60 * 1000);
 
-/** A TMPDIR of the test's own, resolved as git lists paths, so that no other run's rerun shares its root. */
-async function privateTmp(): Promise<string> {
-	return fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "clog-tmpdir-")));
+/**
+ * A TMPDIR of the test's own, resolved as git lists paths, so that no other run's rerun shares its root; its name
+ * starts with `prefix` (one with a space makes every path the verifier prints need quoting).
+ */
+async function privateTmp(prefix = "clog-tmpdir-"): Promise<string> {
+	return fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
 }
 
 /** A rerun worktree another verify left: its `<token>` directory, the worktree, its marker's text if any, a canary. */
@@ -3123,16 +3127,20 @@ interface LeftRerun {
 	canary: string;
 }
 
+/** The marker a verify writes beside its worktree: `{"pid", "token", "started"}`, the token its directory's name. */
+const verifierMarker = (token: string) =>
+	JSON.stringify({ pid: 2 ** 22 + 1, token, started: new Date().toISOString() });
+
 /**
  * A rerun worktree as another verify leaves it in `repoRoot` (killed, or still running): `<root>/<token>/worktree`
- * registered, a canary file in it, and the marker `{pid, token}` beside it (none with `touched` undefined) last
- * touched `touched`. Unlocked unless `locked` (the agent git shim locks every `worktree add`, so the lock is taken
- * off first).
+ * registered, a canary file in it, and beside it the marker `marker(token)` (by default the verifier's own; none
+ * with `touched` undefined) last touched `touched`. Unlocked unless `locked` (the agent git shim locks every
+ * `worktree add`, so the lock is taken off first).
  */
 async function leftRerun(
 	repoRoot: string,
 	root: string,
-	options: { touched?: Date; locked?: boolean },
+	options: { touched?: Date; locked?: boolean; marker?: (token: string) => string },
 ): Promise<LeftRerun> {
 	const git = fixtureGit(repoRoot);
 	const token = crypto.randomBytes(16).toString("hex");
@@ -3145,24 +3153,49 @@ async function leftRerun(
 	const canary = path.join(worktree, "canary");
 	await Bun.write(canary, "untracked\n");
 	if (options.touched === undefined) return { run, worktree, canary };
-	const marker = JSON.stringify({ pid: 2 ** 22 + 1, token });
+	const marker = (options.marker ?? verifierMarker)(token);
 	await Bun.write(path.join(run, RERUN_MARKER), marker);
 	await fs.utimes(path.join(run, RERUN_MARKER), options.touched, options.touched);
 	return { run, worktree, marker, canary };
 }
 
+/** Remove every worktree of `repoRoot` registered under `root`, as the test's cleanup. */
+async function removeWorktreesUnder(repoRoot: string, root: string): Promise<void> {
+	const git = fixtureGit(repoRoot);
+	for (const line of (await git("worktree", "list", "--porcelain")).text().split("\n")) {
+		if (line.startsWith(`worktree ${root}/`)) {
+			await git("worktree", "remove", "--force", "--force", line.slice("worktree ".length)).nothrow();
+		}
+	}
+}
+
 describe("--verify-compose removes only its own rerun worktree", () => {
-	it("keeps every worktree another run left, marked or not, locked or not, aged or not, and reports each", async () => {
+	it("keeps every entry another run left, and prints a quoted removal only for this repository's proven rerun", async () => {
 		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
-		const tmp = await privateTmp();
+		const otherRepo = await backfillRepo();
+		// A space in TMPDIR: every path the verifier prints in a command must be one shell word.
+		const tmp = await privateTmp("clog tmpdir-");
 		const root = rerunRoot(tmp);
 		const git = fixtureGit(repoRoot);
-		const left: LeftRerun[] = [];
+		const proven: LeftRerun[] = [];
 		try {
 			const verify = await backfillCompose(repoRoot);
-			for (const touched of [undefined, new Date(), twoHoursAgo()]) {
-				for (const locked of [false, true]) left.push(await leftRerun(repoRoot, root, { touched, locked }));
+			for (const touched of [new Date(), twoHoursAgo()]) {
+				for (const locked of [false, true]) proven.push(await leftRerun(repoRoot, root, { touched, locked }));
 			}
+			// Not proven a rerun of this verifier for this repository, so no command: no marker (locked or not), a
+			// marker naming another token, a marker not in the verifier's format, another repository's rerun.
+			const unproven = [
+				await leftRerun(repoRoot, root, {}),
+				await leftRerun(repoRoot, root, { locked: true }),
+				await leftRerun(repoRoot, root, { touched: new Date(), marker: () => verifierMarker("0".repeat(32)) }),
+				await leftRerun(repoRoot, root, { touched: new Date(), marker: () => "a person's notes" }),
+				await leftRerun(otherRepo, root, { touched: new Date() }),
+			];
+			// GPT's round-9 case: a directory of someone else's in the shared root.
+			const unrelated = path.join(root, "a person's directory");
+			await fs.mkdir(unrelated);
+			await Bun.write(path.join(unrelated, "canary"), "untracked\n");
 			// GPT's round-7 case: a locked worktree outside the verifier's root, named as round 7 named its own.
 			const outside = await fs.realpath(await fs.mkdtemp(path.join(tmp, `fix-changelogs-verify-${2 ** 22 + 1}-`)));
 			await git("worktree", "add", "--quiet", "--detach", outside, "HEAD");
@@ -3172,44 +3205,100 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 
 			const run = await runFixer(repoRoot, { OMP_REPO: FORK_REPO, TMPDIR: tmp }, ["--verify-compose", ...verify]);
 
-			// Every other run's worktree and its untracked files are there, first of all.
-			for (const canary of [...left.map(entry => entry.canary), path.join(outside, "canary")]) {
+			// Every other entry and its untracked files are there, first of all.
+			const canaries = [...proven, ...unproven].map(entry => entry.canary);
+			for (const canary of [...canaries, path.join(unrelated, "canary"), path.join(outside, "canary")]) {
 				expect({ canary, exists: await Bun.file(canary).exists() }).toEqual({ canary, exists: true });
 				expect(await Bun.file(canary).text()).toBe("untracked\n");
 			}
 			const listed = (await git("worktree", "list", "--porcelain")).text();
-			for (const worktree of [...left.map(entry => entry.worktree), outside]) expect(listed).toContain(worktree);
+			for (const { worktree } of [...proven, ...unproven.slice(0, 4)]) expect(listed).toContain(worktree);
+			expect(listed).toContain(outside);
+			expect((await fixtureGit(otherRepo)("worktree", "list", "--porcelain")).text()).toContain(
+				unproven[4]?.worktree ?? "",
+			);
 			expect(run.stderr).toBe("");
 			expect(run.exitCode).toBe(0);
-			// Each one under the root is reported: its path, its marker and age, and the command that removes it.
 			const notes = run.stdout.split("\n");
-			const noteOf = (worktree: string) => notes.find(line => line.includes(`: ${worktree};`));
-			for (const { worktree, marker } of left) {
+			const noteOf = (named: string) => notes.find(line => line.includes(shellQuoted(named)));
+			// A proven rerun: its path, its marker and age, and the commands that remove it, each path one word.
+			for (const { run: directory, worktree, marker } of proven) {
 				const note = noteOf(worktree);
 				expect({ worktree, note: note !== undefined }).toEqual({ worktree, note: true });
-				expect(note).toContain(`git worktree remove --force --force -- ${worktree}`);
-				expect(note).toContain(marker === undefined ? "no marker" : `marker ${marker}`);
+				expect(note).toContain(`git worktree remove --force --force -- ${shellQuoted(worktree)}`);
+				expect(note).toContain(`rm -r -- ${shellQuoted(directory)}`);
+				expect(note).toContain(`marker ${marker}`);
 			}
-			const ages = left.map(({ worktree }) => Number(noteOf(worktree)?.match(/last touched (\d+) s ago/)?.[1]));
-			expect(ages.slice(2, 4).map(age => age < 600)).toEqual([true, true]);
-			expect(ages.slice(4).map(age => age >= 7200)).toEqual([true, true]);
+			const ages = proven.map(({ worktree }) => Number(noteOf(worktree)?.match(/last touched (\d+) s ago/)?.[1]));
+			expect(ages.map(age => age < 600)).toEqual([true, true, false, false]);
+			expect(ages.slice(2).map(age => age >= 7200)).toEqual([true, true]);
+			// Anything else is reported by its directory, with no command.
+			for (const directory of [...unproven.map(entry => entry.run), unrelated]) {
+				const note = noteOf(directory);
+				expect({ directory, note: note !== undefined }).toEqual({ directory, note: true });
+				expect({ directory, command: /git worktree remove|rm -r/.test(note ?? "") }).toEqual({
+					directory,
+					command: false,
+				});
+			}
 			expect(run.stdout).not.toContain(outside);
-			// The verify's own worktree and marker are gone: the root holds the other runs' directories only.
-			expect((await fs.readdir(root)).sort()).toEqual(left.map(entry => path.basename(entry.run)).sort());
-			expect(listed.split("\n").filter(line => line.startsWith(`worktree ${root}/`)).length).toBe(left.length);
+			// The verify's own worktree and marker are gone: the root holds the other entries only.
+			expect((await fs.readdir(root)).sort()).toEqual(
+				[...proven, ...unproven]
+					.map(entry => path.basename(entry.run))
+					.concat(path.basename(unrelated))
+					.sort(),
+			);
 		} finally {
-			for (const worktree of left.map(entry => entry.worktree)) {
-				await git("worktree", "remove", "--force", "--force", worktree).nothrow();
-			}
+			await removeWorktreesUnder(repoRoot, root);
+			await removeWorktreesUnder(otherRepo, root);
+			for (const directory of [tmp, repoRoot, otherRepo]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("refuses a rerun directory it did not make (its token taken), and changes nothing there (GPT's collision)", async () => {
+		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
+		const tmp = await privateTmp();
+		const root = rerunRoot(tmp);
+		const git = fixtureGit(repoRoot);
+		const callerTmp = process.env.TMPDIR;
+		try {
+			const [merge, , , maxBytes] = await backfillCompose(repoRoot);
+			const taken = await leftRerun(repoRoot, root, { touched: twoHoursAgo() });
+			const touched = (await fs.stat(path.join(taken.run, RERUN_MARKER))).mtimeMs;
+			process.env.TMPDIR = tmp;
+			const result = await verifyCompose({
+				repoRoot,
+				merge,
+				step: { kind: "backfill" },
+				maxBytes: Number(maxBytes),
+				archiveRepo: FORK_REPO,
+				rerunToken: path.basename(taken.run),
+			}).catch((error: unknown) => error);
+			process.env.TMPDIR = callerTmp;
+
+			expect({ canary: await Bun.file(taken.canary).exists() }).toEqual({ canary: true });
+			expect(await Bun.file(taken.canary).text()).toBe("untracked\n");
+			expect(await Bun.file(path.join(taken.run, RERUN_MARKER)).text()).toBe(taken.marker ?? "");
+			expect((await fs.stat(path.join(taken.run, RERUN_MARKER))).mtimeMs).toBe(touched);
+			expect((await git("worktree", "list", "--porcelain")).text()).toContain(`worktree ${taken.worktree}\n`);
+			expect(result).toMatchObject({
+				problems: [
+					`the rerun's directory ${taken.run} is there already, so another run made it (its token taken); this verify changes nothing in it: run the verify again`,
+				],
+			});
+		} finally {
+			process.env.TMPDIR = callerTmp;
+			await removeWorktreesUnder(repoRoot, root);
 			for (const directory of [tmp, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
 		}
-	});
+	}, 30_000);
 
 	for (const [signal, exitCode] of [
 		["SIGTERM", 143],
 		["SIGINT", 130],
 	] as const) {
-		it(`removes its own worktree when ${signal} stops it mid-rerun, and exits ${exitCode}`, async () => {
+		it(`stops every process of the rerun, one started after ${signal} too, removes its worktree, and exits ${exitCode}`, async () => {
 			const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
 			const tmp = await privateTmp();
 			const root = rerunRoot(tmp);
@@ -3217,21 +3306,61 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 			// The rerun's backfill asks the remote for its tags over ssh. This ssh writes its pid to a FIFO, which the
 			// test reads, so the read returns once the rerun is inside its worktree, with no clock; then it writes files
 			// into the worktree (its working directory) without end, as a git child of the rerun may be writing there
-			// when the signal comes. The verify must stop it before it removes the worktree.
+			// when the signal comes. On the signal it ignores SIGTERM and SIGINT from then on, so that the verify's
+			// repeated signal cannot end it before it has started one more writer and written that one's pid to a file;
+			// then it exits (GPT's round-9 case: a child that no list taken before the signal holds). The late writer
+			// inherits the ignored signals, so only the SIGKILL the verify sends its group after its bound stops it.
+			// The verify must stop both before it removes the worktree.
 			const fifo = path.join(tmp, "ssh-started");
+			const latePid = path.join(tmp, "late-pid");
 			const ssh = path.join(tmp, "ssh.sh");
 			await $`mkfifo ${fifo}`;
 			await Bun.write(
 				ssh,
-				`echo $$ > ${shellQuoted(fifo)}\nwhile :; do i=$(((i + 1) % 100)); echo x > "planted-$i"; done\n`,
+				[
+					// Its output goes nowhere, so that no closed pipe of the verify's ends it: only a signal does.
+					`late() { trap '' TERM INT; sh -c 'while :; do echo x > late; done' </dev/null >/dev/null 2>&1 & echo $! > ${shellQuoted(latePid)}; exit 0; }`,
+					"trap late TERM INT",
+					`echo $$ > ${shellQuoted(fifo)}`,
+					'while :; do i=$(((i + 1) % 100)); echo x > "planted-$i"; done',
+					"",
+				].join("\n"),
 			);
-			/** Whether `pid` runs: its /proc entry is there and it is not a zombie. */
-			const running = async (pid: number) => {
-				const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
-				return stat !== "" && stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+			const proc = await fs.exists("/proc/self/stat");
+			/** Whether signal 0 finds `pid` (a zombie too). */
+			const signalFinds = (pid: number) => {
+				try {
+					process.kill(pid, 0);
+					return true;
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+					throw error;
+				}
 			};
-			let writer = 0;
+			/**
+			 * Whether `pid` runs: signal 0 finds it, and its state, from /proc where there is one (Linux) or else from
+			 * `ps` (macOS), is not a zombie. A `ps` that names no state for a process signal 0 still finds throws: an
+			 * instrument that cannot see never reads as "stopped".
+			 */
+			const running = async (pid: number) => {
+				if (!signalFinds(pid)) return false;
+				if (proc) {
+					const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+					return stat !== "" && stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+				}
+				const ps = await $`ps -o stat= -p ${pid}`.quiet().nothrow();
+				const state = ps.stdout.toString().trim();
+				if (state === "" && signalFinds(pid)) {
+					throw new Error(
+						`ps -o stat= -p ${pid} exited ${ps.exitCode} and named no state: ${ps.stderr.toString()}`,
+					);
+				}
+				return state !== "" && !state.startsWith("Z");
+			};
+			const writers: number[] = [];
 			try {
+				// The control: the instrument sees this test's own process running.
+				expect(await running(process.pid)).toBe(true);
 				const verify = await backfillCompose(repoRoot);
 				const child = Bun.spawn(
 					[
@@ -3263,27 +3392,28 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 					fs.readFile(fifo, "utf8"),
 					child.exited.then(async code => `exited ${code}: ${await new Response(child.stderr).text()}`),
 				]);
-				writer = Number(started.trim());
-				expect({ started, pid: writer > 0 }).toEqual({ started, pid: true });
+				writers.push(Number(started.trim()));
+				expect({ started, pid: (writers[0] ?? 0) > 0 }).toEqual({ started, pid: true });
 				expect((await git("worktree", "list", "--porcelain")).text()).toContain(`worktree ${root}/`);
 
 				child.kill(signal);
 				const exited = await child.exited;
+				const late = await Bun.file(latePid)
+					.text()
+					.catch(() => "");
+				writers.push(Number(late.trim()));
 
-				expect(await running(writer)).toBe(false);
+				expect({ late, pid: (writers[1] ?? 0) > 0 }).toEqual({ late, pid: true });
+				expect(await Promise.all(writers.map(running))).toEqual([false, false]);
 				expect((await git("worktree", "list", "--porcelain")).text()).not.toContain(root);
 				expect(await fs.readdir(root)).toEqual([]);
 				expect(exited).toBe(exitCode);
 			} finally {
-				if (writer > 0 && (await running(writer))) process.kill(writer, "SIGKILL");
-				for (const line of (await git("worktree", "list", "--porcelain")).text().split("\n")) {
-					if (line.startsWith(`worktree ${root}/`)) {
-						await git("worktree", "remove", "--force", "--force", line.slice("worktree ".length)).nothrow();
-					}
-				}
+				for (const writer of writers) if (writer > 0 && (await running(writer))) process.kill(writer, "SIGKILL");
+				await removeWorktreesUnder(repoRoot, root);
 				for (const directory of [tmp, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
 			}
-		});
+		}, 30_000);
 	}
 
 	it("a running verify refreshes its marker at each tick of its interval, and stops with it", async () => {
@@ -3332,8 +3462,9 @@ function composedFixture() {
 		fixture.composed = (await fixture.git("rev-parse", "HEAD")).text().trim();
 	});
 	beforeEach(async () => {
-		for (const file of [FOO, BAR]) {
-			await fixture.git("update-index", "--no-assume-unchanged", "--no-skip-worktree", file);
+		// One flag per call: given both, `update-index` changes the assume-unchanged flag only.
+		for (const flag of ["--no-assume-unchanged", "--no-skip-worktree"]) {
+			await fixture.git("update-index", flag, FOO, BAR, "tool.sh");
 		}
 		await fixture.git("reset", "--quiet", "--hard", fixture.composed);
 		await fixture.git("clean", "--quiet", "-fdx", "--", "packages");
@@ -3531,6 +3662,154 @@ describe("--verify-compose reads every changelog the fixer can find on disk", ()
 		expect(hidden.exitCode).toBe(1);
 		expect(hidden.stderr).toContain(`${BAR}: not on disk, and in the commit checked`);
 	});
+
+	it("refuses any index entry flagged assume-unchanged or skip-worktree, naming it (GPT's dirty file)", async () => {
+		await Bun.write(path.join(fixture.repoRoot, "tool.sh"), "echo changed by hand\n");
+		await fixture.git("update-index", "--assume-unchanged", "tool.sh");
+		const assumed = await verify();
+		expect(assumed.stderr).toContain(
+			"tool.sh: flagged assume-unchanged in the index, so git does not compare it with the working tree",
+		);
+		expect(assumed.exitCode).toBe(1);
+		await fixture.git("update-index", "--no-assume-unchanged", "tool.sh");
+		await fixture.git("checkout", "--", "tool.sh");
+		await fixture.git("update-index", "--skip-worktree", "tool.sh");
+		const skipped = await verify();
+		expect(skipped.stderr).toContain(
+			"tool.sh: flagged skip-worktree in the index, so git does not compare it with the working tree",
+		);
+		expect(skipped.exitCode).toBe(1);
+	}, 30_000);
+
+	it("takes a file only the caller's own gitignore hides (Claude's .codegraph/), and refuses it without one", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "clog-home-"));
+		const codegraph = path.join(fixture.repoRoot, ".codegraph");
+		try {
+			// As CodeGraph makes it: a .gitignore that ignores everything but itself, so only an outside rule hides it.
+			await fs.mkdir(codegraph);
+			await Bun.write(path.join(codegraph, ".gitignore"), "*\n!.gitignore\n");
+			await Bun.write(path.join(codegraph, "index.db"), "index\n");
+			const ignore = path.join(home, "global.gitignore");
+			await Bun.write(ignore, ".codegraph/\n");
+			const config = path.join(home, "gitconfig");
+			await fixtureGit(home)("config", "--file", config, "core.excludesFile", ignore);
+			const named = await runFixer(fixture.repoRoot, { OMP_REPO: FORK_REPO, GIT_CONFIG_GLOBAL: config }, [
+				"--verify-compose",
+				...fixture.verify,
+			]);
+			expect(named.stderr).toBe("");
+			expect(named.exitCode).toBe(0);
+			// git's own place for it when no core.excludesFile names one: $XDG_CONFIG_HOME/git/ignore.
+			await fs.mkdir(path.join(home, "xdg", "git"), { recursive: true });
+			await Bun.write(path.join(home, "xdg", "git", "ignore"), ".codegraph/\n");
+			const xdg = await runFixer(
+				fixture.repoRoot,
+				{ OMP_REPO: FORK_REPO, XDG_CONFIG_HOME: path.join(home, "xdg") },
+				["--verify-compose", ...fixture.verify],
+			);
+			expect(xdg.stderr).toBe("");
+			expect(xdg.exitCode).toBe(0);
+			const unignored = await verify();
+			expect(unignored.stderr).toContain(".codegraph/.gitignore: untracked, and not in the commit checked");
+			expect(unignored.exitCode).toBe(1);
+		} finally {
+			for (const directory of [home, codegraph]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	}, 30_000);
+});
+
+describe("--verify-compose passes the fixer's own output whatever the repository's git config", () => {
+	const fixture = composedFixture();
+	const verify = () => runVerifyAsIs(fixture.repoRoot, ...(fixture.verify as [string, ...string[]]));
+	// Each a repository setting a porcelain git command reads that changes what it shows or whether it runs.
+	const cases: [key: string, value: string][] = [
+		// GPT's round-9 case: an order file relative to the top, which the rerun's worktree does not check out.
+		["diff.orderFile", "tool.sh"],
+		["diff.renames", "copies"],
+		["diff.algorithm", "patience"],
+		["diff.indentHeuristic", "false"],
+		["diff.interHunkContext", "10"],
+		["diff.noprefix", "true"],
+		["diff.mnemonicPrefix", "true"],
+		["diff.relative", "true"],
+		["diff.external", "false"],
+		["color.ui", "always"],
+		["core.bigFileThreshold", "1k"],
+		["status.showUntrackedFiles", "no"],
+		["core.ignoreCase", "true"],
+	];
+	for (const [key, value] of cases) {
+		it(`with ${key}=${value}`, async () => {
+			await fixture.git("config", key, value);
+			try {
+				const run = await verify();
+				expect(run.stderr).toBe("");
+				expect(run.exitCode).toBe(0);
+			} finally {
+				await fixture.git("config", "--unset", key);
+			}
+		});
+	}
+
+	it("with a textconv driver the repository's own attributes name for the changelogs", async () => {
+		const attributes = path.join(fixture.repoRoot, ".git", "info", "attributes");
+		await Bun.write(attributes, "CHANGELOG.md diff=hide\n");
+		await fixture.git("config", "diff.hide.textconv", "grep -v Dup");
+		try {
+			const run = await verify();
+			expect(run.stderr).toBe("");
+			expect(run.exitCode).toBe(0);
+		} finally {
+			await fixture.git("config", "--remove-section", "diff.hide");
+			await fs.rm(attributes, { force: true });
+		}
+	});
+});
+
+describe("the plain fixer writes the same changelog whatever the repository's diff config", () => {
+	// v1.0.0's [1.0.0] lost `- Old A.` and gained `- Late.` two bullets lower: two hunks, so `- Late.` is no edit of
+	// `- Old A.`, and the plain run promotes it. A file over 1 KiB, so that core.bigFileThreshold=1k could take it
+	// as binary.
+	const released = fooChangelog().replace(
+		"- Old.",
+		["- Old A.", "- Keep 1.", `- Keep 2. ${"x".repeat(2000)}`, "- Old B."].join("\n"),
+	);
+	const tree = released.replace("- Old A.\n", "").replace("- Old B.", "- Late.\n- Old B.");
+	/** The changelog the plain run writes from `tree` over v1.0.0's `released`, with `config` set and `attributes` in .git/info. */
+	const written = async (config?: [key: string, value: string], attributes?: string) => {
+		const repoRoot = await changelogRepo(FOO, released);
+		const git = fixtureGit(repoRoot);
+		try {
+			await Bun.write(path.join(repoRoot, FOO), tree);
+			await git("commit", "-qam", "later members");
+			if (config) await git("config", ...config);
+			if (attributes) await Bun.write(path.join(repoRoot, ".git", "info", "attributes"), attributes);
+			const run = await runRelease(repoRoot);
+			expect({ stderr: run.stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+			return await Bun.file(path.join(repoRoot, FOO)).text();
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	};
+	const cases: [config: [key: string, value: string], attributes?: string][] = [
+		[["diff.interHunkContext", "10"]],
+		[["core.bigFileThreshold", "1k"]],
+		[["diff.orderFile", "no-such-file"]],
+		[["diff.algorithm", "patience"]],
+		[["diff.indentHeuristic", "false"]],
+		// A textconv driver the repository's own attributes name for the changelogs.
+		[["diff.hide.textconv", "grep -v Late"], "CHANGELOG.md diff=hide\n"],
+	];
+
+	it("promotes the new bullet with no config (the control)", async () => {
+		expect(await written()).toContain("## [Unreleased]\n\n### Fixed\n\n- Late.\n");
+	});
+
+	for (const [config, attributes] of cases) {
+		it(`with ${config.join("=")}${attributes ? ` and the attribute ${attributes.trim()}` : ""}`, async () => {
+			expect(await written(config, attributes)).toBe(await written());
+		});
+	}
 });
 
 describe("a missing option value", () => {

@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
 
 import * as crypto from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, rmdirSync, rmSync, utimesSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $, Glob } from "bun";
+import { Glob } from "bun";
 
 const CHANGELOG_GLOB = "packages/*/CHANGELOG.md";
 /** {@link CHANGELOG_GLOB} as a pattern for the paths git lists. */
@@ -1215,15 +1215,16 @@ export function collectPromotableAddedItemLines(diffText: string): Set<number> {
 }
 
 /**
- * The options of every git call: no fsmonitor, untracked cache or tag pruning, each pathspec a literal path (so that
- * a package directory named with a glob character names only itself), no replacement objects (`refs/replace` would
- * show one commit's tree for another's), and each repository setting that changes what diff, status, ls-files or a
- * checkout shows set to git's default: a submodule is never hidden (`diff.ignoreSubmodules`; the diffs also pass
- * `--ignore-submodules=none`, which overrides `submodule.<name>.ignore`), every untracked file listed, modes and case
- * read as they are, no line-ending conversion, no rename detection, paths from the top, symlinks as symlinks, and no
- * attributes or ignore rules from a file the configuration names. The environment ({@link gitEnv}) drops the user's
- * and the system's configuration and any given in the environment, so these and the repository's own are all a call
- * reads.
+ * The options of every git call but the network call (`ls-remote`, see {@link hardenedGitEnv}): no fsmonitor,
+ * untracked cache or tag pruning, each pathspec a literal path (so that a package directory named with a glob
+ * character names only itself), no replacement objects (`refs/replace` would show one commit's tree for another's),
+ * and each repository setting that changes what status, ls-files, a diff or a checkout shows set to git's default:
+ * a submodule never hidden, every untracked file listed, modes and case read as they are, no line-ending conversion,
+ * no rename detection, paths from the top, symlinks as symlinks, and no attributes or ignore rules from a file the
+ * configuration names (the one untracked listing of {@link checkoutProblems} names the caller's own ignore file).
+ * The diffs do not rest on these settings: each passes {@link DIFF_OPTIONS}. The environment
+ * ({@link hardenedGitEnv}) drops the user's and the system's configuration and any given in the environment, so
+ * these and the repository's own are all a call reads.
  */
 const GIT_OPTIONS = [
 	"-c",
@@ -1262,6 +1263,33 @@ const GIT_OPTIONS = [
 	"--literal-pathspecs",
 ];
 
+/**
+ * The options of every diff the fixer reads, each naming what git would otherwise take from the repository's
+ * configuration or attributes: no colour (`color.ui`), external diff (`diff.external`, a driver's `command`) or
+ * textconv (a driver's `textconv`); text, also for a file git would take as binary (`core.bigFileThreshold`, the
+ * `binary` or `-diff` attribute); no rename detection (`diff.renames`); no order file (`diff.orderFile`, which can
+ * name a file of the checkout that a rerun's worktree does not have); submodules shown (`diff.ignoreSubmodules`,
+ * `submodule.<name>.ignore`); paths from the top (`diff.relative`); git's default algorithm (`diff.algorithm`, a
+ * driver's `algorithm`) and indent heuristic (`diff.indentHeuristic`); hunks kept apart (`diff.interHunkContext`).
+ * Each diff of two trees, or of a tree and the working tree or the index, is plumbing (`diff-tree`, `diff-index`),
+ * which reads none of the porcelain diff settings at all; only two diffs have no plumbing form and stay porcelain
+ * with these options: two files outside the index (`--no-index`), and the checkout's working tree against a commit
+ * ({@link checkoutProblems}), which needs porcelain's refresh so that a file only touched is not listed.
+ */
+const DIFF_OPTIONS = [
+	"--no-color",
+	"--no-ext-diff",
+	"--no-textconv",
+	"--text",
+	"--no-renames",
+	"-O/dev/null",
+	"--ignore-submodules=none",
+	"--no-relative",
+	"--diff-algorithm=myers",
+	"--indent-heuristic",
+	"--inter-hunk-context=0",
+];
+
 /** An environment for a git call: the variables it sees, all of them. */
 type GitEnv = Record<string, string | undefined>;
 
@@ -1283,9 +1311,10 @@ function callerGitEnv(cwd: string): GitEnv {
 /**
  * `base` without configuration from the user (an empty global file), the system (GIT_CONFIG_NOSYSTEM) or the
  * environment (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and its keys), with no system attributes and no replacement
- * objects, so that what git shows depends on the repository and {@link GIT_OPTIONS} only. Every git call runs with it
- * but the network call (`ls-remote`), which keeps the caller's configuration: it may hold what reaching the remote
- * needs.
+ * objects, so that what git shows depends on the repository and {@link GIT_OPTIONS} only. Every git call of the fixer
+ * runs with it (the plain run, `--check`, `--release`, the backfill and `--verify-compose` alike) but two: the network
+ * call (`ls-remote` of `--tags-remote`), which keeps the caller's configuration, since it may hold what reaching the
+ * remote needs; and the read of the caller's own ignore file for the untracked listing ({@link callerExcludesFile}).
  */
 function hardenedGitEnv(base: GitEnv): GitEnv {
 	const env: GitEnv = {};
@@ -1302,19 +1331,79 @@ function hardenedGitEnv(base: GitEnv): GitEnv {
 	};
 }
 
-/** git `args` in `cwd`, with {@link GIT_OPTIONS} and `base` hardened ({@link hardenedGitEnv}). */
-async function git(args: readonly string[], cwd: string, base: GitEnv = callerGitEnv(cwd)): Promise<string> {
-	const result = await $`git ${GIT_OPTIONS} ${args}`.cwd(cwd).env(hardenedGitEnv(base)).quiet();
-	return result.text();
+/** What a git call gave: its exit code, its output as bytes, its error output. */
+interface GitRun {
+	exitCode: number;
+	stdout: Buffer;
+	stderr: string;
 }
 
-/** {@link git}'s output as bytes: a blob as it is, for a comparison byte for byte. */
-async function gitBytes(args: readonly string[], cwd: string): Promise<Buffer> {
-	const result = await $`git ${GIT_OPTIONS} ${args}`
-		.cwd(cwd)
-		.env(hardenedGitEnv(callerGitEnv(cwd)))
-		.quiet();
-	return Buffer.from(result.stdout);
+/**
+ * While a rerun runs ({@link reproductionProblems}), the process group of each git call the verify started since,
+ * until the group is empty: {@link runGit} starts each such call as the leader of a group of its own, and a signal's
+ * handler stops every group here ({@link stopRerunGroups}). Undefined when no rerun runs.
+ */
+let rerunGroups: Set<number> | undefined;
+
+/** Set once a signal stops the rerun: every git call, and the rerun's end, then waits on it for ever, so that only the signal's handler goes on. */
+let rerunStopped: Promise<never> | undefined;
+
+/** Whether process group `group` has a process (a zombie counts): signal 0 finds one, or finds one this process may not signal. */
+function groupHasProcess(group: number): boolean {
+	try {
+		process.kill(-group, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * git `args` in `cwd` with `env` as it is, `stdin` its input. While a rerun runs, git starts as the leader of a
+ * process group (and session) of its own ({@link rerunGroups}), which every process it starts joins, unless that
+ * process leaves on purpose: a signal's handler then stops the call and all it started, also a process started after
+ * the signal. Such a git has no controlling terminal, so it can prompt for nothing.
+ */
+async function runGit(args: readonly string[], cwd: string, env: GitEnv, stdin?: Uint8Array): Promise<GitRun> {
+	if (rerunStopped) await rerunStopped;
+	const groups = rerunGroups;
+	const child = Bun.spawn(["git", ...args], {
+		cwd,
+		env,
+		stdin: stdin ?? "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		detached: groups !== undefined,
+	});
+	groups?.add(child.pid);
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).arrayBuffer(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	if (rerunStopped) await rerunStopped;
+	if (groups && !groupHasProcess(child.pid)) groups.delete(child.pid);
+	return { exitCode, stdout: Buffer.from(stdout), stderr };
+}
+
+/** git `args` in `cwd` with {@link GIT_OPTIONS} and `base` hardened ({@link hardenedGitEnv}), as bytes; throws, with git's error output, when git fails. */
+async function gitBytes(
+	args: readonly string[],
+	cwd: string,
+	base: GitEnv = callerGitEnv(cwd),
+	stdin?: Uint8Array,
+): Promise<Buffer> {
+	const run = await runGit([...GIT_OPTIONS, ...args], cwd, hardenedGitEnv(base), stdin);
+	if (run.exitCode !== 0) {
+		const shown = args.length > 8 ? [...args.slice(0, 8), "…"] : args;
+		throw new Error(`git ${shown.join(" ")} exited ${run.exitCode}: ${run.stderr.trim()}`);
+	}
+	return run.stdout;
+}
+
+/** {@link gitBytes} as text. */
+async function git(args: readonly string[], cwd: string, base: GitEnv = callerGitEnv(cwd)): Promise<string> {
+	return (await gitBytes(args, cwd, base)).toString("utf8");
 }
 
 export async function resolveRepoRoot(repoRoot: string | undefined): Promise<string> {
@@ -1375,14 +1464,14 @@ async function pinChangelogBaseline(repoRoot: string): Promise<string> {
 	return head;
 }
 
+/** {@link git}'s output, or undefined when git fails. */
 async function gitMaybe(
 	args: readonly string[],
 	cwd: string,
 	base: GitEnv = callerGitEnv(cwd),
 ): Promise<string | undefined> {
-	const result = await $`git ${GIT_OPTIONS} ${args}`.cwd(cwd).env(hardenedGitEnv(base)).quiet().nothrow();
-	if (result.exitCode !== 0) return undefined;
-	return result.text();
+	const run = await runGit([...GIT_OPTIONS, ...args], cwd, hardenedGitEnv(base));
+	return run.exitCode === 0 ? run.stdout.toString("utf8") : undefined;
 }
 
 async function collectHistoricalReleaseRecovery(
@@ -1394,7 +1483,7 @@ async function collectHistoricalReleaseRecovery(
 
 	for (const tag of tags) {
 		for (const changelogPath of paths) {
-			const content = await gitMaybe(["show", `${tag}:${changelogPath}`], repoRoot);
+			const content = await gitMaybe(["cat-file", "blob", `${tag}:${changelogPath}`], repoRoot);
 			if (content === undefined) continue;
 
 			const document = parseChangelog(content);
@@ -1443,8 +1532,9 @@ async function changelogPathsAt(repoRoot: string, commit: string): Promise<strin
 }
 
 /**
- * Each changelog's promotable added bullets ({@link collectPromotableAddedItemLines}) in `git diff --unified=0
- * <since>`, one diff per path, so that each diff's path is the one asked for, not one read back from git's output.
+ * Each changelog's promotable added bullets ({@link collectPromotableAddedItemLines}) in the diff of `since` and the
+ * working tree (`git diff-index -p --unified=0 <since>`, as `git diff <since>` shows it, with {@link DIFF_OPTIONS}),
+ * one diff per path, so that each diff's path is the one asked for, not one read back from git's output.
  */
 async function promotableAddedItemLines(
 	repoRoot: string,
@@ -1454,7 +1544,7 @@ async function promotableAddedItemLines(
 	const lines = new Map<string, Set<number>>();
 	for (const changelogPath of paths) {
 		const diff = await git(
-			["diff", "--unified=0", "--no-color", "--no-ext-diff", since, "--", changelogPath],
+			["diff-index", "-p", "--unified=0", ...DIFF_OPTIONS, since, "--", changelogPath],
 			repoRoot,
 		);
 		lines.set(changelogPath, collectPromotableAddedItemLines(diff));
@@ -1468,9 +1558,11 @@ function stampDate(version: string): string | undefined {
 	return stamp ? `${stamp[1]}-${stamp[2]}-${stamp[3]}` : undefined;
 }
 
-/** A commit's commit date in UTC, `YYYY-MM-DD`. */
+/** A commit's commit date in UTC, `YYYY-MM-DD`, read by plumbing (`rev-list`), which shows no signature (`log.showSignature`). */
 async function commitUtcDate(repoRoot: string, commit: string): Promise<string> {
-	const committed = (await git(["show", "-s", "--format=%cI", commit], repoRoot)).trim();
+	const committed = (
+		await git(["rev-list", "--no-commit-header", "--format=%cI", "-n", "1", commit], repoRoot)
+	).trim();
 	return new Date(committed).toISOString().slice(0, 10);
 }
 
@@ -1546,11 +1638,14 @@ async function releasedChangelogs(
 	for (const treePath of treePaths) {
 		const source = sourceByTreePath.get(treePath) ?? (releasedPaths.includes(treePath) ? treePath : undefined);
 		if (source === undefined) continue;
-		byTreePath.set(treePath, { path: source, content: await git(["show", `${commit}:${source}`], repoRoot) });
+		byTreePath.set(treePath, {
+			path: source,
+			content: await git(["cat-file", "blob", `${commit}:${source}`], repoRoot),
+		});
 	}
 	const accounted = new Set([...byTreePath.values()].map(released => released.path));
 	for (const releasedPath of releasedPaths.filter(candidate => !accounted.has(candidate))) {
-		const pending = unreleasedItems(await git(["show", `${commit}:${releasedPath}`], repoRoot)).length;
+		const pending = unreleasedItems(await git(["cat-file", "blob", `${commit}:${releasedPath}`], repoRoot)).length;
 		if (pending === 0) continue;
 		problems.push(
 			`${releasedPath}: ${short}'s [Unreleased] holds ${pending} bullet(s), and this tree has no such changelog. A ` +
@@ -1561,8 +1656,9 @@ async function releasedChangelogs(
 }
 
 /**
- * `git diff --unified=0` from `released` (the published commit's changelog) to the tree's at `treePath`, and how to
- * name that diff: `git diff <commit> -- <path>` for one path, a `--no-index` diff of the two files for a moved one.
+ * The `--unified=0` diff, with {@link DIFF_OPTIONS}, from `released` (the published commit's changelog) to the tree's
+ * at `treePath`, and how to name that diff: `git diff <commit> -- <path>` for one path (read as plumbing,
+ * `diff-index -p`), a `--no-index` diff of the two files for a moved one.
  */
 async function releasedFileDiff(
 	repoRoot: string,
@@ -1574,10 +1670,8 @@ async function releasedFileDiff(
 	if (released.path === treePath) {
 		return {
 			text:
-				(await gitMaybe(
-					["diff", "--unified=0", "--no-color", "--no-ext-diff", commit, "--", treePath],
-					repoRoot,
-				)) ?? "",
+				(await gitMaybe(["diff-index", "-p", "--unified=0", ...DIFF_OPTIONS, commit, "--", treePath], repoRoot)) ??
+				"",
 			name: `git diff ${short} -- ${treePath}`,
 		};
 	}
@@ -1585,15 +1679,23 @@ async function releasedFileDiff(
 	try {
 		const releasedFile = path.join(directory, "released.md");
 		await Bun.write(releasedFile, released.content);
-		const result =
-			await $`git ${GIT_OPTIONS} diff --no-index --unified=0 --no-color --no-ext-diff -- ${releasedFile} ${path.join(repoRoot, treePath)}`
-				.cwd(repoRoot)
-				.env(hardenedGitEnv(callerGitEnv(repoRoot)))
-				.quiet()
-				.nothrow();
+		const run = await runGit(
+			[
+				...GIT_OPTIONS,
+				"diff",
+				"--no-index",
+				"--unified=0",
+				...DIFF_OPTIONS,
+				"--",
+				releasedFile,
+				path.join(repoRoot, treePath),
+			],
+			repoRoot,
+			hardenedGitEnv(callerGitEnv(repoRoot)),
+		);
 		// --no-index exits 1 when the two files differ.
 		return {
-			text: result.exitCode <= 1 ? result.text() : "",
+			text: run.exitCode <= 1 ? run.stdout.toString("utf8") : "",
 			name: `the diff of ${short}:${released.path} and ${treePath}`,
 		};
 	} finally {
@@ -1729,7 +1831,8 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 					Math.max(MIN_KEPT_RELEASES_BY_PATH[changelogPath] ?? 1, newSectionIndex),
 				);
 				if (collapsed.collapsedReleases > 0) {
-					const archived = (await gitMaybe(["show", `${archiveCommit}:${changelogPath}`], repoRoot)) ?? "";
+					const archived =
+						(await gitMaybe(["cat-file", "blob", `${archiveCommit}:${changelogPath}`], repoRoot)) ?? "";
 					const unheld = sectionsNotArchivedExactly(body, collapsed.content, archived);
 					if (unheld.length > 0) {
 						throw new Error(
@@ -2036,14 +2139,37 @@ function firstDifference(expected: string, actual: string): string {
 }
 
 /**
- * Each rerun's worktree is `<os.tmpdir()>/RERUN_ROOT_NAME/<token>/worktree`, and beside it the marker
- * `<token>/RERUN_MARKER`, `{"pid", "token", "started"}`, which the run writes before it adds the worktree and touches
- * every {@link RERUN_MARKER_REFRESH_MS} while it runs ({@link keepMarkerFresh}). The run removes its own worktree and
- * marker, also on SIGINT and SIGTERM; it never removes another run's ({@link leftRerunNotes} reports each).
+ * Each rerun's worktree is `<os.tmpdir()>/RERUN_ROOT_NAME/<token>/worktree`, `<token>` 16 random bytes in hex
+ * ({@link RERUN_TOKEN_PATTERN}), and beside it the marker `<token>/RERUN_MARKER`, `{"pid", "token", "started"}`
+ * ({@link isRerunMarker}), which the run writes before it adds the worktree and touches every
+ * {@link RERUN_MARKER_REFRESH_MS} while it runs ({@link keepMarkerFresh}). A run owns `<token>` only once its own
+ * `mkdir` of it succeeded; then it removes its own worktree and marker, also on SIGINT and SIGTERM. It never removes
+ * anything else there ({@link leftRerunNotes} reports each entry).
  */
 const RERUN_ROOT_NAME = "fix-changelogs-verify";
 const RERUN_MARKER = "fix-changelogs-verify.json";
 const RERUN_MARKER_REFRESH_MS = 10_000;
+const RERUN_TOKEN_PATTERN = /^[0-9a-f]{32}$/;
+
+/** Whether `text` is the marker a verify writes for the rerun `token`: `{"pid", "token", "started"}`, its token `token`. */
+function isRerunMarker(text: string, token: string): boolean {
+	try {
+		const marker: unknown = JSON.parse(text);
+		return (
+			typeof marker === "object" &&
+			marker !== null &&
+			"pid" in marker &&
+			Number.isInteger(marker.pid) &&
+			"token" in marker &&
+			marker.token === token &&
+			"started" in marker &&
+			typeof marker.started === "string" &&
+			!Number.isNaN(Date.parse(marker.started))
+		);
+	} catch {
+		return false;
+	}
+}
 
 /** Run `tick` every `everyMs` until the returned function is called, on a timer that keeps no process alive. */
 function everyInterval(tick: () => void, everyMs: number): () => void {
@@ -2065,66 +2191,45 @@ export function keepMarkerFresh(marker: string, everyMs: number, every = everyIn
 	}, everyMs);
 }
 
+/** How long {@link stopRerunGroups} sends each signal while a process of the rerun is left: first the one that came, then SIGKILL. */
+const RERUN_STOP_BOUND_MS = 2_000;
+
 /**
- * Send `signal` to every process under this one, level by level, then wait, at most 5 s, until none runs, and SIGKILL
- * any that still does. Linux's /proc gives each process's children (`task/<tid>/children`) and state (`stat`, a
- * zombie runs no more) without starting a process, which a loaded machine makes slow; elsewhere `pgrep -P` and `ps`
- * give them. Synchronous, for a signal's handler.
+ * Stop every process group the rerun started ({@link rerunGroups}): send `signal` to each group that has a process,
+ * again every 20 ms (a process started meanwhile, or one whose handler started another, gets it too), until no
+ * group has a process or {@link RERUN_STOP_BOUND_MS} passes; then SIGKILL the same way. The groups are signalled and
+ * tested as groups (`kill(-group)`), on Linux and macOS alike: no list of children is read, so none can come back
+ * empty. Async, so that bun reaps each git it started meanwhile (a zombie stays in its group). A note when a group
+ * still has a process after both bounds, or a process this one may not signal (EPERM): its worktree may still be
+ * written.
  */
-function stopDescendants(signal: NodeJS.Signals): void {
-	const proc = existsSync("/proc/self/task");
-	const childrenOf = (pid: number): number[] => {
-		let text = "";
-		if (proc) {
-			try {
-				for (const task of readdirSync(`/proc/${pid}/task`)) {
-					text += ` ${readFileSync(`/proc/${pid}/task/${task}/children`, "utf8")}`;
-				}
-			} catch {}
-		} else {
-			text = Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
-		}
-		return text
-			.split(/\s+/)
-			.map(Number)
-			.filter(child => Number.isInteger(child) && child > 0);
-	};
-	const runs = (pid: number): boolean => {
-		let state = "";
-		if (proc) {
-			try {
-				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-				state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] ?? "";
-			} catch {}
-		} else {
-			const ps = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
-			state = ps.stdout.toString().trim();
-		}
-		return state !== "" && !state.startsWith("Z");
-	};
-	const send = (pid: number, how: NodeJS.Signals) => {
-		try {
-			process.kill(pid, how);
-		} catch {}
-	};
-	const found: number[] = [];
-	for (const queue = [process.pid]; queue.length > 0;) {
-		for (const child of childrenOf(queue.shift() ?? 0)) {
-			found.push(child);
-			queue.push(child);
+async function stopRerunGroups(groups: ReadonlySet<number>, signal: NodeJS.Signals): Promise<string | undefined> {
+	for (const how of [signal, "SIGKILL"] as const) {
+		const deadline = Date.now() + RERUN_STOP_BOUND_MS;
+		for (let live = [...groups].filter(groupHasProcess); live.length > 0; live = live.filter(groupHasProcess)) {
+			if (Date.now() >= deadline) break;
+			for (const group of live) {
+				try {
+					process.kill(-group, how);
+				} catch {}
+			}
+			await Bun.sleep(20);
 		}
 	}
-	for (const pid of found) send(pid, signal);
-	const deadline = Date.now() + 5_000;
-	while (found.some(runs) && Date.now() < deadline) Bun.sleepSync(10);
-	for (const pid of found.filter(runs)) send(pid, "SIGKILL");
+	const left = [...groups].filter(groupHasProcess);
+	if (left.length === 0) return undefined;
+	return `This verify could not stop every process its rerun started: process group(s) ${left.join(", ")} still have a process after ${signal} and SIGKILL, or one this verify may not signal; its worktree may still be written to.`;
 }
 
 /**
- * A note for each rerun another verify left in the repository under `root` (`root` resolved, as git lists paths),
- * killed or still running: each registered worktree `root/<token>/worktree`, with its marker's text and age (or "no
- * marker"), its lock and whether it is on disk, and the commands that remove it; and each `root/<token>` directory
- * with no worktree registered. A person runs those commands: the verifier removes only its own worktree.
+ * A note for each entry under `root` (`root` resolved, as git lists paths) that another verify, or anyone, left
+ * there. An entry proven a rerun of this verifier for this repository (its name a token, {@link RERUN_TOKEN_PATTERN};
+ * beside its worktree the marker a verify writes for that token, {@link isRerunMarker}; that worktree registered in
+ * this repository) gets its worktree's path, the marker's text and age, its lock and whether it is on disk, and the
+ * two commands that remove it, each path one shell word. Any other entry, and a worktree of this repository
+ * registered under `root` with no entry left, gets its path and why it is not proven, and no command: it may be
+ * another repository's, or no verify's at all. A person runs those commands: the verifier removes only its own
+ * worktree.
  */
 async function leftRerunNotes(
 	commonDir: string,
@@ -2132,36 +2237,51 @@ async function leftRerunNotes(
 	env: GitEnv,
 	root: string,
 ): Promise<string[]> {
-	const notes: string[] = [];
-	const markerText = async (run: string) => {
-		const marker = path.join(run, RERUN_MARKER);
-		const stat = await fs.lstat(marker).catch(() => undefined);
-		if (!stat?.isFile()) return "no marker";
-		const text = (await fs.readFile(marker, "utf8").catch(() => "")).slice(0, 200).replace(/\s+/g, " ").trim();
-		return `marker ${text}, last touched ${Math.max(0, Math.floor((Date.now() - stat.mtimeMs) / 1000))} s ago (a running verify touches it every ${RERUN_MARKER_REFRESH_MS / 1000} s)`;
-	};
-	const registered = new Set<string>();
+	const registered = new Map<string, string[]>();
 	// `--porcelain -z`: each field ends in NUL, each worktree's fields in a second NUL.
 	const listing = await git([...repository, "worktree", "list", "--porcelain", "-z"], commonDir, env);
 	for (const record of listing.split("\0\0")) {
 		const fields = record.split("\0");
 		const worktree = fields.find(field => field.startsWith("worktree "))?.slice("worktree ".length);
-		if (worktree === undefined || path.dirname(path.dirname(worktree)) !== root) continue;
-		const run = path.dirname(worktree);
-		registered.add(path.basename(run));
+		if (worktree !== undefined && path.dirname(path.dirname(worktree)) === root) registered.set(worktree, fields);
+	}
+	const notes: string[] = [];
+	const entries = (await fs.readdir(root)).sort();
+	for (const entry of entries) {
+		const run = path.join(root, entry);
+		const worktree = path.join(run, "worktree");
+		const marker = path.join(run, RERUN_MARKER);
+		const stat = await fs.lstat(marker).catch(() => undefined);
+		const text = stat?.isFile() ? await fs.readFile(marker, "utf8").catch(() => "") : undefined;
+		const fields = registered.get(worktree);
+		const unproven = !RERUN_TOKEN_PATTERN.test(entry)
+			? "its name is not a verify's token"
+			: text === undefined
+				? "no marker beside it"
+				: !isRerunMarker(text, entry)
+					? "its marker is not one a verify writes for it"
+					: fields === undefined
+						? "no worktree there that this repository registers"
+						: undefined;
+		if (unproven !== undefined || stat === undefined || text === undefined || fields === undefined) {
+			notes.push(
+				`An entry under the verifier's root that this verify cannot show is its rerun of this repository (${unproven}): ${shellWord(run)}. The verifier leaves it as it is.`,
+			);
+			continue;
+		}
 		const state = [
 			fields.find(field => field === "locked" || field.startsWith("locked ")) ?? "not locked",
 			(await fs.exists(worktree)) ? "on disk" : "missing on disk",
 		];
+		const age = Math.max(0, Math.floor((Date.now() - stat.mtimeMs) / 1000));
 		notes.push(
-			`Another verify's rerun worktree (a killed run's, or a running one's): ${worktree}; ${await markerText(run)}; ${state.join(", ")}. The verifier removes only its own worktree. If no verify runs, remove this one with: git worktree remove --force --force -- ${worktree}; then: rm -r -- ${run}`,
+			`Another verify's rerun worktree (a killed run's, or a running one's): ${shellWord(worktree)}; marker ${text.slice(0, 200).replace(/\s+/g, " ").trim()}, last touched ${age} s ago (a running verify touches it every ${RERUN_MARKER_REFRESH_MS / 1000} s); ${state.join(", ")}. The verifier removes only its own worktree. If no verify runs, remove this one with: git worktree remove --force --force -- ${shellWord(worktree)}; then: rm -r -- ${shellWord(run)}`,
 		);
 	}
-	for (const entry of await fs.readdir(root)) {
-		if (registered.has(entry)) continue;
-		const run = path.join(root, entry);
+	for (const worktree of registered.keys()) {
+		if (entries.includes(path.basename(path.dirname(worktree)))) continue;
 		notes.push(
-			`A directory another verify left under the verifier's root, with no worktree registered in this repository: ${run}; ${await markerText(run)}. If no verify runs, remove it with: rm -r -- ${run}`,
+			`A worktree of this repository registered under the verifier's root, its directory gone, so no marker shows it is a verify's: ${shellWord(worktree)}. The verifier leaves it as it is; git worktree list shows it.`,
 		);
 	}
 	return notes;
@@ -2177,10 +2297,14 @@ async function leftRerunNotes(
  * collapse runs at the commit of its output, as the release owner makes it: the newest commit from the merge to
  * `commit` whose tree is the merge's with the backfill's changelogs, so that the collapse links that commit, as it
  * did. One problem per changelog that differs, with its first differing lines; or the step's refusal; or no commit
- * of the backfill's output. The worktree goes in a directory of its own under the verifier's root, with a marker
- * ({@link RERUN_ROOT_NAME}); the run removes both when it ends, and when SIGINT or SIGTERM stops it (then it exits
- * 128 plus the signal's number). Each rerun another verify left there goes in `notes` ({@link leftRerunNotes}), and
- * so does this run's worktree if git would not remove it.
+ * of the backfill's output; or a run directory this run did not make. The worktree goes in a directory of its own
+ * under the verifier's root, with a marker ({@link RERUN_ROOT_NAME}), named by a new token (`options.rerunToken`, for
+ * a test, names one); the run owns that directory only once its `mkdir` made it, and a directory there already is a
+ * refusal that changes nothing in it. From then on, each git call starts in a process group of its own
+ * ({@link runGit}); the run removes its worktree and marker when it ends, and when SIGINT or SIGTERM stops it, after
+ * it has stopped every one of those groups ({@link stopRerunGroups}); then it exits 128 plus the signal's number.
+ * Each entry another run, or anyone, left under the root goes in `notes` ({@link leftRerunNotes}), and so does this
+ * run's worktree if git would not remove it.
  */
 async function reproductionProblems(
 	repoRoot: string,
@@ -2188,7 +2312,7 @@ async function reproductionProblems(
 	commit: string,
 	step: ComposeStep,
 	treePaths: readonly string[],
-	options: { maxBytes?: number; archiveRepo?: string },
+	options: { maxBytes?: number; archiveRepo?: string; rerunToken?: string },
 	notes: string[],
 ): Promise<string[]> {
 	const where = `${stepLabel(step)}, on the merge in a temporary worktree`;
@@ -2199,16 +2323,26 @@ async function reproductionProblems(
 	await fs.mkdir(path.join(os.tmpdir(), RERUN_ROOT_NAME), { recursive: true });
 	const root = await fs.realpath(path.join(os.tmpdir(), RERUN_ROOT_NAME));
 	notes.push(...(await leftRerunNotes(commonDir, repository, env, root)));
-	const token = crypto.randomBytes(16).toString("hex");
+	const token = options.rerunToken ?? crypto.randomBytes(16).toString("hex");
 	const run = path.join(root, token);
 	const marker = path.join(run, RERUN_MARKER);
 	const worktree = path.join(run, "worktree");
+	try {
+		await fs.mkdir(run);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		return [
+			`the rerun's directory ${run} is there already, so another run made it (its token taken); this verify changes nothing in it: run the verify again`,
+		];
+	}
+	// The directory is this run's own from here: only now does anything remove what is in it.
+	const groups = new Set<number>();
+	rerunGroups = groups;
 	let stopRefresh = () => {};
 	/** Remove this run's worktree, then its marker and directory; a note when git would not remove the worktree. */
 	const removeOwnRerun = (): string | undefined => {
 		stopRefresh();
 		rerunGitEnvs.delete(worktree);
-		// Synchronous, so that a signal's handler can run it to the end before it exits.
 		const removal = Bun.spawnSync(["git", ...GIT_OPTIONS, ...repository, "worktree", "remove", "--force", worktree], {
 			cwd: commonDir,
 			env: hardenedGitEnv(env),
@@ -2216,7 +2350,7 @@ async function reproductionProblems(
 			stderr: "pipe",
 		});
 		if (removal.exitCode !== 0 && existsSync(worktree)) {
-			return `This verify's own rerun worktree stays, since git would not remove it (${removal.stderr.toString().trim()}): ${worktree}. Remove it with: git worktree remove --force --force -- ${worktree}; then: rm -r -- ${run}`;
+			return `This verify's own rerun worktree stays, since git would not remove it (${removal.stderr.toString().trim()}): ${shellWord(worktree)}. Remove it with: git worktree remove --force --force -- ${shellWord(worktree)}; then: rm -r -- ${shellWord(run)}`;
 		}
 		rmSync(marker, { force: true });
 		try {
@@ -2225,17 +2359,22 @@ async function reproductionProblems(
 		return undefined;
 	};
 	const onSignal = (signal: NodeJS.Signals) => {
-		// A git child (a checkout, an ssh) may still be writing into the worktree: stop every process under this one
-		// first, or git cannot remove a directory that keeps filling.
-		stopDescendants(signal);
-		const note = removeOwnRerun();
-		if (note !== undefined) console.error(note);
-		process.exit(128 + (os.constants.signals[signal] ?? 0));
+		if (rerunStopped) return;
+		// Every git call, and this run's end, now waits for ever: only this handler goes on, and it exits.
+		rerunStopped = new Promise<never>(() => {});
+		void (async () => {
+			// A git child (a checkout, an ssh) may still be writing into the worktree: stop every process the rerun
+			// started first, or git cannot remove a directory that keeps filling.
+			const unstopped = await stopRerunGroups(groups, signal);
+			if (unstopped !== undefined) console.error(unstopped);
+			const note = removeOwnRerun();
+			if (note !== undefined) console.error(note);
+			process.exit(128 + (os.constants.signals[signal] ?? 0));
+		})();
 	};
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);
 	try {
-		await fs.mkdir(run);
 		await fs.writeFile(marker, JSON.stringify({ pid: process.pid, token, started: new Date().toISOString() }), {
 			flag: "wx",
 		});
@@ -2292,8 +2431,11 @@ async function reproductionProblems(
 		}
 		return problems;
 	} finally {
+		// A signal's handler removes the worktree itself, after it has stopped the rerun's processes, and exits.
+		if (rerunStopped) await rerunStopped;
 		const note = removeOwnRerun();
 		if (note !== undefined) notes.push(note);
+		rerunGroups = undefined;
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
 	}
@@ -2311,7 +2453,7 @@ async function lastCommitBeforeCollapse(
 ): Promise<string | undefined> {
 	for (const candidate of (await git(["rev-list", "-n", "16", commit, "--", changelogPath], repoRoot)).split("\n")) {
 		if (candidate === "") continue;
-		const content = await gitMaybe(["show", `${candidate}:${changelogPath}`], repoRoot);
+		const content = await gitMaybe(["cat-file", "blob", `${candidate}:${changelogPath}`], repoRoot);
 		if (content !== undefined && splitArchiveFooter(content).archiveLink === mergeFooter) return candidate;
 	}
 	return undefined;
@@ -2455,25 +2597,64 @@ function placementProblems(
 }
 
 /**
- * Each path where the checkout differs from `commit`: the index, the working tree, an untracked file, read with the
- * caller's environment (its index, also an alternate one) and no optional lock, so that nothing is written. Then each
- * package changelog the fixer can find, on disk ({@link changelogPaths}: ignored files too) or in `commit`, read and
- * compared with `commit` byte for byte, so that no index flag (assume-unchanged, skip-worktree) hides one: on disk and
- * not in `commit`, in `commit` and not on disk, not a regular file, or other bytes.
+ * The ignore file the caller's own git reads beside the repository's rules (its `.gitignore` files and
+ * `.git/info/exclude`): `core.excludesFile` as the caller's configuration gives it (user, system, environment or
+ * repository), read with that configuration; else git's default place, `$XDG_CONFIG_HOME/git/ignore` (or
+ * `~/.config/git/ignore`); `/dev/null` when neither can be named. Only the untracked listing of
+ * {@link checkoutProblems} reads it: an untracked file outside the package changelogs cannot change what the fixer
+ * writes, and every package changelog on disk is compared byte for byte, ignored or not.
+ */
+async function callerExcludesFile(repoRoot: string): Promise<string> {
+	const env = callerGitEnv(repoRoot);
+	const configured = await runGit(["config", "--path", "--get", "core.excludesFile"], repoRoot, env);
+	const named = configured.exitCode === 0 ? configured.stdout.toString("utf8").trim() : "";
+	if (named !== "") return path.resolve(repoRoot, named);
+	const configHome = env.XDG_CONFIG_HOME || (env.HOME ? path.join(env.HOME, ".config") : undefined);
+	return configHome ? path.join(configHome, "git", "ignore") : "/dev/null";
+}
+
+/**
+ * Each path where the checkout differs from `commit`: the index (`diff-index --cached`), the working tree (porcelain
+ * `git diff`, whose refresh in memory keeps a file only touched off the list), an untracked file that neither the
+ * repository's ignore rules nor the caller's own ignore file ({@link callerExcludesFile}) hide, and an index entry
+ * flagged assume-unchanged or skip-worktree (git compares neither with the working tree, so a dirty one would show
+ * clean), each read with the caller's environment (its index, also an alternate one) and no optional lock, so that
+ * nothing is written. Then each package changelog the fixer can find, on disk ({@link changelogPaths}: ignored files
+ * too) or in `commit`, read and compared with `commit` byte for byte: on disk and not in `commit`, in `commit` and not
+ * on disk, not a regular file, or other bytes.
  */
 async function checkoutProblems(repoRoot: string, commit: string): Promise<string[]> {
 	const env = { ...callerGitEnv(repoRoot), GIT_OPTIONAL_LOCKS: "0" };
 	const list = async (args: readonly string[]) =>
 		(await git(args, repoRoot, env)).split("\0").filter(entry => entry !== "");
-	const diff = ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"];
 	const checked = `the commit checked (${commit.slice(0, 12)}); commit the step's output, then check that commit`;
-	const index = await list([...diff, "--cached", commit, "--"]);
-	const working = await list([...diff, commit, "--"]);
-	const untracked = await list(["ls-files", "-z", "--others", "--exclude-standard"]);
+	const index = await list(["diff-index", "--cached", "--name-only", "-z", ...DIFF_OPTIONS, commit, "--"]);
+	const working = await list(["diff", "--name-only", "-z", ...DIFF_OPTIONS, commit, "--"]);
+	const excludes = await callerExcludesFile(repoRoot);
+	const untracked = await list([
+		"-c",
+		`core.excludesFile=${excludes}`,
+		"ls-files",
+		"-z",
+		"--others",
+		"--exclude-standard",
+	]);
+	// `ls-files -v`: each entry's tag, then a space and its path; `S` skip-worktree, a lower-case tag assume-unchanged.
+	const flagged = (await list(["ls-files", "-v", "-z"])).flatMap(entry => {
+		const [tag = "", file] = [entry.slice(0, 1), entry.slice(2)];
+		return [
+			...(tag.toUpperCase() === "S" ? [{ file, flag: "skip-worktree" }] : []),
+			...(tag !== tag.toUpperCase() ? [{ file, flag: "assume-unchanged" }] : []),
+		];
+	});
 	const problems = [
 		...index.map(file => `${file}: the index differs from ${checked}`),
 		...working.map(file => `${file}: the working tree differs from ${checked}`),
 		...untracked.map(file => `${file}: untracked, and not in ${checked}`),
+		...flagged.map(
+			({ file, flag }) =>
+				`${file}: flagged ${flag} in the index, so git does not compare it with the working tree; clear the flag (git update-index --no-${flag} -- ${shellWord(file)}), then check again`,
+		),
 	];
 	const named = new Set([...index, ...working, ...untracked]);
 	const inCommit = new Set(await changelogPathsAt(repoRoot, commit));
@@ -2513,27 +2694,28 @@ async function resolvedStep(repoRoot: string, step: ComposeStep, releasedAt: str
 /**
  * Check `commit` (default HEAD), the compose as it ships, read from git's objects, against `merge`, the release merge
  * before the CHANGELOG step, and the step (`step`, with the release owner's own arguments). The checkout must be
- * `commit`: an index, a working tree or an untracked file that differs is a problem, and so is a package changelog
- * on disk whose bytes are not `commit`'s ({@link checkoutProblems}). First, by rerunning: the step runs on the merge
- * in a temporary worktree ({@link reproductionProblems}), and each package changelog of `commit` must be its output
- * byte for byte. Then, so that a wrong fixer is caught too, by independent checks: no file but a package
- * `CHANGELOG.md` changed (paths read NUL-delimited, submodules shown), and no file's mode; each changelog a 100644
- * blob (the rerun compares bytes only; one the merge has as another mode is named as the merge's); with `--release`, the
- * release's `v<title>` tag is on the released commit; no changelog holds a CR byte, and each changed one is laid out
- * as the fixer writes it; exactly one `[Unreleased]`, and the fixer's section order; a new footer links
- * {@link FORK_ARCHIVE_REPO} at the last commit to change the file before the collapse, archives at least one section,
- * only sections older than every one the tree keeps, and its target ends in the merge's footer; each file is at most
- * {@link MAX_CHANGELOG_BYTES} (with `--plain --layout-only` only, a file over it no larger than at the merge passes:
- * the plain run keeps a file's newest releases, which can be over, and a layout commit is not a finished compose).
- * For the backfill and `--release` (not the plain run, which rewrites any section): the merge laid out as the fixer
- * writes it; the text above the first release heading kept; each section of the merge other than `[Unreleased]` in
- * the tree byte for byte, in the merge's order, or archived byte for byte by the new footer; each new section with a
- * heading the step may write, holding only that heading, `###` headings with a bullet each, and bullets
- * ({@link newSectionProblems}); the merge's `[Unreleased]` lines that belong to no bullet kept, each as many times;
- * the merge's `[Unreleased]` bullets equal, as a multiset of (category, whole text), the bullets of the tree's
- * `[Unreleased]` and of every new section, kept or archived. The backfill: each new section and `[Unreleased]` hold
- * what the earliest sami tag rule gives them, by text and by category ({@link placementProblems}). `--release`:
- * every changelog of the released commit whose `[Unreleased]` holds bullets is in the tree
+ * `commit`: an index or a working tree that differs, an untracked file no ignore rule hides (the repository's, or
+ * the caller's own ignore file), and an index entry flagged assume-unchanged or skip-worktree are each a problem, and
+ * so is a package changelog on disk whose bytes are not `commit`'s ({@link checkoutProblems}). First, by rerunning:
+ * the step runs on the merge in a temporary worktree ({@link reproductionProblems}), and each package changelog of
+ * `commit` must be its output byte for byte. Then, so that a wrong fixer is caught too, by independent checks: no
+ * file but a package `CHANGELOG.md` changed (paths read NUL-delimited, submodules shown), and no file's mode; each
+ * changelog a 100644 blob (the rerun compares bytes only; one the merge has as another mode is named as the merge's);
+ * with `--release`, the release's `v<title>` tag is on the released commit; no changelog holds a CR byte, and each
+ * changed one is laid out as the fixer writes it; exactly one `[Unreleased]`, and the fixer's section order; a new
+ * footer links {@link FORK_ARCHIVE_REPO} at the last commit to change the file before the collapse, archives at least
+ * one section, only sections older than every one the tree keeps, and its target ends in the merge's footer; each
+ * file is at most {@link MAX_CHANGELOG_BYTES} (with `--plain --layout-only` only, a file over it no larger than at the
+ * merge passes: the plain run keeps a file's newest releases, which can be over, and a layout commit is not a
+ * finished compose). For the backfill and `--release` (not the plain run, which rewrites any section): the merge laid
+ * out as the fixer writes it; the text above the first release heading kept; each section of the merge other than
+ * `[Unreleased]` in the tree byte for byte, in the merge's order, or archived byte for byte by the new footer; each
+ * new section with a heading the step may write, holding only that heading, `###` headings with a bullet each, and
+ * bullets ({@link newSectionProblems}); the merge's `[Unreleased]` lines that belong to no bullet kept, each as many
+ * times; the merge's `[Unreleased]` bullets equal, as a multiset of (category, whole text), the bullets of the
+ * tree's `[Unreleased]` and of every new section, kept or archived. The backfill: each new section and `[Unreleased]`
+ * hold what the earliest sami tag rule gives them, by text and by category ({@link placementProblems}).
+ * `--release`: every changelog of the released commit whose `[Unreleased]` holds bullets is in the tree
  * ({@link releasedChangelogs}); `--release` on the merge's file, with the same `--edit`s, refuses nothing; its section
  * holds exactly the bullets that moves there.
  */
@@ -2547,6 +2729,11 @@ export async function verifyCompose(options: {
 	maxBytes?: number;
 	/** The `owner/repo` the step's collapse links; defaults as the fixer's (`OMP_REPO`, `GITHUB_REPOSITORY`). */
 	archiveRepo?: string;
+	/**
+	 * For a test only: the name of the rerun's directory under the verifier's root, by default 16 new random bytes in
+	 * hex; a test names one that is there already, as a taken token would be.
+	 */
+	rerunToken?: string;
 }): Promise<ComposeVerification> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const commitOf = async (revision: string, option: string) => {
@@ -2567,10 +2754,7 @@ export async function verifyCompose(options: {
 	}
 	// `--raw -z`: per change, ":<merge mode> <commit mode> <object> <object> <status>" and the path, each NUL-ended.
 	const changes = (
-		await git(
-			["diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none", "--no-abbrev", merge, commit, "--"],
-			repoRoot,
-		)
+		await git(["diff-tree", "-r", "--raw", "-z", "--no-abbrev", ...DIFF_OPTIONS, merge, commit, "--"], repoRoot)
 	).split("\0");
 	for (let index = 0; index + 1 < changes.length; index += 2) {
 		const [mergeMode = "", commitMode = ""] = (changes[index] ?? "").slice(1).split(" ");
@@ -2646,7 +2830,7 @@ export async function verifyCompose(options: {
 	const files: ComposeFileSummary[] = [];
 	for (const changelogPath of treePaths.filter(candidate => mergePaths.includes(candidate))) {
 		const problem = (text: string) => problems.push(`${changelogPath}: ${text}`);
-		const mergeRaw = await git(["show", `${merge}:${changelogPath}`], repoRoot);
+		const mergeRaw = await git(["cat-file", "blob", `${merge}:${changelogPath}`], repoRoot);
 		const treeBytes = await gitBytes(["cat-file", "blob", `${commit}:${changelogPath}`], repoRoot);
 		const treeRaw = treeBytes.toString("utf8");
 		const mergeFile = splitArchiveFooter(mergeRaw);
@@ -2714,7 +2898,7 @@ export async function verifyCompose(options: {
 						`the archive footer links ${target.slice(0, 12)}, not ${expected?.slice(0, 12) ?? "(no commit)"} (the last commit to change the file before the collapse)`,
 					);
 				}
-				const targetRaw = await gitMaybe(["show", `${target}:${changelogPath}`], repoRoot);
+				const targetRaw = await gitMaybe(["cat-file", "blob", `${target}:${changelogPath}`], repoRoot);
 				if (targetRaw === undefined) problem(`the archive footer's commit ${target.slice(0, 12)} is not here`);
 				else {
 					const targetFile = splitArchiveFooter(targetRaw);
@@ -2898,13 +3082,7 @@ async function readBlobs(repoRoot: string, blobs: readonly string[]): Promise<Ma
 	const contents = new Map<string, string>();
 	if (blobs.length === 0) return contents;
 	const request = Buffer.from(blobs.map(blob => `${blob}\n`).join(""));
-	const output = Buffer.from(
-		await $`git ${GIT_OPTIONS} cat-file --batch < ${request}`
-			.cwd(repoRoot)
-			.env(hardenedGitEnv(callerGitEnv(repoRoot)))
-			.quiet()
-			.arrayBuffer(),
-	);
+	const output = await gitBytes(["cat-file", "--batch"], repoRoot, callerGitEnv(repoRoot), request);
 	let offset = 0;
 	for (const blob of blobs) {
 		const headerEnd = output.indexOf(10, offset);
@@ -3014,11 +3192,17 @@ export async function runSamiSectionBackfill(
 		const localTargets = new Map(tags.map(({ tag }, index) => [tag, peeled[index] ?? ""]));
 		const remoteTargets = new Map<string, string>();
 		// The network call keeps the caller's git configuration (a proxy, a credential helper): see hardenedGitEnv.
-		const listing = await $`git ${GIT_OPTIONS} ls-remote --tags ${options.tagsRemote}`
-			.cwd(repoRoot)
-			.env(callerGitEnv(repoRoot))
-			.quiet();
-		for (const line of listing.text().split("\n")) {
+		const listing = await runGit(
+			[...GIT_OPTIONS, "ls-remote", "--tags", options.tagsRemote],
+			repoRoot,
+			callerGitEnv(repoRoot),
+		);
+		if (listing.exitCode !== 0) {
+			throw new Error(
+				`git ls-remote --tags ${options.tagsRemote} exited ${listing.exitCode}: ${listing.stderr.trim()}`,
+			);
+		}
+		for (const line of listing.stdout.toString("utf8").split("\n")) {
 			const [object = "", ref = ""] = line.split("\t");
 			const name = ref.replace(/^refs\/tags\//, "").replace(/\^\{\}$/, "");
 			if (!SAMI_TAG_PATTERN.test(name)) continue;
@@ -3149,7 +3333,21 @@ export async function runSamiSectionBackfill(
 async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
 	const paths = await changelogPaths(repoRoot);
 	if (paths.length === 0) return [];
-	return (await git(["status", "--porcelain", "-z", "--no-renames", "--", ...paths], repoRoot))
+	return (
+		await git(
+			[
+				"status",
+				"--porcelain",
+				"-z",
+				"--no-renames",
+				"--untracked-files=all",
+				"--ignore-submodules=none",
+				"--",
+				...paths,
+			],
+			repoRoot,
+		)
+	)
 		.split("\0")
 		.filter(entry => entry.length > 0);
 }
