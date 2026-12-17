@@ -63,6 +63,8 @@ export interface RunInProcessOptions {
 	code: string;
 	/** The run's budget. */
 	timeoutMs: number;
+	/** The timeout the caller asked for, which a timed-out run reports when part of it was spent before the run (default `timeoutMs`). */
+	reportedTimeoutMs?: number;
 	/** Cancels the run. */
 	signal?: AbortSignal;
 	/** The calling tool session (host tool calls). */
@@ -195,7 +197,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 	});
 	const onAbort = (): void => {
 		if (timeoutSignal.aborted) {
-			reject(new ToolError(`Browser code execution timed out after ${opts.timeoutMs}ms`));
+			reject(new ToolError(`Browser code execution timed out after ${opts.reportedTimeoutMs ?? opts.timeoutMs}ms`));
 		} else {
 			reject(
 				signal.reason instanceof ToolAbortError

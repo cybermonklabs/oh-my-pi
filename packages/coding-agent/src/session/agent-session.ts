@@ -294,7 +294,7 @@ import { recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
-	freezeTabsForOwner,
+	freezeTabsAtSettle,
 	releaseIdleTabsForOwner,
 	releaseTabsForOwner,
 } from "../tools/browser/tab-supervisor";
@@ -9952,11 +9952,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				cancelIdleCloseForOwner(ownerId);
 			}
 			if (cfgBrowserFreezeOnTurnEnd.get(this.settings)) {
-				const frozen = await withTimeout(
-					freezeTabsForOwner(ownerId),
-					3_000,
-					"Timed out freezing owned browser tabs at turn settle",
-				);
+				const frozen = await freezeTabsAtSettle(ownerId);
 				if (frozen > 0) {
 					logger.debug("Froze owned browser tabs at turn settle", { ownerId, frozen });
 				}
