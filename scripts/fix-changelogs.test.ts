@@ -14,6 +14,7 @@ import {
 	parseItems,
 	releaseChangelogContent,
 	runChangelogFixer,
+	pruneEmptyGroups,
 	splitArchiveFooter,
 	verifyCompose,
 } from "./fix-changelogs";
@@ -3254,7 +3255,7 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 			await removeWorktreesUnder(otherRepo, root);
 			for (const directory of [tmp, repoRoot, otherRepo]) await fs.rm(directory, { recursive: true, force: true });
 		}
-	}, 30_000);
+	});
 
 	it("refuses a rerun directory it did not make (its token taken), and changes nothing there (GPT's collision)", async () => {
 		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
@@ -3293,11 +3294,15 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 			await removeWorktreesUnder(repoRoot, root);
 			for (const directory of [tmp, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
 		}
-	}, 30_000);
+	});
 
+	// SIGHUP: a closed terminal or a dropped ssh; SIGQUIT: Ctrl-\ (Claude's round-10 case: each rerun git leads its own
+	// group, so neither reaches it unless the verify passes it on).
 	for (const [signal, exitCode] of [
 		["SIGTERM", 143],
 		["SIGINT", 130],
+		["SIGHUP", 129],
+		["SIGQUIT", 131],
 	] as const) {
 		it(`stops every process of the rerun, one started after ${signal} too, removes its worktree, and exits ${exitCode}`, async () => {
 			const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
@@ -3307,11 +3312,11 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 			// The rerun's backfill asks the remote for its tags over ssh. This ssh writes its pid to a FIFO, which the
 			// test reads, so the read returns once the rerun is inside its worktree, with no clock; then it writes files
 			// into the worktree (its working directory) without end, as a git child of the rerun may be writing there
-			// when the signal comes. On the signal it ignores SIGTERM and SIGINT from then on, so that the verify's
-			// repeated signal cannot end it before it has started one more writer and written that one's pid to a file;
-			// then it exits (GPT's round-9 case: a child that no list taken before the signal holds). The late writer
-			// inherits the ignored signals, so only the SIGKILL the verify sends its group after its bound stops it.
-			// The verify must stop both before it removes the worktree.
+			// when the signal comes. On the signal it ignores SIGTERM, SIGINT, SIGHUP and SIGQUIT from then on, so that
+			// the verify's repeated signal cannot end it before it has started one more writer and written that one's
+			// pid to a file; then it exits (GPT's round-9 case: a child that no list taken before the signal holds).
+			// The late writer inherits the ignored signals, so only the SIGKILL the verify sends its group after its
+			// bound stops it. The verify must stop both before it removes the worktree.
 			const fifo = path.join(tmp, "ssh-started");
 			const latePid = path.join(tmp, "late-pid");
 			const ssh = path.join(tmp, "ssh.sh");
@@ -3320,8 +3325,8 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 				ssh,
 				[
 					// Its output goes nowhere, so that no closed pipe of the verify's ends it: only a signal does.
-					`late() { trap '' TERM INT; sh -c 'while :; do echo x > late; done' </dev/null >/dev/null 2>&1 & echo $! > ${shellQuoted(latePid)}; exit 0; }`,
-					"trap late TERM INT",
+					`late() { trap '' TERM INT HUP QUIT; sh -c 'while :; do echo x > late; done' </dev/null >/dev/null 2>&1 & echo $! > ${shellQuoted(latePid)}; exit 0; }`,
+					"trap late TERM INT HUP QUIT",
 					`echo $$ > ${shellQuoted(fifo)}`,
 					'while :; do i=$(((i + 1) % 100)); echo x > "planted-$i"; done',
 					"",
@@ -3414,8 +3419,25 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 				await removeWorktreesUnder(repoRoot, root);
 				for (const directory of [tmp, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
 			}
+			// 30 s, not the default 5 s: by design the verify sends the signal for up to 2 s and then SIGKILL for up
+			// to 2 s, after a compose and a verify start, so a loaded runner can pass 5 s with nothing wrong.
 		}, 30_000);
 	}
+
+	it("forgets a process group once it is empty, so a later signal cannot reach a group that reused its id", async () => {
+		// Each child leads a group of its own, as a rerun's git does.
+		const ended = Bun.spawn(["true"], { detached: true, stdout: "ignore", stderr: "ignore" });
+		const live = Bun.spawn(["sleep", "30"], { detached: true, stdout: "ignore", stderr: "ignore" });
+		try {
+			await ended.exited;
+			const groups = new Set([ended.pid, live.pid]);
+			pruneEmptyGroups(groups);
+			expect([...groups]).toEqual([live.pid]);
+		} finally {
+			live.kill("SIGKILL");
+			await live.exited;
+		}
+	});
 
 	it("a running verify refreshes its marker at each tick of its interval, and stops with it", async () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "clog-marker-"));
@@ -3664,6 +3686,26 @@ describe("--verify-compose reads every changelog the fixer can find on disk", ()
 		expect(hidden.stderr).toContain(`${BAR}: not on disk, and in the commit checked`);
 	});
 
+	it("refuses an ignored changelog in a dot directory, and an ignored changelog that is a broken symlink", async () => {
+		const exclude = path.join(fixture.repoRoot, ".git", "info", "exclude");
+		const before = await Bun.file(exclude).text();
+		try {
+			await fs.appendFile(exclude, "packages/.stray/\npackages/broken/\n");
+			await Bun.write(path.join(fixture.repoRoot, "packages/.stray/CHANGELOG.md"), barChangelog("- Stray."));
+			await fs.mkdir(path.join(fixture.repoRoot, "packages/broken"));
+			await fs.symlink("nowhere", path.join(fixture.repoRoot, "packages/broken/CHANGELOG.md"));
+			const run = await verify();
+			expect(run.stderr).toContain("packages/.stray/CHANGELOG.md: on disk, and not in the commit checked");
+			expect(run.stderr).toContain("packages/broken/CHANGELOG.md: on disk, and not in the commit checked");
+			expect(run.exitCode).toBe(1);
+		} finally {
+			await Bun.write(exclude, before);
+			for (const directory of ["packages/.stray", "packages/broken"]) {
+				await fs.rm(path.join(fixture.repoRoot, directory), { recursive: true, force: true });
+			}
+		}
+	});
+
 	it("refuses any index entry flagged assume-unchanged or skip-worktree, naming it (GPT's dirty file)", async () => {
 		await Bun.write(path.join(fixture.repoRoot, "tool.sh"), "echo changed by hand\n");
 		await fixture.git("update-index", "--assume-unchanged", "tool.sh");
@@ -3680,7 +3722,7 @@ describe("--verify-compose reads every changelog the fixer can find on disk", ()
 			"tool.sh: flagged skip-worktree in the index, so git does not compare it with the working tree",
 		);
 		expect(skipped.exitCode).toBe(1);
-	}, 30_000);
+	});
 
 	it("takes a file only the caller's own gitignore hides (Claude's .codegraph/), and refuses it without one", async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "clog-home-"));
@@ -3710,13 +3752,23 @@ describe("--verify-compose reads every changelog the fixer can find on disk", ()
 			);
 			expect(xdg.stderr).toBe("");
 			expect(xdg.exitCode).toBe(0);
+			// An empty core.excludesFile is git's way to read no ignore file at all, not even the XDG one (Gemini's case).
+			const empty = path.join(home, "empty-gitconfig");
+			await fixtureGit(home)("config", "--file", empty, "core.excludesFile", "");
+			const none = await runFixer(
+				fixture.repoRoot,
+				{ OMP_REPO: FORK_REPO, GIT_CONFIG_GLOBAL: empty, XDG_CONFIG_HOME: path.join(home, "xdg") },
+				["--verify-compose", ...fixture.verify],
+			);
+			expect(none.stderr).toContain(".codegraph/.gitignore: untracked, and not in the commit checked");
+			expect(none.exitCode).toBe(1);
 			const unignored = await verify();
 			expect(unignored.stderr).toContain(".codegraph/.gitignore: untracked, and not in the commit checked");
 			expect(unignored.exitCode).toBe(1);
 		} finally {
 			for (const directory of [home, codegraph]) await fs.rm(directory, { recursive: true, force: true });
 		}
-	}, 30_000);
+	});
 });
 
 describe("--verify-compose passes the fixer's own output whatever the repository's git config", () => {
@@ -3738,6 +3790,9 @@ describe("--verify-compose passes the fixer's own output whatever the repository
 		["core.bigFileThreshold", "1k"],
 		["status.showUntrackedFiles", "no"],
 		["core.ignoreCase", "true"],
+		// Gemini's round-10 case: porcelain `git tag -l` printed several tags a line, so the rerun's backfill lost tags.
+		["column.ui", "always"],
+		["column.tag", "always"],
 	];
 	for (const [key, value] of cases) {
 		it(`with ${key}=${value}`, async () => {
@@ -3765,6 +3820,47 @@ describe("--verify-compose passes the fixer's own output whatever the repository
 			await fs.rm(attributes, { force: true });
 		}
 	});
+});
+
+describe("the backfill and --recover read every tag whatever the repository's column config", () => {
+	/** The changelog `args` write in a fresh `make()` repository, with `config` set there first. */
+	const written = async (make: () => Promise<string>, args: string[], config?: [key: string, value: string]) => {
+		const repoRoot = await make();
+		try {
+			if (config) await fixtureGit(repoRoot)("config", ...config);
+			const run = await runRelease(repoRoot, ...args);
+			expect({ stderr: run.stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+			return await Bun.file(path.join(repoRoot, FOO)).text();
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	};
+	/** v1.0.0 and v1.0.1 release `- Old.` and `- Dropped.`; a later commit moved `- Dropped.` back into [Unreleased]. */
+	const recoverRepo = async () => {
+		const released = fooChangelog().replace("- Old.", "- Old.\n- Dropped.");
+		const repoRoot = await changelogRepo(FOO, released);
+		const git = fixtureGit(repoRoot);
+		await git("tag", "v1.0.1");
+		await Bun.write(path.join(repoRoot, FOO), fooChangelog(["Fixed", ["- Dropped."]]));
+		await git("commit", "-qam", "a member moved a released bullet back");
+		return repoRoot;
+	};
+
+	for (const config of [
+		["column.ui", "always"],
+		["column.tag", "always"],
+	] as [string, string][]) {
+		it(`the backfill places each bullet by every sami tag with ${config.join("=")}`, async () => {
+			const plain = await written(backfillRepo, ["--backfill-sami-sections"]);
+			expect(plain).toContain("## [1.0.0-sami.20260102-010000]");
+			expect(await written(backfillRepo, ["--backfill-sami-sections"], config)).toBe(plain);
+		});
+
+		it(`--recover reads every release tag with ${config.join("=")}`, async () => {
+			const plain = await written(recoverRepo, ["--recover"]);
+			expect(await written(recoverRepo, ["--recover"], config)).toBe(plain);
+		});
+	}
 });
 
 describe("the plain fixer writes the same changelog whatever the repository's diff config", () => {

@@ -1359,6 +1359,15 @@ function groupHasProcess(group: number): boolean {
 }
 
 /**
+ * Forget each group of `groups` that has no process left. An empty group's id can be a new process's soon (the pid
+ * numbers wrap), so a group stays in the set only while it has a process, which keeps its id from being reused.
+ * Called at each git call's end and before each signal a stop sends ({@link stopRerunGroups}).
+ */
+export function pruneEmptyGroups(groups: Set<number>): void {
+	for (const group of groups) if (!groupHasProcess(group)) groups.delete(group);
+}
+
+/**
  * git `args` in `cwd` with `env` as it is, `stdin` its input. While a rerun runs, git starts as the leader of a
  * process group (and session) of its own ({@link rerunGroups}), which every process it starts joins, unless that
  * process leaves on purpose: a signal's handler then stops the call and all it started, also a process started after
@@ -1382,7 +1391,7 @@ async function runGit(args: readonly string[], cwd: string, env: GitEnv, stdin?:
 		child.exited,
 	]);
 	if (rerunStopped) await rerunStopped;
-	if (groups && !groupHasProcess(child.pid)) groups.delete(child.pid);
+	if (groups) pruneEmptyGroups(groups);
 	return { exitCode, stdout: Buffer.from(stdout), stderr };
 }
 
@@ -1451,10 +1460,12 @@ async function resolveSince(repoRoot: string, since: string | undefined): Promis
  */
 async function recoveryTags(repoRoot: string): Promise<string[]> {
 	const baseline = await changelogBaselineCommit(repoRoot);
-	const listArgs = baseline ? ["tag", "--contains", baseline, "--sort=v:refname"] : ["tag", "--sort=v:refname"];
-	return (await git(listArgs, repoRoot))
+	// Plumbing (`for-each-ref`), one tag a line whatever `column.ui` or `column.tag` say; `versionsort.suffix` still
+	// orders `v:refname`.
+	const contains = baseline ? ["--contains", baseline] : [];
+	return (await git(["for-each-ref", ...contains, "--sort=v:refname", "--format=%(refname)", "refs/tags"], repoRoot))
 		.split("\n")
-		.map(tag => tag.trim())
+		.map(ref => ref.trim().replace(/^refs\/tags\//, ""))
 		.filter(tag => tag.length > 0);
 }
 
@@ -1512,9 +1523,10 @@ async function collectHistoricalReleaseRecovery(
 }
 
 export async function changelogPaths(repoRoot: string): Promise<string[]> {
+	// Dot directories too (`dot`): CHANGELOG_PATH_PATTERN, which the paths git lists go through, matches them.
 	const glob = new Glob(CHANGELOG_GLOB);
 	const paths: string[] = [];
-	for await (const changelogPath of glob.scan(repoRoot)) {
+	for await (const changelogPath of glob.scan({ cwd: repoRoot, dot: true })) {
 		const relative = path.isAbsolute(changelogPath) ? path.relative(repoRoot, changelogPath) : changelogPath;
 		// Repo-relative paths feed git pathspecs and GitHub archive URLs, so they
 		// must use `/` even when the glob reports Windows separators.
@@ -2143,8 +2155,8 @@ function firstDifference(expected: string, actual: string): string {
  * ({@link RERUN_TOKEN_PATTERN}), and beside it the marker `<token>/RERUN_MARKER`, `{"pid", "token", "started"}`
  * ({@link isRerunMarker}), which the run writes before it adds the worktree and touches every
  * {@link RERUN_MARKER_REFRESH_MS} while it runs ({@link keepMarkerFresh}). A run owns `<token>` only once its own
- * `mkdir` of it succeeded; then it removes its own worktree and marker, also on SIGINT and SIGTERM. It never removes
- * anything else there ({@link leftRerunNotes} reports each entry).
+ * `mkdir` of it succeeded; then it removes its own worktree and marker, also on each of {@link RERUN_SIGNALS}. It
+ * never removes anything else there ({@link leftRerunNotes} reports each entry).
  */
 const RERUN_ROOT_NAME = "fix-changelogs-verify";
 const RERUN_MARKER = "fix-changelogs-verify.json";
@@ -2194,19 +2206,24 @@ export function keepMarkerFresh(marker: string, everyMs: number, every = everyIn
 /** How long {@link stopRerunGroups} sends each signal while a process of the rerun is left: first the one that came, then SIGKILL. */
 const RERUN_STOP_BOUND_MS = 2_000;
 
+/** The signals a verify takes while its rerun runs ({@link reproductionProblems}): it stops the rerun, then exits 128 plus the signal's number. */
+const RERUN_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
+
 /**
- * Stop every process group the rerun started ({@link rerunGroups}): send `signal` to each group that has a process,
- * again every 20 ms (a process started meanwhile, or one whose handler started another, gets it too), until no
- * group has a process or {@link RERUN_STOP_BOUND_MS} passes; then SIGKILL the same way. The groups are signalled and
- * tested as groups (`kill(-group)`), on Linux and macOS alike: no list of children is read, so none can come back
- * empty. Async, so that bun reaps each git it started meanwhile (a zombie stays in its group). A note when a group
- * still has a process after both bounds, or a process this one may not signal (EPERM): its worktree may still be
- * written.
+ * Stop every process group the rerun started ({@link rerunGroups}): forget the empty ones ({@link pruneEmptyGroups}),
+ * then send `signal` to each group that has a process, again every 20 ms (a process started meanwhile, or one whose
+ * handler started another, gets it too), until no group has a process or {@link RERUN_STOP_BOUND_MS} passes; then
+ * the same with SIGKILL. The groups are signalled and tested as groups (`kill(-group)`), on Linux and macOS alike:
+ * no list of children is read, so none can come back empty. Async, so that bun reaps each git it started meanwhile
+ * (a zombie stays in its group). A note when a group still has a process after both bounds, or a process this one
+ * may not signal (EPERM): its worktree may still be written. A process that left its group on purpose (`setsid` or
+ * `setpgid`, as a daemonising ssh ControlPersist master does) is in none of these groups, and nothing here stops it.
  */
-async function stopRerunGroups(groups: ReadonlySet<number>, signal: NodeJS.Signals): Promise<string | undefined> {
+async function stopRerunGroups(groups: Set<number>, signal: NodeJS.Signals): Promise<string | undefined> {
 	for (const how of [signal, "SIGKILL"] as const) {
 		const deadline = Date.now() + RERUN_STOP_BOUND_MS;
-		for (let live = [...groups].filter(groupHasProcess); live.length > 0; live = live.filter(groupHasProcess)) {
+		pruneEmptyGroups(groups);
+		for (let live = [...groups]; live.length > 0; live = live.filter(groupHasProcess)) {
 			if (Date.now() >= deadline) break;
 			for (const group of live) {
 				try {
@@ -2216,7 +2233,8 @@ async function stopRerunGroups(groups: ReadonlySet<number>, signal: NodeJS.Signa
 			await Bun.sleep(20);
 		}
 	}
-	const left = [...groups].filter(groupHasProcess);
+	pruneEmptyGroups(groups);
+	const left = [...groups];
 	if (left.length === 0) return undefined;
 	return `This verify could not stop every process its rerun started: process group(s) ${left.join(", ")} still have a process after ${signal} and SIGKILL, or one this verify may not signal; its worktree may still be written to.`;
 }
@@ -2301,8 +2319,9 @@ async function leftRerunNotes(
  * under the verifier's root, with a marker ({@link RERUN_ROOT_NAME}), named by a new token (`options.rerunToken`, for
  * a test, names one); the run owns that directory only once its `mkdir` made it, and a directory there already is a
  * refusal that changes nothing in it. From then on, each git call starts in a process group of its own
- * ({@link runGit}); the run removes its worktree and marker when it ends, and when SIGINT or SIGTERM stops it, after
- * it has stopped every one of those groups ({@link stopRerunGroups}); then it exits 128 plus the signal's number.
+ * ({@link runGit}); the run removes its worktree and marker when it ends, and when one of {@link RERUN_SIGNALS}
+ * stops it, after it has stopped every one of those groups ({@link stopRerunGroups}); then it exits 128 plus the
+ * signal's number.
  * Each entry another run, or anyone, left under the root goes in `notes` ({@link leftRerunNotes}), and so does this
  * run's worktree if git would not remove it.
  */
@@ -2372,8 +2391,12 @@ async function reproductionProblems(
 			process.exit(128 + (os.constants.signals[signal] ?? 0));
 		})();
 	};
-	process.on("SIGINT", onSignal);
-	process.on("SIGTERM", onSignal);
+	// Every signal that ends a process by default and that a handler can take: SIGINT (Ctrl-C), SIGTERM, SIGHUP (a
+	// closed terminal, a dropped ssh) and SIGQUIT (Ctrl-\). Each rerun git leads a group of its own, so none of these
+	// reaches it unless this handler passes it on. A SIGKILL, also one sent to the verify's whole job group, ends the
+	// verify at once: no handler runs, the rerun's git calls keep running in their own groups, and the worktree and
+	// marker stay for the next verify to report.
+	for (const signal of RERUN_SIGNALS) process.on(signal, onSignal);
 	try {
 		await fs.writeFile(marker, JSON.stringify({ pid: process.pid, token, started: new Date().toISOString() }), {
 			flag: "wx",
@@ -2436,8 +2459,7 @@ async function reproductionProblems(
 		const note = removeOwnRerun();
 		if (note !== undefined) notes.push(note);
 		rerunGroups = undefined;
-		process.off("SIGINT", onSignal);
-		process.off("SIGTERM", onSignal);
+		for (const signal of RERUN_SIGNALS) process.off(signal, onSignal);
 	}
 }
 
@@ -2598,19 +2620,38 @@ function placementProblems(
 
 /**
  * The ignore file the caller's own git reads beside the repository's rules (its `.gitignore` files and
- * `.git/info/exclude`): `core.excludesFile` as the caller's configuration gives it (user, system, environment or
- * repository), read with that configuration; else git's default place, `$XDG_CONFIG_HOME/git/ignore` (or
- * `~/.config/git/ignore`); `/dev/null` when neither can be named. Only the untracked listing of
+ * `.git/info/exclude`), by git's own rule: `core.excludesFile` as the caller's configuration gives it (user, system,
+ * environment or repository), read with that configuration, where an empty value means no ignore file at all
+ * (`/dev/null`); unset, git's default place, `$XDG_CONFIG_HOME/git/ignore` (or `~/.config/git/ignore`); `/dev/null`
+ * when that cannot be named. A repository's own `core.excludesFile` counts, as it does for the caller's git: it can
+ * hide nothing that `.git/info/exclude`, which is as local and always read, could not. Only the untracked listing of
  * {@link checkoutProblems} reads it: an untracked file outside the package changelogs cannot change what the fixer
  * writes, and every package changelog on disk is compared byte for byte, ignored or not.
  */
 async function callerExcludesFile(repoRoot: string): Promise<string> {
 	const env = callerGitEnv(repoRoot);
 	const configured = await runGit(["config", "--path", "--get", "core.excludesFile"], repoRoot, env);
-	const named = configured.exitCode === 0 ? configured.stdout.toString("utf8").trim() : "";
-	if (named !== "") return path.resolve(repoRoot, named);
+	if (configured.exitCode === 0) {
+		const named = configured.stdout.toString("utf8").replace(/\n$/, "");
+		return named === "" ? "/dev/null" : path.resolve(repoRoot, named);
+	}
 	const configHome = env.XDG_CONFIG_HOME || (env.HOME ? path.join(env.HOME, ".config") : undefined);
 	return configHome ? path.join(configHome, "git", "ignore") : "/dev/null";
+}
+
+/**
+ * Each `packages/<name>/CHANGELOG.md` on disk, whatever it is: in a dot directory too, and a symlink, a broken one
+ * included, or a directory (`lstat`, not a glob, which skips broken symlinks). The checkout check names each that is
+ * not the commit's regular file.
+ */
+async function changelogPathsOnDisk(repoRoot: string): Promise<string[]> {
+	const names = await fs.readdir(path.join(repoRoot, "packages")).catch(() => [] as string[]);
+	const paths: string[] = [];
+	for (const name of names.sort()) {
+		const changelogPath = `packages/${name}/CHANGELOG.md`;
+		if (await fs.lstat(path.join(repoRoot, changelogPath)).catch(() => undefined)) paths.push(changelogPath);
+	}
+	return paths;
 }
 
 /**
@@ -2619,9 +2660,9 @@ async function callerExcludesFile(repoRoot: string): Promise<string> {
  * repository's ignore rules nor the caller's own ignore file ({@link callerExcludesFile}) hide, and an index entry
  * flagged assume-unchanged or skip-worktree (git compares neither with the working tree, so a dirty one would show
  * clean), each read with the caller's environment (its index, also an alternate one) and no optional lock, so that
- * nothing is written. Then each package changelog the fixer can find, on disk ({@link changelogPaths}: ignored files
- * too) or in `commit`, read and compared with `commit` byte for byte: on disk and not in `commit`, in `commit` and not
- * on disk, not a regular file, or other bytes.
+ * nothing is written. Then each package changelog on disk ({@link changelogPathsOnDisk}: ignored files, dot
+ * directories and broken symlinks too) or in `commit`, read and compared with `commit` byte for byte: on disk and not
+ * in `commit`, in `commit` and not on disk, not a regular file, or other bytes.
  */
 async function checkoutProblems(repoRoot: string, commit: string): Promise<string[]> {
 	const env = { ...callerGitEnv(repoRoot), GIT_OPTIONAL_LOCKS: "0" };
@@ -2658,7 +2699,7 @@ async function checkoutProblems(repoRoot: string, commit: string): Promise<strin
 	];
 	const named = new Set([...index, ...working, ...untracked]);
 	const inCommit = new Set(await changelogPathsAt(repoRoot, commit));
-	for (const changelogPath of [...new Set([...(await changelogPaths(repoRoot)), ...inCommit])].sort()) {
+	for (const changelogPath of [...new Set([...(await changelogPathsOnDisk(repoRoot)), ...inCommit])].sort()) {
 		if (named.has(changelogPath)) continue;
 		const file = path.join(repoRoot, changelogPath);
 		const stat = await fs.lstat(file).catch(() => undefined);
@@ -3103,12 +3144,16 @@ interface SamiTag {
 	stamp: string;
 }
 
-/** The clone's sami tags, oldest stamp first (two of one stamp by name): the order the backfill gives out copies in. */
+/**
+ * The clone's sami tags, oldest stamp first (two of one stamp by name): the order the backfill gives out copies in.
+ * Read by plumbing (`for-each-ref`), one tag a line whatever `column.ui` or `column.tag` say (porcelain `git tag -l`
+ * printed several a line under them, and the backfill lost those).
+ */
 async function samiTags(repoRoot: string): Promise<SamiTag[]> {
-	return (await git(["tag", "-l", "v*-sami.*"], repoRoot))
+	return (await git(["for-each-ref", "--format=%(refname)", "refs/tags/v*-sami.*"], repoRoot))
 		.split("\n")
 		.flatMap(line => {
-			const tag = line.trim();
+			const tag = line.trim().replace(/^refs\/tags\//, "");
 			const match = tag.match(SAMI_TAG_PATTERN);
 			if (!match) return [];
 			const [, title = "", year, month, day, time] = match;
@@ -3604,26 +3649,34 @@ function usage(): string {
 		"",
 		"With --verify-compose <merge>, check <commit> (--commit, default HEAD: the compose as it ships,",
 		"read from git's objects) against the release merge before the CHANGELOG step, and exit 1 on any",
-		"difference; a checkout that differs from <commit> is one: an index, a working tree or an untracked",
-		"file, and each package CHANGELOG.md the fixer can find on disk (ignored ones too) or in <commit>,",
-		"read and compared byte for byte, whatever git's index flags (assume-unchanged, skip-worktree) say.",
+		"difference; a checkout that differs from <commit> is one: an index or a working tree that differs,",
+		"an untracked file that no ignore rule hides (the repository's, or the caller's own ignore file:",
+		"core.excludesFile, else $XDG_CONFIG_HOME/git/ignore; an empty core.excludesFile names none), an",
+		"index entry flagged assume-unchanged or skip-worktree on any path, and each package CHANGELOG.md",
+		"on disk (ignored ones, dot directories and broken symlinks too) or in <commit> that is not",
+		"<commit>'s regular file, byte for byte.",
 		"It replays only the release owner's documented steps, as the release owner ran them, with the",
 		"same OMP_REPO and --max-bytes: --plain (the plain run: a collapse alone), --plain --layout-only",
 		"(the layout commit before a compose), --backfill-sami-sections [--tags-remote <remote>] (then",
 		"the backfill's commit and the plain run's collapse), or --release ... (with its collapse); with",
-		"no step, or two, or --released-on, it exits 2. Every git call reads no user, system or",
-		"environment configuration and no replacement objects, and sets each repository setting that",
-		"changes what git shows (a hidden submodule, line endings, modes, case, renames) to git's",
-		"default. A remote name and --released-at are read here, before the rerun. First it reruns the",
+		"no step, or two, or --released-on, it exits 2. Every git call but ls-remote reads no user, system",
+		"or environment configuration and no replacement objects; the diffs and the tag lists are",
+		"plumbing, with every option that changes their output named, so no repository setting changes",
+		"them. A remote name and --released-at are read here, before the rerun. First it reruns the",
 		"step: a temporary worktree at <merge> whose git sees none of the caller's GIT_DIR,",
 		"GIT_INDEX_FILE and the like, the fixer's own code, and each package CHANGELOG.md of <commit>",
 		"must equal its output byte for byte (the backfill's collapse runs at the commit from <merge> to",
 		"<commit> that holds exactly the backfill's output); it prints the first differing lines of each",
 		"file that differs. The worktree is $TMPDIR/fix-changelogs-verify/<token>/worktree, beside a",
-		"marker the run writes and touches every 10 s; the run removes both when it ends or SIGINT or",
-		"SIGTERM stops it (exit 130 or 143). It removes nothing another run left there: it prints each",
-		"one, its marker and the marker's age, and the commands a person runs to remove it",
-		"(git worktree remove --force --force -- <path>, then rm -r -- <its directory>). Then, to catch a",
+		"marker the run writes and touches every 10 s; a <token> directory there already is a refusal",
+		"that changes nothing in it. Each git call of the rerun leads a process group of its own; the",
+		"run removes its worktree and marker when it ends, and on SIGINT, SIGTERM, SIGHUP or SIGQUIT it",
+		"first stops each of those groups (the signal for up to 2 s, then SIGKILL for up to 2 s), then",
+		"exits 130, 143, 129 or 131. A SIGKILL ends it at once: its git calls and worktree stay. It",
+		"removes nothing else under that root: it prints each entry, and only for an entry proven to be a",
+		"verify's rerun of this repository (its token, its marker, its worktree registered here) the",
+		"commands a person runs to remove it, each path quoted (git worktree remove --force --force --",
+		"<path>, then rm -r -- <its directory>). Then, to catch a",
 		"wrong fixer, independent checks: a changed file other than a package CHANGELOG.md; a file whose",
 		"mode changed, or a changelog that is not a 100644 blob (one the merge has as another mode: fix it",
 		"in a commit of its own and take that as the merge); a CR",
