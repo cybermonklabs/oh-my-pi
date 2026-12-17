@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import * as crypto from "node:crypto";
-import { existsSync, rmdirSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync, utimesSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2066,6 +2066,61 @@ export function keepMarkerFresh(marker: string, everyMs: number, every = everyIn
 }
 
 /**
+ * Send `signal` to every process under this one, level by level, then wait, at most 5 s, until none runs, and SIGKILL
+ * any that still does. Linux's /proc gives each process's children (`task/<tid>/children`) and state (`stat`, a
+ * zombie runs no more) without starting a process, which a loaded machine makes slow; elsewhere `pgrep -P` and `ps`
+ * give them. Synchronous, for a signal's handler.
+ */
+function stopDescendants(signal: NodeJS.Signals): void {
+	const proc = existsSync("/proc/self/task");
+	const childrenOf = (pid: number): number[] => {
+		let text = "";
+		if (proc) {
+			try {
+				for (const task of readdirSync(`/proc/${pid}/task`)) {
+					text += ` ${readFileSync(`/proc/${pid}/task/${task}/children`, "utf8")}`;
+				}
+			} catch {}
+		} else {
+			text = Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
+		}
+		return text
+			.split(/\s+/)
+			.map(Number)
+			.filter(child => Number.isInteger(child) && child > 0);
+	};
+	const runs = (pid: number): boolean => {
+		let state = "";
+		if (proc) {
+			try {
+				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] ?? "";
+			} catch {}
+		} else {
+			const ps = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
+			state = ps.stdout.toString().trim();
+		}
+		return state !== "" && !state.startsWith("Z");
+	};
+	const send = (pid: number, how: NodeJS.Signals) => {
+		try {
+			process.kill(pid, how);
+		} catch {}
+	};
+	const found: number[] = [];
+	for (const queue = [process.pid]; queue.length > 0;) {
+		for (const child of childrenOf(queue.shift() ?? 0)) {
+			found.push(child);
+			queue.push(child);
+		}
+	}
+	for (const pid of found) send(pid, signal);
+	const deadline = Date.now() + 5_000;
+	while (found.some(runs) && Date.now() < deadline) Bun.sleepSync(10);
+	for (const pid of found.filter(runs)) send(pid, "SIGKILL");
+}
+
+/**
  * A note for each rerun another verify left in the repository under `root` (`root` resolved, as git lists paths),
  * killed or still running: each registered worktree `root/<token>/worktree`, with its marker's text and age (or "no
  * marker"), its lock and whether it is on disk, and the commands that remove it; and each `root/<token>` directory
@@ -2170,6 +2225,9 @@ async function reproductionProblems(
 		return undefined;
 	};
 	const onSignal = (signal: NodeJS.Signals) => {
+		// A git child (a checkout, an ssh) may still be writing into the worktree: stop every process under this one
+		// first, or git cannot remove a directory that keeps filling.
+		stopDescendants(signal);
 		const note = removeOwnRerun();
 		if (note !== undefined) console.error(note);
 		process.exit(128 + (os.constants.signals[signal] ?? 0));

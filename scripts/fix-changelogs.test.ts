@@ -3214,13 +3214,23 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 			const tmp = await privateTmp();
 			const root = rerunRoot(tmp);
 			const git = fixtureGit(repoRoot);
-			// The rerun's backfill asks the remote for its tags over ssh. This ssh writes its pid to a FIFO, which
-			// the test reads: the read returns once the rerun is inside its worktree, with no clock.
+			// The rerun's backfill asks the remote for its tags over ssh. This ssh writes its pid to a FIFO, which the
+			// test reads, so the read returns once the rerun is inside its worktree, with no clock; then it writes files
+			// into the worktree (its working directory) without end, as a git child of the rerun may be writing there
+			// when the signal comes. The verify must stop it before it removes the worktree.
 			const fifo = path.join(tmp, "ssh-started");
 			const ssh = path.join(tmp, "ssh.sh");
 			await $`mkfifo ${fifo}`;
-			await Bun.write(ssh, `echo $$ > ${shellQuoted(fifo)}\nexec sleep 60\n`);
-			let sleeper = 0;
+			await Bun.write(
+				ssh,
+				`echo $$ > ${shellQuoted(fifo)}\nwhile :; do i=$(((i + 1) % 100)); echo x > "planted-$i"; done\n`,
+			);
+			/** Whether `pid` runs: its /proc entry is there and it is not a zombie. */
+			const running = async (pid: number) => {
+				const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+				return stat !== "" && stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+			};
+			let writer = 0;
 			try {
 				const verify = await backfillCompose(repoRoot);
 				const child = Bun.spawn(
@@ -3242,6 +3252,8 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 							OMP_REPO: FORK_REPO,
 							TMPDIR: tmp,
 							GIT_SSH_COMMAND: `sh ${shellQuoted(ssh)}`,
+							// No `-G` probe of the ssh's variant: git starts this ssh once, for the connection.
+							GIT_SSH_VARIANT: "ssh",
 						},
 						stdout: "pipe",
 						stderr: "pipe",
@@ -3251,22 +3263,19 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 					fs.readFile(fifo, "utf8"),
 					child.exited.then(async code => `exited ${code}: ${await new Response(child.stderr).text()}`),
 				]);
-				sleeper = Number(started.trim());
-				expect({ started, pid: sleeper > 0 }).toEqual({ started, pid: true });
+				writer = Number(started.trim());
+				expect({ started, pid: writer > 0 }).toEqual({ started, pid: true });
 				expect((await git("worktree", "list", "--porcelain")).text()).toContain(`worktree ${root}/`);
 
 				child.kill(signal);
 				const exited = await child.exited;
 
+				expect(await running(writer)).toBe(false);
 				expect((await git("worktree", "list", "--porcelain")).text()).not.toContain(root);
 				expect(await fs.readdir(root)).toEqual([]);
 				expect(exited).toBe(exitCode);
 			} finally {
-				if (sleeper > 0) {
-					try {
-						process.kill(sleeper, "SIGKILL");
-					} catch {}
-				}
+				if (writer > 0 && (await running(writer))) process.kill(writer, "SIGKILL");
 				for (const line of (await git("worktree", "list", "--porcelain")).text().split("\n")) {
 					if (line.startsWith(`worktree ${root}/`)) {
 						await git("worktree", "remove", "--force", "--force", line.slice("worktree ".length)).nothrow();
