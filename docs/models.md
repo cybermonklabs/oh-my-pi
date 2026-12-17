@@ -331,6 +331,11 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 
 ## Validation rules (current)
 
+A blank `baseUrl` (empty or only whitespace) on a provider or a custom model counts as unset, in
+`models.yml` and in a runtime provider registration alike. A custom model with a blank `baseUrl`
+uses its provider's, and a provider-level blank value meets none of the rules below that ask for
+`baseUrl`: they fail with the same message as an omitted one.
+
 ### Full custom provider (`models` is non-empty)
 
 Required:
@@ -381,7 +386,7 @@ its own [setup](./models.md#claude-on-bedrocks-anthropic-messages-api-anthropic)
 
 ### Model value checks
 
-- `id` is required and non-empty; optional `name`, model `baseUrl`, `contextPromotionTarget`, and `compactionModel` must also be non-empty
+- `id` is required and non-empty; optional `name`, `contextPromotionTarget`, and `compactionModel` must also be non-empty, and a blank model `baseUrl` counts as unset
 - custom `models` entries require positive `contextWindow` and `maxTokens` when provided; the current auxiliary positivity check does not cover `modelOverrides`
 - on both custom models and overrides, `maxContextWindow` must be a positive safe integer no smaller than `contextWindow` when both are set
 

@@ -1,6 +1,19 @@
 import { type NarrowContext, type } from "@oh-my-pi/omptype";
+import { configuredBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { MODEL_KINDS, RUNNER_API_KINDS } from "@oh-my-pi/pi-catalog/types";
 import { once } from "@oh-my-pi/pi-utils";
+
+/**
+ * `value` without a blank `baseUrl` (empty or only whitespace: `configuredBaseUrl`). A blank value
+ * means unset at every level: a model takes its provider's base URL, and a provider that must name
+ * one fails that requirement as if the field were omitted. models.yml applies this while it parses,
+ * and a runtime registration applies it to its config and its models.
+ */
+export function withoutBlankBaseUrl<T extends { baseUrl?: string }>(value: T): T {
+	if (value.baseUrl === undefined || configuredBaseUrl(value.baseUrl) !== undefined) return value;
+	const { baseUrl: _blank, ...rest } = value;
+	return rest as T;
+}
 
 function validateMaxContextWindow(
 	value: { maxContextWindow?: number; contextWindow?: number },
@@ -245,33 +258,32 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"contextPromotionTarget?": "string",
 		"compactionModel?": "string",
 		"remoteCompaction?": RemoteCompactionSchema,
-	}).narrow((value, ctx) => {
-		// Enforce id non-empty
-		if (typeof value.id === "string" && value.id.length === 0) {
-			return ctx.mustBe("id a non-empty string");
-		}
-		if (value.name !== undefined && typeof value.name === "string" && value.name.length === 0) {
-			return ctx.mustBe("name a non-empty string");
-		}
-		if (value.baseUrl !== undefined && typeof value.baseUrl === "string" && value.baseUrl.length === 0) {
-			return ctx.mustBe("baseUrl a non-empty string");
-		}
-		if (
-			value.contextPromotionTarget !== undefined &&
-			typeof value.contextPromotionTarget === "string" &&
-			value.contextPromotionTarget.length === 0
-		) {
-			return ctx.mustBe("contextPromotionTarget a non-empty string");
-		}
-		if (
-			value.compactionModel !== undefined &&
-			typeof value.compactionModel === "string" &&
-			value.compactionModel.length === 0
-		) {
-			return ctx.mustBe("compactionModel a non-empty string");
-		}
-		return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
-	});
+	})
+		.narrow((value, ctx) => {
+			// Enforce id non-empty
+			if (typeof value.id === "string" && value.id.length === 0) {
+				return ctx.mustBe("id a non-empty string");
+			}
+			if (value.name !== undefined && typeof value.name === "string" && value.name.length === 0) {
+				return ctx.mustBe("name a non-empty string");
+			}
+			if (
+				value.contextPromotionTarget !== undefined &&
+				typeof value.contextPromotionTarget === "string" &&
+				value.contextPromotionTarget.length === 0
+			) {
+				return ctx.mustBe("contextPromotionTarget a non-empty string");
+			}
+			if (
+				value.compactionModel !== undefined &&
+				typeof value.compactionModel === "string" &&
+				value.compactionModel.length === 0
+			) {
+				return ctx.mustBe("compactionModel a non-empty string");
+			}
+			return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
+		})
+		.pipe(withoutBlankBaseUrl);
 
 	const ModelOverrideSchema = type({
 		"name?": "string",
@@ -409,15 +421,14 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * and `apiKey` must carry the gateway bearer.
 		 */
 		"transport?": '"pi-native"',
-	}).narrow((value, ctx) => {
-		if (value.baseUrl !== undefined && typeof value.baseUrl === "string" && value.baseUrl.length === 0) {
-			return ctx.mustBe("baseUrl a non-empty string");
-		}
-		if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
-			return ctx.mustBe("apiKey a non-empty string");
-		}
-		return true;
-	});
+	})
+		.narrow((value, ctx) => {
+			if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
+				return ctx.mustBe("apiKey a non-empty string");
+			}
+			return true;
+		})
+		.pipe(withoutBlankBaseUrl);
 
 	const ModelsConfigSchema = type({
 		"providers?": { "[string]": ProviderConfigSchema },

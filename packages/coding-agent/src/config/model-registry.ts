@@ -39,7 +39,6 @@ import {
 } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import {
-	configuredBaseUrl,
 	googleAntigravityModelManagerOptions,
 	googleGeminiCliModelManagerOptions,
 	isCredentialScopedModelCacheProvider,
@@ -142,6 +141,7 @@ import {
 	validateProviderConfiguration,
 } from "./models-config";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
+import { withoutBlankBaseUrl } from "./models-config-schema-bundle";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -2123,12 +2123,10 @@ export class ModelRegistry {
 				baseUrlApis.add(providerConfig.api);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
-			// A blank built-in URL is no override: the manager's default endpoint
-			// and every model's bundled request root stay in place.
+			// A built-in URL loses surrounding whitespace before it replaces request
+			// roots. A blank one is already unset (`withoutBlankBaseUrl`).
 			const baseUrl =
-				BUILT_IN_PROVIDER_IDS[providerName] === true
-					? providerConfig.baseUrl?.trim() || undefined
-					: providerConfig.baseUrl;
+				BUILT_IN_PROVIDER_IDS[providerName] === true ? providerConfig.baseUrl?.trim() : providerConfig.baseUrl;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
 			if (
 				baseUrl ||
@@ -3993,7 +3991,9 @@ export class ModelRegistry {
 		return true;
 	}
 
-	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
+	#registerProvider(providerName: string, input: ProviderConfigInput, sourceId: string | undefined): void {
+		// A blank baseUrl means unset, as it does in models.yml.
+		const config = withoutBlankBaseUrl({ ...input, models: input.models?.map(withoutBlankBaseUrl) });
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
 		}
@@ -4208,7 +4208,7 @@ export class ModelRegistry {
 			config.transport !== undefined
 		) {
 			const transportOverride = {
-				baseUrl: BUILT_IN_PROVIDER_IDS[providerName] === true ? configuredBaseUrl(config.baseUrl) : config.baseUrl,
+				baseUrl: config.baseUrl,
 				headers: config.headers,
 				apiKey: config.apiKey,
 				authHeader: config.authHeader,

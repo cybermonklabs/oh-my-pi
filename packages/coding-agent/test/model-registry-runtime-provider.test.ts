@@ -160,6 +160,34 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(afterAnthropicCount).toBe(beforeAnthropicCount);
 	});
 
+	test("a whitespace registered baseUrl with models fails as an omitted one does", () => {
+		const config: ProviderConfigInput = { api: "openai-completions", apiKey: "RUNTIME_KEY", models: [baseModel] };
+		const omitted = 'Provider blank-url-runtime: "baseUrl" is required when defining custom models.';
+		expect(() => registry.registerProvider("blank-url-runtime", config)).toThrow(omitted);
+		expect(() => registry.registerProvider("blank-url-runtime", { ...config, baseUrl: "   " })).toThrow(omitted);
+	});
+
+	test.each(["   ", ""])(
+		"a registered model's blank baseUrl %j takes the provider's, and a set one still wins",
+		blank => {
+			const providerRoot = "https://proxy.example.invalid/v1";
+			const ownRoot = "https://own.example.invalid/v1";
+			registry.registerProvider("blank-url-runtime", {
+				baseUrl: providerRoot,
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [
+					{ ...baseModel, id: "blank-url-model", baseUrl: blank },
+					{ ...baseModel, id: "own-url-model", baseUrl: ownRoot },
+				],
+			});
+			expect([
+				registry.find("blank-url-runtime", "blank-url-model")?.baseUrl,
+				registry.find("blank-url-runtime", "own-url-model")?.baseUrl,
+			]).toEqual([providerRoot, ownRoot]);
+		},
+	);
+
 	test("extension runner models keep their kind across refresh", async () => {
 		registry.registerProvider(
 			"my-gateway",

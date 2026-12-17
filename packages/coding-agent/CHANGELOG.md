@@ -10,6 +10,7 @@
 
 - A configured `reasoning` or `thinking` override can enable reasoning on a listed base model even when the endpoint omits its bundled effort variants. A provider's configured `trustExplicitThinkingOnly` restriction still applies.
 - A blank base URL on any built-in provider, with or without a model manager, no longer replaces its normal request URLs or points discovery at a different cache.
+- An empty or whitespace `baseUrl` in models.yml or a runtime provider registration now means unset: a custom model with one uses its provider's `baseUrl`, and a provider that defines models with one fails the "`baseUrl` is required" check as if the field were omitted. `baseUrl: ""` in models.yml is now unset instead of a schema error that rejected the whole file.
 
 ## [18.18.6] - 2026-11-09
 
