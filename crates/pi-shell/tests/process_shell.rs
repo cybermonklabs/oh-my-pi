@@ -303,7 +303,7 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 		"echo ~root ~root/x ~no-such-user-pi/x\nunset v; me=root\necho ${{v:-~root}} ${{v-~root/x}} \
 		 ${{v:-~$me}} ${{v:-~no-such-user-pi}}\nx=${{v:-~root}}; echo \"$x\"\nf() {{ echo \"$@\"; \
 		 }}; f ${{v:-~root}}\nw={root_home}/x; echo ${{w#~root}}\necho ~root:x ~no-such-user-pi:x \
-		 a:~root\ndeclare -A m=([k]=~root); a=([0]=~root); echo \"${{m[k]}} ${{a[0]}}\"\n"
+		 a:~root\na=([0]=~root); echo \"${{a[0]}}\"\n"
 	);
 	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", &script).go();
 	assert_eq!(
@@ -312,7 +312,7 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 			format!(
 				"{root_home} {root_home}/x ~no-such-user-pi/x\n{root_home} {root_home}/x ~root \
 				 ~no-such-user-pi\n{root_home}\n{root_home}\n/x\n{root_home}:x ~no-such-user-pi:x \
-				 a:~root\n~root {root_home}\n"
+				 a:~root\n{root_home}\n"
 			),
 			Some(0)
 		),
@@ -322,6 +322,22 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 	if let Some(bash) = real_bash() {
 		assert_eq!(ours, Run::script(&bash, "bash", &script).go());
 	}
+	// A keyed value of an associative array is expanded as an assignment's
+	// value, `~` after `:` too: bash 5.3 (arrayfunc.c:865 and :1062 call
+	// expand_assignment_string_to_string, whose expand_string_assignment
+	// sets W_TILDEEXP, subst.c:4375) prints `/root a:/root /root` (5.3.20 on
+	// Linux). bash 5.2 (the Linux runners') keeps `~root` in the `declare`
+	// forms, so this is obash's own expectation, not compared with the
+	// host's bash.
+	let assoc = "declare -A m=([k]=~root) q=([k]=a:~root); declare -A n; n=([k]=~root); echo \
+	             \"${m[k]} ${q[k]} ${n[k]}\"";
+	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", assoc).go();
+	assert_eq!(
+		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
+		(format!("{root_home} a:{root_home} {root_home}\n"), Some(0)),
+		"{}",
+		String::from_utf8_lossy(&ours.stderr)
+	);
 }
 
 /// How the test runs a shell as uid 54321, which has no password database

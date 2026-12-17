@@ -988,14 +988,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	/// Where a `kind` word expands tilde-prefixes (bash expands them after
-	/// `=` and `:` in assignment-like arguments only outside posix mode). A
-	/// keyed value of an associative compound assignment expands none (bash:
-	/// `declare -A m=([k]=~root)` keeps `~root`, where `a=([0]=~root)` does
-	/// not).
+	/// `=` and `:` in assignment-like arguments only outside posix mode).
 	fn tilde_mode(&mut self, kind: WordKind) -> X<Tilde> {
-		if self.assoc_value {
-			return Ok(Tilde::Off);
-		}
 		Ok(match kind {
 			WordKind::Text => Tilde::Off,
 			WordKind::Plain => Tilde::Start,
