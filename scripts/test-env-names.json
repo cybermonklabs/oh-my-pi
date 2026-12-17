@@ -35,23 +35,19 @@
 		"AWS_BEDROCK_FORCE_CACHE",
 		"AWS_BEDROCK_SKIP_AUTH"
 	],
+	"packages/ai/src/providers/anthropic-beta-kill-switch.ts": [
+		"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"
+	],
 	"packages/ai/src/providers/anthropic-headers.ts": [
 		"ANTHROPIC_CUSTOM_HEADERS"
 	],
 	"packages/ai/src/providers/anthropic-http-options.ts": [
-		"CLAUDE_CODE_CLIENT_CERT",
-		"CLAUDE_CODE_CLIENT_KEY",
 		"NODE_EXTRA_CA_CERTS"
-	],
-	"packages/ai/src/providers/anthropic-state.ts": [
-		"ANTHROPIC_BASE_URL",
-		"FOUNDRY_BASE_URL"
 	],
 	"packages/ai/src/providers/anthropic-threads.ts": [
 		"PI_ANTHROPIC_MESSAGE_THREADS"
 	],
 	"packages/ai/src/providers/anthropic.ts": [
-		"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
 		"UMANS_WEBSEARCH_PROVIDER"
 	],
 	"packages/ai/src/providers/aws-credentials.ts": [
@@ -134,10 +130,9 @@
 		"FUGU_BASE_URL",
 		"MOONSHOT_BASE_URL",
 		"OPENAI_API_KEY",
-		"OPENAI_BASE_URL",
 		"SAKANA_BASE_URL"
 	],
-	"packages/ai/src/providers/vision-guard.ts": [
+	"packages/ai/src/providers/openai-tool-strict.ts": [
 		"PI_OPENROUTER_RESPONSES"
 	],
 	"packages/ai/src/providers/xai-base-url.ts": [
@@ -177,9 +172,6 @@
 		"AWS_DEFAULT_REGION",
 		"AWS_REGION"
 	],
-	"packages/ai/src/utils/foundry.ts": [
-		"CLAUDE_CODE_USE_FOUNDRY"
-	],
 	"packages/ai/src/utils/harmony-leak.ts": [
 		"OMP_HARMONY_DEBUG"
 	],
@@ -209,6 +201,14 @@
 	"packages/catalog/src/compat/anthropic.ts": [
 		"PI_ANTHROPIC_API_VERSION"
 	],
+	"packages/catalog/src/compat/vendor-base-url.ts": [
+		"ANTHROPIC_BASE_URL",
+		"CLAUDE_CODE_CLIENT_CERT",
+		"CLAUDE_CODE_CLIENT_KEY",
+		"CLAUDE_CODE_USE_FOUNDRY",
+		"FOUNDRY_BASE_URL",
+		"OPENAI_BASE_URL"
+	],
 	"packages/catalog/src/provider-models/cache-provider-id.ts": [
 		"LITELLM_BASE_URL",
 		"OTARI_BASE_URL"
@@ -216,6 +216,9 @@
 	"packages/catalog/src/provider-models/openai-compat.ts": [
 		"AIAND_BASE_URL",
 		"LM_STUDIO_BASE_URL"
+	],
+	"packages/catalog/src/wire/codex-version.ts": [
+		"PI_AI_CODEX_CLIENT_VERSION"
 	],
 	"packages/catalog/src/wire/coreweave.ts": [
 		"COREWEAVE_PROJECT",
@@ -548,6 +551,7 @@
 		"SEARXNG_TOKEN"
 	],
 	"packages/metaharness/src/runner.ts": [
+		"HARBOR_TELEMETRY",
 		"OMP_BENCH_AGENT_ARGS",
 		"OMP_BENCH_BINARY_ARM64",
 		"OMP_BENCH_BINARY_X64",
