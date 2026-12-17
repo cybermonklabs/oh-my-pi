@@ -2914,6 +2914,52 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 			),
 			three.clone(),
 		),
+		// So does one for a job a wait of the trap's own has reaped already
+		// (its program `{D}`'s): a job that ends after (`{L}`) keeps its run.
+		(
+			"bash",
+			format!(
+				"{}{{B}} & b=$!; {{C}} & {{L}} & {{A}} & wait; echo end",
+				trap(&format!(
+					r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; {{D}}; read -r y <"$F.late"; wait "$b"; }}; echo chld"#
+				))
+			),
+			lines("chld chld end"),
+		),
+		// A `wait` for one of the jobs that ended while the trap ran: bash's
+		// `wait_for` takes one zombie per `waitpid(-1)` until it has that job,
+		// in the kernel's order (Linux the oldest first, so `B` alone, then
+		// `B` and `C`; XNU the newest first, so `C` and `B`, then `C` alone);
+		// the runs of the jobs it reaped are dropped, the others stay owed.
+		// bash 5.3.20 on Linux: `chld chld end`, `chld end`, 3 of 3 runs each.
+		(
+			"bash",
+			format!(
+				"{}{{B}} & b=$!; {{C}} & {{A}} & wait; echo end",
+				trap(&format!(
+					r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; wait "$b"; }}; echo chld"#
+				))
+			),
+			if cfg!(target_os = "macos") {
+				one.clone()
+			} else {
+				lines("chld chld end")
+			},
+		),
+		(
+			"bash",
+			format!(
+				"{}{{B}} & {{C}} & c=$!; {{A}} & wait; echo end",
+				trap(&format!(
+					r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; wait "$c"; }}; echo chld"#
+				))
+			),
+			if cfg!(target_os = "macos") {
+				lines("chld chld end")
+			} else {
+				one.clone()
+			},
+		),
 		// Between commands: kept until the next child is reaped, or for ever.
 		(
 			"bash",

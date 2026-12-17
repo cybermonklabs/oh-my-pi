@@ -4569,13 +4569,18 @@ pub fn owe_chld(
 		} else if !frozen {
 			p.rare_mut().chld_held += 1;
 		} else if waits && read_on.is_none() {
+			// The wait reaps every child that has ended: no job is left
+			// unreaped for a later `wait` to reap ([`trap_waits`]).
 			*chld_deferred = 0;
+			if p.rare.is_some() {
+				p.rare_mut().chld_unreaped.clear();
+			}
 		} else if waits && read_on == child {
 			// Its own child, reaped alone: its run is dropped, the others'
 			// stay owed.
 		} else {
 			*chld_deferred = chld_deferred.saturating_add(1);
-			if let Some(v) = job {
+			if let Some(v) = child.or(job) {
 				p.rare_mut().chld_unreaped.push(v);
 			}
 		}
@@ -4630,21 +4635,51 @@ pub fn trap_waited(p: &mut Vproc) {
 }
 
 /// bash: `p` starts a `wait` for the jobs `targets` (`wait PID`, `wait
-/// %N`). bash's `wait_for` calls `waitchld`, which reaps every child that
-/// has ended, only for a job it thinks running: one still running, or one
-/// that ended while the `CHLD` trap a `wait` started ran, which bash left
-/// unreaped ([`proc::VprocRare::chld_unreaped`]). Such a wait in that trap
-/// drops the runs it deferred ([`trap_waited`]); one for jobs that ended
-/// before the trap reaps nothing, and the runs stay owed.
-pub fn trap_waits(p: &mut Vproc, targets: &[Vpid]) {
-	let reaps = targets.iter().any(|&v| {
-		p.jobs
+/// %N`), one after another. bash's `wait_for` calls `waitchld`, which reaps
+/// a child that has ended, only for a job it thinks running: one still
+/// running, or one that ended while the `CHLD` trap a `wait` started ran,
+/// which bash left unreaped ([`proc::VprocRare::chld_unreaped`]). In that
+/// trap the runs of the children such a wait reaps are dropped. For a job
+/// still running it reaps every child that has ended ([`trap_waited`]);
+/// for one that ended unreaped, one zombie per `waitpid(-1)` until it has
+/// that job, in the kernel's order ([`reap_through`]); for one that ended
+/// before the trap, none, and the runs stay owed.
+pub fn trap_waits(p: &mut Vproc, targets: &[Vpid], platform: crate::bash::Platform) {
+	for &v in targets {
+		if p
+			.jobs
 			.by_vpid(v)
 			.is_some_and(|j| j.state == proc::JobState::Running)
-			|| p.rare().chld_unreaped.contains(&v)
-	});
-	if reaps {
-		trap_waited(p);
+		{
+			trap_waited(p);
+		} else if p.rare().chld_unreaped.contains(&v) {
+			reap_through(p, v, platform);
+		}
+	}
+}
+
+/// bash, in the `CHLD` trap a `wait` started: `wait` for `v`, a child that
+/// ended unreaped, takes one zombie per `waitpid(-1)` until it has `v`.
+/// Linux returns the oldest child first (`copy_process` adds a child at the
+/// tail of the parent's list, `do_wait` walks it from the head), so the
+/// wait takes the children forked before `v`; XNU returns the newest first
+/// (`pinsertchild` adds it at the head of `p_children`, `wait4` walks it
+/// from there), so the children forked after it. Vpids count up as the
+/// shell forks, so they give that order. The runs of the children taken are
+/// dropped; the others stay owed ([`owe_chld`]).
+fn reap_through(p: &mut Vproc, v: Vpid, platform: crate::bash::Platform) {
+	let Some(t) = p.chld_trap() else {
+		return;
+	};
+	let newest_first = platform == crate::bash::Platform::MacOs;
+	let unreaped = &mut p.rare_mut().chld_unreaped;
+	let before = unreaped.len();
+	unreaped.retain(|&u| if newest_first { u < v } else { u > v });
+	let taken = u16::try_from(before - unreaped.len()).unwrap_or(u16::MAX);
+	if let FrameKind::Script { what: ScriptKind::Trap { frozen: true, chld_deferred, .. }, .. } =
+		&mut p.frames[t].kind
+	{
+		*chld_deferred = chld_deferred.saturating_sub(taken);
 	}
 }
 
@@ -5483,6 +5518,34 @@ mod chld_trap_substitution {
 		let closes = "x=$(exec >&-; i=0; while [ $i -lt 100 ]; do i=$((i+1)); done)";
 		assert_eq!(run(Linux, closes), "chld\nend\n");
 		assert_eq!(run(MacOs, closes), "chld\nend\n");
+	}
+
+	/// In that trap, a `wait` for one of the jobs that ended while it ran
+	/// takes the zombies in the kernel's order up to that job (Linux the
+	/// oldest first, XNU the newest first, [`reap_through`]): the runs of
+	/// the others stay owed. `$b` is forked before `$c`. bash 5.3.20 on
+	/// Linux: `chld chld end` for `wait $b`, `chld end` for `wait $c`
+	/// (`process_signals`'
+	/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`).
+	#[test]
+	fn a_wait_for_a_job_left_unreaped_takes_the_zombies_in_the_kernels_order() {
+		use crate::bash::Platform::{Linux, MacOs};
+		let run = |platform, job: &str| {
+			let cfg = crate::bash::EngineConfig { platform, ..crate::bash::EngineConfig::default() };
+			let mut rig = Rig::with_config(FakeHost::default(), skeleton_init(&[]), cfg);
+			let src = format!(
+				"trap 'echo chld; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; [ -n \"$g\" ] || \
+				 {{ g=1; wait ${job}; }}' CHLD; ( : ) & ( i=0; while [ $i -lt 300 ]; do i=$((i+1)); \
+				 done ) & b=$!; ( i=0; while [ $i -lt 300 ]; do i=$((i+1)); done ) & c=$!; wait; echo \
+				 end"
+			);
+			assert_eq!(rig.run(Script::command(src.into_bytes()), Fault::None), 0);
+			String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned()
+		};
+		assert_eq!(run(Linux, "b"), "chld\nchld\nend\n");
+		assert_eq!(run(Linux, "c"), "chld\nend\n");
+		assert_eq!(run(MacOs, "b"), "chld\nend\n");
+		assert_eq!(run(MacOs, "c"), "chld\nchld\nend\n");
 	}
 }
 

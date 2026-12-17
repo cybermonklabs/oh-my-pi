@@ -208,12 +208,15 @@ pub struct VprocRare {
 	/// the next check a caught signal starts once the trap is over (the next
 	/// child reaped), with that signal's own ([`super::release_held_chld`]).
 	pub chld_held:     u32,
-	/// bash: the jobs that ended while the `CHLD` trap a `wait` started ran
-	/// (`frozen`), which bash leaves unreaped (`SIGCHLD` blocked): a `wait`
-	/// in the trap for one of them calls `waitchld`, as for a job still
-	/// running, and so drops the trap's deferred runs ([`super::trap_waits`]);
-	/// one for a job that ended before reaps nothing. Emptied when the trap
-	/// ends.
+	/// bash: the children that ended while the `CHLD` trap a `wait` started
+	/// ran (`frozen`), which bash leaves unreaped (`SIGCHLD` blocked), each
+	/// with a run of the trap deferred: a `wait` in the trap for one of them
+	/// calls `waitchld`, as for a job still running, which takes them in the
+	/// kernel's order up to that one and drops their runs
+	/// ([`super::trap_waits`]); one for a job that ended before reaps
+	/// nothing. A wait of the trap's own that reaps every child that ended
+	/// (its program's, a `wait` for a running job) empties it, and so does
+	/// the trap's end.
 	pub chld_unreaped: Vec<Vpid>,
 }
 
