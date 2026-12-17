@@ -454,8 +454,9 @@ row, for example. Configure a custom provider with `discovery.type: proxy` or
 Each discovered model is sent only under ids its endpoint lists. A model listed under the provider's
 own prefix (`openai/gpt-6.3-astra`) appears under its bare id and is sent under the listed id. An
 effort variant or an alias's target goes out as the endpoint lists it; an effort whose variant the
-endpoint does not list is not offered, an alias whose target it does not list is not offered, and a
-proxy offers an authored seed row only when it lists it.
+endpoint does not list is not offered, and an alias whose target it does not list is not offered.
+A proxy can serve an authored seed such as the Decisions judge by listing its request target
+(`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
 
 If discovery removes all routed efforts, the base model offers no reasoning by default. A
 `modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this

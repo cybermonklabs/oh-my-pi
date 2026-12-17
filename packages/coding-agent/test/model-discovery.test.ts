@@ -1218,6 +1218,27 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test.each(["gpt-6-luna", "openai/gpt-6-luna"])(
+		"offers the Decisions judge for its listed target %s",
+		async target => {
+			const baseUrl = "https://gateway.example/v1";
+			writeRawModelsJson({ openai: { baseUrl, ["api" + "Key"]: "gateway-key" } });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input =>
+					new URL(String(input)).host === "gateway.example"
+						? Response.json({ data: [{ id: target }] })
+						: Response.json({}, { status: 503 }),
+			});
+			await registry.refreshProvider("openai", "online");
+			for (const view of [registry, new ModelRegistry(authStorage, modelsJsonPath)]) {
+				const judge = view
+					.getAvailable("judge")
+					.find(m => m.provider === "openai" && m.id === "gpt-6-luna-decisions");
+				expect(judge).toMatchObject({ baseUrl, requestModelId: target });
+			}
+		},
+	);
+
 	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
 		// lm-studio is not a generated provider, so the redirect filter must skip
 		// it (the isGeneratedProvider gate). Removing the gate filters its roster

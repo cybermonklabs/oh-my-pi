@@ -124,6 +124,25 @@ describe("a redirected endpoint's resolved roster offers a seed only when the en
 		});
 	});
 
+	test.each(["gpt-6-luna", "openai/gpt-6-luna"])("the listed target %s restores the Decisions judge", async target => {
+		await withCacheDb(async cacheDbPath => {
+			const options = {
+				...openaiModelManagerOptions({ baseUrl: PROXY, apiKey: "k", fetch: listingFetch([target]) }),
+				cacheDbPath,
+			};
+			for (const strategy of ["online", "offline"] as const) {
+				const { models } = await resolveProviderModels(options, strategy);
+				const judge = models.find(model => model.id === "gpt-6-luna-decisions");
+				expect(judge).toMatchObject({
+					kind: "judge",
+					api: "openai-decisions",
+					baseUrl: PROXY,
+					requestModelId: target,
+				});
+			}
+		});
+	});
+
 	test("a legacy merged snapshot cannot vouch for a proxy's bundled seed", async () => {
 		await withCacheDb(async cacheDbPath => {
 			const options = { ...commandcode(PROXY, listingFetch([])), cacheDbPath };

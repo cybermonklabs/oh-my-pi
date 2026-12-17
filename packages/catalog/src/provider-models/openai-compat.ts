@@ -1110,30 +1110,34 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 	return {
 		...options,
 		listedOnlyModelIds,
-		fetchDynamicModels: async () => appendUnbundledSeedModels("openai", config?.baseUrl, await fetchDiscovered()),
+		fetchDynamicModels: async () => {
+			const discovered = await fetchDiscovered();
+			if (!discovered) return null;
+			const known = new Set(discovered.map(model => model.id));
+			// At the vendor, bundled seeds already come from the static catalog.
+			// A proxy must instead supply listing evidence, even for a bundled seed:
+			// its local selector need not appear when the actual request target does.
+			if (!listedOnlyModelIds) {
+				for (const model of getBundledModels("openai")) known.add(model.id);
+			}
+			const seeds = seedsServedAt(
+				"openai",
+				config?.baseUrl,
+				seedModels("openai").filter(seed => !known.has(seed.id)),
+				discovered,
+			);
+			if (!seeds.length) return discovered;
+			return [
+				...discovered,
+				...seeds.map(seed => ({
+					...seed,
+					// This is an authored runner, not a same-id row from a chat list.
+					kind: seed.kind ?? runnerApiKind(seed.api),
+					baseUrl: config?.baseUrl ?? seed.baseUrl,
+				})),
+			];
+		},
 	};
-}
-
-/**
- * Append the authored seed rows that neither discovery nor the bundled catalog
- * carries yet: a seed added since the last models.json regeneration (the
- * Decisions judge row) reaches runtime through a successful discovery. Seeds
- * already bundled keep resolving through the bundled slice, and the static
- * catalog (and with it the cache fingerprint) stays the bundled one. An
- * endpoint redirected away from the provider's own serves only the seeds it
- * lists ({@link seedsServedAt}).
- */
-function appendUnbundledSeedModels(
-	providerId: GeneratedProvider,
-	baseUrl: string | undefined,
-	discovered: readonly ModelSpec<Api>[] | null,
-): readonly ModelSpec<Api>[] | null {
-	if (!discovered) return null;
-	const known = new Set(getBundledModels(providerId).map(model => model.id));
-	for (const model of discovered) known.add(model.id);
-	const unbundled = seedModels(providerId).filter(seed => !known.has(seed.id));
-	const seeds = seedsServedAt(providerId, baseUrl, unbundled, discovered);
-	return seeds.length === 0 ? discovered : [...discovered, ...seeds.map(seed => ({ ...seed }))];
 }
 
 /**

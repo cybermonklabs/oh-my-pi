@@ -47,7 +47,7 @@ interface Family {
 	row: string;
 	sibling: string;
 	/** `route`: the row routes thinking efforts to the sibling; `alias`: the row is sent as the sibling. */
-	link: "route" | "alias";
+	link: "route" | "alias" | "seed alias";
 	/** A listing unrelated to the two ids. */
 	unrelated: string;
 	discover(fetch: FetchImpl): Promise<readonly ModelSpec[] | null | undefined>;
@@ -81,7 +81,7 @@ const families: readonly Family[] = [
 		provider: "openai",
 		row: "gpt-6-luna-decisions",
 		sibling: "gpt-6-luna",
-		link: "alias",
+		link: "seed alias",
 		unrelated: "gpt-4o",
 		discover: fetch =>
 			openaiModelManagerOptions({ apiKey: "k", baseUrl: GATEWAY, fetch }).fetchDynamicModels?.() ??
@@ -176,9 +176,9 @@ async function checkCase({ family, rowForm, siblingForm, listing }: Case): Promi
 	const row = rows.find(candidate => candidate.id === family.row);
 	const rowWire = listedAs(family.provider, family.row, rowForm);
 	const siblingWire = listedAs(family.provider, family.sibling, siblingForm);
-	if (family.link === "alias") {
-		// An alias is offered only when it and its target are listed, and it is sent as its target is listed.
-		const expected = rowWire !== undefined && siblingWire !== undefined ? siblingWire : undefined;
+	if (family.link !== "route") {
+		// A discovered alias needs its own listing too; an authored seed needs only its target.
+		const expected = family.link === "seed alias" || rowWire !== undefined ? siblingWire : undefined;
 		expect(row && sentAs(family.provider, row).wire).toBe(expected);
 		return;
 	}
