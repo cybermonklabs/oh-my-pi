@@ -443,6 +443,7 @@ describe("ModelRegistry runtime provider registration", () => {
 			await resolveProviderModels(
 				{
 					providerId: provider as Parameters<typeof resolveProviderModels>[0]["providerId"],
+					cacheProviderId: `${provider}:runtime-v2:${Bun.hash(source).toString(36)}`,
 					staticModels: [],
 					cacheDbPath: path.join(tempDir, "models.db"),
 					cacheTtlMs: 24 * 60 * 60 * 1000,
@@ -498,6 +499,37 @@ describe("ModelRegistry runtime provider registration", () => {
 			}
 		},
 	);
+
+	test("an extension's rows under a built-in provider stay out of that provider's own cache", async () => {
+		// The startup read offers the rows of the provider's own namespace, and an extension
+		// registers after it. A row of the extension's in that namespace would read as another
+		// endpoint's listing there, so the extension's discovery caches under its own id.
+		const source = "ext://openai-extension";
+		const gatewayRoot = "https://ext-gateway.example/v1";
+		const cacheDbPath = path.join(tempDir, "models.db");
+		registry.registerProvider(
+			"openai",
+			{
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				fetchDynamicModels: async () => [{ ...baseModel, id: "ext-gateway-model", baseUrl: gatewayRoot }],
+			},
+			source,
+		);
+		try {
+			await registry.refreshRuntimeProviders("online");
+			const extensionCache = `openai:runtime-v2:${Bun.hash(source).toString(36)}`;
+			const rows = (cacheId: string) =>
+				(readModelCache(cacheId, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.models ?? []).map(model => model.id);
+			expect({
+				offered: registry.find("openai", "ext-gateway-model")?.baseUrl,
+				own: rows("openai").includes("ext-gateway-model"),
+				extension: rows(extensionCache),
+			}).toEqual({ offered: gatewayRoot, own: false, extension: ["ext-gateway-model"] });
+		} finally {
+			registry.clearSourceRegistrations(source);
+		}
+	});
 
 	test("extension runner models keep their kind across refresh", async () => {
 		registry.registerProvider(

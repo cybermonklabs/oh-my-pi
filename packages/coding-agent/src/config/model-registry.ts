@@ -1714,11 +1714,9 @@ export class ModelRegistry {
 				continue;
 			}
 			// The bare id is the provider's own endpoints' namespace: a row cached there with another
-			// root is an older release's gateway listing. An extension's manager writes its own rows there.
+			// root is an older release's gateway listing.
 			const foreignRoots =
-				cacheProviderId === providerId && !this.#runtimeModelManagers.has(providerId)
-					? foreignVendorCacheModelIds(providerId, cache.models)
-					: undefined;
+				cacheProviderId === providerId ? foreignVendorCacheModelIds(providerId, cache.models) : undefined;
 			if (foreignRoots) {
 				logger.warn("cached models dropped: their base URL is another endpoint's", {
 					provider: providerId,
@@ -4184,10 +4182,13 @@ export class ModelRegistry {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
+				// An extension's rows are its own, not the provider's: they never go in the namespace
+				// the provider's own endpoints use, whose rows the startup read offers. An extension
+				// registers after that read, so a row of its own there would read as another
+				// endpoint's. The source keeps two extensions registering one provider apart.
+				cacheProviderId: `${providerName}:runtime-v2:${Bun.hash(sourceId ?? "").toString(36)}`,
 				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
-				// The rows' roots are the extension's, even under a built-in provider's bare id.
-				trustsCachedRoots: true,
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);
 					const resolvedKey = isAuthenticated(apiKey) ? apiKey : undefined;

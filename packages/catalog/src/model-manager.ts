@@ -56,12 +56,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * never share cached rows. The provider's own endpoint keeps the bare provider id.
 	 */
 	cacheBaseUrl?: string;
-	/**
-	 * Cached rows keep the root they were cached with, also in a provider's bare namespace. Set by
-	 * a manager whose own fetcher chose those roots (an extension's); without it, a bare-namespace
-	 * row from another endpoint is not offered (`foreignVendorCacheModelIds`).
-	 */
-	trustsCachedRoots?: boolean;
 	/** Maximum cache age in milliseconds before considered stale. Default: 2h (`DEFAULT_CACHE_TTL_MS`). */
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
@@ -578,15 +572,15 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 
 /**
  * The cached rows a provider's bare namespace holds from another endpoint
- * (`foreignVendorCacheModelIds`), unless the manager trusts its cached roots. Each read that drops
- * rows says so once: the snapshot's own rewrite then removes them, leaving no other trace.
+ * (`foreignVendorCacheModelIds`). Each read that drops rows says so once: the snapshot's own
+ * rewrite then removes them, leaving no other trace.
  */
 function foreignCacheRoots(
-	options: Pick<ModelManagerOptions, "providerId" | "trustsCachedRoots">,
+	options: Pick<ModelManagerOptions, "providerId">,
 	cacheProviderId: string,
 	models: readonly Pick<Model<Api>, "id" | "baseUrl">[],
 ): ReadonlySet<string> | undefined {
-	if (options.trustsCachedRoots || cacheProviderId !== options.providerId) return undefined;
+	if (cacheProviderId !== options.providerId) return undefined;
 	const foreign = foreignVendorCacheModelIds(options.providerId, models);
 	if (foreign) {
 		logger.warn("cached models dropped: their base URL is another endpoint's", {
