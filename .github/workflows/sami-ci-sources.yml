@@ -1,0 +1,103 @@
+# The release ci-sources: the fork's own copy of each file the fork's CI downloads by a pinned
+# sha256 (.github/sami/ci-sources.sh). .github/sami/fetch-verified.sh tries that copy before the
+# upstream URLs, so a pin whose upstream hosts are all down still downloads: run 50081658008's
+# Rust row failed without running a test when ftpmirror.gnu.org and ftp.gnu.org timed out.
+#
+# upload: each sha256 a fetch-verified.sh call under .github pins (ci-sources.sh list, which fails
+# on any line naming fetch-verified.sh that it cannot read). A copy whose GitHub digest is its name
+# stays; one that can still be in flight is left alone; an older one with another digest, or none,
+# is replaced once the new bytes are fetched and checked; a missing one is downloaded from its
+# call's URLs, checked against the sha256, and uploaded as the asset named by it. Every use checks
+# the sha256 again, so a wrong copy fails closed and the next URL is tried.
+# check: each pinned sha256 downloaded from the release alone, on a clean runner of each operating
+# system a fetch-verified.sh call runs on, and checked. It runs when upload changed the release
+# (or left a copy that may be in flight), when the push changed fetch-verified.sh or
+# ci-sources.sh themselves, and on dispatch; any other push whose upload found every copy in
+# place takes no runner for it (the macOS runners are the gate's too).
+#
+# It runs on each branch push that changes a pin or how the pins are read, so a new pin gets its
+# copy when the branch that adds it is pushed, and on dispatch; a tag push runs nothing. No tree
+# code runs here: the steps run only the scripts of .github/sami and downloads they check.
+name: sami ci-sources
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - .github/**
+      - "!.github/sami/tests/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    name: upload missing copies
+    runs-on: ubuntu-24.04
+    # At most 21 minutes when every source of every pin is down (each pin 90 s for the fork's copy
+    # and 60 s for each URL: 6 pins, 12 URLs), and a few seconds when every copy is there.
+    timeout-minutes: 30
+    # One upload at a time for each ref; uploads of two refs may run together, and ci-sources.sh
+    # accepts the other run's copy when its digest is right, and leaves alone an asset another run
+    # may still be uploading. A group per ref keeps one push from replacing another ref's waiting
+    # upload, which GitHub does within one group.
+    concurrency:
+      group: sami-ci-sources-${{ github.ref }}
+      cancel-in-progress: false
+    # contents: write makes the release, uploads its assets and deletes a broken one.
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.upload.outputs.changed }}
+      tools: ${{ steps.tools.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      # The check runs fetch-verified.sh and ci-sources.sh on clean runners, so a push that changes
+      # either needs it even when the release stays as it was. Anything not known (a new branch, a
+      # read that fails) counts as changed.
+      - name: Did this push change the downloader or the uploader script?
+        id: tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          changed=true
+          if [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            if files="$(gh api "repos/$GH_REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename')"; then
+              grep -qxE '\.github/sami/(fetch-verified|ci-sources)\.sh' <<<"$files" || changed=false
+            fi
+          fi
+          echo "the downloader or the uploader script changed (or it is not known): $changed"
+          echo "changed=$changed" >>"$GITHUB_OUTPUT"
+      - name: Upload each pinned file the release lacks
+        id: upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/sami/ci-sources.sh upload
+
+  check:
+    name: check the copies (${{ matrix.os }})
+    needs: upload
+    if: github.event_name == 'workflow_dispatch' || needs.upload.outputs.changed == 'true' || needs.upload.outputs.tools == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    # At most 9 minutes (6 pins at the fork copy's 90 s budget each).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Download each pinned file from the release alone, and check it
+        run: bash .github/sami/ci-sources.sh check

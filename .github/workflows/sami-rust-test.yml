@@ -382,14 +382,20 @@ jobs:
       # pinned here (ftp.gnu.org and its mirror network gave the same bytes,
       # signed by its maintainer's key 7C0135FB088AAF6C66C650B9BB5869F064EA74AB),
       # into ~/bash-ref, and the tests get it as PI_TEST_REAL_BASH; the
-      # runner's own bash, which runs every step, stays as it is.
+      # runner's own bash, which runs every step, stays as it is. The tarball
+      # comes from the fork's own copy first (fetch-verified.sh), then from
+      # gnu.org, then from two mirrors of the GNU network: ftpmirror.gnu.org
+      # and ftp.gnu.org both timed out in run 50081658008, and this job failed
+      # before its first test.
       - name: Build bash 5.2.21
         shell: bash
         run: |
           bash .github/sami/fetch-verified.sh "bash 5.2.21" "$RUNNER_TEMP/bash-5.2.21.tar.gz" \
             c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8 \
             https://ftpmirror.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
-            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz
+            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirrors.ocf.berkeley.edu/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirror.csclub.uwaterloo.ca/gnu/bash/bash-5.2.21.tar.gz
           mkdir -p "$RUNNER_TEMP/bash-build"
           tar -xzf "$RUNNER_TEMP/bash-5.2.21.tar.gz" -C "$RUNNER_TEMP/bash-build"
           cd "$RUNNER_TEMP/bash-build/bash-5.2.21" || exit 1
@@ -768,7 +774,9 @@ jobs:
           bash .github/sami/fetch-verified.sh "bash 5.2.21" "$RUNNER_TEMP/bash-5.2.21.tar.gz" \
             c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8 \
             https://ftpmirror.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
-            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz
+            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirrors.ocf.berkeley.edu/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirror.csclub.uwaterloo.ca/gnu/bash/bash-5.2.21.tar.gz
           mkdir -p "$RUNNER_TEMP/bash-build"
           tar -xzf "$RUNNER_TEMP/bash-5.2.21.tar.gz" -C "$RUNNER_TEMP/bash-build"
           cd "$RUNNER_TEMP/bash-build/bash-5.2.21" || exit 1

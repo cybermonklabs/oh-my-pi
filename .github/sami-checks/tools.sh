@@ -7,35 +7,26 @@
 #     pi-builtins' conformance and daemon tests compare with it byte for byte;
 #   - jj 0.46.0, the jj-lib version Cargo.lock pins (/opt/sc-ref/bin/jj): pi-vcs's jj tests.
 # The pins are rust_test's (sami-rust-test.yml) and the gate kit's refenv.sh. No tree code runs here.
+# Each tarball comes from the fork's own copy first, then its upstream URLs (.github/sami/fetch-verified.sh).
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
 st=$SC/stage
 mkdir -p "$st/opt/sc-ref/bin" "$SC/up" "$SC/src"
 
-fetch() { # <name> <file> <sha256> <url>...: the first url whose bytes have the sha256
-	local name=$1 out=$2 sum=$3 u
-	shift 3
-	for u in "$@"; do
-		if curl -fsSL --retry 3 --retry-delay 5 -o "$out" "$u" && echo "$sum  $out" | sha256sum -c - > /dev/null 2>&1; then
-			echo "TOOL $name: sha256 ok from $u"
-			return 0
-		fi
-	done
-	echo "::error title=Reference tools::$name: no source gave sha256 $sum"
-	return 1
-}
-
+# shellcheck disable=SC2024 # the apt log is the runner's own file
 sudo apt-get -q -o Acquire::Retries=5 update > "$SC/apt.log"
+# shellcheck disable=SC2024 # the apt log is the runner's own file
 sudo apt-get -q -o Acquire::Retries=5 install -y --no-install-recommends \
 	libncurses-dev libxxhash-dev liblz4-dev libzstd-dev libacl1-dev libidn2-dev >> "$SC/apt.log"
 
-fetch "zsh 5.9" "$SC/src/zsh.tar.xz" 9b8d1ecedd5b5e81fbf1918e876752a7dd948e05c1a0dba10ab863842d45acd5 \
+bash "$here/../sami/fetch-verified.sh" "zsh 5.9" "$SC/src/zsh.tar.xz" 9b8d1ecedd5b5e81fbf1918e876752a7dd948e05c1a0dba10ab863842d45acd5 \
 	https://downloads.sourceforge.net/project/zsh/zsh/5.9/zsh-5.9.tar.xz \
 	https://deb.debian.org/debian/pool/main/z/zsh/zsh_5.9.orig.tar.xz \
 	https://www.zsh.org/pub/old/zsh-5.9.tar.xz
-fetch "rsync 3.5.1" "$SC/src/rsync.tar.gz" c55f9c9dc10fb8bec397b399a0fdded53cc9a2d8e30891bb0d63724d25c37bef \
+bash "$here/../sami/fetch-verified.sh" "rsync 3.5.1" "$SC/src/rsync.tar.gz" c55f9c9dc10fb8bec397b399a0fdded53cc9a2d8e30891bb0d63724d25c37bef \
 	https://www.mirrorservice.org/sites/rsync.samba.org/src/rsync-3.5.1.tar.gz \
 	https://download.samba.org/pub/rsync/src/rsync-3.5.1.tar.gz
-fetch "jj 0.46.0" "$SC/src/jj.tar.gz" fce0271158e665ceb82dc66c5eb95b1728649094e9133074f3b5baece345fc08 \
+bash "$here/../sami/fetch-verified.sh" "jj 0.46.0" "$SC/src/jj.tar.gz" fce0271158e665ceb82dc66c5eb95b1728649094e9133074f3b5baece345fc08 \
 	https://github.com/jj-vcs/jj/releases/download/v0.46.0/jj-v0.46.0-x86_64-unknown-linux-musl.tar.gz
 
 (
