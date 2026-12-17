@@ -51,6 +51,14 @@ need() { # <variable>...: each one must be set and not empty
 	done
 }
 
+sha256_of() { # <file>: its sha256, by sha256sum or, where there is none, shasum
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum -- "$1"
+	else
+		shasum -a 256 -- "$1"
+	fi | cut -d ' ' -f 1
+}
+
 find_run() {
 	need GITHUB_REPOSITORY GITHUB_SHA CANDIDATE_BRANCH GITHUB_OUTPUT
 	local runs id url
@@ -152,7 +160,8 @@ verify() {
 			errors+=("the candidate run has no mise-$t artifact")
 			continue
 		fi
-		listing="$(cd "$d" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
+		# Every path under the artifact, relative to it (BSD's find has no -printf).
+		listing="$(cd "$d" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)"
 		mapfile -t entries <<<"$listing"
 		if [ "${#entries[@]}" = 2 ] && [[ "${entries[0]}" == omp-*-"$t".tar.gz && "${entries[0]}" != */* ]] &&
 			[ "${entries[1]}" = "${entries[0]}.sha256" ] &&
@@ -182,7 +191,8 @@ verify() {
 		base="${archive##*/}"
 		want=""
 		if attested "$sidecar"; then
-			if [ "$(wc -l <"$sidecar")" = 1 ] && [[ "$(cat -- "$sidecar")" =~ ^([0-9a-f]{64})\ \ (.+)$ ]] && [ "${BASH_REMATCH[2]}" = "$base" ]; then
+			# $((...)) drops the spaces BSD's wc pads its count with.
+			if [ "$(($(wc -l <"$sidecar")))" = 1 ] && [[ "$(cat -- "$sidecar")" =~ ^([0-9a-f]{64})\ \ (.+)$ ]] && [ "${BASH_REMATCH[2]}" = "$base" ]; then
 				want="${BASH_REMATCH[1]}"
 			else
 				errors+=("$base.sha256 is not exactly one line '<sha256>  $base'")
@@ -190,7 +200,7 @@ verify() {
 		else
 			errors+=("$base.sha256: $why")
 		fi
-		got="$(sha256sum -- "$archive" | cut -d ' ' -f 1)"
+		got="$(sha256_of "$archive")"
 		if [ -n "$want" ] && [ "$got" != "$want" ]; then
 			errors+=("$base: sha256 $got; the candidate run attested $want")
 		fi
@@ -215,7 +225,8 @@ verify() {
 	elif ! prev="$(previous_line)"; then
 		errors+=("UNKNOWN: the checkout has no v*-sami.* tag, so the release the candidate must carry is not known")
 	else
-		noted="$(sed -n 1p -- "$notes")"
+		# From stdin: BSD's sed would read a -- after its script as a file.
+		noted="$(sed -n 1p <"$notes")"
 		[ "$noted" = "$prev" ] ||
 			errors+=("the candidate's carry check compared it with the release in [$noted], and the newest release is now [$prev]: push the candidate to $CANDIDATE_BRANCH again, so that carry compares it with that release")
 	fi
@@ -226,7 +237,7 @@ verify() {
 	mkdir -- "$pub"
 	for i in "${!archives[@]}"; do
 		cp -- "${archives[$i]}" "$pub/"
-		got="$(sha256sum -- "$pub/${archives[$i]##*/}" | cut -d ' ' -f 1)"
+		got="$(sha256_of "$pub/${archives[$i]##*/}")"
 		[ "$got" = "${sums[$i]}" ] || fail "the copy of ${archives[$i]##*/} has sha256 $got, not ${sums[$i]}"
 	done
 	# sami-release pastes its body into a double-quoted shell echo, so the

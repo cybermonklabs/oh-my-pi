@@ -15,7 +15,16 @@
 #     (cases E*); rust-test-listings-drift.sh (cases D*).
 #   - rust-test-tmpdir.sh, and libtest-bound.py (its own selftest) under it.
 #   - release-candidate.sh, publish's checks, by release-candidate-harness.sh
-#     with a stub in place of gh (cases RC-*).
+#     with a stub in place of gh (cases RC-*, a group that must run on both
+#     runners, whose cases are the ones the harness starts and must be the
+#     ones rc_names lists), and those cases on BSD's find, wc and sed, with no
+#     case started, a case that skips, a case removed or replaced, a case that
+#     takes the summary's name or prints no verdict, a harness that exits
+#     non-zero, a regex that names no `RC-` or selects no RC-* case, a case or
+#     summary that fails outside what the regex shows, a second or padded
+#     summary, a line or case after it, a count that overflows bash's
+#     arithmetic, each form of rust-test.sh's skip_words line, shasum alone, and
+#     no sha256 tool, sed, bash or dirname (cases RS*).
 #   - sami-build.yml and .github/actions/bun-install: only release_binary
 #     may use the GitHub Actions cache, only release_cache_prune may hold
 #     actions: write and only attest id-token: write, and neither runs
@@ -39,11 +48,26 @@
 # and mawk).
 # RUST_TEST_TMPDIR_SH runs them against another copy of rust-test-tmpdir.sh,
 # under which a doctest target's runner runs (doc_run).
+# HARNESS_SH runs the RS* cases against another copy of this harness, and
+# RC_HARNESS_SH runs the RC-* cases against another copy of
+# release-candidate-harness.sh.
 # Usage: run.sh [<case name regex>]
+# No case is skipped: a case runs, or its group fails by name. A group that
+# must run (must_run) fails the run when a run that selects it ran none or
+# fewer than all of its selected cases. The regex is the one deliberate
+# selection: it leaves out each case whose name it does not match.
 # The log and event-log writers below run inside the bazelisk stub, which
 # sets logs, W and bep, and the stub bodies are single-quoted on purpose.
 # shellcheck disable=SC2016,SC2154
 set -u
+# bash (each case's scripts run under it) and dirname (just below) are the
+# tools run.sh needs before any case: a runner that lacks one is named here.
+lacks=""
+for x in bash dirname; do command -v "$x" >/dev/null 2>&1 || lacks="${lacks:+$lacks, }$x"; done
+if [ -n "$lacks" ]; then
+	echo "FAIL rust_test job scripts: this runner lacks $lacks, which run.sh needs before any case"
+	exit 1
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 fixtures="$here/fixtures"
@@ -61,7 +85,11 @@ scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 pass=0
 fail=0
-skip=0
+# The cases run in each group (a case's name up to its first digit or -), the
+# cases each group that must run selected, the groups that must run that this
+# run selected, and the groups that must run.
+declare -A ran_in=() selected_in=() requested_in=() must_failed=()
+must_run="RC"
 
 # findings_out <file>: what a script wrote to its findings file (SAMI_FINDINGS,
 # .github/sami/findings.sh), for a case's message check: one `findings: ` line
@@ -745,7 +773,8 @@ EOF
 
 # verdict <name> <want> <rc> <message regex> <output>
 verdict() {
-	local name="$1" want="$2" rc="$3" msg="$4" out="$5" ok=1
+	local name="$1" want="$2" rc="$3" msg="$4" out="$5" ok=1 g="${1%%[0-9-]*}"
+	ran_in[${g:-?}]=$((${ran_in[${g:-?}]:-0} + 1))
 	if [ "$want" = 0 ] && [ "$rc" != 0 ]; then ok=0; fi
 	if [ "$want" != 0 ] && [ "$rc" = 0 ]; then ok=0; fi
 	if [ -n "$msg" ] && ! printf '%s\n' "$out" | grep -Eq -- "$msg"; then ok=0; fi
@@ -758,6 +787,21 @@ verdict() {
 		printf 'FAIL %-44s exit=%s (want %s, msg /%s/%s)\n' "$name" "$rc" "$want" "$msg" "${NOT_MSG:+, not /$NOT_MSG/}"
 		printf '%s\n' "$out" | grep -E '::error|::notice|stub:|Known|printed' | sed 's/^/    | /'
 	fi
+}
+
+# group_requested <group>: this run selects the group: it has no case regex,
+# the regex matches the group's prefix (`run.sh '^RC-'`), or the group's own
+# section found that the regex selects it (requested_in).
+group_requested() { [ -z "$only" ] || [[ "$1-" =~ $only ]] || [ -n "${requested_in[$1]:-}" ]; }
+# must_run_fail <group> <cases> <reason>: a group that must run did not run;
+# its cases (at least one) count as failed, and the line names the group, its
+# case count when it has one, and why.
+must_run_fail() {
+	local n="$2" count=""
+	if [ "$n" -gt 0 ]; then count=", $n cases"; else n=1; fi
+	fail=$((fail + n))
+	must_failed[$1]=1
+	printf 'FAIL %s-* (a group that must run%s): %s\n' "$1" "$count" "$3"
 }
 
 B=//crates/pi-builtins:pi-builtins_test
@@ -1542,55 +1586,517 @@ if [ -z "$only" ] || [[ L1-libtest-bound-selftest =~ $only ]]; then
 fi
 
 # --- release-candidate.sh ------------------------------------------------------
-# release-candidate-harness.sh checks publish's find and verify against a stub
-# gh. Each case it declares (case_, fcase, or a check that prints PASS or FAIL
-# itself) on a line that is not a comment is a case here, named RC-<its
-# name>, and fails unless the harness reports it exactly once, as PASS, and
-# reaches its summary line. RC-harness-summary fails unless that line counts
-# at least one passed and 0 failed, so a case this list misses cannot fail
-# unseen. verify needs GNU find (-printf) and sha256sum; a runner that lacks
-# either (macOS's find has no -printf) skips the cases, counts them, and
-# names what it lacks.
-rc_harness="$here/release-candidate-harness.sh"
-rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase) //; s/^echo "PASS //; s/"$//' | sort -u)
-harness-summary"
-rc_want=()
-for n in $rc_names; do
+# release-candidate-harness.sh (RC_HARNESS_SH: another copy) checks publish's
+# find and verify against a stub gh. Each case it starts prints `CASE <name>`,
+# then exactly one `PASS <name>` or `FAIL <name>` line; its summary line
+# follows the last case. Each case is a case here, named RC-<name>, that
+# passes on its one PASS. RC-harness-summary is no case of the harness, and no
+# case may take its name: it passes when the harness reaches its summary line
+# with at least one passed and 0 failed.
+# RC-* is a group that must run, on Linux and on macOS (release-candidate.sh
+# and its harness use only what GNU's userland and BSD's both have: RS1), and
+# no RC-* case may skip. A run selects the group when it has no regex, when
+# its regex matches the name of a case rc_names lists or RC-harness-summary,
+# or when it matches or names `RC-`; only such a run launches the harness.
+# Its whole output is then checked before the regex picks which case lines
+# are shown: the regex is matched against rc_names and the names the harness
+# started. Such a run fails the group by name when this runner lacks a tool
+# the harness needs (checked before the harness runs), when the harness ends
+# before its summary line, prints anything after it (it is the last line), or
+# exits other than 0, when the cases it started are not the ones rc_names
+# lists (each missing and each extra case named), when a started case ends
+# with no PASS or FAIL line or with two, when a verdict comes outside its
+# case, when a line of the harness's output holds one of the
+# fork's skip words, and, whatever the regex shows, when any case fails or the
+# summary line is red.
+# The cases the harness must start, each once (a set: their order is free). A
+# change that adds, removes or renames a case changes this list.
+rc_names=(
+	V0-good V0-output-tag V0-cert-identity V1-extra-file V2-extra-artifact
+	V3-swapped-archive V4-archive-attested-by-another-run
+	V4b-notes-attested-by-another-run V5-sidecar-refused V6-stale-notes
+	V7-tags-differ V8-symlinked-archive V9-notes-shell-chars-stripped
+	V9-notes-output-clean V10-sidecar-two-lines V11-missing-target
+	V12-bad-tag-shape V13-run-id-prefix-is-not-the-run
+	V14-run-url-planted-elsewhere-in-json V15-dispatch-triggered-attestation
+	V16-run-url-of-another-repository V17-signer-workflow-at-another-ref
+	V18-empty-answer V19-two-json-documents V20-fields-split-run-alone
+	V20b-fields-split-trigger-alone V20c-fields-split-signer-alone
+	V21-answer-jq-cannot-read F0-one-green F1-two-green-takes-max
+	F2-page-short F3-wrong-branch F4-dispatch F5-red F6-other-sha
+)
+rc_harness="${RC_HARNESS_SH:-$here/release-candidate-harness.sh}"
+# The summary line, the last line of the harness's output. Its counts are
+# read as decimal text, never through arithmetic (which wraps a huge count to
+# 0): a count is zero when it is all zeros, and a padded count (BSD wc's)
+# reads the same as an unpadded one.
+rc_end='^release-candidate\.sh harness: +([0-9]+) passed, +([0-9]+) failed$'
+# The fork's skip words: rust-test.sh's own skip_words line, from this tree
+# (RC_SKIP_WORDS_SH: another copy; not RUST_TEST_SH's), read by bash alone
+# (RS6 runs with no sed). The file must assign skip_words on exactly one line,
+# as one single-quoted list, which may be indented and followed by a comment
+# (RS17-RS17i). A line assigns it when skip_words, as a whole word anywhere on
+# the line, is followed by = or += (`readonly skip_words+=...`,
+# `x=1; skip_words+=...`). Here a word anywhere in a line counts; rust-test.sh
+# keeps its own line rules.
+rc_words_file="${RC_SKIP_WORDS_SH:-$repo/.github/sami/rust-test.sh}"
+rc_words_assign='(^|[^A-Za-z0-9_])skip_words\+?='
+rc_words_re="^[[:space:]]*skip_words='([^']+)'[[:space:]]*(#.*)?\$"
+rc_skip_words="" rc_words_why="" rc_words_n=0 rc_words_line=""
+if [ ! -f "$rc_words_file" ]; then
+	rc_words_why="there is no $rc_words_file to read the fork's skip words from"
+else
+	while IFS= read -r line || [ -n "$line" ]; do
+		if [[ "$line" =~ $rc_words_assign ]]; then
+			rc_words_n=$((rc_words_n + 1))
+			rc_words_line="$line"
+		fi
+	done <"$rc_words_file"
+	if [ "$rc_words_n" = 0 ]; then
+		rc_words_why="$rc_words_file has no line that assigns skip_words"
+	elif [ "$rc_words_n" != 1 ]; then
+		rc_words_why="$rc_words_file has $rc_words_n lines that assign skip_words, not 1"
+	elif [[ "$rc_words_line" =~ $rc_words_re ]]; then
+		rc_skip_words="${BASH_REMATCH[1]}"
+	else
+		rc_words_why="$rc_words_file assigns skip_words other than as one single-quoted list: [$rc_words_line]"
+	fi
+fi
+# rc_how: open (no verdict yet), PASS, FAIL or twice (more than one verdict);
+# rc_got: a case's lines; rc_skip: its lines that hold a skip word; rc_shown:
+# the names whose verdict this run shows. rc_summary is the first summary
+# line, rc_green whether it counts at least one passed and 0 failed.
+declare -A rc_listed=() rc_how=() rc_got=() rc_skip=() rc_shown=()
+for n in "${rc_names[@]}"; do rc_listed[$n]=1; done
+rc_started=() rc_bad=() rc_info=() rc_summary="" rc_green="" rc_lacks="" hrc=0 rc_want=()
+for n in "${rc_names[@]}" harness-summary; do
 	if [ -z "$only" ] || [[ "RC-$n" =~ $only ]]; then rc_want+=("$n"); fi
 done
-if [ "${#rc_want[@]}" -gt 0 ]; then
-	rc_lacks=""
-	find "$scratch" -maxdepth 0 -printf '' >/dev/null 2>&1 || rc_lacks="GNU find (-printf)"
-	command -v sha256sum >/dev/null || rc_lacks="${rc_lacks:+$rc_lacks and }sha256sum"
-	if [ -n "$rc_lacks" ]; then
-		skip=$((skip + ${#rc_want[@]}))
-		echo "SKIP RC-* (${#rc_want[@]} cases): release-candidate.sh needs $rc_lacks, which this runner lacks; publish runs it on ubuntu-22.04"
-	else
-		t="$(mktemp -d "$scratch/release-candidate.XXXXXX")"
-		out="$(cd "$t" && TMPDIR="$t" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 bash "$rc_harness" "$repo/.github/sami/release-candidate.sh" 2>&1)"
-		printf '%s\n' "$out" | grep -E '^INFO ' || true
-		ended=0
-		printf '%s\n' "$out" | grep -qE '^release-candidate\.sh harness: [0-9]+ passed, [0-9]+ failed$' && ended=1
-		for n in "${rc_want[@]}"; do
-			got="$(printf '%s\n' "$out" | awk -v n="$n" '$1 == "PASS" || $1 == "FAIL" { on = ($2 == n); if (on) print; next } /^    \| / { if (on) print; next } { on = 0 }')"
-			rc=1
-			if [ "$ended" = 0 ]; then
-				got="UNKNOWN: the harness did not reach its summary line
-$got"
+if [ -z "$only" ] || [ "${#rc_want[@]}" -gt 0 ] || [[ "RC-" =~ $only ]] || [[ "$only" == *RC-* ]]; then
+	requested_in[RC]=1
+fi
+# bash and dirname are checked at the top, before any case.
+for x in git jq find sort sed awk grep od head cut tr wc cat cp mv ln mkdir mktemp rm touch chmod sleep ls basename; do
+	command -v "$x" >/dev/null 2>&1 || rc_lacks="${rc_lacks:+$rc_lacks, }$x"
+done
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || rc_lacks="${rc_lacks:+$rc_lacks, }sha256sum or shasum"
+if [ -n "${requested_in[RC]:-}" ] && [ -f "$rc_harness" ] && [ -z "$rc_lacks" ] && [ -n "$rc_skip_words" ]; then
+	t="$(mktemp -d "$scratch/release-candidate.XXXXXX")"
+	out="$(cd "$t" && TMPDIR="$t" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 bash "$rc_harness" "$repo/.github/sami/release-candidate.sh" 2>&1)"
+	hrc=$?
+	# Each CASE line starts a case, which owns the lines up to the next CASE
+	# line or the summary line.
+	cur=""
+	while IFS= read -r line; do
+		# The summary line is the last line: anything after it but a CASE line
+		# (named below) or a second summary line fails the group.
+		if [ -n "$rc_summary" ] && [[ "$line" != "CASE "* ]] && ! [[ "$line" =~ $rc_end ]]; then
+			rc_bad+=("a line after the summary line: $line")
+			continue
+		fi
+		case "$line" in
+		"CASE "*)
+			n="${line#CASE }"
+			cur=""
+			[ -z "$rc_summary" ] || rc_bad+=("a case started after the summary line: $line")
+			if [ -z "$n" ]; then
+				rc_bad+=("a CASE line names no case")
 			elif [ "$n" = harness-summary ]; then
-				got="$(printf '%s\n' "$out" | grep -E '^release-candidate\.sh harness: ')"
-				if printf '%s\n' "$got" | grep -qE ': [1-9][0-9]* passed, 0 failed$'; then rc=0; fi
-			elif [ "$(printf '%s\n' "$got" | grep -cE '^(PASS|FAIL) ')" != 1 ]; then
-				got="UNKNOWN: the harness reported $n $(printf '%s\n' "$got" | grep -cE '^(PASS|FAIL) ') times, not once
-$got"
-			elif printf '%s\n' "$got" | grep -qE '^PASS '; then
-				rc=0
+				rc_bad+=("a case took the name harness-summary, which is its summary's")
+			elif [ -n "${rc_how[$n]:-}" ]; then
+				rc_bad+=("it started $n twice")
+			else
+				rc_started+=("$n")
+				rc_how[$n]=open
+				cur="$n"
+			fi
+			;;
+		"PASS "* | "FAIL "*)
+			n="${line#* }"
+			n="${n%% *}"
+			if [ -z "$cur" ] || [ "$n" != "$cur" ]; then
+				rc_bad+=("a verdict outside its case: $line")
+			elif [ "${rc_how[$cur]}" = open ]; then
+				rc_how[$cur]="${line%% *}"
+			else
+				rc_how[$cur]=twice
+			fi
+			[ -z "$cur" ] || rc_got[$cur]+="$line"$'\n'
+			;;
+		"INFO "*) rc_info+=("$line") ;;
+		*)
+			if [[ "$line" =~ $rc_end ]]; then
+				if [ -n "$rc_summary" ]; then
+					rc_bad+=("a second summary line: $line")
+				else
+					rc_summary="$line"
+					rc_p="${BASH_REMATCH[1]}" rc_f="${BASH_REMATCH[2]}"
+					rc_p="${rc_p#"${rc_p%%[!0]*}"}" rc_f="${rc_f#"${rc_f%%[!0]*}"}"
+					if [ -z "$rc_f" ] && [ -n "$rc_p" ]; then rc_green=1; fi
+				fi
+				cur=""
+			elif [ -n "$cur" ]; then
+				rc_got[$cur]+="$line"$'\n'
+			fi
+			;;
+		esac
+		if [[ "$line" =~ $rc_skip_words ]]; then
+			if [ -n "$cur" ]; then
+				rc_skip[$cur]+=" [$line]"
+			else
+				rc_bad+=("a line outside any case holds a skip word: $line")
+			fi
+		fi
+	done <<<"$out"
+	# A started case rc_names does not list is shown when the regex matches it.
+	for n in "${rc_started[@]}"; do
+		if [ -z "${rc_listed[$n]:-}" ] && { [ -z "$only" ] || [[ "RC-$n" =~ $only ]]; }; then rc_want+=("$n"); fi
+	done
+fi
+if [ -n "${requested_in[RC]:-}" ]; then
+	selected_in[RC]="${#rc_want[@]}"
+	for n in "${rc_want[@]}"; do rc_shown[$n]=1; done
+	if [ ! -f "$rc_harness" ]; then
+		must_run_fail RC 0 "there is no harness at $rc_harness, so no case was discovered"
+	elif [ -n "$rc_lacks" ]; then
+		must_run_fail RC 0 "this runner lacks $rc_lacks, which release-candidate.sh or its harness needs; no case was discovered"
+	elif [ -z "$rc_skip_words" ]; then
+		must_run_fail RC 0 "$rc_words_why; no case was discovered"
+	else
+		for s in "${rc_info[@]}"; do printf '%s\n' "$s"; done
+		if [ -z "$rc_summary" ]; then
+			must_run_fail RC 0 "the harness $rc_harness ended before its summary line, so its cases were not all discovered"
+		elif [ -z "${rc_shown[harness-summary]:-}" ] && [ -z "$rc_green" ]; then
+			must_run_fail RC 0 "the harness's summary line is red ($rc_summary), and this run's regex does not show RC-harness-summary"
+		fi
+		[ "$hrc" = 0 ] || must_run_fail RC 0 "the harness $rc_harness exited $hrc"
+		if [ "${#rc_started[@]}" = 0 ]; then
+			must_run_fail RC 0 "the harness $rc_harness started 0 cases"
+		else
+			for n in "${rc_names[@]}"; do
+				[ -n "${rc_how[$n]:-}" ] || must_run_fail RC 0 "the harness $rc_harness did not start $n, which rc_names lists"
+			done
+			for n in "${rc_started[@]}"; do
+				[ -n "${rc_listed[$n]:-}" ] || must_run_fail RC 0 "the harness $rc_harness started $n, which rc_names does not list"
+				case "${rc_how[$n]}" in
+				open) must_run_fail RC 0 "RC-$n ended with no PASS or FAIL line" ;;
+				twice) must_run_fail RC 0 "RC-$n printed more than one PASS or FAIL line" ;;
+				FAIL) [ -n "${rc_shown[$n]:-}" ] || must_run_fail RC 0 "RC-$n failed, and this run's regex does not show it" ;;
+				esac
+				[ -z "${rc_skip[$n]:-}" ] || must_run_fail RC 0 "RC-$n printed a line with a skip word, and no RC-* case may skip:${rc_skip[$n]}"
+			done
+		fi
+		for s in "${rc_bad[@]}"; do must_run_fail RC 0 "the harness broke its case lines: $s"; done
+		# A verdict for each selected case the harness started, and the summary.
+		for n in "${rc_want[@]}"; do
+			rc=1
+			if [ "$n" = harness-summary ]; then
+				got="${rc_summary:-UNKNOWN: the harness did not reach its summary line}"
+				if [ -n "$rc_green" ]; then rc=0; fi
+			elif [ -z "${rc_how[$n]:-}" ]; then
+				continue
+			else
+				got="${rc_got[$n]:-}"
+				case "${rc_how[$n]}" in
+				PASS) rc=0 ;;
+				open) got="UNKNOWN: it ended with no PASS or FAIL line"$'\n'"$got" ;;
+				twice) got="UNKNOWN: it printed more than one PASS or FAIL line"$'\n'"$got" ;;
+				esac
+				if [ -n "${rc_skip[$n]:-}" ]; then
+					rc=1
+					got="it printed a line with a skip word"$'\n'"$got"
+				fi
 			fi
 			verdict "RC-$n" 0 "$rc" '' ''
-			[ "$rc" = 0 ] || printf '%s\n' "$got" | sed 's/^/    | /'
+			[ "$rc" = 0 ] || printf '%s\n' "${got%$'\n'}" | sed 's/^/    | /'
 		done
 	fi
 fi
+
+# --- the RC-* cases on BSD userland, and their discovery (cases RS*) -------------
+# The RC-* cases run on both runners, and macOS's userland is BSD's. Each RS
+# case runs this harness's RC-* cases alone (`run.sh '^RC-'`, or the regex
+# rsrun is given; HARNESS_SH runs another copy of run.sh, to show which cases
+# an older harness fails):
+#   RS1 with BSD's find, wc and sed in front of PATH (bsd_bin): every RC-* case
+#       runs and passes, each rc_names lists and RC-harness-summary, and none
+#       is skipped;
+#   RS2 with a release-candidate-harness.sh that starts no case
+#       (RC_HARNESS_SH): the run fails, and names the group; RS2b the same for
+#       a run whose regex names one RC-* case;
+#   RS3 on a PATH with neither sha256sum nor shasum (path_without): the run
+#       fails, and names the group and the tool; it does not skip;
+#   RS4 with a copy of the harness (rc_fixture) to which a case is added whose
+#       name is a variable (`case_ "$name"`, which no reading of the source
+#       finds) and which prints SKIP: the run fails, and names the case;
+#   RS5 with a copy of the harness from which one case is removed: the run
+#       fails, and names the case, while every other case stays green;
+#   RS6 on a PATH with no sed: the run fails, and names the group and sed, not
+#       an empty selection;
+#   RS7 to RS12 with a stand-in harness (rc_synth) that starts each case
+#       rc_names lists and passes it, but for V1-extra-file or its end:
+#   RS7 V1-extra-file's place is taken by a case named harness-summary that
+#       prints nothing: the run fails, and names it;
+#   RS8 V1-extra-file is replaced by V99-stand-in, which passes: the run fails,
+#       and names the missing case and the extra one;
+#   RS9 nothing changes, and the regex selects RC-V0-good and Z1 without
+#       naming `RC-`: both run and pass;
+#   RS10 V1-extra-file starts and prints no verdict, and the regex selects
+#       RC-V0-good alone: the run fails, and names V1-extra-file;
+#   RS11 the harness exits 9 after its green summary: the run fails, and names
+#       the exit;
+#   RS12 V1-extra-file prints a line with each of the fork's skip words (read
+#       from rust-test.sh, as the group reads them), then its PASS: the run
+#       fails, and names each line;
+#   RS13 on a PATH with neither bash nor dirname: the run fails before any
+#       case, and names both;
+#   RS14 with a copy of the harness in which V1-extra-file fails, and a regex
+#       that selects RC-V0-good alone: the run fails, and names V1-extra-file;
+#   RS14b with a stand-in harness whose summary line is red, and the same
+#       regex: the run fails, and names the summary;
+#   RS14c the same red summary followed by a green one: the run fails, and
+#       names the second summary line;
+#   RS14d a green summary line whose counts are padded (as BSD's wc pads
+#       them), and a regex that selects RC-harness-summary alone: it passes;
+#   RS14e a summary line whose failed count, 2^64, wraps to 0 in bash's
+#       arithmetic: the run fails, and names the red summary;
+#   RS14f a line after the green summary: the run fails, and names the line;
+#   RS14g V1-extra-file starts after the green summary: the run fails, and
+#       names the case;
+#   RS15 with a stand-in harness that leaves a mark and exits 9, and a regex
+#       that selects only Z1: the harness does not run, and Z1 passes;
+#   RS16 on a PATH with shasum and no sha256sum (BSD's userland): every RC-*
+#       case runs and passes;
+#   RS17 to RS17i with a copy of rust-test.sh (RC_SKIP_WORDS_SH) that holds
+#       one form of the skip_words line, and a stand-in harness whose
+#       V1-extra-file prints BOGUSWORD: an indented line (RS17) and one with a
+#       trailing comment (RS17b), each listing BOGUSWORD, are read, and the run
+#       fails on that word; no line (RS17c), a double-quoted list (RS17d), an
+#       unquoted one (RS17e), and a second line that adds to it, bare (RS17f),
+#       after readonly (RS17g), after export (RS17h) or after another command
+#       (RS17i), fail the group by name.
+harness_sh="${HARNESS_SH:-$here/run.sh}"
+bash_bin="$(command -v bash)"
+# bsd_bin <dir>: wrappers of this runner's find, wc and sed that behave as
+# BSD's do where the RC-* cases once relied on GNU's: find refuses -printf; wc
+# pads its count to 8 columns; and sed, whose getopt stops at the first word
+# that is no option (here, its script), reads a -- after that word as a file
+# it cannot open, and exits 1.
+bsd_bin() {
+	local d="$1"
+	mkdir -p "$d"
+	cat >"$d/find" <<EOF
+#!/bin/sh
+for a in "\$@"; do case "\$a" in -printf | -fprintf | -printf0) echo "find: \$a: unknown primary or operator" >&2; exit 1 ;; esac; done
+exec "$(command -v find)" "\$@"
+EOF
+	cat >"$d/wc" <<EOF
+#!/bin/sh
+"$(command -v wc)" "\$@" | awk '{ \$1 = sprintf("%8s", \$1); print }'
+EOF
+	cat >"$d/sed" <<EOF
+#!$bash_bin
+a=() bad=0 seen=0
+for w in "\$@"; do
+	if [ "\$seen" = 1 ] && [ "\$w" = -- ]; then echo "sed: --: No such file or directory" >&2; bad=1; continue; fi
+	case "\$w" in -*) ;; *) seen=1 ;; esac
+	a+=("\$w")
+done
+"$(command -v sed)" "\${a[@]}" || exit
+exit "\$bad"
+EOF
+	chmod +x "$d/find" "$d/wc" "$d/sed"
+}
+# path_without <dir> <name>...: a directory of links to each program on PATH
+# (the first of each name) but the named ones: a PATH that lacks them.
+path_without() {
+	local d="$1" p f n x dirs=() links=()
+	local -A have=()
+	shift
+	for x in "$@"; do have[$x]=1; done
+	mkdir -p "$d"
+	IFS=: read -r -a dirs <<<"$PATH"
+	for p in "${dirs[@]}"; do
+		[ -d "$p" ] || continue
+		links=()
+		for f in "$p"/*; do
+			n="${f##*/}"
+			{ [ -z "${have[$n]:-}" ] && [ -f "$f" ] && [ -x "$f" ]; } || continue
+			have[$n]=1
+			links+=("$f")
+		done
+		[ "${#links[@]}" = 0 ] || ln -s "${links[@]}" "$d/"
+	done
+}
+# rc_fixture <file> <awk program>: the harness the RC-* cases run
+# (RC_HARNESS_SH, or release-candidate-harness.sh) as the awk program changes
+# it; an awk program that changes nothing leaves no file, and the case fails.
+rc_fixture() {
+	local src="${RC_HARNESS_SH:-$here/release-candidate-harness.sh}"
+	awk "$2" "$src" >"$1.new" && ! cmp -s "$src" "$1.new" && mv "$1.new" "$1"
+}
+# rc_synth <file> <case> <its lines> [<lines after the summary>] [<failed>]
+# [<summary format>]: a stand-in harness that starts each case rc_names lists
+# and passes it, but runs the given lines in place of the named case, and ends
+# with a summary line that counts <failed> (0 by default) failed, printed with
+# the printf format given (unpadded counts by default).
+rc_synth() {
+	local n
+	{
+		for n in "${rc_names[@]}"; do
+			if [ "$n" = "$2" ]; then printf '%s\n' "$3"; else printf 'echo "CASE %s"; echo "PASS %s rc=0"\n' "$n" "$n"; fi
+		done
+		# shellcheck disable=SC2059 # the summary's format is the caller's on purpose
+		printf "echo \"${6:-release-candidate.sh harness: %s passed, %s failed}\"\\n" "$((${#rc_names[@]} - ${5:-0}))" "${5:-0}"
+		printf '%s\n' "${4:-}"
+	} >"$1"
+}
+# re_quote <text>: the text as an ERE that matches it literally.
+re_quote() {
+	local s="$1" o="" c i
+	for ((i = 0; i < ${#s}; i++)); do
+		c="${s:i:1}"
+		case "$c" in
+		'[' | ']' | \\ | . | '^' | '$' | '*' | + | '?' | '(' | ')' | '{' | '}' | '|') o+="\\$c" ;;
+		*) o+="$c" ;;
+		esac
+	done
+	printf '%s' "$o"
+}
+# The fork's skip words as the group reads them: for RS12, one indented line
+# a word, and the message that names each line.
+rc_word_lines="" rc_word_msg=""
+IFS='|' read -r -a rc_word_list <<<"$rc_skip_words"
+for w in "${rc_word_list[@]}"; do
+	printf -v q '%q' "  $w from a case"
+	rc_word_lines+="echo $q; "
+	rc_word_msg+=" \\[$(re_quote "  $w from a case")\\]"
+done
+# rsrun <name> <want> <message regex> <how> [<case regex>]: the RC-* cases of
+# $harness_sh (those the case regex selects, '^RC-' by default), run as <how>
+# says: bsd, no-sha256, no-sed, no-cases, skip-case, drop-case, summary-name,
+# stand-in, synth, silent-case, exit-after-summary, skip-words,
+# no-bash-dirname, fail-case, red-summary, red-then-green, padded-summary,
+# huge-failed, after-summary, case-after-summary, mark, no-sha256sum or words
+# (see above).
+# A harness that leaves its mark (mark) adds an UNKNOWN line to the output;
+# words writes RS_WORDS, this case's own, as the copy of rust-test.sh.
+rsrun() {
+	local name="$1" want="$2" msg="$3" how="$4" sel="${5:-^RC-}" t out rc before="$fail" path="$PATH" env=()
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	t="$(mktemp -d "$scratch/rs.XXXXXX")"
+	case "$how" in
+	bsd)
+		bsd_bin "$t/bin"
+		path="$t/bin:$PATH"
+		;;
+	no-sha256)
+		path_without "$t/bin" sha256sum shasum
+		path="$t/bin"
+		;;
+	no-sha256sum)
+		path_without "$t/bin" sha256sum
+		path="$t/bin"
+		;;
+	no-sed)
+		path_without "$t/bin" sed
+		path="$t/bin"
+		;;
+	no-cases)
+		printf '%s\n' '# No case: the harness starts none.' 'echo "release-candidate.sh harness: 0 passed, 0 failed"' >"$t/no-cases.sh"
+		env=(RC_HARNESS_SH="$t/no-cases.sh")
+		;;
+	skip-case)
+		rc_fixture "$t/skip-case.sh" '/^echo "release-candidate\.sh harness: / {
+			print "case_() { echo \"CASE $1\"; echo \"SKIP $1: this runner lacks a tool the case needs\"; }"
+			print "name=V99-skips; case_ \"$name\""
+		} { print }'
+		env=(RC_HARNESS_SH="$t/skip-case.sh")
+		;;
+	drop-case)
+		rc_fixture "$t/drop-case.sh" '!/case_ V1-extra-file /'
+		env=(RC_HARNESS_SH="$t/drop-case.sh")
+		;;
+	fail-case)
+		rc_fixture "$t/fail-case.sh" '{ sub(/case_ V1-extra-file 1 /, "case_ V1-extra-file 0 ") } { print }'
+		env=(RC_HARNESS_SH="$t/fail-case.sh")
+		;;
+	summary-name | stand-in | synth | silent-case | exit-after-summary | skip-words | red-summary | red-then-green | padded-summary | huge-failed | after-summary | case-after-summary | mark)
+		case "$how" in
+		summary-name) rc_synth "$t/$how.sh" V1-extra-file 'echo "CASE harness-summary"' ;;
+		stand-in) rc_synth "$t/$how.sh" V1-extra-file 'echo "CASE V99-stand-in"; echo "PASS V99-stand-in rc=0"' ;;
+		synth) rc_synth "$t/$how.sh" '' '' ;;
+		silent-case) rc_synth "$t/$how.sh" V1-extra-file 'echo "CASE V1-extra-file"' ;;
+		exit-after-summary) rc_synth "$t/$how.sh" '' '' 'exit 9' ;;
+		skip-words) rc_synth "$t/$how.sh" V1-extra-file "echo \"CASE V1-extra-file\"; ${rc_word_lines}echo \"PASS V1-extra-file rc=1\"" ;;
+		red-summary) rc_synth "$t/$how.sh" '' '' '' 1 ;;
+		red-then-green) rc_synth "$t/$how.sh" '' '' "echo \"release-candidate.sh harness: ${#rc_names[@]} passed, 0 failed\"" 1 ;;
+		padded-summary) rc_synth "$t/$how.sh" '' '' '' 0 'release-candidate.sh harness: %8s passed, %8s failed' ;;
+		huge-failed) rc_synth "$t/$how.sh" '' '' '' 0 'release-candidate.sh harness: %s passed, 18446744073709551616 failed%.0s' ;;
+		after-summary) rc_synth "$t/$how.sh" '' '' 'echo "a diagnostic after the summary"' ;;
+		case-after-summary) rc_synth "$t/$how.sh" V1-extra-file '' 'echo "CASE V1-extra-file"; echo "PASS V1-extra-file rc=1"' ;;
+		mark) rc_synth "$t/$how.sh" '' '' ": >'$t/harness-ran'; exit 9" ;;
+		esac
+		env=(RC_HARNESS_SH="$t/$how.sh")
+		;;
+	words)
+		rc_synth "$t/words.sh" V1-extra-file 'echo "CASE V1-extra-file"; echo "BOGUSWORD here"; echo "PASS V1-extra-file rc=1"'
+		printf '%s\n' "${RS_WORDS:-}" >"$t/rust-test.sh"
+		env=(RC_HARNESS_SH="$t/words.sh" RC_SKIP_WORDS_SH="$t/rust-test.sh")
+		;;
+	no-bash-dirname)
+		path_without "$t/bin" bash dirname
+		path="$t/bin"
+		;;
+	esac
+	if [ "${#env[@]}" -gt 0 ] && [ ! -f "${env[0]#*=}" ]; then
+		out="UNKNOWN: no fixture at ${env[0]#*=}: its awk program changed nothing in the harness"
+		rc=99
+	else
+		# NOT_MSG and RS_WORDS are this case's, not the inner run's (bash
+		# exports a function call's assignments to the commands it runs).
+		out="$(env -u NOT_MSG -u RS_WORDS ${env[@]+"${env[@]}"} PATH="$path" "$bash_bin" "$harness_sh" "$sel" 2>&1)"
+		rc=$?
+	fi
+	[ ! -e "$t/harness-ran" ] || out+=$'\n'"UNKNOWN: the harness ran"
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+	[ "$fail" = "$before" ] || printf '%s\n' "$out" | grep -E '^(SKIP|FAIL|UNKNOWN)|^rust_test job scripts:' | sed 's/^/    | /'
+}
+NOT_MSG='^(SKIP|FAIL)|UNKNOWN' rsrun RS1-the-rc-cases-run-on-bsd-userland 0 "^rust_test job scripts: $((${#rc_names[@]} + 1)) passed, 0 failed\$" bsd
+rsrun RS2-a-must-run-group-that-starts-no-case-fails 1 '^FAIL RC-\* \(a group that must run\): the harness .*/no-cases\.sh started 0 cases' no-cases
+rsrun RS2b-and-so-does-a-run-that-names-one-of-its-cases 1 '^FAIL RC-\* \(a group that must run\): the harness .*/no-cases\.sh started 0 cases' no-cases '^RC-V0-good$'
+NOT_MSG='^SKIP' rsrun RS3-a-missing-tool-fails-the-group-by-name 1 '^FAIL RC-\* \(a group that must run\): this runner lacks sha256sum or shasum' no-sha256
+rsrun RS4-a-case-that-skips-fails-by-name 1 '^FAIL RC-\* \(a group that must run\): RC-V99-skips printed a line with a skip word, and no RC-\* case may skip: \[SKIP V99-skips: ' skip-case
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS5-a-removed-case-fails-the-group 1 '^FAIL RC-\* \(a group that must run\): the harness .*/drop-case\.sh did not start V1-extra-file, which rc_names lists$' drop-case
+NOT_MSG='started 0 cases|selected 0 cases' rsrun RS6-a-missing-discovery-tool-is-no-empty-selection 1 '^FAIL RC-\* \(a group that must run\): this runner lacks sed[,;]' no-sed
+rsrun RS7-a-case-may-not-take-the-summarys-name 1 '^FAIL RC-\* \(a group that must run\): the harness broke its case lines: a case took the name harness-summary, which is its summary.s$' summary-name
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS8-a-case-replaced-by-another-name-fails 1 '^FAIL RC-\* \(a group that must run\): the harness .*/stand-in\.sh did not start V1-extra-file, which rc_names lists$' stand-in
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS8b-and-names-the-case-that-replaced-it 1 '^FAIL RC-\* \(a group that must run\): the harness .*/stand-in\.sh started V99-stand-in, which rc_names does not list$' stand-in
+NOT_MSG='^(SKIP|FAIL)|UNKNOWN' rsrun RS9-a-regex-that-names-no-rc-still-runs-its-cases 0 '^rust_test job scripts: 2 passed, 0 failed$' synth '^(R[C]-V0-good|Z1-the-same-results-pass)$'
+rsrun RS10-an-unselected-case-with-no-verdict-fails-the-group 1 '^FAIL RC-\* \(a group that must run\): RC-V1-extra-file ended with no PASS or FAIL line$' silent-case '^RC-V0-good$'
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS11-a-harness-that-exits-non-zero-fails-the-group 1 '^FAIL RC-\* \(a group that must run\): the harness .*/exit-after-summary\.sh exited 9$' exit-after-summary
+rsrun RS12-every-skip-word-fails-the-group 1 "^FAIL RC-\\* \\(a group that must run\\): RC-V1-extra-file printed a line with a skip word, and no RC-\\* case may skip:$rc_word_msg\$" skip-words
+rsrun RS13-no-bash-or-dirname-is-named-before-any-case 1 '^FAIL rust_test job scripts: this runner lacks bash, dirname, which run.sh needs before any case$' no-bash-dirname
+rsrun RS14-an-unshown-case-that-fails-fails-the-group 1 '^FAIL RC-\* \(a group that must run\): RC-V1-extra-file failed, and this run.s regex does not show it$' fail-case '^RC-V0-good$'
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS14b-an-unshown-red-summary-fails-the-group 1 "^FAIL RC-\\* \\(a group that must run\\): the harness.s summary line is red \\(release-candidate\\.sh harness: $((${#rc_names[@]} - 1)) passed, 1 failed\\), and this run.s regex does not show RC-harness-summary\$" red-summary '^RC-V0-good$'
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS14c-a-second-summary-line-fails-the-group 1 "^FAIL RC-\\* \\(a group that must run\\): the harness broke its case lines: a second summary line: release-candidate\\.sh harness: ${#rc_names[@]} passed, 0 failed\$" red-then-green '^RC-V0-good$'
+NOT_MSG='^(SKIP|FAIL)|UNKNOWN' rsrun RS14d-a-padded-summary-count-reads-as-a-number 0 '^rust_test job scripts: 1 passed, 0 failed$' padded-summary '^RC-harness-summary$'
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS14e-a-failed-count-that-wraps-to-0-is-red 1 "^FAIL RC-\\* \\(a group that must run\\): the harness.s summary line is red \\(release-candidate\\.sh harness: ${#rc_names[@]} passed, 18446744073709551616 failed\\), and this run.s regex does not show RC-harness-summary\$" huge-failed '^RC-V0-good$'
+NOT_MSG='^FAIL RC-[A-Za-z0-9]' rsrun RS14f-a-line-after-the-summary-fails-the-group 1 '^FAIL RC-\* \(a group that must run\): the harness broke its case lines: a line after the summary line: a diagnostic after the summary$' after-summary '^RC-V0-good$'
+rsrun RS14g-a-case-after-the-summary-fails-the-group 1 '^FAIL RC-\* \(a group that must run\): the harness broke its case lines: a case started after the summary line: CASE V1-extra-file$' case-after-summary '^RC-V0-good$'
+NOT_MSG='^(SKIP|FAIL)|UNKNOWN' rsrun RS15-a-regex-with-no-rc-case-does-not-launch-the-harness 0 '^rust_test job scripts: 1 passed, 0 failed$' mark '^Z1-the-same-results-pass$'
+NOT_MSG='^(SKIP|FAIL)|UNKNOWN' rsrun RS16-the-rc-cases-pass-with-shasum-alone 0 "^rust_test job scripts: $((${#rc_names[@]} + 1)) passed, 0 failed\$" no-sha256sum
+rs_words_read='^FAIL RC-\* \(a group that must run\): RC-V1-extra-file printed a line with a skip word, and no RC-\* case may skip: \[BOGUSWORD here\]$'
+rs_words_refused='^FAIL RC-\* \(a group that must run\): .*/rust-test\.sh '
+RS_WORDS="	skip_words='skipped|BOGUSWORD'" rsrun RS17-an-indented-skip-words-line-is-read 1 "$rs_words_read" words '^RC-V0-good$'
+RS_WORDS="skip_words='skipped|BOGUSWORD' # the fork's skip words" rsrun RS17b-a-trailing-comment-is-read-past 1 "$rs_words_read" words '^RC-V0-good$'
+RS_WORDS='# no skip words here' rsrun RS17c-no-skip-words-line-fails-the-group 1 "${rs_words_refused}has no line that assigns skip_words; no case was discovered\$" words '^RC-V0-good$'
+RS_WORDS='skip_words="skipped|BOGUSWORD"' rsrun RS17d-a-double-quoted-list-fails-the-group 1 "${rs_words_refused}assigns skip_words other than as one single-quoted list: \\[skip_words=\"skipped\\|BOGUSWORD\"\\]; no case was discovered\$" words '^RC-V0-good$'
+RS_WORDS='skip_words=skipped' rsrun RS17e-an-unquoted-list-fails-the-group 1 "${rs_words_refused}assigns skip_words other than as one single-quoted list: \\[skip_words=skipped\\]; no case was discovered\$" words '^RC-V0-good$'
+RS_WORDS=$'skip_words=\'skipped\'\nskip_words+=\'|BOGUSWORD\'' rsrun RS17f-two-skip-words-lines-fail-the-group 1 "${rs_words_refused}has 2 lines that assign skip_words, not 1; no case was discovered\$" words '^RC-V0-good$'
+RS_WORDS=$'skip_words=\'skipped\'\nreadonly skip_words+=\'|BOGUSWORD\'' rsrun RS17g-a-readonly-second-line-fails-the-group 1 "${rs_words_refused}has 2 lines that assign skip_words, not 1; no case was discovered\$" words '^RC-V0-good$'
+RS_WORDS=$'skip_words=\'skipped\'\nexport skip_words+=\'|BOGUSWORD\'' rsrun RS17h-an-exported-second-line-fails-the-group 1 "${rs_words_refused}has 2 lines that assign skip_words, not 1; no case was discovered\$" words '^RC-V0-good$'
+RS_WORDS=$'skip_words=\'skipped\'\nx=1; skip_words+=\'|BOGUSWORD\'' rsrun RS17i-a-second-assignment-after-a-command-fails-the-group 1 "${rs_words_refused}has 2 lines that assign skip_words, not 1; no case was discovered\$" words '^RC-V0-good$'
 
 # --- the jobs' caches -------------------------------------------------------------
 # cache_lint <workflow> <bun-install action> <bazel-cache action> <jobs>:
@@ -2882,5 +3388,16 @@ ylint Y10-a-seed-upload-renamed 1 'UNKNOWN: .*has 1 steps naming a sc-seed- arti
 ylint Y11-two-gate-calls-with-one-job-and-control 1 'two jobs call the Rust gate.s workflow with one job and control: linux/control=false' '' '/^  rust-test-cold:$/,/^  rust-test-compare:$/{/^      control: true$/d;}'
 NOT_MSG='UNKNOWN' ylint Y12-the-calls-are-named 0 'its calls of the Rust gate are linux/control=false macos/control=false linux/control=true'
 
-echo "rust_test job scripts: $pass passed, $fail failed, $skip skipped"
+# Each group that must run, in a run that selects it, ran every case it
+# selected, and at least one; its own failure above is named once.
+for g in $must_run; do
+	{ group_requested "$g" && [ -z "${must_failed[$g]:-}" ]; } || continue
+	if [ "${ran_in[$g]:-0}" = 0 ] || [ "${ran_in[$g]:-0}" != "${selected_in[$g]:-0}" ]; then
+		must_run_fail "$g" 0 "${ran_in[$g]:-0} of its ${selected_in[$g]:-0} selected cases ran"
+	fi
+done
+groups=""
+for g in $(printf '%s\n' "${!ran_in[@]}" | LC_ALL=C sort); do groups+="${groups:+, }$g ${ran_in[$g]}"; done
+echo "Cases run per group: ${groups:-none}"
+echo "rust_test job scripts: $pass passed, $fail failed"
 [ "$fail" = 0 ] && [ "$pass" -gt 0 ]
