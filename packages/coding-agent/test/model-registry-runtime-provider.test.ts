@@ -355,6 +355,71 @@ describe("ModelRegistry runtime provider registration", () => {
 	});
 
 	test.each([
+		{ name: "a URL scoped to another API", scope: "anthropic-messages", host: "generativelanguage.googleapis.com" },
+		{ name: "no configured URL", scope: undefined, host: "generativelanguage.googleapis.com" },
+		{ name: "a URL scoped to the row's API", scope: "google-generative-ai", host: "scoped-proxy.example.invalid" },
+	])(
+		"a rootless row takes the configured URL only where its scope covers the row's API: $name",
+		async ({ scope, host }) => {
+			// models.yml's `api` scopes its `baseUrl` to that API (`resolveProviderBaseUrl`). A row that
+			// omits its API uses the registration's; fetched and cache-restored rows follow one rule.
+			const provider = "scoped-runtime";
+			const source = "ext://scoped-runtime";
+			const proxy = "https://scoped-proxy.example.invalid/v1beta";
+			fs.writeFileSync(
+				modelsJsonPath,
+				JSON.stringify({
+					providers:
+						scope === undefined ? {} : { [provider]: { baseUrl: proxy, api: scope, apiKey: "CONFIG_KEY" } },
+				}),
+			);
+			const sentTo = async (target: ModelRegistry) => {
+				const model = target.find(provider, "gemini-probe");
+				if (!model) return undefined;
+				const urls: string[] = [];
+				const fetch = (async (input: string | URL | Request) => {
+					urls.push(input instanceof Request ? input.url : String(input));
+					return new Response("{}", { status: 599 });
+				}) as typeof globalThis.fetch;
+				await stream(
+					model,
+					{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+					{ apiKey: "K", fetch },
+				).result();
+				return urls[0] && new URL(urls[0]).host;
+			};
+			const fetched = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
+			fetched.registerProvider(
+				provider,
+				{
+					api: "google-generative-ai",
+					apiKey: "RUNTIME_KEY",
+					fetchDynamicModels: async () => [{ ...baseModel, id: "gemini-probe" }],
+				},
+				source,
+			);
+			await fetched.refreshRuntimeProviders("online");
+			const restored = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
+			restored.registerProvider(
+				provider,
+				{
+					api: "google-generative-ai",
+					apiKey: "RUNTIME_KEY",
+					fetchDynamicModels: async () => {
+						throw new Error("extension endpoint down");
+					},
+				},
+				source,
+			);
+			await restored.refreshRuntimeProviders("offline");
+			expect({ fetched: await sentTo(fetched), restored: await sentTo(restored) }).toEqual({
+				fetched: host,
+				restored: host,
+			});
+		},
+	);
+
+	test.each([
 		{ name: "no registration baseUrl", registration: {} },
 		{ name: "a whitespace registration baseUrl", registration: { baseUrl: "   " } },
 	])("a rootless row whose transport has a default endpoint stays offered, under $name", async ({ registration }) => {

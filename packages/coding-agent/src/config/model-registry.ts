@@ -2962,7 +2962,7 @@ export class ModelRegistry {
 			// An extension's rows, fetched or restored from its cache, meet one root rule.
 			const rows = this.#runtimeManagerOptions.has(options)
 				? result.models.map(model => {
-						const baseUrl = this.#runtimeRowBaseUrl(options.providerId, model);
+						const baseUrl = this.#runtimeRowBaseUrl(options.providerId, model, model.api);
 						return baseUrl === model.baseUrl ? model : { ...model, baseUrl };
 					})
 				: result.models;
@@ -3076,17 +3076,18 @@ export class ModelRegistry {
 
 	/**
 	 * The root an extension's row is offered with, fetched or restored from its cache: its own
-	 * trimmed `baseUrl`, else the provider's effective URL now, which keeps what earlier
-	 * registrations of the same provider set (`#mergeProviderOverride`) and what models.yml
-	 * configures. A row with neither stays unset: whether its request has a root is known only at
-	 * request time, where the transport resolves one from the environment, a credential or its own
-	 * endpoint, and refuses when it cannot.
+	 * trimmed `baseUrl`, else the provider's effective URL for the row's API now, as
+	 * `resolveProviderBaseUrl` applies it: a runtime registration's URL (with what earlier
+	 * registrations of the same provider set, `#mergeProviderOverride`), then models.yml's, which
+	 * moves only the APIs its `api` scopes. A row with neither stays unset: whether its request has
+	 * a root is known only at request time, where the transport resolves one from the environment,
+	 * a credential or its own endpoint, and refuses when it cannot.
 	 */
-	#runtimeRowBaseUrl(provider: string, row: { baseUrl?: string }): string {
+	#runtimeRowBaseUrl(provider: string, row: { baseUrl?: string }, api: Api): string {
 		return (
 			withTrimmedBaseUrl(row).baseUrl ??
-			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
-			this.#providerOverrides.get(provider)?.baseUrl ??
+			resolveProviderBaseUrl(api, undefined, this.#runtimeProviderOverrides.get(provider)) ??
+			resolveProviderBaseUrl(api, undefined, this.#providerOverrides.get(provider)) ??
 			""
 		);
 	}
@@ -4200,7 +4201,10 @@ export class ModelRegistry {
 					this.#recordRuntimeModelHeaderCommands(providerName, modelDefs);
 					const results: Model<Api>[] = [];
 					for (const row of modelDefs) {
-						const modelDef = { ...row, baseUrl: this.#runtimeRowBaseUrl(providerName, row) };
+						// A row with no API of its own or the registration's builds no model.
+						const api = row.api ?? providerApi;
+						if (!api) continue;
+						const modelDef = { ...row, baseUrl: this.#runtimeRowBaseUrl(providerName, row, api) };
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
@@ -4209,7 +4213,7 @@ export class ModelRegistry {
 						const overlay = buildCustomModelOverlay(
 							providerName,
 							modelDef.baseUrl,
-							modelDef.api ?? providerApi,
+							api,
 							undefined,
 							undefined,
 							undefined,
