@@ -1110,7 +1110,8 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 	const baseUrl = configuredBaseUrl(config?.baseUrl);
 	const apis = config?.baseUrlApis;
 	const listedOnlyModelIds = listedOnlySeedIds("openai", baseUrl, apis);
-	// A proxy's listing never answers for the vendor or another proxy: each endpoint has its cache.
+	// A proxy's listing never answers for the vendor or another proxy: each endpoint has its cache,
+	// and the bare `openai` id holds only the vendor's rows (`foreignVendorCacheModelIds`).
 	if (!fetchDiscovered) return { ...options, cacheBaseUrl: baseUrl, listedOnlyModelIds };
 	// A seed a scoped override leaves at the vendor keeps its bundled row there: a proxy's
 	// same-id row would host it at the proxy or send it under the proxy's spelling.

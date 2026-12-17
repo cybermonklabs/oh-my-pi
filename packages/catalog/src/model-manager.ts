@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
+import { foreignVendorCacheModelIds } from "./compat/catalog-endpoint";
 import { collapseBuiltVariants } from "./compat/collapse";
 import { seedModels } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
@@ -55,6 +56,13 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * never share cached rows. The provider's own endpoint keeps the bare provider id.
 	 */
 	cacheBaseUrl?: string;
+	/**
+	 * Cached rows keep the root they were cached with, also in the bare namespace of a provider
+	 * whose discovery keys each endpoint apart. Set by a manager whose own fetcher chose those roots
+	 * (an extension's); without it, a bare-namespace row from another endpoint is not offered
+	 * (`foreignVendorCacheModelIds`).
+	 */
+	trustsCachedRoots?: boolean;
 	/** Maximum cache age in milliseconds before considered stale. Default: 2h (`DEFAULT_CACHE_TTL_MS`). */
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
@@ -298,8 +306,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		options.listedOnlyModelIds,
 		cache?.staticFingerprint,
 	);
+	const unprovenCacheIds = withIds(
+		incompatibleSeeds,
+		foreignCacheRoots(options, cacheProviderId, restoredCache.models),
+	);
 	const usableCachedModels = restoredCache.models.filter(
-		model => !restoredCache.unresolvedModelIds.has(model.id) && !incompatibleSeeds?.has(model.id),
+		model => !restoredCache.unresolvedModelIds.has(model.id) && !unprovenCacheIds?.has(model.id),
 	);
 	const cacheHasUnresolvedHeaders = restoredCache.unresolvedModelIds.size > 0;
 	const mergeAuthority: DynamicMergeAuthority = {
@@ -340,7 +352,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const hasUsableFreshCache =
 		(cache?.fresh ?? false) &&
 		!cacheHasUnresolvedHeaders &&
-		!incompatibleSeeds &&
+		!unprovenCacheIds &&
 		!cacheNeedsModelMigration &&
 		(!dynamicModelsAuthoritative || cacheFingerprintMatches);
 	const dynamicFetcher = options.fetchDynamicModels;
@@ -363,7 +375,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		hasAuthoritativeCache &&
 		cacheFingerprintMatches &&
 		!cacheHasUnresolvedHeaders &&
-		!incompatibleSeeds
+		!unprovenCacheIds
 	) {
 		const source: ModelResolutionSource = restoredCache.models.length > 0 ? "cache" : "bundled";
 		return {
@@ -489,13 +501,16 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				options.restoreCachedHeaders,
 			);
-			const latestIncompatibleSeeds = incompatibleSeedIds(
-				options.providerId,
-				options.listedOnlyModelIds,
-				(latestCache ?? cache)?.staticFingerprint,
+			const latestUnprovenCacheIds = withIds(
+				incompatibleSeedIds(
+					options.providerId,
+					options.listedOnlyModelIds,
+					(latestCache ?? cache)?.staticFingerprint,
+				),
+				foreignCacheRoots(options, cacheProviderId, latestRestoredCache.models),
 			);
 			const latestUsableCacheModels = latestRestoredCache.models.filter(
-				model => !latestRestoredCache.unresolvedModelIds.has(model.id) && !latestIncompatibleSeeds?.has(model.id),
+				model => !latestRestoredCache.unresolvedModelIds.has(model.id) && !latestUnprovenCacheIds?.has(model.id),
 			);
 			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
 				latestUsableCacheModels,
@@ -560,6 +575,29 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				: {}),
 		...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
 	};
+}
+
+/**
+ * The cached rows a provider's bare namespace holds from another endpoint
+ * (`foreignVendorCacheModelIds`), unless the manager trusts its cached roots.
+ */
+function foreignCacheRoots(
+	options: Pick<ModelManagerOptions, "providerId" | "trustsCachedRoots">,
+	cacheProviderId: string,
+	models: readonly Pick<Model<Api>, "id" | "baseUrl">[],
+): ReadonlySet<string> | undefined {
+	if (options.trustsCachedRoots || cacheProviderId !== options.providerId) return undefined;
+	return foreignVendorCacheModelIds(options.providerId, models);
+}
+
+/** Both id sets as one; undefined when both are. */
+function withIds(
+	left: ReadonlySet<string> | undefined,
+	right: ReadonlySet<string> | undefined,
+): ReadonlySet<string> | undefined {
+	if (!left) return right;
+	if (!right) return left;
+	return new Set([...left, ...right]);
 }
 
 /** Materialized discovery rows plus kind provenance captured before policy can supply a KDL kind. */

@@ -53,6 +53,39 @@ export function isProviderCatalogEndpointUrl(provider: string, url: string | und
 }
 
 /**
+ * Providers whose discovery keys each endpoint's cache apart (`ModelManagerOptions.cacheBaseUrl`,
+ * set by `openaiModelManagerOptions`), so their bare cache id holds only rows from their own catalog
+ * endpoints. A release before that key wrote a gateway's listing under the bare id. A provider
+ * whose own discovery rows carry other roots (Vertex's project URLs) is not listed.
+ */
+const ENDPOINT_KEYED_VENDOR_CACHES: Readonly<Record<string, true>> = { openai: true };
+
+/**
+ * The rows of `provider`'s bare cache namespace whose base URL is not one of its catalog
+ * endpoints, for a provider whose discovery keys each endpoint's cache apart: another endpoint's
+ * listing that an older release wrote there. Undefined when there is none, and for any other
+ * provider.
+ */
+export function foreignVendorCacheModelIds(
+	provider: string,
+	models: readonly Pick<Model, "id" | "baseUrl">[],
+): ReadonlySet<string> | undefined {
+	if (!Object.hasOwn(ENDPOINT_KEYED_VENDOR_CACHES, provider)) return undefined;
+	// Rows share a few roots; each distinct one is checked once.
+	const ownRoot = new Map<string, boolean>();
+	let foreign: Set<string> | undefined;
+	for (const model of models) {
+		let own = ownRoot.get(model.baseUrl);
+		if (own === undefined) {
+			own = isProviderCatalogEndpointUrl(provider, model.baseUrl);
+			ownRoot.set(model.baseUrl, own);
+		}
+		if (!own) (foreign ??= new Set()).add(model.id);
+	}
+	return foreign;
+}
+
+/**
  * Whether {@link modelId} is one the provider's bundled catalog lists or in a
  * model family it serves. A redirected built-in discovery result must not turn a
  * proxy's aggregate roster into entries under the wrong provider, nor drop the

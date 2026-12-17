@@ -21,7 +21,11 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
 import { collapseBuiltVariants } from "@oh-my-pi/pi-catalog/compat/collapse";
-import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
+import {
+	foreignVendorCacheModelIds,
+	isProviderCatalogEndpointUrl,
+	providerOwnsModelId,
+} from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import {
 	clampCodexContextWindow,
 	clampsContextOverride,
@@ -1733,7 +1737,13 @@ export class ModelRegistry {
 				}
 				continue;
 			}
-			if (cache.fresh && cache.authoritative) {
+			// The bare id is the vendor's own namespace: a row cached there with another root is an
+			// older release's gateway listing. An extension's manager writes its own rows there.
+			const foreignRoots =
+				cacheProviderId === providerId && !this.#runtimeModelManagers.has(providerId)
+					? foreignVendorCacheModelIds(providerId, cache.models)
+					: undefined;
+			if (cache.fresh && cache.authoritative && !foreignRoots) {
 				authoritativeFreshProviders.add(providerId);
 			}
 			// The model cache never persists request headers (#5780): restore
@@ -1777,7 +1787,7 @@ export class ModelRegistry {
 				: undefined;
 			const models: Model<Api>[] = [];
 			for (const cachedModel of cache.models) {
-				if (incompatibleSeeds?.has(cachedModel.id)) continue;
+				if (incompatibleSeeds?.has(cachedModel.id) || foreignRoots?.has(cachedModel.id)) continue;
 				// Shared catalog rows can be projected under another provider id.
 				// That changes policy inputs, so only this projection is rebuilt;
 				// same-provider materialized cache rows stay on the zero-build path.
@@ -4176,6 +4186,8 @@ export class ModelRegistry {
 				cacheDbPath: this.#cacheDbPath,
 				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
+				// The rows' roots are the extension's, even under a built-in provider's bare id.
+				trustsCachedRoots: true,
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);
 					const resolvedKey = isAuthenticated(apiKey) ? apiKey : undefined;
