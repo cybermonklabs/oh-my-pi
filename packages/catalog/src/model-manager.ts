@@ -8,6 +8,7 @@ import { readModelCache, writeModelCache } from "./model-cache";
 import { type GeneratedProvider, getBundledModels } from "./models";
 import { TimeBasedCostShape } from "./pricing";
 import { toModelSpec } from "./provider-models/bundled-references";
+import { resolveModelCacheProviderId } from "./provider-models/cache-provider-id";
 import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
@@ -46,8 +47,14 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	staticModels?: readonly (ModelSpec<TApi> | Model<TApi>)[];
 	/** Optional override for the cache database path. Default: <agent-dir>/models.db. */
 	cacheDbPath?: string;
-	/** Optional provider id override for cache namespacing. Defaults to providerId. */
+	/** Optional provider id override for cache namespacing. Defaults to `cacheBaseUrl`'s namespace, else providerId. */
 	cacheProviderId?: string;
+	/**
+	 * The endpoint discovery reads, for a manager without a `cacheProviderId`: its cache then takes
+	 * that endpoint's namespace (`resolveModelCacheProviderId`), so two endpoints of one provider
+	 * never share cached rows. The provider's own endpoint keeps the bare provider id.
+	 */
+	cacheBaseUrl?: string;
 	/** Maximum cache age in milliseconds before considered stale. Default: 2h (`DEFAULT_CACHE_TTL_MS`). */
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
@@ -257,7 +264,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	if (options.alwaysRefetchDynamicModels && strategy === "online-if-uncached") {
 		strategy = "online";
 	}
-	const cacheProviderId = options.cacheProviderId ?? options.providerId;
+	const cacheProviderId =
+		options.cacheProviderId ??
+		(options.cacheBaseUrl === undefined
+			? options.providerId
+			: resolveModelCacheProviderId(options.providerId, { baseUrl: options.cacheBaseUrl }));
 	const now = options.now ?? Date.now;
 	const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
 	const dbPath = options.cacheDbPath;

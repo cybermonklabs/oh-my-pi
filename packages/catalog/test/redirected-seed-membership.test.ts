@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ModelManagerOptions, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import {
@@ -386,4 +386,42 @@ describe("an api-scoped endpoint override sends only the seeds of the APIs it na
 			});
 		},
 	);
+
+	test("a gateway move with a scope change never offers the old gateway's seed, and the vendor keeps the bare cache", async () => {
+		// Each endpoint has its own cache, so gateway B cannot read gateway A's listing of the judge's
+		// target, which would send the judge to A. The vendor endpoint keeps the bare `openai` cache
+		// that older releases wrote.
+		await withCacheDb(async cacheDbPath => {
+			const gatewayA = "https://gateway-a.example/v1";
+			const gatewayB = "https://gateway-b.example/v1";
+			const options = (baseUrl: string | undefined, baseUrlApis: readonly Api[] | undefined, fetch: FetchImpl) => ({
+				...openaiModelManagerOptions({ apiKey: "k", baseUrl, baseUrlApis, fetch }),
+				cacheDbPath,
+			});
+			const judge = (models: readonly Model[]) => {
+				const row = models.find(model => model.id === "gpt-6-luna-decisions");
+				return row && [row.requestModelId ?? row.id, row.baseUrl];
+			};
+			const live = await resolveProviderModels(
+				options(gatewayA, undefined, listingFetch(["gpt-4o", "openai/gpt-6-luna"])),
+				"online",
+			);
+			expect(judge(live.models)).toEqual(["openai/gpt-6-luna", gatewayA]);
+			const moved = await resolveProviderModels(
+				options(gatewayB, ["openai-decisions"], listingFetch([], { down: true })),
+				"offline",
+			);
+			expect(judge(moved.models)).toBeUndefined();
+
+			await resolveProviderModels(options(undefined, undefined, listingFetch(["gpt-9-cache-probe"])), "online");
+			expect(
+				readModelCache("openai", 3_600_000, Date.now, cacheDbPath)?.models.some(m => m.id === "gpt-9-cache-probe"),
+			).toBe(true);
+			const vendor = await resolveProviderModels(
+				options(undefined, undefined, listingFetch([], { down: true })),
+				"offline",
+			);
+			expect(vendor.models.some(model => model.id === "gpt-9-cache-probe")).toBe(true);
+		});
+	});
 });
