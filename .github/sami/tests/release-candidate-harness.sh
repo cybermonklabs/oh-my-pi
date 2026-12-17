@@ -3,6 +3,14 @@ set -u
 # The script's path, made absolute before any cd, so a relative one works.
 [ -f "${1:-}" ] || { echo "release-candidate.sh harness: no script at [${1:-}]"; echo "release-candidate.sh harness: 0 passed, 1 failed"; exit 2; }
 RC="$(cd "$(dirname -- "$1")" && pwd)/$(basename -- "$1")"; pass=0; failn=0
+# publish's RELEASE_TARGETS, read from the workflow beside the script (RC_WORKFLOW
+# names another copy). The fixture holds the release's three targets, so a
+# workflow that does not publish all three fails V0 and V25 to V27.
+FIXTURE_TARGETS="linux-x64 darwin-arm64 linux-arm64"
+WF="${RC_WORKFLOW:-$(dirname -- "$RC")/../workflows/sami-build.yml}"
+TARGETS="$(awk '/^  publish:$/ { on = 1; next } on && /^  [A-Za-z_][A-Za-z0-9_-]*:$/ { exit } on && /^      RELEASE_TARGETS: / { sub(/^      RELEASE_TARGETS: /, ""); print; exit }' "$WF" 2>/dev/null)"
+[ -n "$TARGETS" ] || { echo "release-candidate.sh harness: UNKNOWN: no publish RELEASE_TARGETS in [$WF]"; echo "release-candidate.sh harness: 0 passed, 1 failed"; exit 2; }
+echo "INFO publish RELEASE_TARGETS ($WF): $TARGETS"
 W=$(mktemp -d); mkdir -p "$W/bin" "$W/repo"
 cat > "$W/bin/gh" <<'GH'
 #!/usr/bin/env bash
@@ -59,11 +67,11 @@ TAG=v18.18.7-sami.20261123-090000
 setup() { # fresh candidate dir
   unset STUB_REFUSE STUB_OTHER STUB_PLANT STUB_RUN STUB_FOREIGN STUB_DISPATCH STUB_SIGNER_REF STUB_EMPTY STUB_GARBLED STUB_TWO STUB_SPLIT STUB_SPLIT2 STUB_SPLIT3 STUB_SWAP STUB_SWAP_WHEN; rm -f "$STUB_SWAP_DONE"
   export RUNNER_TEMP="$W/rt"; rm -rf "$RUNNER_TEMP"; mkdir -p "$RUNNER_TEMP/candidate/release-notes"
-  for t in linux-x64 darwin-arm64; do d="$RUNNER_TEMP/candidate/mise-$t"; mkdir -p "$d"; a="omp-$TAG-$t.tar.gz"
+  for t in $FIXTURE_TARGETS; do d="$RUNNER_TEMP/candidate/mise-$t"; mkdir -p "$d"; a="omp-$TAG-$t.tar.gz"
     head -c 4096 /dev/urandom > "$d/$a"; (cd "$d" && sha256sum "$a" > "$a.sha256"); done
   printf 'Previous release: v18.18.6-sami.20261123-024918 (%s).\n\nnotes body\n' "${PREVC:0:12}" > "$RUNNER_TEMP/candidate/release-notes/carry-notes.md"
   export GITHUB_OUTPUT="$W/out"; : > "$GITHUB_OUTPUT"; export GITHUB_STEP_SUMMARY="$W/sum"; : > "$GITHUB_STEP_SUMMARY"
-  export GITHUB_REPOSITORY=o/r GITHUB_SHA="$SHA" CANDIDATE_BRANCH=release-candidate RUN_ID=4242 RELEASE_TARGETS="linux-x64 darwin-arm64"
+  export GITHUB_REPOSITORY=o/r GITHUB_SHA="$SHA" CANDIDATE_BRANCH=release-candidate RUN_ID=4242 RELEASE_TARGETS="$TARGETS"
   : > "$STUB_LOG"
 }
 case_() { # name want(0|1) msg-regex  -- runs verify in the repo
@@ -76,22 +84,24 @@ case_() { # name want(0|1) msg-regex  -- runs verify in the repo
 }
 setup; case_ V0-good 0 "Verified against run 4242, tag $TAG"
 grep -q "^tag=$TAG$" "$GITHUB_OUTPUT" && echo "PASS V0-output-tag" || { echo "FAIL V0-output-tag"; failn=$((failn+1)); }
-# The publisher gets each archive and its sidecar, byte for byte, by name, and nothing else.
+# The publisher gets each target's archive and sidecar, six files, byte for
+# byte, by name, and nothing else.
 pub_ok() {
   local d="$RUNNER_TEMP/candidate/publish" t f got want=""
-  for t in linux-x64 darwin-arm64; do want+="$d/omp-$TAG-$t.tar.gz"$'\n'"$d/omp-$TAG-$t.tar.gz.sha256"$'\n'; done
-  got="$(sed -n '/^files<<CANDIDATE_FILES_[0-9a-f]*$/,/^CANDIDATE_FILES_[0-9a-f]*$/p' "$GITHUB_OUTPUT" | sed '1d;$d')"
-  [ "$got" = "${want%$'\n'}" ] || return 1
-  got="$(cd "$d" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | paste -sd ' ' -)" || return 1
-  [ "$got" = "omp-$TAG-darwin-arm64.tar.gz omp-$TAG-darwin-arm64.tar.gz.sha256 omp-$TAG-linux-x64.tar.gz omp-$TAG-linux-x64.tar.gz.sha256" ] || return 1
-  for t in linux-x64 darwin-arm64; do for f in "omp-$TAG-$t.tar.gz" "omp-$TAG-$t.tar.gz.sha256"; do cmp -s -- "$RUNNER_TEMP/candidate/mise-$t/$f" "$d/$f" || return 1; done; done
+  for t in $FIXTURE_TARGETS; do want+="$d/omp-$TAG-$t.tar.gz"$'\n'"$d/omp-$TAG-$t.tar.gz.sha256"$'\n'; done
+  want="$(printf '%s' "$want" | LC_ALL=C sort)"
+  got="$(sed -n '/^files<<CANDIDATE_FILES_[0-9a-f]*$/,/^CANDIDATE_FILES_[0-9a-f]*$/p' "$GITHUB_OUTPUT" | sed '1d;$d' | LC_ALL=C sort)"
+  [ "$got" = "$want" ] && [ "$(printf '%s\n' "$got" | wc -l)" = 6 ] || return 1
+  got="$(cd "$d" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)" || return 1
+  [ "$got" = "$(printf '%s\n' "$want" | sed 's|.*/||')" ] || return 1
+  for t in $FIXTURE_TARGETS; do for f in "omp-$TAG-$t.tar.gz" "omp-$TAG-$t.tar.gz.sha256"; do cmp -s -- "$RUNNER_TEMP/candidate/mise-$t/$f" "$d/$f" || return 1; done; done
 }
 pub_ok && echo "PASS V0-publishes-archives-and-sidecars" || { echo "FAIL V0-publishes-archives-and-sidecars"; failn=$((failn+1)); }
 grep -c -- '--source-ref refs/heads/release-candidate' "$STUB_LOG" | sed 's/^/INFO verify calls with source-ref: /'
 grep -c -- '--deny-self-hosted-runners' "$STUB_LOG" | sed 's/^/INFO verify calls with deny-self-hosted: /'
-[ "$(grep -c -- '--cert-identity https://github.com/o/r/.github/workflows/sami-build.yml@refs/heads/release-candidate ' "$STUB_LOG")" = 5 ] && echo "PASS V0-cert-identity" || { echo "FAIL V0-cert-identity"; failn=$((failn+1)); }
+[ "$(grep -c -- '--cert-identity https://github.com/o/r/.github/workflows/sami-build.yml@refs/heads/release-candidate ' "$STUB_LOG")" = 7 ] && echo "PASS V0-cert-identity" || { echo "FAIL V0-cert-identity"; failn=$((failn+1)); }
 setup; touch "$RUNNER_TEMP/candidate/mise-linux-x64/extra"; case_ V1-extra-file 1 'mise-linux-x64 must hold exactly one'
-setup; mkdir -p "$RUNNER_TEMP/candidate/mise-linux-arm64"; case_ V2-extra-artifact 1 'artifact mise-linux-arm64'
+setup; mkdir -p "$RUNNER_TEMP/candidate/mise-linux-musl-x64"; case_ V2-extra-artifact 1 'artifact mise-linux-musl-x64'
 setup; head -c 10 /dev/urandom >> "$RUNNER_TEMP/candidate/mise-linux-x64/omp-$TAG-linux-x64.tar.gz"; case_ V3-swapped-archive 1 'sha256 [0-9a-f]{64}; the candidate run attested [0-9a-f]{64}'
 setup; export STUB_OTHER="omp-$TAG-linux-x64.tar.gz"; case_ V4-archive-attested-by-another-run 1 'has no attestation that run 4242 made'
 setup; export STUB_OTHER="carry-notes.md"; case_ V4b-notes-attested-by-another-run 1 'carry-notes.md: it has no attestation that run 4242 made'
@@ -103,7 +113,15 @@ setup; printf 'Previous release: v18.18.6-sami.20261123-024918 (%s).\nx $(id) `i
 if grep -q '[$`"\\]' <(sed -n '/^notes<</,/^CARRY_NOTES/p' "$GITHUB_OUTPUT" | sed '1d;$d'); then echo "FAIL V9-notes-output-clean"; failn=$((failn+1)); else echo "PASS V9-notes-output-clean"; fi
 setup; d="$RUNNER_TEMP/candidate/mise-linux-x64"; a="omp-$TAG-linux-x64.tar.gz"; echo "extra line" >> "$d/$a.sha256"; case_ V10-sidecar-two-lines 1 'is not exactly one line'
 setup; rm -r "$RUNNER_TEMP/candidate/mise-darwin-arm64"; case_ V11-missing-target 1 'has no mise-darwin-arm64 artifact'
-setup; d="$RUNNER_TEMP/candidate/mise-linux-x64"; for f in "$d"/*; do mv "$f" "${f/$TAG/v18.18.7-bad}"; done; d="$RUNNER_TEMP/candidate/mise-darwin-arm64"; for f in "$d"/*; do mv "$f" "${f/$TAG/v18.18.7-bad}"; done; (cd "$RUNNER_TEMP/candidate/mise-linux-x64" && sha256sum *.tar.gz > "$(ls *.tar.gz).sha256"); (cd "$RUNNER_TEMP/candidate/mise-darwin-arm64" && sha256sum *.tar.gz > "$(ls *.tar.gz).sha256"); case_ V12-bad-tag-shape 1 'is not v<version>-sami'
+# linux-arm64 is a release target: without its archive, its sidecar or its
+# archive's attestation, verify fails and writes no publish output.
+setup; rm "$RUNNER_TEMP/candidate/mise-linux-arm64/omp-$TAG-linux-arm64.tar.gz"; case_ V25-linux-arm64-archive-missing 1 'mise-linux-arm64 must hold exactly one omp-<tag>-linux-arm64\.tar\.gz'
+[ -s "$GITHUB_OUTPUT" ] && { echo "FAIL V25-nothing-published"; failn=$((failn+1)); } || echo "PASS V25-nothing-published"
+setup; rm "$RUNNER_TEMP/candidate/mise-linux-arm64/omp-$TAG-linux-arm64.tar.gz.sha256"; case_ V26-linux-arm64-sidecar-missing 1 'mise-linux-arm64 must hold exactly one omp-<tag>-linux-arm64\.tar\.gz'
+[ -s "$GITHUB_OUTPUT" ] && { echo "FAIL V26-nothing-published"; failn=$((failn+1)); } || echo "PASS V26-nothing-published"
+setup; export STUB_REFUSE="omp-$TAG-linux-arm64.tar.gz"; case_ V27-linux-arm64-attestation-missing 1 'linux-arm64\.tar\.gz: gh attestation verify refused it'
+[ -s "$GITHUB_OUTPUT" ] && { echo "FAIL V27-nothing-published"; failn=$((failn+1)); } || echo "PASS V27-nothing-published"
+setup; for t in $FIXTURE_TARGETS; do d="$RUNNER_TEMP/candidate/mise-$t"; for f in "$d"/*; do mv "$f" "${f/$TAG/v18.18.7-bad}"; done; (cd "$d" && sha256sum *.tar.gz > "$(ls *.tar.gz).sha256"); done; case_ V12-bad-tag-shape 1 'is not v<version>-sami'
 setup; export STUB_RUN=42420 ; case_ V13-run-id-prefix-is-not-the-run 1 'has no attestation that run 4242 made'
 setup; export STUB_OTHER="omp-$TAG-linux-x64.tar.gz" STUB_PLANT="https://github.com/o/r/actions/runs/4242/attempts/1"; case_ V14-run-url-planted-elsewhere-in-json 1 'has no attestation that run 4242 made'
 setup; export STUB_DISPATCH="omp-$TAG-linux-x64.tar.gz"; case_ V15-dispatch-triggered-attestation 1 'linux-x64.tar.gz: it has no attestation that run 4242 made'
