@@ -1942,10 +1942,15 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a reader: a write-only open that does
 	/// not wait fails with ENXIO when it has none. No other test's process
-	/// spawn is under way meanwhile ([`crate::tests::SPAWNS`]), so an end this
-	/// process closed is not seen in a copy.
+	/// spawn or fork is under way meanwhile ([`crate::tests::SPAWNS`]), so an
+	/// end this process closed is not seen in a copy.
 	fn has_reader(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
+		reader_there(path)
+	}
+
+	/// [`has_reader`] for a test that holds [`crate::tests::SPAWNS`] itself.
+	fn reader_there(path: &Path) -> bool {
 		match fs::OpenOptions::new()
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -1959,10 +1964,15 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a writer: a reader that does not wait
 	/// reads end of file when it has none, and would block when it has one.
-	/// No other test's process spawn is under way meanwhile, as for
+	/// No other test's process spawn or fork is under way meanwhile, as for
 	/// [`has_reader`].
 	fn has_writer(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
+		writer_there(path)
+	}
+
+	/// [`has_writer`] for a test that holds [`crate::tests::SPAWNS`] itself.
+	fn writer_there(path: &Path) -> bool {
 		let mut reader = fs::OpenOptions::new()
 			.read(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -2120,13 +2130,16 @@ mod tests {
 	}
 
 	/// A reader of `path` that holds bytes a writer wrote and left: `ab` waits
-	/// in the FIFO, which has no writer.
+	/// in the FIFO, which has no writer. No other test's process spawn or fork
+	/// is under way while the writer is open ([`crate::tests::SPAWNS`]), so no
+	/// child holds a copy of it that would end a read open's wait.
 	fn leftover(path: &Path) -> fs::File {
 		let other = fs::OpenOptions::new()
 			.read(true)
 			.custom_flags(libc::O_NONBLOCK)
 			.open(path)
 			.unwrap();
+		let _no_spawn = crate::tests::SPAWNS.read();
 		let mut writer = fs::OpenOptions::new()
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -2337,8 +2350,13 @@ mod tests {
 			.expect("no result 10 s after the writer opened")
 			.unwrap();
 		assert!(!opened.shared.slot.lock().rescued, "a look took the open");
+		// No other test's process spawn or fork is under way from the close
+		// to the write ([`crate::tests::SPAWNS`]), so no child's copy of an
+		// end this process closed is still a reader.
+		let no_spawn = crate::tests::SPAWNS.read();
 		drop(reader);
 		let wrote = writer.write_all(b"x");
+		drop(no_spawn);
 		drop((opened, writer));
 		assert_eq!(
 			wrote.as_ref().map_err(io::Error::kind).err(),
@@ -2668,8 +2686,13 @@ mod tests {
 	/// a reader for ever: pi-shell's `cat < f & kill %%; /bin/cat < f &` then
 	/// `echo hi > f`, while a sibling test forked. The child here is forked
 	/// from the dropping thread once the drop holds its end, and keeps what it
-	/// got until the test has looked at the FIFO. For a helper that opens the
-	/// pin, and one that opens the path (an open that creates).
+	/// got until the test has looked at the FIFO. The child never runs `exec`,
+	/// so until it exits it holds a copy of every descriptor of this process,
+	/// other tests' FIFO ends included: the test holds
+	/// [`crate::tests::SPAWNS`] for writing from before the fork until the
+	/// child has exited, so no other test looks for an end meanwhile, and it
+	/// looks at its own FIFO without taking that lock again. For a helper that
+	/// opens the pin, and one that opens the path (an open that creates).
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_process_forked_while_the_drop_holds_its_end_gets_no_copy_of_it() {
@@ -2680,8 +2703,8 @@ mod tests {
 		};
 		for creates in [false, true] {
 			for (open, end_left, what) in [
-				(read_end as Open, has_writer as fn(&Path) -> bool, "writer"),
-				(write_end, has_reader, "reader"),
+				(read_end as Open, writer_there as fn(&Path) -> bool, "writer"),
+				(write_end, reader_there, "reader"),
 			] {
 				let (_dir, path) = new_fifo();
 				let opened = helper(&path, Slot { hold: true, ..Slot::default() }, creates, open);
@@ -2706,6 +2729,7 @@ mod tests {
 					}
 					child_pid.store(pid, Ordering::SeqCst);
 				});
+				let spawning = crate::tests::SPAWNS.write();
 				drop(opened);
 				let pid = child.load(Ordering::SeqCst);
 				assert!(pid > 0, "creates {creates}: the hook did not fork: {pid}");
@@ -2714,6 +2738,7 @@ mod tests {
 				let mut status = 0;
 				// SAFETY: `pid` is this test's child; `status` is writable.
 				assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid, "waitpid");
+				drop(spawning);
 				drop(go_r);
 				assert!(
 					!left,
