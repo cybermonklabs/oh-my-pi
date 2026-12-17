@@ -1601,6 +1601,38 @@ describe("model cache materialized round trip", () => {
 		}
 	});
 
+	it("keeps a cached bare runner wire id when its bundled row changes target", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-deepinfra-runner-bare-"));
+		try {
+			const id = "black-forest-labs/FLUX-2-pro";
+			const options = {
+				...deepinfraModelManagerOptions({
+					fetch: async () => Response.json({ data: [{ id, metadata: { tags: ["chat"] } }] }),
+				}),
+				cacheDbPath: path.join(tempDir, "models.db"),
+			};
+			const live = await resolveProviderModels(options, "online");
+			const listed = live.models.find(model => model.id === id);
+			expect(listed?.requestModelId ?? listed?.id).toBe(id);
+
+			const runner = getBundledModel("deepinfra", id)!;
+			const offline = await resolveProviderModels(
+				{
+					...options,
+					staticModels: [
+						{ ...toModelSpec(runner), name: "Updated runner", requestModelId: "bundled-unlisted-new-target" },
+					],
+				},
+				"offline",
+			);
+			const row = offline.models.find(model => model.id === id);
+			expect(row).toMatchObject({ name: "Updated runner", kind: "image" });
+			expect(row?.requestModelId ?? row?.id).toBe(id);
+		} finally {
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("preserves static long-context pricing through dynamic refresh and cache restore", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-tiered-cost-"));
 		const dbPath = path.join(tempDir, "models.db");
