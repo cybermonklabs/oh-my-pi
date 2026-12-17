@@ -23,8 +23,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, isPidAlive, logger } from "@oh-my-pi/pi-utils";
-import type { Browser, CDPSession } from "puppeteer-core";
+import type { Browser, CDPSession, Connection } from "puppeteer-core";
 import { daemonRuntimeDir } from "../../launch/paths";
+import { browserConnection } from "./launch";
 
 /** Identifies one shared-browser daemon's target registry. */
 export interface SharedTargetScope {
@@ -209,10 +210,16 @@ export async function collectOrphanTargets(
 const CLOSE_CONFIRM_TIMEOUT_MS = 5_000;
 
 /**
- * Close a page target by id through a fresh CDP session. Returns true only
+ * Close a page target by id on the browser's root connection. Returns true only
  * when CDP reports the target destroyed or confirms it no longer exists; a
  * dropped connection or transient protocol failure returns false so durable
- * ownership remains available for a later retry.
+ * ownership remains available for a later retry. Never throws.
+ *
+ * A browser-target session per call would fail two ways: `Browser#target()` can
+ * name another DevTools client's browser target, gone once that client left, and
+ * overlapping such sessions make puppeteer lose the browser target
+ * (puppeteer#15750). Puppeteer enables target discovery on the root connection
+ * when it connects, so `Target.targetDestroyed` arrives there.
  *
  * `Target.closeTarget` answers `success` once Chromium has started closing the
  * page, not once it is gone: the target stays listed until its renderer has
@@ -228,22 +235,21 @@ export async function closeCdpTarget(
 	targetId: string,
 	confirmTimeoutMs = CLOSE_CONFIRM_TIMEOUT_MS,
 ): Promise<boolean> {
-	const session = await browser
-		.target()
-		.createCDPSession()
-		.catch(() => null);
-	if (!session) return false;
+	let connection: Connection;
+	try {
+		connection = browserConnection(browser);
+	} catch {
+		return false;
+	}
 	const destroyed = Promise.withResolvers<boolean>();
 	const onDestroyed = (event: { targetId: string }): void => {
 		if (event.targetId === targetId) destroyed.resolve(true);
 	};
-	session.on("Target.targetDestroyed", onDestroyed);
+	connection.on("Target.targetDestroyed", onDestroyed);
 	let timer: NodeJS.Timeout | undefined;
 	try {
 		try {
-			// Discovery is on before the close, so its `targetDestroyed` cannot be missed.
-			await session.send("Target.setDiscoverTargets", { discover: true });
-			const result = await session.send("Target.closeTarget", { targetId });
+			const result = await connection.send("Target.closeTarget", { targetId });
 			if (result.success) {
 				timer = setTimeout(() => destroyed.resolve(false), confirmTimeoutMs);
 				if (await destroyed.promise) return true;
@@ -253,15 +259,14 @@ export async function closeCdpTarget(
 			// target. Confirm absence before treating the cleanup as complete.
 		}
 		try {
-			const { targetInfos } = await session.send("Target.getTargets");
+			const { targetInfos } = await connection.send("Target.getTargets");
 			return !targetInfos.some(info => info.targetId === targetId);
 		} catch {
 			return false;
 		}
 	} finally {
 		clearTimeout(timer);
-		session.off("Target.targetDestroyed", onDestroyed);
-		await session.detach().catch(() => undefined);
+		connection.off("Target.targetDestroyed", onDestroyed);
 	}
 }
 
