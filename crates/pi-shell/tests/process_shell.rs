@@ -770,23 +770,45 @@ type LoginRun = Box<dyn Fn(&OsStr) -> Outcome>;
 /// nothing. Before the case, obash under the library must still name a
 /// witness account's own home for `~witness` (root, daemon or nobody: the
 /// first that is not the test's own user, whose entry the library does
-/// change), or a library that changed every entry would pass.
+/// change), or a library that changed every entry would pass. A machine
+/// with no C compiler (no `cc`, or macOS without its developer tools,
+/// `xcode-select -p` failing) cannot build the library: the test says so.
+/// A compiler that runs and fails is a broken fixture, and fails the test.
 /// `None`, the test reported uncompared, where neither can be made.
 fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Option<LoginRun> {
 	if cfg!(target_os = "macos") {
 		let (src, lib) = (dir.join("pw.c"), dir.join("pw.dylib"));
 		fs::write(&src, PW_INTERPOSER).expect("write the library's source");
-		let built = Command::new("cc")
-			.args(["-dynamiclib", "-o"])
-			.arg(&lib)
-			.arg(&src)
-			.output();
-		if !built.as_ref().is_ok_and(|out| out.status.success()) {
+		let tools = Command::new("xcode-select").arg("-p").output();
+		if !tools.as_ref().is_ok_and(|out| out.status.success()) {
 			zsh_oracle::uncompared(&format!(
-				"no library to give the shell a password database home: cc: {built:?}"
+				"no developer tools to build a library giving the shell a password database home: \
+				 xcode-select -p: {tools:?}"
 			));
 			return None;
 		}
+		let built = match Command::new("cc")
+			.args(["-dynamiclib", "-o"])
+			.arg(&lib)
+			.arg(&src)
+			.output()
+		{
+			Ok(out) => out,
+			Err(err) if err.kind() == io::ErrorKind::NotFound => {
+				zsh_oracle::uncompared(&format!(
+					"no C compiler (`cc`) to build a library giving the shell a password database \
+					 home: {err}"
+				));
+				return None;
+			},
+			Err(err) => panic!("the password database library's compiler could not start: {err}"),
+		};
+		assert!(
+			built.status.success(),
+			"the password database library did not build ({}): {}",
+			built.status,
+			String::from_utf8_lossy(&built.stderr)
+		);
 		let home = home.to_owned();
 		let run = move |program: &OsStr, args: &[&str]| {
 			Run::new(program, "bash", args)

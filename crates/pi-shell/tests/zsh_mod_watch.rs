@@ -259,9 +259,12 @@ fn database() -> Result<(Vec<String>, String, std::time::SystemTime), String> {
 /// would compare equal too). obash and the real zsh read the database one
 /// after the other, between two readings of it: where a login or logout
 /// came between those, both shells may be right and differ, so the script
-/// runs again, at most three times. A reading that fails, or a database
-/// that never held still, is a broken fixture and fails the test; only a
-/// machine whose database holds no session compares nothing, and says so.
+/// runs again, at most three times. Whether the database is empty is
+/// decided the same way, only by two readings that agree, so a login
+/// between `who -q` and obash's own reading is retried, not taken for a
+/// disagreement. A reading that fails, or a database that never held still,
+/// is a broken fixture and fails the test; only a machine whose database
+/// holds no session in two agreeing readings compares nothing, and says so.
 #[cfg(target_os = "macos")]
 #[test]
 fn zsh_mod_watch_log_matches_zsh() {
@@ -292,12 +295,17 @@ fn zsh_mod_watch_log_matches_zsh() {
 	'script: for i in 0..3 {
 		for _ in 0..3 {
 			let before = database().unwrap_or_else(|why| panic!("{why}"));
-			let (users, logged) = (&before.0, &before.1);
-			let Some(user) = users.first().cloned() else {
+			let Some(user) = before.0.first().cloned() else {
+				let after = database()
+					.unwrap_or_else(|why| panic!("the second reading of the login database: {why}"));
+				if after != before {
+					continue;
+				}
 				// Only where obash sees no session either is the database empty.
 				assert!(
-					logged.trim().is_empty(),
-					"`who -q` lists no session where obash's own `log` lists: {logged:?}"
+					before.1.trim().is_empty(),
+					"`who -q` lists no session where obash's own `log` lists, twice: {:?}",
+					before.1
 				);
 				zsh_oracle::uncompared(
 					"the machine's login database holds no session, so no `log` of a login database \
