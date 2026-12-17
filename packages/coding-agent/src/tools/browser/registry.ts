@@ -58,6 +58,11 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	pid?: number;
 	/** OMP-owned temp Chromium profile directory removed on dispose (process-local headless launches). */
 	userDataDir?: string;
+	/**
+	 * The Chromium profile omp launched this browser on and owns (process-local and project-shared headless). Tabs stage
+	 * downloads in it (`downloadStagingDirectory`); a browser omp attached to has none.
+	 */
+	ownedProfileDir?: string;
 	/** Broker daemon backing this handle; dispose disconnects rather than stopping a shared browser. */
 	sharedDaemon?: { name: string; projectDir: string };
 	/** Exactly this acquisition's lease; other consumers keep their own. */
@@ -243,6 +248,7 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 			browser,
 			wsEndpoint,
 			userDataDir,
+			ownedProfileDir: userDataDir,
 			refCount: 0,
 			stealth: { browserSession: null, override: null },
 		};
@@ -517,6 +523,7 @@ async function openSharedHeadlessHandle(
 			kind,
 			browser,
 			wsEndpoint: shared.wsEndpoint,
+			ownedProfileDir: shared.userDataDir,
 			sharedDaemon: { name: shared.daemonName, projectDir: shared.projectDir },
 			daemonLease: shared.lease,
 			refCount: 0,

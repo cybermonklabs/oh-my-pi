@@ -9,7 +9,7 @@ import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { resolveInitScriptSources } from "@oh-my-pi/pi-coding-agent/tools/browser/open-options";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { DownloadManager } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
+import { DownloadManager, downloadStagingDirectory } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
 	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
@@ -20,12 +20,23 @@ import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { CLAUDE_TRACE_DEBUG_CERT, CLAUDE_TRACE_DEBUG_KEY } from "@oh-my-pi/pi-coding-agent/cli/claude-trace-cli";
-import type { Browser, Page } from "puppeteer-core";
+import type { Browser, CDPSession, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const tempDirs: string[] = [];
+
+/** `promise`, or a failure naming `what` once `ms` pass, so a wait whose event never comes ends inside the test. */
+async function within<T>(ms: number, what: string, promise: Promise<T>): Promise<T> {
+	const expired = Promise.withResolvers<never>();
+	const timer = setTimeout(() => expired.reject(new Error(`${what} did not happen within ${ms}ms`)), ms);
+	try {
+		return await Promise.race([promise, expired.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 function browserHost(cwd: string = process.cwd(), settings: Record<string, unknown> = {}) {
 	const session: ToolSession = {
@@ -107,10 +118,13 @@ describe("browser open options CDP helpers", () => {
 	async function fakeDownloads(
 		send: (method: string, params: unknown) => Promise<unknown> = async () => undefined,
 		perTab = true,
+		staged = false,
 	) {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
 		const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
 		tempDirs.push(directory, elsewhere);
+		// A browser omp owns stages downloads inside its profile; `elsewhere` stands for that profile.
+		const staging = staged ? downloadStagingDirectory(elsewhere) : undefined;
 		const listeners = new Map<string, (event: unknown) => void>();
 		const session = {
 			on: (event: string, listener: (event: unknown) => void) => listeners.set(event, listener),
@@ -120,7 +134,7 @@ describe("browser open options CDP helpers", () => {
 		};
 		const browser = { target: () => ({ createCDPSession: async () => session }) } as unknown as Browser;
 		const page = { frames: () => [{ _id: "frame" }], browserContext: () => ({}) } as unknown as Page;
-		const downloads = new DownloadManager(browser, page, "tab", { perTab, pageEvents: false });
+		const downloads = new DownloadManager(browser, page, "tab", { perTab, pageEvents: false, staging });
 		const complete = async (
 			guid: unknown,
 			filePath: string | undefined,
@@ -134,8 +148,33 @@ describe("browser open options CDP helpers", () => {
 			listeners.get("Browser.downloadProgress")!({ guid, state: "completed", receivedBytes: 5, filePath });
 			return (await waiting).path;
 		};
-		return { directory, elsewhere, downloads, complete };
+		return { directory, elsewhere, staging, downloads, complete };
 	}
+
+	it("fails the wait, naming the staged file, when a download cannot leave the staging folder", async () => {
+		const { directory, staging, complete } = await fakeDownloads(undefined, true, true);
+		const guid = crypto.randomUUID();
+		const saved = path.join(staging!, guid);
+		await Bun.write(saved, "bytes");
+		// A directory where the download would go keeps it from being moved there.
+		await fs.mkdir(path.join(directory, "report.txt"));
+
+		const error = await rejectionOf(complete(guid, saved));
+		expect(error).toBeInstanceOf(ToolError);
+		expect((error as Error).message).toContain(saved);
+		expect(await fs.readdir(directory)).toEqual(["report.txt"]);
+	});
+
+	it("moves a staged download without a usable name into the tab's folder under its GUID", async () => {
+		const { directory, staging, complete } = await fakeDownloads(undefined, true, true);
+		const guid = crypto.randomUUID();
+		const saved = path.join(staging!, guid);
+		await Bun.write(saved, "bytes");
+
+		expect(await complete(guid, saved, "..")).toBe(path.join(directory, guid));
+		expect(await Bun.file(path.join(directory, guid)).text()).toBe("bytes");
+		expect(await fs.readdir(staging!)).toEqual([]);
+	});
 
 	it("moves only a file saved under its download GUID, under the last segment of the suggested name", async () => {
 		const { directory, elsewhere, complete } = await fakeDownloads();
@@ -619,73 +658,195 @@ await Promise.withResolvers().promise;`;
 
 	it("saves each tab's downloads into its own downloads directory, also after another tab closes", async () => {
 		let served = 0;
-		const gateReached = Promise.withResolvers<void>();
-		const gateOpened = Promise.withResolvers<void>();
-		const server = Bun.serve({
-			port: 0,
-			async fetch(request) {
-				const url = new URL(request.url);
-				const tab = url.searchParams.get("tab");
-				if (url.pathname === "/gate") {
-					gateReached.resolve();
-					await gateOpened.promise;
-					return new Response("open");
-				}
-				if (url.pathname === "/file") {
-					return new Response(`tab ${tab}, download ${++served}\n`, {
-						headers: {
-							"content-type": "application/octet-stream",
-							"content-disposition": 'attachment; filename="fixture.bin"',
-						},
-					});
-				}
-				return new Response(`<a id="download" href="/file?tab=${tab}">download</a>`, {
-					headers: { "content-type": "text/html" },
-				});
-			},
-		});
-		const first = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
-		const second = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
-		tempDirs.push(first, second);
+		// Each tab's run waits at its own gate with its download wait armed, until the test opens the gate.
+		const gates = {
+			first: { reached: Promise.withResolvers<void>(), opened: Promise.withResolvers<void>() },
+			second: { reached: Promise.withResolvers<void>(), opened: Promise.withResolvers<void>() },
+		};
+		let server: Bun.Server<undefined> | undefined;
+		let stagingWatcher: nodeFs.FSWatcher | undefined;
+		let firstPage: CDPSession | undefined;
 		try {
+			const first = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
+			tempDirs.push(first);
+			const second = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
+			tempDirs.push(second);
+			server = Bun.serve({
+				port: 0,
+				async fetch(request) {
+					const url = new URL(request.url);
+					const tab = url.searchParams.get("tab");
+					if (url.pathname === "/gate") {
+						const gate = tab === "first" || tab === "second" ? gates[tab] : undefined;
+						if (!gate) return new Response("no such gate", { status: 404 });
+						gate.reached.resolve();
+						await gate.opened.promise;
+						return new Response("open");
+					}
+					if (url.pathname === "/file") {
+						return new Response(`tab ${tab}, download ${++served}\n`, {
+							headers: {
+								"content-type": "application/octet-stream",
+								"content-disposition": 'attachment; filename="fixture.bin"',
+							},
+						});
+					}
+					return new Response(`<a id="download" href="/file?tab=${tab}">download</a>`, {
+						headers: { "content-type": "text/html" },
+					});
+				},
+			});
+			const origin = server.url.href;
 			const invoke = browserHost();
-			const download = async (name: string, beforeClick = "") =>
+			const click = "await tab.evaluate(() => document.querySelector('#download').click());";
+			// `tab.title()` returns once the wait has pointed the browser's downloads at the tab.
+			const download = async (name: string, gate?: keyof typeof gates) =>
 				returnedValue(
 					await invoke({
 						action: "run",
 						name,
 						code: [
 							"const pending = tab.waitForDownload({ timeout: 5000 });",
-							beforeClick,
-							"await tab.evaluate(() => document.querySelector('#download').click());",
+							gate ? `await tab.title(); await fetch(${JSON.stringify(`${origin}gate?tab=${gate}`)});` : "",
+							click,
 							"return await pending;",
 						].join("\n"),
 					}),
 				) as { path: string };
 			const firstTab = `download-${crypto.randomUUID()}`;
 			const secondTab = `download-${crypto.randomUUID()}`;
-			await invoke({ action: "open", name: firstTab, url: `${server.url.href}?tab=first`, downloads: first });
+			await invoke({ action: "open", name: firstTab, url: `${origin}?tab=first`, downloads: first });
+			await invoke({ action: "open", name: secondTab, url: `${origin}?tab=second`, downloads: second });
+			const tab = getTab(firstTab);
+			if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
 
-			// `tab.title()` waits until the first tab's wait has pointed the browser's download folder at its own; the
-			// second tab then opens and points it at its own before the first tab's download starts.
-			const gate = JSON.stringify(`${server.url.href}gate`);
-			const firstDownload = download(firstTab, `await tab.title(); await fetch(${gate});`);
-			await gateReached.promise;
-			await invoke({ action: "open", name: secondTab, url: `${server.url.href}?tab=second`, downloads: second });
-			gateOpened.resolve();
+			// The first download's GUID, from Chromium's own event on the first tab's page, and the names Chromium saves
+			// under in the staging folder of the browser's profile: the download must go through it, never a tab's folder.
+			if (!tab.browser.ownedProfileDir) throw new Error("Expected a browser omp owns");
+			const pageTarget = tab.browser.browser.targets().find(target => target.url() === `${origin}?tab=first`);
+			if (!pageTarget) throw new Error("Expected the first tab's page target");
+			firstPage = await pageTarget.createCDPSession();
+			const firstGuid = Promise.withResolvers<string>();
+			firstPage.on("Page.downloadWillBegin", event => {
+				if (event.url.endsWith("/file?tab=first")) firstGuid.resolve(event.guid);
+			});
+			await firstPage.send("Page.enable");
+			const staged = new Set<string>();
+			let onStaged = () => {};
+			stagingWatcher = nodeFs.watch(downloadStagingDirectory(tab.browser.ownedProfileDir), (_event, name) => {
+				if (!name) return;
+				staged.add(name);
+				onStaged();
+			});
+			const stagedAs = (guid: string) => {
+				const seen = Promise.withResolvers<void>();
+				onStaged = () => {
+					if (staged.has(guid) || staged.has(`${guid}.crdownload`)) seen.resolve();
+				};
+				onStaged();
+				return seen.promise;
+			};
+
+			// The first tab's wait is pending when the second tab's wait points the browser's downloads at it; no tab
+			// opens inside either wait.
+			const firstDownload = download(firstTab, "first");
+			firstDownload.catch(() => undefined);
+			await within(5000, "the first tab's run reaching its gate", gates.first.reached.promise);
+			const secondDownload = download(secondTab, "second");
+			secondDownload.catch(() => undefined);
+			await within(5000, "the second tab's run reaching its gate", gates.second.reached.promise);
+			gates.first.opened.resolve();
 			expect((await firstDownload).path).toBe(path.join(first, "fixture.bin"));
 			expect(await Bun.file(path.join(first, "fixture.bin")).text()).toBe("tab first, download 1\n");
+			const guid = await within(1000, "Chromium announcing the first tab's download", firstGuid.promise);
+			await within(1000, "Chromium saving the first tab's download in the staging folder", stagedAs(guid));
 			expect(await fs.readdir(second)).toEqual([]);
 
-			expect((await download(secondTab)).path).toBe(path.join(second, "fixture.bin"));
+			gates.second.opened.resolve();
+			expect((await secondDownload).path).toBe(path.join(second, "fixture.bin"));
 			expect(await Bun.file(path.join(second, "fixture.bin")).text()).toBe("tab second, download 2\n");
 
 			await invoke({ action: "close", name: secondTab });
 			expect((await download(firstTab)).path).toBe(path.join(first, "fixture.bin"));
 			expect(await Bun.file(path.join(first, "fixture.bin")).text()).toBe("tab first, download 3\n");
 		} finally {
-			gateOpened.resolve();
-			server.stop(true);
+			gates.first.opened.resolve();
+			gates.second.opened.resolve();
+			server?.stop(true);
+			stagingWatcher?.close();
+			await firstPage?.detach().catch(() => undefined);
+		}
+	}, 20_000);
+
+	it("keeps a download no tab started out of a tab's downloads directory, and removes it with the browser", async () => {
+		let server: Bun.Server<undefined> | undefined;
+		let other: Page | undefined;
+		try {
+			const folder = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
+			tempDirs.push(folder);
+			server = Bun.serve({
+				port: 0,
+				fetch(request) {
+					const url = new URL(request.url);
+					const tab = url.searchParams.get("tab");
+					if (url.pathname === "/file") {
+						return new Response(`${tab}\n`, {
+							headers: {
+								"content-type": "application/octet-stream",
+								"content-disposition": 'attachment; filename="fixture.bin"',
+							},
+						});
+					}
+					return new Response(`<a id="download" href="/file?tab=${tab}">download</a>`, {
+						headers: { "content-type": "text/html" },
+					});
+				},
+			});
+			const invoke = browserHost();
+			const name = `download-${crypto.randomUUID()}`;
+			// Opening the tab with a folder sets the browser's download behavior, which covers every download of the
+			// browser context: Chromium's own (its optimization-guide models) and those of pages no tab drives.
+			await invoke({ action: "open", name, url: `${server.url.href}?tab=own`, downloads: folder });
+			const tab = getTab(name);
+			if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
+			const profile = tab.browser.ownedProfileDir;
+			if (!profile) throw new Error("Expected a browser omp owns");
+			other = await tab.browser.browser.newPage();
+			const events = await other.createCDPSession();
+			const began = Promise.withResolvers<string>();
+			const ended = Promise.withResolvers<string>();
+			events.on("Page.downloadWillBegin", event => began.resolve(event.guid));
+			events.on("Page.downloadProgress", event => {
+				if (event.state !== "inProgress") ended.resolve(event.state);
+			});
+			await events.send("Page.enable");
+			await other.goto(`${server.url.href}?tab=other`);
+			await other.click("#download");
+			expect(await within(5000, "the other page's download ending", ended.promise)).toBe("completed");
+			expect(await fs.readdir(folder)).toEqual([]);
+
+			const own = returnedValue(
+				await invoke({
+					action: "run",
+					name,
+					code: [
+						"const pending = tab.waitForDownload({ timeout: 5000 });",
+						"await tab.evaluate(() => document.querySelector('#download').click());",
+						"return await pending;",
+					].join("\n"),
+				}),
+			) as { path: string };
+			expect(own.path).toBe(path.join(folder, "fixture.bin"));
+			expect(await fs.readdir(folder)).toEqual(["fixture.bin"]);
+
+			// Nobody claims the other page's file: it stays in the profile's staging folder and goes with the profile.
+			const staging = downloadStagingDirectory(profile);
+			expect(await fs.readdir(staging)).toContain(await began.promise);
+			await releaseAllTabs({ kill: true });
+			expect(await rejectionOf(fs.readdir(staging))).toMatchObject({ code: "ENOENT" });
+		} finally {
+			server?.stop(true);
+			await other?.close().catch(() => undefined);
 		}
 	}, 20_000);
 

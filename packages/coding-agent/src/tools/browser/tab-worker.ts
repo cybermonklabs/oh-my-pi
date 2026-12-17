@@ -1838,6 +1838,7 @@ export class WorkerCore {
 			this.#downloads = new DownloadManager(this.#browser, this.#page, this.#targetId, {
 				perTab: !this.#userDriven,
 				pageEvents: payload.mode === "attach" && payload.relay === true,
+				staging: payload.downloadStaging,
 			});
 			await this.#downloads.start(payload.downloadsPath);
 			const baseUserAgent = await this.#page.evaluate(() => navigator.userAgent);

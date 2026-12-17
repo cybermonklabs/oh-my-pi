@@ -44,6 +44,7 @@ import stealthWorkerScript from "../puppeteer/13_stealth_worker.txt" with { type
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { withDownload } from "../../downloads/activity";
 import { findUserDataDirInArgs, gracefulKillTreeOnce, probeCdpResponse } from "./attach";
+import { downloadStagingDirectory } from "./downloads";
 
 export const DEFAULT_VIEWPORT = { width: 1365, height: 768, deviceScaleFactor: 1.25 };
 
@@ -830,6 +831,23 @@ export async function discardOwnedProfileSessions(userDataDir: string): Promise<
 		await removeWithRetries(path.join(userDataDir, "Default", "Sessions"));
 	} catch (error) {
 		logger.warn("Could not discard browser profile session state", {
+			userDataDir,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+/**
+ * Remove the download staging folder of a persistent profile OMP owns (`downloadStagingDirectory`). What a
+ * previous Chromium left there is unclaimed: each tab moved its own downloads out, and a download that could not
+ * leave was reported as a failure, not as a path. Call this before a Chromium process starts on the profile, never
+ * while one runs (its downloads in flight live there). Best-effort, like {@link discardOwnedProfileSessions}.
+ */
+export async function discardOwnedProfileDownloads(userDataDir: string): Promise<void> {
+	try {
+		await removeWithRetries(downloadStagingDirectory(userDataDir));
+	} catch (error) {
+		logger.warn("Could not discard browser profile download staging", {
 			userDataDir,
 			error: error instanceof Error ? error.message : String(error),
 		});

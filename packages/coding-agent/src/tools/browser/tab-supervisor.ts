@@ -39,6 +39,7 @@ import {
 	releaseBrowser,
 	type TernBrowserHandle,
 } from "./registry";
+import { downloadStagingDirectory } from "./downloads";
 import {
 	type AttachPage,
 	ownsPage,
@@ -1922,6 +1923,11 @@ function sweepClosedTabUploads(): void {
 	void sweepUploadStaging(live, now).catch(() => undefined);
 }
 
+/** The download staging folder of a browser omp launched and owns, in its profile; none for a browser omp attached to. */
+function ownedDownloadStaging(browser: PuppeteerBrowserHandle): string | undefined {
+	return browser.ownedProfileDir === undefined ? undefined : downloadStagingDirectory(browser.ownedProfileDir);
+}
+
 async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTabOptions): Promise<WorkerInitPayload> {
 	const safeDir = getPuppeteerDir();
 	const uploadDir = newUploadStagingDir();
@@ -1940,6 +1946,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 			allowedDomains: opts.allowedDomains,
 			initScripts: opts.initScripts,
 			downloadsPath: opts.downloadsPath,
+			downloadStaging: ownedDownloadStaging(browser),
 			userAgent: opts.userAgent,
 			ignoreHttpsErrors: opts.ignoreHttpsErrors,
 		};
@@ -1978,6 +1985,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		allowedDomains: opts.allowedDomains,
 		initScripts: opts.initScripts,
 		downloadsPath: opts.downloadsPath,
+		downloadStaging: ownedDownloadStaging(browser),
 		userAgent: opts.userAgent,
 		ignoreHttpsErrors: opts.ignoreHttpsErrors,
 		userDriven,
@@ -2199,6 +2207,7 @@ async function recycleTimedOutWorkerTab(
 		allowedDomains: tab.allowedDomains,
 		// The override's CDP session died with the old worker.
 		ignoreHttpsErrors: tab.ignoreHttpsErrors,
+		downloadStaging: ownedDownloadStaging(tab.browser),
 		// Unblock a wedged page (open JS dialog, hung navigation) before adopting it —
 		// otherwise init stalls, times out, and the tab gets force-killed.
 		recover: opts.recover ?? true,

@@ -72,6 +72,11 @@ export type WorkerInitPayload =
 			initScripts?: string[];
 			/** Absolute directory enabled for completed downloads. */
 			downloadsPath?: string;
+			/**
+			 * Where Chromium saves this browser's downloads, in the profile of a browser omp launched and owns
+			 * (`downloadStagingDirectory`); unset for a browser omp attached to.
+			 */
+			downloadStaging?: string;
 			/** Explicit tab user agent applied during worker initialization. */
 			userAgent?: string;
 			/** Ignore invalid HTTPS certificates for this page. */
@@ -92,6 +97,11 @@ export type WorkerInitPayload =
 			initScripts?: string[];
 			/** Absolute directory enabled for completed downloads. */
 			downloadsPath?: string;
+			/**
+			 * Where Chromium saves this browser's downloads, in the profile of a browser omp launched and owns
+			 * (`downloadStagingDirectory`); unset for a browser omp attached to.
+			 */
+			downloadStaging?: string;
 			/** Explicit tab user agent applied during worker initialization. */
 			userAgent?: string;
 			/** Ignore invalid HTTPS certificates for this page. */

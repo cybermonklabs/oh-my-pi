@@ -20,6 +20,7 @@ import type { DaemonLeasePolicy, DaemonOpenRequest } from "../../launch/protocol
 import { throwIfAborted } from "../tool-errors";
 import { probeCdpStatus } from "./attach";
 import {
+	discardOwnedProfileDownloads,
 	discardOwnedProfileSessions,
 	resolveSharedBrowserLaunchSpec,
 	type SharedBrowserLaunchSpec,
@@ -67,6 +68,8 @@ export interface SharedBrowserEndpoint {
 	daemonName: string;
 	/** Canonical project directory owning the broker (used to address later stop requests). */
 	projectDir: string;
+	/** The Chromium profile the daemon runs on, which omp owns and prepares before each start. */
+	userDataDir: string;
 	/** Owned by the endpoint until attach transfers it to a browser handle. */
 	lease: UnitLease;
 }
@@ -197,6 +200,7 @@ export async function restartSharedBrowser(
 		}
 		await seedOwnedProfilePreferences(userDataDir);
 		await discardOwnedProfileSessions(userDataDir);
+		await discardOwnedProfileDownloads(userDataDir);
 		const restarted = await client.request({ op: "restart", name }, signal);
 		if (restarted.op !== "restart") throw new Error(`Unexpected broker response ${restarted.op}`);
 		return restarted.daemon;
@@ -235,6 +239,7 @@ async function adoptOrStart(
 		if (!claimed) return undefined;
 		await seedOwnedProfilePreferences(userDataDir);
 		await discardOwnedProfileSessions(userDataDir);
+		await discardOwnedProfileDownloads(userDataDir);
 	}
 	const request: DaemonOpenRequest = {
 		spec: {
@@ -276,7 +281,7 @@ async function adoptOrStart(
 		const wsEndpoint = wsEndpointOf(lease.daemon);
 		if (wsEndpoint && (await probeEndpoint(wsEndpoint))) {
 			transferred = true;
-			return { wsEndpoint, daemonName: name, projectDir: client.projectDir, lease };
+			return { wsEndpoint, daemonName: name, projectDir: client.projectDir, userDataDir, lease };
 		}
 	} finally {
 		if (!transferred) await lease.release();

@@ -17,6 +17,7 @@ import type { DaemonOperation, DaemonRpcResult } from "@oh-my-pi/pi-coding-agent
 import * as browserAttach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import * as browserLaunch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { removeUserDataDir, seedOwnedProfilePreferences } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { downloadStagingDirectory } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import { type BrowserHandle, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import {
 	ensureSharedBrowser,
@@ -330,6 +331,41 @@ describe("shared Chromium session-restore state", () => {
 				expect(await fs.promises.readdir(sessionsDir)).toEqual(["Session_13436291949708538"]);
 			}
 			expect(broker.starts).toBe(1);
+		} finally {
+			broker.restore();
+			await fs.promises.rm(daemonRuntimeDir(projectDir), { recursive: true, force: true });
+			await fs.promises.rm(projectDir, { recursive: true, force: true });
+		}
+	});
+
+	it("discards downloads a previous Chrome left in the profile's staging folder, never a live Chrome's", async () => {
+		const projectDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-shared-profile-downloads-"));
+		const name = sharedBrowserDaemonName(true);
+		const staging = downloadStagingDirectory(path.join(daemonRuntimeDir(projectDir), `${name}.profile`));
+		const wsEndpoint = "ws://127.0.0.1:9222/devtools/browser/downloads";
+		let stagedAtLaunch: string[] | undefined;
+		const broker = fakeSharedBroker(projectDir, wsEndpoint, {
+			async onStart() {
+				stagedAtLaunch = await fs.promises.readdir(staging).catch(() => []);
+			},
+		});
+		try {
+			// A download no tab claimed, left by a Chrome that stopped: it goes before the next Chrome starts.
+			await Bun.write(path.join(staging, crypto.randomUUID()), "unclaimed");
+			const shared = await ensureSharedBrowser({ projectDir, headless: true });
+			expect(shared?.userDataDir).toBe(path.dirname(staging));
+			expect(stagedAtLaunch).toEqual([]);
+
+			// The running Chrome's download in flight stays while another client attaches to it.
+			const live = `${crypto.randomUUID()}.crdownload`;
+			await Bun.write(path.join(staging, live), "in flight");
+			expect((await ensureSharedBrowser({ projectDir, headless: true }))?.wsEndpoint).toBe(wsEndpoint);
+			expect(await fs.promises.readdir(staging)).toEqual([live]);
+
+			// A restart stops that Chrome first; what it left goes before the relaunch.
+			expect((await restartSharedBrowser(broker.client, name)).state).toBe("ready");
+			expect(stagedAtLaunch).toEqual([]);
+			expect(broker.starts).toBe(2);
 		} finally {
 			broker.restore();
 			await fs.promises.rm(daemonRuntimeDir(projectDir), { recursive: true, force: true });

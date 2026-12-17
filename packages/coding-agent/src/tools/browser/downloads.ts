@@ -46,6 +46,19 @@ const DOWNLOAD_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 /** Page events that can add, replace or remove the CDP session of one of the page's frames. */
 const FRAME_SESSION_EVENTS = ["frameattached", "framenavigated", "framedetached"] as const;
 
+/**
+ * The folder, inside the profile of a Chromium omp launched and owns, where every download is saved under its GUID
+ * until the tab that started it moves it into its own folder. The download behavior a tab sets covers every download
+ * of the browser context, Chromium's own included (its optimization-guide models, fetched about ten seconds after
+ * start) and those of pages no tab drives; pointed at a tab's folder, those landed there beside the tab's files (CI
+ * run 50094104987). Inside the profile, the folder is on the filesystem Chromium writes and visible to it whatever
+ * temporary directory it sees, and nothing omp reported lives in it, so an unclaimed file goes with the profile
+ * (`removeUserDataDir`) or before the next Chromium starts on a kept one (`discardOwnedProfileDownloads`).
+ */
+export function downloadStagingDirectory(profileDir: string): string {
+	return path.join(profileDir, "omp-downloads");
+}
+
 /** Owns tab-scoped Chromium download behavior and completion events. */
 export class DownloadManager {
 	readonly #browser: Browser;
@@ -58,6 +71,8 @@ export class DownloadManager {
 	 */
 	readonly #pageEvents: boolean;
 	#directory?: string;
+	/** Where Chromium saves this browser's downloads, when omp owns its profile: {@link downloadStagingDirectory}. */
+	readonly #staging?: string;
 	#arming?: Promise<void>;
 	#session?: CDPSession;
 	readonly #pageSessions = new Set<CDPSession>();
@@ -75,12 +90,20 @@ export class DownloadManager {
 	/**
 	 * `perTab` gives each tab its own folder by saving under download GUIDs and moving each tab's own files. Leave it off
 	 * for a browser the user drives (connected, relay): there the folder also receives the user's own downloads, which
-	 * would otherwise be saved under bare GUIDs nobody renames. `pageEvents` is for the omp relay.
+	 * would otherwise be saved under bare GUIDs nobody renames. `pageEvents` is for the omp relay. `staging` is the
+	 * {@link downloadStagingDirectory} of a browser omp launched and owns; without it, a per-tab browser (one omp
+	 * attached to through `app.path`) saves straight into the tab's folder as before.
 	 */
-	constructor(browser: Browser, page: Page, tabId: string, options: { perTab: boolean; pageEvents: boolean }) {
+	constructor(
+		browser: Browser,
+		page: Page,
+		tabId: string,
+		options: { perTab: boolean; pageEvents: boolean; staging?: string },
+	) {
 		this.#browser = browser;
 		this.#page = page;
 		this.#defaultDirectory = path.join(os.tmpdir(), `omp-downloads-${tabId}`);
+		if (options.perTab) this.#staging = options.staging;
 		this.#perTab = options.perTab;
 		this.#pageEvents = options.pageEvents;
 	}
@@ -95,9 +118,11 @@ export class DownloadManager {
 	}
 
 	/**
-	 * Point the browser's one download folder at this tab's folder. Per tab, files are saved under their download GUID
-	 * so tabs never overwrite each other's, and each tab moves its own into its folder under the suggested name. The
-	 * relay cannot point Chrome anywhere (the tab supervisor refuses a folder for it), so there this only listens.
+	 * Point the browser's downloads at this tab. Per tab, Chromium saves every download under its GUID, so tabs never
+	 * overwrite each other's, in the browser's staging folder when omp owns the browser (so no download a tab did not
+	 * start lands in a tab's folder) or else in this tab's folder; each tab moves its own into its folder under the
+	 * suggested name. The relay cannot point Chrome anywhere (the tab
+	 * supervisor refuses a folder for it), so there this only listens.
 	 */
 	async enable(directory?: string): Promise<void> {
 		if (this.#pageEvents) {
@@ -106,11 +131,12 @@ export class DownloadManager {
 		}
 		const resolved = path.resolve(directory ?? this.#defaultDirectory);
 		await fs.mkdir(resolved, { recursive: true });
+		if (this.#staging) await fs.mkdir(this.#staging, { recursive: true });
 		if (!this.#session) await this.#attach();
 		const context = this.#page.browserContext() as { id?: string };
 		await this.#session!.send("Browser.setDownloadBehavior", {
 			behavior: this.#perTab ? "allowAndName" : "allow",
-			downloadPath: resolved,
+			downloadPath: this.#staging ?? resolved,
 			eventsEnabled: true,
 			...(context.id ? { browserContextId: context.id } : {}),
 		});
@@ -257,20 +283,14 @@ export class DownloadManager {
 
 	async #complete(pending: PendingDownload, filePath: string | undefined): Promise<void> {
 		const directory = this.#directory ?? this.#defaultDirectory;
-		let source = filePath ?? path.join(directory, this.#perTab ? pending.guid : pending.suggestedFilename);
+		let source =
+			filePath ?? path.join(this.#staging ?? directory, this.#perTab ? pending.guid : pending.suggestedFilename);
 		if (filePath === undefined && this.#pageEvents) {
 			try {
 				source = await this.#savedPath(pending.guid);
 			} catch (error) {
 				// A relay tab tracks downloads from the moment it opens, so this can fail before any wait: keep it for the next.
-				const failure = new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`);
-				const waiter = this.#waiters.shift();
-				if (!waiter) {
-					this.#unclaimed.push(failure);
-					return;
-				}
-				if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
-				waiter.reject(failure);
+				this.#fail(new ToolError(`Download failed: ${pending.url}: ${toError(error).message}`));
 				return;
 			}
 		}
@@ -283,21 +303,38 @@ export class DownloadManager {
 			}
 		}
 		const name = typeof pending.suggestedFilename === "string" ? path.basename(pending.suggestedFilename) : "";
-		const target = path.join(directory, name);
-		// Only the last segment of the suggested name is used; anything else, or a download that cannot be moved, is
-		// reported where Chromium saved it.
+		const usable = name !== "" && name !== "." && name !== "..";
+		// Only the last segment of the suggested name is used. Without a usable one, a download is reported where Chromium
+		// saved it, or, out of the staging folder, moved into the tab's folder under its GUID.
+		const target = path.join(directory, usable || !this.#staging ? name : pending.guid);
 		const movable =
 			this.#perTab &&
-			name !== "" &&
-			name !== "." &&
-			name !== ".." &&
+			(usable || this.#staging !== undefined) &&
 			(await canMoveDownload(source, pending.guid, target));
-		const downloadPath = movable
-			? await moveDownload(source, target).then(
-					() => target,
-					() => source,
-				)
-			: source;
+		let downloadPath = source;
+		let moveError: unknown;
+		if (movable) {
+			try {
+				await moveDownload(source, target);
+				downloadPath = target;
+			} catch (error) {
+				moveError = error;
+			}
+		}
+		// A file left in the staging folder is not where the caller asked for it, and goes when the profile does.
+		if (
+			downloadPath === source &&
+			this.#staging &&
+			path.dirname(path.resolve(source)) === path.resolve(this.#staging)
+		) {
+			const reason = moveError === undefined ? "" : `: ${toError(moveError).message}`;
+			this.#fail(
+				new ToolError(
+					`Download failed: ${pending.url}: saved at ${source} but not moved to ${target}${reason}; omp removes that file with the browser's profile`,
+				),
+			);
+			return;
+		}
 		const download: BrowserDownload = {
 			path: downloadPath,
 			suggestedFilename: pending.suggestedFilename,
@@ -312,6 +349,17 @@ export class DownloadManager {
 		}
 		if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
 		waiter.resolve({ ...download });
+	}
+
+	/** Fail the next wait with `failure`, or the first wait that comes when none is pending. */
+	#fail(failure: ToolError): void {
+		const waiter = this.#waiters.shift();
+		if (!waiter) {
+			this.#unclaimed.push(failure);
+			return;
+		}
+		if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+		waiter.reject(failure);
 	}
 
 	#rejectNext(error: ToolError): void {
