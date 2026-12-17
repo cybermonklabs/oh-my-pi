@@ -1207,7 +1207,7 @@ fn expand(
 					ex.look_temp(&a.name)?;
 				}
 				let index = match a.index {
-					Some(w) => Some(ex.scalar(unit, &unit.words[w as usize])?),
+					Some(w) => Some(ex.assign_index(unit, &unit.words[w as usize], &a.name)?),
 					None => None,
 				};
 				let value = match &a.value {

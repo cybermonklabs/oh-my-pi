@@ -591,9 +591,10 @@ fn target_text(
 		RedirTargetIr::Word(w) => {
 			let word = &unit.words[*w as usize];
 			if r.op == RedirKind::HereString {
-				let mut s =
-					expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| ex.scalar(unit, word))
-						.map_err(Halt::Flow)?;
+				let mut s = expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| {
+					ex.here_string(unit, word)
+				})
+				.map_err(Halt::Flow)?;
 				s.push(b'\n');
 				Ok(Ok(s))
 			} else {

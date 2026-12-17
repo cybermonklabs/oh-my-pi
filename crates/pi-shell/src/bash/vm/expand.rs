@@ -149,6 +149,10 @@ enum Tilde {
 	Off,
 	/// At the start of the word.
 	Start,
+	/// At the start only, the prefix ending at a `:` as in an assignment
+	/// (bash's `W_ASSIGNRHS|W_NOASSNTILDE`: the word of an unquoted
+	/// `${v:=w}`, `${v=w}`).
+	Lead,
 	/// Also after each unquoted `:` (assignment values).
 	Colon,
 	/// Also after the first `=` and each unquoted `:` (assignment-like
@@ -173,43 +177,52 @@ struct TildeAt {
 
 /// Expansion context of one op in one vproc.
 pub struct Expander<'e, 'c> {
-	pub k:          &'e mut Kernel,
-	pub cx:         &'e mut Cx<'c>,
-	pub vp:         &'e mut Vproc,
-	pub log:        &'e mut Vec<Atom>,
-	pub cursor:     usize,
+	pub k:           &'e mut Kernel,
+	pub cx:          &'e mut Cx<'c>,
+	pub vp:          &'e mut Vproc,
+	pub log:         &'e mut Vec<Atom>,
+	pub cursor:      usize,
 	/// Record atoms (the expansion may park).
-	pub record:     bool,
+	pub record:      bool,
 	/// Script line, for `$LINENO` and diagnostics.
-	pub line:       u32,
+	pub line:        u32,
 	/// Status of the last command substitution (`$?` of `x=$(…)`).
-	pub sub_status: Option<i32>,
+	pub sub_status:  Option<i32>,
 	/// The command evaluating arithmetic here (`((` for `(( ))` and the
 	/// arith-`for` header): it prefixes non-fatal arithmetic warnings.
-	pub arith_cmd:  Option<&'static str>,
+	pub arith_cmd:   Option<&'static str>,
 	/// How many times a read of a missing element warns `name: bad array
 	/// subscript` ([`Self::var_value`]): bash's `@a` and `@A` look the
 	/// element up twice (`parameter_brace_transform`), every other
 	/// expansion once.
-	sub_looks:      u8,
+	sub_looks:       u8,
 	/// The operator of the parameter expansion being read, for the
 	/// lookups a read of a special variable makes ([`dynvars::Site`]).
-	dyn_op:         dynvars::Op,
-	ifs:            IfsCache,
+	dyn_op:          dynvars::Op,
+	ifs:             IfsCache,
 	/// `set -f` and `shopt extglob`, looked up once per expansion.
-	glob_opts:      Option<GlobOpts>,
+	glob_opts:       Option<GlobOpts>,
 	/// Spare field buffers (the previous command's words): a field takes
 	/// one, cleared, before it allocates, and an unused one goes back.
-	pub pool:       Vec<BString>,
+	pub pool:        Vec<BString>,
 	/// The word being expanded is the value of an associative array's
 	/// keyed element (bash expands it as a string of its own): a `bad
 	/// substitution` in it names only the value.
-	assoc_value:    bool,
-	/// The `${…}` being expanded is in an assignment's value (after its
-	/// `=`), where bash reads an unquoted `-`/`:-`/`+`/`:+` word as an
-	/// assignment context: a tilde-prefix also after each `:` (`x=${v:-a:~u}`
-	/// expands `~u`, an ordinary word's `${v:-a:~u}` does not).
-	assign_operand: bool,
+	assoc_value:     bool,
+	/// The `${…}` being expanded is in an assignment's value (bash's
+	/// `PF_ASSIGNRHS`): its unquoted `-`/`:-`/`+`/`:+` word is an assignment
+	/// value too, a tilde-prefix also after each `:` (`x=${v:-a:~u}` expands
+	/// `~u`, an ordinary word's `${v:-a:~u}` does not). Never in posix mode,
+	/// where that word lacks `W_TILDEEXP`.
+	assign_operand:  bool,
+	/// The word being expanded is an assignment's value beyond what its kind
+	/// says (bash's `W_ASSIGNRHS`): a here-string, the word of a `${v:-w}`
+	/// in an assignment's value, or of an unquoted `${v:=w}`.
+	rhs_word:        bool,
+	/// The word being expanded is an indexed array's compound element,
+	/// which bash does not expand as an assignment's value
+	/// (`a=([0]=${v:-a:~u})` keeps `~u`).
+	indexed_element: bool,
 }
 
 /// The cached value of `IFS` for one expansion (shared with the field
@@ -301,6 +314,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 			pool: Vec::new(),
 			assoc_value: false,
 			assign_operand: false,
+			rhs_word: false,
+			indexed_element: false,
 		}
 	}
 
@@ -514,17 +529,41 @@ impl<'e, 'c> Expander<'e, 'c> {
 		}
 	}
 
-	/// [`Self::scalar`] with tilde-prefixes expanded per `mode`: none for
-	/// the word of a `${v:=w}` in double quotes, or an indexed array's key.
-	fn scalar_tilde(&mut self, unit: &Arc<Unit>, w: &Word, mode: Tilde) -> X<BString> {
+	/// [`Self::scalar`] with tilde-prefixes expanded per `mode`, as text in
+	/// double quotes when `quoted`: the word of a `${v:=w}`, an indexed
+	/// array's key, a here-string.
+	fn scalar_tilde(&mut self, unit: &Arc<Unit>, w: &Word, quoted: bool, mode: Tilde) -> X<BString> {
 		if w.fixed {
 			return Ok(BString::from(fixed_text(w).into_owned()));
 		}
 		let mut sink = Sink::Scalar(Vec::with_capacity(lit_len(w)));
-		self.word_tilde(unit, w, &mut sink, false, false, mode)?;
+		self.word_tilde(unit, w, &mut sink, quoted, false, mode)?;
 		match sink {
 			Sink::Scalar(b) => Ok(BString::from(b)),
 			_ => unreachable!(),
+		}
+	}
+
+	/// A here-string's word: bash expands it as an assignment's value
+	/// (`expand_assignment_string_to_string`), a tilde-prefix also after each
+	/// `:`, also in posix mode (5.3.20: `cat <<< a:~root` is `a:/root`,
+	/// `cat <<< ~root:"x"` is `/root:x`).
+	pub fn here_string(&mut self, unit: &Arc<Unit>, w: &Word) -> X<BString> {
+		let outer = std::mem::replace(&mut self.rhs_word, true);
+		let value = self.scalar_tilde(unit, w, false, Tilde::Colon);
+		self.rhs_word = outer;
+		value
+	}
+
+	/// The subscript of an element assignment (`a[k]=v`) to array `name`:
+	/// arithmetic text for an indexed array, with no tilde-prefix (5.3.20:
+	/// `a[~root]=1` is `a[~root]: bad array subscript`), a word for an
+	/// associative one.
+	pub fn assign_index(&mut self, unit: &Arc<Unit>, w: &Word, name: &[u8]) -> X<BString> {
+		if self.is_assoc(name)? {
+			self.scalar(unit, w)
+		} else {
+			self.scalar_tilde(unit, w, false, Tilde::Off)
 		}
 	}
 
@@ -1012,7 +1051,18 @@ impl<'e, 'c> Expander<'e, 'c> {
 				},
 				Part::Zsh(t) => self.zsh_word(t, w.kind, sink)?,
 				_ => {
-					let value = mode == Tilde::Colon || (mode == Tilde::EqColon && eq_seen);
+					// bash's `PF_ASSIGNRHS`: a `${…}` in an assignment's value
+					// (`W_ASSIGNMENT`/`W_ASSIGNRHS`: an assignment statement, a
+					// declaration builtin's argument after its `=`, a here-string,
+					// or a word that is itself such a value), not an indexed
+					// array's element, and never in posix mode (subst.c:11452).
+					let value = matches!(part, Part::Param(_))
+						&& !quoted
+						&& !self.indexed_element
+						&& (self.rhs_word
+							|| w.kind == WordKind::Assign
+							|| (w.kind == WordKind::DeclArg && eq_seen))
+						&& !state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Posix)?;
 					let outer = std::mem::replace(&mut self.assign_operand, value);
 					let done = self.part(unit, part, sink, quoted, rhs);
 					self.assign_operand = outer;
@@ -1042,14 +1092,15 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	/// An unquoted literal part with its tilde-prefixes expanded. In an
-	/// assignment context a prefix runs to the first `/` or `:`, and one that
-	/// does not end inside this part (a quoted or expanded part follows)
-	/// stays literal. In an ordinary word it runs to the first `/` or the
-	/// word's end, a quote before that keeps it literal
+	/// assignment context (and a `${v:=w}` word) a prefix runs to the first
+	/// `/` or `:`, and one that does not end inside this part (a quoted or
+	/// expanded part follows) stays literal. In an ordinary word it runs to
+	/// the first `/` or the word's end, a quote before that keeps it literal
 	/// (`bash_tilde_find_word`), and the user name ends at its first `:`
 	/// (`bash_tilde_suffixes`): `~root:x` is `/root:x`, `~root:"x"` stays.
-	/// One that names no known directory stays literal. `eq_seen`: the word's
-	/// first `=` has passed.
+	/// Only an assignment context starts a prefix after a `:`. One that
+	/// names no known directory stays literal. `eq_seen`: the word's first
+	/// `=` has passed.
 	fn lit_tilde(
 		&mut self,
 		b: &[u8],
@@ -1058,12 +1109,14 @@ impl<'e, 'c> Expander<'e, 'c> {
 		sink: &mut Sink<'_>,
 		rhs: bool,
 	) -> X<()> {
-		if !b.contains(&b'~') || (at.mode == Tilde::Start && !(at.first && b[0] == b'~')) {
+		let leading = matches!(at.mode, Tilde::Start | Tilde::Lead);
+		if !b.contains(&b'~') || (leading && !(at.first && b[0] == b'~')) {
 			*eq_seen |= b.contains(&b'=');
 			Self::lit_text(sink, b, rhs);
 			return Ok(());
 		}
 		let assign = at.mode != Tilde::Start;
+		let after_colon = matches!(at.mode, Tilde::Colon | Tilde::EqColon);
 		let mut done = 0;
 		let mut cand = at.first;
 		let mut j = 0;
@@ -1101,7 +1154,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				}
 			}
 			cand = match c {
-				b':' => assign,
+				b':' => after_colon,
 				b'=' if !*eq_seen => {
 					*eq_seen = true;
 					at.mode == Tilde::EqColon
@@ -1478,14 +1531,20 @@ impl<'e, 'c> Expander<'e, 'c> {
 							msg: format!("{}: bad array subscript", shown.as_bstr()).into(),
 						}));
 					}
-					// In double quotes the word expands no tilde-prefix, so
-					// none is assigned (bash 5.3.20: `"${v:=~root}"` assigns
-					// `~root`).
+					// bash expands the word as an assignment's value with no
+					// tilde-prefix after a `:` (`W_ASSIGNRHS|W_NOASSNTILDE`,
+					// subst.c:4494): `${v:=~root:"x"}` assigns `/root:x`,
+					// `x=${v:=a:~root}` keeps `a:~root`. In double quotes it is
+					// double-quoted text, a `${w:-~u}` in it too (5.3.20:
+					// `"${v:=${w:-~root}}"` assigns `~root`).
 					let w = &unit.words[*word as usize];
 					let value = if quoted {
-						self.scalar_tilde(unit, w, Tilde::Off)?
+						self.scalar_tilde(unit, w, true, Tilde::Off)?
 					} else {
-						self.scalar(unit, w)?
+						let outer = std::mem::replace(&mut self.rhs_word, true);
+						let value = self.scalar_tilde(unit, w, false, Tilde::Lead);
+						self.rhs_word = outer;
+						value?
 					};
 					let name = name.clone();
 					let stored = value.clone();
@@ -1824,17 +1883,21 @@ impl<'e, 'c> Expander<'e, 'c> {
 		{
 			return self.rejoin(unit, w, f);
 		}
-		// In an assignment's value the word is an assignment context, a
+		// In an assignment's value the word is an assignment value itself, a
 		// tilde-prefix also after each `:` (bash 5.3.20: `x=${v:-a:~root}` is
-		// `a:/root`); quoted it expands none.
+		// `a:/root`), and so is a `${…}` in it; quoted it expands none.
+		let value = !quoted && self.assign_operand;
 		let mode = if quoted {
 			Tilde::Off
-		} else if self.assign_operand {
+		} else if value {
 			Tilde::Colon
 		} else {
 			self.tilde_mode(w.kind)?
 		};
-		self.word_tilde(unit, w, sink, quoted, !quoted, mode)
+		let outer = std::mem::replace(&mut self.rhs_word, value);
+		let done = self.word_tilde(unit, w, sink, quoted, !quoted, mode);
+		self.rhs_word = outer;
+		done
 	}
 
 	/// [`Self::op_word`]'s split-and-rejoin: the word's fields, each kept
@@ -2288,11 +2351,30 @@ impl<'e, 'c> Expander<'e, 'c> {
 	/// [`super::glob::expand_compound_globs`] on them. `assoc`: the target
 	/// is an associative array, whose keyed values bash expands as strings
 	/// of their own.
+	pub fn compound(
+		&mut self,
+		unit: &Arc<Unit>,
+		elems: &[crate::bash::ir::ElemIr],
+		out: &mut Vec<CompoundElem>,
+		globs: Option<&mut Vec<(u32, BString)>>,
+		assoc: bool,
+	) -> X<()> {
+		// An indexed array's element is not expanded as an assignment's
+		// value (5.3.20: `a=([0]=${v:-a:~root})` keeps `~root`); an
+		// associative array's keyed value is (`declare -A c=([k]=${v:-a:~root})`
+		// is `a:/root`).
+		let outer = std::mem::replace(&mut self.indexed_element, !assoc);
+		let done = self.compound_each(unit, elems, out, globs, assoc);
+		self.indexed_element = outer;
+		done
+	}
+
+	/// [`Self::compound`]'s elements, one after the other.
 	#[expect(
 		clippy::iter_with_drain,
 		reason = "the per-word buffers are drained to be reused for the next element"
 	)]
-	pub fn compound(
+	fn compound_each(
 		&mut self,
 		unit: &Arc<Unit>,
 		elems: &[crate::bash::ir::ElemIr],
@@ -2312,7 +2394,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				let key = if assoc {
 					self.scalar(unit, key)?
 				} else {
-					self.scalar_tilde(unit, key, Tilde::Off)?
+					self.scalar_tilde(unit, key, false, Tilde::Off)?
 				};
 				let outer = std::mem::replace(&mut self.assoc_value, assoc);
 				let value = self.scalar(unit, &unit.words[e.value as usize]);
