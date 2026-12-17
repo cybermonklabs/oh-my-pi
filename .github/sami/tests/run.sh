@@ -1543,16 +1543,16 @@ fi
 
 # --- release-candidate.sh ------------------------------------------------------
 # release-candidate-harness.sh checks publish's find and verify against a stub
-# gh. Each case it declares (case_, fcase, or a check that prints PASS or FAIL
-# itself) on a line that is not a comment is a case here, named RC-<its
-# name>, and fails unless the harness reports it exactly once, as PASS, and
-# reaches its summary line. RC-harness-summary fails unless that line counts
-# at least one passed and 0 failed, so a case this list misses cannot fail
-# unseen. verify needs GNU find (-printf) and sha256sum; a runner that lacks
-# either (macOS's find has no -printf) skips the cases, counts them, and
-# names what it lacks.
+# gh. Each case it declares (case_, fcase, tcase, or a check that prints PASS
+# or FAIL itself) on a line that is not a comment is a case here, named
+# RC-<its name>, and fails unless the harness reports it exactly once, as
+# PASS, and reaches its summary line. RC-harness-summary fails unless that
+# line counts at least one passed and 0 failed, so a case this list misses
+# cannot fail unseen. verify needs GNU find (-printf) and sha256sum; a runner
+# that lacks either (macOS's find has no -printf) skips the cases, counts
+# them, and names what it lacks.
 rc_harness="$here/release-candidate-harness.sh"
-rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase) //; s/^echo "PASS //; s/"$//' | sort -u)
+rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase|tcase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase|tcase) //; s/^echo "PASS //; s/"$//' | sort -u)
 harness-summary"
 rc_want=()
 for n in $rc_names; do

@@ -5,11 +5,36 @@ set -u
 RC="$(cd "$(dirname -- "$1")" && pwd)/$(basename -- "$1")"; pass=0; failn=0
 # publish's RELEASE_TARGETS, read from the workflow beside the script (RC_WORKFLOW
 # names another copy). The fixture holds the release's three targets, so a
-# workflow that does not publish all three fails V0 and V25 to V27.
+# workflow that does not publish all three fails V0 and V25 to V28.
 FIXTURE_TARGETS="linux-x64 darwin-arm64 linux-arm64"
 WF="${RC_WORKFLOW:-$(dirname -- "$RC")/../workflows/sami-build.yml}"
-TARGETS="$(awk '/^  publish:$/ { on = 1; next } on && /^  [A-Za-z_][A-Za-z0-9_-]*:$/ { exit } on && /^      RELEASE_TARGETS: / { sub(/^      RELEASE_TARGETS: /, ""); print; exit }' "$WF" 2>/dev/null)"
-[ -n "$TARGETS" ] || { echo "release-candidate.sh harness: UNKNOWN: no publish RELEASE_TARGETS in [$WF]"; echo "release-candidate.sh harness: 0 passed, 1 failed"; exit 2; }
+# publish_targets <workflow>: RELEASE_TARGETS from the publish job's own env
+# mapping (its `    env:` key), the environment the verify step runs in. It
+# prints the value, or prints why not and returns 1: no publish job, not one
+# env mapping, not one declaration there, a declaration anywhere else in the
+# job (its outputs, a step's env, a flow-style env), or a value that is not
+# plain target names (quoted, an expression, a trailing comment).
+publish_targets() {
+  [ -f "$1" ] || { echo "no workflow at [$1]"; return 1; }
+  awk '
+    /^  publish:$/ { job = 1; seen = 1; next }
+    job && (/^  [^ #]/ || /^[^ #]/) { job = 0 }
+    !job || /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^    [^ ]/ { env = ($0 ~ /^    env:[[:space:]]*$/); if (env) envs++ }
+    /RELEASE_TARGETS/ {
+      if (env && sub(/^      RELEASE_TARGETS: /, "")) { n++; v = $0 }
+      else other = other "[" $0 "]"
+    }
+    END {
+      if (!seen) { print "the workflow has no publish job"; exit 1 }
+      if (other != "") { print "the publish job declares RELEASE_TARGETS outside its env mapping: " other; exit 1 }
+      if (envs != 1) { print "the publish job has " envs + 0 " env mappings, not 1"; exit 1 }
+      if (n != 1) { print "the publish job env mapping declares RELEASE_TARGETS " n + 0 " times, not once"; exit 1 }
+      if (v !~ /^[a-z0-9-]+( [a-z0-9-]+)*$/) { print "the publish job RELEASE_TARGETS is not plain target names: [" v "]"; exit 1 }
+      print v
+    }' "$1"
+}
+TARGETS="$(publish_targets "$WF")" || { echo "release-candidate.sh harness: UNKNOWN: $WF: $TARGETS"; echo "release-candidate.sh harness: 0 passed, 1 failed"; exit 2; }
 echo "INFO publish RELEASE_TARGETS ($WF): $TARGETS"
 W=$(mktemp -d); mkdir -p "$W/bin" "$W/repo"
 cat > "$W/bin/gh" <<'GH'
@@ -121,6 +146,8 @@ setup; rm "$RUNNER_TEMP/candidate/mise-linux-arm64/omp-$TAG-linux-arm64.tar.gz.s
 [ -s "$GITHUB_OUTPUT" ] && { echo "FAIL V26-nothing-published"; failn=$((failn+1)); } || echo "PASS V26-nothing-published"
 setup; export STUB_REFUSE="omp-$TAG-linux-arm64.tar.gz"; case_ V27-linux-arm64-attestation-missing 1 'linux-arm64\.tar\.gz: gh attestation verify refused it'
 [ -s "$GITHUB_OUTPUT" ] && { echo "FAIL V27-nothing-published"; failn=$((failn+1)); } || echo "PASS V27-nothing-published"
+setup; export STUB_REFUSE="omp-$TAG-linux-arm64.tar.gz.sha256"; case_ V28-linux-arm64-sidecar-attestation-missing 1 'linux-arm64\.tar\.gz\.sha256: gh attestation verify refused it'
+[ -s "$GITHUB_OUTPUT" ] && { echo "FAIL V28-nothing-published"; failn=$((failn+1)); } || echo "PASS V28-nothing-published"
 setup; for t in $FIXTURE_TARGETS; do d="$RUNNER_TEMP/candidate/mise-$t"; for f in "$d"/*; do mv "$f" "${f/$TAG/v18.18.7-bad}"; done; (cd "$d" && sha256sum *.tar.gz > "$(ls *.tar.gz).sha256"); done; case_ V12-bad-tag-shape 1 'is not v<version>-sami'
 setup; export STUB_RUN=42420 ; case_ V13-run-id-prefix-is-not-the-run 1 'has no attestation that run 4242 made'
 setup; export STUB_OTHER="omp-$TAG-linux-x64.tar.gz" STUB_PLANT="https://github.com/o/r/actions/runs/4242/attempts/1"; case_ V14-run-url-planted-elsewhere-in-json 1 'has no attestation that run 4242 made'
@@ -164,4 +191,23 @@ fcase F3-wrong-branch 1 'no green sami-build run' "{\"total_count\":1,\"workflow
 fcase F4-dispatch 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 $SHA workflow_dispatch release-candidate success)]}"
 fcase F5-red 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 $SHA push release-candidate failure)]}"
 fcase F6-other-sha 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 0000000000000000000000000000000000000000 push release-candidate success)]}"
+# publish_targets reads RELEASE_TARGETS from the publish job's env mapping
+# alone: T0 the workflow as it is; moved to the job's outputs (T1) or to the
+# verify step's env (T2), where the verify step does not get it from the job;
+# a second declaration in a step's env (T3); none (T4); a quoted value (T5).
+tcase() { # name want(0|1) msg-regex sed-script-for-the-workflow
+  local name="$1" want="$2" msg="$3" out rc ok=1
+  sed -e "${4:-p;d}" "$WF" > "$W/wf.yml"
+  out="$(publish_targets "$W/wf.yml")"; rc=$?
+  if [ "$want" = 0 ] && [ "$rc" != 0 ]; then ok=0; fi; if [ "$want" != 0 ] && [ "$rc" = 0 ]; then ok=0; fi
+  if [ -n "$msg" ] && ! printf '%s\n' "$out" | grep -Eq -- "$msg"; then ok=0; fi
+  if [ "$ok" = 1 ]; then pass=$((pass+1)); echo "PASS $name rc=$rc"; else failn=$((failn+1)); echo "FAIL $name rc=$rc want=$want msg=/$msg/"; printf '%s\n' "$out" | sed 's/^/    | /'; fi
+}
+P='/^  publish:$/,/^  [A-Za-z_][A-Za-z0-9_-]*:$/'
+tcase T0-publish-env-declaration 0 '^linux-x64 darwin-arm64 linux-arm64$' ''
+tcase T1-declaration-moved-to-outputs 1 'outside its env mapping: \[      RELEASE_TARGETS: ' "$P"'{/^      RELEASE_TARGETS: /d;s/^    steps:$/    outputs:\n      RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\n    steps:/;}'
+tcase T2-declaration-moved-to-a-step-env 1 'outside its env mapping: \[          RELEASE_TARGETS: ' "$P"'{/^      RELEASE_TARGETS: /d;s/^          RUN_ID: .*$/&\n          RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64/;}'
+tcase T3-second-declaration-in-a-step-env 1 'outside its env mapping: \[          RELEASE_TARGETS: linux-x64\]' "$P"'{s/^          RUN_ID: .*$/&\n          RELEASE_TARGETS: linux-x64/;}'
+tcase T4-declaration-missing 1 'declares RELEASE_TARGETS 0 times' "$P"'{/^      RELEASE_TARGETS: /d;}'
+tcase T5-quoted-value 1 'is not plain target names' "$P"'{s/^      RELEASE_TARGETS: \(.*\)$/      RELEASE_TARGETS: "\1"/;}'
 echo "release-candidate.sh harness: $pass passed, $failn failed"
