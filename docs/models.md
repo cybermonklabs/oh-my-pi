@@ -449,7 +449,7 @@ this list:
   | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                              |
   | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`) |
   | Input types    | `architecture.input_modalities`, else `input_modalities`                                                           |
-  | Reasoning      | `supports_reasoning`, else whether `supported_parameters` lists `reasoning`                                        |
+  | Reasoning      | a `reasoning: false` on the row, else `supports_reasoning`, else whether `supported_parameters` lists `reasoning`  |
   | Effort levels  | `reasoning.supported_efforts` (with `default_effort` and `mandatory`)                                              |
 
   The wire protocol stays the provider's own. Anthropic and Gemini models keep the catalog's
