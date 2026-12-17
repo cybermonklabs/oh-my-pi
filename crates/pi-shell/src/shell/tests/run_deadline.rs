@@ -142,7 +142,8 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// has `DEADLINE` to run, and the run ends once the drain has stalled,
 /// which a loaded machine reaches late but never early. It ends before a
 /// second `DRAIN_STALL` has passed, so a drain that ends at a later bound
-/// than the stall, or not at all, fails.
+/// than the stall, or not at all, fails; the exact time the stall ends the
+/// drain is the next test's.
 #[tokio::test]
 async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
 	let (tx, rx) = flume::bounded::<String>(0);
@@ -169,6 +170,50 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 		DEADLINE + DRAIN_STALL
 	);
 	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
+}
+
+/// The timing the test above can bound only loosely: past the deadline,
+/// `drain_readers` ends a drain whose consumer takes nothing `DRAIN_STALL`
+/// after the deadline, or after the last chunk taken past it, not later
+/// (within the 250 ms the release base's bound allowed). The readers never
+/// end and the consumer's activity is this test's own writer, on the paused
+/// clock: the times are exact on every platform.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk() {
+	for taken in [None, Some(DEADLINE + Duration::from_secs(1))] {
+		let deadline = Arc::new(RunDeadline::default());
+		let (activity, heard) = flume::unbounded::<()>();
+		let started = time::Instant::now();
+		let passes = Arc::clone(&deadline);
+		tokio::spawn(async move {
+			time::sleep(DEADLINE).await;
+			passes.pass();
+		});
+		// The consumer takes one chunk at `taken`, then nothing, and stays.
+		let writer = tokio::spawn(async move {
+			if let Some(at) = taken {
+				time::sleep(at).await;
+				let _ = activity.send(());
+			}
+			std::future::pending::<()>().await;
+			drop(activity);
+		});
+		let drained = drain_readers(std::future::pending::<()>(), &heard, &deadline).await;
+		let ran = started.elapsed();
+		writer.abort();
+		let stalled_from = taken.unwrap_or(DEADLINE);
+		assert!(drained.is_none(), "the stalled drain ended");
+		assert!(
+			deadline.dropped.load(Ordering::SeqCst),
+			"the stalled drain reports its output dropped"
+		);
+		assert!(
+			ran >= stalled_from + DRAIN_STALL
+				&& ran < stalled_from + DRAIN_STALL + Duration::from_millis(250),
+			"a chunk taken at {taken:?}: the drain ended after {ran:?}, not {DRAIN_STALL:?} after \
+			 {stalled_from:?}"
+		);
+	}
 }
 
 /// A command still running at the deadline times out. Unix only: on
