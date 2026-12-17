@@ -257,6 +257,64 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 	});
 
 	it.each([
+		["   ", "/o/v1/chat/completions", kimiK3, completionsChunks("OK", "kimi-k3"), "https://api.factory.ai/api/llm"],
+		["   ", "/a/v1/messages", sonnet5, anthropicChunks("OK"), "https://api.factory.ai/api/llm"],
+		[
+			"https://droid-proxy.example.invalid/g/v1/",
+			"/generate",
+			gemini,
+			geminiChunks("OK"),
+			"https://droid-proxy.example.invalid/g/v1",
+		],
+	] as const)("a %j root posts %s to the resolved host", async (root, path, model, chunks, base) => {
+		// A blank root is no override, so Factory's own host answers as when the field is omitted;
+		// a trailing slash does not double the separator.
+		const captured: CapturedRequest[] = [];
+		const result = await streamFactoryDroid(
+			{ ...model(), baseUrl: root },
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, [...chunks]) },
+		).result();
+		expect({ stop: result.stopReason, urls: captured.map(request => request.url.split("?")[0]) }).toEqual({
+			stop: "stop",
+			urls: [`${base}${path}`],
+		});
+	});
+
+	it.each([
+		{
+			root: "https://api.factory.ai/api/llm/o/v1/",
+			identity: { orgId: "org-eu", region: "eu", inferenceRegion: "global" },
+			url: "https://api.eu.factory.ai/api/llm/o/v1/chat/completions",
+		},
+		{
+			root: " https://api.eu.factory.ai/api/llm/o/v1/ ",
+			identity: { orgId: "org-global", region: "global", inferenceRegion: "global" },
+			url: "https://api.factory.ai/api/llm/o/v1/chat/completions",
+		},
+	] as const)(
+		"a Factory host root $root follows a $identity.region account's region",
+		async ({ root, identity, url }) => {
+			// Factory's own hosts follow residency; a trailing slash or surrounding spaces do not make
+			// one of them a custom gateway.
+			const captured: CapturedRequest[] = [];
+			const result = await streamFactoryDroid(
+				{ ...kimiK3(), baseUrl: root },
+				{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+				{
+					apiKey: workosJwt({ external_org_id: identity.orgId }),
+					oauthIdentity: identity,
+					fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")),
+				},
+			).result();
+			expect({ stop: result.stopReason, urls: captured.map(request => request.url) }).toEqual({
+				stop: "stop",
+				urls: [url],
+			});
+		},
+	);
+
+	it.each([
 		["/o/v1/chat/completions", kimiK3, completionsChunks("OK", "kimi-k3")],
 		["/o/v1/responses", gptTerra, responsesChunks("OK")],
 		["/a/v1/messages", sonnet5, anthropicChunks("OK")],
