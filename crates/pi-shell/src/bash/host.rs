@@ -718,6 +718,24 @@ pub trait ExtProc: Send {
 	/// kit's sweep does). The default does nothing (a host whose processes
 	/// end with the handle).
 	fn release(&mut self) {}
+	/// The process has ended and its exit was taken ([`ExtProc::poll_wait`]):
+	/// give back what this handle holds besides the process (its pumps, the
+	/// input it holds, its exit watch), so that keeping the handle keeps the
+	/// process unreaped, and with it its pid and process group number, and
+	/// nothing else. Dropping the handle later reaps it. The default gives
+	/// back nothing (a host whose handles hold no more).
+	fn retire(&mut self) {}
+	/// Whether this handle holds its process: the process is the host's
+	/// child, not reaped by anyone yet, and nothing but this handle will reap
+	/// it (the host's `SIGCHLD` is neither ignored nor `SA_NOCLDWAIT`, which
+	/// let the kernel reap each child as it ends). Only then do its pid and
+	/// its process group number name it and its group and no other: a
+	/// signal to its group is safe while it lives, and after it ended while
+	/// the handle is kept. The default holds nothing (a host whose processes
+	/// the handle cannot keep).
+	fn holds(&self) -> bool {
+		false
+	}
 }
 
 /// Opens a [`PipeMirror`] per pipeline pipe ([`Host::pipe_tap`]).

@@ -5585,10 +5585,14 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 		super::owe_chld(k, cx, vp, None);
 	}
 	// Tested first: a function call's wait holds none, and the assignment
-	// would call the drop glue anyway.
+	// would call the drop glue anyway. A program that ended may stay
+	// unreaped while its job lives ([`super::jobctl::retire`]).
 	let live = &mut scratch(vp).live;
 	if !matches!(live, Live::None) {
-		*live = Live::None;
+		match std::mem::replace(live, Live::None) {
+			Live::Ext(ext) if reaped => super::jobctl::retire(k, ext),
+			_ => {},
+		}
 	}
 	let s = st(vp);
 	s.waiting = None;

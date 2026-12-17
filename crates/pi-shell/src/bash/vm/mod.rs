@@ -3946,8 +3946,16 @@ impl Shell {
 					signal_lives(&mut self.procs[i], sig, true);
 				}
 				if root {
+					// bash `termsig_handler`: an interactive shell's `HUP` hangs up
+					// its jobs, ends the stopped ones and leaves the rest to what
+					// the `HUP` did, all before the EXIT trap runs.
 					self.k.killed_by = Some(i32::from(sig.number(platform)));
-					self.release_foreground();
+					if sig == Signal::Hup && jobctl::interactive(&self.k) {
+						self.hang_up_jobs(i);
+						self.leave_jobs(cx, i);
+					} else {
+						self.release_foreground();
+					}
 				} else {
 					// bash's subshell kills itself with the signal once the trap
 					// has run: its parent's reap reads a death by it, not by an
@@ -3955,6 +3963,15 @@ impl Shell {
 					self.k.dies_of(vpid, sig);
 				}
 				exec::bash_termsig(&mut self.k, &mut self.procs[i], cx, status);
+			},
+			untrapped::Untrapped::BashHangUpThenDie => {
+				if pass_on {
+					signal_lives(&mut self.procs[i], sig, false);
+				}
+				self.hang_up_jobs(i);
+				self.k.killed_by = Some(i32::from(sig.number(platform)));
+				self.leave_jobs(cx, i);
+				self.end(cx, i, sig, status, false);
 			},
 			untrapped::Untrapped::Default => match sig.default_action() {
 				DefaultAction::Terminate if root => {

@@ -495,6 +495,14 @@ impl ExtProc for Relayed {
 	fn release(&mut self) {
 		self.child.release();
 	}
+
+	fn retire(&mut self) {
+		self.child.retire();
+	}
+
+	fn holds(&self) -> bool {
+		self.child.holds()
+	}
 }
 
 impl Drop for Relayed {

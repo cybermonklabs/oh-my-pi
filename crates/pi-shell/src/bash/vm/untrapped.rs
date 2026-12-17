@@ -29,6 +29,10 @@
 //!   `terminating_signals` are caught (`set_signal` →
 //!   `initialize_terminating_signals`), unless ignored on entry, and one of
 //!   them runs the trap, then kills the shell (`termsig_handler`).
+//! - The interactive bash root catches `HUP` also with no EXIT trap
+//!   (`initialize_shell_signals` catches the terminating signals): it hangs up
+//!   each job (`hangup_all_jobs`, `Shell::hang_up_jobs`), with an EXIT trap
+//!   first that too, then dies of it ([`Own::BashHup`]).
 //! - bash catches `INT` for each wait without job control (`jobs.c`
 //!   `wait_for`'s `wait_sigint_handler`), EXIT trap or not: a shell, or a
 //!   subshell, that waits for its foreground job notes it, and acts on it once
@@ -97,6 +101,9 @@ pub(super) enum Untrapped {
 	ZshHupExit,
 	/// bash: run the EXIT trap, then die of the signal.
 	BashExitTrapThenDie,
+	/// bash, the interactive root's `HUP` with no EXIT trap: hang up each job,
+	/// then die of the signal.
+	BashHangUpThenDie,
 	/// bash, `INT` while the vproc waits without job control for what
 	/// [`super::HeldInt`] says: noted, to act on once the wait ends
 	/// ([`super::Kernel::int_notes`]).
@@ -116,6 +123,9 @@ enum Own {
 	ZshHup,
 	/// bash's catch of a terminating signal once an EXIT trap is set.
 	BashExitTrap,
+	/// The interactive bash root's catch of `HUP` with no EXIT trap
+	/// (`termsig_sighandler`), to hang up its jobs before it dies.
+	BashHup,
 	/// bash's catch of `INT` without an EXIT trap, for its waits without job
 	/// control (`wait_sigint_handler`): held while it waits, else at its
 	/// default.
@@ -171,6 +181,14 @@ fn own(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, sig: Signal) -> Result<Own, Stor
 		{
 			Own::BashExitTrap
 		},
+		Dialect::Bash
+			if sig == Signal::Hup
+				&& vp.parent.is_none()
+				&& jobctl::interactive(k)
+				&& !cx.host.ignored_signals().contains(sig) =>
+		{
+			Own::BashHup
+		},
 		Dialect::Bash if sig == Signal::Int && !cx.host.ignored_signals().contains(sig) => {
 			Own::BashInt
 		},
@@ -207,6 +225,7 @@ pub(super) fn decide(
 		Own::Caught | Own::Program | Own::Default => Untrapped::Default,
 		Own::Ignored => Untrapped::Ignored,
 		Own::ZshHup => Untrapped::ZshHupExit,
+		Own::BashHup => Untrapped::BashHangUpThenDie,
 		Own::BashInt => held.map_or(Untrapped::Default, Untrapped::Held),
 		Own::BashExitTrap => held.map_or(Untrapped::BashExitTrapThenDie, Untrapped::Held),
 	})
@@ -242,7 +261,7 @@ fn disposition<'a>(
 	Ok(match own(k, cx, vp, sig)? {
 		Own::Caught => Some(BStr::new(CATCH)),
 		Own::Ignored => Some(BStr::new(b"")),
-		Own::ZshHup | Own::BashExitTrap | Own::BashInt | Own::Program => {
+		Own::ZshHup | Own::BashExitTrap | Own::BashHup | Own::BashInt | Own::Program => {
 			cx.host.may_catch(sig).then(|| BStr::new(CATCH))
 		},
 		Own::Default => None,

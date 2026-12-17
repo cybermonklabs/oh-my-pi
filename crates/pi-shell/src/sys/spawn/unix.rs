@@ -2785,6 +2785,43 @@ impl ExtProc for UnixProc {
 	fn release(&mut self) {
 		self.detached = true;
 	}
+
+	/// The exit watch and the pumps go: the output drained before the exit
+	/// was reported, and the input work and the feeds give back what no
+	/// child read. The tracker keeps the exit, so the drop reaps at once.
+	fn retire(&mut self) {
+		#[cfg(target_os = "linux")]
+		if let Some(fd) = self.pidfd.take() {
+			// Forgotten before the pidfd closes, as the drop does.
+			crate::sys::park::exits::forget(self.pid);
+			drop(fd);
+		}
+		self.pumps = Pumps::new(Vec::new(), Vec::new(), &self.tracker);
+	}
+
+	fn holds(&self) -> bool {
+		// SAFETY: a null new action reads the disposition; `old` is writable.
+		let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+		// SAFETY: as above.
+		if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut old) } != 0 {
+			return false;
+		}
+		if old.sa_sigaction == libc::SIG_IGN || old.sa_flags & libc::SA_NOCLDWAIT != 0 {
+			return false;
+		}
+		// Still this process's child, running or a zombie (ECHILD: reaped).
+		// SAFETY: siginfo_t is plain data, valid zeroed.
+		let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+		// SAFETY: `info` is writable; WNOWAIT leaves the child waitable.
+		unsafe {
+			libc::waitid(
+				libc::P_PID,
+				self.pid as libc::id_t,
+				&raw mut info,
+				libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+			) == 0
+		}
+	}
 }
 
 impl Drop for UnixProc {

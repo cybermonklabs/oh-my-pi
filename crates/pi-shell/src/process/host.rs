@@ -622,6 +622,14 @@ impl ExtProc for SignalsOnExit {
 	fn release(&mut self) {
 		self.child.release();
 	}
+
+	fn retire(&mut self) {
+		self.child.retire();
+	}
+
+	fn holds(&self) -> bool {
+		self.child.holds()
+	}
 }
 
 /// The signals this process ignores now: call at startup, before any trap,

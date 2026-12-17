@@ -7003,6 +7003,731 @@ fn an_interactive_shell_runs_its_exit_trap_on_a_hup() -> io::Result<()> {
 	Ok(())
 }
 
+/// An interactive bash that a `HUP` ends hangs up each of its jobs first
+/// (`termsig_handler` → `hangup_all_jobs`): `SIGHUP` to each job's process
+/// group but one `disown -h` marked, then `SIGCONT` to a stopped one, so the
+/// stopped job takes its `HUP` too, all before the EXIT trap runs. A
+/// terminal's hangup sends its `HUP` to the session leader alone, so
+/// without this a job outlives the session: Linux hangs up a stopped job
+/// whose group the shell's death orphans, never a running one, and gVisor
+/// neither.
+///
+/// Each job is a `/bin/sh` whose `HUP` trap writes `hup` to its file and
+/// exits, waiting in `wait` (which a trapped signal ends at once); the
+/// shell's `$!` names it. Two rows:
+/// - no EXIT trap: job 1 runs, job 2 is stopped (`kill -STOP`). The shell dies
+///   of the `HUP`, and each job's file holds `hup`.
+/// - an EXIT trap that waits (bounded) for the two jobs' records and then
+///   copies them, with job 3's, into `$F.trap`: job 3 runs and is marked
+///   `disown -h`, so it takes no `HUP`. The trap sends job 3 a `WINCH`, whose
+///   trap writes `winch` and exits, and waits for its record: a `HUP` sent
+///   before it would be taken first (a shell runs pending traps in signal
+///   order, 1 before 28) and write `hup` instead, so the record is read only
+///   once job 3 has acted on every signal sent before the `WINCH`.
+///
+/// Each job ignores `TERM`: after the hang-up bash sends `TERM` and `CONT`
+/// to each job still stopped (`end_job_control` →
+/// `terminate_stopped_jobs`), so job 2 could die of the `TERM` before its
+/// `HUP` trap writes. What the shell's end does to its jobs is
+/// [`a_disowned_or_hup_ignoring_job_outlives_a_hup_ended_bash`]'s. Compared
+/// live with a bash 5.3 or later ([`real_bash_golden`]).
+#[test]
+fn an_interactive_bash_hangs_up_each_job_on_a_hup() -> io::Result<()> {
+	// The job's file is its `$0`; `$0.up` once its traps are set.
+	let job = |n: u32| {
+		format!(
+			r#"/bin/sh -c 'trap "echo hup >>\"$0\"; exit" HUP; trap "" TERM; trap "echo winch >>\"$0\"; exit" WINCH; : >"$0.up"; while :; do /bin/sleep 1 & wait $!; done' "$F.{n}""#
+		)
+	};
+	let up = |n: u32| format!(r#"until [ -e "$F.{n}.up" ]; do /bin/sleep 0.01; done"#);
+	// Job 2 is stopped once its traps are set; `$F.2.pid` names it.
+	let stop_two = format!(r#"{} & {}; echo $! >"$F.2.pid"; kill -STOP $!"#, job(2), up(2));
+	let no_trap = format!("{} & {}; {stop_two}", job(1), up(1));
+	let trap = r#"trap 'end=$((SECONDS + 3)); until [ -s "$F.1" ] && [ -s "$F.2" ] || [ $SECONDS -ge $end ]; do /bin/sleep 0.01; done; kill -WINCH "$(cat "$F.3.pid")"; until [ -s "$F.3" ] || [ $SECONDS -ge $end ]; do /bin/sleep 0.01; done; for i in 1 2 3; do printf "%s:" $i; cat "$F.$i" 2>/dev/null || echo; done >"$F.trap"' EXIT"#;
+	let with_trap = format!(
+		r#"{trap}; {} & {}; {} & {}; echo $! >"$F.3.pid"; disown -h %2; {stop_two}"#,
+		job(1),
+		up(1),
+		job(3),
+		up(3)
+	);
+	for (row, line) in [("no EXIT trap", no_trap), ("an EXIT trap", with_trap)] {
+		let ours = Spawn::obash_as("bash");
+		let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
+		let shells =
+			std::iter::once(("obash", ours)).chain(real.map(|spawn| ("the real shell", spawn)));
+		for (who, spawn) in shells {
+			let dir = tempfile::tempdir()?;
+			let file = dir.path().join("F");
+			let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+			let mut shell = spawn
+				.size(50, 900)
+				.args(["--norc", "--noprofile", "-i"])
+				.env("F", &file)
+				.env("PS1", "P$ ")
+				.spawn()?;
+			let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+			shell.write(format!("{line}\r"))?;
+			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+			// Job 2, the process `$!` named, is stopped.
+			let deadline = Instant::now() + TIMEOUT;
+			loop {
+				let stopped = fs::read_to_string(file_n("2.pid"))
+					.ok()
+					.and_then(|pid| pid.trim().parse::<i32>().ok())
+					.and_then(pi_shell::sys::proc::info)
+					.is_some_and(|p| p.state == pi_shell::sys::proc::ProcState::Stopped);
+				if stopped {
+					break;
+				}
+				assert!(
+					Instant::now() < deadline,
+					"{who}: {row}: job 2 never stopped: {:?}",
+					shell.output()
+				);
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			// The real shell blocked reading its terminal: bash acts on a `HUP`
+			// that comes before readline blocks only at its next input.
+			if who != "obash" {
+				pty_support::wait_blocked(shell.pid());
+			}
+			shell.signal(libc::SIGHUP)?;
+			let status = shell.wait(TIMEOUT)?;
+			// The records, once the ones the row waits for are written.
+			let names: &[&str] = if row == "no EXIT trap" {
+				&["1", "2"]
+			} else {
+				&["trap"]
+			};
+			let records = || {
+				names
+					.iter()
+					.map(|n| fs::read_to_string(file_n(n)).ok())
+					.collect::<Vec<_>>()
+			};
+			let deadline = Instant::now() + TIMEOUT;
+			while records()
+				.iter()
+				.any(|r| r.as_deref().is_none_or(str::is_empty))
+				&& Instant::now() < deadline
+			{
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			let want: Vec<Option<String>> = if row == "no EXIT trap" {
+				vec![Some("hup\n".to_owned()); 2]
+			} else {
+				vec![Some("1:hup\n2:hup\n3:winch\n".to_owned())]
+			};
+			assert_eq!(
+				(status.signal(), records()),
+				(Some(libc::SIGHUP), want),
+				"{who}: {row}: (the shell's end, the records {names:?}): {:?}",
+				shell.output()
+			);
+		}
+	}
+	Ok(())
+}
+
+/// An interactive bash's hang-up reaches what a job's ended program left in
+/// the job's process group: bash signals the job's group (`killpg`), and a
+/// process still in it takes the `HUP`. Job 2 is `{ starter; builtins; }`:
+/// its `/bin/sh` (the starter, which writes its pid to `$F.e.pid`) starts
+/// the loop `d` in the job's group and exits; the job goes on with
+/// builtins. Once the starter has ended, the `HUP`. The EXIT trap waits
+/// (bounded) for both records and copies them into `$F.trap`; each job
+/// leaves `TERM` at its default. Compared live with a bash 5.3 or later
+/// ([`real_bash_golden`]).
+#[test]
+fn an_interactive_bash_hangs_up_what_a_job_left_in_its_group() -> io::Result<()> {
+	let job_one = r#"/bin/sh -c 'trap "echo hup >>\"$0\"; exit" HUP; : >"$0.up"; while :; do /bin/sleep 1 & wait $!; done' "$F.1""#;
+	let left = r#"/bin/sh -c 'echo $$ >"$F.e.pid"; /bin/sh -c "trap \"echo hup >>\\\"\$0\\\"; exit\" HUP; : >\"\$0.up\"; while :; do /bin/sleep 1 & wait \$!; done" "$F.d" & exit 0'"#;
+	let builtins = r#"while [ ! -e "$F.never" ]; do read -r -t 0.05 x <>"$F.fifo"; done"#;
+	let trap = r#"trap 'end=$((SECONDS + 3)); until [ -s "$F.1" ] && [ -s "$F.d" ] || [ $SECONDS -ge $end ]; do /bin/sleep 0.01; done; for i in 1 d; do printf "%s:" $i; cat "$F.$i" 2>/dev/null || echo; done >"$F.trap"' EXIT"#;
+	let up = |n: &str| format!(r#"until [ -e "$F.{n}.up" ]; do /bin/sleep 0.01; done"#);
+	let line = format!("{trap}; {job_one} & {}; {{ {left}; {builtins}; }} & {}", up("1"), up("d"));
+	let ours = Spawn::obash_as("bash");
+	let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
+	for (who, spawn) in std::iter::once(("obash", ours)).chain(real.map(|s| ("the real shell", s))) {
+		let dir = tempfile::tempdir()?;
+		let file = dir.path().join("F");
+		let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+		make_fifo(&file_n("fifo"))?;
+		let mut shell = spawn
+			.size(50, 900)
+			.args(["--norc", "--noprofile", "-i"])
+			.env("F", &file)
+			.env("PS1", "P$ ")
+			.spawn()?;
+		let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+		shell.write(format!("{line}\r"))?;
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+		// The starter has ended: its pid names no process, or a zombie.
+		let deadline = Instant::now() + TIMEOUT;
+		while fs::read_to_string(file_n("e.pid"))
+			.ok()
+			.and_then(|pid| pid.trim().parse::<i32>().ok())
+			.is_none_or(|pid| {
+				pi_shell::sys::proc::info(pid)
+					.is_some_and(|p| p.state != pi_shell::sys::proc::ProcState::Zombie)
+			}) {
+			assert!(Instant::now() < deadline, "{who}: the starter never ended: {:?}", shell.output());
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		if who != "obash" {
+			pty_support::wait_blocked(shell.pid());
+		}
+		shell.signal(libc::SIGHUP)?;
+		let status = shell.wait(TIMEOUT)?;
+		let record = wait_for_record(&file_n("trap"));
+		assert_eq!(
+			(status.signal(), record),
+			(Some(libc::SIGHUP), Some("1:hup\nd:hup\n".to_owned())),
+			"{who}: (the shell's end, the records of job 1 and of what job 2 left): {:?}",
+			shell.output()
+		);
+	}
+	Ok(())
+}
+
+/// The process group of an interactive bash's job keeps its number for as
+/// long as the job lives: the program that leads it stays unreaped (a
+/// zombie) once it has ended, while the job goes on with builtins, so a
+/// signal to the job's group cannot reach a group that later took the
+/// number. The job's `/bin/sh` writes its pid to `$F.lead` and exits; the
+/// job then writes `$F.next` (so the shell has finished waiting for the
+/// program) and loops on builtins until `$F.end` exists. Between the two the
+/// leader is a zombie whose parent is the shell and whose group is its own;
+/// once the job has ended it is reaped. obash's alone: bash's job is a
+/// process of its own, which leads the group itself.
+#[test]
+fn a_jobs_process_group_stays_reserved_while_the_job_runs() -> io::Result<()> {
+	use pi_shell::sys::proc::{ProcState, info};
+	let dir = tempfile::tempdir()?;
+	let file = dir.path().join("F");
+	let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+	make_fifo(&file_n("fifo"))?;
+	let mut shell = Spawn::obash_as("bash")
+		.size(50, 900)
+		.args(["--norc", "--noprofile", "-i"])
+		.env("F", &file)
+		.env("PS1", "P$ ")
+		.spawn()?;
+	let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+	shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+	shell.write(
+		r#"{ /bin/sh -c 'echo $$ >"$F.lead"'; echo next >"$F.next"; while [ ! -e "$F.end" ]; do read -r -t 0.05 x <>"$F.fifo"; done; } &"#
+			.to_owned() + "\r",
+	)?;
+	shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+	assert!(
+		wait_for_record(&file_n("next")).is_some(),
+		"the job never went on: {:?}",
+		shell.output()
+	);
+	let lead: i32 = fs::read_to_string(file_n("lead"))?
+		.trim()
+		.parse()
+		.map_err(io::Error::other)?;
+	let kept = info(lead).map(|p| (p.state, p.ppid, p.pgid));
+	assert_eq!(
+		kept,
+		Some((ProcState::Zombie, shell.pid(), lead)),
+		"the leader {lead} (state, parent, group) while the job runs: {:?}",
+		shell.output()
+	);
+	fs::write(file_n("end"), "")?;
+	let deadline = Instant::now() + TIMEOUT;
+	while info(lead).is_some_and(|p| p.ppid == shell.pid()) {
+		assert!(
+			Instant::now() < deadline,
+			"the leader {lead} outlived its job: {:?}",
+			shell.output()
+		);
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	Ok(())
+}
+
+/// A background job's builtin that writes into the program leading the job
+/// sees that program's end: in `printf … | /usr/bin/head -n1 >/dev/null &`
+/// the job ends once `head` has read its line, and `wait` returns. obash
+/// keeps the ended leader unreaped for the job's group (`JobCtl::kept`)
+/// and first gives back the input it holds (`ExtProc::retire`): a held input
+/// feed keeps the builtin's pipe open, and the job and the `wait` never
+/// end. Compared live with a bash 5.3 or later ([`real_bash_golden`]).
+#[test]
+fn a_background_jobs_builtin_writer_sees_its_leader_end() -> io::Result<()> {
+	let ours = Spawn::obash_as("bash");
+	let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
+	for (who, spawn) in std::iter::once(("obash", ours)).chain(real.map(|s| ("the real shell", s))) {
+		let mut shell = spawn
+			.size(50, 900)
+			.args(["--norc", "--noprofile", "-i"])
+			.env("PS1", "P$ ")
+			.spawn()?;
+		let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+		shell.write(
+			"printf '%s\\n' {1..300000} | /usr/bin/head -n1 >/dev/null & wait; echo WAITED\r",
+		)?;
+		let waited =
+			shell.wait_screen(TIMEOUT, |s| s.contents().lines().any(|row| row.trim() == "WAITED"));
+		assert!(waited.is_ok(), "{who}: `wait` never returned: {:?}", shell.output());
+	}
+	Ok(())
+}
+
+/// When obash's own process has `SIGCHLD` ignored (inherited on entry), the
+/// kernel reaps each child as it ends: obash cannot keep a job's ended
+/// leader, nor know that a program's pid and group still name its own, so
+/// the hang-up signals no group of the job (the number may name another
+/// group by then) and leaves the job's processes to the terminal's hangup.
+/// Job: `{ starter; builtins; } &`, whose `/bin/sh` starter starts the loop
+/// `d` in the job's group and exits. Once the starter has ended it is gone,
+/// not a zombie; after the `HUP`, `d` (named by pid and start time, read
+/// before it) answers a `WINCH` with `winch` alone: a `HUP` it took would
+/// be recorded first, and would end it. bash installs its own `SIGCHLD`
+/// handler and holds its job's process, so it hangs `d` up: this is obash's
+/// alone, not compared.
+#[test]
+fn a_hang_up_with_sigchld_ignored_signals_no_group_it_cannot_hold() -> io::Result<()> {
+	use pi_shell::{
+		bash::signal::Signal,
+		sys::proc::{info, signal_pinned},
+	};
+	let left = r#"/bin/sh -c 'echo $$ >"$F.e.pid"; /bin/sh -c "trap \"echo hup >>\\\"\$0\\\"; exit\" HUP; trap \"echo winch >>\\\"\$0\\\"; exit\" WINCH; echo \$\$ >\"\$0.pid\"; while :; do /bin/sleep 1 & wait \$!; done" "$F.d" & exit 0'"#;
+	let builtins = r#"while [ ! -e "$F.never" ]; do read -r -t 0.05 x <>"$F.fifo"; done"#;
+	let dir = tempfile::tempdir()?;
+	let file = dir.path().join("F");
+	let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+	make_fifo(&file_n("fifo"))?;
+	// obash started with SIGCHLD ignored, as its parent left it.
+	let mut shell = Spawn::new("/usr/bin/perl")
+		.size(50, 900)
+		.args([
+			"-e",
+			"$SIG{CHLD} = 'IGNORE'; exec { $ARGV[0] } 'bash', @ARGV[1 .. $#ARGV] or die",
+			pty_support::obash(),
+			"--norc",
+			"--noprofile",
+			"-i",
+		])
+		.env("F", &file)
+		.env("PS1", "P$ ")
+		.spawn()?;
+	let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+	shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+	shell.write(
+		format!(r#"{{ {left}; {builtins}; }} & until [ -e "$F.d.pid" ]; do /bin/sleep 0.01; done"#)
+			+ "\r",
+	)?;
+	shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+	let pid = |name: &str| -> io::Result<i32> {
+		fs::read_to_string(file_n(name))?
+			.trim()
+			.parse()
+			.map_err(io::Error::other)
+	};
+	let (starter, d) = (pid("e.pid")?, pid("d.pid")?);
+	let d = info(d).ok_or_else(|| io::Error::other("d is gone"))?;
+	// The starter has ended, and the kernel reaped it.
+	let deadline = Instant::now() + TIMEOUT;
+	while info(starter).is_some() {
+		assert!(
+			Instant::now() < deadline,
+			"the starter {starter} is still there (kept, or running): {:?}",
+			shell.output()
+		);
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	shell.signal(libc::SIGHUP)?;
+	let status = shell.wait(TIMEOUT)?;
+	let alive = signal_pinned(&d, Signal::Winch)?;
+	let record = if alive {
+		wait_for_record(&file_n("d"))
+	} else {
+		None
+	};
+	assert_eq!(
+		(status.signal(), alive, record),
+		(Some(libc::SIGHUP), true, Some("winch\n".to_owned())),
+		"(the shell's end, d alive after it, d's record): {:?}",
+		shell.output()
+	);
+	Ok(())
+}
+
+/// An interactive bash's hang-up does not reach a program of a job that
+/// left the job's process group (`setpgid`; a `setsid` stage is a common way
+/// to detach): bash signals the job's group (`killpg`), and the program is
+/// no longer in it. Job: `/bin/sleep 30 | perl …`, whose perl stage moves to
+/// a group of its own, writes its pid to `$F.m.pid`, and records a `HUP` or
+/// a `WINCH` in `$F.m`. After the `HUP`, perl (named by pid and start time)
+/// answers a `WINCH` with `winch` alone. Compared live with a bash 5.3 or
+/// later ([`real_bash_golden`]).
+#[test]
+fn an_interactive_bash_hangs_up_no_program_that_left_its_jobs_group() -> io::Result<()> {
+	use pi_shell::{
+		bash::signal::Signal,
+		sys::proc::{info, signal_pinned},
+	};
+	let line = concat!(
+		r#"/bin/sleep 30 | /usr/bin/perl -MPOSIX -e 'setpgid(0, 0) or die; "#,
+		r#"sub rec { open my $o, ">>", "$ENV{F}.m"; print $o "$_[0]\n"; close $o; exit } "#,
+		r#"$SIG{HUP} = sub { rec("hup") }; $SIG{WINCH} = sub { rec("winch") }; "#,
+		r#"open my $p, ">", "$ENV{F}.m.pid"; print $p "$$\n"; close $p; sleep 1 while 1' &"#,
+	);
+	let ours = Spawn::obash_as("bash");
+	let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
+	for (who, spawn) in std::iter::once(("obash", ours)).chain(real.map(|s| ("the real shell", s))) {
+		let dir = tempfile::tempdir()?;
+		let file = dir.path().join("F");
+		let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+		let mut shell = spawn
+			.size(50, 900)
+			.args(["--norc", "--noprofile", "-i"])
+			.env("F", &file)
+			.env("PS1", "P$ ")
+			.spawn()?;
+		let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+		shell.write(format!("{line}\r"))?;
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+		assert!(
+			wait_for_record(&file_n("m.pid")).is_some(),
+			"{who}: perl never ran: {:?}",
+			shell.output()
+		);
+		let perl: i32 = fs::read_to_string(file_n("m.pid"))?
+			.trim()
+			.parse()
+			.map_err(io::Error::other)?;
+		// It left the job's group (the group `sleep` leads) and is still the
+		// shell's child, in the shell's session.
+		let named = info(perl).ok_or_else(|| io::Error::other(format!("{who}: perl is gone")))?;
+		assert_eq!(
+			(named.pgid, named.ppid, named.sid),
+			(perl, shell.pid(), shell.pid()),
+			"{who}: perl {perl} (group, parent, session) before the HUP: {:?}",
+			shell.output()
+		);
+		if who != "obash" {
+			pty_support::wait_blocked(shell.pid());
+		}
+		shell.signal(libc::SIGHUP)?;
+		let status = shell.wait(TIMEOUT)?;
+		let alive = signal_pinned(&named, Signal::Winch)?;
+		let record = if alive {
+			wait_for_record(&file_n("m"))
+		} else {
+			None
+		};
+		assert_eq!(
+			(status.signal(), alive, record),
+			(Some(libc::SIGHUP), true, Some("winch\n".to_owned())),
+			"{who}: (the shell's end, perl alive after it, perl's record): {:?}",
+			shell.output()
+		);
+	}
+	Ok(())
+}
+
+/// An interactive bash that a `HUP` ends sends a stopped job `TERM` only
+/// under job control: `end_job_control` calls `terminate_stopped_jobs`
+/// while `set -m` holds, and not after `set +m`. The hang-up itself goes on
+/// (`hangup_all_jobs` is the interactive shell's). Job: a `/bin/sh` that
+/// ignores `HUP`, writes `term` on a `TERM` and goes on, and writes `winch`
+/// on a `WINCH` and exits; it is stopped (`kill -STOP`), and once the
+/// shell's `jobs` lists it `Stopped` (so the shell has taken the stop in;
+/// after `set +m` bash waits without `WUNTRACED` and would not learn it),
+/// `set +m`. After the `HUP` (whose `CONT` runs the job again), the job,
+/// named by pid and start time, answers a `WINCH` with `winch` alone.
+/// Compared live with a bash 5.3 or later ([`real_bash_golden`]).
+#[test]
+fn a_hup_ended_bash_sends_a_stopped_job_no_term_after_set_plus_m() -> io::Result<()> {
+	use pi_shell::{
+		bash::signal::Signal,
+		sys::proc::{ProcState, info, signal_pinned},
+	};
+	let line = r#"/bin/sh -c 'trap "" HUP; trap "echo term >>\"$0\"" TERM; trap "echo winch >>\"$0\"; exit" WINCH; echo $$ >"$0.pid"; while :; do /bin/sleep 1 & wait $!; done' "$F.1" & until [ -e "$F.1.pid" ]; do /bin/sleep 0.01; done; kill -STOP $!"#;
+	let ours = Spawn::obash_as("bash");
+	let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
+	for (who, spawn) in std::iter::once(("obash", ours)).chain(real.map(|s| ("the real shell", s))) {
+		let dir = tempfile::tempdir()?;
+		let file = dir.path().join("F");
+		let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+		let mut shell = spawn
+			.size(50, 900)
+			.args(["--norc", "--noprofile", "-i"])
+			.env("F", &file)
+			.env("PS1", "P$ ")
+			.spawn()?;
+		let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+		shell.write(format!("{line}\r"))?;
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+		let pid: i32 = fs::read_to_string(file_n("1.pid"))?
+			.trim()
+			.parse()
+			.map_err(io::Error::other)?;
+		let deadline = Instant::now() + TIMEOUT;
+		while info(pid).is_none_or(|p| p.state != ProcState::Stopped) {
+			assert!(Instant::now() < deadline, "{who}: the job never stopped: {:?}", shell.output());
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		// The shell's job table shows the stop, then job control goes.
+		let mut asked = 2;
+		loop {
+			shell.write("jobs\r")?;
+			asked += 1;
+			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == asked)?;
+			if shell.screen().contents().contains("Stopped") {
+				break;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"{who}: `jobs` never showed the stop: {:?}",
+				shell.output()
+			);
+			std::thread::sleep(Duration::from_millis(50));
+		}
+		shell.write("set +m\r")?;
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == asked + 1)?;
+		let named = info(pid).ok_or_else(|| io::Error::other(format!("{who}: the job is gone")))?;
+		if who != "obash" {
+			pty_support::wait_blocked(shell.pid());
+		}
+		shell.signal(libc::SIGHUP)?;
+		let status = shell.wait(TIMEOUT)?;
+		let alive = signal_pinned(&named, Signal::Winch)?;
+		let record = if alive {
+			wait_for_record(&file_n("1"))
+		} else {
+			None
+		};
+		assert_eq!(
+			(status.signal(), alive, record),
+			(Some(libc::SIGHUP), true, Some("winch\n".to_owned())),
+			"{who}: (the shell's end, the job alive after it, its record): {:?}",
+			shell.output()
+		);
+	}
+	Ok(())
+}
+
+/// A job that the EXIT trap of an interactive bash ended by a `HUP` starts
+/// outlives the shell: bash's `termsig_handler` runs the trap and then ends
+/// the shell's process alone, so nothing reaches a job started after the
+/// hang-up. The trap starts `/bin/sh "$F.job"`, which writes `term` on a
+/// `TERM` and goes on, writes `winch` on a `WINCH` and exits, and waits
+/// until it is up. After the shell's end, the job (named by pid and start
+/// time) answers a `WINCH` with `winch` alone. Compared live with a bash 5.3
+/// or later ([`real_bash_golden`]).
+#[test]
+fn a_job_the_exit_trap_starts_outlives_a_hup_ended_bash() -> io::Result<()> {
+	use pi_shell::{
+		bash::signal::Signal,
+		sys::proc::{info, signal_pinned},
+	};
+	let job = concat!(
+		"trap 'echo term >>\"$1\"' TERM\n",
+		"trap 'echo winch >>\"$1\"; exit' WINCH\n",
+		"echo $$ >\"$1.pid\"\n",
+		"while :; do /bin/sleep 1 & wait $!; done\n",
+	);
+	let line =
+		r#"trap '/bin/sh "$F.job" "$F.t" & until [ -e "$F.t.pid" ]; do /bin/sleep 0.01; done' EXIT"#;
+	let ours = Spawn::obash_as("bash");
+	let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
+	for (who, spawn) in std::iter::once(("obash", ours)).chain(real.map(|s| ("the real shell", s))) {
+		let dir = tempfile::tempdir()?;
+		let file = dir.path().join("F");
+		let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+		fs::write(file_n("job"), job)?;
+		let mut shell = spawn
+			.size(50, 900)
+			.args(["--norc", "--noprofile", "-i"])
+			.env("F", &file)
+			.env("PS1", "P$ ")
+			.spawn()?;
+		let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+		shell.write(format!("{line}\r"))?;
+		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+		if who != "obash" {
+			pty_support::wait_blocked(shell.pid());
+		}
+		shell.signal(libc::SIGHUP)?;
+		let status = shell.wait(TIMEOUT)?;
+		let pid: i32 = fs::read_to_string(file_n("t.pid"))?
+			.trim()
+			.parse()
+			.map_err(io::Error::other)?;
+		let named = info(pid);
+		let alive = match &named {
+			Some(p) => signal_pinned(p, Signal::Winch)?,
+			None => false,
+		};
+		let record = if alive {
+			wait_for_record(&file_n("t"))
+		} else {
+			None
+		};
+		assert_eq!(
+			(status.signal(), alive, record),
+			(Some(libc::SIGHUP), true, Some("winch\n".to_owned())),
+			"{who}: (the shell's end, the trap's job alive after it, its record): {:?}",
+			shell.output()
+		);
+	}
+	Ok(())
+}
+
+/// A job marked `disown -h` and a job that ignores `HUP` outlive an
+/// interactive bash that a `HUP` ended, with and without an EXIT trap,
+/// while a stopped job is ended: the shell hangs up neither of the first
+/// two (the first is skipped, the second ignores it), sends each job still
+/// stopped `TERM` and `CONT` (`end_job_control` → `terminate_stopped_jobs`)
+/// and leaves the rest, as bash's `termsig_handler` ends the shell's
+/// process alone. Jobs 1 and 2 are each a `/bin/sh` whose `WINCH` trap
+/// writes `winch` and exits, with `TERM` at its default; job 1 also writes
+/// `hup` on a `HUP`. Job 3 ignores `HUP`, writes `term` on a `TERM`, and is
+/// stopped (`kill -STOP`). Once the shell has ended, jobs 1 and 2 (named by
+/// pid and start time, read before the `HUP`) get a `WINCH`: a job a `TERM`
+/// reached is gone or dies of it first (15 before 28), and a `HUP` it took
+/// is recorded first. Compared live with a bash 5.3 or later
+/// ([`real_bash_golden`]), but for job 3's record: bash sends the `TERM`
+/// only while its job table still shows the job stopped, and none when its
+/// `SIGCHLD` handler has already taken the continue that the hang-up's
+/// `CONT` caused (GNU bash 5.3.0 recorded nothing for job 3 in 8 of 400
+/// rows under gVisor and 6 of 400 natively, Jobs infra-ptyleft-r8-*); obash
+/// takes the job's state as the hang-up found it, so its record is always
+/// `term`.
+#[test]
+fn a_disowned_or_hup_ignoring_job_outlives_a_hup_ended_bash() -> io::Result<()> {
+	use pi_shell::{
+		bash::signal::Signal,
+		sys::proc::{ProcState, info, signal_pinned},
+	};
+	let job = |n: u32, traps: &str| {
+		format!(
+			r#"/bin/sh -c '{traps}; echo $$ >"$0.pid"; while :; do /bin/sleep 1 & wait $!; done' "$F.{n}""#
+		)
+	};
+	let winch = r#"trap "echo winch >>\"$0\"; exit" WINCH"#;
+	let up = |n: u32| format!(r#"until [ -e "$F.{n}.pid" ]; do /bin/sleep 0.01; done"#);
+	let jobs = format!(
+		"{} & {}; disown -h %1; {} & {}; {} & {}; kill -STOP $!",
+		job(1, &format!(r#"trap "echo hup >>\"$0\"; exit" HUP; {winch}"#)),
+		up(1),
+		job(2, &format!(r#"trap "" HUP; {winch}"#)),
+		up(2),
+		job(3, r#"trap "" HUP; trap "echo term >>\"$0\"; exit" TERM"#),
+		up(3)
+	);
+	for (row, line) in
+		[("no EXIT trap", jobs.clone()), ("an EXIT trap", format!("trap : EXIT; {jobs}"))]
+	{
+		let ours = Spawn::obash_as("bash");
+		let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
+		for (who, spawn) in
+			std::iter::once(("obash", ours)).chain(real.map(|s| ("the real shell", s)))
+		{
+			let dir = tempfile::tempdir()?;
+			let file = dir.path().join("F");
+			let file_n = |name: &str| dir.path().join(format!("F.{name}"));
+			let mut shell = spawn
+				.size(50, 900)
+				.args(["--norc", "--noprofile", "-i"])
+				.env("F", &file)
+				.env("PS1", "P$ ")
+				.spawn()?;
+			let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
+			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
+			shell.write(format!("{line}\r"))?;
+			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
+			let mut named = Vec::new();
+			for n in ["1", "2", "3"] {
+				let pid: i32 = fs::read_to_string(file_n(&format!("{n}.pid")))?
+					.trim()
+					.parse()
+					.map_err(io::Error::other)?;
+				named
+					.push(info(pid).ok_or_else(|| io::Error::other(format!("{who}: job {n} is gone")))?);
+			}
+			// Job 3 is stopped.
+			let deadline = Instant::now() + TIMEOUT;
+			while info(named[2].pid).is_none_or(|p| p.state != ProcState::Stopped) {
+				assert!(
+					Instant::now() < deadline,
+					"{who}: {row}: job 3 never stopped: {:?}",
+					shell.output()
+				);
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			if who != "obash" {
+				pty_support::wait_blocked(shell.pid());
+			}
+			shell.signal(libc::SIGHUP)?;
+			let status = shell.wait(TIMEOUT)?;
+			let mut records = Vec::new();
+			for (n, p) in ["1", "2"].into_iter().zip(&named) {
+				let alive = signal_pinned(p, Signal::Winch)?;
+				records.push((
+					alive,
+					if alive {
+						wait_for_record(&file_n(n))
+					} else {
+						None
+					},
+				));
+			}
+			let winch = (true, Some("winch\n".to_owned()));
+			let obash = who == "obash";
+			let three = if obash {
+				wait_for_record(&file_n("3"))
+			} else {
+				None
+			};
+			assert_eq!(
+				(status.signal(), records, three),
+				(Some(libc::SIGHUP), vec![winch.clone(), winch], obash.then(|| "term\n".to_owned())),
+				"{who}: {row}: (the shell's end, [(job alive, its record)] for the disown -h job and \
+				 the HUP-ignoring one, the stopped job's record): {:?}",
+				shell.output()
+			);
+		}
+	}
+	Ok(())
+}
+
+/// The contents of `path` once it holds something, waiting at most
+/// [`TIMEOUT`]; `None` when it never does.
+fn wait_for_record(path: &std::path::Path) -> Option<String> {
+	let deadline = Instant::now() + TIMEOUT;
+	loop {
+		match fs::read_to_string(path) {
+			Ok(text) if !text.is_empty() => return Some(text),
+			_ if Instant::now() >= deadline => return None,
+			_ => std::thread::sleep(Duration::from_millis(5)),
+		}
+	}
+}
+
+/// A FIFO at `path`.
+fn make_fifo(path: &std::path::Path) -> io::Result<()> {
+	let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+	// SAFETY: mkfifo reads a NUL-terminated path.
+	if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == -1 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(())
+}
+
 /// An interactive bash (job control on, so it takes in a background job's
 /// stop) that waits for a foreground command holds a trapped signal until
 /// the command ends, also when the background job that sent it stops

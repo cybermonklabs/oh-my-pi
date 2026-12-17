@@ -311,6 +311,14 @@ impl ExtProc for CountedExt {
 	fn release(&mut self) {
 		self.ext.release();
 	}
+
+	fn retire(&mut self) {
+		self.ext.retire();
+	}
+
+	fn holds(&self) -> bool {
+		self.ext.holds()
+	}
 }
 
 impl Drop for CountedExt {

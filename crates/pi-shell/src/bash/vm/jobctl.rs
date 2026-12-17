@@ -75,6 +75,19 @@ pub struct JobCtl {
 	modes:       Option<Termios>,
 	/// `(job key, pgid)`: the process group of each job that has one.
 	groups:      Vec<(Vpid, u32)>,
+	/// `(job key, program)`: each program that led a process group of a job
+	/// other than the root's and has ended, kept unreaped (a zombie) until
+	/// its job ends ([`retire`]), where the handle holds it
+	/// (`ExtProc::holds`): the group's number then names that group and no
+	/// other for as long as the job lives, as bash's job, a process of its
+	/// own that leads the group, keeps it. A signal to the group
+	/// ([`Shell::hang_up_jobs`]) cannot reach a group that took the number
+	/// later.
+	kept:        Vec<(Vpid, Box<dyn ExtProc>)>,
+	/// The shell is ending after a hang-up ([`Shell::leave_jobs`]): every
+	/// external it started is let go, also those its EXIT trap starts after
+	/// that ([`Shell::leave_job_control`]).
+	left:        bool,
 	/// `(vproc, job key)` for vprocs outside the shell's foreground job
 	/// ([`leader_of`]): a background job and what it runs, a command
 	/// substitution (`None`: no job, the shell's own group). Kept here
@@ -406,9 +419,14 @@ pub fn init_io(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	{
 		k.fail(err);
 	}
-	// Its own catches and ignores ([`catches`], [`ignores`]), asked for
-	// through the one rule ([`rule::reinstall_these`]).
-	let own = CAUGHT.into_iter().chain(IGNORED).chain(STOPS);
+	// Its own catches and ignores ([`catches`], [`ignores`]), and bash's
+	// catch of `HUP` to hang up its jobs ([`untrapped`]), asked for through
+	// the one rule ([`rule::reinstall_these`]).
+	let own = CAUGHT
+		.into_iter()
+		.chain(IGNORED)
+		.chain(STOPS)
+		.chain([Signal::Hup]);
 	if let Err(err) = rule::reinstall_these(k, cx, vp, own) {
 		k.fail(err);
 	}
@@ -612,9 +630,37 @@ fn set_group(k: &mut Kernel, key: Vpid, pgid: u32) {
 	}
 }
 
+/// Job `key`'s group is done with: forgotten, and the programs kept for it
+/// ([`JobCtl::kept`]) are reaped.
 fn take_group(k: &mut Kernel, key: Vpid) -> Option<u32> {
+	if !k.jobctl.kept.is_empty() {
+		k.jobctl.kept.retain(|(j, _)| *j != key);
+	}
 	let i = k.jobctl.groups.iter().position(|(l, _)| *l == key)?;
 	Some(k.jobctl.groups.swap_remove(i).1)
+}
+
+/// Program `ext` has ended and its vproc is done waiting for it: kept
+/// unreaped while its job lives when it leads the process group of a job
+/// other than the root's and the handle holds it ([`JobCtl::kept`]), else
+/// dropped, which reaps it. A kept handle first gives back its pumps,
+/// input feeds and exit watch (`ExtProc::retire`): a builtin writing into
+/// the program sees its reader gone. The root's foreground job ends with
+/// its command ([`fg_done`]).
+pub fn retire(k: &mut Kernel, mut ext: Box<dyn ExtProc>) {
+	let job = ext.pgid().filter(|&g| g == ext.pid()).and_then(|pgid| {
+		k.jobctl
+			.groups
+			.iter()
+			.find(|&&(j, g)| g == pgid && Some(j) != k.jobctl.root)
+			.map(|&(j, _)| j)
+	});
+	if let Some(job) = job {
+		ext.retire();
+		if ext.holds() {
+			k.jobctl.kept.push((job, ext));
+		}
+	}
 }
 
 /// The job whose process group the externals of vproc `vpid` join: the
@@ -662,10 +708,14 @@ pub fn own_job(k: &mut Kernel, vpid: Vpid) {
 	}
 }
 
-/// Vproc `vpid` ended: its job entry goes.
+/// Vproc `vpid` ended: its job entry goes, and so do the programs kept for
+/// the job it led ([`JobCtl::kept`]).
 pub fn forget_vproc(k: &mut Kernel, vpid: Vpid) {
 	if !k.jobctl.leaders.is_empty() {
 		k.jobctl.leaders.retain(|(v, _)| *v != vpid);
+	}
+	if !k.jobctl.kept.is_empty() {
+		k.jobctl.kept.retain(|(j, _)| *j != vpid);
 	}
 }
 
@@ -1851,6 +1901,14 @@ impl Shell {
 		for (n, (target, sig)) in (first..).zip(signals) {
 			self.deliver(cx, target, sig, n);
 		}
+		// After a hang-up the shell's end leaves its jobs to what the `HUP`
+		// did: also those its EXIT trap started after the hang-up
+		// ([`Self::leave_jobs`]).
+		if self.k.jobctl.left {
+			for p in &mut self.procs {
+				super::exec::release_externals(p);
+			}
+		}
 		let Some(pgrp) = self.k.jobctl.pgrp else {
 			return;
 		};
@@ -1893,6 +1951,132 @@ impl Shell {
 			let _ = term.set_process_group(0, pgrp.orig);
 		}
 		self.k.jobctl.pgrp = None;
+	}
+
+	/// bash `hangup_all_jobs`, which an interactive shell that a `HUP` ends
+	/// runs before its EXIT trap (`termsig_handler`): `SIGHUP` to the process
+	/// group of each job of the root (vproc `i`) but one `disown -h` marked,
+	/// then `SIGCONT` to a stopped one, so that it takes the `HUP`
+	/// ([`Self::signal_job`]). A terminal's hangup sends its `HUP` to the
+	/// session leader alone, so without this a job outlives the session.
+	pub fn hang_up_jobs(&mut self, i: usize) {
+		let jobs: Vec<(Vpid, bool)> = self.procs[i]
+			.jobs
+			.iter()
+			.filter(|j| !j.inherited && !j.nohup && !matches!(j.state, JobState::Done(_)))
+			.map(|j| (j.vpid, matches!(j.state, JobState::Stopped(_))))
+			.collect();
+		for (job, stopped) in jobs {
+			let sigs: &[Signal] = if stopped {
+				&[Signal::Hup, Signal::Cont]
+			} else {
+				&[Signal::Hup]
+			};
+			self.signal_job(job, sigs);
+		}
+	}
+
+	/// bash `end_job_control`, which `termsig_handler` runs after the
+	/// hang-up and before the EXIT trap: while job control is on (`set -m`),
+	/// `SIGTERM` then `SIGCONT` to each job of the root (vproc `i`) still
+	/// stopped, one marked `disown -h` too (`terminate_stopped_jobs`;
+	/// [`Self::signal_job`]). Then every external the shell started is let
+	/// go ([`super::exec::release_externals`]), now and again as the shell's
+	/// process ends ([`JobCtl::left`], [`Self::leave_job_control`]), for
+	/// those the EXIT trap starts: bash ends the shell's process alone, so a
+	/// job that the `HUP` did not end (marked `disown -h`, or ignoring the
+	/// signal, as `nohup` makes it) runs on, and so does a job the EXIT trap
+	/// starts.
+	pub fn leave_jobs(&mut self, cx: &mut Cx<'_>, i: usize) {
+		if jobbing(&mut self.k, cx) {
+			let stopped: Vec<Vpid> = self.procs[i]
+				.jobs
+				.iter()
+				.filter(|j| !j.inherited && matches!(j.state, JobState::Stopped(_)))
+				.map(|j| j.vpid)
+				.collect();
+			for job in stopped {
+				self.signal_job(job, &[Signal::Term, Signal::Cont]);
+			}
+		}
+		self.k.jobctl.left = true;
+		for p in &mut self.procs {
+			super::exec::release_externals(p);
+		}
+	}
+
+	/// Send `sigs`, in turn, to the processes of job `job`, as bash's
+	/// `killpg` of the job's group does.
+	///
+	/// A group is signalled through a program of the job obash holds
+	/// (`ExtProc::signal`), once per group, and only while the program that
+	/// leads that group is held too (`ExtProc::holds`): a live one, or one
+	/// kept once it ended ([`JobCtl::kept`]). Its number then names that
+	/// group and no other, as bash's job, a process that leads its group,
+	/// keeps it: the signal reaches every process still in the group, also
+	/// one that a program of the job left there and that runs on. A program
+	/// of the job that left the group (`setpgid`, `setsid`) is missed, as
+	/// bash's `killpg` misses it. Where obash holds no process (its
+	/// `SIGCHLD` ignored, so the kernel reaps each child as it ends) no group
+	/// is signalled: its number may name another group by then. A job that
+	/// holds no program (builtins only, a vproc in obash's own process,
+	/// which ends with it) has nothing to signal, where bash's job is a
+	/// process that takes the signal.
+	fn signal_job(&mut self, job: Vpid, sigs: &[Signal]) {
+		let Some(pgrp) = self.k.jobctl.pgrp else {
+			return;
+		};
+		let mine = u32::try_from(pgrp.mine).ok();
+		let members: Vec<usize> = (0..self.procs.len())
+			.filter(|&p| self.in_job(self.procs[p].vpid, job))
+			.collect();
+		// The groups whose leader obash holds: kept, or live in the job.
+		let mut held: Vec<u32> = self
+			.k
+			.jobctl
+			.kept
+			.iter()
+			.filter(|(j, ext)| *j == job && ext.holds())
+			.map(|(_, ext)| ext.pid())
+			.collect();
+		for &p in &members {
+			for frame in &self.procs[p].frames {
+				if let Some(super::proc::Live::Ext(ext)) = frame.scratch.as_deref().map(|sc| &sc.live)
+					&& ext.pgid() == Some(ext.pid())
+					&& ext.holds()
+				{
+					held.push(ext.pid());
+				}
+			}
+		}
+		let mut groups: Vec<u32> = Vec::new();
+		let mut to_group = |ext: &mut dyn ExtProc| {
+			let Some(pgid) = ext.pgid() else {
+				return;
+			};
+			if Some(pgid) == mine || groups.contains(&pgid) || !held.contains(&pgid) || !ext.holds() {
+				return;
+			}
+			groups.push(pgid);
+			for &sig in sigs {
+				let _ = if sig == Signal::Cont {
+					ext.cont()
+				} else {
+					ext.signal(sig)
+				};
+			}
+		};
+		for (_, ext) in self.k.jobctl.kept.iter_mut().filter(|(j, _)| *j == job) {
+			to_group(ext.as_mut());
+		}
+		for &p in &members {
+			for frame in &mut self.procs[p].frames {
+				if let Some(super::proc::Live::Ext(ext)) = frame.scratch.as_mut().map(|sc| &mut sc.live)
+				{
+					to_group(ext.as_mut());
+				}
+			}
+		}
 	}
 }
 
