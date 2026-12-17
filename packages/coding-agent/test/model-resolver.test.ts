@@ -3305,6 +3305,15 @@ describe("model names in errors returned to a parent", () => {
 		},
 	);
 
+	// After an OpenRouter id the catalog does not hold, a known variant in either case hides nothing.
+	test.each([
+		"openrouter/qwen/qwen3-vl-235b-a22b-thinking-20250101:FREE",
+		"openrouter/qwen/qwen3-vl-235b-a22b-thinking-20250101:free",
+	])("a gone OpenRouter id the catalog lacks, with a variant, prints exactly as stored: %s", identity => {
+		expect(getBundledModel("openrouter", "qwen/qwen3-vl-235b-a22b-thinking-20250101" as never)).toBeUndefined();
+		expect(describeModelIdentity(identity, undefined, empty)).toBe(identity);
+	});
+
 	test("a route after a suffix that is no variant is left out and said so", () => {
 		expect(getBundledModel("openrouter", "alibaba/happyhorse-1.0" as never)).toBeDefined();
 		expect(

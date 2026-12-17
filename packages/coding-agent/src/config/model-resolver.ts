@@ -998,7 +998,7 @@ function cutGoneIdentity(identity: string): PrintedSelector {
 	const routeHidden = at !== -1;
 	if (provider.toLowerCase() === "openrouter") {
 		const colon = base.indexOf(":", slash + 1);
-		if (colon !== -1 && OPENROUTER_VARIANTS[base.slice(colon + 1)] !== true) {
+		if (colon !== -1 && OPENROUTER_VARIANTS[base.slice(colon + 1).toLowerCase()] !== true) {
 			return { selector: base.slice(0, colon), routeHidden, idHidden: "suffix" };
 		}
 	}
