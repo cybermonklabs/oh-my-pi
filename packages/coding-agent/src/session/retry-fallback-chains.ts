@@ -7,9 +7,13 @@ import {
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseModelString,
 	splitThinkingSuffix,
-	splitUpstreamRouting,
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { type FallbackChainSource, formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import {
+	type FallbackChainSource,
+	formatModelString,
+	formatModelStringWithRouting,
+	printableModelSelector,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	AUTO_THINKING,
@@ -20,7 +24,6 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo, isKindRole, MODEL_ROLE_IDS } from "../config/model-roles";
-import { hasCredentialShape } from "../secrets/patterns";
 import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
 import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
 
@@ -833,32 +836,12 @@ export type FallbackChainProvenance =
 	| { kind: "role"; role: string; selector: string };
 
 /**
- * The spelling a message may print for a configured `selector` that matched `model`, else undefined: only the
- * `provider/id` that is the matched model's own catalog id (`model.id` for another provider's flat id, else
- * `provider/id`), a thinking level the parser accepted, and an `@upstream` route with a credential-shaped route
- * redacted. A suffix the resolver discarded, a URL, or other text it did not match leaves the selector unprinted.
- */
-function quotableSelector(selector: string, model: Model): string | undefined {
-	const trimmed = selector.trim();
-	const catalogIds = [model.id, formatModelString(model)];
-	if (catalogIds.includes(trimmed)) return trimmed;
-	const parsed = parseModelString(trimmed, MAX_THINKING_SUFFIX_OPTIONS);
-	if (!parsed) return undefined;
-	const named = `${parsed.provider}/${parsed.id}`;
-	const routing = splitUpstreamRouting(named);
-	const base = routing?.base ?? named;
-	if (!catalogIds.includes(base)) return undefined;
-	const route = routing ? `@${hasCredentialShape(routing.upstream) ? "[redacted]" : routing.upstream}` : "";
-	return formatModelSelectorValue(`${base}${route}`, parsed.thinkingLevel);
-}
-
-/**
  * A chain key or role name a message may print, else undefined: `default` and the built-in roles, or a key whose text
  * the requested patterns (which the message prints already) hold: a role they name (`@role` or `role`), a model key
  * equal to one of them but for a thinking suffix, a wildcard key whose prefix one of them starts with. Any other role
- * name is configuration text.
+ * name is configuration text: a role found through its assigned model can have any name.
  */
-function quotableChainKey(key: string, requested: readonly string[]): string | undefined {
+export function quotableChainKey(key: string, requested: readonly string[]): string | undefined {
 	if (key === "default" || MODEL_ROLE_IDS.some(role => role === key)) return key;
 	const patterns = requested.flatMap(pattern => pattern.split(",").map(selector => selector.trim()));
 	const bases = patterns.map(pattern => splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base);
@@ -874,9 +857,10 @@ function quotableChainKey(key: string, requested: readonly string[]): string | u
 
 /**
  * What a not-found message may print of `provenance` for a refused match on `model`, given the patterns the session
- * was given (`requested`, which the message prints already): an entry by its quotable spelling, else its position,
- * and its chain's key only when that is quotable; a role only when its name is, and its model only when that is.
- * A wildcard entry is spelled only when its expansion is quotable and starts with the wildcard's prefix.
+ * was given (`requested`, which the message prints already): an entry by its spelling when it is printable as
+ * written, else by its position with the printable part of what it named; its chain's key only when that is
+ * printable; a role only when its name is, and its model only when that is. A wildcard entry is spelled only when its
+ * printable expansion starts with the wildcard's prefix.
  */
 export function quotableFallbackChainSource(
 	provenance: FallbackChainProvenance,
@@ -887,23 +871,26 @@ export function quotableFallbackChainSource(
 		return {
 			kind: "role",
 			role: quotableChainKey(provenance.role, requested),
-			model: quotableSelector(provenance.selector, model),
+			model: printableModelSelector(provenance.selector, model),
 		};
 	}
 	const key = quotableChainKey(provenance.key, requested);
 	const entry = provenance.entry.trim();
 	if (!isRetryFallbackWildcardKey(entry)) {
-		const spelling = quotableSelector(entry, model);
-		return { kind: "entry", key, spelling, expansion: undefined, position: provenance.position };
+		const named = printableModelSelector(entry, model);
+		// An entry printable as written needs no second form; one with a route is named by position.
+		return named && !named.routeHidden
+			? { kind: "entry", key, position: provenance.position, spelling: named.selector, named: undefined }
+			: { kind: "entry", key, position: provenance.position, spelling: undefined, named };
 	}
-	const expansion = quotableSelector(provenance.expanded, model);
-	const spelled = expansion !== undefined && expansion.startsWith(entry.slice(0, -1));
+	const expansion = printableModelSelector(provenance.expanded, model);
+	const spelled = expansion !== undefined && expansion.selector.startsWith(entry.slice(0, -1));
 	return {
 		kind: "entry",
 		key,
-		spelling: spelled ? entry : undefined,
-		expansion: spelled ? expansion : undefined,
 		position: provenance.position,
+		spelling: spelled ? entry : undefined,
+		named: spelled ? expansion : undefined,
 	};
 }
 

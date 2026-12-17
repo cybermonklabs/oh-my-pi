@@ -342,15 +342,15 @@ export class RevivedModels {
 	 * Each model a retry-fallback `chain` names when the stored model `identity` is gone or refused, in the
 	 * chain's order, every entry read as the live retry walk reads it (a provider wildcard keeps the failing
 	 * model's id under another provider, without an aggregator's vendor prefix the target provider does not
-	 * use): the entry's selector, and the model {@link lookup} gives for it, if any. `held`: the model the caller
-	 * resolved `identity` to. Where it is none, the registry's discovery runs first, so the walk sees what it
-	 * adds, also where the model is held under a disabled provider.
+	 * use): the entry's selector, its 1-based position in `chain`, and the model {@link lookup} gives for it, if
+	 * any. `held`: the model the caller resolved `identity` to. Where it is none, the registry's discovery runs
+	 * first, so the walk sees what it adds, also where the model is held under a disabled provider.
 	 */
 	async *chainModels(
 		chain: readonly string[],
 		identity: string,
 		held: Model | undefined,
-	): AsyncGenerator<{ candidate: RetryFallbackSelector; model: Model | undefined }> {
+	): AsyncGenerator<{ candidate: RetryFallbackSelector; position: number; model: Model | undefined }> {
 		if (!held) await this.#discover();
 		// A stored identity is exact: no part of its id is read as a thinking level.
 		const slash = identity.indexOf("/");
@@ -360,10 +360,10 @@ export class RevivedModels {
 			id: identity.slice(slash + 1),
 			thinkingLevel: undefined,
 		};
-		for (const entry of chain) {
+		for (const [index, entry] of chain.entries()) {
 			const candidate = parseRetryFallbackChainEntry({ modelLookup: this.#modelRegistry }, entry, current);
 			if (!candidate) continue;
-			yield { candidate, model: this.lookup(formatRetryFallbackBaseSelector(candidate)) };
+			yield { candidate, position: index + 1, model: this.lookup(formatRetryFallbackBaseSelector(candidate)) };
 		}
 	}
 

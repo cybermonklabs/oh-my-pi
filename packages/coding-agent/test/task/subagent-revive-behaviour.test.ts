@@ -90,6 +90,8 @@ const THINKING_MODEL = "mock/mock-thinking";
 const SWITCHED_MODEL = "mock/mock-switched";
 /** The model of a per-call worker's spawn. */
 const PER_CALL_MODEL = "mock/mock-percall";
+/** A synthetic password in a retry-fallback chain entry's URL, which no refusal may print. */
+const CHAIN_URL_CANARY = "chainurlcanaryS3cr3t";
 
 /** omp's log holds the spawn's own `Model … not found` text for `gone`, naming `id` and the model it started on. */
 function moveLogged(warn: Mock<typeof logger.warn>, id: string, gone: string, started: string): boolean {
@@ -695,6 +697,26 @@ const PER_CALL_CASES: PerCallCase[] = [
 		},
 	},
 	{
+		title: "saved model gone and its chain's only entry names no model, with credentials in it: the refusal names that entry by its position",
+		id: "PerCallGoneSecretChain",
+		roles: { smol: PER_CALL_MODEL },
+		chain: [`nosuch-provider/model:https://user:${CHAIN_URL_CANARY}@host.example/v1`],
+		beforeRevive: env => env.removeModel(PER_CALL_MODEL),
+		check: async (env, spawned) => {
+			const failure = await env.revive(spawned.id).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(failure).toBeInstanceOf(Error);
+			const message = (failure as Error).message;
+			expect(message).toContain(
+				`${PER_CALL_MODEL} is no longer available, nor is any model of its retry-fallback chain (entry 1 names no model the registry knows)`,
+			);
+			expect(message).not.toContain(CHAIN_URL_CANARY);
+			expect(message).not.toContain("host.example");
+		},
+	},
+	{
 		title: "saved model still listed but no longer approved: it resumes on the next model of its chain the grants approve",
 		id: "PerCallUnapprovedChain",
 		roles: { smol: PER_CALL_MODEL, slow: CHAIN_MODEL },
@@ -1176,6 +1198,55 @@ describe("a named model held to its own list whose model is gone", () => {
 	it("refuses the cold revive instead of starting on the live parent's model", () => {
 		expect(failure).toBeInstanceOf(Error);
 		expect((failure as Error).message).toContain(`its named model ${LEAVING_MODEL} is no longer available`);
+	}, 30_000);
+});
+
+describe("a named model with a route, held to its own list, whose model is gone", () => {
+	const id = "HeldRoutedGone";
+	// A key that is also a valid `@upstream` route name, on an aggregator model the spawn routes.
+	const routeCanary = "sk-proj-routecanary0123456789abcdef";
+	const base = buildModel({
+		id: "fixture-lab/fixture-held",
+		name: "Fixture Held",
+		api: "openai-completions",
+		provider: "openrouter",
+		baseUrl: "https://openrouter.ai/api/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	});
+	let env: ReviveEnv | undefined;
+	let failure: unknown;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({ "task.namedModelFallback": false });
+		env = opened.env;
+		env.scriptDiscovery();
+		env.addProviderModel(base);
+		await spawnAndPark(
+			env,
+			taskSpawn(env, opened.root.toolSession, id, { modelOverride: `openrouter/${base.id}@${routeCanary}` }),
+		);
+		env.removeModel(`openrouter/${base.id}`);
+		try {
+			await reviveCold(env, id);
+		} catch (error) {
+			failure = error;
+		}
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("refuses the cold revive naming the model without its route", () => {
+		expect(failure).toBeInstanceOf(Error);
+		const message = (failure as Error).message;
+		expect(message).toContain(`its named model openrouter/${base.id} (route not shown) is no longer available`);
+		expect(message).not.toContain(routeCanary);
+		expect(message).not.toContain(`${base.id}@`);
 	}, 30_000);
 });
 

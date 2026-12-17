@@ -964,6 +964,51 @@ describe("persisted subagent revival", () => {
 		expect(revived.thinkingLevel).toBe(level);
 	});
 
+	it("names a per-call model the resolution lost without its route", async () => {
+		// A key that is also a valid `@upstream` route name, on an aggregator model the spawn routed.
+		const routeCanary = "sk-proj-routecanary0123456789abcdef";
+		const base = buildModel({
+			id: "fixture-lab/fixture-percall",
+			name: "Fixture Per-call",
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		});
+		const identity = `openrouter/${base.id}@${routeCanary}`;
+		// The session the revive builds holds no model, as when its resolution lost the approved one.
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session: Object.assign(createRevivedSession([]).session, { model: undefined }),
+		} as CreateAgentSessionResult);
+		const cwd = makeTempDir("@pi-revive-per-call-route-");
+		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
+			perCallModel: true,
+			resolvedModel: identity,
+			perCallModelIdentity: identity,
+			perCallThinkingLevel: null,
+		});
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd, undefined, {
+			settings: Settings.isolated({ modelRoles: { review: identity } }),
+			modelRegistry: stubRegistry([base]),
+		})(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+
+		const failure = await reviver(ref).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(failure).toBeInstanceOf(PerCallModelError);
+		const message = (failure as Error).message;
+		expect(message).toContain(`its per-call model openrouter/${base.id} (route not shown) is no longer available`);
+		expect(message).not.toContain(routeCanary);
+		expect(message).not.toContain(`${base.id}@`);
+	});
+
 	it("revives a per-call worker on its exact model, not on a session-local switch", async () => {
 		const models = [perCallModelFixture("coding-router"), perCallModelFixture("switched")];
 		const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(

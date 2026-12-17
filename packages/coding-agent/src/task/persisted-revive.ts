@@ -8,9 +8,11 @@ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	describeModelIdentity,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	resolveAgentAdvisorRolePattern,
+	resolveSpawnModelIdentity,
 } from "../config/model-resolver";
 import { formatModelRoleAlias } from "../config/model-roles";
 import { lookup as lookupSetting, settingValuesEqual } from "../config/registry";
@@ -29,7 +31,6 @@ import type { AgentSession } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AuthStorage } from "../session/auth-storage";
 import {
-	formatRetryFallbackBaseSelector,
 	getRetryFallbackRole,
 	installRetryFallbackRole,
 	retryFallbackThinkingLevel,
@@ -967,8 +968,11 @@ async function chooseColdReviveModel(args: {
 		return { kind: "model", model, thinkingLevel };
 	}
 	if (args.held) {
+		// Named without its route, which configuration gave it: the model the registry holds for the identity
+		// (a disabled provider's), else the identity alone.
+		const named = describeModelIdentity(identity, resolveSpawnModelIdentity(identity, modelRegistry));
 		throw new Error(
-			`Cannot revive subagent "${id}": its named model ${identity} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
+			`Cannot revive subagent "${id}": its named model ${named} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
 		);
 	}
 	moved(args.fallback);
@@ -996,7 +1000,9 @@ async function choosePerCallModel(args: {
 	// Discovery a spawn started may still add the saved model.
 	await modelRegistry.awaitBackgroundRefresh();
 	const saved = await args.models.resolve(identity);
-	const unknown: string[] = [];
+	// Entries of the chain the registry knows no model for, by position: their text is configuration that matched
+	// nothing, which can hold a secret (a URL, a key in a suffix), so the refusal does not print it.
+	const unknown: number[] = [];
 	let refusal: unknown;
 	if (saved) {
 		try {
@@ -1006,9 +1012,9 @@ async function choosePerCallModel(args: {
 			refusal = error;
 		}
 	}
-	for await (const { candidate, model } of args.models.chainModels(args.chain(), identity, saved)) {
+	for await (const { candidate, position, model } of args.models.chainModels(args.chain(), identity, saved)) {
 		if (!model) {
-			unknown.push(formatRetryFallbackBaseSelector(candidate));
+			unknown.push(position);
 			continue;
 		}
 		try {
@@ -1027,7 +1033,10 @@ async function choosePerCallModel(args: {
 		return { kind: "model", model, thinkingLevel };
 	}
 	if (refusal !== undefined) throw refusal;
-	const chain = unknown.length > 0 ? `, nor is any model of its retry-fallback chain (${unknown.join(", ")})` : "";
+	const chain =
+		unknown.length > 0
+			? `, nor is any model of its retry-fallback chain (${unknown.length === 1 ? "entry" : "entries"} ${unknown.join(", ")} name${unknown.length === 1 ? "s" : ""} no model the registry knows)`
+			: "";
 	throw new PerCallModelError(
 		`Cannot revive subagent "${id}": its per-call model ${identity} is no longer available${chain}. The agent was not revived.`,
 	);
@@ -1170,12 +1179,16 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	});
 	if (spawnSpec.perCallModel) {
 		// A per-call worker runs only on the model it was approved on, never a similarly named survivor.
-		const expected = model.kind === "model" && model.model ? formatModelStringWithRouting(model.model) : undefined;
+		const approved = model.kind === "model" ? model.model : undefined;
+		const expected = approved ? formatModelStringWithRouting(approved) : undefined;
 		const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
 		if (identity !== expected) {
 			await session.dispose();
+			// Each model is named without its route, which configuration gave it.
+			const lost = expected ? describeModelIdentity(expected, approved) : undefined;
+			const found = identity ? describeModelIdentity(identity, session.model) : undefined;
 			throw new PerCallModelError(
-				`Cannot revive subagent "${spec.id}": its per-call model ${expected} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+				`Cannot revive subagent "${spec.id}": its per-call model ${lost} is no longer available${found ? ` (resolution found ${found})` : ""}.`,
 			);
 		}
 		// An explicit unset selector must not inherit a new default while reviving.

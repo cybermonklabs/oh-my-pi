@@ -1,4 +1,5 @@
 import {
+	formatModelSelectorValue,
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseThinkingSuffix,
 	splitThinkingSuffix,
@@ -832,21 +833,72 @@ export function swapsToUncredentialedProvider(
 	return !credentials.model(model) && credentials.name(named);
 }
 
+/** A selector as a message prints it ({@link printableModelSelector}): a `provider/id` with a thinking level, never a route. */
+export interface PrintedSelector {
+	selector: string;
+	/** The selector carried an `@upstream` route, which is not printed. */
+	routeHidden: boolean;
+}
+
+/**
+ * What a message may print of `selector`, else undefined: a `provider/id` with a thinking level the parser accepted,
+ * never an `@upstream` route, which is dropped whatever it holds (a key can be a valid route name).
+ * - `selector` is the identity this code writes for `model` ({@link formatModelStringWithRouting}): the model's
+ *   `provider/id`.
+ * - `selector` is configured text that matched `model`: only the `provider/id` that is the model's own catalog id
+ *   (`model.id` for another provider's flat id, else `provider/id`). A suffix the resolver discarded, a URL, or other
+ *   text it did not match leaves the selector unprinted.
+ * - No `model`: `selector` is the identity this code wrote for a model the registry no longer holds, whose
+ *   `provider/id` was a catalog id. Its route is what {@link splitUpstreamRouting} reads, so a catalog id with an `@`
+ *   part that reads as a route (`google-vertex/…@default`) is cut there: the message names less, never more.
+ */
+export function printableModelSelector(selector: string, model: Model<Api>): PrintedSelector | undefined;
+export function printableModelSelector(identity: string, model: undefined): PrintedSelector;
+export function printableModelSelector(selector: string, model: Model<Api> | undefined): PrintedSelector | undefined {
+	const trimmed = selector.trim();
+	if (!model) {
+		const routing = splitUpstreamRouting(trimmed);
+		return { selector: routing?.base ?? trimmed, routeHidden: routing !== undefined };
+	}
+	const plain = formatModelString(model);
+	if (trimmed === formatModelStringWithRouting(model)) return { selector: plain, routeHidden: trimmed !== plain };
+	const catalogIds = [model.id, plain];
+	if (catalogIds.includes(trimmed)) return { selector: trimmed, routeHidden: false };
+	const parsed = parseModelString(trimmed, MAX_THINKING_SUFFIX_OPTIONS);
+	if (!parsed) return undefined;
+	const named = `${parsed.provider}/${parsed.id}`;
+	const routing = splitUpstreamRouting(named);
+	const base = routing?.base ?? named;
+	if (!catalogIds.includes(base)) return undefined;
+	return { selector: formatModelSelectorValue(base, parsed.thinkingLevel), routeHidden: routing !== undefined };
+}
+
+/**
+ * How an error returned to a parent names a model by the identity this code wrote for it
+ * ({@link formatModelStringWithRouting}), `model` being the model it names where the registry still holds one:
+ * never with its route ({@link printableModelSelector}).
+ */
+export function describeModelIdentity(identity: string, model: Model<Api> | undefined): string {
+	const printed = (model && printableModelSelector(identity, model)) ?? printableModelSelector(identity, undefined);
+	return printed.routeHidden ? `${printed.selector} (route not shown)` : printed.selector;
+}
+
 /**
  * The part of a fallback chain that asked for a refused match, as a message may print it: an entry of
- * `retry.fallbackChains["<key>"]` by its spelling (a wildcard with its expansion) or else its 1-based position, or
- * the model of a role whose chain it heads (`modelRoles.<role>`). Each string is undefined where configuration text
- * may not be quoted; `quotableFallbackChainSource` (session/retry-fallback-chains) builds every value of this type.
+ * `retry.fallbackChains["<key>"]` by its spelling when that is printable as written, else by its 1-based position,
+ * with what it named (a wildcard's expansion, or a routed entry's `provider/id`); or the model of a role whose chain
+ * it heads (`modelRoles.<role>`). A value is undefined where configuration text may not be printed;
+ * `quotableFallbackChainSource` (session/retry-fallback-chains) builds every value of this type.
  */
 export type FallbackChainSource =
 	| {
 			kind: "entry";
 			key: string | undefined;
-			spelling: string | undefined;
-			expansion: string | undefined;
 			position: number;
+			spelling: string | undefined;
+			named: PrintedSelector | undefined;
 	  }
-	| { kind: "role"; role: string | undefined; model: string | undefined };
+	| { kind: "role"; role: string | undefined; model: PrintedSelector | undefined };
 
 /** A match {@link swapsToUncredentialedProvider} refused; `via` is set when a fallback chain asked for it. */
 export interface RefusedMatch {
@@ -854,18 +906,22 @@ export interface RefusedMatch {
 	via?: FallbackChainSource;
 }
 
+function printSelector(printed: PrintedSelector): string {
+	return printed.routeHidden ? `${printed.selector}, route not shown` : printed.selector;
+}
+
 /** How a not-found message names the part of a fallback chain that asked for a match. */
 function describeFallbackChainSource(via: FallbackChainSource): string {
 	if (via.kind === "role") {
-		const model = via.model === undefined ? "" : ` ("${via.model}")`;
+		const model =
+			via.model === undefined ? "" : ` ("${via.model.selector}"${via.model.routeHidden ? ", route not shown" : ""})`;
 		return via.role === undefined ? `the model of a role not shown${model}` : `model role "${via.role}"${model}`;
 	}
-	const entry =
-		via.spelling === undefined
-			? `${via.position}`
-			: `"${via.spelling}"${via.expansion === undefined ? "" : ` (${via.expansion})`}`;
 	const key = via.key === undefined ? "a chain whose key is not shown" : `"${via.key}"`;
-	return `fallback chain entry ${entry} of ${key}`;
+	const named = via.named === undefined ? "" : ` (${printSelector(via.named)})`;
+	return via.spelling === undefined
+		? `fallback chain entry ${via.position} of ${key}${named}`
+		: `fallback chain entry "${via.spelling}"${named} of ${key}`;
 }
 
 /**
@@ -1999,7 +2055,7 @@ export interface ModelOverrideAuthResolution {
 	 * With `allowParentFallback: false`, each entry of the override list whose key was checked and did not
 	 * work, set when no entry's key works; the resolution then holds no model.
 	 */
-	unauthenticatedModels?: string[];
+	unauthenticatedModels?: Model<Api>[];
 	warning?: string;
 }
 
@@ -2072,7 +2128,8 @@ export async function resolveModelOverrideWithAuthFallback(
 	// The ordered override list is the caller's own fallback chain: an
 	// authenticated later entry beats the parent's model, and serves when no
 	// parent model is given (a prepared seance passes none).
-	const unauthenticatedModels = [formatModelStringWithRouting(primary.model)];
+	const unauthenticatedModels = [primary.model];
+	const unauthenticated = new Set([formatModelStringWithRouting(primary.model)]);
 	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
@@ -2080,8 +2137,10 @@ export async function resolveModelOverrideWithAuthFallback(
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
 			return { ...candidate, authFallbackUsed: false, primaryAuthFailed: false };
 		}
-		const selector = formatModelStringWithRouting(candidate.model);
-		if (!unauthenticatedModels.includes(selector)) unauthenticatedModels.push(selector);
+		const identity = formatModelStringWithRouting(candidate.model);
+		if (unauthenticated.has(identity)) continue;
+		unauthenticated.add(identity);
+		unauthenticatedModels.push(candidate.model);
 	}
 
 	if (!allowParentFallback) {
@@ -2117,9 +2176,13 @@ export async function resolveModelOverrideWithAuthFallback(
 	};
 }
 
-/** Why a subagent held to its named models has none to run on: none of `models` has working credentials. */
-export function formatUnauthenticatedNamedModelsError(models: readonly string[]): string {
-	return `No working credentials for named subagent model${models.length === 1 ? "" : "s"}: ${models.join(", ")}`;
+/**
+ * Why a subagent held to its named models has none to run on: none of `models` has working credentials. Each model is
+ * named without its route ({@link describeModelIdentity}).
+ */
+export function formatUnauthenticatedNamedModelsError(models: readonly Model<Api>[]): string {
+	const names = models.map(model => describeModelIdentity(formatModelStringWithRouting(model), model));
+	return `No working credentials for named subagent model${models.length === 1 ? "" : "s"}: ${names.join(", ")}`;
 }
 
 /**

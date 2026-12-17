@@ -268,6 +268,7 @@ import {
 	isRetryFallbackModelKey,
 	type ModelCandidates,
 	type RetryFallbackResolutionContext,
+	quotableChainKey,
 	quotableFallbackChainSource,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -3860,8 +3861,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const refusedChain =
 				model || refusedSwap ? undefined : deferredModelPatterns.map(absentModelChainKey).find(Boolean);
 			if (refusedChain !== undefined) {
+				// The key, like a fallback chain's in the not-found notice, is printed only where it may be
+				// (`quotableChainKey`): a role found through its assigned model can have any name.
+				const printedKey = quotableChainKey(refusedChain, deferredModelPatterns);
+				const chain =
+					printedKey === undefined ? "a chain whose key is not shown" : `retry.fallbackChains["${printedKey}"]`;
 				throw new Error(
-					`Subagent ${options.agentName ?? "(unnamed)"} requested ${deferredModelPatterns.join(", ")}, which matches no model in the catalog, and retry.fallbackChains["${refusedChain}"] names none.`,
+					`Subagent ${options.agentName ?? "(unnamed)"} requested ${deferredModelPatterns.join(", ")}, which matches no model in the catalog, and ${chain} names none.`,
 				);
 			}
 			if (!model) {

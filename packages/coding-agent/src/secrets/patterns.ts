@@ -94,19 +94,3 @@ export const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
 	},
 	{ name: "PrivateKey", source: PEM_PRIVATE_KEY_SOURCE, literalPrefixes: ["-----BEGIN "] },
 ];
-
-const CREDENTIAL_PATTERN_REGEXES = CREDENTIAL_PATTERNS.map(pattern => new RegExp(pattern.source, pattern.flags));
-// The stream redactor's token introducers, at any length; the left boundary keeps `desk-lamp` from tripping `sk-`.
-const CREDENTIAL_TOKEN_INTRODUCER = new RegExp(
-	`(?<![A-Za-z0-9_-])(?:${CREDENTIAL_PREFIX_RULES.filter(rule => rule.mode === "token")
-		.map(rule => rule.source)
-		.join("|")})`,
-);
-
-/**
- * Whether `text` holds a credential by the shapes declared here: a {@link CREDENTIAL_PATTERNS} match, or a
- * {@link CREDENTIAL_PREFIX_RULES} token introducer, which counts at any length.
- */
-export function hasCredentialShape(text: string): boolean {
-	return CREDENTIAL_TOKEN_INTRODUCER.test(text) || CREDENTIAL_PATTERN_REGEXES.some(regex => regex.test(text));
-}
