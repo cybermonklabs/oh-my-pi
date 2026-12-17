@@ -5807,6 +5807,37 @@ mod tests {
 		}
 	}
 
+	/// Whether the filesystem of the temporary directory cannot clone: the
+	/// absence line a test prints for it, with what `FICLONE` between two
+	/// files there answered (`EOPNOTSUPP`: gVisor's filesystems have no
+	/// reflink, and its default `Ioctl` answers so); `None` where the clone
+	/// works, and the test runs. Any other answer fails the test.
+	#[cfg(target_os = "linux")]
+	fn clone_absent() -> Option<String> {
+		let dir = tempdir().unwrap();
+		let from = dir.path().join("a");
+		fs::write(&from, b"A").unwrap();
+		let answer = pi_iso::cow::clone_open(
+			&fs::File::open(&from).unwrap(),
+			&fs::OpenOptions::new().write(true).create_new(true).open(dir.path().join("b")).unwrap(),
+		);
+		match answer {
+			Ok(()) => None,
+			Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => Some(format!("ABSENT: FICLONE: {e}")),
+			Err(e) => panic!("the clone probe: FICLONE between two files of the temporary directory: {e}"),
+		}
+	}
+
+	/// Says that `test` (its function's name) left out what needs a capability
+	/// its run-time probe found missing, with `line`, the probe's whole line:
+	/// in sami checks' record of it ([`pi_shell::testkit::absent::record`]),
+	/// or on stderr where nothing records it.
+	fn say_absent(test: &str, line: &str) {
+		if !pi_shell::testkit::absent::record(test, line) {
+			eprintln!("{line}");
+		}
+	}
+
 	/// A clone made by `--reflink=always` holds the source's data from the
 	/// start, so no other user may open it before cp sets its mode, as none may
 	/// open GNU's (`copy.c` 9.4, lines 1449-1451 and 1513): at the seam just
@@ -5814,7 +5845,8 @@ mod tests {
 	/// bits, and after it has its final mode. The source is 0644, with `-p`,
 	/// `--preserve=ownership` and `--preserve=mode` (with none, cp sets the
 	/// final mode before the seam; `cow`'s test reads the clone it is handed).
-	/// Where the filesystem cannot clone the row says it is skipped.
+	/// Where the filesystem cannot clone ([`clone_absent`]) the test says so
+	/// and runs no row.
 	#[test]
 	#[cfg(target_os = "linux")]
 	fn a_clone_is_private_until_its_mode_is_set() {
@@ -5825,6 +5857,10 @@ mod tests {
 
 		use crate::host::{Host, Utility as _};
 
+		if let Some(absent) = clone_absent() {
+			say_absent("a_clone_is_private_until_its_mode_is_set", &absent);
+			return;
+		}
 		let umask = crate::host::process_umask();
 		let rows: [&[&str]; 3] = [
 			&["--reflink=always", "-p"],
@@ -5851,10 +5887,6 @@ mod tests {
 			args.extend(["a", "b"]);
 			let code = <Cp as clap::Parser>::try_parse_from(args).unwrap().run(&mut host);
 			let err = capture.err();
-			if err.starts_with("cp: failed to clone") {
-				eprintln!("{case}: skipped, this filesystem does not clone ({})", err.trim_end());
-				continue;
-			}
 			assert_eq!((code, err.as_str()), (0, ""), "{case}");
 			assert_eq!(
 				seen.lock().unwrap().map(|mode| format!("{:o}", mode & 0o077)),
@@ -5974,14 +6006,39 @@ mod tests {
 	/// source's mode, is made owner-writable through its descriptor for them
 	/// and given its mode back, unless cp has an owner's privileges; GNU's
 	/// `copy_reg` gives the file it creates the owner's write bit for the same
-	/// reason. On Linux a new file cp made is never read-only there, so the
-	/// test makes it so at the seam before the owner is set. As root no write
-	/// bit is needed, and the test says it is skipped. A file another user
-	/// owns, which cp leaves as it is, is the next test's.
-	/// Under gVisor (its kernel release names it), an `fsetxattr` after the
-	/// file's mode changed answers `EACCES` in some runs (measured: 1 of 4),
-	/// so the test says it is skipped there, as it does where the kernel
-	/// refuses the attribute once the mode is writable again.
+	/// reason. On Linux a new file cp made is read-only there only where the
+	/// creation mask takes the owner's write bit away (below), so the test
+	/// makes it so at the seam before the owner is set. As root cp gives
+	/// no write bit, which an owner's privileges do not need, and the test
+	/// checks that root's copy gets the attribute and keeps the mode 0444 all
+	/// the same (the root rows, `builtins` and `gv-builtins-root`, run it as
+	/// root). A file another user owns, which cp leaves as it is, is the next
+	/// test's.
+	/// The kernel's answer comes first, from a probe file given the calls cp
+	/// gives `b` in this order: made read-only by name (the seam), its mode
+	/// read through its descriptor (`owned_read_only_mode`), made writable
+	/// through it, then an attribute through it. The read matters: gVisor
+	/// (20261116.0) on a mount it shares with the host
+	/// (`cache=remote_revalidating`, a bind mount by default) keeps the mode
+	/// that read cached and does not update it on the `fchmod`: its
+	/// `SetStat` under `InteropModeShared` leaves the cached mode for
+	/// revalidation (`pkg/sentry/fsimpl/gofer/gofer.go:1635-1641`), a call
+	/// through a descriptor does not revalidate, and its `fsetxattr` checks
+	/// that stale mode (`checkXattrPermissions`, `gofer.go:1761-1769`), so it
+	/// refuses every run there with `EACCES`; a probe without the read passed
+	/// there, and cp then failed. That is a stale permission cache in a state
+	/// this test's seam makes: a user's own `cp --preserve=xattr` asks for
+	/// its file owner-writable from the start (`create_mode`) and then does
+	/// not take that branch, unless the creation mask takes the owner's write
+	/// bit away (a umask of 0222 makes the 0644 it asks for 0444), which a
+	/// real copy can meet too. The test fails on that refusal all the same,
+	/// since the branch it checks did not run, and a skip would let the other
+	/// user's pass (root's branch, which needs no write bit) cover it; any
+	/// other refusal fails it too, except a filesystem with no user extended
+	/// attributes, which it skips, as the next test's rows do
+	/// ([`attribute_probe_refusal`]). On gVisor's overlay root, where the
+	/// gVisor rows' temporary directory is, the probe and the copy both take
+	/// the attribute.
 	#[test]
 	#[cfg(target_os = "linux")]
 	fn a_read_only_file_cp_wrote_gets_its_attributes() {
@@ -5992,25 +6049,21 @@ mod tests {
 			// SAFETY: the name is NUL-terminated and `file` is open.
 			unsafe { libc::fsetxattr(file.as_raw_fd(), c"user.cp_test".as_ptr(), b"v".as_ptr().cast(), 1, 0) }
 		};
-		if fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| release.contains("gvisor")) {
-			eprintln!("skipped: under gVisor an attribute set after the mode changed is refused in some runs");
-			return;
-		}
-		if nix::unistd::geteuid().is_root() {
-			eprintln!("skipped: an owner's privileges need no write bit for an attribute");
-			return;
-		}
 		let dir = tempdir().unwrap();
 		let path = |name: &str| dir.path().join(name);
-		// The kernel's answer: an open file made read-only by name, as the
-		// test makes `b`, and writable again through its descriptor takes an
-		// attribute through it.
+		// The kernel's answer, for the calls cp gives `b` in its order.
 		let probe = fs::OpenOptions::new().write(true).create_new(true).open(path("probe")).unwrap();
 		fs::set_permissions(path("probe"), fs::Permissions::from_mode(0o444)).unwrap();
+		assert_eq!(probe.metadata().unwrap().permissions().mode() & 0o777, 0o444, "the probe's mode through its descriptor");
 		probe.set_permissions(fs::Permissions::from_mode(0o644)).unwrap();
 		if set(&probe) != 0 {
-			eprintln!("skipped: {} for an attribute once the mode is writable again", std::io::Error::last_os_error());
-			return;
+			match attribute_probe_refusal(&std::io::Error::last_os_error()) {
+				Ok(skip) => {
+					eprintln!("{skip}");
+					return;
+				},
+				Err(why) => panic!("{why}"),
+			}
 		}
 		fs::write(path("a"), b"A").unwrap();
 		let source = fs::OpenOptions::new().write(true).open(path("a")).unwrap();
@@ -6030,6 +6083,41 @@ mod tests {
 		let got = unsafe { libc::getxattr(name.as_ptr(), c"user.cp_test".as_ptr(), value.as_mut_ptr().cast(), value.len()) };
 		assert_eq!(got, 1, "the attribute on b");
 		assert_eq!(fs::metadata(&made).unwrap().permissions().mode() & 0o7777, 0o444, "b's mode after");
+	}
+
+	/// What a refusal of the attribute probe (`error`) means for
+	/// [`a_read_only_file_cp_wrote_gets_its_attributes`]: `Ok` with its skip
+	/// line where the filesystem has no user extended attributes
+	/// (`EOPNOTSUPP`); else `Err` with why the test fails, which names gVisor's
+	/// stale permission cache only for `EACCES`.
+	#[cfg(target_os = "linux")]
+	fn attribute_probe_refusal(error: &std::io::Error) -> Result<String, String> {
+		match error.raw_os_error() {
+			Some(libc::EOPNOTSUPP) => Ok(format!("skipped: no user extended attributes here ({error})")),
+			Some(libc::EACCES) => Err(format!(
+				"the probe's attribute once its mode is writable again: {error}; gVisor on a mount it shares with \
+				 the host (9p, cache=remote_revalidating) checks a stale cached mode, which its SetStat leaves for \
+				 revalidation (pkg/sentry/fsimpl/gofer/gofer.go:1635-1641, 1761-1769 at release-20261116.0), so the \
+				 read-only branch this test checks did not run"
+			)),
+			_ => Err(format!("the probe's attribute once its mode is writable again: {error}")),
+		}
+	}
+
+	/// The attribute probe's refusal: a filesystem with no user extended
+	/// attributes (`EOPNOTSUPP`) is a skip, as the next test's rows skip it;
+	/// `EACCES` fails the test and names gVisor's stale permission cache, and
+	/// any other refusal fails it too, naming no runtime.
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn the_attribute_probe_skips_only_where_no_user_attributes_exist() {
+		let read = |errno| attribute_probe_refusal(&std::io::Error::from_raw_os_error(errno));
+		let skip = read(libc::EOPNOTSUPP).expect("EOPNOTSUPP is a skip");
+		assert!(skip.starts_with("skipped: no user extended attributes here"), "{skip}");
+		let acces = read(libc::EACCES).expect_err("EACCES fails the test");
+		assert!(acces.contains("gVisor") && acces.contains("gofer.go"), "{acces}");
+		let other = read(libc::EIO).expect_err("EIO fails the test");
+		assert!(!other.contains("gVisor"), "{other}");
 	}
 
 	/// A file another user owns that cp may write (through its other bits)
@@ -6371,12 +6459,15 @@ mod tests {
 	/// file of root's own, the one a by-name `lchown` would hand to uid 1000.
 	/// Neither changes. The rows: a new file, a file made through a link to
 	/// nothing (POSIXLY_CORRECT), `--attributes-only` onto an existing file,
-	/// `--reflink=always` where the filesystem clones (elsewhere that row
-	/// says it is skipped), `--preserve=xattr` from a read-only source (its
-	/// attributes set before its read-only mode, as GNU sets them, so it is
-	/// never made writable for them), as root `--attributes-only
-	/// --preserve=xattr` onto a read-only file (root needs no write bit for
-	/// them; the file keeps its mode 440),
+	/// `--reflink=always` where the filesystem clones (where it does not,
+	/// [`clone_absent`], the test says so once and leaves that row out),
+	/// `--preserve=xattr` from a read-only source (its attributes set before
+	/// its read-only mode, as GNU sets them, so it is never made writable for
+	/// them), as root `--attributes-only --preserve=xattr` onto a read-only
+	/// file (root needs no write bit for them; the file keeps its mode 440),
+	/// a row only root has, since only root opens a read-only file for
+	/// writing: as another user it is not run and not a skip, and the root
+	/// rows (`builtins` and `gv-builtins-root` as root) run it,
 	/// and a FIFO whose name its writer removes, under
 	/// `--preserve=ownership`, past which cp sets the owner and the final
 	/// mode from what it read of the FIFO, as GNU does (the seam is then just
@@ -6424,7 +6515,14 @@ mod tests {
 			(&["--preserve=ownership"], "new", "fifo"),
 		];
 		let swaps: &[&str] = if as_root { &["link", "file"] } else { &["link"] };
+		let no_clone = clone_absent();
+		if let Some(absent) = &no_clone {
+			say_absent("the_attributes_go_to_the_written_file_not_a_link_put_in_its_place", absent);
+		}
 		for (flags, at, kind) in rows {
+			if (at == "existing-ro" && !as_root) || (flags.contains(&"--reflink=always") && no_clone.is_some()) {
+				continue;
+			}
 			for &swap in swaps {
 				let dir = tempdir().unwrap();
 				let source = dir.path().join("a");
@@ -6480,11 +6578,7 @@ mod tests {
 						dir.path().join("b")
 					},
 					"existing-ro" => {
-						// A read-only file opens for writing only as root.
-						if !as_root {
-							eprintln!("{case}: skipped, it needs root");
-							continue;
-						}
+						// A read-only file opens for writing only as root (the row is root's).
 						fs::write(dir.path().join("b"), b"OLD").unwrap();
 						fs::set_permissions(dir.path().join("b"), fs::Permissions::from_mode(0o440)).unwrap();
 						dir.path().join("b")
@@ -6528,10 +6622,6 @@ mod tests {
 					drop(fifo);
 				}
 				let (code, err) = copy.join().unwrap();
-				if flags.contains(&"--reflink=always") && err.starts_with("cp: failed to clone") {
-					eprintln!("{case}: skipped, this filesystem does not clone ({})", err.trim_end());
-					continue;
-				}
 				assert_eq!((code, err.as_str()), (0, ""), "{case}");
 				assert!(swapped.load(Ordering::SeqCst), "{case}: the seam did not run; the test saw nothing");
 				// What was put in the name's place keeps its mode, owner,
@@ -7829,15 +7919,27 @@ mod tests {
 		];
 		let root = tempdir().unwrap();
 		// Where a backup name is another link of the destination's own file,
-		// Linux's rename does nothing and these rows hold GNU's answer there.
-		// Where the kernel's rename removes the name instead (gVisor's
-		// overlay), GNU's answer differs; the probe matrix holds those rows
-		// for that kernel (`x/hl3-bk-*`, `x/hl-bk-*`, `x/hl-fifo-*`, family
-		// `rename:`), so they are not repeated here.
+		// POSIX's rename does nothing (rename(2): "the same existing file":
+		// "perform no other action"), as Linux's does, and these rows hold
+		// GNU's answer there. Where the kernel's rename removes the name
+		// instead, as gVisor's does (its tmpfs, under its overlay root, skips
+		// a rename only of one name onto itself, comparing names, not files),
+		// GNU's answer differs; the probe matrix holds those rows for that
+		// kernel (`x/hl3-bk-*`, `x/hl-bk-*`, `x/hl-fifo-*`, family `rename:`),
+		// so they are not repeated here, and the test says so with what the
+		// probe saw. A rename that does anything else fails the test.
 		fs::write(root.path().join("probe-x"), b"").unwrap();
 		fs::hard_link(root.path().join("probe-x"), root.path().join("probe-y")).unwrap();
 		fs::rename(root.path().join("probe-x"), root.path().join("probe-y")).unwrap();
-		let rename_removes = !root.path().join("probe-x").exists();
+		let links = {
+			use std::os::unix::fs::MetadataExt as _;
+			fs::symlink_metadata(root.path().join("probe-y")).unwrap().nlink()
+		};
+		let rename_removes = match (root.path().join("probe-x").exists(), links) {
+			(true, 2) => false,
+			(false, 1) => true,
+			(x, n) => panic!("the rename probe: rename onto another link of the file left probe-x there: {x}, probe-y with {n} link(s)"),
+		};
 		let mut failures = Vec::new();
 		let mut skipped = Vec::new();
 		for (index, (case, setup, args, code, err, after)) in cases.into_iter().enumerate() {
@@ -7875,10 +7977,14 @@ mod tests {
 				failures.push(format!("{case} cp {}: {found:?}", args.join(" ")));
 			}
 		}
-		if !skipped.is_empty() {
-			eprintln!(
-				"skipped, the kernel's rename here removes a name onto another link of its file (the matrix's `rename:` rows hold them): {}",
-				skipped.join("; ")
+		if rename_removes {
+			say_absent(
+				"a_backup_of_the_sources_own_file_is_made_as_gnu_makes_it",
+				&format!(
+					"ABSENT: POSIX rename onto another link of the same file: rename(probe-x, probe-y) removed probe-x \
+					 and left probe-y with 1 link; not run here (the matrix's `rename:` rows hold them): {}",
+					skipped.join("; ")
+				),
 			);
 		}
 		assert!(failures.is_empty(), "rows that differ from GNU:\n{}", failures.join("\n"));
