@@ -3,7 +3,8 @@
  * extension may still give it one at `session_start`; only a subagent left with no model after
  * startup fails, and it fails with the SDK's reason. The same holds for a list whose later model
  * was refused as another provider's flat id, also when an earlier model the catalog lacks has an
- * empty `retry.fallbackChains` entry.
+ * empty `retry.fallbackChains` entry, and for a model the catalog lacks whose own chain entry was
+ * refused that way; the reason then names the entry.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -179,5 +180,42 @@ it("runs a subagent whose list had a refused swap beside an empty chain once its
 it("fails a subagent whose list had a refused swap beside an empty chain, naming the refused match", async () => {
 	const { result } = await runMixedList(undefined);
 	expect(result.exitCode).not.toBe(0);
+	// The refused match came from a pattern the spawn requested, so the message names no chain entry.
 	expect(result.error).toContain(`${flatOpenaiId()} matched, but `);
+	expect(result.error).not.toContain("retry.fallbackChains");
+}, 30_000);
+
+/**
+ * The spawn `[UNRESOLVED]` with `openai` keyed and no other provider keyed: the catalog lacks the model, and its own
+ * `retry.fallbackChains` entry `openai/<id>` matches only another provider's flat id, a refused swap.
+ */
+function runRefusedChainEntry(hook: Parameters<typeof runWithStartHook>[0]) {
+	return withoutAmbientCredentials(() =>
+		runWithStartHook(hook, {
+			modelOverride: [UNRESOLVED],
+			openaiKey: true,
+			settings: { "retry.fallbackChains": { [UNRESOLVED]: [flatOpenaiId()] } },
+		}),
+	);
+}
+
+it("runs a subagent whose chain entry had a refused swap once its session_start handler gives it a model", async () => {
+	let selected: boolean | undefined;
+	const { result, requests } = await runRefusedChainEntry((pi, mock) => {
+		pi.on("session_start", async () => {
+			selected = await pi.setModel(mock);
+		});
+	});
+	expect([selected, result.exitCode, requests]).toEqual([true, 0, 1]);
+}, 30_000);
+
+it("fails a subagent whose chain entry had a refused swap, naming the entry and the match it was refused on", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runRefusedChainEntry(undefined);
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(
+		`Model "${UNRESOLVED}" not found (fallback chain entry "${flat}" of "${UNRESOLVED}" matched `,
+	);
+	expect(result.error).toContain(`/${flat}, but `);
+	expect(result.error).toContain("has no credentials; add them, then select it by that name)");
 }, 30_000);

@@ -832,9 +832,24 @@ export function swapsToUncredentialedProvider(
 	return !credentials.model(model) && credentials.name(named);
 }
 
-/** The clause a "not found" message adds for a match {@link swapsToUncredentialedProvider} refused. */
-export function refusedSwapNote(model: Model<Api>): string {
-	return ` (${formatModelString(model)} matched, but ${model.provider} has no credentials; add them, then select it by that name)`;
+/**
+ * A match {@link swapsToUncredentialedProvider} refused. `chainEntry` is set when a `retry.fallbackChains` entry
+ * asked for it instead of a pattern the caller gave: the entry as written and the key of its chain.
+ */
+export interface RefusedMatch {
+	model: Model<Api>;
+	chainEntry?: { key: string; entry: string };
+}
+
+/**
+ * The clause a "not found" message adds for a match {@link swapsToUncredentialedProvider} refused, naming the
+ * fallback chain entry that asked for it when one did.
+ */
+export function refusedSwapNote(model: Model<Api>, chainEntry?: RefusedMatch["chainEntry"]): string {
+	const matched = chainEntry
+		? `fallback chain entry "${chainEntry.entry}" of "${chainEntry.key}" matched ${formatModelString(model)}`
+		: `${formatModelString(model)} matched`;
+	return ` (${matched}, but ${model.provider} has no credentials; add them, then select it by that name)`;
 }
 
 /**
@@ -1042,18 +1057,19 @@ export function providerModelHint(selector: string, models: readonly Model<Api>[
  * The message for model patterns that resolve to no model: `Model "<pattern>" not found`, or
  * `Model one of "<a>", "<b>" not found`; a single provider-qualified pattern also names its
  * provider's closest ids ({@link providerModelHint} over `models`). `refused`, a match
- * {@link swapsToUncredentialedProvider} refused, is named ({@link refusedSwapNote}), so a user
- * who meant it can select it outright.
+ * {@link swapsToUncredentialedProvider} refused, is named with the fallback chain entry that asked
+ * for it, if one did ({@link refusedSwapNote}), so a user who meant it can select it outright.
  */
 export function modelNotFoundMessage(
 	patterns: readonly string[],
 	models: readonly Model<Api>[],
-	refused?: Model<Api>,
+	refused?: RefusedMatch,
 ): string {
 	const requested =
 		patterns.length === 1 ? `"${patterns[0]}"` : `one of ${patterns.map(pattern => `"${pattern}"`).join(", ")}`;
 	const hint = patterns.length === 1 ? providerModelHint(patterns[0], models) : "";
-	return `Model ${requested} not found${refused ? refusedSwapNote(refused) : ""}${hint ? `.${hint}` : ""}`;
+	const note = refused ? refusedSwapNote(refused.model, refused.chainEntry) : "";
+	return `Model ${requested} not found${note}${hint ? `.${hint}` : ""}`;
 }
 
 /**

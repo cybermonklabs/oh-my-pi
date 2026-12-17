@@ -82,6 +82,7 @@ import {
 	type ParsedModelResult,
 	parseModelPattern,
 	pickDefaultAvailableModel,
+	type RefusedMatch,
 	resolveAllowedModels,
 	resolveCliModel,
 	type ResolveCliModelResult,
@@ -3727,7 +3728,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: parseModelPattern(pattern, allEnabledModels, matchPreferences);
 			};
 			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
-			let refusedSwap: Model | undefined;
+			let refusedSwap: RefusedMatch | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parsePattern(pattern);
@@ -3737,9 +3738,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// chooses among them, so startup never fails for a candidate that cannot serve.
 				if (!primary.model) continue;
 				// `parsePattern` falls back to every enabled model so a requested model without a key is still
-				// the requested one; another provider's flat id is not.
+				// the requested one; another provider's flat id is not. A pattern that carries `retryFallback` is an
+				// entry of the fallback chain keyed `retryFallback.role`, and the notice names it as that entry.
 				if (swapsToUncredentialedProvider(pattern, primary.model, swapCredentials)) {
-					refusedSwap ??= primary.model;
+					refusedSwap ??= {
+						model: primary.model,
+						chainEntry: retryFallback ? { key: retryFallback.role, entry: pattern } : undefined,
+					};
 					continue;
 				}
 				let selectedThinkingLevel = primary.thinkingLevel;
@@ -3817,9 +3822,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			// A task spawn's model the catalog does not hold, whose own `retry.fallbackChains` entry names no model,
 			// has no requested model: the spawn is refused. With no entry of its own it starts as any session whose
-			// model the catalog lacks does, with the not-found notice below. So does a spawn with such an entry when
-			// another of its patterns matched only a refused swap (`refusedSwap`): the notice names that match, and a
-			// `session_start` handler can still give the session a model.
+			// model the catalog lacks does, with the not-found notice below. So does a spawn left with no model when
+			// one of its patterns, or an entry of a fallback chain, matched only a refused swap (`refusedSwap`): the
+			// notice names that match, and the chain entry if one asked for it, and a `session_start` handler can
+			// still give the session a model.
 			const refusedChain =
 				model || refusedSwap ? undefined : deferredModelPatterns.map(absentModelChainKey).find(Boolean);
 			if (refusedChain !== undefined) {
@@ -3828,7 +3834,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			}
 			if (!model) {
-				// A pattern refused as another provider's flat id is named in the message (`refusedSwapNote`).
+				// A refused swap is named in the message, with its chain entry when one asked for it (`refusedSwapNote`).
 				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels, refusedSwap);
 			}
 		}
