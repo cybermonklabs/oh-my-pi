@@ -1164,7 +1164,10 @@ fn killed_job_twins(obash: &OsStr, bash: &OsStr, dir: &Path, wrong: &mut Vec<Str
 /// `run`, whose job blocks opening the FIFO `gate`, once the shell made
 /// `mark` and the shell and all below it are blocked ([`quiet_below`]): the
 /// test opens `gate` for writing, as soon as the job opens it to read, and
-/// closes it, and the job goes on. Bounded by [`EVENT_LIMIT`] at each step.
+/// closes it, and the job goes on. Bounded by [`EVENT_LIMIT`] at each step;
+/// at the end a job in a process group of its own (`set -m`) is killed with
+/// the shell, and its output read with a bound
+/// ([`process_support::Started::end_within_killing`]).
 fn released_once_it_waits(run: Run, what: &str, gate: &Path, mark: &Path) -> Outcome {
 	let _ = fs::remove_file(mark);
 	let started = run.spawn();
@@ -1175,6 +1178,8 @@ fn released_once_it_waits(run: Run, what: &str, gate: &Path, mark: &Path) -> Out
 		std::thread::sleep(Duration::from_millis(5));
 	}
 	quiet_below(pid);
+	// The job's group, read while the shell holds it as its child.
+	let jobs = pty_support::children(pid);
 	// An open of the write end that does not block fails with `ENXIO` until
 	// the job opens it to read.
 	loop {
@@ -1190,7 +1195,7 @@ fn released_once_it_waits(run: Run, what: &str, gate: &Path, mark: &Path) -> Out
 			Err(e) => panic!("{what:?}: open {} to write: {e}", gate.display()),
 		}
 	}
-	started.end_within(EVENT_LIMIT, what)
+	started.end_within_killing(EVENT_LIMIT, what, &jobs)
 }
 
 /// A job `kill` named before obash spawned its program keeps its notice, and
