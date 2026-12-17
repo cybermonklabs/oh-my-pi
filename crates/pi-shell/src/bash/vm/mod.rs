@@ -3267,12 +3267,12 @@ impl Shell {
 		}
 		let job = background.then_some(vpid);
 		for _ in 0..owed {
-			owe_chld(&mut self.k, cx, &mut self.procs[i], job);
+			owe_chld(&mut self.k, cx, &mut self.procs[i], job, Some(vpid));
 		}
 		// A process of a pipeline job, reaped by the job's vproc: bash's
 		// parent of the job reaps it (zsh owes none for it, [`owe_chld`]).
 		if let Some(s) = owner {
-			owe_chld(&mut self.k, cx, &mut self.procs[s], None);
+			owe_chld(&mut self.k, cx, &mut self.procs[s], None, Some(vpid));
 		}
 	}
 
@@ -4490,7 +4490,15 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 ///   of every child that ended before, are dropped (`run_pending_traps` finds
 ///   the trap's slot busy and warns `bad value in trap_list[17]`); else `wait`
 ///   reaps it once the trap is over, which owes its run then
-///   ([`proc::ScriptKind::Trap`]'s `chld_deferred`).
+///   ([`proc::ScriptKind::Trap`]'s `chld_deferred`). That wait takes one zombie
+///   per `waitpid(-1)` until it has its own child, in the kernel's order: Linux
+///   returns the oldest first, so every child that ended goes first. XNU
+///   returns the newest first (`pinsertchild` puts a new child at the head of
+///   `p_children`, and `wait4` walks it from there): on macOS a `$( )` whose
+///   child kept its output open to its end, which bash reads to its end before
+///   it waits, finds that child ended, takes it alone, and the others stay
+///   unreaped (their runs owed); a child that ends while bash still reads that
+///   output stays unreaped too.
 /// - bash, in the trap the check between commands started (`run_pending_traps`,
 ///   `SIG_INPROGRESS`): every run is kept, its own children's too, until the
 ///   next check a caught signal starts once the trap is over
@@ -4505,7 +4513,13 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 /// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`
 /// and `bash_runs_chld_traps_for_jobs_keeps_bang_and_ignores_quit_after_trap_reset`
 /// hold these.
-pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, job: Option<Vpid>) {
+pub fn owe_chld(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	p: &mut Vproc,
+	job: Option<Vpid>,
+	child: Option<Vpid>,
+) {
 	let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	if zsh && job.is_none() {
 		return;
@@ -4528,6 +4542,10 @@ pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, job: Option<Vpid
 	}
 	if let Some(t) = p.chld_trap() {
 		let waits = !zsh && p.waits_for_a_child_from(t);
+		// macOS: the trap's `$( )` whose output is still open, and its child.
+		let read_on = (k.engine.config().platform == crate::bash::Platform::MacOs)
+			.then(|| p.substitution_read_from(t))
+			.flatten();
 		let held_write = p.held_write;
 		let FrameKind::Script { what: ScriptKind::Trap { frozen, chld_deferred, .. }, .. } =
 			&mut p.frames[t].kind
@@ -4543,8 +4561,11 @@ pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, job: Option<Vpid
 			p.zsh_state().chld_jobs.extend(job);
 		} else if !frozen {
 			p.rare_mut().chld_held += 1;
-		} else if waits {
+		} else if waits && read_on.is_none() {
 			*chld_deferred = 0;
+		} else if waits && read_on == child {
+			// Its own child, reaped alone: its run is dropped, the others'
+			// stay owed.
 		} else {
 			*chld_deferred = chld_deferred.saturating_add(1);
 			if let Some(v) = job {
@@ -5411,6 +5432,50 @@ pub const fn assign_scope(vp: &Vproc) -> AssignScope {
 		AssignScope::Subshell
 	} else {
 		AssignScope::Global
+	}
+}
+
+// A `CHLD` trap a `wait` started (`frozen`), whose `$( )` waits for its
+// child once the other jobs ended during the trap. bash reads the
+// substitution's output to its end, then waits for its child, which has
+// ended by then; `waitchld`'s `waitpid(-1)` takes one zombie per call
+// until that child is reaped. Linux returns the oldest zombie first, so the
+// jobs that ended go first and their runs are dropped: `chld end`. XNU
+// returns the newest first (`pinsertchild` puts a new child at the head of
+// `p_children`, `wait4` walks it from there), so the substitution's child
+// goes alone and the jobs stay unreaped until `wait` takes them, which runs
+// the trap for each: `chld chld chld end`. bash 5.3.20 printed so on each,
+// 40 of 40 runs on macOS (platform checks of run 49983090322).
+#[cfg(test)]
+mod chld_trap_substitution {
+	use super::*;
+	use crate::testkit::{FakeHost, Fault, Rig, fault::skeleton_init};
+
+	/// The script's output where the engine models `platform`, with `subst`
+	/// the trap's last command. The first job ends at once and `wait` starts
+	/// the trap; the other two end while the trap counts, before `subst`.
+	fn run(platform: crate::bash::Platform, subst: &str) -> String {
+		let cfg = crate::bash::EngineConfig { platform, ..crate::bash::EngineConfig::default() };
+		let mut rig = Rig::with_config(FakeHost::default(), skeleton_init(&[]), cfg);
+		let src = format!(
+			"trap 'echo chld; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; {subst}' CHLD; ( : ) \
+			 & for j in 1 2; do ( i=0; while [ $i -lt 300 ]; do i=$((i+1)); done ) & done; wait; \
+			 echo end"
+		);
+		assert_eq!(rig.run(Script::command(src.into_bytes()), Fault::None), 0);
+		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned()
+	}
+
+	#[test]
+	fn the_substitutions_child_alone_is_reaped_first_on_macos() {
+		use crate::bash::Platform::{Linux, MacOs};
+		assert_eq!(run(Linux, "x=$(:)"), "chld\nend\n");
+		assert_eq!(run(MacOs, "x=$(:)"), "chld\nchld\nchld\nend\n");
+		// The child closes its output and runs on: bash waits for it while it
+		// runs, and takes the jobs that ended first on either system.
+		let closes = "x=$(exec >&-; i=0; while [ $i -lt 100 ]; do i=$((i+1)); done)";
+		assert_eq!(run(Linux, closes), "chld\nend\n");
+		assert_eq!(run(MacOs, closes), "chld\nend\n");
 	}
 }
 

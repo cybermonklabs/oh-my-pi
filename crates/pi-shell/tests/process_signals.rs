@@ -2739,13 +2739,17 @@ fn bash_runs_the_chld_trap_for_a_command_that_fails_to_run() {
 /// bash: the trap a `wait` starts (`run_sigchld_trap` from `waitchld`) runs
 /// with `SIGCHLD` blocked, so a child that ends meanwhile stays unreaped.
 /// The next wait for a child reaps it: one the trap makes (its program, its
-/// `wait`, a `$( )`), whose runs the check after it drops
-/// (`run_pending_traps` finds the trap's slot busy and warns `bad value in
-/// trap_list[17]`), or `wait` once the trap is over, which runs the trap
-/// for it. The trap the check between commands starts
-/// (`run_pending_traps`, `SIG_INPROGRESS`) keeps every run owed while it
-/// runs, its own children's too, for the next check a caught signal starts
-/// once it is over (the next child reaped).
+/// `wait` for a job still running or left unreaped, a `$( )`), whose runs
+/// the check after it drops (`run_pending_traps` finds the trap's slot busy
+/// and warns `bad value in trap_list[N]`, N the platform's `SIGCHLD`), or
+/// `wait` once the trap is over, which runs the trap for it. That wait takes
+/// the zombies in the kernel's order, oldest first on Linux and newest first
+/// on macOS: a trap's own child that has ended when bash waits goes first
+/// there, alone (the `$( )` row; the other rows' own child still runs). The
+/// trap the check between commands starts (`run_pending_traps`,
+/// `SIG_INPROGRESS`) keeps every run owed while it runs, its own children's
+/// too, for the next check a caught signal starts once it is over (the next
+/// child reaped).
 ///
 /// zsh: a child that ends while the trap runs gets no run (`dotrapargs`
 /// marks the signal ignored while its trap runs), but for one that ends
@@ -2753,10 +2757,11 @@ fn bash_runs_the_chld_trap_for_a_command_that_fails_to_run() {
 /// holds `SIGCHLD` across that write and takes it once the trap is over. A
 /// command after the write takes it inside the trap.
 ///
-/// The rows are the shapes the round-2 reviews of `fix/sami-checks-macos`
-/// probed. Each is gated, not timed ([`trap_running_run`]); its golden was
-/// measured so on Linux, and is compared live with a bash 5.3 or later
-/// ([`real_bash_golden`]) and a zsh 5.9.
+/// The rows are the shapes the round-2 and round-3 reviews of
+/// `fix/sami-checks-macos` probed. Each is gated, not timed
+/// ([`trap_running_run`]); its golden was measured so on Linux, and the
+/// `$( )` row's also on macOS, and each is compared live with a bash 5.3 or
+/// later ([`real_bash_golden`]) and a zsh 5.9.
 #[test]
 fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 	let lines = |words: &str| format!("{}\n", words.replace(' ', "\n"));
@@ -2805,6 +2810,23 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 			"bash",
 			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$(exec >&-; {{D}})"))),
 			one.clone(),
+		),
+		// A `$( )` whose child kept its output open to its end: bash reads the
+		// output to its end, then waits, and finds that child ended. Each
+		// `waitpid(-1)` takes one zombie: Linux the oldest (the jobs first,
+		// dropped), XNU the newest (`pinsertchild` puts a new child at the
+		// head of `p_children`, `wait4` walks it from there), so on macOS the
+		// substitution's child goes alone and `wait` later takes the jobs,
+		// each with its run. bash 5.3.20 printed `chld chld chld end` in 40
+		// of 40 runs on macOS (platform checks run 49983090322).
+		(
+			"bash",
+			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$(:)"))),
+			if cfg!(target_os = "macos") {
+				three.clone()
+			} else {
+				one.clone()
+			},
 		),
 		// A `wait` for a job that ended before the trap reaps nothing (bash's
 		// `wait_for` calls `waitchld` only for a job it thinks running): the

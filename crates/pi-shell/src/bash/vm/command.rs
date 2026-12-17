@@ -5587,7 +5587,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 		None => st(vp).status,
 	};
 	if reaped {
-		super::owe_chld(k, cx, vp, None);
+		super::owe_chld(k, cx, vp, None, None);
 	} else if matches!(waiting, Some(Awaited::AllJobs | Awaited::AnyJob { .. })) {
 		super::trap_waited(vp);
 	}
@@ -6205,7 +6205,7 @@ pub fn command_probe(
 /// Then it goes on, and the command's redirections are undone.
 fn exec_failed(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	if st(vp).exec_as.is_none() {
-		super::owe_chld(k, cx, vp, None);
+		super::owe_chld(k, cx, vp, None, None);
 		return;
 	}
 	if super::nested::in_subshell(cx.store, vp) {

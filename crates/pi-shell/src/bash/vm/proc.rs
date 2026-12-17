@@ -1920,6 +1920,21 @@ impl Vproc {
 			})
 	}
 
+	/// The child of a `$( )` a frame from index `from` up runs, while its
+	/// output is still open (bash still reads it, and waits for the child
+	/// only once it has read it to its end).
+	pub fn substitution_read_from(&self, from: usize) -> Option<Vpid> {
+		self
+			.frames
+			.get(from..)
+			.unwrap_or_default()
+			.iter()
+			.find_map(|frame| match frame.scratch.as_ref().and_then(|s| s.sub.as_ref()) {
+				Some(PendingSub::Fork { vpid, capture }) if capture.has_writers() => Some(*vpid),
+				_ => None,
+			})
+	}
+
 	/// bash's `jobs_list_frozen` now ([`Freeze`]): the innermost freeze of
 	/// this vproc's frames, as each one sets it and puts back the value it
 	/// found: a trap run with the list frozen ([`ScriptKind::Trap`]'s
