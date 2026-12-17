@@ -1187,22 +1187,23 @@ fn killed_job_twins(obash: &OsStr, bash: &OsStr, dir: &Path, wrong: &mut Vec<Str
 /// `run`, whose job blocks opening the FIFO `gate`, once the shell made
 /// `mark` and the shell and all below it are blocked ([`quiet_below`]): the
 /// test opens `gate` for writing, as soon as the job opens it to read, and
-/// closes it, and the job goes on. Bounded by [`EVENT_LIMIT`] at each step;
-/// at the end a job in a process group of its own (`set -m`) is killed with
-/// the shell, and its output read with a bound
+/// closes it, and the job goes on. Bounded by [`EVENT_LIMIT`] at each step.
+/// The shell's process group and those of its jobs, each in one of its own
+/// (`set -m`), are under a [`JobGroups`] from the start: a step that fails
+/// kills them all; at the end the output is read with a bound
 /// ([`process_support::Started::end_within_killing`]).
 fn released_once_it_waits(run: Run, what: &str, gate: &Path, mark: &Path) -> Outcome {
 	let _ = fs::remove_file(mark);
-	let started = run.spawn();
-	let pid = libc::pid_t::try_from(started.child.id()).expect("a pid");
+	let mut groups = JobGroups::new(run.spawn());
+	let pid = groups.shell;
 	let deadline = Instant::now() + EVENT_LIMIT;
 	while !mark.exists() {
+		groups.note();
 		assert!(Instant::now() < deadline, "{what:?}: no {} after {EVENT_LIMIT:?}", mark.display());
 		std::thread::sleep(Duration::from_millis(5));
 	}
 	quiet_below(pid);
-	// The job's group, read while the shell holds it as its child.
-	let jobs = pty_support::children(pid);
+	groups.note();
 	// An open of the write end that does not block fails with `ENXIO` until
 	// the job opens it to read.
 	loop {
@@ -1218,7 +1219,69 @@ fn released_once_it_waits(run: Run, what: &str, gate: &Path, mark: &Path) -> Out
 			Err(e) => panic!("{what:?}: open {} to write: {e}", gate.display()),
 		}
 	}
-	started.end_within_killing(EVENT_LIMIT, what, &jobs)
+	groups.end_within_killing(EVENT_LIMIT, what)
+}
+
+/// A shell started in a process group of its own ([`Run::own_group`]) whose
+/// jobs run in groups of their own (`set -m`), with those groups: each look
+/// ([`Self::note`]) adds the group of each child the shell holds now.
+/// Dropped before [`Self::end_within_killing`] ended it (a step panicked),
+/// it looks once more, kills the shell's group and each job's with
+/// `SIGKILL` and reaps the shell, so no process outlives the test: a job's
+/// group outlives a kill of the shell's, and a job reparented once the
+/// shell is gone is found by no later look.
+struct JobGroups {
+	started: Option<process_support::Started>,
+	shell:   libc::pid_t,
+	groups:  Vec<libc::pid_t>,
+}
+
+impl JobGroups {
+	fn new(started: process_support::Started) -> Self {
+		let shell = libc::pid_t::try_from(started.child.id()).expect("a pid");
+		Self { started: Some(started), shell, groups: Vec::new() }
+	}
+
+	/// Add the group of each child the shell holds now.
+	fn note(&mut self) {
+		for kid in pty_support::children(self.shell) {
+			// SAFETY: getpgid takes an integer id; a gone one is -1.
+			let group = unsafe { libc::getpgid(kid) };
+			if group > 0 && group != self.shell && !self.groups.contains(&group) {
+				self.groups.push(group);
+			}
+		}
+	}
+
+	/// [`process_support::Started::end_within_killing`] for the shell and
+	/// every group noted; once it returns, the drop kills nothing.
+	fn end_within_killing(mut self, limit: Duration, what: &str) -> Outcome {
+		self.note();
+		let started = self.started.take().expect("the shell is still here");
+		let out = started.end_within_killing(limit, what, &self.groups);
+		self.groups.clear();
+		out
+	}
+}
+
+impl Drop for JobGroups {
+	fn drop(&mut self) {
+		let Some(mut started) = self.started.take() else {
+			for &g in &self.groups {
+				// SAFETY: kill takes integer ids; a gone group is ESRCH.
+				unsafe { libc::kill(-g, libc::SIGKILL) };
+			}
+			return;
+		};
+		self.note();
+		// SAFETY: as above; the shell's own group, its leader not reaped.
+		unsafe { libc::kill(-self.shell, libc::SIGKILL) };
+		for &g in &self.groups {
+			// SAFETY: as above.
+			unsafe { libc::kill(-g, libc::SIGKILL) };
+		}
+		let _ = started.child.wait();
+	}
 }
 
 /// A job `kill` named before obash spawned its program keeps its notice, and
