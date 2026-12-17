@@ -333,11 +333,14 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 
 Every `baseUrl`, on a provider or a custom model, loses its surrounding whitespace first, in
 `models.yml`, in a runtime provider registration and in the rows its `fetchDynamicModels` returns.
-A blank one (empty or only whitespace) then counts as unset. A custom model with a blank `baseUrl`
-uses its provider's, and a provider-level blank value meets none of the rules below that ask for
-`baseUrl`: they fail with the same message as an omitted one. A row from `fetchDynamicModels` with
-neither its own `baseUrl` nor its registration's has no request root, so it is dropped with a
-warning.
+A blank one (empty or only whitespace, or not a string at all) then counts as unset. A custom model
+with a blank `baseUrl` uses its provider's, and a provider-level blank value meets none of the rules
+below that ask for `baseUrl`: they fail with the same message as an omitted one. A row from
+`fetchDynamicModels`, fetched or restored from its cache, with neither its own `baseUrl` nor its
+registration's keeps an empty root when its API's transport has a default endpoint (Google,
+Bedrock, Anthropic, Codex and the agent transports). When the transport has none
+(`openai-completions`, `openai-responses`, `openrouter`, the judgment and media runners), every
+request built from the row would have no root, so the row is dropped with a warning.
 
 ### Full custom provider (`models` is non-empty)
 

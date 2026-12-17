@@ -10,9 +10,13 @@ import {
 	type FetchImpl,
 	getCustomApi,
 	type Model,
+	stream,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import { buildCustomModelOverlay, finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -192,8 +196,9 @@ describe("ModelRegistry runtime provider registration", () => {
 		{ name: "no registration baseUrl", registration: {} },
 		{ name: "a whitespace registration baseUrl", registration: { baseUrl: "   " } },
 	])("a discovered row with no usable baseUrl is dropped, under $name", async ({ registration }) => {
-		// Without its own baseUrl or the registration's, a row has no request root: a relative one
-		// would send its requests nowhere, so it is dropped as a row with a mismatched kind is.
+		// `openai-completions` has no default endpoint: without its own baseUrl or the
+		// registration's, every request built from the row would have no root, so it is dropped as a
+		// row with a mismatched kind is.
 		const ownRoot = "https://own.example.invalid/v1";
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		try {
@@ -229,6 +234,44 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test.each([
+		{ name: "no registration baseUrl", registration: {} },
+		{ name: "a whitespace registration baseUrl", registration: { baseUrl: "   " } },
+	])("a rootless row whose transport has a default endpoint stays offered, under $name", async ({ registration }) => {
+		// Google's and Bedrock's transports send a model with no baseUrl to their own default host,
+		// so such a row worked before the blank-root rule and keeps working.
+		registry.registerProvider(
+			"blank-url-runtime",
+			{
+				...registration,
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				fetchDynamicModels: async () => [
+					{ ...baseModel, id: "gemini-probe", api: "google-generative-ai" },
+					{ ...baseModel, id: "bedrock-probe", api: "bedrock-converse-stream", baseUrl: "   " },
+				],
+			},
+			"ext://runtime",
+		);
+		await registry.refreshRuntimeProviders("online");
+		const sentTo = async (id: string) => {
+			const model = registry.find("blank-url-runtime", id);
+			if (!model) return undefined;
+			const urls: string[] = [];
+			const fetch = (async (input: string | URL | Request) => {
+				urls.push(input instanceof Request ? input.url : String(input));
+				return new Response("{}", { status: 599 });
+			}) as typeof globalThis.fetch;
+			const options = { apiKey: "probe-key", fetch, region: "us-east-1", maxRetries: 0 };
+			await stream(model, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }, options).result();
+			return { root: model.baseUrl, host: urls[0] && new URL(urls[0]).host };
+		};
+		expect({ gemini: await sentTo("gemini-probe"), bedrock: await sentTo("bedrock-probe") }).toEqual({
+			gemini: { root: "", host: "generativelanguage.googleapis.com" },
+			bedrock: { root: "", host: "bedrock-runtime.us-east-1.amazonaws.com" },
+		});
+	});
+
 	test("a fetched row with a null baseUrl takes the registration's, and its siblings stay", async () => {
 		const providerRoot = "https://proxy.example.invalid/v1";
 		registry.registerProvider(
@@ -262,6 +305,79 @@ describe("ModelRegistry runtime provider registration", () => {
 			'Provider blank-url-runtime: "baseUrl" is required when defining custom models.',
 		);
 	});
+
+	test.each(["offline", "online-if-uncached"] as const)(
+		"extension rows b434e87c cached with blank and padded roots are published by the same rule (%s)",
+		async strategy => {
+			// b434e87c's runtime manager cached each fetched row with the root it came with: blank,
+			// empty, valid or padded. A restart restores those rows from the cache, and they must meet
+			// the rule a fresh fetch applies.
+			const provider = "legacy-root-runtime";
+			const rows = [
+				{ id: "blank-url-model", baseUrl: "   " },
+				{ id: "empty-url-model", baseUrl: "" },
+				{ id: "own-url-model", baseUrl: "https://own.example.invalid/v1" },
+				{ id: "padded-url-model", baseUrl: " https://own.example.invalid/v1 " },
+			];
+			await resolveProviderModels(
+				{
+					providerId: provider as Parameters<typeof resolveProviderModels>[0]["providerId"],
+					staticModels: [],
+					cacheDbPath: path.join(tempDir, "models.db"),
+					cacheTtlMs: 24 * 60 * 60 * 1000,
+					dynamicModelsAuthoritative: true,
+					fetchDynamicModels: async () =>
+						rows.map(row => {
+							const overlay = buildCustomModelOverlay(
+								provider,
+								row.baseUrl,
+								"openai-completions",
+								undefined,
+								undefined,
+								undefined,
+								undefined,
+								undefined,
+								undefined,
+								row,
+							);
+							if (!overlay) throw new Error(`fixture row ${row.id} did not build`);
+							return toModelSpec(finalizeCustomModel(overlay, { useDefaults: true }));
+						}),
+				},
+				"online",
+			);
+
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				registry.registerProvider(
+					provider,
+					{
+						apiKey: "RUNTIME_KEY",
+						api: "openai-completions",
+						fetchDynamicModels: async () => {
+							throw new Error("extension endpoint down");
+						},
+					},
+					"ext://runtime",
+				);
+				await registry.refreshRuntimeProviders(strategy);
+				const root = (id: string) => registry.find(provider, id)?.baseUrl;
+				expect({
+					blank: root("blank-url-model"),
+					empty: root("empty-url-model"),
+					own: root("own-url-model"),
+					padded: root("padded-url-model"),
+				}).toEqual({
+					blank: undefined,
+					empty: undefined,
+					own: "https://own.example.invalid/v1",
+					padded: "https://own.example.invalid/v1",
+				});
+			} finally {
+				warn.mockRestore();
+			}
+		},
+	);
 
 	test("extension runner models keep their kind across refresh", async () => {
 		registry.registerProvider(

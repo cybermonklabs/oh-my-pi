@@ -5,6 +5,7 @@ import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-reg
 import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
+import { apiServesEmptyBaseUrl } from "@oh-my-pi/pi-ai/providers/default-endpoint";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
@@ -280,6 +281,29 @@ function selectProviderModels<T extends { provider: string }>(models: T[], provi
 }
 
 /**
+ * The root an extension's fetched or cached row is offered with: its own trimmed `baseUrl`, else
+ * its registration's. With neither, the row keeps an empty root where its API's transport falls
+ * back to a default endpoint (`apiServesEmptyBaseUrl`). Where the transport has none, every request
+ * built from the row would have no root, so the row is dropped (undefined) with a warning.
+ */
+function runtimeRowBaseUrl(
+	provider: string,
+	registrationBaseUrl: string | undefined,
+	row: { id: string; baseUrl?: string },
+	api: Api | undefined,
+): string | undefined {
+	const baseUrl = withTrimmedBaseUrl(row).baseUrl ?? registrationBaseUrl;
+	if (baseUrl !== undefined) return baseUrl;
+	if (api === undefined || apiServesEmptyBaseUrl(api)) return "";
+	logger.warn("fetchDynamicModels row dropped: it has no baseUrl and neither its registration nor its API names one", {
+		provider,
+		model: row.id,
+		api,
+	});
+	return undefined;
+}
+
+/**
  * Extra knobs for {@link ModelRegistry.refresh} / {@link ModelRegistry.refreshProvider}.
  * Online discovery (`strategy: "online"`) is independent of credential minting:
  * opening `/models` and hovering a provider fetch catalogs without re-running
@@ -422,6 +446,9 @@ export class ModelRegistry {
 	// Runtime model managers registered by extensions via fetchDynamicModels.
 	// Keyed by provider name; use the same SQLite cache path as builtins.
 	#runtimeModelManagers: Map<string, { options: ModelManagerOptions<Api>; sourceId: string }> = new Map();
+	// The registration's normalized baseUrl for each extension manager's options: the fallback
+	// root of its rows, fetched or restored from its cache (`runtimeRowBaseUrl`).
+	readonly #runtimeRowRoots = new WeakMap<ModelManagerOptions<Api>, string | undefined>();
 	#ignoreLocalModelConfig: boolean;
 	#fetch: FetchImpl;
 	#settings: Settings | undefined;
@@ -2939,7 +2966,16 @@ export class ModelRegistry {
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
 				manager.refresh(strategy),
 			);
-			const models = result.models.map(model =>
+			// An extension's rows, fetched or restored from its cache, meet one root rule.
+			const rows = this.#runtimeRowRoots.has(options)
+				? result.models.flatMap(model => {
+						const registrationBaseUrl = this.#runtimeRowRoots.get(options);
+						const baseUrl = runtimeRowBaseUrl(options.providerId, registrationBaseUrl, model, model.api);
+						if (baseUrl === undefined) return [];
+						return [baseUrl === model.baseUrl ? model : { ...model, baseUrl }];
+					})
+				: result.models;
+			const models = rows.map(model =>
 				model.provider === options.providerId ? model : { ...model, provider: options.providerId },
 			);
 			// An offline pass only reads the cache: a missing row means "not fetched
@@ -2951,7 +2987,7 @@ export class ModelRegistry {
 						? "unavailable"
 						: result.source === "bundled"
 							? "idle"
-							: result.models.length > 0
+							: models.length > 0
 								? "ok"
 								: "empty";
 			// A throwing fetcher still resolves (cache or bundled), but the failure must reach the state and the log.
@@ -4151,16 +4187,9 @@ export class ModelRegistry {
 					this.#recordRuntimeModelHeaderCommands(providerName, modelDefs);
 					const results: Model<Api>[] = [];
 					for (const row of modelDefs) {
-						const modelDef = withTrimmedBaseUrl(row);
-						const baseUrl = modelDef.baseUrl ?? config.baseUrl;
-						// Without its own baseUrl or the registration's, a row has no request root.
-						if (baseUrl === undefined) {
-							logger.warn("fetchDynamicModels row dropped: it has no baseUrl and its registration names none", {
-								provider: providerName,
-								model: modelDef.id,
-							});
-							continue;
-						}
+						const baseUrl = runtimeRowBaseUrl(providerName, config.baseUrl, row, row.api ?? providerApi);
+						if (baseUrl === undefined) continue;
+						const modelDef = { ...row, baseUrl };
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
@@ -4194,6 +4223,7 @@ export class ModelRegistry {
 					return results.map(toModelSpec);
 				},
 			};
+			this.#runtimeRowRoots.set(managerOptions, config.baseUrl);
 			this.#runtimeModelManagers.set(providerName, { options: managerOptions, sourceId: sourceId ?? "" });
 			// Discovery is driven by refreshRuntimeProviders() after the drain — not
 			// here, so registration has no network side effect and callers can await.
