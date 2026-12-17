@@ -282,6 +282,8 @@ struct ProcImage {
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
+	/// [`super::proc::VprocRare::chld_unreaped`].
+	chld_unreaped: Vec<Vpid>,
 	trace_base:    u32,
 	/// `$BASH_SUBSHELL`.
 	subshell:      u32,
@@ -714,6 +716,7 @@ impl Shell {
 				procsubs: p.procsubs().to_vec(),
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
+				chld_unreaped: p.rare().chld_unreaped.clone(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -1044,11 +1047,16 @@ impl Shell {
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
 			vp.exit_trap_due = p.exit_trap_due;
-			if !p.procsubs.is_empty() || !p.coprocs.is_empty() || !p.restore_opts.is_empty() {
+			if !p.procsubs.is_empty()
+				|| !p.coprocs.is_empty()
+				|| !p.restore_opts.is_empty()
+				|| !p.chld_unreaped.is_empty()
+			{
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
+				rare.chld_unreaped = p.chld_unreaped;
 			}
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
@@ -1660,5 +1668,27 @@ mod tests {
 			rig.snapshot();
 			assert_eq!(rig.shell().procs[0].chld_held(), 2, "after restore {round}");
 		}
+	}
+
+	/// The jobs that ended unreaped while a `CHLD` trap ran
+	/// ([`VprocRare::chld_unreaped`]) survive a snapshot and full frames
+	/// restore: a `wait` for one after it still reaps.
+	///
+	/// [`VprocRare::chld_unreaped`]: crate::bash::vm::proc::VprocRare::chld_unreaped
+	#[test]
+	fn the_jobs_a_chld_trap_left_unreaped_survive_a_restore() {
+		use crate::{
+			bash::{Script, Vpid},
+			testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+		};
+		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(b":".to_vec()), Fault::None), 0);
+		let jobs = vec![Vpid(7), Vpid(9)];
+		rig.shell().procs[0]
+			.rare_mut()
+			.chld_unreaped
+			.clone_from(&jobs);
+		rig.snapshot();
+		assert_eq!(rig.shell().procs[0].rare().chld_unreaped, jobs);
 	}
 }

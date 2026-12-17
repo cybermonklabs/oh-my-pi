@@ -2773,6 +2773,25 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$(exec >&-; {{D}})"))),
 			one.clone(),
 		),
+		// A `wait` for a job that ended before the trap reaps nothing (bash's
+		// `wait_for` calls `waitchld` only for a job it thinks running): the
+		// runs stay owed.
+		(
+			"bash",
+			format!(
+				"/usr/bin/true & p=$!; wait $p; {}{jobs}",
+				trap(&format!("{bt}; echo chld; wait $p"))
+			),
+			three.clone(),
+		),
+		(
+			"bash",
+			format!(
+				"/usr/bin/true & p=$!; while kill -0 $p 2>/dev/null; do :; done; {}{jobs}",
+				trap(&format!("{bt}; echo chld; wait $p"))
+			),
+			three.clone(),
+		),
 		// Between commands: kept until the next child is reaped, or for ever.
 		(
 			"bash",

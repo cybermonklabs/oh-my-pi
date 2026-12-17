@@ -2368,13 +2368,19 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	let Some(mut f) = vp.frames.pop() else {
 		return;
 	};
-	if let FrameKind::Script { what: ScriptKind::Trap { chld_deferred, .. }, .. } = f.kind {
+	if let FrameKind::Script { what: ScriptKind::Trap { key, chld_deferred, .. }, .. } = f.kind {
 		vp.trap_frames = vp.trap_frames.saturating_sub(1);
 		// The runs a `CHLD` trap still owed for children that ended while it
 		// ran ([`super::owe_chld`]) are due now it is over.
 		if chld_deferred > 0 {
 			vp.jobs.chld += u32::from(chld_deferred);
 			vp.pending_traps = vp.pending_traps.with(crate::bash::signal::Signal::Chld);
+		}
+		let chld = crate::bash::store::TrapKey::Signal(crate::bash::signal::Signal::Chld);
+		if key == chld
+			&& let Some(rare) = vp.rare.as_deref_mut()
+		{
+			rare.chld_unreaped.clear();
 		}
 	}
 	if let Some(sc) = f.scratch.take() {

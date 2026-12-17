@@ -190,34 +190,42 @@ pub type Rlimits = Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>;
 #[derive(Clone, Debug, Default)]
 pub struct VprocRare {
 	/// `getopts` progress between calls.
-	pub getopts:      GetoptsState,
+	pub getopts:       GetoptsState,
 	/// Open process-substitution fds: `(frame depth, fd)`, the depth being
 	/// the frame count when the op that opened it ran.
-	pub procsubs:     Vec<(u32, i32)>,
+	pub procsubs:      Vec<(u32, i32)>,
 	/// Coprocesses not reaped yet.
-	pub coprocs:      Vec<Coproc>,
+	pub coprocs:       Vec<Coproc>,
 	/// `set -o` states saved by `local -` in functions that returned, to
 	/// restore before the next op.
-	pub restore_opts: Vec<BString>,
+	pub restore_opts:  Vec<BString>,
 	/// Limits `ulimit` set in this vproc or inherited from its parent;
 	/// passed to externals, never applied to the host process.
-	pub rlimits:      Rlimits,
+	pub rlimits:       Rlimits,
 	/// bash: `CHLD` trap runs owed for children that ended while a `CHLD`
 	/// trap the check between commands started ran (`run_pending_traps`
 	/// with `SIG_INPROGRESS`): bash keeps them pending but runs them only at
 	/// the next check a caught signal starts once the trap is over (the next
 	/// child reaped), with that signal's own ([`super::release_held_chld`]).
-	pub chld_held:    u32,
+	pub chld_held:     u32,
+	/// bash: the jobs that ended while the `CHLD` trap a `wait` started ran
+	/// (`frozen`), which bash leaves unreaped (`SIGCHLD` blocked): a `wait`
+	/// in the trap for one of them calls `waitchld`, as for a job still
+	/// running, and so drops the trap's deferred runs ([`super::trap_waits`]);
+	/// one for a job that ended before reaps nothing. Emptied when the trap
+	/// ends.
+	pub chld_unreaped: Vec<Vpid>,
 }
 
 /// [`Vproc::rare`] of a vproc that has none.
 static NO_RARE: VprocRare = VprocRare {
-	getopts:      GetoptsState::NONE,
-	procsubs:     Vec::new(),
-	coprocs:      Vec::new(),
-	restore_opts: Vec::new(),
-	rlimits:      Vec::new(),
-	chld_held:    0,
+	getopts:       GetoptsState::NONE,
+	procsubs:      Vec::new(),
+	coprocs:       Vec::new(),
+	restore_opts:  Vec::new(),
+	rlimits:       Vec::new(),
+	chld_held:     0,
+	chld_unreaped: Vec::new(),
 };
 
 impl Vproc {

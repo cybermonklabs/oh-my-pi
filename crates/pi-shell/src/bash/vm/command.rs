@@ -4821,6 +4821,10 @@ fn settle_builtin(
 			} else {
 				Awaited::Jobs { force: w.force }
 			});
+			if !w.any && !w.all {
+				let targets = e.wait_for.clone();
+				super::trap_waits(vp, &targets);
+			}
 			e.stage = Stage::Await;
 			None
 		},
@@ -5583,10 +5587,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 	};
 	if reaped {
 		super::owe_chld(k, cx, vp, None);
-	} else if matches!(
-		waiting,
-		Some(Awaited::Jobs { .. } | Awaited::AllJobs | Awaited::AnyJob { .. })
-	) {
+	} else if matches!(waiting, Some(Awaited::AllJobs | Awaited::AnyJob { .. })) {
 		super::trap_waited(vp);
 	}
 	// Tested first: a function call's wait holds none, and the assignment

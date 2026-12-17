@@ -4547,6 +4547,9 @@ pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, job: Option<Vpid
 			*chld_deferred = 0;
 		} else {
 			*chld_deferred = chld_deferred.saturating_add(1);
+			if let Some(v) = job {
+				p.rare_mut().chld_unreaped.push(v);
+			}
 		}
 		return;
 	}
@@ -4578,9 +4581,10 @@ pub fn release_held_chld(p: &mut Vproc) {
 	}
 }
 
-/// bash: `p` finished a wait for a child (its `wait` builtin): in the
-/// `CHLD` trap a `wait` started, that wait reaped the children that ended
-/// while the trap ran, whose runs are dropped ([`owe_chld`]).
+/// bash: `p` finished a wait for any or all of its jobs (its `wait`
+/// builtin): in the `CHLD` trap a `wait` started, that wait reaped the
+/// children that ended while the trap ran, whose runs are dropped
+/// ([`owe_chld`]).
 pub fn trap_waited(p: &mut Vproc) {
 	if p.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		return;
@@ -4591,6 +4595,28 @@ pub fn trap_waited(p: &mut Vproc) {
 		} = &mut p.frames[t].kind
 	{
 		*chld_deferred = 0;
+		if p.rare.is_some() {
+			p.rare_mut().chld_unreaped.clear();
+		}
+	}
+}
+
+/// bash: `p` starts a `wait` for the jobs `targets` (`wait PID`, `wait
+/// %N`). bash's `wait_for` calls `waitchld`, which reaps every child that
+/// has ended, only for a job it thinks running: one still running, or one
+/// that ended while the `CHLD` trap a `wait` started ran, which bash left
+/// unreaped ([`proc::VprocRare::chld_unreaped`]). Such a wait in that trap
+/// drops the runs it deferred ([`trap_waited`]); one for jobs that ended
+/// before the trap reaps nothing, and the runs stay owed.
+pub fn trap_waits(p: &mut Vproc, targets: &[Vpid]) {
+	let reaps = targets.iter().any(|&v| {
+		p.jobs
+			.by_vpid(v)
+			.is_some_and(|j| j.state == proc::JobState::Running)
+			|| p.rare().chld_unreaped.contains(&v)
+	});
+	if reaps {
+		trap_waited(p);
 	}
 }
 
