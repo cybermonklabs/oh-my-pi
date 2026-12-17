@@ -4240,14 +4240,16 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("a listed none lets thinking stop for a locked model through proxy and models-list discovery", async () => {
 		// `o3` is locked by the catalog's rules; a gateway that lists `none` says thinking may stop,
-		// so a thinking-off request sends `none` instead of being clamped to the lowest tier. A
-		// model served over the Gemini API never sends `none`, so it keeps its lock.
+		// so a thinking-off request sends `none` instead of being clamped to the lowest tier, unless
+		// the row states `reasoning_required: true`. A model served over a Gemini API never sends
+		// `none`, so it keeps its lock and the catalog's thinking mode.
 		const discovered = async (
 			discovery: { type: string },
 			api: Api,
 			id: string,
 			efforts: string[],
 			endpoint: string,
+			extra: Record<string, unknown> = {},
 		) => {
 			writeRawModelsJson({
 				"locked-gateway": { baseUrl: "http://127.0.0.1:9997", auth: "none", api, discovery },
@@ -4262,6 +4264,7 @@ describe("ModelRegistry runtime discovery", () => {
 								object: "model",
 								supported_endpoint_types: [endpoint],
 								supported_reasoning_levels: efforts.map(effort => ({ effort })),
+								...extra,
 							},
 						],
 					});
@@ -4295,28 +4298,33 @@ describe("ModelRegistry runtime discovery", () => {
 		};
 		const rows: unknown[] = [];
 		for (const discovery of [{ type: "proxy" }, { type: "openai-models-list" }]) {
-			const unlocked = await discovered(discovery, "openai-completions", "o3", ["none", "low", "high"], "openai");
-			const locked = await discovered(discovery, "openai-completions", "o3", ["low", "high"], "openai");
-			const gemini = await discovered(
-				discovery,
-				"google-generative-ai",
-				"gemini-2.5-pro",
-				["none", "low", "high"],
-				"gemini",
-			);
+			const none = ["none", "low", "high"];
+			const unlocked = await discovered(discovery, "openai-completions", "o3", none, "openai");
+			// Without `none` the catalog's lock stays; a provider that sends the lowest tier for any
+			// thinking-off request cannot show it on the wire, so only the lock is compared.
+			const ruleLocked = await discovered(discovery, "openai-completions", "o3", ["low", "high"], "openai");
+			// A stated lock outranks a listed `none`: locked, thinking-off is clamped to `low`.
+			const statedLock = await discovered(discovery, "openai-completions", "o3", none, "openai", {
+				reasoning_required: true,
+			});
+			const gemini = await discovered(discovery, "google-generative-ai", "gemini-2.5-pro", none, "gemini");
+			const vertex = await discovered(discovery, "google-vertex", "gemini-2.5-pro", none, "gemini");
 			rows.push([
 				discovery.type,
 				unlocked.thinking?.requiresEffort,
 				await thinkingOffEffort(unlocked),
-				locked.thinking?.requiresEffort,
-				await thinkingOffEffort(locked),
+				ruleLocked.thinking?.requiresEffort,
+				statedLock.thinking?.requiresEffort,
+				await thinkingOffEffort(statedLock),
 				gemini.thinking?.requiresEffort,
 				gemini.thinking?.mode,
+				vertex.thinking?.requiresEffort,
+				vertex.thinking?.mode,
 			]);
 		}
 		expect(rows).toEqual([
-			["proxy", false, "none", true, "low", true, "budget"],
-			["openai-models-list", false, "none", true, "low", true, "budget"],
+			["proxy", false, "none", true, true, "low", true, "budget", true, "budget"],
+			["openai-models-list", false, "none", true, true, "low", true, "budget", true, "budget"],
 		]);
 	});
 
