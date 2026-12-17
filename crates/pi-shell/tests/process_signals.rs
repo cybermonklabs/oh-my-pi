@@ -2673,33 +2673,60 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 			wrong.push(format!("{script:?}\n  got:  {got:?}\n  want: {out:?}"));
 		}
 		if let Some(bash) = real_bash_golden() {
-			let raced = script.contains("kill -TERM %1");
-			let mut tries = 0;
-			let theirs = loop {
-				tries += 1;
+			// A `kill %1` row: bash's own `kill` races its reaps (above), so
+			// bash and obash run its twin, whose job this test kills once the
+			// shell waits ([`killed_once_it_waits`]); obash ran the row itself
+			// above, against the same golden.
+			let (mine, theirs) = if script.contains(" kill -TERM %1;") {
+				let twin = script.replace(" kill -TERM %1;", "");
+				let stages = twin.matches("/bin/sleep").count();
+				let obash = OsStr::new(env!("CARGO_BIN_EXE_obash"));
+				let theirs = killed_once_it_waits(bash.as_os_str(), &twin, stages);
+				(killed_once_it_waits(obash, &twin, stages), theirs)
+			} else {
 				let theirs = Run::script(bash.as_os_str(), "bash", &script)
-					.env("F", dir.path().join(format!("{n}.bash.{tries}")))
+					.env("F", dir.path().join(format!("{n}.bash")))
 					.spawn()
-					.ended_within(EVENT_LIMIT)
-					.unwrap_or_else(|out| {
-						panic!("{script:?}: bash still ran after {EVENT_LIMIT:?}: {out:?}")
-					});
-				let golden = String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&theirs.stdout)))
-					== out.as_str();
-				if !raced || tries == 5 || golden {
-					break theirs;
-				}
+					.end_within(EVENT_LIMIT, &script);
+				(ours, theirs)
 			};
-			assert_eq!(
-				masked_stages(&ours),
-				masked_stages(&theirs),
-				"{script:?} ({tries} runs of bash)"
-			);
+			assert_eq!(masked_stages(&mine), masked_stages(&theirs), "{script:?}");
+			let golden =
+				String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&theirs.stdout))).into_owned();
+			assert_eq!((golden.as_str(), theirs.end()), (out.as_str(), Some(Exit(0))), "{script:?}");
 		}
 	}
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// `script` run by `shell` as bash, the `stages` processes of its job
+/// killed with `TERM` from here once the shell and all below it are
+/// blocked: the shell in `wait`, each stage started. bash's own `kill %1`
+/// can end the first stage before bash waits, and bash then takes its end
+/// in at the next check of its traps, inside the trap `wait` started for
+/// the next one, which drops that run; killed while bash waits, every stage
+/// is reaped by `wait` itself, which runs the trap once for each.
+fn killed_once_it_waits(shell: &OsStr, script: &str, stages: usize) -> Outcome {
+	let started = Run::script(shell, "bash", script).spawn();
+	let pid = libc::pid_t::try_from(started.child.id()).expect("a pid");
+	let deadline = Instant::now() + EVENT_LIMIT;
+	let kids = loop {
+		if pty_support::children(pid).len() == stages {
+			quiet_below(pid);
+			let kids = pty_support::children(pid);
+			if kids.len() == stages {
+				break kids;
+			}
+		}
+		assert!(Instant::now() < deadline, "{script:?}: no {stages} stages below {pid}");
+		std::thread::sleep(Duration::from_millis(5));
+	};
+	for kid in kids {
+		// SAFETY: kill takes integer ids; the shell has not reaped its stage.
+		assert_eq!(unsafe { libc::kill(kid, libc::SIGTERM) }, 0, "kill stage {kid}");
+	}
+	started.end_within(EVENT_LIMIT, script)
+}
 
 /// A `CHLD` trap that runs while other children of the shell end runs again
 /// for them. bash 5.3.20 does whatever the trap waits in, a write to a full

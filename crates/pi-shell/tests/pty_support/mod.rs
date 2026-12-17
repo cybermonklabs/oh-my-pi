@@ -1295,7 +1295,7 @@ fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
 /// The children of `pid`: each of its threads' `children` file, or, where
 /// `/proc` has none, a scan of every process's parent.
 #[cfg(target_os = "linux")]
-fn children(pid: i32) -> Vec<i32> {
+pub fn children(pid: i32) -> Vec<i32> {
 	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return Vec::new();
 	};
@@ -1367,7 +1367,7 @@ fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
 /// The children of `pid` (`proc_listchildpids`), at most 256: more than
 /// any shell of these tests starts.
 #[cfg(target_os = "macos")]
-fn children(pid: i32) -> Vec<i32> {
+pub fn children(pid: i32) -> Vec<i32> {
 	let mut kids = vec![0 as libc::pid_t; 256];
 	let size = libc::c_int::try_from(kids.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
 	// SAFETY: `kids` has room for `size` bytes.
