@@ -3105,101 +3105,203 @@ describe("--verify-compose resolves the step's inputs where the step ran", () =>
 	});
 });
 
-/** Where --verify-compose makes each rerun's worktree: `<root>/<token>/worktree`, beside its marker file. */
-const RERUN_ROOT = path.join(os.tmpdir(), "fix-changelogs-verify");
+/** Where --verify-compose makes each rerun's worktree under `tmp` (its TMPDIR): `<root>/<token>/worktree`, beside its marker. */
+const rerunRoot = (tmp: string) => path.join(tmp, "fix-changelogs-verify");
 const RERUN_MARKER = "fix-changelogs-verify.json";
 const twoHoursAgo = () => new Date(Date.now() - 2 * 60 * 60 * 1000);
 
+/** A TMPDIR of the test's own, resolved as git lists paths, so that no other run's rerun shares its root. */
+async function privateTmp(): Promise<string> {
+	return fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "clog-tmpdir-")));
+}
+
+/** A rerun worktree another verify left: its `<token>` directory, the worktree, its marker's text if any, a canary. */
+interface LeftRerun {
+	run: string;
+	worktree: string;
+	marker?: string;
+	canary: string;
+}
+
 /**
- * A rerun worktree as a killed verify leaves it in `repoRoot`: `<root>/<token>/worktree` registered, and the marker
- * `{pid, token}` beside it (none with `marker` false; another token with `marker` a string) last touched `touched`.
- * Unlocked unless `locked` (the agent git shim locks every `worktree add`, so the lock is taken off first).
+ * A rerun worktree as another verify leaves it in `repoRoot` (killed, or still running): `<root>/<token>/worktree`
+ * registered, a canary file in it, and the marker `{pid, token}` beside it (none with `touched` undefined) last
+ * touched `touched`. Unlocked unless `locked` (the agent git shim locks every `worktree add`, so the lock is taken
+ * off first).
  */
 async function leftRerun(
 	repoRoot: string,
-	options: { touched: Date; locked?: boolean; marker?: boolean | string },
-): Promise<{ run: string; worktree: string }> {
+	root: string,
+	options: { touched?: Date; locked?: boolean },
+): Promise<LeftRerun> {
 	const git = fixtureGit(repoRoot);
 	const token = crypto.randomBytes(16).toString("hex");
-	await fs.mkdir(path.join(RERUN_ROOT, token), { recursive: true });
-	const run = await fs.realpath(path.join(RERUN_ROOT, token));
+	const run = path.join(root, token);
+	await fs.mkdir(run, { recursive: true });
 	const worktree = path.join(run, "worktree");
 	await git("worktree", "add", "--quiet", "--detach", worktree, "HEAD");
 	await git("worktree", "unlock", worktree).nothrow();
 	if (options.locked) await git("worktree", "lock", "--reason", "a person's lock", worktree);
-	if (options.marker !== false) {
-		const marker = path.join(run, RERUN_MARKER);
-		await Bun.write(
-			marker,
-			JSON.stringify({ pid: 2 ** 22 + 1, token: typeof options.marker === "string" ? options.marker : token }),
-		);
-		await fs.utimes(marker, options.touched, options.touched);
-	}
-	return { run, worktree };
+	const canary = path.join(worktree, "canary");
+	await Bun.write(canary, "untracked\n");
+	if (options.touched === undefined) return { run, worktree, canary };
+	const marker = JSON.stringify({ pid: 2 ** 22 + 1, token });
+	await Bun.write(path.join(run, RERUN_MARKER), marker);
+	await fs.utimes(path.join(run, RERUN_MARKER), options.touched, options.touched);
+	return { run, worktree, marker, canary };
 }
 
-describe("--verify-compose removes only a rerun worktree it made", () => {
-	it("removes a killed run's stale worktree; keeps a locked one, one outside its root, one without its marker, a fresh one", async () => {
+describe("--verify-compose removes only its own rerun worktree", () => {
+	it("keeps every worktree another run left, marked or not, locked or not, aged or not, and reports each", async () => {
 		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
+		const tmp = await privateTmp();
+		const root = rerunRoot(tmp);
 		const git = fixtureGit(repoRoot);
-		const kept: string[] = [];
-		const runs: string[] = [];
+		const left: LeftRerun[] = [];
 		try {
 			const verify = await backfillCompose(repoRoot);
-			const stale = await leftRerun(repoRoot, { touched: twoHoursAgo() });
-			// A live run in another pid namespace: its pid names no process here, and it keeps its marker fresh.
-			const fresh = await leftRerun(repoRoot, { touched: new Date() });
-			const locked = await leftRerun(repoRoot, { touched: twoHoursAgo(), locked: true });
-			const unmarked = await leftRerun(repoRoot, { touched: twoHoursAgo(), marker: false });
-			const forged = await leftRerun(repoRoot, { touched: twoHoursAgo(), marker: "0".repeat(32) });
-			runs.push(...[stale, fresh, locked, unmarked, forged].map(entry => entry.run));
-			// GPT's case: a locked worktree outside the verifier's root, named as round 7 named its own, a canary in it.
-			const outside = await fs.realpath(
-				await fs.mkdtemp(path.join(os.tmpdir(), `fix-changelogs-verify-${2 ** 22 + 1}-`)),
-			);
-			runs.push(outside);
+			for (const touched of [undefined, new Date(), twoHoursAgo()]) {
+				for (const locked of [false, true]) left.push(await leftRerun(repoRoot, root, { touched, locked }));
+			}
+			// GPT's round-7 case: a locked worktree outside the verifier's root, named as round 7 named its own.
+			const outside = await fs.realpath(await fs.mkdtemp(path.join(tmp, `fix-changelogs-verify-${2 ** 22 + 1}-`)));
 			await git("worktree", "add", "--quiet", "--detach", outside, "HEAD");
 			await git("worktree", "unlock", outside).nothrow();
 			await git("worktree", "lock", "--reason", "a person's lock", outside);
 			await Bun.write(path.join(outside, "canary"), "untracked\n");
-			kept.push(fresh.worktree, locked.worktree, unmarked.worktree, forged.worktree, outside);
 
-			const run = await runVerify(repoRoot, ...verify);
+			const run = await runFixer(repoRoot, { OMP_REPO: FORK_REPO, TMPDIR: tmp }, ["--verify-compose", ...verify]);
 
+			// Every other run's worktree and its untracked files are there, first of all.
+			for (const canary of [...left.map(entry => entry.canary), path.join(outside, "canary")]) {
+				expect({ canary, exists: await Bun.file(canary).exists() }).toEqual({ canary, exists: true });
+				expect(await Bun.file(canary).text()).toBe("untracked\n");
+			}
+			const listed = (await git("worktree", "list", "--porcelain")).text();
+			for (const worktree of [...left.map(entry => entry.worktree), outside]) expect(listed).toContain(worktree);
 			expect(run.stderr).toBe("");
 			expect(run.exitCode).toBe(0);
-			const listed = (await git("worktree", "list", "--porcelain")).text();
-			expect(listed).not.toContain(stale.worktree);
-			expect(await fs.exists(stale.run)).toBe(false);
-			for (const worktree of kept) {
-				expect(listed).toContain(worktree);
-				expect(await fs.exists(worktree)).toBe(true);
+			// Each one under the root is reported: its path, its marker and age, and the command that removes it.
+			const notes = run.stdout.split("\n");
+			const noteOf = (worktree: string) => notes.find(line => line.includes(`: ${worktree};`));
+			for (const { worktree, marker } of left) {
+				const note = noteOf(worktree);
+				expect({ worktree, note: note !== undefined }).toEqual({ worktree, note: true });
+				expect(note).toContain(`git worktree remove --force --force -- ${worktree}`);
+				expect(note).toContain(marker === undefined ? "no marker" : `marker ${marker}`);
 			}
-			expect(await Bun.file(path.join(outside, "canary")).text()).toBe("untracked\n");
-			// The release owner sees the stale worktree a lock keeps, and how to remove it.
-			expect(run.stdout).toContain(`git worktree remove --force --force ${locked.worktree}`);
-			// The verify's own worktree and its marker are gone: the root holds the fixture's runs only.
-			const ours = new Set(runs.map(entry => path.basename(entry)));
-			expect((await fs.readdir(RERUN_ROOT)).filter(name => !ours.has(name))).toEqual([]);
+			const ages = left.map(({ worktree }) => Number(noteOf(worktree)?.match(/last touched (\d+) s ago/)?.[1]));
+			expect(ages.slice(2, 4).map(age => age < 600)).toEqual([true, true]);
+			expect(ages.slice(4).map(age => age >= 7200)).toEqual([true, true]);
+			expect(run.stdout).not.toContain(outside);
+			// The verify's own worktree and marker are gone: the root holds the other runs' directories only.
+			expect((await fs.readdir(root)).sort()).toEqual(left.map(entry => path.basename(entry.run)).sort());
+			expect(listed.split("\n").filter(line => line.startsWith(`worktree ${root}/`)).length).toBe(left.length);
 		} finally {
-			for (const worktree of kept) await git("worktree", "remove", "--force", "--force", worktree).nothrow();
-			for (const directory of [...runs, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
+			for (const worktree of left.map(entry => entry.worktree)) {
+				await git("worktree", "remove", "--force", "--force", worktree).nothrow();
+			}
+			for (const directory of [tmp, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
 		}
 	});
 
-	it("a running verify keeps its marker fresh", async () => {
+	for (const [signal, exitCode] of [
+		["SIGTERM", 143],
+		["SIGINT", 130],
+	] as const) {
+		it(`removes its own worktree when ${signal} stops it mid-rerun, and exits ${exitCode}`, async () => {
+			const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
+			const tmp = await privateTmp();
+			const root = rerunRoot(tmp);
+			const git = fixtureGit(repoRoot);
+			// The rerun's backfill asks the remote for its tags over ssh. This ssh writes its pid to a FIFO, which
+			// the test reads: the read returns once the rerun is inside its worktree, with no clock.
+			const fifo = path.join(tmp, "ssh-started");
+			const ssh = path.join(tmp, "ssh.sh");
+			await $`mkfifo ${fifo}`;
+			await Bun.write(ssh, `echo $$ > ${shellQuoted(fifo)}\nexec sleep 60\n`);
+			let sleeper = 0;
+			try {
+				const verify = await backfillCompose(repoRoot);
+				const child = Bun.spawn(
+					[
+						process.execPath,
+						path.join(import.meta.dir, "fix-changelogs.ts"),
+						"--repo-root",
+						repoRoot,
+						"--verify-compose",
+						...verify,
+						"--tags-remote",
+						"ssh://example.invalid/oh-my-pi.git",
+					],
+					{
+						env: {
+							...process.env,
+							GIT_CONFIG_GLOBAL: "/dev/null",
+							GIT_CONFIG_SYSTEM: "/dev/null",
+							OMP_REPO: FORK_REPO,
+							TMPDIR: tmp,
+							GIT_SSH_COMMAND: `sh ${shellQuoted(ssh)}`,
+						},
+						stdout: "pipe",
+						stderr: "pipe",
+					},
+				);
+				const started = await Promise.race([
+					fs.readFile(fifo, "utf8"),
+					child.exited.then(async code => `exited ${code}: ${await new Response(child.stderr).text()}`),
+				]);
+				sleeper = Number(started.trim());
+				expect({ started, pid: sleeper > 0 }).toEqual({ started, pid: true });
+				expect((await git("worktree", "list", "--porcelain")).text()).toContain(`worktree ${root}/`);
+
+				child.kill(signal);
+				const exited = await child.exited;
+
+				expect((await git("worktree", "list", "--porcelain")).text()).not.toContain(root);
+				expect(await fs.readdir(root)).toEqual([]);
+				expect(exited).toBe(exitCode);
+			} finally {
+				if (sleeper > 0) {
+					try {
+						process.kill(sleeper, "SIGKILL");
+					} catch {}
+				}
+				for (const line of (await git("worktree", "list", "--porcelain")).text().split("\n")) {
+					if (line.startsWith(`worktree ${root}/`)) {
+						await git("worktree", "remove", "--force", "--force", line.slice("worktree ".length)).nothrow();
+					}
+				}
+				for (const directory of [tmp, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("a running verify refreshes its marker at each tick of its interval, and stops with it", async () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "clog-marker-"));
 		const marker = path.join(directory, RERUN_MARKER);
+		const age = async () => Date.now() - (await fs.stat(marker)).mtimeMs;
 		await Bun.write(marker, "{}");
 		await fs.utimes(marker, twoHoursAgo(), twoHoursAgo());
-		const stop = keepMarkerFresh(marker, 20);
+		const scheduled: { tick: () => void; everyMs: number }[] = [];
+		let stopped = 0;
 		try {
-			// The refresh is a real interval timer touching a real file's mtime, so this polls the file until it moves.
-			const deadline = Date.now() + 10_000;
-			while (Date.now() - (await fs.stat(marker)).mtimeMs > 60_000 && Date.now() < deadline) await Bun.sleep(20);
-			expect(Date.now() - (await fs.stat(marker)).mtimeMs).toBeLessThan(60_000);
-		} finally {
+			// The interval is the test's: each tick runs when the test calls it, so nothing waits for a clock.
+			const stop = keepMarkerFresh(marker, 10_000, (tick, everyMs) => {
+				scheduled.push({ tick, everyMs });
+				return () => stopped++;
+			});
+			expect(scheduled.map(entry => entry.everyMs)).toEqual([10_000]);
+			expect(await age()).toBeGreaterThan(60 * 60 * 1000);
+			scheduled[0]?.tick();
+			expect(await age()).toBeLessThan(60_000);
+			await fs.utimes(marker, twoHoursAgo(), twoHoursAgo());
+			scheduled[0]?.tick();
+			expect(await age()).toBeLessThan(60_000);
+			expect(stopped).toBe(0);
 			stop();
+			expect(stopped).toBe(1);
+		} finally {
 			await fs.rm(directory, { recursive: true, force: true });
 		}
 	});
@@ -3282,6 +3384,110 @@ describe("--verify-compose compares each changelog's mode and type", () => {
 	});
 });
 
+describe("--verify-compose names a changelog the merge already has as another mode", () => {
+	it("says to fix the merge's mode in a commit of its own, not that the fixer writes 100644", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		const git = fixtureGit(repoRoot);
+		try {
+			await fs.chmod(path.join(repoRoot, FOO), 0o755);
+			await git("commit", "-am", "FOO executable at the merge");
+			const run = await runVerify(repoRoot, "HEAD", "--plain");
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain(
+				`${FOO}: a 100755 blob at the merge and in the commit checked; the compose takes a package CHANGELOG.md only as a 100644 regular file: make it one in a commit of its own (for 100755: git update-index --chmod=-x -- ${FOO}), and take that commit as the merge`,
+			);
+			expect(run.stderr).not.toContain("the regular file (100644 blob) the fixer writes");
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("--verify-compose shows what git config would hide", () => {
+	const fixture = composedFixture();
+	const verify = (env: Record<string, string> = {}) =>
+		runFixer(fixture.repoRoot, { OMP_REPO: FORK_REPO, ...env }, ["--verify-compose", ...fixture.verify]);
+	/** A config file holding `key = value`, for GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM. */
+	const configFile = async (key: string, value: string) => {
+		const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "clog-config-")), "config");
+		await fixtureGit(fixture.repoRoot)("config", "--file", file, key, value);
+		return file;
+	};
+	const cases: [name: string, setUp: () => Promise<{ env?: Record<string, string>; repo?: [string, string] }>][] = [
+		["the repository's diff.ignoreSubmodules=all", async () => ({ repo: ["diff.ignoreSubmodules", "all"] })],
+		[
+			"the repository's submodule.<name>.ignore=all",
+			async () => ({ repo: ["submodule.new-submodule.ignore", "all"] }),
+		],
+		[
+			"the global diff.ignoreSubmodules=all",
+			async () => ({ env: { GIT_CONFIG_GLOBAL: await configFile("diff.ignoreSubmodules", "all") } }),
+		],
+		[
+			// The test preload sets GIT_CONFIG_NOSYSTEM=1 for every test process; a release owner's shell does not.
+			"the system diff.ignoreSubmodules=all",
+			async () => ({
+				env: { GIT_CONFIG_NOSYSTEM: "0", GIT_CONFIG_SYSTEM: await configFile("diff.ignoreSubmodules", "all") },
+			}),
+		],
+		[
+			"GIT_CONFIG_COUNT's diff.ignoreSubmodules=all",
+			async () => ({
+				env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "diff.ignoreSubmodules", GIT_CONFIG_VALUE_0: "all" },
+			}),
+		],
+		[
+			"GIT_CONFIG_PARAMETERS' diff.ignoreSubmodules=all",
+			async () => ({ env: { GIT_CONFIG_PARAMETERS: "'diff.ignoreSubmodules'='all'" } }),
+		],
+		["the repository's status.showUntrackedFiles=no", async () => ({ repo: ["status.showUntrackedFiles", "no"] })],
+		["the repository's core.fileMode=false", async () => ({ repo: ["core.fileMode", "false"] })],
+		["the repository's core.ignoreCase=true", async () => ({ repo: ["core.ignoreCase", "true"] })],
+		["the repository's core.autocrlf=true", async () => ({ repo: ["core.autocrlf", "true"] })],
+		["the repository's diff.renames=true", async () => ({ repo: ["diff.renames", "true"] })],
+	];
+	for (const [name, setUp] of cases) {
+		it(`refuses an added gitlink with ${name}`, async () => {
+			// As `git submodule add` makes it: the gitlink and its .gitmodules entry, which names it for submodule.<name>.*.
+			const head = (await fixture.git("rev-parse", "HEAD")).text().trim();
+			await fixture.git("update-index", "--add", "--cacheinfo", `160000,${head},new-submodule`);
+			await Bun.write(
+				path.join(fixture.repoRoot, ".gitmodules"),
+				'[submodule "new-submodule"]\n\tpath = new-submodule\n\turl = ./new-submodule\n',
+			);
+			await fixture.git("add", ".gitmodules");
+			await fixture.git("commit", "-m", "a gitlink");
+			const { env, repo } = await setUp();
+			if (repo) await fixture.git("config", ...repo);
+			try {
+				const run = await verify(env);
+				expect(run.stderr).toContain("new-submodule: changed, and is not a package CHANGELOG.md");
+				expect(run.exitCode).toBe(1);
+			} finally {
+				if (repo) await fixture.git("config", "--unset", repo[0]);
+				for (const file of [env?.GIT_CONFIG_GLOBAL, env?.GIT_CONFIG_SYSTEM]) {
+					if (file) await fs.rm(path.dirname(file), { recursive: true, force: true });
+				}
+			}
+		});
+	}
+
+	it("reads the commit's own objects, not a replacement (refs/replace) that shows the clean compose", async () => {
+		await Bun.write(path.join(fixture.repoRoot, "tool.sh"), "echo changed\n");
+		await fixture.git("commit", "-am", "tool.sh changed");
+		const changed = (await fixture.git("rev-parse", "HEAD")).text().trim();
+		await fixture.git("replace", changed, fixture.composed);
+		try {
+			await fixture.git("reset", "--quiet", "--hard", changed);
+			const run = await verify();
+			expect(run.stderr).toContain("tool.sh: changed, and is not a package CHANGELOG.md");
+			expect(run.exitCode).toBe(1);
+		} finally {
+			await fixture.git("replace", "-d", changed);
+		}
+	});
+});
+
 describe("--verify-compose reads every changelog the fixer can find on disk", () => {
 	const fixture = composedFixture();
 	const verify = () => runVerifyAsIs(fixture.repoRoot, ...(fixture.verify as [string, ...string[]]));
@@ -3324,6 +3530,7 @@ describe("a missing option value", () => {
 		try {
 			for (const args of [
 				["--verify-compose", "HEAD", "--plain", "--commit", "--layout-only"],
+				["--verify-compose", "HEAD", "--plain", "--commit", "--bogus"],
 				["--verify-compose", "HEAD", "--plain", "--commit"],
 				["--verify-compose", "--plain"],
 				["--backfill-sami-sections", "--tags-remote", "--dry-run"],
@@ -3337,6 +3544,30 @@ describe("a missing option value", () => {
 				expect(run.stderr).toContain("requires");
 				expect(run.stderr).toContain("Usage: bun scripts/fix-changelogs.ts");
 			}
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("--verify-compose replays only the release owner's documented steps", () => {
+	it("refuses --released-on with exit 2, naming why", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		try {
+			const run = await runRelease(
+				repoRoot,
+				"--verify-compose",
+				"HEAD",
+				"--release",
+				"v1.0.0",
+				"--released-at",
+				"HEAD",
+				"--released-on",
+				"2000-01-01",
+			);
+			expect(run.stderr).toContain("--released-on is outside the release owner's documented compose");
+			expect(run.stderr).toContain("Usage: bun scripts/fix-changelogs.ts");
+			expect(run.exitCode).toBe(2);
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
