@@ -203,12 +203,20 @@ fn on_this_machine(shell: &Path) -> Command {
 }
 
 /// The machine's login database as `who` lists it, and its file's
-/// modification time: two readings that differ saw a login or a logout.
+/// modification time: two readings that differ saw a login or a logout. A
+/// `who` that cannot start or does not end with success read nothing.
 #[cfg(target_os = "macos")]
 fn database() -> Result<(String, Option<std::time::SystemTime>), String> {
 	let out = command("/usr/bin/who")
 		.output()
 		.map_err(|err| format!("`who` could not start here ({err})"))?;
+	if !out.status.success() {
+		return Err(format!(
+			"`who` ended {}: {}",
+			out.status,
+			String::from_utf8_lossy(&out.stderr).trim()
+		));
+	}
 	let changed = std::fs::metadata("/var/run/utmpx")
 		.and_then(|m| m.modified())
 		.ok();
