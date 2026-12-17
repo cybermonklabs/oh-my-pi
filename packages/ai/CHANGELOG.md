@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A request whose model has an empty or whitespace base URL now fails with "did not resolve a base URL" before anything is sent, instead of going to a relative URL: `openai-responses`, the judgment APIs (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`), and the embedding, speech, rerank, video and transcription runners, which share one guard (`requestBaseUrl`). A model with no base URL of its own still reaches the transport's own endpoint.
+- A request whose model has an empty or whitespace base URL now fails with "did not resolve a base URL" before anything is sent, instead of going to a relative URL: `openai-responses`, the judgment APIs (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`), and the embedding, speech, rerank, video, transcription and image runners, which share one guard (`requestBaseUrl`). An image model with an empty root threw `ValidationError` "has no base URL" before; it now throws `ConfigurationError` with the message above. A model with no base URL of its own still reaches the transport's own endpoint: a hosted image falls back to its carrier's vendor endpoint for a whitespace carrier root as it did for an empty one, a blank Factory Droid root takes Factory's own host, and a blank Antigravity endpoint leaves the endpoint list so the vendor's are tried. A Factory Droid root with a trailing slash no longer doubles the separator.
 
 ## [18.18.4] - 2026-11-09
 

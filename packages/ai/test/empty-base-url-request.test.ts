@@ -2,8 +2,12 @@
  * A model whose `baseUrl` is empty reaches its transport: the registry no longer decides which
  * rows can resolve a root, because provider-specific resolution (an environment variable, a
  * credential's endpoint) happens here. Every transport that still has no root after its own
- * resolution (OpenAI chat, the judges, and the embedding, speech, rerank, video and transcription
- * runners) refuses before it sends, instead of building a request on a relative URL.
+ * resolution refuses before it sends, instead of building a request on a relative URL: OpenAI
+ * chat, the judges, the embedding, speech, rerank, video and transcription runners, and the image
+ * runners (`openai-images`, `openrouter-images` and `google-generative-ai`). A hosted image takes
+ * its carrier's vendor endpoint when the carrier's root is blank. The Factory Droid and
+ * Antigravity image routes resolve their own endpoints, so their blank roots are covered in
+ * `factory-droid-images.test.ts` and `antigravity-image-endpoints.test.ts`.
  */
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
