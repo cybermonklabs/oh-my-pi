@@ -805,6 +805,25 @@ describe("fix-changelogs --release", () => {
 		}
 	});
 
+	it("refuses a release whose section a changelog already has, and writes nothing", async () => {
+		const { repoRoot, released } = await releaseRepo(CANDIDATE);
+		try {
+			const first = await runRelease(repoRoot, "--release", version, "--released-at", released);
+			expect(first.exitCode).toBe(0);
+			const foo = await Bun.file(path.join(repoRoot, FOO)).text();
+			const bar = await Bun.file(path.join(repoRoot, BAR)).text();
+
+			const again = await runRelease(repoRoot, "--release", version, "--released-at", released);
+
+			expect(again.exitCode).not.toBe(0);
+			expect(again.stderr).toContain(`${BAR}: a [1.1.0-sami.20260106-043000] section already exists`);
+			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(foo);
+			expect(await Bun.file(path.join(repoRoot, BAR)).text()).toBe(bar);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
 	it("names the section for --released-on when given", async () => {
 		const { repoRoot, released } = await releaseRepo(CANDIDATE);
 		try {

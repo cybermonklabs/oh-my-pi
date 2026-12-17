@@ -726,7 +726,8 @@ export interface ReleasedChangelogContent {
  * Move the `[Unreleased]` items whose texts match `releasedItemKeys`, as a multiset, into a new
  * `## [title] - date` section: each released key takes one matching item, in file order, under the same
  * category heading. Items no key takes stay in `[Unreleased]`. `missingItemKeys` holds one entry for each
- * released key no item matched; the content is unchanged when nothing moved.
+ * released key no item matched; the content is unchanged when nothing moved. Throws when the changelog
+ * already has a `[title]` section: that release's bullets left `[Unreleased]` before.
  */
 export function releaseChangelogContent(
 	content: string,
@@ -738,6 +739,9 @@ export function releaseChangelogContent(
 	for (const key of releasedItemKeys) wanted.set(key, (wanted.get(key) ?? 0) + 1);
 
 	const document = parseChangelog(content);
+	if (document.sections.some(section => section.title === title)) {
+		throw new Error(`a [${title}] section already exists`);
+	}
 	const unreleased = document.sections.find(section => section.title === "Unreleased");
 	const release: ReleaseSection = { heading: `## [${title}] - ${date}`, title, leadingLines: [], subsections: [] };
 	let movedItems = 0;
@@ -759,9 +763,6 @@ export function releaseChangelogContent(
 
 	const missingItemKeys = [...wanted].flatMap(([key, count]) => Array.from({ length: count }, () => key));
 	if (!unreleased || movedItems === 0) return { content, movedItems, missingItemKeys };
-	if (document.sections.some(section => section.title === title)) {
-		throw new Error(`a [${title}] section already exists`);
-	}
 
 	normalizeSection(unreleased);
 	normalizeSection(release);
@@ -1252,7 +1253,8 @@ function usage(): string {
 		"With --release, after the fixes above and before the collapse, each changelog's [Unreleased]",
 		"bullets that <commit>'s own [Unreleased] holds (whole item text, counted as a multiset) move",
 		"into a new '## [<version>] - <date>' section; the other bullets stay in [Unreleased]. If any",
-		"of <commit>'s bullets is not in this tree's [Unreleased], it names each and writes nothing.",
+		"of <commit>'s bullets is not in this tree's [Unreleased], or a changelog already has a",
+		"[<version>] section, it says which and writes nothing.",
 		"",
 		"Options:",
 		"  --dry-run          Print what would change without writing files.",
