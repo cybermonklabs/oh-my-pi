@@ -3130,10 +3130,10 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 /// `$F.t` and blocks (its write, a `read` of the FIFO `$F.go`, its
 /// program's write); once the shell and all below it are blocked
 /// ([`quiet_below`]), the FIFOs of `B`, `C` and `P` go; once each of their
-/// children has exited ([`pty_support::ExitWatch`], made while it held its
-/// FIFO; the kernel sends its parent the `SIGCHLD` with the exit) and all
-/// are blocked again, by then each shell has taken in their ends or left
-/// them for later, the test
+/// children has exited, a zombie or gone ([`pty_support::ExitWatch`], made
+/// while it held its FIFO; the kernel sends its parent the `SIGCHLD` with
+/// the zombie) and all are blocked again, by then each shell has taken in
+/// their ends or left them for later, the test
 /// makes `$F.end`, gives `$F.go` its lines and reads the output to its end.
 /// With a `D`, once `D` holds its FIFO and all are blocked again (the shell
 /// in its wait for `D`, having reaped every child that had ended), `D`'s

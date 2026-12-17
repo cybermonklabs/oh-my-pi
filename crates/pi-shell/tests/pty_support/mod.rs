@@ -1338,10 +1338,11 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 }
 
 /// A watch for the exit of a process that runs now, made while it runs:
-/// once [`Self::exited`] says so, the process has exited and its parent has
-/// been sent (macOS: is being sent) the `SIGCHLD` of that exit. A caller
-/// then waits until all is blocked in two looks 5 ms apart
-/// (`process_signals`' `quiet_below`), by when the parent has taken it.
+/// once [`Self::exited`] says so, the process is a zombie its parent can
+/// reap, or gone, and the kernel has sent (macOS: is sending) its parent the
+/// `SIGCHLD` of that exit. A caller then waits until all is blocked in two
+/// looks 5 ms apart (`process_signals`' `quiet_below`), by when the parent
+/// has taken it.
 ///
 /// Linux: the process is a zombie (`Z`, or `X` as it goes) or gone.
 /// `exit_notify` sends the parent its `SIGCHLD` and makes the process a
@@ -1349,13 +1350,21 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 /// process reads as running: a caller waits and fails at its bound, never
 /// passes early.
 ///
-/// macOS: a kqueue `EVFILT_PROC` `NOTE_EXIT` registered here. XNU's
-/// `proc_exit` (`bsd/kern/kern_exit.c`, xnu-12377.121.6) sends `NOTE_EXIT`
-/// and then, waiting for nothing but locks, marks the zombie (`SZOMB`) and
-/// signals the parent (`psignal(pp, SIGCHLD)`). It is registered while the
-/// process runs because XNU hides an exiting process from `proc_find`
-/// (`P_REF_DEAD`) well before its exit is done: a later look could not tell
-/// the two apart.
+/// macOS: a kqueue `EVFILT_PROC` `NOTE_EXIT` registered here, and then the
+/// zombie itself. XNU's `proc_exit` (`bsd/kern/kern_exit.c`,
+/// xnu-12377.121.6) sends `NOTE_EXIT` (2704) before it marks the zombie
+/// (`p_stat = SZOMB`, 2773), the state `wait4` reaps (3100), and signals the
+/// parent in the next statement (`psignal(pp, SIGCHLD)`, 2779): after
+/// `NOTE_EXIT` alone the parent could find no zombie to reap yet. The
+/// state is read with `proc_pidinfo`'s `PROC_PIDTBSDINFO` and a nonzero
+/// argument, which looks among the zombies too (`proc_info.c` 2199-2208,
+/// `pbi_status` is `p_stat`, 688). The look holds the zombie for its
+/// duration (`proc_find_zombref` sets `P_LIST_WAITING`, `kern_proc.c`
+/// 1136): a parent's `wait4` then sleeps and walks its children again from
+/// the first (`kern_exit.c` 3086-3095), so the look changes no reap order.
+/// The watch is registered while the process runs because XNU hides an
+/// exiting process from `proc_find` (`P_REF_DEAD`, 2269) well before its
+/// exit is done.
 pub struct ExitWatch {
 	pid: i32,
 	#[cfg(target_os = "macos")]
@@ -1449,7 +1458,7 @@ impl ExitWatch {
 				self.end.set(true);
 			}
 		}
-		self.end.get()
+		self.end.get() && zombie_or_gone(self.pid)
 	}
 
 	/// Whether the process has exited: where no state of it can be read,
@@ -1528,6 +1537,25 @@ fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
 		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), want) };
 	// SAFETY: proc_pidinfo filled it when it returned its size.
 	(got == want).then(|| unsafe { info.assume_init() })
+}
+
+/// Whether process `pid` is a zombie (`SZOMB`) or gone: `proc_pidinfo`'s
+/// `PROC_PIDTBSDINFO` with a nonzero argument, which finds a zombie too
+/// ([`ExitWatch`]), or no process by that pid (`ESRCH`).
+#[cfg(target_os = "macos")]
+fn zombie_or_gone(pid: i32) -> bool {
+	/// `SZOMB` of `<sys/proc.h>`.
+	const SZOMB: u32 = 5;
+	let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+	let want = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+	// SAFETY: `info` has room for one `proc_bsdinfo`.
+	let got =
+		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, info.as_mut_ptr().cast(), want) };
+	if got == want {
+		// SAFETY: proc_pidinfo filled it when it returned its size.
+		return unsafe { info.assume_init() }.pbi_status == SZOMB;
+	}
+	io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// The command name `info` carries (the program file's name).
