@@ -265,6 +265,8 @@ async function parseStartupChangelogFile(
 	const entries: ChangelogEntry[] = [];
 	let currentVersion: ChangelogEntry | undefined;
 	let currentLines: string[] | undefined;
+	/** The version of the last `## ` heading, while the sections since it are unseen. */
+	let previousVersion: ChangelogEntry | undefined;
 	let totalUnseenEntries = 0;
 
 	const finishCurrentEntry = () => {
@@ -280,18 +282,27 @@ async function parseStartupChangelogFile(
 			return false;
 		}
 
-		finishCurrentEntry();
 		const versionMatch = line.match(/##\s+\[?(\d+)\.(\d+)\.(\d+)\]?/);
-		if (!versionMatch) return false;
+		const version = versionMatch
+			? {
+					major: Number.parseInt(versionMatch[1], 10),
+					minor: Number.parseInt(versionMatch[2], 10),
+					patch: Number.parseInt(versionMatch[3], 10),
+					content: "",
+				}
+			: undefined;
+		// Consecutive sections of one version (a fork's builds of it) are one release, as mergeSameVersionEntries reads them.
+		if (version && previousVersion && compareChangelogEntries(version, previousVersion) === 0) {
+			currentLines?.push(line);
+			return false;
+		}
 
-		const version = {
-			major: Number.parseInt(versionMatch[1], 10),
-			minor: Number.parseInt(versionMatch[2], 10),
-			patch: Number.parseInt(versionMatch[3], 10),
-			content: "",
-		};
+		finishCurrentEntry();
+		previousVersion = undefined;
+		if (!version) return false;
 		if (compareChangelogEntries(version, lastVersion) <= 0) return true;
 
+		previousVersion = version;
 		totalUnseenEntries++;
 		if (entries.length < RECENT_CHANGELOG_ENTRY_LIMIT) {
 			currentVersion = version;
@@ -431,8 +442,25 @@ export function selectStartupChangelog(
 		return emptyStartupSelection(false);
 	}
 
-	const allNewEntries = getNewEntries(entries, markerVersion);
+	const allNewEntries = mergeSameVersionEntries(getNewEntries(entries, markerVersion));
 	return selectStartupChangelogEntries(allNewEntries.slice(0, RECENT_CHANGELOG_ENTRY_LIMIT), allNewEntries.length);
+}
+
+/**
+ * Consecutive entries of one version as one release, contents joined in file order. A fork's builds of a
+ * version (`## [18.18.6-sami.20261216-034156]`) each have a section and all parse as that version.
+ */
+function mergeSameVersionEntries(entries: readonly ChangelogEntry[]): ChangelogEntry[] {
+	const merged: ChangelogEntry[] = [];
+	for (const entry of entries) {
+		const previous = merged.at(-1);
+		if (previous && compareChangelogEntries(previous, entry) === 0) {
+			previous.content = `${previous.content}\n\n${entry.content}`;
+		} else {
+			merged.push({ ...entry });
+		}
+	}
+	return merged;
 }
 
 /**

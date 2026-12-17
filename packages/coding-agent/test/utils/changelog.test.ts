@@ -62,6 +62,22 @@ function release(major: number, minor: number, patch: number, body: string): Cha
 	return { major, minor, patch, content };
 }
 
+/** A fork build's section: `## [<major.minor.patch>-sami.<stamp>] - <date>`, read as its base version. */
+function forkRelease(version: string, stamp: string, body: string): ChangelogEntry {
+	const [major, minor, patch] = version.split(".").map(Number) as [number, number, number];
+	return { major, minor, patch, content: `## [${version}-sami.${stamp}] - 2026-12-16\n\n${body.trimEnd()}` };
+}
+
+/** Four fork builds of 18.18.6 above upstream's 18.18.6 and an already-seen 18.18.5. */
+const FORK_BUILDS = [
+	forkRelease("18.18.6", "20261216-034156", "### Fixed\n\n- Fork four."),
+	forkRelease("18.18.6", "20261215-120000", "### Fixed\n\n- Fork three."),
+	forkRelease("18.18.6", "20261214-120000", "### Added\n\n- Fork two."),
+	forkRelease("18.18.6", "20261213-120000", "### Fixed\n\n- Fork one."),
+	release(18, 18, 6, "### Fixed\n\n- Upstream six."),
+	release(18, 18, 5, "### Fixed\n\n- Already seen."),
+];
+
 describe("startup changelog mode settings", () => {
 	test("keeps the legacy key out of the public schema while migrating raw config", async () => {
 		expect(lookup("collapseChangelog")).toBeUndefined();
@@ -192,6 +208,20 @@ describe("selectStartupChangelog", () => {
 		expect(selection.markdown).not.toContain("## [1.0.0]");
 	});
 
+	test("reads consecutive sections of one version, a fork's builds of it, as one release", () => {
+		const selection = selectStartupChangelog(FORK_BUILDS, "18.18.5", "18.18.6");
+
+		expect(selection.totalUnseenEntries).toBe(1);
+		expect(selection.selectedEntries).toBe(1);
+		expect(selection.latestVersion).toBe("18.18.6");
+		expect(selection.changeCount).toBe(5);
+		for (const text of ["Fork four.", "Fork three.", "Fork two.", "Fork one.", "Upstream six."]) {
+			expect(selection.markdown).toContain(text);
+		}
+		expect(selection.markdown).not.toContain("Already seen.");
+		expect(formatStartupChangelogSummary(selection)).toStartWith("Updated to v18.18.6 · 5 changes in 1 release\n");
+	});
+
 	test("caps one oversized startup release and appends the full-changelog hint", () => {
 		const selection = selectStartupChangelog(
 			[release(2, 0, 0, `### Added\n\n- ${"x".repeat(STARTUP_CHANGELOG_MAX_BYTES * 2)}\nTAIL-ONE-RELEASE`)],
@@ -279,6 +309,8 @@ describe("parseChangelog", () => {
 		// `## [18.18.6-sami.20261216-034156] - 2026-12-16` reads as 18.18.6.
 		expect(latest?.content).toMatch(new RegExp(`^## \\[${latestVersion.replaceAll(".", "\\.")}[\\]-]`));
 		expect(getNewEntries(entries, VERSION)).toEqual([]);
+		const previous = entries[1];
+		expect(previous).toBeDefined();
 
 		// Every release of the latest version, and no other, is newer than any lower version. Fork
 		// releases share the version they build on, so the live file may hold no release of a lower one.
@@ -371,6 +403,29 @@ describe("last changelog marker", () => {
 			expect(selection?.totalUnseenEntries).toBe(2);
 			expect(selection?.markdown).toContain("## [1.5.0]");
 			expect(selection?.markdown).toContain("- Last section.");
+		});
+	});
+
+	test("summary mode reads a fork's consecutive builds of one version as one release", async () => {
+		await withTempAgentDir(async agentDir => {
+			const changelogPath = path.join(agentDir, "CHANGELOG.md");
+			await Bun.write(
+				changelogPath,
+				`# Changelog\n\n## [Unreleased]\n\n${FORK_BUILDS.map(entry => entry.content).join("\n\n")}\n`,
+			);
+
+			const selection = await resolveStartupChangelogForDisplay({
+				mode: "summary",
+				currentVersion: "18.18.6",
+				lastVersion: "18.18.5",
+				changelogPath,
+				agentDir,
+			});
+
+			expect(selection?.totalUnseenEntries).toBe(1);
+			expect(selection?.selectedEntries).toBe(1);
+			for (const text of ["Fork four.", "Fork one.", "Upstream six."]) expect(selection?.markdown).toContain(text);
+			expect(selection?.markdown).not.toContain("Already seen.");
 		});
 	});
 });
