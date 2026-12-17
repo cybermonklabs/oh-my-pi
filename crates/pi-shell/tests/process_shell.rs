@@ -322,22 +322,96 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 	if let Some(bash) = real_bash() {
 		assert_eq!(ours, Run::script(&bash, "bash", &script).go());
 	}
-	// A keyed value of an associative array is expanded as an assignment's
-	// value, `~` after `:` too: bash 5.3 (arrayfunc.c:865 and :1062 call
-	// expand_assignment_string_to_string, whose expand_string_assignment
-	// sets W_TILDEEXP, subst.c:4375) prints `/root a:/root /root` (5.3.20 on
-	// Linux). bash 5.2 (the Linux runners') keeps `~root` in the `declare`
-	// forms, so this is obash's own expectation, not compared with the
-	// host's bash.
-	let assoc = "declare -A m=([k]=~root) q=([k]=a:~root); declare -A n; n=([k]=~root); echo \
-	             \"${m[k]} ${q[k]} ${n[k]}\"";
-	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", assoc).go();
+	// Where bash 5.2 and 5.3 agree (checked with 5.2.21 and 5.3.20): a
+	// quote before the prefix's `/` keeps an ordinary word's `~root:` (bash
+	// `bash_tilde_find_word`, general.c:1201); in double quotes a `${v:=~root}`
+	// or `${v=~root}` operand is not tilde-expanded, as it is not assigned;
+	// in an assignment's value the `-`/`:-` operand is an assignment context
+	// (`~` after `:` too), the `:=` operand and a quoted operand are not.
+	let more = "printf '<%s>\\n' ~root:\"x\" ~root:x\"y\" ~root:\\x ~root:'x' ~root\\:x\nunset v; \
+	            printf '<%s>\\n' ${v:-~root:\"x\"} ${v:-~root:x}\nunset v; printf '<%s>\\n' \
+	            \"${v:=~root}\" \"$v\"; unset v; printf '<%s>\\n' \"${v=~root}\" \"$v\"; unset v; \
+	            printf '<%s>\\n' \"${v:=~}\" \"$v\"\nunset v; printf '<%s>\\n' ${v:=~root} \
+	            \"$v\"\nunset v; x=${v:-a:~root}; y=${v:-~root:~root}; z=${v-a:~root}; \
+	            w=\"${v:-a:~root}\"; printf '<%s>\\n' \"$x\" \"$y\" \"$z\" \"$w\"\nunset v; \
+	            u=${v:=a:~root}; printf '<%s>\\n' \"$u\" \"$v\"\nunset v; declare d=${v:-a:~root}; \
+	            export e=${v:-a:~root}; printf '<%s>\\n' \"$d\" \"$e\"\n";
+	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", more).go();
+	// One line each, `@` root's home.
+	let want: String = [
+		"<~root:x>",
+		"<~root:xy>",
+		"<~root:x>",
+		"<~root:x>",
+		"<~root:x>",
+		"<~root:x>",
+		"<@:x>",
+		"<~root>",
+		"<~root>",
+		"<~root>",
+		"<~root>",
+		"<~>",
+		"<~>",
+		"<@>",
+		"<@>",
+		"<a:@>",
+		"<@:@>",
+		"<a:@>",
+		"<a:~root>",
+		"<a:~root>",
+		"<a:~root>",
+		"<a:@>",
+		"<a:@>",
+	]
+	.iter()
+	.map(|line| line.replace('@', &root_home) + "\n")
+	.collect();
 	assert_eq!(
 		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
-		(format!("{root_home} a:{root_home} {root_home}\n"), Some(0)),
+		(want, Some(0)),
 		"{}",
 		String::from_utf8_lossy(&ours.stderr)
 	);
+	if let Some(bash) = real_bash() {
+		assert_eq!(ours, Run::script(&bash, "bash", more).go());
+	}
+	// A keyed value of an associative array is expanded as an assignment's
+	// value, `~` after `:` too, and so is an associative array's key: bash
+	// 5.3 (arrayfunc.c:865 and :1062 call expand_assignment_string_to_string,
+	// whose expand_string_assignment sets W_TILDEEXP, subst.c:4375) prints
+	// `/root a:/root /root` and the keys `/root`, 5.3.20 on Linux. An indexed
+	// array's key is no tilde-prefix but arithmetic: `[~root]` is `~root`,
+	// -1, a bad subscript of an empty array, and `[~]` a syntax error (5.3.20:
+	// `[~root]=1: bad array subscript`, `~: arithmetic syntax error: operand
+	// expected (error token is "~")`, each ending the command list with 1).
+	// bash 5.2 (the Linux runners') keeps `~root` in the associative forms
+	// and words its errors otherwise, so these are obash's own expectations,
+	// not compared with the host's bash.
+	let assoc = "declare -A m=([k]=~root) q=([k]=a:~root) s=([~root]=1); declare -A n t; \
+	             n=([k]=~root); t=([~root]=1); echo \"${m[k]} ${q[k]} ${n[k]} ${!s[@]} ${!t[@]}\"";
+	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", assoc).go();
+	let r = &root_home;
+	assert_eq!(
+		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
+		(format!("{r} a:{r} {r} {r} {r}\n"), Some(0)),
+		"{}",
+		String::from_utf8_lossy(&ours.stderr)
+	);
+	for (script, error) in [
+		("a=([~root]=1); echo \"st $?\"", "[~root]=1: bad array subscript\n"),
+		(
+			"a=([~]=1); echo \"st $?\"",
+			"~: arithmetic syntax error: operand expected (error token is \"~\")\n",
+		),
+	] {
+		let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", script).go();
+		let stderr = String::from_utf8_lossy(&ours.stderr);
+		assert_eq!(
+			(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code, stderr.ends_with(error)),
+			(String::new(), Some(1), true),
+			"{script}: {stderr}"
+		);
+	}
 }
 
 /// How the test runs a shell as uid 54321, which has no password database
