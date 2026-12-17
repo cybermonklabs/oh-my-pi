@@ -41,10 +41,13 @@ struct TapsInner {
 /// One tapped pipe: the producing and consuming stages and the tail of what
 /// crossed it.
 pub struct PipeStream {
-	id:       u32,
-	producer: String,
-	consumer: String,
-	state:    Mutex<StreamState>,
+	id:           u32,
+	producer:     String,
+	consumer:     String,
+	state:        Mutex<StreamState>,
+	/// Tests: the pipe's last writer is gone ([`PipeMirror::writers_gone`]).
+	#[cfg(test)]
+	writers_gone: std::sync::atomic::AtomicBool,
 }
 
 struct StreamState {
@@ -126,6 +129,20 @@ impl PipeTaps {
 			open: state.open,
 		})
 	}
+
+	/// Tests: whether stream `id`'s pipe has no writer left. A stream also
+	/// closes when its last reader goes, while a writer may still hold the
+	/// pipe. `None` for an id this run never opened or no longer keeps.
+	#[cfg(test)]
+	pub(crate) fn writers_gone(&self, id: u32) -> Option<bool> {
+		let inner = self.inner.lock();
+		let stream = inner.streams.iter().find(|stream| stream.id == id)?;
+		Some(
+			stream
+				.writers_gone
+				.load(std::sync::atomic::Ordering::SeqCst),
+		)
+	}
 }
 
 impl PipeTap for PipeTaps {
@@ -153,10 +170,12 @@ impl PipeTap for PipeTaps {
 		}
 		inner.opened += 1;
 		let stream = Arc::new(PipeStream {
-			id:       inner.opened,
+			id: inner.opened,
 			producer: producer.to_string(),
 			consumer: consumer.to_string(),
-			state:    Mutex::new(StreamState { tail: VecDeque::new(), total: 0, open: true }),
+			state: Mutex::new(StreamState { tail: VecDeque::new(), total: 0, open: true }),
+			#[cfg(test)]
+			writers_gone: std::sync::atomic::AtomicBool::new(false),
 		});
 		inner.streams.push(Arc::clone(&stream));
 		Some(stream)
@@ -175,6 +194,13 @@ impl PipeMirror for PipeStream {
 
 	fn close(&self) {
 		self.state.lock().open = false;
+	}
+
+	#[cfg(test)]
+	fn writers_gone(&self) {
+		self
+			.writers_gone
+			.store(true, std::sync::atomic::Ordering::SeqCst);
 	}
 }
 
