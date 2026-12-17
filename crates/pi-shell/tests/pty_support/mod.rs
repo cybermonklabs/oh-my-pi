@@ -1338,17 +1338,37 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 }
 
 /// A watch for the exit of a process that runs now, made while it runs:
-/// once [`Self::exited`] says so, the process is a zombie its parent can
-/// reap, or gone, and the kernel has sent (macOS: is sending) its parent the
-/// `SIGCHLD` of that exit. A caller then waits until all is blocked in two
-/// looks 5 ms apart (`process_signals`' `quiet_below`), by when the parent
-/// has taken it.
+/// once [`Self::exited`] says so, the process is a zombie that its parent's
+/// `wait4` finds, or gone. That is all it shows. It does not show that the
+/// kernel has sent the parent the exit's `SIGCHLD`, nor that the parent
+/// has taken it:
 ///
-/// Linux: the process is a zombie (`Z`, or `X` as it goes) or gone.
-/// `exit_notify` sends the parent its `SIGCHLD` and makes the process a
-/// zombie under one hold of `tasklist_lock`. A gone pid that names a new
-/// process reads as running: a caller waits and fails at its bound, never
-/// passes early.
+/// - Linux: `exit_notify` makes the process a zombie and sends the parent its
+///   `SIGCHLD` under one hold of `tasklist_lock`, which the parent's `wait4`
+///   takes too, so the parent finds no zombie before its signal is sent; but
+///   the read here (`/proc/PID/stat`) takes no such lock, and can show `Z` a
+///   few instructions before the signal goes.
+/// - macOS: the zombie is marked (2773 below) one statement before the signal
+///   is sent (2779), with no lock held across the two, so the read here can
+///   come between them.
+/// - Neither system tells another process that a process took a signal, and
+///   macOS shows no process's pending signals (`sysctl` `KERN_PROC` fills
+///   `p_sigignore` and `p_sigcatch`, `bsd/kern/kern_sysctl.c` 1185-1186, and no
+///   pending set; `proc_pidinfo` has none). A shell that holds `SIGCHLD`
+///   blocked (zsh while a builtin writes) reads as blocked whether the signal
+///   is pending or not yet sent.
+///
+/// A caller that needs the signal taken waits after this until all is
+/// blocked in two looks 5 ms apart (`process_signals`' `quiet_below`), and
+/// relies on those looks for it: no control here shows a run that drained
+/// before its shell took the signal. On the macOS runner the child was
+/// already a zombie right after `NOTE_EXIT` in 1000 of 1000 runs (platform
+/// checks run 50075179555), so the zombie step below has not been seen to
+/// matter either; it stands on the kernel source.
+///
+/// Linux: the process is a zombie (`Z`, or `X` as it goes) or gone. A gone
+/// pid that names a new process reads as running: a caller waits and fails
+/// at its bound, never passes early.
 ///
 /// macOS: a kqueue `EVFILT_PROC` `NOTE_EXIT` registered here, and then the
 /// zombie itself. XNU's `proc_exit` (`bsd/kern/kern_exit.c`,
