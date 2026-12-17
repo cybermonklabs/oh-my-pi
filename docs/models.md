@@ -462,7 +462,7 @@ this list:
   images); ZenMux's `capabilities.reasoning`; OpenRouter's `architecture.modality`; Wafer's
   `wafer` envelope; Fireworks' `contextLength` and `supportsImageInput`; and the context length
   and capabilities that Ollama's and Ollama Cloud's `/api/show` report. A listed model offered as
-  an image, embedding, rerank or judge model does not reason.
+  any kind other than chat does not reason.
 
 - The roster is cached per endpoint and configured key, so it never answers for the vendor or
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the

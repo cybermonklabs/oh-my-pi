@@ -1728,17 +1728,23 @@ describe("ModelRegistry runtime discovery", () => {
 				const random = mulberry32(0x5923);
 				const pick = <T>(choices: readonly T[]): T => choices[Math.floor(random() * choices.length)]!;
 				const pool = [...curated.keys(), "grok-gateway-a-4172", "grok-gateway-b-4172"];
+				const statements = [{ supports_reasoning: true }, { supports_reasoning: false }, {}];
 				const mismatches: string[] = [];
 				for (let round = 0; round < 8; round++) {
-					// Each listed id bare, under the provider's own prefix, or both; a few curated ids left out.
-					const ids = pool.flatMap(id =>
-						random() < 0.4 ? [] : pick([[id], [id], [`xai-oauth/${id}`], [id, `xai-oauth/${id}`]]),
-					);
+					// The first three listings name every curated id bare, each stating in turn that it
+					// reasons, that it does not, and nothing. The rest list each id bare, under the
+					// provider's own prefix, or both, and leave a few curated ids out.
+					const ids =
+						round < 3
+							? [...curated.keys()]
+							: pool.flatMap(id =>
+									random() < 0.4 ? [] : pick([[id], [id], [`xai-oauth/${id}`], [id, `xai-oauth/${id}`]]),
+								);
 					if (ids.length === 0) ids.push(pick(pool));
 					const rows: Json[] = ids.map((id, index) => ({
 						id,
 						context_length: 10_000 + round * 100 + index,
-						...pick([{}, { supports_reasoning: true }, { supports_reasoning: false }]),
+						...(round < 3 ? statements[(round + index) % 3] : pick(statements)),
 						...pick([
 							{},
 							{ architecture: { input_modalities: ["text"] } },
