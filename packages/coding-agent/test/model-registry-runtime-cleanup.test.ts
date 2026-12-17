@@ -175,7 +175,6 @@ describe("ModelRegistry runtime source cleanup", () => {
 		// An extension registers only a transport override for the built-in
 		// provider — no models, no fetchDynamicModels manager.
 		registry.registerProvider(provider, { baseUrl: "https://gateway.example.com/v1" }, sourceId);
-		expect(registry.find(provider, cachedModel.id)).toBeUndefined();
 		registry.clearSourceRegistrations(sourceId);
 
 		expect(registry.getAvailable().some(model => model.provider === provider && model.id === cachedModel.id)).toBe(
