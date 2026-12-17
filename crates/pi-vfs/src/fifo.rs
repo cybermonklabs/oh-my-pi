@@ -1670,8 +1670,6 @@ fn own_empty_table() -> bool {
 	/// `CLOSE_RANGE_UNSHARE` (`<linux/close_range.h>`): the caller's
 	/// descriptor table is unshared before the range is closed.
 	const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
-	#[cfg(test)]
-	seam::note_own_table();
 	// SAFETY: close_range takes scalars; it gives this thread a descriptor
 	// table of its own and closes nothing of the process's.
 	let rc = unsafe {
@@ -1838,6 +1836,8 @@ impl Peer {
 	/// the open fails.
 	#[cfg(target_os = "linux")]
 	fn on_own_table(node: &Arc<Node>) -> Result<Option<Self>, ()> {
+		#[cfg(test)]
+		let _noted = seam::OwnTableDrop::new(node.name.path());
 		let (opened_tx, opened) = mpsc::channel();
 		let (release, released) = mpsc::channel();
 		let node = Arc::clone(node);
@@ -1987,24 +1987,47 @@ pub(crate) mod seam {
 	static AFTER_CHECK: Mutex<Option<(std::sync::mpsc::Sender<()>, bool)>> = Mutex::new(None);
 	static WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 	#[cfg(target_os = "linux")]
-	static OWN_TABLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+	static OWN_TABLE_DROPS: Mutex<(Vec<std::path::PathBuf>, usize)> = Mutex::new((Vec::new(), 0));
 	#[cfg(target_os = "linux")]
 	static STEPPERS: Mutex<std::collections::BTreeSet<libc::c_long>> =
 		Mutex::new(std::collections::BTreeSet::new());
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	static FAIL_RESTORE: AtomicBool = AtomicBool::new(false);
 
-	/// Counts a descriptor table a thread makes its own
-	/// ([`super::own_empty_table`]).
+	/// A drop that opens its end on a table of its own
+	/// ([`super::Peer::on_own_table`]), recorded by its FIFO's path and
+	/// counted as in flight until it has its end or has given up.
 	#[cfg(target_os = "linux")]
-	pub(super) fn note_own_table() {
-		OWN_TABLES.fetch_add(1, Ordering::SeqCst);
+	pub(super) struct OwnTableDrop;
+
+	#[cfg(target_os = "linux")]
+	impl OwnTableDrop {
+		pub(super) fn new(path: &std::path::Path) -> Self {
+			let mut drops = OWN_TABLE_DROPS.lock();
+			drops.0.push(path.to_owned());
+			drops.1 += 1;
+			Self
+		}
 	}
 
-	/// The descriptor tables threads of this process have made their own.
 	#[cfg(target_os = "linux")]
-	pub(crate) fn own_tables() -> usize {
-		OWN_TABLES.load(Ordering::SeqCst)
+	impl Drop for OwnTableDrop {
+		fn drop(&mut self) {
+			OWN_TABLE_DROPS.lock().1 -= 1;
+		}
+	}
+
+	/// Whether a drop of the FIFO at `path` opened its end on a table of its
+	/// own.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn own_table_drop_of(path: &std::path::Path) -> bool {
+		OWN_TABLE_DROPS.lock().0.iter().any(|p| p == path)
+	}
+
+	/// The drops opening their end on a table of their own just now.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn own_table_drops_in_flight() -> usize {
+		OWN_TABLE_DROPS.lock().1
 	}
 
 	/// Counts a watch thread ([`super::Watch`]) that starts.
@@ -2826,9 +2849,9 @@ mod tests {
 	/// `EPIPE`. A drop that made its table with `close_range`'s unshare held a
 	/// reference to each of the process's first 64 descriptors for a moment,
 	/// and some of the writes found the closed reader. One drop runs first,
-	/// and the count starts once the releaser has started, so the one table
-	/// made for the process is made before it: a drop that comes while
-	/// another starts the releaser makes a table for itself alone.
+	/// and the count starts once the releaser has started and no drop that
+	/// came while it started (and made a table for itself alone) is still
+	/// making one, so the tables made for the process are made before it.
 	/// No process spawn or fork is under way from each close to its write
 	/// ([`crate::tests::SPAWNS`]).
 	#[cfg(target_os = "linux")]
@@ -2839,8 +2862,11 @@ mod tests {
 		let (_warm_dir, warm) = new_fifo();
 		drop(opening(&warm, false, read_end));
 		let deadline = std::time::Instant::now() + Duration::from_secs(10);
-		while releaser().is_none() {
-			assert!(std::time::Instant::now() < deadline, "the releaser had not started after 10 s");
+		while releaser().is_none() || seam::own_table_drops_in_flight() > 0 {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the releaser had not started, or a drop was still making a table, after 10 s"
+			);
 			thread::yield_now();
 		}
 		let stop = Arc::new(AtomicBool::new(false));
@@ -2893,7 +2919,7 @@ mod tests {
 	/// fails in every table, and making one takes a reference to each of the
 	/// process's first descriptors for a moment ([`own_empty_table`]), in
 	/// which a FIFO end another thread closes outlives its close. The releaser
-	/// starts first, so no other drop makes a table while this one runs. As
+	/// starts first, so this drop is not one that comes while it starts. As
 	/// root the open succeeds, and the case cannot arise.
 	#[cfg(target_os = "linux")]
 	#[test]
@@ -2922,9 +2948,8 @@ mod tests {
 		}
 		let opened = opening(&path, false, read_end);
 		let shared = Arc::clone(&opened.shared);
-		let before = seam::own_tables();
 		drop(opened);
-		let made = seam::own_tables() - before;
+		let made = seam::own_table_drop_of(&path);
 		// The drop could not release the helper: a writer does, once the mode
 		// lets one open.
 		fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2940,7 +2965,7 @@ mod tests {
 			);
 			thread::sleep(Duration::from_millis(5));
 		}
-		assert_eq!(made, 0, "descriptor tables made for a drop whose end every table refuses");
+		assert!(!made, "a drop whose end every table refuses made a table of its own");
 	}
 
 	/// A drop whose end cannot be opened on the shared table of the threads
