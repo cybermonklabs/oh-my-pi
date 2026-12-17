@@ -1995,6 +1995,8 @@ export interface XaiOAuthModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 // xAI /v1/models returns chat, image, voice, and STT entries. Tool surfaces
@@ -2108,16 +2110,26 @@ function mergeCuratedIntoModel(
  *      this overlay the runtime falls back to the bundled-reference default
  *      (effectively 128k context) and `reasoning: false` (suppressing the
  *      effort dial and stripping thinking metadata downstream).
- *   3. Inject curated entries missing from the dynamic fetch. Clones the
- *      first surviving entry as a template so required Model fields (api,
- *      provider, baseUrl, cost, etc.) inherit sane defaults. If `filtered`
- *      is empty (offline / no auth) injection is skipped — the descriptor's
- *      defaultModel covers the fallback.
+ *   3. At the vendor's own endpoint, inject curated entries missing from the
+ *      dynamic fetch. Clones the first surviving entry as a template so
+ *      required Model fields (api, provider, baseUrl, cost, etc.) inherit sane
+ *      defaults. If `filtered` is empty (offline / no auth) injection is
+ *      skipped — the descriptor's defaultModel covers the fallback. Another
+ *      endpoint (`redirected`) offers only what it lists, so nothing is
+ *      injected there.
+ *
+ * At another endpoint a listed row's reasoning is what that endpoint stated,
+ * else its bundled row's, which is the curated flag; a stated `true` outranks
+ * the curated flag. Its stated limits, input and lack of reasoning are in its
+ * `endpointDescription`, which outranks the curated values on every build.
  *
  * Order: curated models first in declaration order; then dynamic remainder
  * in original order.
  */
-function applyXAIOAuthCuration(dynamic: readonly ModelSpec<"openai-responses">[]): ModelSpec<"openai-responses">[] {
+function applyXAIOAuthCuration(
+	dynamic: readonly ModelSpec<"openai-responses">[],
+	redirected: boolean,
+): ModelSpec<"openai-responses">[] {
 	const curatedModels: ModelSpec<"openai-responses">[] = [];
 	const runnerIds = new Set<string>();
 	for (const seed of seedModels("xai-oauth")) {
@@ -2130,15 +2142,18 @@ function applyXAIOAuthCuration(dynamic: readonly ModelSpec<"openai-responses">[]
 	for (const curated of curatedModels) {
 		const existing = byId.get(curated.id);
 		if (existing) {
-			byId.set(curated.id, mergeCuratedIntoModel(existing, curated));
+			const merged = mergeCuratedIntoModel(existing, curated);
+			byId.set(curated.id, redirected && existing.reasoning ? { ...merged, reasoning: true } : merged);
 		}
 	}
 
-	const template = filtered[0];
+	const template = redirected ? undefined : filtered[0];
 	if (template) {
+		// A template lends its transport fields, never what its own endpoint said of it.
+		const { endpointDescription: _description, ...shared } = template;
 		for (const curated of curatedModels) {
 			if (!byId.has(curated.id)) {
-				const base: ModelSpec<"openai-responses"> = { ...template, id: curated.id, name: curated.id };
+				const base: ModelSpec<"openai-responses"> = { ...shared, id: curated.id, name: curated.id };
 				byId.set(curated.id, mergeCuratedIntoModel(base, curated));
 			}
 		}
@@ -2206,7 +2221,7 @@ export function xaiOAuthModelManagerOptions(config?: XaiOAuthModelManagerConfig)
 		staticModels,
 		fetchDynamicModels: async () => {
 			const dynamic = await inner();
-			return dynamic == null ? dynamic : applyXAIOAuthCuration(dynamic);
+			return dynamic == null ? dynamic : applyXAIOAuthCuration(dynamic, config?.redirected === true);
 		},
 	};
 }
