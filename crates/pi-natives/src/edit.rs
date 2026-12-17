@@ -326,7 +326,7 @@ impl EditStore {
 	/// [`Self::record_snapshot_file`] that also returns the file as the read
 	/// left it (`dev:ino:size:mtimeNs:ctimeNs`, grep's match `stamp` form; null
 	/// where the platform reports no file identity). Null when the file is
-	/// unreadable or larger than 4 MiB.
+	/// unreadable or larger than 4 MiB, or the store is closed.
 	#[napi]
 	pub fn record_snapshot_file_with_stamp(&self, absolute_path: String) -> Option<RecordedFile> {
 		let (tag, version) = self

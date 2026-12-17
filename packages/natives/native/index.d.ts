@@ -233,7 +233,7 @@ export declare class EditStore {
    * [`Self::record_snapshot_file`] that also returns the file as the read
    * left it (`dev:ino:size:mtimeNs:ctimeNs`, grep's match `stamp` form; null
    * where the platform reports no file identity). Null when the file is
-   * unreadable or larger than 4 MiB.
+   * unreadable or larger than 4 MiB, or the store is closed.
    */
   recordSnapshotFileWithStamp(absolutePath: string): RecordedFile | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
