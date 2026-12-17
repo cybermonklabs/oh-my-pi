@@ -71,6 +71,17 @@ const offline: FetchImpl = async input => {
 	throw new Error(`Unexpected fetch: ${String(input)}`);
 };
 
+/** Deterministic PRNG (mulberry32), so a generated listing is the same on every run. */
+function mulberry32(seed: number): () => number {
+	let state = seed;
+	return () => {
+		state = (state + 0x6d2b79f5) | 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
 /** A provider's bundled rows. */
 const getBundledModelSlice = (providerId: string) =>
 	isGeneratedProvider(providerId) ? getBundledModels(providerId) : [];
@@ -1623,6 +1634,96 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(ids("image")).toEqual(["gpt-gateway-drawing-4172"]);
 				expect(ids("embedding")).toEqual(["text-embedding-gateway-summary-4172"]);
 				expect(ids("chat")).toEqual(["gpt-5"]);
+			});
+		});
+
+		describe("xai-oauth offers only the ids its endpoint lists, each described by its own row", () => {
+			const curated = new Map(
+				compatProviders
+					.seedModels("xai-oauth")
+					.filter(seed => seed.api === "openai-responses")
+					.map(seed => [seed.id, seed]),
+			);
+			/** The xai-oauth chat models on offer at `gateway` after one online refresh against `rows`. */
+			const offeredFrom = async (gateway: string, rows: Json[]) => {
+				writeRawModelsJson({ "xai-oauth": { baseUrl: gateway, ...credentials } });
+				const registry = newRegistry(
+					routes({ "https://catalog.stencil.so/models.json.zstd": {}, [`${gateway}*`]: { data: rows } }),
+				);
+				await registry.refreshProvider("xai-oauth", "online");
+				return registry.getAvailable().filter(model => model.provider === "xai-oauth");
+			};
+
+			test("a curated id its endpoint did not list is not offered", async () => {
+				const models = await offeredFrom(GATEWAY, [
+					{
+						id: "grok-gateway-only-4172",
+						context_length: 1_000,
+						architecture: { input_modalities: ["text"] },
+						supports_reasoning: false,
+					},
+				]);
+				expect(models.map(model => model.id)).toEqual(["grok-gateway-only-4172"]);
+			});
+
+			test("a stated supports_reasoning: true wins over the curated flag", async () => {
+				expect(curated.get("grok-composer-2.5-fast")?.reasoning).toBe(false);
+				const models = await offeredFrom(GATEWAY, [
+					{ id: "grok-composer-2.5-fast", context_length: 300_000, supports_reasoning: true },
+				]);
+				expect(models.map(model => [model.id, model.reasoning, model.contextWindow])).toEqual([
+					["grok-composer-2.5-fast", true, 300_000],
+				]);
+			});
+
+			test("property: every offered row is a listed id, described by its own row", async () => {
+				const random = mulberry32(0x5923);
+				const pick = <T>(choices: readonly T[]): T => choices[Math.floor(random() * choices.length)]!;
+				const pool = [...curated.keys(), "grok-gateway-a-4172", "grok-gateway-b-4172"];
+				const mismatches: string[] = [];
+				for (let round = 0; round < 8; round++) {
+					// Each listed id bare, under the provider's own prefix, or both; a few curated ids left out.
+					const ids = pool.flatMap(id =>
+						random() < 0.4 ? [] : pick([[id], [id], [`xai-oauth/${id}`], [id, `xai-oauth/${id}`]]),
+					);
+					if (ids.length === 0) ids.push(pick(pool));
+					const rows: Json[] = ids.map((id, index) => ({
+						id,
+						context_length: 10_000 + round * 100 + index,
+						...pick([{}, { supports_reasoning: true }, { supports_reasoning: false }]),
+						...pick([
+							{},
+							{ architecture: { input_modalities: ["text"] } },
+							{ input_modalities: ["text", "image"] },
+						]),
+					}));
+					const listed = new Map(rows.map(row => [row.id as string, row]));
+					const models = await offeredFrom(`https://gateway-${round}.example/v1`, rows);
+					const offeredWireIds = models.map(model => model.requestModelId ?? model.id).sort();
+					const where = `round ${round}, listed ${JSON.stringify(ids)}`;
+					if (JSON.stringify(offeredWireIds) !== JSON.stringify([...listed.keys()].sort())) {
+						mismatches.push(`${where}: offered ${JSON.stringify(offeredWireIds)}`);
+						continue;
+					}
+					for (const model of models) {
+						const row = listed.get(model.requestModelId ?? model.id)!;
+						const architecture = row.architecture as Json | undefined;
+						const expected = {
+							contextWindow: row.context_length,
+							reasoning: row.supports_reasoning ?? curated.get(model.id)?.reasoning ?? false,
+							input: architecture?.input_modalities ??
+								row.input_modalities ??
+								curated.get(model.id)?.input ?? ["text"],
+						};
+						const actual = { contextWindow: model.contextWindow, reasoning: model.reasoning, input: model.input };
+						if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+							mismatches.push(
+								`${where}: ${model.id} is ${JSON.stringify(actual)}, row says ${JSON.stringify(expected)}`,
+							);
+						}
+					}
+				}
+				expect(mismatches).toEqual([]);
 			});
 		});
 
