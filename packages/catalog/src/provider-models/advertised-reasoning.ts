@@ -180,19 +180,20 @@ export function mapOpenRouterThinking(entry: Record<string, unknown>): ThinkingC
  * the lowest tier, and, unless the row states its lock, records the model as
  * unlocked, whatever lock the catalog keeps.
  *
- * Rows served over the Anthropic Messages or Gemini API keep their
- * identity-derived mode — adaptive vs budget is a wire choice of their API —
- * and ignore a listed `none`; they take the rest of the ladder (tiers,
- * default, alias map and a stated lock). The API decides this, so every caller
- * gives the same answer for the same row.
+ * Rows served over the Anthropic Messages API or a Gemini API
+ * ({@link keepsThinkingWireMode}) keep their identity-derived mode — adaptive,
+ * budget or level is a wire choice of their API — and ignore a listed `none`;
+ * they take the rest of the ladder (tiers, default, alias map and a stated
+ * lock). The API decides this, so every caller gives the same answer for the
+ * same row.
  */
 export function withAdvertisedEfforts(
 	spec: ModelSpec<Api>,
 	advertised: AdvertisedReasoning | undefined,
 ): ModelSpec<Api> {
 	if (advertised === undefined) return spec;
-	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
-	if (advertised.kind === "none") return withoutReasoning(spec, keepsWireMode);
+	const keepsWireMode = keepsThinkingWireMode(spec.api);
+	if (advertised.kind === "none") return withoutReasoning(spec);
 	// `defaultLevel` is not decoration: `pickInitialThinkingLevel` (sdk.ts) and
 	// the model switcher read it ahead of the user's `defaultThinkingLevel`
 	// setting, so pinning it to the ladder's first tier would start every gateway
@@ -211,7 +212,7 @@ export function withAdvertisedEfforts(
 			: advertised.efforts[0];
 	// The alias map and the thinking-off lock are wire facts of this row too. A
 	// listed `none` the row sends as its off-switch is its word that thinking
-	// may stop; `reasoning_required` or `mandatory: true` still outrank it.
+	// may stop; a lock the row states still outranks it.
 	const requiresEffort = advertised.requiresEffort ?? (!keepsWireMode && advertised.acceptsNone ? false : undefined);
 	const thinking: ThinkingConfig = {
 		mode: "effort",
@@ -237,6 +238,20 @@ export function withAdvertisedEfforts(
 }
 
 /**
+ * Whether a model served over `api` keeps its catalog thinking mode at another
+ * endpoint: the Anthropic Messages API and the three Gemini APIs choose
+ * adaptive, budget or level thinking on the wire, and send no `none` effort.
+ */
+export function keepsThinkingWireMode(api: Api): boolean {
+	return (
+		api === "anthropic-messages" ||
+		api === "google-generative-ai" ||
+		api === "google-vertex" ||
+		api === "google-gemini-cli"
+	);
+}
+
+/**
  * Drop transport facts a bundled reference lent this row, because they describe
  * another host's wire: its `reasoningEffortMap` would rewrite tiers this
  * endpoint declared, and its `omitReasoningEffort` would suppress the very
@@ -254,8 +269,8 @@ function stripBorrowedEffortCompat(spec: ModelSpec<Api>): OpenAICompat {
  * a model the deployment cannot reason with must not receive
  * `reasoning_effort`.
  */
-export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): ModelSpec<Api> {
-	if (keepsWireMode) return { ...spec, reasoning: false, thinking: undefined };
+export function withoutReasoning(spec: ModelSpec<Api>): ModelSpec<Api> {
+	if (keepsThinkingWireMode(spec.api)) return { ...spec, reasoning: false, thinking: undefined };
 	return {
 		...spec,
 		reasoning: false,

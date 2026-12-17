@@ -541,12 +541,7 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	// surface (applyEndpointDescription), on every build: kept out of the spec's
 	// own compat, it leaves with the description when a configured `reasoning` removes it.
 	const policy = resolveModelPolicy(
-		spec.endpointDescription?.reasoning === false
-			? (withoutReasoning(
-					spec,
-					spec.api === "anthropic-messages" || spec.api === "google-generative-ai",
-				) as ModelSpec<TApi>)
-			: spec,
+		spec.endpointDescription?.reasoning === false ? (withoutReasoning(spec) as ModelSpec<TApi>) : spec,
 	);
 	const supportsComputerUseConfig = explicitComputerUseConfig(spec);
 	const model: Model<TApi> = {
