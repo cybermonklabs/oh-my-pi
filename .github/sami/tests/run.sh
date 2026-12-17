@@ -1550,7 +1550,9 @@ fi
 # line counts at least one passed and 0 failed, so a case this list misses
 # cannot fail unseen. verify needs GNU find (-printf) and sha256sum; a runner
 # that lacks either (macOS's find has no -printf) skips the cases, counts
-# them, and names what it lacks.
+# them, and names what it lacks. The harness reads publish's RELEASE_TARGETS
+# with yq (mikefarah's yq v4); without it the harness reports UNKNOWN and
+# exits 2, so every RC-* case fails rather than passing on a guess.
 rc_harness="$here/release-candidate-harness.sh"
 rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase|tcase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase|tcase) //; s/^echo "PASS //; s/"$//' | sort -u)
 harness-summary"
