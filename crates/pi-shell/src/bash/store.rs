@@ -1656,6 +1656,9 @@ pub enum MiscKey {
 	JobPrevious,
 	/// `SIGCHLD` trap runs owed (decimal); absent when zero.
 	ChldOwed,
+	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
+	/// (decimal, `VprocRare::chld_held`); absent when zero.
+	ChldHeld,
 	/// The next [`JobId`] (decimal).
 	NextJob,
 	/// The next vpid (decimal).
@@ -1830,6 +1833,7 @@ impl MiscKey {
 			| Self::JobCurrent
 			| Self::JobPrevious
 			| Self::ChldOwed
+			| Self::ChldHeld
 			| Self::NextJob
 			| Self::NextVpid
 			| Self::Random

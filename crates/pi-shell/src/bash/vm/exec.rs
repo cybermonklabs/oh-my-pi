@@ -135,12 +135,12 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			});
 			if let Some(sig) = pending {
 				// bash reaps every child that ended before it runs the `CHLD`
-				// trap (`waitchld`, then `queue_sigchld_trap`) and drops only one
-				// that ends while the trap runs (`super::owe_chld`). This shell
-				// learns of an exit as the vproc waiting for it polls: before the
-				// first run owed, every other vproc gets its turn and takes in
-				// the exits already there (`Kernel::ask_chld`). Without it, a
-				// trap whose output waits for a writer thread (every pipe on
+				// trap (`waitchld`, then `queue_sigchld_trap`); one that ends
+				// while the trap runs owes its run as `super::owe_chld` says.
+				// This shell learns of an exit as the vproc waiting for it polls:
+				// before the first run owed, every other vproc gets its turn and
+				// takes in the exits already there (`Kernel::ask_chld`). Without
+				// it, a trap whose output waits for a writer thread (every pipe on
 				// macOS) saw the rest of a killed pipeline reaped while it ran.
 				if sig == crate::bash::signal::Signal::Chld
 					&& vp.mode.dialect() == Dialect::Bash
@@ -321,6 +321,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let fresh = vp.frames[fi].scratch.is_none();
 		if fresh && starts {
 			note_command(vp, unit, op);
+			if vp.trap_frames != 0 && unit.mode.dialect() == Dialect::Zsh {
+				super::trap_goes_on(vp);
+			}
 		}
 		// bash's DEBUG trap: before a simple command, `[[ ]]`, `(( ))`, each
 		// arith-for expression, a `case` or `select` command and each `for`
@@ -2365,8 +2368,14 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	let Some(mut f) = vp.frames.pop() else {
 		return;
 	};
-	if matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
+	if let FrameKind::Script { what: ScriptKind::Trap { chld_deferred, .. }, .. } = f.kind {
 		vp.trap_frames = vp.trap_frames.saturating_sub(1);
+		// The runs a `CHLD` trap still owed for children that ended while it
+		// ran ([`super::owe_chld`]) are due now it is over.
+		if chld_deferred > 0 {
+			vp.jobs.chld += u32::from(chld_deferred);
+			vp.pending_traps = vp.pending_traps.with(crate::bash::signal::Signal::Chld);
+		}
 	}
 	if let Some(sc) = f.scratch.take() {
 		drop_scratch(root, store, vp, sc);
@@ -8328,6 +8337,7 @@ fn push_trap(
 		exit: false,
 		returned: false,
 		frozen,
+		chld_deferred: 0,
 		outside_functions: false,
 	});
 	if let Some(saved) = restore {

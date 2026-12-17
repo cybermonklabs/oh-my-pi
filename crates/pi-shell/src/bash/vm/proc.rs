@@ -50,8 +50,9 @@ pub struct Vproc {
 	/// not gone on yet: set as the vproc parks on one and cleared as it parks
 	/// on anything else or goes on past the op or flush that parked
 	/// (`exec`'s `park` and `unblock`), but not by a wake, which clears
-	/// `blocked` while the write still waits: zsh's `CHLD` trap that waits so
-	/// owes a run for every job that ends meanwhile ([`super::owe_chld`]).
+	/// `blocked` while the write still waits: zsh holds `SIGCHLD` across a
+	/// builtin's write, so a job that ends meanwhile may still owe its
+	/// `CHLD` trap a run ([`super::owe_chld`]).
 	/// Never serialized: a restored vproc takes it from its restored park.
 	pub held_write:    bool,
 	/// Signal traps deferred until the foreground command completes.
@@ -201,6 +202,12 @@ pub struct VprocRare {
 	/// Limits `ulimit` set in this vproc or inherited from its parent;
 	/// passed to externals, never applied to the host process.
 	pub rlimits:      Rlimits,
+	/// bash: `CHLD` trap runs owed for children that ended while a `CHLD`
+	/// trap the check between commands started ran (`run_pending_traps`
+	/// with `SIG_INPROGRESS`): bash keeps them pending but runs them only at
+	/// the next check a caught signal starts once the trap is over (the next
+	/// child reaped), with that signal's own ([`super::release_held_chld`]).
+	pub chld_held:    u32,
 }
 
 /// [`Vproc::rare`] of a vproc that has none.
@@ -210,6 +217,7 @@ static NO_RARE: VprocRare = VprocRare {
 	coprocs:      Vec::new(),
 	restore_opts: Vec::new(),
 	rlimits:      Vec::new(),
+	chld_held:    0,
 };
 
 impl Vproc {
@@ -257,6 +265,20 @@ impl Vproc {
 	pub fn set_rlimits(&mut self, rlimits: Rlimits) {
 		if self.rare.is_some() || !rlimits.is_empty() {
 			self.rare_mut().rlimits = rlimits;
+		}
+	}
+
+	/// The `CHLD` trap runs held until the next caught signal
+	/// ([`VprocRare::chld_held`]).
+	pub fn chld_held(&self) -> u32 {
+		self.rare().chld_held
+	}
+
+	/// Sets the held `CHLD` trap runs; a vproc without rare state keeps
+	/// none for none.
+	pub fn set_chld_held(&mut self, held: u32) {
+		if self.rare.is_some() || held != 0 {
+			self.rare_mut().chld_held = held;
 		}
 	}
 }
@@ -1852,6 +1874,44 @@ impl Vproc {
 		})
 	}
 
+	/// The innermost frame running a `CHLD` trap action, by index.
+	pub fn chld_trap(&self) -> Option<usize> {
+		if self.trap_frames == 0 {
+			return None;
+		}
+		let chld = crate::bash::store::TrapKey::Signal(crate::bash::signal::Signal::Chld);
+		self.frames.iter().rposition(|f| {
+			matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { key, .. }, .. } if key == chld)
+		})
+	}
+
+	/// Whether a frame from index `from` up waits for a child of this
+	/// vproc: a program, a subshell or a pipeline stage, a command
+	/// substitution's fork, or a job the `wait` builtin waits for (bash's
+	/// `wait_for`, whose `waitchld` reaps every child that has ended).
+	pub fn waits_for_a_child_from(&self, from: usize) -> bool {
+		self
+			.frames
+			.get(from..)
+			.unwrap_or_default()
+			.iter()
+			.any(|frame| {
+				frame.scratch.as_ref().is_some_and(|scratch| {
+					!scratch.children.is_empty()
+						|| matches!(scratch.sub, Some(PendingSub::Fork { .. }))
+						|| matches!(
+							scratch.exec.as_ref().and_then(|exec| exec.waiting),
+							Some(
+								Awaited::Ext { .. }
+									| Awaited::Jobs { .. }
+									| Awaited::AllJobs
+									| Awaited::AnyJob { .. }
+							)
+						)
+				})
+			})
+	}
+
 	/// bash's `jobs_list_frozen` now ([`Freeze`]): the innermost freeze of
 	/// this vproc's frames, as each one sets it and puts back the value it
 	/// found: a trap run with the list frozen ([`ScriptKind::Trap`]'s
@@ -2113,6 +2173,14 @@ pub enum ScriptKind {
 		/// a forked foreground command runs. Nothing reports a job while it
 		/// runs ([`super::killed`]).
 		frozen:            bool,
+		/// A `CHLD` trap's runs owed for children that ended while it ran,
+		/// which it owes or drops only later ([`super::owe_chld`]): bash's
+		/// trap a `wait` started (`frozen`) leaves them unreaped, and its
+		/// own next wait for a child drops them; zsh's last builtin write
+		/// holds the signal, and a command after the write drops them.
+		/// The rest count when the trap is over ([`super::exec::pop_frame`]).
+		#[serde(default)]
+		chld_deferred:     u16,
 		/// An EXIT trap started after `set -e` left a function where bash's
 		/// `reset_local_contexts` ran first (the `-c` string's or an `eval`'s
 		/// `parse_and_execute`, a script's `reader_loop` outside posix

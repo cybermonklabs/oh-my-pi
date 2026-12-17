@@ -336,6 +336,9 @@ struct Fields {
 	last_bg:    super::proc::LastBg,
 	getopts:    super::proc::GetoptsState,
 	rlimits:    Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
+	/// [`super::proc::VprocRare::chld_held`].
+	#[serde(default)]
+	chld_held:  u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -694,6 +697,7 @@ impl Shell {
 				last_bg: p.last_bg,
 				getopts: p.getopts().clone(),
 				rlimits: p.rlimits().to_vec(),
+				chld_held: p.chld_held(),
 			});
 			procs.push(ProcImage {
 				vpid: p.vpid,
@@ -1023,6 +1027,7 @@ impl Shell {
 				vp.last_bg = f.last_bg;
 				vp.set_getopts(f.getopts);
 				vp.set_rlimits(f.rlimits);
+				vp.set_chld_held(f.chld_held);
 				vp
 			} else {
 				let mut vp = Vproc::new(vpid, p.parent, fds, loaded.cwd.clone(), None, p.transient);
