@@ -140,10 +140,11 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// true, false, false)`; the same failure in 10 of 10 runs on Linux with
 /// that route forced). Its times are therefore the machine's: the command
 /// has `DEADLINE` to run, and the run ends once the drain has stalled,
-/// which a loaded machine reaches late but never early. It ends before a
-/// second `DRAIN_STALL` has passed, so a drain that ends at a later bound
-/// than the stall, or not at all, fails; the exact time the stall ends the
-/// drain is the next test's.
+/// which a loaded machine reaches late but never early. It must end within
+/// the release base's bound, 250 ms after the stall (Unix 3.75 s, Windows
+/// 6.75 s); a drain that never ends fails once a second `DRAIN_STALL` has
+/// passed instead of hanging. The next test holds the same bound on the
+/// paused clock, for `drain_readers` alone.
 #[tokio::test]
 async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
 	let (tx, rx) = flume::bounded::<String>(0);
@@ -154,10 +155,11 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 		Some(tx),
 		deadline(),
 	);
-	let bound = DEADLINE + 2 * DRAIN_STALL;
-	let result = time::timeout(bound, run)
+	let bound = DEADLINE + DRAIN_STALL + Duration::from_millis(250);
+	let watchdog = DEADLINE + 2 * DRAIN_STALL;
+	let result = time::timeout(watchdog, run)
 		.await
-		.unwrap_or_else(|_| panic!("the drain did not end within {bound:?}"))
+		.unwrap_or_else(|_| panic!("the drain did not end within {watchdog:?}"))
 		.expect("run");
 	let ran = started.elapsed();
 	assert_eq!(
@@ -172,12 +174,13 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
 }
 
-/// The timing the test above can bound only loosely: past the deadline,
+/// The timing of the test above on the paused clock: past the deadline,
 /// `drain_readers` ends a drain whose consumer takes nothing `DRAIN_STALL`
 /// after the deadline, or after the last chunk taken past it, not later
 /// (within the 250 ms the release base's bound allowed). The readers never
 /// end and the consumer's activity is this test's own writer, on the paused
-/// clock: the times are exact on every platform.
+/// clock: the times are exact on every platform. A drain that never ends
+/// fails at a second `DRAIN_STALL`, a timer the paused clock moves to.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk() {
 	for taken in [None, Some(DEADLINE + Duration::from_secs(1))] {
@@ -198,10 +201,14 @@ async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk()
 			std::future::pending::<()>().await;
 			drop(activity);
 		});
-		let drained = drain_readers(std::future::pending::<()>(), &heard, &deadline).await;
+		let stalled_from = taken.unwrap_or(DEADLINE);
+		let watchdog = stalled_from + 2 * DRAIN_STALL;
+		let drained =
+			time::timeout(watchdog, drain_readers(std::future::pending::<()>(), &heard, &deadline))
+				.await
+				.unwrap_or_else(|_| panic!("a chunk taken at {taken:?}: the drain never ended"));
 		let ran = started.elapsed();
 		writer.abort();
-		let stalled_from = taken.unwrap_or(DEADLINE);
 		assert!(drained.is_none(), "the stalled drain ended");
 		assert!(
 			deadline.dropped.load(Ordering::SeqCst),
