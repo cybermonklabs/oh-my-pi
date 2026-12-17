@@ -695,12 +695,25 @@ fn wait_state(pid: i32, letters: &[char]) {
 /// already`, sami checks run 50051105887,
 /// `zsh_computil_pty::compsys_ls_long_options`), and one that went on would
 /// have continued the job with its `SIGCONT`.
+///
+/// The job stops itself before it runs a program (`kill -STOP $$`, then
+/// `exec`): no process here is sent a stop while it may be in `execve`. XNU
+/// acts on a `SIGSTOP` at once (`bsd/kern/kern_sig.c` 2373-2384 in
+/// xnu-12377.121.6: it clears the pending bit and stops the task), and
+/// `execve` gives the process a new task that keeps only the pending bits
+/// (`bsd/kern/kern_exec.c` 5795, 5839-5840), so a stop that has acted on
+/// the old task can be lost. With the shell's `kill -STOP $!` right after
+/// `&`, the job never read as stopped in 1 of 5 macOS runs of each of the
+/// two tests (platform checks run 50085913397).
 #[test]
 fn the_typed_ahead_wait_stops_nothing() {
 	let spawn = Spawn::new("/bin/sh");
 	let job_file = spawn.home().join("job");
 	let mut pty = spawn
-		.args(["-c", r#"/bin/sleep 300 & echo $! >"$HOME/job"; kill -STOP $!; echo READY; read x"#])
+		.args([
+			"-c",
+			r#"/bin/sh -c 'kill -STOP $$; exec /bin/sleep 300' & echo $! >"$HOME/job"; echo READY; read x"#,
+		])
 		.spawn()
 		.expect("spawn");
 	pty.read_until("READY", TIMEOUT).expect("the job started");
@@ -731,8 +744,12 @@ fn the_typed_ahead_wait_stops_nothing() {
 /// refuses a group with a process stopped already, as its `SIGCONT` would
 /// continue it, and holds one with a zombie: a zombie runs no more and
 /// takes no signal. The group's leader is a `/bin/sleep` that `/bin/sh`
-/// became (`exec`) after it started its job, so nothing reaps the job: the
-/// test kills it once the leader is `/bin/sleep`, which makes the zombie.
+/// became (`exec`) after it started its job, so nothing reaps the job. The
+/// test sends no signal to a process that may be in `execve`, where XNU
+/// loses a stop that has acted
+/// ([`the_typed_ahead_wait_stops_nothing`]): it kills the zombie's job
+/// once that job is `/bin/sleep` too, and the stopped job stops itself
+/// before its `exec`.
 #[test]
 fn holding_a_group_still_refuses_only_a_process_stopped_already() {
 	use std::os::unix::process::CommandExt as _;
@@ -771,13 +788,18 @@ fn holding_a_group_still_refuses_only_a_process_stopped_already() {
 	};
 	let zombie = group("/bin/sleep 300 & exec /bin/sleep 300");
 	let (leader, kid) = job_of(&zombie);
+	let since = std::time::Instant::now();
+	while !ps_field(kid, "comm").ends_with("sleep") {
+		assert!(since.elapsed() < TIMEOUT, "the job {kid} never became /bin/sleep");
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
 	// SAFETY: kill takes integer ids; the test's own process.
-	unsafe { libc::kill(kid, libc::SIGKILL) };
+	assert_eq!(unsafe { libc::kill(kid, libc::SIGKILL) }, 0, "kill the job {kid}");
 	wait_state(kid, &['Z']);
 	let held = pty_support::HeldStill::stop(leader).map(|_| ());
 	assert!(held.is_ok(), "a group with a zombie ({kid}): {held:?}");
 	wait_state(leader, &['S']);
-	let stopped = group("/bin/sleep 300 & kill -STOP $!; exec /bin/sleep 300");
+	let stopped = group("/bin/sh -c 'kill -STOP $$; exec /bin/sleep 300' & exec /bin/sleep 300");
 	let (leader, kid) = job_of(&stopped);
 	wait_state(kid, &['T']);
 	let held = pty_support::HeldStill::stop(leader).map(|_| ());
