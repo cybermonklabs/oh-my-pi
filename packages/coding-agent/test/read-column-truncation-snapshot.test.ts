@@ -1408,15 +1408,17 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		// A long match row is fetched again at full width by a second native read. Whatever names
 		// another file for that read alone, and the first file again for the tag, leaves the search's
 		// version and the tag's equal while the row shown came from the other file: the widened row's
-		// own read must count. `around` changes the path before the second read and restores it after.
+		// own read must count. `around` changes the path before the second read and, with `after`,
+		// restores it after.
 		const WIDE_A = `keep\nneedle ${"a".repeat(1_000)}\nkeep\n`;
 		const WIDE_B = `keep\nneedle ${"b".repeat(1_000)}\nkeep\n`;
 		async function grepAroundWidening(
 			searchPath: string,
-			around?: { before(): Promise<void>; after(): Promise<void> },
+			around?: { before(): Promise<void>; after?(): Promise<void> },
+			contextBefore = 0,
 		) {
 			const session = createSession(tmpDir, {
-				"grep.contextBefore": 0,
+				"grep.contextBefore": contextBefore,
 				"grep.contextAfter": 0,
 				"grep.maxColumns": 4_096,
 			});
@@ -1428,7 +1430,7 @@ describe("read tool column truncation vs hashline snapshot", () => {
 				try {
 					return await realGrep(options, ...rest);
 				} finally {
-					await around.after();
+					await around.after?.();
 				}
 			});
 			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
@@ -1493,6 +1495,40 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			expect(grepText).toContain("b".repeat(1_000));
 			await editLine2(session, filePath);
 			expect(await fs.readFile(filePath, "utf8")).toBe(WIDE_A);
+		});
+
+		// The directory is swapped before the second read and left swapped, so that read and the tag
+		// both read G while the context line above the match came from F's first read. Taking the
+		// second read's version for the row would trust that context line under G's version; clearing
+		// it leaves line 1 unseen.
+		it("does not trust a context line the first read showed when the full-width read saw another file", async () => {
+			const dir = path.join(tmpDir, "widen-ctx");
+			const next = path.join(tmpDir, "widen-ctx-next");
+			await fs.mkdir(dir);
+			await fs.mkdir(next);
+			const filePath = path.join(dir, "f.txt");
+			const gText = `ctx G\nneedle ${"g".repeat(1_000)}\nkeep\n`;
+			await fs.writeFile(filePath, `ctx F\nneedle ${"f".repeat(1_000)}\nkeep\n`);
+			await fs.writeFile(path.join(next, "f.txt"), gText);
+			await ageAll([dir, next, filePath, path.join(next, "f.txt"), tmpDir], 200);
+			const { session, grepText } = await grepAroundWidening(
+				filePath,
+				{
+					before: async () => {
+						await fs.rename(dir, `${dir}-old`);
+						await fs.rename(next, dir);
+					},
+				},
+				1,
+			);
+			expect(grepText).toContain("ctx F");
+			expect(grepText).toContain("g".repeat(1_000));
+			const tag = getEditStore(session).headHash(filePath);
+			expect(tag).not.toBeNull();
+			await new EditTool(session, "hashline").execute("edit-widen-ctx", {
+				input: `[${filePath}#${tag}]\nPUT 1.=1:\n+EDITED\n`,
+			});
+			expect(await fs.readFile(filePath, "utf8")).toBe(gText);
 		});
 
 		it("keeps trusting a row the full-width read took from the same file version", async () => {
