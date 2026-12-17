@@ -2803,8 +2803,10 @@ mod tests {
 	/// `EPIPE`. A drop that made its table with `close_range`'s unshare held a
 	/// reference to each of the process's first 64 descriptors for a moment,
 	/// and some of the writes found the closed reader. One drop runs first,
-	/// so the one table made for the process is made before the count starts.
-	/// No process spawn or fork is under way meanwhile
+	/// and the count starts once the releaser has started, so the one table
+	/// made for the process is made before it: a drop that comes while
+	/// another starts the releaser makes a table for itself alone.
+	/// No process spawn or fork is under way from each close to its write
 	/// ([`crate::tests::SPAWNS`]).
 	#[cfg(target_os = "linux")]
 	#[test]
@@ -2813,6 +2815,11 @@ mod tests {
 		const PAIRS: usize = 20_000;
 		let (_warm_dir, warm) = new_fifo();
 		drop(opening(&warm, false, read_end));
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while releaser().is_none() {
+			assert!(std::time::Instant::now() < deadline, "the releaser had not started after 10 s");
+			thread::yield_now();
+		}
 		let stop = Arc::new(AtomicBool::new(false));
 		#[allow(clippy::needless_collect, reason = "the threads drop opens while the pairs run")]
 		let droppers: Vec<_> = (0..4)
@@ -2831,24 +2838,23 @@ mod tests {
 			.collect();
 		let (_dir, path) = new_fifo();
 		let mut kept = 0usize;
-		{
-			let _no_spawn = crate::tests::SPAWNS.read();
-			for _ in 0..PAIRS {
-				let reader = fs::OpenOptions::new()
-					.read(true)
-					.custom_flags(libc::O_NONBLOCK)
-					.open(&path)
-					.unwrap();
-				let mut writer = fs::OpenOptions::new()
-					.write(true)
-					.custom_flags(libc::O_NONBLOCK)
-					.open(&path)
-					.unwrap();
-				drop(reader);
-				if writer.write_all(b"x").is_ok() {
-					kept += 1;
-				}
+		for _ in 0..PAIRS {
+			let reader = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+				.unwrap();
+			let mut writer = fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+				.unwrap();
+			let no_spawn = crate::tests::SPAWNS.read();
+			drop(reader);
+			if writer.write_all(b"x").is_ok() {
+				kept += 1;
 			}
+			drop(no_spawn);
 		}
 		stop.store(true, Ordering::Relaxed);
 		let drops: usize = droppers.into_iter().map(|d| d.join().unwrap()).sum();

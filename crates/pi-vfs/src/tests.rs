@@ -971,10 +971,12 @@ fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token
 		open.wait();
 		token.cancel();
 	});
-	let started = std::time::Instant::now();
 	// No other test's process spawn or fork is under way while the open waits
-	// ([`SPAWNS`]): a child's copy of the writer above would end it.
+	// ([`SPAWNS`]): a child's copy of the writer above would end it. The time
+	// the open takes is counted from then, not from before a wait for the
+	// lock.
 	let no_spawn = SPAWNS.read();
+	let started = std::time::Instant::now();
 	let err = mark.run(|| scoped.open(&fifo)).unwrap_err();
 	drop(no_spawn);
 	canceller.join().unwrap();
@@ -1337,10 +1339,11 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 			open.wait();
 			token.cancel();
 		});
-		let started = std::time::Instant::now();
 		// No other test's process spawn or fork is under way while the open
 		// waits ([`SPAWNS`]): a child's copy of the reader above would end it.
+		// The time the open takes is counted from then.
 		let no_spawn = SPAWNS.read();
+		let started = std::time::Instant::now();
 		let err = mark.run(|| scoped.open_with(&fifo, &redirect)).unwrap_err();
 		drop(no_spawn);
 		canceller.join().unwrap();
