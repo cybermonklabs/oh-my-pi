@@ -4238,45 +4238,75 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(plain?.thinking).toBeUndefined();
 	});
 
+	/**
+	 * `id` as a `locked-gateway` provider served over `api` lists it through `discovery`: its row
+	 * names `endpoint` and lists `efforts` (`undefined` lists no ladder), plus `extra`.
+	 */
+	async function discoveredGatewayModel(
+		discovery: { type: string },
+		api: Api,
+		id: string,
+		efforts: string[] | undefined,
+		endpoint: string,
+		extra: Record<string, unknown> = {},
+	): Promise<Model> {
+		writeRawModelsJson({
+			"locked-gateway": { baseUrl: "http://127.0.0.1:9997", auth: "none", api, discovery },
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9997/v1/models") {
+				return Response.json({
+					data: [
+						{
+							id,
+							object: "model",
+							supported_endpoint_types: [endpoint],
+							...(efforts && { supported_reasoning_levels: efforts.map(effort => ({ effort })) }),
+							...extra,
+						},
+					],
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		const model = registry.find("locked-gateway", id);
+		if (!model) throw new Error(`expected ${id} through ${String(discovery.type)}`);
+		return model;
+	}
+
+	/** The request body `streamSimple` builds for `model` with `options`, as `onPayload` receives it. */
+	async function sentPayload(
+		model: Model,
+		options: { disableReasoning?: boolean; reasoning?: Effort },
+	): Promise<Record<string, unknown>> {
+		let payload: Record<string, unknown> | undefined;
+		const fetch: FetchImpl = async () =>
+			new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+		await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+			{
+				apiKey: "TEST_KEY",
+				fetch,
+				...options,
+				onPayload: sent => {
+					payload = sent as Record<string, unknown>;
+				},
+			},
+		).result();
+		if (!payload) throw new Error(`no request payload for ${model.provider}/${model.id}`);
+		return payload;
+	}
+
 	test("a listed none lets thinking stop for a locked model through proxy and models-list discovery", async () => {
 		// `o3` is locked by the catalog's rules; a gateway that lists `none` says thinking may stop,
 		// so a thinking-off request sends `none` instead of being clamped to the lowest tier, unless
 		// the row states `reasoning_required: true`. A model served over a Gemini API never sends
 		// `none`, so it keeps its lock and the catalog's thinking mode.
-		const discovered = async (
-			discovery: { type: string },
-			api: Api,
-			id: string,
-			efforts: string[],
-			endpoint: string,
-			extra: Record<string, unknown> = {},
-		) => {
-			writeRawModelsJson({
-				"locked-gateway": { baseUrl: "http://127.0.0.1:9997", auth: "none", api, discovery },
-			});
-			const fetchMock: FetchImpl = async input => {
-				const url = String(input);
-				if (url === "http://127.0.0.1:9997/v1/models") {
-					return Response.json({
-						data: [
-							{
-								id,
-								object: "model",
-								supported_endpoint_types: [endpoint],
-								supported_reasoning_levels: efforts.map(effort => ({ effort })),
-								...extra,
-							},
-						],
-					});
-				}
-				throw new Error(`Unexpected URL: ${url}`);
-			};
-			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			await registry.refresh();
-			const model = registry.find("locked-gateway", id);
-			if (!model) throw new Error(`expected ${id} through ${String(discovery.type)}`);
-			return model;
-		};
+		const discovered = discoveredGatewayModel;
 		const thinkingOffEffort = async (model: Model) => {
 			let payload: Record<string, unknown> | undefined;
 			const chatFetch: FetchImpl = async (_input, init) => {
@@ -4309,6 +4339,7 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 			const gemini = await discovered(discovery, "google-generative-ai", "gemini-2.5-pro", none, "gemini");
 			const vertex = await discovered(discovery, "google-vertex", "gemini-2.5-pro", none, "gemini");
+			const cli = await discovered(discovery, "google-gemini-cli", "gemini-2.5-pro", none, "gemini");
 			rows.push([
 				discovery.type,
 				unlocked.thinking?.requiresEffort,
@@ -4320,12 +4351,44 @@ describe("ModelRegistry runtime discovery", () => {
 				gemini.thinking?.mode,
 				vertex.thinking?.requiresEffort,
 				vertex.thinking?.mode,
+				cli.thinking?.requiresEffort,
+				cli.thinking?.mode,
 			]);
 		}
 		expect(rows).toEqual([
-			["proxy", false, "none", true, true, "low", true, "budget", true, "budget"],
-			["openai-models-list", false, "none", true, true, "low", true, "budget", true, "budget"],
+			["proxy", false, "none", true, true, "low", true, "budget", true, "budget", true, "budget"],
+			["openai-models-list", false, "none", true, true, "low", true, "budget", true, "budget", true, "budget"],
 		]);
+	});
+
+	test("a custom Bedrock Claude row with a listed ladder keeps Claude's thinking; a Bedrock GPT row keeps effort", async () => {
+		// Bedrock picks Claude's budget or adaptive thinking on the wire; the OpenAI-style
+		// `reasoning: {effort}` field is for the GPT models Bedrock serves.
+		const rows: unknown[] = [];
+		for (const discovery of [{ type: "proxy" }, { type: "openai-models-list" }]) {
+			for (const id of ["us.anthropic.claude-sonnet-4-5-20250929-v1:0", "us.openai.gpt-6-sol"]) {
+				const model = await discoveredGatewayModel(
+					discovery,
+					"bedrock-converse-stream",
+					id,
+					["low", "medium", "high"],
+					"bedrock",
+				);
+				const sent = await sentPayload(model, { reasoning: Effort.High });
+				rows.push([discovery.type, id, model.thinking?.mode, sent.additionalModelRequestFields]);
+			}
+		}
+		expect(rows).toEqual(
+			["proxy", "openai-models-list"].flatMap(discovery => [
+				[
+					discovery,
+					"us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+					"budget",
+					{ thinking: { type: "enabled", budget_tokens: 16_384, display: "summarized" } },
+				],
+				[discovery, "us.openai.gpt-6-sol", "effort", { reasoning: { effort: "high" } }],
+			]),
+		);
 	});
 
 	test("proxy discovery pins an advertised ladder's default so catalog policy cannot inject a tier it omits", async () => {
