@@ -1342,16 +1342,25 @@ describe("ModelRegistry runtime discovery", () => {
 				});
 
 				test("a listed `none` unlocks a model wherever the catalog keeps its lock", async () => {
-					// `google/gemini-2.5-pro` is locked by a catalog rule, `openai/gpt-5` on its row.
+					// `openai/gpt-5` is locked on its row, `google/gemini-2.5-pro` by a catalog rule (built
+					// without its row's lock it is still locked), and `acme/zeta-thinking`, absent from the
+					// catalog, by its identity.
 					const ruleLocked = getBundledModel("openrouter", "google/gemini-2.5-pro" as never);
-					expect(ruleLocked?.thinking?.requiresEffort).toBe(true);
+					const { requiresEffort: _lock, ...withoutRowLock } = ruleLocked?.thinking ?? { mode: "effort" as const };
+					expect(
+						buildModel({ ...ruleLocked, thinking: withoutRowLock } as ModelSpec<Api>).thinking?.requiresEffort,
+					).toBe(true);
+					expect(getBundledModel("openrouter", "acme/zeta-thinking" as never)).toBeUndefined();
+					const levels = { supported_reasoning_levels: ["low", "high"] };
 					const none = { supported_reasoning_levels: ["none", "low", "high"] };
 					expect([
 						await lockAt(none),
 						await lockAt(none, "google/gemini-2.5-pro"),
+						await lockAt(levels, "acme/zeta-thinking"),
+						await lockAt(none, "acme/zeta-thinking"),
 						// An explicit lock outranks the listed `none`.
 						await lockAt({ ...none, reasoning_required: true }),
-					]).toEqual([false, false, true]);
+					]).toEqual([false, false, true, false, true]);
 				});
 
 				test("reads the `reasoning` object whole and keeps the catalog's default when it names none", async () => {

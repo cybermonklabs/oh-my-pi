@@ -454,8 +454,8 @@ this list:
   | Effort levels  | the row's effort ladder, unless the model does not reason (below)                                                                                                                        |
 
   The wire protocol stays the provider's own. A model the provider serves over the Anthropic
-  Messages or Gemini API keeps the catalog's thinking mode and takes only the endpoint's effort
-  levels.
+  Messages or Gemini API keeps the catalog's thinking mode and ignores a listed `none`; it takes
+  the rest of the endpoint's ladder.
 
   The effort ladder is `supported_reasoning_levels` (strings or `{ effort }` records) with
   `default_reasoning_level`, else the `reasoning` object's `supported_efforts` with `default_effort`
