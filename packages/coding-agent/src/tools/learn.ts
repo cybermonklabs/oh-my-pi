@@ -106,7 +106,8 @@ export class LearnTool implements AgentTool<LearnSchema> {
 							tool: "learn",
 						},
 						scope: "bank",
-						extract: true,
+						// The stored lesson is the record; see the retain tool on extraction.
+						extract: false,
 						extractEntities: true,
 						veracity: "tool",
 						memoryType: "fact",

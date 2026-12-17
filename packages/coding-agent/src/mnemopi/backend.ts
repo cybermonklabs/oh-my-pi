@@ -328,7 +328,8 @@ export const mnemopiBackend: MemoryBackend = {
 					operation: "memory.save",
 				},
 				scope: "bank",
-				extract: true,
+				// The stored text is the record; see the retain tool on extraction.
+				extract: false,
 				extractEntities: true,
 				veracity: "stated",
 				memoryType: "fact",

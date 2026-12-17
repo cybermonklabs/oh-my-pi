@@ -134,6 +134,22 @@ describe("beam consolidation free functions", () => {
 		expect(edgeCount).toBeGreaterThan(0);
 	});
 
+	it("sleep keeps a record of someone's always/never words out of the facts as an `Instruction:`", () => {
+		const beam = trackedState();
+		insertWorking(
+			beam.db,
+			"wm-record",
+			"s1",
+			"Sami wrote on 2026-10-27: 'I never made a rule against contacting colleagues, stop manufacturing rules I didn't set.' You always get his answer from the link.",
+			"coding-agent-retain",
+		);
+
+		expect(sleep(beam, false).status).toBe("consolidated");
+		const objects = (beam.db.query("SELECT object FROM facts").all() as { object: string }[]).map(row => row.object);
+		expect(objects.filter(object => object.startsWith("Instruction:"))).toEqual([]);
+		expect(beam.db.query("SELECT COUNT(*) AS count FROM memoria_instructions").get()).toEqual({ count: 0 });
+	});
+
 	it("sleep dry-run is side-effect-free and real sleep marks originals, writes summary and log", () => {
 		const beam = trackedState();
 		insertWorking(beam.db, "wm1", "s1", "task alpha", "conversation");

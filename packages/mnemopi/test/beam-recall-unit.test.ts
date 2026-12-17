@@ -727,4 +727,17 @@ describe("fact recall respects source lifecycle", () => {
 		expect(after).not.toContain("fact-live");
 		expect(after).toContain("fact-orphan");
 	});
+
+	it("hides a fact extracted from an episodic summary once that summary is superseded", () => {
+		const beam = makeBeam();
+		insertEpisodic(beam, "ep-summary", "release process uses canary");
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			["fact-from-summary", beam.sessionId, "release process", "uses", "canary", "2026-05-30T00:00:00.000Z", 0.8, "ep-summary"],
+		);
+
+		expect(factRecall(beam, "release process uses", 10).map(row => row.fact_id)).toContain("fact-from-summary");
+		expect(invalidate(beam, "ep-summary", "wm-rewritten")).toBe(true);
+		expect(factRecall(beam, "release process uses", 10).map(row => row.fact_id)).not.toContain("fact-from-summary");
+	});
 });

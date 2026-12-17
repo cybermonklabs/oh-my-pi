@@ -93,7 +93,10 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 									tool: "retain",
 								},
 								scope: "bank",
-								extract: true,
+								// The stored text is the record. LLM-extracted facts are recalled
+								// alone, without who said what or when, and turned records of what
+								// someone said into orders ("Instruction: …", "Sami's rule: …").
+								extract: false,
 								extractEntities: true,
 								veracity: "tool",
 								memoryType: "fact",

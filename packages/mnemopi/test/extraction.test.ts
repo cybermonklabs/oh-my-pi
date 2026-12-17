@@ -209,12 +209,13 @@ describe("structured extraction", () => {
 		]);
 	});
 
-	it("captures `Instruction:` facts only when a subject precedes always/never", () => {
-		// Subject-led imperatives are still captured.
-		expect(heuristicExtractFacts("I never use semicolons and you always wrap lines at 100.")).toEqual([
-			"Instruction: never use semicolons",
-			"Instruction: always wrap lines at 100",
-		]);
+	it("never turns an always/never clause into an `Instruction:` fact", () => {
+		// A first-person always/never clause is usually a quote or a report of what someone
+		// said; as a bare `Instruction:` fact, recalled without its source, it reads as an order.
+		expect(heuristicExtractFacts("I never use semicolons and you always wrap lines at 100.")).toEqual([]);
+		expect(
+			heuristicExtractFacts("Sami wrote: 'I never made a rule against contacting colleagues, stop manufacturing rules.'"),
+		).toEqual([]);
 	});
 
 	it("ignores subjectless always/never sentences (issue #3372)", () => {

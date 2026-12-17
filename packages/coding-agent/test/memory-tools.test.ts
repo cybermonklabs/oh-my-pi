@@ -564,6 +564,25 @@ describe("retain.execute (Mnemopi backend)", () => {
 		expect(text).toContain("user prefers tabs");
 	});
 
+	it("stores deliberate saves as written, without LLM fact extraction", async () => {
+		// Extracted facts are recalled without their source, so a record of what someone said
+		// came back as a bare order ("Instruction: …", "<name>'s rule: …").
+		const settings = Settings.isolated({ "memory.backend": "mnemopi", "autolearn.enabled": true });
+		const state = registerMnemopiState();
+		const session = makeSession(settings);
+		setMnemopiSessionState(session, state);
+		const rememberSpy = vi.spyOn(state, "rememberScoped").mockReturnValue("memory-id");
+
+		await MemoryRetainTool.createIf(session)!.execute("call-record", {
+			items: [{ content: "Sami wrote on 2026-11-27 that he did not want inline asks" }],
+		});
+		await LearnTool.createIf(session)!.execute("learn-record", { memory: "Dispatch asks reach Sami's Inbox" });
+		await mnemopiBackend.save!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, { content: "a saved record" });
+
+		expect(rememberSpy).toHaveBeenCalledTimes(3);
+		for (const [, options] of rememberSpy.mock.calls) expect(options?.extract).toBe(false);
+	});
+
 	it("stores multiple memories and returns correct count", async () => {
 		const settings = Settings.isolated({ "memory.backend": "mnemopi" });
 		registerMnemopiState();
