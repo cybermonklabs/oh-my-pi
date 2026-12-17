@@ -1639,11 +1639,14 @@ pub fn keys_unread(tty: &fs::File, shell: Option<i32>) -> io::Result<Option<usiz
 	keys_unread_around(tty, shell, || {}, fionread)
 }
 
-/// The process group of a shell, stopped (`SIGSTOP`) until this is dropped,
-/// which continues it (`SIGCONT`): while it holds, no process of the group
-/// runs, so none changes the terminal ([`keys_unread`]).
+/// The process group of a shell, or one process, stopped (`SIGSTOP`) until
+/// this is dropped, which continues it (`SIGCONT`): while it holds, no
+/// process of the group runs, so none changes the terminal
+/// ([`keys_unread`]), or the process does nothing (`process_signals`'
+/// substitution row, [`Self::stop_one`]).
 pub struct HeldStill {
-	group: i32,
+	/// `kill`'s target: a group as its negated id.
+	target: i32,
 }
 
 impl HeldStill {
@@ -1687,7 +1690,7 @@ impl HeldStill {
 		if unsafe { libc::kill(-group, libc::SIGSTOP) } == -1 {
 			return Err(io::Error::last_os_error());
 		}
-		let held = Self { group };
+		let held = Self { target: -group };
 		let deadline = Instant::now() + TIMEOUT;
 		loop {
 			let running: Vec<i32> = members().into_iter().filter(|&p| !stopped(p)).collect();
@@ -1702,12 +1705,35 @@ impl HeldStill {
 			thread::sleep(Duration::from_millis(1));
 		}
 	}
+
+	/// Stop process `pid` alone and wait until it is stopped, out of any
+	/// system call, for at most [`TIMEOUT`].
+	///
+	/// # Errors
+	///
+	/// When `pid` is gone, or not stopped within [`TIMEOUT`]; it is
+	/// continued then.
+	pub fn stop_one(pid: i32) -> io::Result<Self> {
+		// SAFETY: kill takes integer ids.
+		if unsafe { libc::kill(pid, libc::SIGSTOP) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		let held = Self { target: pid };
+		let deadline = Instant::now() + TIMEOUT;
+		while !stopped(pid) {
+			if Instant::now() >= deadline {
+				return Err(io::Error::other(format!("{pid} not stopped after {TIMEOUT:?}")));
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		Ok(held)
+	}
 }
 
 impl Drop for HeldStill {
 	fn drop(&mut self) {
-		// SAFETY: kill takes integer ids; a gone group is ESRCH.
-		unsafe { libc::kill(-self.group, libc::SIGCONT) };
+		// SAFETY: kill takes integer ids; a gone target is ESRCH.
+		unsafe { libc::kill(self.target, libc::SIGCONT) };
 	}
 }
 

@@ -2947,11 +2947,13 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 		// dropped), XNU the newest (`pinsertchild` puts a new child at the
 		// head of `p_children`, `wait4` walks it from there), so on macOS the
 		// substitution's child goes alone and `wait` later takes the jobs,
-		// each with its run. bash 5.3.20 printed `chld chld chld end` in 40
-		// of 40 runs on macOS (platform checks run 49983090322).
+		// each with its run. The child (`{S}`) is gated, and the shell held
+		// still until it has exited ([`trap_running_run`]): with `x=$(:)`,
+		// bash 5.3.20 on macOS printed `chld chld chld end` in 242 of 250
+		// runs and `chld chld end` in 8 (platform checks run 50030166477).
 		(
 			"bash",
-			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$(:)"))),
+			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$({{S}})"))),
 			if cfg!(target_os = "macos") {
 				three.clone()
 			} else {
@@ -3119,6 +3121,8 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 /// `SS_CANTRCVMORE`), so a second reader of a shared one never ends (the
 /// macOS hang of runs 49939506067 and 49942187812). `{D}` is the trap's own
 /// program, so it has no single quotes: the trap's text is in single quotes.
+/// `{S}` is the body of a `$( )` of the trap's: the shell's own fork writes
+/// its `$BASHPID` and reads its FIFO.
 ///
 /// The steps, each a fact the test waits for rather than a time: every
 /// child but `D` holds its FIFO, and a shell that waits for its jobs blocks
@@ -3133,9 +3137,12 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 /// makes `$F.end`, gives `$F.go` its lines and reads the output to its end.
 /// With a `D`, once `D` holds its FIFO and all are blocked again (the shell
 /// in its wait for `D`, having reaped every child that had ended), `D`'s
-/// FIFO goes too. With an `L`, a job that ends later: once `D` has exited
-/// and all are blocked, `L`'s FIFO goes, and once `L` has exited and all
-/// are blocked again, the FIFO `$F.late` gets a line. Bounded: a failed
+/// FIFO goes too. With an `S`, once it holds its FIFO and all are blocked,
+/// the shell is stopped (`SIGSTOP`), `S`'s FIFO goes, and once `S` has
+/// exited the shell goes on (`SIGCONT`). With an `L`, a job that ends later:
+/// once `D` has exited and all are blocked, `L`'s FIFO goes, and once `L`
+/// has exited and all are blocked again, the FIFO `$F.late` gets a line.
+/// Bounded: a failed
 /// step, or a shell still running after [`EVENT_LIMIT`], kills the whole
 /// group, and the output is waited for at most [`EVENT_LIMIT`] more, as a
 /// child outside the group could hold it.
@@ -3173,24 +3180,28 @@ fn trap_running_run(
 	let waits = script.contains("& wait;");
 	let mut script = script.to_owned();
 	let mut gates = Vec::new();
-	for c in ['A', 'B', 'C', 'D', 'L', 'P'] {
+	for c in ['A', 'B', 'C', 'D', 'L', 'P', 'S'] {
 		let mark = format!("{{{c}}}");
 		if script.contains(&mark) {
 			let x = c.to_ascii_lowercase();
-			let child = if c == 'D' {
-				format!(r#"/bin/sh -c "exec 3<\"\$F.g{x}\"; echo \$\$ >\"\$F.{x}\"; read y <&3""#)
-			} else {
-				format!("/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3'")
+			let child = match c {
+				'D' => {
+					format!(r#"/bin/sh -c "exec 3<\"\$F.g{x}\"; echo \$\$ >\"\$F.{x}\"; read y <&3""#)
+				},
+				// The body of a `$( )`, run by the shell's own fork.
+				'S' => format!(r#"echo $BASHPID >"$F.{x}"; read -r y <"$F.g{x}""#),
+				_ => format!("/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3'"),
 			};
 			script = script.replace(&mark, &child);
 			gates.push((x, fifo(&format!(".g{x}"))));
 		}
 	}
-	// The children there before the trap runs; `D` is the trap's own.
+	// The children there before the trap runs; `D` and `S` are the trap's
+	// own.
 	let names: Vec<char> = gates
 		.iter()
 		.map(|(x, _)| *x)
-		.filter(|x| *x != 'd')
+		.filter(|x| !matches!(x, 'd' | 's'))
 		.collect();
 	// Those that end while the trap waits for `$F.go`.
 	let early: Vec<char> = names
@@ -3199,6 +3210,7 @@ fn trap_running_run(
 		.filter(|x| !matches!(x, 'a' | 'l'))
 		.collect();
 	let own = gates.iter().any(|(x, _)| *x == 'd');
+	let subst = gates.iter().any(|(x, _)| *x == 's');
 	let mut late = gates.iter().any(|(x, _)| *x == 'l').then(|| fifo(".late"));
 	let mut go = fifo(".go");
 	let (out, filled) = io::pipe().expect("a pipe for the output");
@@ -3223,21 +3235,31 @@ fn trap_running_run(
 	let err = child.stderr.take().expect("the shell's error pipe");
 	let marked = |ext: &str| fs::metadata(at(ext)).is_ok_and(|m| m.len() > 0);
 	// The exit watches of the children, each made while the child holds its
-	// FIFO ([`pty_support::ExitWatch`]).
-	let watches = std::cell::RefCell::new(Vec::<(char, pty_support::ExitWatch)>::new());
+	// FIFO ([`pty_support::ExitWatch`]); none for a pid that names no
+	// process (obash's subshell is a vproc, whose `$BASHPID` is no OS pid).
+	let watches = std::cell::RefCell::new(Vec::<(char, Option<pty_support::ExitWatch>)>::new());
 	let watch = |x: char| -> Result<(), String> {
 		let pid = fs::read_to_string(at(&format!(".{x}")))
 			.ok()
 			.and_then(|s| s.trim().parse::<libc::pid_t>().ok())
 			.ok_or_else(|| format!("no pid of {x}"))?;
-		let w = pty_support::ExitWatch::new(pid).map_err(|e| format!("watch {x} ({pid}): {e}"))?;
+		// SAFETY: kill with signal 0 only checks that the process is there.
+		let w = if unsafe { libc::kill(pid, 0) } == 0 {
+			Some(pty_support::ExitWatch::new(pid).map_err(|e| format!("watch {x} ({pid}): {e}"))?)
+		} else {
+			None
+		};
 		watches.borrow_mut().push((x, w));
 		Ok(())
 	};
 	// Each of the children `xs` has exited.
 	let exited = |xs: &[char]| {
-		xs.iter()
-			.all(|x| watches.borrow().iter().any(|(y, w)| y == x && w.exited()))
+		xs.iter().all(|x| {
+			watches
+				.borrow()
+				.iter()
+				.any(|(y, w)| y == x && w.as_ref().is_none_or(pty_support::ExitWatch::exited))
+		})
 	};
 	let deadline = Instant::now() + EVENT_LIMIT;
 	// Wait for `done`; an error once the shell ended or at the deadline.
@@ -3277,7 +3299,7 @@ fn trap_running_run(
 		gates.retain(|(x, _)| *x != 'a');
 		until(&mut child, "trap run", &|| marked(".t"))?;
 		quiet_below(pid);
-		gates.retain(|(x, _)| matches!(x, 'd' | 'l'));
+		gates.retain(|(x, _)| matches!(x, 'd' | 'l' | 's'));
 		until(&mut child, "exits of the other children", &|| exited(&early))?;
 		quiet_below(pid);
 		fs::write(at(".end"), "").expect("make $F.end");
@@ -3305,6 +3327,30 @@ fn trap_running_run(
 			watch('d')?;
 			quiet_below(pid);
 			gates.retain(|(x, _)| *x != 'd');
+			Ok(())
+		});
+		if stepped.is_err() {
+			kill_group();
+		}
+	}
+	// The shell is held still (`SIGSTOP`) from before the substitution's
+	// child ends to after it has exited: XNU closes a process's descriptors
+	// before it makes it a zombie (`proc_exit`: `fdt_invalidate`, then
+	// `p_stat = SZOMB`), so a bash that ran on could read the end of the
+	// output and wait in between, while the child was not yet a zombie
+	// (`chld chld end` in 8 of 250 runs on macOS, platform checks run
+	// 50030166477). Held still, it reads the end and waits once the child is
+	// one, on either system.
+	if subst && stepped.is_ok() {
+		stepped = caught(&mut || {
+			until(&mut child, "the substitution's child holding its FIFO", &|| marked(".s"))?;
+			watch('s')?;
+			quiet_below(pid);
+			let still =
+				pty_support::HeldStill::stop_one(pid).map_err(|e| format!("hold the shell: {e}"))?;
+			gates.retain(|(x, _)| *x != 's');
+			until(&mut child, "the substitution's child's exit", &|| exited(&['s']))?;
+			drop(still);
 			Ok(())
 		});
 		if stepped.is_err() {
