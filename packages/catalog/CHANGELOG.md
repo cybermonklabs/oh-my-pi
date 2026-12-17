@@ -27,6 +27,7 @@
 - GPT-6.2 and later models with revisions below 10 now resolve as prefix-bound on every host for `openai-responses`, `openai-codex-responses`, and `azure-openai-responses`. Other APIs, such as Bedrock Converse, keep their existing prefix-binding value.
 - The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name; their cache namespaces follow the configured endpoint
 - `keepsThinkingWireMode` covers `bedrock-converse-stream`, so a discovered Bedrock Claude row with an advertised ladder keeps Claude's budget or adaptive thinking instead of taking `effort` mode, which Bedrock sends as the GPT models' `reasoning.effort`
+- The Gemini 2.5 thinking budgets and the Gemini 3.7+ Flash and Gemini 4 Argon ladder without `minimal` apply to every provider on the `google-generative-ai` and `google-vertex` APIs, not only to the built-in `google`, `google-vertex` and `opencode-zen`; no bundled row changes
 
 ## [18.18.6] - 2026-11-09
 
