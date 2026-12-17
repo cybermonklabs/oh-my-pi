@@ -6,14 +6,15 @@ import { once } from "@oh-my-pi/pi-utils";
  * `value` with its `baseUrl` trimmed, and without the field when nothing is left. Space around a
  * URL means nothing; a trailing one reached every request as `%20` before the appended path. A
  * blank value means unset at every level: a model takes its provider's base URL, and a provider
- * that must name one fails that requirement as if the field were omitted. models.yml applies this
- * while it parses; a runtime registration applies it to its config, its models and the rows its
- * `fetchDynamicModels` returns.
+ * that must name one fails that requirement as if the field were omitted. A value that is not a
+ * string (`null` from a JavaScript extension or JSON) is unset too. models.yml applies this while it
+ * parses; a runtime registration applies it to its config, its models and its extension's rows.
  */
 export function withTrimmedBaseUrl<T extends { baseUrl?: string }>(value: T): T {
-	if (value.baseUrl === undefined) return value;
-	const baseUrl = value.baseUrl.trim();
-	if (baseUrl) return baseUrl === value.baseUrl ? value : { ...value, baseUrl };
+	const raw: unknown = value.baseUrl;
+	if (raw === undefined) return value;
+	const baseUrl = typeof raw === "string" ? raw.trim() : "";
+	if (baseUrl) return baseUrl === raw ? value : { ...value, baseUrl };
 	const { baseUrl: _blank, ...rest } = value;
 	return rest as T;
 }

@@ -229,6 +229,40 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("a fetched row with a null baseUrl takes the registration's, and its siblings stay", async () => {
+		const providerRoot = "https://proxy.example.invalid/v1";
+		registry.registerProvider(
+			"blank-url-runtime",
+			{
+				baseUrl: providerRoot,
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				fetchDynamicModels: async () => [
+					{ ...baseModel, id: "null-url-model", baseUrl: null as unknown as string },
+					{ ...baseModel, id: "good-model" },
+				],
+			},
+			"ext://runtime",
+		);
+		await registry.refreshRuntimeProviders("online");
+		expect([
+			registry.find("blank-url-runtime", "null-url-model")?.baseUrl,
+			registry.find("blank-url-runtime", "good-model")?.baseUrl,
+		]).toEqual([providerRoot, providerRoot]);
+	});
+
+	test("a null registered baseUrl with models fails as an omitted one does", () => {
+		const config: ProviderConfigInput = {
+			api: "openai-completions",
+			apiKey: "RUNTIME_KEY",
+			baseUrl: null as unknown as string,
+			models: [baseModel],
+		};
+		expect(() => registry.registerProvider("blank-url-runtime", config)).toThrow(
+			'Provider blank-url-runtime: "baseUrl" is required when defining custom models.',
+		);
+	});
+
 	test("extension runner models keep their kind across refresh", async () => {
 		registry.registerProvider(
 			"my-gateway",
