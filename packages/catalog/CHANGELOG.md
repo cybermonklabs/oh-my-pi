@@ -12,6 +12,10 @@
 - At a redirected endpoint (`ModelManagerConfig.redirected`) the OpenRouter, Kilo, ZenMux, Vercel AI Gateway, Cloudflare AI Gateway, Xiaomi, vLLM, Ollama, Ollama Cloud, Fireworks, NanoGPT and Wafer Serverless managers record what each listed row states and declare `DESCRIBED_ENDPOINT_ROWS`, so a field the endpoint omits keeps the catalog's value; a Xiaomi Token Plan provider there lists that endpoint instead of its Token Plan clusters
 - At a redirected endpoint the xai-oauth manager adds no curated model the endpoint did not list, and a listed row that states it reasons keeps reasoning over the curated flag
 
+### Fixed
+
+- The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed

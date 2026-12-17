@@ -7,6 +7,10 @@
 - A built-in provider whose `baseUrl` points at a gateway, proxy or mirror now offers the models that endpoint's model list names and omp can run, of every kind, instead of the vendor's whole catalog; the endpoint's context window, output cap, input types and reasoning levels win where it gives them and the catalog's stay where it does not; it keeps the last list through a failed refresh, refreshes it every 30 minutes in a running session, and unlisted catalog models still resolve by exact selector. The vendor's own endpoint is unchanged, and docs/models.md lists the providers this does not apply to ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
 - A models.yml entry that sets a vendor protocol (`anthropic-messages`, `openai-responses`, `openai-completions` or `google-generative-ai`) and a `baseUrl`, but no `models` or `discovery`, now lists the models that endpoint's own model list API names and omp can run, as the built-in provider of that protocol does, and refreshes that list every 30 minutes in a running session ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
 
+### Fixed
+
+- CoreWeave and GMI Cloud now offer only the models their endpoint lists, at their own endpoint or another one, instead of also keeping catalog models it did not list
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

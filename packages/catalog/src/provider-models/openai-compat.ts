@@ -1304,6 +1304,9 @@ export function gmiCloudModelManagerOptions(
 		config,
 		requireApiKey: true,
 		mapModel: mapGmiCloudModel,
+		// Must live on the manager options, not only the KDL descriptor:
+		// `createModelManager()` prunes the bundled slice from this flag.
+		dynamicModelsAuthoritative: true,
 	});
 }
 
@@ -5047,9 +5050,17 @@ export interface CoreWeaveModelManagerConfig {
 export function coreWeaveModelManagerOptions(
 	config?: CoreWeaveModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
-	return createSimpleOpenAICompletionsOptions("coreweave", "https://api.inference.wandb.ai/v1", {
-		...config,
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "coreweave",
+		defaultBaseUrl: "https://api.inference.wandb.ai/v1",
+		config,
 		headers: () => coreWeaveProjectHeaders(Bun.env),
+		requireApiKey: true,
+		mapModel: mapWithBundledReference,
+		// Must live on the manager options, not only the KDL descriptor:
+		// `createModelManager()` prunes the bundled slice from this flag.
+		dynamicModelsAuthoritative: true,
 	});
 }
 

@@ -1028,6 +1028,27 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(stored?.models.map(model => model.id)).toContain("jev-gateway-4172");
 		});
 
+		// Their catalog entries make discovery authoritative (`dynamic-models-authoritative`), which keeps
+		// them out of the redirected roster pass; their own managers must prune to what is listed.
+		for (const { providerId, vendor, listed } of [
+			{
+				providerId: "coreweave",
+				vendor: "https://api.inference.wandb.ai/v1",
+				listed: getBundledModelSlice("coreweave")[0]!.id,
+			},
+			{ providerId: "gmi-cloud", vendor: "https://api.gmi-serving.com/v1", listed: "zai-org/GLM-5.2" },
+		]) {
+			test(`${providerId}, whose catalog entry makes discovery authoritative, offers only what its endpoint lists`, async () => {
+				expect(getBundledModelSlice(providerId).some(model => model.id !== listed)).toBe(true);
+				for (const baseUrl of [GATEWAY, vendor]) {
+					writeRawModelsJson({ [providerId]: { baseUrl, ...credentials } });
+					const registry = newRegistry(listing({ [baseUrl]: [listed] }));
+					await registry.refreshProvider(providerId, "online");
+					expect([baseUrl, offered(registry, providerId)]).toEqual([baseUrl, [listed]]);
+				}
+			});
+		}
+
 		test("a redirected Google provider lists its endpoint's native Gemini models", async () => {
 			const gemini = (...ids: string[]) => ({
 				models: ids.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] })),
