@@ -161,6 +161,12 @@ interface CliOptions {
 	edits: GivenEdit[];
 	renames: GivenRename[];
 	verifyCompose?: string;
+	/** `--plain`: the step `--verify-compose` reruns is the plain run. */
+	plain: boolean;
+	/** `--layout-only` (with `--plain`): the layout commit, which may leave a file it cannot shrink over the ceiling. */
+	layoutOnly: boolean;
+	/** `--commit`: the commit `--verify-compose` checks; default HEAD. */
+	commit?: string;
 	/** The collapse ceiling (`--max-bytes`): the fixer's, and the one `--verify-compose` reruns the step with. */
 	maxBytes?: number;
 }
@@ -322,6 +328,12 @@ function appendSubsectionLines(target: Subsection, sourceLines: readonly string[
 	target.lines = syntheticLines([...existing, ...separator, ...trimmedSource]);
 }
 
+/**
+ * The bullets of a block of lines, each with the lines under it: the lines below it up to the next bullet, but not a
+ * standalone paragraph. A non-blank line at column 0 after a blank line starts a paragraph of its own (a note, a
+ * comment), which is no bullet's text; an indented line, or one directly below the bullet's last line, continues it.
+ * An item ends at its last non-blank line.
+ */
 export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 	const items: ParsedItem[] = [];
 	let index = 0;
@@ -334,24 +346,51 @@ export function parseItems(lines: readonly NumberedLine[]): ParsedItem[] {
 		}
 
 		const start = index;
+		let end = index + 1;
 		index++;
-		while (index < lines.length && !isListItemLine(lines[index]?.text ?? "")) {
+		while (index < lines.length) {
+			const text = lines[index]?.text ?? "";
+			if (isListItemLine(text)) break;
+			if (text.trim() !== "") {
+				if (!/^\s/.test(text) && lines[index - 1]?.text.trim() === "") break;
+				end = index + 1;
+			}
 			index++;
 		}
 
-		const itemLines = lines.slice(start, index);
+		const itemLines = lines.slice(start, end);
 		const firstLine = itemLines[0];
 		const lastLine = itemLines[itemLines.length - 1];
 		if (firstLine && lastLine) {
 			items.push({
 				startLine: firstLine.lineNumber,
 				endLine: lastLine.lineNumber,
-				lines: trimBlankLines(numberedText(itemLines)),
+				lines: numberedText(itemLines),
 			});
 		}
 	}
 
 	return items;
+}
+
+/**
+ * `lines` without the lines numbered in `removed`, and without a blank line a removal left beside another, so that a
+ * paragraph between two bullets keeps one blank line on each side when either bullet goes.
+ */
+function withoutLines(lines: readonly NumberedLine[], removed: ReadonlySet<number>): NumberedLine[] {
+	const kept: NumberedLine[] = [];
+	let removedSinceText = false;
+	for (const line of lines) {
+		if (removed.has(line.lineNumber)) {
+			removedSinceText = true;
+			continue;
+		}
+		const blank = line.text.trim() === "";
+		if (blank && removedSinceText && (kept.at(-1)?.text.trim() ?? "") === "") continue;
+		kept.push(line);
+		if (!blank) removedSinceText = false;
+	}
+	return kept;
 }
 
 export function lineRangeSet(items: readonly ParsedItem[]): Set<number> {
@@ -432,10 +471,8 @@ function describeKey(key: string): string {
  */
 function moveSectionItems(from: ReleaseSection, to: ReleaseSection, moved: readonly SectionItem[]): void {
 	const lines = lineRangeSet(moved.map(entry => entry.item));
-	from.leadingLines = from.leadingLines.filter(line => !lines.has(line.lineNumber));
-	for (const subsection of from.subsections) {
-		subsection.lines = subsection.lines.filter(line => !lines.has(line.lineNumber));
-	}
+	from.leadingLines = withoutLines(from.leadingLines, lines);
+	for (const subsection of from.subsections) subsection.lines = withoutLines(subsection.lines, lines);
 	for (const { category, item } of moved) {
 		if (category !== "") {
 			appendSubsectionLines(getOrCreateSubsection(to, category), item.lines);
@@ -495,8 +532,7 @@ function dropUnreleasedDuplicatesOfReleased(
 	for (const subsection of unreleased.subsections) {
 		const duplicates = parseItems(subsection.lines).filter(item => releasedKeys.has(itemTextKey(item.lines)));
 		if (duplicates.length === 0) continue;
-		const linesToRemove = lineRangeSet(duplicates);
-		subsection.lines = subsection.lines.filter(line => !linesToRemove.has(line.lineNumber));
+		subsection.lines = withoutLines(subsection.lines, lineRangeSet(duplicates));
 		dropped += duplicates.length;
 	}
 	return dropped;
@@ -824,8 +860,7 @@ export function fixChangelogContent(
 			);
 			if (items.length === 0) continue;
 
-			const linesToRemove = lineRangeSet(items);
-			subsection.lines = subsection.lines.filter(line => !linesToRemove.has(line.lineNumber));
+			subsection.lines = withoutLines(subsection.lines, lineRangeSet(items));
 
 			unreleased ??= getOrCreateUnreleasedSection(document);
 			const targetSubsection = getOrCreateSubsection(unreleased, subsection.title);
@@ -1177,9 +1212,33 @@ const GIT_OPTIONS = [
 	"--literal-pathspecs",
 ];
 
-async function git(args: readonly string[], cwd: string): Promise<string> {
-	const result = await $`git ${GIT_OPTIONS} ${args}`.cwd(cwd).quiet();
+/** An environment for a git call: the variables it sees, all of them. */
+type GitEnv = Record<string, string | undefined>;
+
+/**
+ * The environment of each git call in a rerun's worktree ({@link reproductionProblems}), by the worktree's path: the
+ * caller's without the variables that point git at a repository, an index or an object store, so that the rerun
+ * reads and writes its own worktree only.
+ */
+const rerunGitEnvs = new Map<string, GitEnv>();
+
+/** The environment of a git call in `cwd`: inside a rerun's worktree its own ({@link rerunGitEnvs}), else the caller's. */
+function gitEnv(cwd: string): GitEnv {
+	for (const [worktree, env] of rerunGitEnvs) {
+		if (cwd === worktree || cwd.startsWith(`${worktree}${path.sep}`)) return env;
+	}
+	return process.env;
+}
+
+async function git(args: readonly string[], cwd: string, env: GitEnv = gitEnv(cwd)): Promise<string> {
+	const result = await $`git ${GIT_OPTIONS} ${args}`.cwd(cwd).env(env).quiet();
 	return result.text();
+}
+
+/** {@link git}'s output as bytes: a blob as it is, for a comparison byte for byte. */
+async function gitBytes(args: readonly string[], cwd: string): Promise<Buffer> {
+	const result = await $`git ${GIT_OPTIONS} ${args}`.cwd(cwd).env(gitEnv(cwd)).quiet();
+	return Buffer.from(result.stdout);
 }
 
 export async function resolveRepoRoot(repoRoot: string | undefined): Promise<string> {
@@ -1240,8 +1299,8 @@ async function pinChangelogBaseline(repoRoot: string): Promise<string> {
 	return head;
 }
 
-async function gitMaybe(args: readonly string[], cwd: string): Promise<string | undefined> {
-	const result = await $`git ${GIT_OPTIONS} ${args}`.cwd(cwd).quiet().nothrow();
+async function gitMaybe(args: readonly string[], cwd: string, env: GitEnv = gitEnv(cwd)): Promise<string | undefined> {
+	const result = await $`git ${GIT_OPTIONS} ${args}`.cwd(cwd).env(env).quiet().nothrow();
 	if (result.exitCode !== 0) return undefined;
 	return result.text();
 }
@@ -1449,6 +1508,7 @@ async function releasedFileDiff(
 		const result =
 			await $`git -c core.fsmonitor=false diff --no-index --unified=0 --no-color --no-ext-diff -- ${releasedFile} ${path.join(repoRoot, treePath)}`
 				.cwd(repoRoot)
+				.env(gitEnv(repoRoot))
 				.quiet()
 				.nothrow();
 		// --no-index exits 1 when the two files differ.
@@ -1750,23 +1810,22 @@ function countsByText(counts: ReadonlyMap<string, number>): Map<string, Map<stri
 	return byText;
 }
 
-/** The lines of a bullet block above its first bullet; all of them when it has none. */
-function linesBeforeFirstBullet(lines: readonly NumberedLine[]): readonly NumberedLine[] {
-	const first = lines.findIndex(line => isListItemLine(line.text));
-	return first === -1 ? lines : lines.slice(0, first);
+/** The non-blank lines of a bullet block that belong to no bullet: a paragraph, a comment, a member's note. */
+function linesOfNoBullet(lines: readonly NumberedLine[]): NumberedLine[] {
+	const inBullets = lineRangeSet(parseItems(lines));
+	return lines.filter(line => line.text.trim() !== "" && !inBullets.has(line.lineNumber));
 }
 
 /**
- * The lines of the given section texts that belong to no bullet (the non-blank lines above each block's first
- * bullet: a paragraph, a comment, a member's note), counted by category and text ({@link categorizedKey}).
+ * The lines of the given section texts that belong to no bullet ({@link linesOfNoBullet}: above a block's first
+ * bullet, between bullets or after the last), counted by category and text ({@link categorizedKey}).
  */
 function nonBulletLineCounts(texts: readonly string[]): Map<string, number> {
 	const counts = new Map<string, number>();
 	for (const text of texts) {
 		for (const section of parseChangelog(text).sections) {
 			for (const [category, lines] of sectionBlocks(section)) {
-				for (const line of linesBeforeFirstBullet(lines)) {
-					if (line.text.trim() === "") continue;
+				for (const line of linesOfNoBullet(lines)) {
 					const key = categorizedKey({ category, text: line.text });
 					counts.set(key, (counts.get(key) ?? 0) + 1);
 				}
@@ -1778,16 +1837,15 @@ function nonBulletLineCounts(texts: readonly string[]): Map<string, number> {
 
 /**
  * What a section the step made holds beside its heading, `###` headings that each hold a bullet, and bullets (each
- * with the lines under it): one problem per other line, and one per `###` heading without a bullet.
+ * with the lines under it): one problem per other line ({@link linesOfNoBullet}), and one per `###` heading without a
+ * bullet.
  */
 function sectionShapeProblems(text: string): string[] {
 	const problems: string[] = [];
 	for (const section of parseChangelog(text).sections) {
 		for (const [category, lines] of sectionBlocks(section)) {
-			for (const line of linesBeforeFirstBullet(lines)) {
-				if (line.text.trim() !== "") {
-					problems.push(`holds ${JSON.stringify(line.text)}, which is not a bullet or a ### heading`);
-				}
+			for (const line of linesOfNoBullet(lines)) {
+				problems.push(`holds ${JSON.stringify(line.text)}, which is not a bullet or a ### heading`);
 			}
 			if (category !== "" && parseItems(lines).length === 0) problems.push(`### ${category} holds no bullet`);
 		}
@@ -1823,6 +1881,8 @@ export interface ComposeFileSummary {
 
 export interface ComposeVerification {
 	merge: string;
+	/** The commit checked: the compose as it ships. */
+	commit: string;
 	/** Every difference from what a compose's CHANGELOG step may do; empty when the tree passes. */
 	problems: string[];
 	files: ComposeFileSummary[];
@@ -1830,11 +1890,12 @@ export interface ComposeVerification {
 
 /**
  * The CHANGELOG step of a compose, which {@link verifyCompose} reruns on the merge: the plain run (a layout commit,
- * or a collapse alone), `--backfill-sami-sections` (then its commit and the plain run's collapse), or `--release`
- * (with its collapse). The arguments are the release owner's own.
+ * or a collapse alone; `layoutOnly`, the layout commit, may leave a file it cannot shrink over the ceiling),
+ * `--backfill-sami-sections` (then its commit and the plain run's collapse), or `--release` (with its collapse).
+ * The arguments are the release owner's own.
  */
 export type ComposeStep =
-	| { kind: "plain" }
+	| { kind: "plain"; layoutOnly: boolean }
 	| { kind: "backfill"; tagsRemote?: string }
 	| { kind: "release"; release: ReleaseOptions };
 
@@ -1852,13 +1913,18 @@ function stepLabel(step: ComposeStep): string {
 /** The repository a new archive footer must link for `--verify-compose`: the fork's compose publishes there. */
 const FORK_ARCHIVE_REPO = "cybermonklabs/oh-my-pi";
 
-/** The newest commit from `merge` (excluded) to HEAD whose tree is `tree`, else `merge` when its own tree is. */
-async function commitOfTree(repoRoot: string, merge: string, tree: string): Promise<string | undefined> {
+/** The newest commit from `merge` (excluded) to `commit` whose tree is `tree`, else `merge` when its own tree is. */
+async function commitOfTree(
+	repoRoot: string,
+	merge: string,
+	commit: string,
+	tree: string,
+): Promise<string | undefined> {
 	const commits = [
-		...(await git(["rev-list", `${merge}..HEAD`], repoRoot)).split("\n").filter(commit => commit !== ""),
+		...(await git(["rev-list", `${merge}..${commit}`], repoRoot)).split("\n").filter(line => line !== ""),
 		merge,
 	];
-	const trees = (await git(["rev-parse", ...commits.map(commit => `${commit}^{tree}`)], repoRoot)).trim().split("\n");
+	const trees = (await git(["rev-parse", ...commits.map(line => `${line}^{tree}`)], repoRoot)).trim().split("\n");
 	return commits.find((_, index) => trees[index] === tree);
 }
 
@@ -1876,26 +1942,77 @@ function firstDifference(expected: string, actual: string): string {
 	].join("\n");
 }
 
+/** The name of each rerun's worktree, before the pid of the process that made it: {@link pruneKilledReruns} reads it. */
+const RERUN_WORKTREE_PREFIX = "fix-changelogs-verify-";
+
+/** Whether process `pid` runs (here, or under another user: EPERM). */
+function processRuns(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Remove the rerun worktrees of `commonDir`'s repository that a verifier which no longer runs left (a SIGKILL skips
+ * {@link reproductionProblems}' cleanup): each registration named {@link RERUN_WORKTREE_PREFIX}`<pid>-` whose
+ * process is gone, with its directory when that is named so too. `git worktree prune` would also drop other
+ * worktrees whose directory is missing, so this removes only its own, as prune does: the registration directory.
+ */
+async function pruneKilledReruns(commonDir: string): Promise<void> {
+	const registrations = path.join(commonDir, "worktrees");
+	const names = await fs.readdir(registrations).catch(() => [] as string[]);
+	for (const name of names) {
+		const pid = Number(name.slice(RERUN_WORKTREE_PREFIX.length).match(/^(\d+)-/)?.[1]);
+		if (!name.startsWith(RERUN_WORKTREE_PREFIX) || !Number.isSafeInteger(pid) || pid <= 0 || processRuns(pid)) {
+			continue;
+		}
+		const registration = path.join(registrations, name);
+		const gitFile = (await fs.readFile(path.join(registration, "gitdir"), "utf8").catch(() => "")).trim();
+		const worktree = path.dirname(gitFile);
+		if (gitFile !== "" && path.basename(worktree).startsWith(`${RERUN_WORKTREE_PREFIX}${pid}-`)) {
+			await fs.rm(worktree, { recursive: true, force: true });
+		}
+		await fs.rm(registration, { recursive: true, force: true });
+	}
+}
+
 /**
  * Rerun `step` on `merge` with the fixer's own code, in a temporary worktree of `repoRoot` (`git worktree add` at the
- * merge with only its package changelogs checked out; removed after), and compare each package changelog of the
- * working tree with what the step writes there, byte for byte. The backfill's collapse runs at the commit of its
- * output, as the release owner makes it: the newest commit from the merge to HEAD whose tree is the merge's with the
- * backfill's changelogs, so that the collapse links that commit, as it did. One problem per changelog that differs,
- * with its first differing lines; or the step's refusal; or no commit of the backfill's output.
+ * merge with only its package changelogs checked out; removed after), and compare each package changelog of
+ * `commit` with what the step writes there, byte for byte. Every git call of the rerun sees the caller's environment
+ * without the variables that point git elsewhere (`git rev-parse --local-env-vars`: GIT_DIR, GIT_WORK_TREE,
+ * GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES and the rest), so it reads the repository
+ * and writes its own worktree and index only; `step`'s inputs come resolved ({@link resolvedStep}). The backfill's
+ * collapse runs at the commit of its output, as the release owner makes it: the newest commit from the merge to
+ * `commit` whose tree is the merge's with the backfill's changelogs, so that the collapse links that commit, as it
+ * did. One problem per changelog that differs, with its first differing lines; or the step's refusal; or no commit
+ * of the backfill's output.
  */
 async function reproductionProblems(
 	repoRoot: string,
 	merge: string,
+	commit: string,
 	step: ComposeStep,
 	treePaths: readonly string[],
 	options: { maxBytes?: number; archiveRepo?: string },
 ): Promise<string[]> {
 	const where = `${stepLabel(step)}, on the merge in a temporary worktree`;
-	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "fix-changelogs-verify-"));
-	const worktree = path.join(directory, "merge");
+	const commonDir = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoRoot)).trim();
+	const local = new Set((await git(["rev-parse", "--local-env-vars"], repoRoot)).split("\n").filter(Boolean));
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !local.has(name)));
+	const repository = ["--git-dir", commonDir];
+	await pruneKilledReruns(commonDir);
+	const worktree = await fs.mkdtemp(path.join(os.tmpdir(), `${RERUN_WORKTREE_PREFIX}${process.pid}-`));
+	rerunGitEnvs.set(worktree, env);
 	try {
-		await git(["worktree", "add", "--quiet", "--no-checkout", "--detach", worktree, merge], repoRoot);
+		await git(
+			[...repository, "worktree", "add", "--quiet", "--no-checkout", "--detach", worktree, merge],
+			commonDir,
+			env,
+		);
 		const mergePaths = await changelogPathsAt(repoRoot, merge);
 		await git(["read-tree", merge], worktree);
 		if (mergePaths.length > 0) await git(["checkout-index", "--force", "--", ...mergePaths], worktree);
@@ -1904,10 +2021,10 @@ async function reproductionProblems(
 				await runSamiSectionBackfill({ repoRoot: worktree, tagsRemote: step.tagsRemote });
 				if (mergePaths.length > 0) await git(["update-index", "--", ...mergePaths], worktree);
 				const tree = (await git(["write-tree"], worktree)).trim();
-				const committed = await commitOfTree(repoRoot, merge, tree);
+				const committed = await commitOfTree(repoRoot, merge, commit, tree);
 				if (committed === undefined) {
 					return [
-						`the backfill's output on the merge (tree ${tree.slice(0, 12)}) is the tree of no commit from the merge to HEAD: commit exactly the backfill's output, then collapse`,
+						`the backfill's output on the merge (tree ${tree.slice(0, 12)}) is the tree of no commit from the merge to ${commit.slice(0, 12)}: commit exactly the backfill's output, then collapse`,
 					];
 				}
 				await git(["update-ref", "--no-deref", "HEAD", committed], worktree);
@@ -1932,7 +2049,7 @@ async function reproductionProblems(
 				problems.push(`${changelogPath}: in the tree, not in the fixer's output (${where})`);
 			} else {
 				const expected = Buffer.from(await Bun.file(path.join(worktree, changelogPath)).arrayBuffer());
-				const actual = Buffer.from(await Bun.file(path.join(repoRoot, changelogPath)).arrayBuffer());
+				const actual = await gitBytes(["cat-file", "blob", `${commit}:${changelogPath}`], repoRoot);
 				if (!expected.equals(actual)) {
 					problems.push(
 						`${changelogPath}: is not the fixer's output (${where}); ${firstDifference(expected.toString("utf8"), actual.toString("utf8"))}`,
@@ -1942,24 +2059,26 @@ async function reproductionProblems(
 		}
 		return problems;
 	} finally {
-		await gitMaybe(["worktree", "remove", "--force", worktree], repoRoot);
-		await fs.rm(directory, { recursive: true, force: true });
+		await gitMaybe([...repository, "worktree", "remove", "--force", worktree], commonDir, env);
+		rerunGitEnvs.delete(worktree);
+		await fs.rm(worktree, { recursive: true, force: true });
 	}
 }
 
 /**
- * The commit a collapse in this compose links: the newest commit reachable from HEAD that changed `changelogPath`
- * and still ends in the merge's archive footer (`mergeFooter`), so before the collapse, committed or not.
+ * The commit a collapse in this compose links: the newest commit reachable from `commit` that changed
+ * `changelogPath` and still ends in the merge's archive footer (`mergeFooter`), so before the collapse.
  */
 async function lastCommitBeforeCollapse(
 	repoRoot: string,
+	commit: string,
 	changelogPath: string,
 	mergeFooter: string | undefined,
 ): Promise<string | undefined> {
-	for (const commit of (await git(["rev-list", "-n", "16", "HEAD", "--", changelogPath], repoRoot)).split("\n")) {
-		if (commit === "") continue;
-		const content = await gitMaybe(["show", `${commit}:${changelogPath}`], repoRoot);
-		if (content !== undefined && splitArchiveFooter(content).archiveLink === mergeFooter) return commit;
+	for (const candidate of (await git(["rev-list", "-n", "16", commit, "--", changelogPath], repoRoot)).split("\n")) {
+		if (candidate === "") continue;
+		const content = await gitMaybe(["show", `${candidate}:${changelogPath}`], repoRoot);
+		if (content !== undefined && splitArchiveFooter(content).archiveLink === mergeFooter) return candidate;
 	}
 	return undefined;
 }
@@ -2102,30 +2221,68 @@ function placementProblems(
 }
 
 /**
- * Check the tree (the working tree, committed or not) against `merge`, the release merge before the CHANGELOG step,
- * and the step (`step`, with the release owner's own arguments). First, by rerunning: the step runs on the merge in
- * a temporary worktree ({@link reproductionProblems}), and each package changelog of the tree must be its output byte
- * for byte. Then, so that a wrong fixer is caught too, by independent checks: no file but a package `CHANGELOG.md`
- * changed (paths read NUL-delimited); with `--release`, the release's `v<title>` tag is on the released commit; no
- * changelog holds a CR byte, and each changed one is laid out as the fixer writes it; exactly one `[Unreleased]`, and
- * the fixer's section order; a new footer links {@link FORK_ARCHIVE_REPO} at the last commit to change the file
- * before the collapse, archives at least one section, only sections older than every one the tree keeps, and its
- * target ends in the merge's footer; each file is at most {@link MAX_CHANGELOG_BYTES} (after the plain run, or no
- * larger than at the merge: it keeps a file's newest releases, which can be over). For the backfill and
- * `--release` (not the plain run, which rewrites any section): the merge laid out as the fixer writes it; the text
- * above the first release heading kept; each section of the merge other than `[Unreleased]` in the tree byte for
- * byte, in the merge's order, or archived byte for byte by the new footer; each new section with a heading the step
- * may write, holding only that heading, `###` headings with a bullet each, and bullets ({@link newSectionProblems});
- * the merge's `[Unreleased]` lines that belong to no bullet kept, each as many times; the merge's `[Unreleased]`
- * bullets equal, as a multiset of (category, whole text), the bullets of the tree's `[Unreleased]` and of every new
- * section, kept or archived. The backfill: each new section and `[Unreleased]` hold what the earliest sami tag rule
- * gives them, by text and by category ({@link placementProblems}). `--release`: every changelog of the released
- * commit whose `[Unreleased]` holds bullets is in the tree ({@link releasedChangelogs}); `--release` on the merge's
- * file, with the same `--edit`s, refuses nothing; its section holds exactly the bullets that moves there.
+ * Each path where the checkout differs from `commit`: the index, the working tree, an untracked file. Read with the
+ * caller's environment (its index, also an alternate one) and no optional lock, so that nothing is written.
+ */
+async function checkoutProblems(repoRoot: string, commit: string): Promise<string[]> {
+	const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+	const list = async (args: readonly string[]) =>
+		(await git(args, repoRoot, env)).split("\0").filter(entry => entry !== "");
+	const diff = ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z"];
+	const checked = `the commit checked (${commit.slice(0, 12)}); commit the step's output, then check that commit`;
+	return [
+		...(await list([...diff, "--cached", commit, "--"])).map(file => `${file}: the index differs from ${checked}`),
+		...(await list([...diff, commit, "--"])).map(file => `${file}: the working tree differs from ${checked}`),
+		...(await list(["ls-files", "-z", "--others", "--exclude-standard"])).map(
+			file => `${file}: untracked, and not in ${checked}`,
+		),
+	];
+}
+
+/**
+ * `step` with its inputs as the step read them in `repoRoot`, so that a rerun elsewhere reads the same: a
+ * `--tags-remote` remote name as its URL, a local path made absolute (git reads a relative one from where it runs);
+ * `--released-at` as the full id of its commit (`releasedAt`).
+ */
+async function resolvedStep(repoRoot: string, step: ComposeStep, releasedAt: string | undefined): Promise<ComposeStep> {
+	if (step.kind === "release" && releasedAt) return { ...step, release: { ...step.release, commit: releasedAt } };
+	if (step.kind !== "backfill" || step.tagsRemote === undefined) return step;
+	const url = (await gitMaybe(["remote", "get-url", step.tagsRemote], repoRoot))?.trim() || step.tagsRemote;
+	// A URL (scheme://), or scp-like ([user@]host:path, a colon before any slash); anything else is a local path.
+	const remote = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(url) || /^[^/]*:/.test(url) ? url : path.resolve(repoRoot, url);
+	return { ...step, tagsRemote: remote };
+}
+
+/**
+ * Check `commit` (default HEAD), the compose as it ships, read from git's objects, against `merge`, the release merge
+ * before the CHANGELOG step, and the step (`step`, with the release owner's own arguments). The checkout must be
+ * `commit`: an index, a working tree or an untracked file that differs is a problem ({@link checkoutProblems}).
+ * First, by rerunning: the step runs on the merge in a temporary worktree ({@link reproductionProblems}), and each
+ * package changelog of `commit` must be its output byte for byte. Then, so that a wrong fixer is caught too, by
+ * independent checks: no file but a package `CHANGELOG.md` changed (paths read NUL-delimited); with `--release`, the
+ * release's `v<title>` tag is on the released commit; no changelog holds a CR byte, and each changed one is laid out
+ * as the fixer writes it; exactly one `[Unreleased]`, and the fixer's section order; a new footer links
+ * {@link FORK_ARCHIVE_REPO} at the last commit to change the file before the collapse, archives at least one section,
+ * only sections older than every one the tree keeps, and its target ends in the merge's footer; each file is at most
+ * {@link MAX_CHANGELOG_BYTES} (with `--plain --layout-only` only, a file over it no larger than at the merge passes:
+ * the plain run keeps a file's newest releases, which can be over, and a layout commit is not a finished compose).
+ * For the backfill and `--release` (not the plain run, which rewrites any section): the merge laid out as the fixer
+ * writes it; the text above the first release heading kept; each section of the merge other than `[Unreleased]` in
+ * the tree byte for byte, in the merge's order, or archived byte for byte by the new footer; each new section with a
+ * heading the step may write, holding only that heading, `###` headings with a bullet each, and bullets
+ * ({@link newSectionProblems}); the merge's `[Unreleased]` lines that belong to no bullet kept, each as many times;
+ * the merge's `[Unreleased]` bullets equal, as a multiset of (category, whole text), the bullets of the tree's
+ * `[Unreleased]` and of every new section, kept or archived. The backfill: each new section and `[Unreleased]` hold
+ * what the earliest sami tag rule gives them, by text and by category ({@link placementProblems}). `--release`:
+ * every changelog of the released commit whose `[Unreleased]` holds bullets is in the tree
+ * ({@link releasedChangelogs}); `--release` on the merge's file, with the same `--edit`s, refuses nothing; its section
+ * holds exactly the bullets that moves there.
  */
 export async function verifyCompose(options: {
 	repoRoot?: string;
 	merge: string;
+	/** The commit to check, the compose as it ships; default HEAD. */
+	commit?: string;
 	step: ComposeStep;
 	/** The step's collapse ceiling, as the step ran; defaults to {@link MAX_CHANGELOG_BYTES}. */
 	maxBytes?: number;
@@ -2133,36 +2290,37 @@ export async function verifyCompose(options: {
 	archiveRepo?: string;
 }): Promise<ComposeVerification> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
-	const merge = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${options.merge}^{commit}`], repoRoot))?.trim();
-	if (!merge) throw new Error(`--verify-compose ${options.merge}: not a commit in ${repoRoot}`);
-	const { step } = options;
-	const release = step.kind === "release" ? step.release : undefined;
-	const releasedAt = release
-		? (await gitMaybe(["rev-parse", "--verify", "--quiet", `${release.commit}^{commit}`], repoRoot))?.trim()
-		: undefined;
-	if (release && !releasedAt) {
-		throw new Error(`--released-at ${release.commit}: not a commit in ${repoRoot}`);
-	}
+	const commitOf = async (revision: string, option: string) => {
+		const commit = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
+		if (!commit) throw new Error(`${option} ${revision}: not a commit in ${repoRoot}`);
+		return commit;
+	};
+	const merge = await commitOf(options.merge, "--verify-compose");
+	const commit = await commitOf(options.commit ?? "HEAD", "--commit");
+	const release = options.step.kind === "release" ? options.step.release : undefined;
+	const releasedAt = release ? await commitOf(release.commit, "--released-at") : undefined;
+	const step = await resolvedStep(repoRoot, options.step, releasedAt);
 	const releaseTitle = release?.version.replace(/^v/, "");
-	const problems: string[] = [];
+	const problems: string[] = await checkoutProblems(repoRoot, commit);
 	if (release && releasedAt && releaseTitle !== undefined) {
 		const tagProblem = await releaseTagProblem(repoRoot, releaseTitle, releasedAt);
 		if (tagProblem) problems.push(`--release ${release.version}: ${tagProblem}`);
 	}
-	for (const changed of (await git(["diff", "-z", "--name-only", "--no-renames", merge], repoRoot)).split("\0")) {
+	const changedPaths = await git(["diff", "-z", "--name-only", "--no-renames", merge, commit, "--"], repoRoot);
+	for (const changed of changedPaths.split("\0")) {
 		if (changed !== "" && !CHANGELOG_PATH_PATTERN.test(changed)) {
 			problems.push(`${changed}: changed, and is not a package CHANGELOG.md`);
 		}
 	}
 	const mergePaths = await changelogPathsAt(repoRoot, merge);
-	const treePaths = await changelogPaths(repoRoot);
+	const treePaths = await changelogPathsAt(repoRoot, commit);
 	for (const changelogPath of mergePaths.filter(candidate => !treePaths.includes(candidate))) {
 		problems.push(`${changelogPath}: in the merge, not in the tree`);
 	}
 	for (const changelogPath of treePaths.filter(candidate => !mergePaths.includes(candidate))) {
 		problems.push(`${changelogPath}: in the tree, not in the merge`);
 	}
-	problems.push(...(await reproductionProblems(repoRoot, merge, step, treePaths, options)));
+	problems.push(...(await reproductionProblems(repoRoot, merge, commit, step, treePaths, options)));
 	for (const edit of release?.edits ?? []) {
 		if (!treePaths.includes(edit.path)) problems.push(`${editArguments(edit)}: not a changelog of the tree`);
 	}
@@ -2193,15 +2351,18 @@ export async function verifyCompose(options: {
 	for (const changelogPath of treePaths.filter(candidate => mergePaths.includes(candidate))) {
 		const problem = (text: string) => problems.push(`${changelogPath}: ${text}`);
 		const mergeRaw = await git(["show", `${merge}:${changelogPath}`], repoRoot);
-		const treeRaw = await Bun.file(path.join(repoRoot, changelogPath)).text();
+		const treeBytes = await gitBytes(["cat-file", "blob", `${commit}:${changelogPath}`], repoRoot);
+		const treeRaw = treeBytes.toString("utf8");
 		const mergeFile = splitArchiveFooter(mergeRaw);
 		const treeFile = splitArchiveFooter(treeRaw);
 		const mergeDocument = rawSections(mergeFile.body);
 		const treeDocument = rawSections(treeFile.body);
-		const bytes = Buffer.byteLength(treeRaw, "utf8");
+		const bytes = treeBytes.length;
 		// The plain run keeps a file's newest releases, so it can leave a merge's file over the ceiling (917b9ddd's
-		// coding-agent before the backfill); it must not grow one past it. The backfill and --release end the compose.
-		if (bytes > MAX_CHANGELOG_BYTES && (step.kind !== "plain" || bytes > Buffer.byteLength(mergeRaw, "utf8"))) {
+		// coding-agent before the backfill). Only the layout commit (--plain --layout-only) may: it is not a finished
+		// compose, and it must not grow the file. --plain alone, the backfill and --release end the compose.
+		const layoutKeeps = step.kind === "plain" && step.layoutOnly && bytes <= Buffer.byteLength(mergeRaw, "utf8");
+		if (bytes > MAX_CHANGELOG_BYTES && !layoutKeeps) {
 			problem(`${bytes} bytes, over the ${MAX_CHANGELOG_BYTES}-byte ceiling`);
 		}
 		if (treeRaw.includes("\r")) problem("holds a CR byte; no changelog the fixer writes has one");
@@ -2251,7 +2412,7 @@ export async function verifyCompose(options: {
 			} else {
 				const forkUrl = `https://github.com/${FORK_ARCHIVE_REPO}`;
 				if (link[3] !== forkUrl) problem(`the archive footer links ${link[3]}, not ${forkUrl}`);
-				const expected = await lastCommitBeforeCollapse(repoRoot, changelogPath, mergeFile.archiveLink);
+				const expected = await lastCommitBeforeCollapse(repoRoot, commit, changelogPath, mergeFile.archiveLink);
 				if (target !== expected) {
 					problem(
 						`the archive footer links ${target.slice(0, 12)}, not ${expected?.slice(0, 12) ?? "(no commit)"} (the last commit to change the file before the collapse)`,
@@ -2293,7 +2454,7 @@ export async function verifyCompose(options: {
 					(mergeFile.archiveLink ? appendArchiveFooter(mergeFile.body, mergeFile.archiveLink) : mergeFile.body))
 		) {
 			problem(
-				"the merge's file is not laid out as the fixer writes a changelog, so the step rewrote bytes between its sections or around its footer; first commit exactly `bun scripts/fix-changelogs.ts`'s output on the merge (--verify-compose <merge> with no step checks that commit; --check then exits 0), then compose on that commit",
+				"the merge's file is not laid out as the fixer writes a changelog, so the step rewrote bytes between its sections or around its footer; first commit exactly `bun scripts/fix-changelogs.ts`'s output on the merge (--verify-compose <merge> --plain --layout-only checks that commit; --check then exits 0), then compose on that commit",
 			);
 		}
 		if (treeDocument.prefix !== mergeDocument.prefix) {
@@ -2431,7 +2592,7 @@ export async function verifyCompose(options: {
 			bytes,
 		});
 	}
-	return { merge, problems, files };
+	return { merge, commit, problems, files };
 }
 
 const SAMI_TAG_PATTERN = /^v(\d+\.\d+\.\d+-sami\.(\d{4})(\d{2})(\d{2})-(\d{6}))$/;
@@ -2442,7 +2603,11 @@ async function readBlobs(repoRoot: string, blobs: readonly string[]): Promise<Ma
 	if (blobs.length === 0) return contents;
 	const request = Buffer.from(blobs.map(blob => `${blob}\n`).join(""));
 	const output = Buffer.from(
-		await $`git -c core.fsmonitor=false cat-file --batch < ${request}`.cwd(repoRoot).quiet().arrayBuffer(),
+		await $`git -c core.fsmonitor=false cat-file --batch < ${request}`
+			.cwd(repoRoot)
+			.env(gitEnv(repoRoot))
+			.quiet()
+			.arrayBuffer(),
 	);
 	let offset = 0;
 	for (const blob of blobs) {
@@ -2694,6 +2859,8 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 		pin: false,
 		help: false,
 		backfill: false,
+		plain: false,
+		layoutOnly: false,
 		edits: [],
 		renames: [],
 	};
@@ -2715,6 +2882,12 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 			case "--backfill-sami-sections":
 				options.backfill = true;
 				break;
+			case "--plain":
+				options.plain = true;
+				break;
+			case "--layout-only":
+				options.layoutOnly = true;
+				break;
 			case "--since": {
 				const value = args[index + 1];
 				if (!value) throw new Error("--since requires a tag or commit");
@@ -2730,10 +2903,12 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				break;
 			}
 			case "--tags-remote":
-			case "--verify-compose": {
+			case "--verify-compose":
+			case "--commit": {
 				const value = args[index + 1];
 				if (!value) throw new Error(`${arg} requires a ${arg === "--tags-remote" ? "remote" : "commit"}`);
 				if (arg === "--tags-remote") options.tagsRemote = value;
+				else if (arg === "--commit") options.commit = value;
 				else options.verifyCompose = value;
 				index++;
 				break;
@@ -2819,20 +2994,41 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 	if (options.maxBytes !== undefined && options.pin) {
 		throw new Error("--max-bytes does not combine with --pin");
 	}
-	if (
-		options.verifyCompose !== undefined &&
-		(options.recover ||
-			options.pin ||
-			options.since !== undefined ||
-			options.releasedOn !== undefined ||
-			options.mode !== "write")
-	) {
-		throw new Error(
-			"--verify-compose combines only with the step's own arguments (--backfill-sami-sections and --tags-remote, or --release, --released-at, --edit and --renamed), --max-bytes and --repo-root",
-		);
+	if (options.verifyCompose === undefined && (options.plain || options.layoutOnly || options.commit !== undefined)) {
+		throw new Error(`--plain, --layout-only and --commit go with --verify-compose.\n${VERIFY_COMPOSE_FORMS}`);
+	}
+	if (options.verifyCompose !== undefined) {
+		const steps = [options.plain, options.backfill, options.release !== undefined].filter(Boolean).length;
+		if (steps !== 1) {
+			throw new Error(
+				`--verify-compose ${options.verifyCompose}: ${steps === 0 ? "no step given" : "more than one step given"}; it checks one step, named as the release owner ran it.\n${VERIFY_COMPOSE_FORMS}`,
+			);
+		}
+		if (options.layoutOnly && !options.plain) {
+			throw new Error(`--layout-only goes with --plain only.\n${VERIFY_COMPOSE_FORMS}`);
+		}
+		if (options.recover || options.pin || options.since !== undefined || options.releasedOn !== undefined) {
+			throw new Error(
+				`--verify-compose does not combine with --recover, --pin, --since or --released-on.\n${VERIFY_COMPOSE_FORMS}`,
+			);
+		}
+		if (options.mode !== "write") {
+			throw new Error(`--verify-compose does not combine with --dry-run or --check.\n${VERIFY_COMPOSE_FORMS}`);
+		}
 	}
 	return options;
 }
+
+/** The forms `--verify-compose` takes, printed with each refusal of its arguments. */
+const VERIFY_COMPOSE_FORMS = [
+	"--verify-compose <merge> takes its step:",
+	"  --plain [--layout-only]                            the plain run: a collapse alone; with --layout-only, the",
+	"                                                     layout commit before a compose (a file it cannot shrink may",
+	"                                                     stay over the ceiling: not a finished compose)",
+	"  --backfill-sami-sections [--tags-remote <remote>]  the backfill, its commit, then the collapse",
+	"  --release <version> --released-at <commit> [--edit ...]... [--renamed ...]...   --release and its collapse",
+	"and checks [--commit <commit>] (default HEAD), the compose as it ships, with the step's [--max-bytes <n>].",
+].join("\n");
 
 function usage(): string {
 	return [
@@ -2842,9 +3038,10 @@ function usage(): string {
 		"                                             <tree category> <tree text>]...",
 		"                                     [--renamed <released changelog> <tree changelog>]... [--dry-run|--check]",
 		"       bun scripts/fix-changelogs.ts --backfill-sami-sections [--tags-remote <remote>] [--dry-run]",
-		"       bun scripts/fix-changelogs.ts --verify-compose <merge> [<the step's arguments>] [--max-bytes <n>]",
-		"                                     (the step: none, --backfill-sami-sections [--tags-remote <remote>], or",
-		"                                     --release <version> --released-at <commit> [--edit ...]... [--renamed ...]...)",
+		"       bun scripts/fix-changelogs.ts --verify-compose <merge> <the step> [--commit <commit>] [--max-bytes <n>]",
+		"                                     (the step: --plain [--layout-only], --backfill-sami-sections",
+		"                                     [--tags-remote <remote>], or --release <version> --released-at <commit>",
+		"                                     [--edit ...]... [--renamed ...]...)",
 		"",
 		"Moves changelog items added since the baseline from released sections into [Unreleased],",
 		"drops [Unreleased] items that already appear verbatim in a released section, removes",
@@ -2893,26 +3090,33 @@ function usage(): string {
 		"",
 		"Every mode that reads changelogs refuses one with a CR byte rather than rewrite its line endings.",
 		"",
-		"With --verify-compose <merge>, check the tree against the release merge before the CHANGELOG",
-		"step and exit 1 on any difference. It takes the step's own arguments: none for the plain run (a",
-		"layout commit, or a collapse alone), --backfill-sami-sections [--tags-remote <remote>] (then the",
-		"backfill's commit and the plain run's collapse), or --release ... (with its collapse), with the",
-		"same OMP_REPO and --max-bytes. First it reruns the step: a temporary worktree at <merge>, the",
-		"fixer's own code, and each package CHANGELOG.md of the tree must equal its output byte for byte",
-		"(the backfill's collapse runs at the commit from <merge> to HEAD that holds exactly the",
-		"backfill's output); it prints the first differing lines of each file that differs. Then, to catch",
-		"a wrong fixer, independent checks: a changed file other than a package CHANGELOG.md; a CR byte, or",
-		"a changed changelog not laid out as the fixer writes one; not exactly one [Unreleased], first;",
-		"sections not in the fixer's order; a new footer that does not link",
-		`${FORK_ARCHIVE_REPO} at the last commit before the tree to change the file, archives nothing or`,
+		"With --verify-compose <merge>, check <commit> (--commit, default HEAD: the compose as it ships,",
+		"read from git's objects) against the release merge before the CHANGELOG step, and exit 1 on any",
+		"difference; a checkout (index, working tree or untracked file) that differs from <commit> is one.",
+		"It takes the step as the release owner ran it, with the same OMP_REPO and --max-bytes: --plain",
+		"(the plain run: a collapse alone), --plain --layout-only (the layout commit before a compose),",
+		"--backfill-sami-sections [--tags-remote <remote>] (then the backfill's commit and the plain run's",
+		"collapse), or --release ... (with its collapse); with no step, or two, it exits 2. A remote name",
+		"and --released-at are read here, before the rerun. First it reruns the step: a temporary worktree",
+		"at <merge> whose git sees none of the caller's GIT_DIR, GIT_INDEX_FILE and the like, the fixer's",
+		"own code, and each package CHANGELOG.md of <commit> must equal its output byte for byte (the",
+		"backfill's collapse runs at the commit from <merge> to <commit> that holds exactly the backfill's",
+		"output); it prints the first differing lines of each file that differs. A rerun's worktree a",
+		"killed run left is removed at the next one. Then, to catch a wrong fixer, independent checks: a",
+		"changed file other than a package CHANGELOG.md; a CR byte, or a changed changelog not laid out as",
+		"the fixer writes one; not exactly one [Unreleased], first; sections not in the fixer's order; a",
+		"new footer that does not link",
+		`${FORK_ARCHIVE_REPO} at the last commit before the collapse to change the file, archives nothing or`,
 		"a section newer than one the tree keeps, or whose commit does not carry the merge's footer; a",
-		"file over the ceiling (after the plain run: and larger than at the merge); with --release, no",
-		"v<version> tag on <commit>. For the backfill and",
-		"--release: a merge not laid out as the fixer writes it (first commit exactly the plain run's",
-		"output on it, and check that commit with --verify-compose and no step); a changed text above the",
+		"file over the ceiling (with --plain --layout-only: and larger than at the merge, as the plain run",
+		"cannot shrink a file below the releases it keeps); with --release, no v<version> tag on <commit>.",
+		"For the backfill and --release: a merge not laid out as the fixer writes it (first commit exactly",
+		"the plain run's output on it, and check that commit with --verify-compose <merge> --plain",
+		"--layout-only); a changed text above the",
 		"first release heading; a section of the merge neither kept nor archived byte for byte; a new",
-		"section holding anything but its heading, ### headings that each hold a bullet, and bullets;",
-		"[Unreleased] not keeping the merge's lines that are no bullet's; [Unreleased] at the merge not",
+		"section holding anything but its heading, ### headings that each hold a bullet, and bullets (a",
+		"paragraph after a blank line, unindented, is no bullet's text); [Unreleased] not keeping the",
+		"merge's lines that are no bullet's; [Unreleased] at the merge not",
 		"equal to [Unreleased] plus every new section, kept or archived (category and text, as a",
 		"multiset). The backfill: a new section no local sami tag of that name placed, or with another",
 		"date than its stamp's; a section or [Unreleased] holding another count of a text than the",
@@ -2946,8 +3150,11 @@ function usage(): string {
 		"                          by name and commit (a tag's commit, peeled through every annotated tag).",
 		"  --max-bytes <n>         The collapse's ceiling in bytes (default 262144); --verify-compose reruns",
 		"                          the step with the same one.",
-		"  --verify-compose <merge>  Check the tree against <merge> and the step as above; exit 1 on any",
-		"                          difference.",
+		"  --verify-compose <merge>  Check <commit> against <merge> and the step as above; exit 1 on any",
+		"                          difference, 2 on arguments it does not take.",
+		"  --plain [--layout-only] The step --verify-compose reruns: the plain run (--layout-only: the layout",
+		"                          commit, which may keep a file it cannot shrink over the ceiling).",
+		"  --commit <commit>       The commit --verify-compose checks (default HEAD).",
 	].join("\n");
 }
 
@@ -3008,14 +3215,18 @@ function printBackfillSummary(result: SamiBackfillResult, mode: CliOptions["mode
 }
 
 function printComposeVerification(result: ComposeVerification): void {
-	console.log(`Compared each changelog with the merge ${result.merge.slice(0, 12)}:`);
+	console.log(`Compared each changelog of ${result.commit.slice(0, 12)} with the merge ${result.merge.slice(0, 12)}:`);
 	for (const { path: changelogPath, sections: counts, footer, bytes } of result.files) {
+		const size =
+			bytes > MAX_CHANGELOG_BYTES
+				? `${bytes} bytes, over the ${MAX_CHANGELOG_BYTES}-byte ceiling: not a finished compose`
+				: `${bytes} bytes`;
 		console.log(
 			counts === undefined
-				? `  ${changelogPath}: footer ${footer}; ${bytes} bytes`
+				? `  ${changelogPath}: footer ${footer}; ${size}`
 				: `  ${changelogPath}: [Unreleased] ${counts.mergeUnreleased} at the merge = ${counts.keptNew} in kept new sections + ${counts.unreleased} in [Unreleased] + ${counts.archivedNew} archived; ` +
 						`${counts.earlierKept} of ${counts.earlier} earlier section(s) kept, ${counts.earlierArchived} archived exactly; ` +
-						`${counts.newSections} new section(s); footer ${footer}; ${bytes} bytes`,
+						`${counts.newSections} new section(s); footer ${footer}; ${size}`,
 		);
 	}
 	if (result.problems.length === 0) {
@@ -3027,8 +3238,14 @@ function printComposeVerification(result: ComposeVerification): void {
 }
 
 async function main(): Promise<void> {
+	let cliOptions: CliOptions;
 	try {
-		const cliOptions = parseCliArgs(process.argv.slice(2));
+		cliOptions = parseCliArgs(process.argv.slice(2));
+	} catch (error) {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exit(2);
+	}
+	try {
 		if (cliOptions.help) {
 			console.log(usage());
 			return;
@@ -3064,11 +3281,12 @@ async function main(): Promise<void> {
 			const verification = await verifyCompose({
 				repoRoot: cliOptions.repoRoot,
 				merge: cliOptions.verifyCompose,
+				commit: cliOptions.commit,
 				step: cliOptions.backfill
 					? { kind: "backfill", tagsRemote: cliOptions.tagsRemote }
 					: release
 						? { kind: "release", release }
-						: { kind: "plain" },
+						: { kind: "plain", layoutOnly: cliOptions.layoutOnly },
 				maxBytes: cliOptions.maxBytes,
 			});
 			printComposeVerification(verification);
