@@ -825,7 +825,7 @@ function mergeDynamicModel<TApi extends Api>(
 		liveCompat.trustExplicitThinkingOnly === true;
 	// A ladder an endpoint lists without a word on the lock keeps the fallback's
 	// lock. Its word is `reasoning_required`, `mandatory: true` or, on a row
-	// that sends it as the off-switch, a listed `none`; withEndpointDescription
+	// that sends it as the off-switch, a listed `none`; withAdvertisedEfforts
 	// records each as the live row's `requiresEffort`.
 	const liveThinking = dynamicModel.thinking;
 	const fallbackLock = existingModel.thinking?.requiresEffort;

@@ -177,11 +177,13 @@ export function mapOpenRouterThinking(entry: Record<string, unknown>): ThinkingC
  * host's wire (a reference that omits `reasoning_effort` would otherwise
  * suppress the advertised tier). An advertised `none` sets `none-effort` so a
  * thinking-off request sends the off-switch the endpoint listed rather than
- * the lowest tier.
+ * the lowest tier, and, unless the row states its lock, records the model as
+ * unlocked, whatever lock the catalog keeps.
  *
  * Anthropic- and Gemini-shaped rows (`keepsWireMode`) keep their
  * identity-derived mode — adaptive vs budget is a wire choice of their API —
- * and replace only the tiers.
+ * and ignore a listed `none`; they take the rest of the ladder (tiers,
+ * default, alias map and a stated lock).
  */
 export function withAdvertisedEfforts(
 	spec: ModelSpec<Api>,
@@ -206,13 +208,16 @@ export function withAdvertisedEfforts(
 		preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)
 			? preferredDefault
 			: advertised.efforts[0];
-	// The alias map and the thinking-off lock are wire facts of this row too.
+	// The alias map and the thinking-off lock are wire facts of this row too. A
+	// listed `none` the row sends as its off-switch is its word that thinking
+	// may stop; `reasoning_required` or `mandatory: true` still outrank it.
+	const requiresEffort = advertised.requiresEffort ?? (!keepsWireMode && advertised.acceptsNone ? false : undefined);
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
 		defaultLevel,
 		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
-		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
+		...(requiresEffort !== undefined ? { requiresEffort } : {}),
 	};
 	if (keepsWireMode) {
 		const mode = resolveModelPolicy({ ...spec, reasoning: true }).thinking?.mode ?? "budget";
@@ -265,10 +270,10 @@ export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): 
  * when that is an object, else the top-level `reasoning`. `mandatory` is a
  * ladder's own flag, so it locks only when true: an explicit
  * `reasoning_required` is the endpoint's word on the lock and outranks it. With
- * neither, the ladder states no lock; {@link withEndpointDescription} then
- * reads a listed `none` on a row outside the Anthropic Messages and Gemini APIs
- * as an unlocked model, and otherwise the model manager's `"described"` merge
- * keeps the catalog's lock.
+ * neither, the ladder states no lock; {@link withAdvertisedEfforts} then reads
+ * a listed `none` on a row outside the Anthropic Messages and Gemini APIs as an
+ * unlocked model, and otherwise the model manager's `"described"` merge keeps
+ * the catalog's lock.
  */
 function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReasoning | undefined {
 	const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
@@ -408,17 +413,7 @@ export function withEndpointDescription<TApi extends Api>(
 	};
 	if (advertised?.kind === "none") return { ...limited, reasoning: false, thinking: undefined };
 	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
-	// A listed `none` is the endpoint's word that thinking may stop, so on a row
-	// that sends it as the off-switch it states the lock as off, whatever lock the
-	// catalog keeps; `reasoning_required` or `mandatory: true` still outrank it.
-	const stated =
-		advertised?.kind === "ladder" &&
-		advertised.acceptsNone &&
-		advertised.requiresEffort === undefined &&
-		!keepsWireMode
-			? { ...advertised, requiresEffort: false }
-			: advertised;
-	return withAdvertisedEfforts(limited as ModelSpec<Api>, stated, keepsWireMode) as ModelSpec<TApi>;
+	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised, keepsWireMode) as ModelSpec<TApi>;
 }
 
 /**
