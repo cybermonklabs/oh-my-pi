@@ -527,6 +527,9 @@
 		"FIRECRAWL_API_URL",
 		"FIRECRAWL_BASE_URL"
 	],
+	"packages/coding-agent/src/web/scrapers/discogs.ts": [
+		"DISCOGS_TOKEN"
+	],
 	"packages/coding-agent/src/web/search/providers/anthropic.ts": [
 		"ANTHROPIC_SEARCH_API_KEY"
 	],

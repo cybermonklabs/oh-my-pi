@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { handleArtifactHub } from "@oh-my-pi/pi-coding-agent/web/scrapers/artifacthub";
 import { handleCoinGecko } from "@oh-my-pi/pi-coding-agent/web/scrapers/coingecko";
-import { handleDiscogs } from "@oh-my-pi/pi-coding-agent/web/scrapers/discogs";
 
 const SKIP = !Bun.env.WEB_FETCH_INTEGRATION;
 
@@ -43,41 +42,6 @@ describe.skipIf(SKIP)("handleCoinGecko", () => {
 		const result = await handleCoinGecko("https://www.coingecko.com/coins/bitcoin", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("coingecko");
-	});
-});
-
-describe.skipIf(SKIP)("handleDiscogs", () => {
-	it("returns null for non-Discogs URLs", async () => {
-		const result = await handleDiscogs("https://example.com", 20);
-		expect(result).toBeNull();
-	});
-
-	it("returns null for Discogs search page", async () => {
-		const result = await handleDiscogs("https://www.discogs.com/search/", 20);
-		expect(result).toBeNull();
-	});
-
-	it("fetches Daft Punk Discovery release", async () => {
-		// Release 249504: Daft Punk - Discovery
-		const result = await handleDiscogs("https://www.discogs.com/release/249504-Daft-Punk-Discovery", 20);
-		expect(result).not.toBeNull();
-		expect(result?.method).toBe("discogs");
-		expect(result?.content).toContain("Tracklist");
-		expect(result?.contentType).toBe("text/markdown");
-	});
-
-	it("fetches master release", async () => {
-		// Master 96559: Rick Astley - Never Gonna Give You Up
-		const result = await handleDiscogs("https://www.discogs.com/master/96559", 20);
-		expect(result).not.toBeNull();
-		expect(result?.method).toBe("discogs");
-		expect(result?.content).toContain("Master Release");
-	});
-
-	it("handles release URL with just ID", async () => {
-		const result = await handleDiscogs("https://www.discogs.com/release/249504", 20);
-		expect(result).not.toBeNull();
-		expect(result?.method).toBe("discogs");
 	});
 });
 

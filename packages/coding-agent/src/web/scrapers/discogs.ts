@@ -5,7 +5,7 @@
  * API docs: https://www.discogs.com/developers
  */
 
-import { tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, logger, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
 import { buildResult, loadPage } from "./types";
 
@@ -256,7 +256,9 @@ export const handleDiscogs: SpecialHandler = async (
 ): Promise<RenderResult | null> => {
 	try {
 		const parsed = new URL(url);
-		if (!parsed.hostname.includes("discogs.com")) return null;
+		// discogs.com and its subdomains only: the API answers for that site, not a look-alike host.
+		const { hostname } = parsed;
+		if (hostname !== "discogs.com" && !hostname.endsWith(".discogs.com")) return null;
 
 		// Match release or master URLs
 		// Patterns: /release/{id}, /master/{id}
@@ -265,6 +267,16 @@ export const handleDiscogs: SpecialHandler = async (
 		const masterMatch = parsed.pathname.match(/\/master\/(\d+)/);
 
 		if (!releaseMatch && !masterMatch) return null;
+
+		// Discogs answers 401 to every API request without credentials since
+		// 2026-12-01. A personal access token (discogs.com/settings/developers)
+		// authenticates; without one the API cannot be read, so the URL goes to
+		// the generic fetch, and the debug log says why.
+		const token = $env.DISCOGS_TOKEN;
+		if (!token) {
+			logger.debug("Discogs API needs DISCOGS_TOKEN; the generic fetch takes the link", { url });
+			return null;
+		}
 
 		const fetchedAt = new Date().toISOString();
 		const isRelease = !!releaseMatch;
@@ -277,11 +289,24 @@ export const handleDiscogs: SpecialHandler = async (
 			signal,
 			headers: {
 				Accept: "application/json",
+				Authorization: `Discogs token=${token}`,
 				"User-Agent": USER_AGENT,
 			},
 		});
 
-		if (!result.ok) return null;
+		if (!result.ok) {
+			// The reason goes to the debug log: the HTTP status and Discogs' message,
+			// or the transport error when no response arrived. The generic fetch then
+			// tries the page.
+			const refusal = tryParseJson<{ message?: string }>(result.content);
+			logger.debug("Discogs API refused the request", {
+				url: apiUrl,
+				status: result.status,
+				message: refusal?.message ?? "",
+				error: result.error,
+			});
+			return null;
+		}
 
 		let md: string;
 		if (isRelease) {
