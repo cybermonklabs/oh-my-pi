@@ -72,6 +72,20 @@ function configureBashUserShell(homeDir: string, shell = "/bin/bash"): boolean {
 	return true;
 }
 
+/**
+ * Make `dir` a zsh `$ZDOTDIR` that loads only the fixture's own startup files. The command runs through an
+ * interactive login zsh, which also reads the system's `/etc/zprofile`, `/etc/zshrc` and `/etc/zlogin` (Debian:
+ * `/etc/zsh/…`). Those belong to the machine, not the test: Ubuntu's `/etc/zsh/zshrc` runs `compinit`, which asks
+ * before it loads completions from an fpath directory `compaudit` calls insecure ("not interactive and can't open
+ * terminal" without a terminal, a prompt that waits for a key on one), and macOS's pulls in
+ * `/etc/zshrc_Apple_Terminal`, which appends "Saving session..." lines under Apple Terminal. The `.zshenv` written
+ * here turns `GLOBAL_RCS` off, so zsh skips every system startup file after `/etc/zshenv`; it is also a startup
+ * file, so zsh does not start `zsh-newuser-install`.
+ */
+function writeZshFixtureEnv(dir: string): void {
+	fs.writeFileSync(path.join(dir, ".zshenv"), "unsetopt GLOBAL_RCS\n");
+}
+
 /** Resolve once `predicate()` holds or `deadlineMs` passes, polling every 2ms. */
 async function pollUntil(predicate: () => boolean, deadlineMs: number): Promise<void> {
 	while (!predicate() && Date.now() < deadlineMs) {
@@ -692,6 +706,7 @@ exit 64
 
 		const shellDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-zsh-shellpath-"));
 		fs.writeFileSync(path.join(shellDir, ".zshrc"), "alias pi_shell_alias='printf zsh-alias-ok\\\\n'\n");
+		writeZshFixtureEnv(shellDir);
 		cfgShellPath.set(Settings.instance, zshPath);
 
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
@@ -703,13 +718,6 @@ exit 64
 				// zsh reads `.zshrc` from `$ZDOTDIR` when set; terminal integrations
 				// export their own, which would bypass the fixture rc.
 				ZDOTDIR: shellDir,
-				// The command runs through an interactive login zsh, which loads the
-				// system `/etc/zshrc`. On macOS that pulls in
-				// `/etc/zshrc_Apple_Terminal`, and under Apple Terminal it appends
-				// "Saving session..." lines to the captured output on exit. `HOME`
-				// does not isolate a system-level file; this is the opt-out Apple
-				// documents in that script.
-				SHELL_SESSIONS_DISABLE: "1",
 			},
 			prefix: undefined,
 		});
@@ -795,6 +803,7 @@ exit 64
 
 		const shellDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-zsh-pty-"));
 		fs.writeFileSync(path.join(shellDir, ".zshrc"), "alias pi_pty_alias='printf pty-alias-ok'\n");
+		writeZshFixtureEnv(shellDir);
 		cfgShellPath.set(Settings.instance, zshPath);
 
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
@@ -804,7 +813,6 @@ exit 64
 				PATH: Bun.env.PATH ?? "",
 				HOME: shellDir,
 				ZDOTDIR: shellDir,
-				SHELL_SESSIONS_DISABLE: "1",
 			},
 			prefix: undefined,
 		});
@@ -846,16 +854,12 @@ exit 64
 		if (!zshPath) {
 			return;
 		}
-		// An interactive zsh whose ZDOTDIR holds none of .zshenv, .zprofile, .zshrc and .zlogin
-		// runs zsh-newuser-install where the zsh install ships it (Debian and Ubuntu do), and its
-		// menu waits for a key before the command runs, so the prompt this test answers never
-		// appears. An empty .zshrc is a startup file, so zsh runs the command straight away.
-		fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+		writeZshFixtureEnv(tempDir);
 		cfgShellPath.set(Settings.instance, zshPath);
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: zshPath,
 			args: ["-l", "-c"],
-			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, ZDOTDIR: tempDir, SHELL_SESSIONS_DISABLE: "1" },
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, ZDOTDIR: tempDir },
 			prefix: undefined,
 		});
 
