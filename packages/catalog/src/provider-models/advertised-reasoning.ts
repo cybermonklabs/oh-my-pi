@@ -180,17 +180,18 @@ export function mapOpenRouterThinking(entry: Record<string, unknown>): ThinkingC
  * the lowest tier, and, unless the row states its lock, records the model as
  * unlocked, whatever lock the catalog keeps.
  *
- * Anthropic- and Gemini-shaped rows (`keepsWireMode`) keep their
+ * Rows served over the Anthropic Messages or Gemini API keep their
  * identity-derived mode — adaptive vs budget is a wire choice of their API —
  * and ignore a listed `none`; they take the rest of the ladder (tiers,
- * default, alias map and a stated lock).
+ * default, alias map and a stated lock). The API decides this, so every caller
+ * gives the same answer for the same row.
  */
 export function withAdvertisedEfforts(
 	spec: ModelSpec<Api>,
 	advertised: AdvertisedReasoning | undefined,
-	keepsWireMode: boolean,
 ): ModelSpec<Api> {
 	if (advertised === undefined) return spec;
+	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
 	if (advertised.kind === "none") return withoutReasoning(spec, keepsWireMode);
 	// `defaultLevel` is not decoration: `pickInitialThinkingLevel` (sdk.ts) and
 	// the model switcher read it ahead of the user's `defaultThinkingLevel`
@@ -412,8 +413,7 @@ export function withEndpointDescription<TApi extends Api>(
 		...(advertised === undefined && reasons === true && { reasoning: true }),
 	};
 	if (advertised?.kind === "none") return { ...limited, reasoning: false, thinking: undefined };
-	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
-	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised, keepsWireMode) as ModelSpec<TApi>;
+	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised) as ModelSpec<TApi>;
 }
 
 /**
