@@ -430,8 +430,9 @@ it("names a refused requested-id clone by its base model where it says what matc
 		}),
 	);
 	expect(result.exitCode).not.toBe(0);
+	// The `@` inside the URL suffix cannot be told from a route, so it is left out and said so.
 	expect(result.error).toContain(
-		`(fallback chain entry 1 of "${UNRESOLVED}" (openrouter/${base.id}, suffix not shown) matched openrouter/${base.id} (suffix not shown), but openrouter has no credentials`,
+		`(fallback chain entry 1 of "${UNRESOLVED}" (openrouter/${base.id}, suffix not shown, route not shown) matched openrouter/${base.id} (suffix not shown, route not shown), but openrouter has no credentials`,
 	);
 	expectNoCanary(result.error);
 }, 30_000);

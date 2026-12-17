@@ -3288,14 +3288,29 @@ describe("model names in errors returned to a parent", () => {
 		expect(describeModelIdentity(id, undefined, empty)).toBe(id);
 	});
 
+	test("a gone identity that omits nothing prints exactly as stored, in any case", () => {
+		expect(getBundledModel("openrouter", "arcee-ai/trinity-mini" as never)).toBeDefined();
+		expect(describeModelIdentity("openrouter/ARCEE-AI/TRINITY-MINI", undefined, empty)).toBe(
+			"openrouter/ARCEE-AI/TRINITY-MINI",
+		);
+	});
+
+	test("a route after a suffix that is no variant is left out and said so", () => {
+		expect(getBundledModel("openrouter", "alibaba/happyhorse-1.0" as never)).toBeDefined();
+		expect(
+			describeModelIdentity("openrouter/alibaba/happyhorse-1.0:MARKERVALUE123@deepinfra", undefined, empty),
+		).toBe("openrouter/alibaba/happyhorse-1.0 (suffix not shown, route not shown)");
+	});
+
 	test("a requested-id clone typed in another case prints the held base's own id", () => {
 		const base = routerModel("fixture-lab/fixture-case");
 		const clone = parseModelPattern("openrouter/FIXTURE-LAB/FIXTURE-CASE:https://u:pw@host.example/v1", [
 			base,
 		]).model!;
 		expect(clone.id).toBe("FIXTURE-LAB/FIXTURE-CASE:https://u:pw@host.example/v1");
+		// The `@` inside the URL suffix cannot be told from a route, so it is left out and said so.
 		expect(describeModelIdentity(formatModelStringWithRouting(clone), clone, { getAll: () => [base] })).toBe(
-			`openrouter/${base.id} (suffix not shown)`,
+			`openrouter/${base.id} (suffix not shown, route not shown)`,
 		);
 	});
 

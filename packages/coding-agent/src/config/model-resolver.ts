@@ -871,8 +871,9 @@ interface PrintableId {
 /**
  * The longest id that `known` names (in its own spelling) that `id` starts with up to a `:` or an `@`, and what a
  * message prints after it: an `@` part is a route, whatever it holds; a `:` part prints only as one of
- * {@link OPENROUTER_VARIANTS} (a route after it left out), else as a hidden suffix. Undefined where `id` starts with
- * no id `known` names. An `@` as the id's first character starts no route, since an id is never empty.
+ * {@link OPENROUTER_VARIANTS}, else as a hidden suffix, and an `@` after either is a route left out. Undefined where
+ * `id` starts with no id `known` names. An `@` as the id's first character starts no route, since an id is never
+ * empty.
  */
 function longestKnownPrefix(id: string, known: (candidate: string) => string | undefined): PrintableId | undefined {
 	for (let end = id.length - 1; end > 0; end--) {
@@ -886,26 +887,40 @@ function longestKnownPrefix(id: string, known: (candidate: string) => string | u
 		const variant = (at === -1 ? rest : rest.slice(0, at)).toLowerCase();
 		return OPENROUTER_VARIANTS[variant] === true
 			? { id: `${base}:${variant}`, routeHidden: at !== -1 }
-			: { id: base, routeHidden: false, idHidden: "suffix" };
+			: { id: base, routeHidden: at !== -1, idHidden: "suffix" };
 	}
 	return undefined;
 }
 
-/** A lookup of `ids` without regard to case, giving each id's own spelling. */
+/**
+ * A lookup of `ids` that gives an id in its own spelling: the candidate itself where `ids` holds it exactly, else the
+ * one id that matches it without regard to case, as the resolver finds ids. Where several ids differ only in case
+ * (`qwen/qwen3-235b-a22b` and `Qwen/Qwen3-235B-A22B`, two models) and none matches exactly, it gives none, so a message
+ * never names one of them for the other.
+ */
 function knownIds(ids: Iterable<string>): (candidate: string) => string | undefined {
-	const byLowerCase = new Map<string, string>();
-	for (const id of ids) if (!byLowerCase.has(id.toLowerCase())) byLowerCase.set(id.toLowerCase(), id);
-	return candidate => byLowerCase.get(candidate.toLowerCase());
+	const exact = new Set<string>();
+	// The one spelling of each lower-cased id, or null where it has several.
+	const byLowerCase = new Map<string, string | null>();
+	for (const id of ids) {
+		exact.add(id);
+		const key = id.toLowerCase();
+		const spelled = byLowerCase.get(key);
+		if (spelled === undefined) byLowerCase.set(key, id);
+		else if (spelled !== id) byLowerCase.set(key, null);
+	}
+	return candidate => (exact.has(candidate) ? candidate : (byLowerCase.get(candidate.toLowerCase()) ?? undefined));
 }
 
 /**
- * What a message may print of `model`'s own id: the id where the registry holds that exact `provider/id`, or where it
- * is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such a model from. Otherwise the model
- * prints as the longest held id its id starts with up to a `:` or `@` ({@link longestKnownPrefix}, the rule a gone
- * identity follows too), and an OpenRouter requested-id clone whose id holds no such id (a date stripped from it) as
- * the held model it was cloned from, with its suffix only where that is one of {@link OPENROUTER_VARIANTS}. Held ids
- * are found without regard to case, as the resolver finds them, and print in their own spelling. Any other id is not
- * printed.
+ * What a message may print of `model`'s own id: the id where the registry holds that exact `provider/id`, or one id
+ * that matches it without regard to case ({@link knownIds}; the id then prints as the model holds it, since nothing is
+ * left out), or where it is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such a model
+ * from. Otherwise the model prints as the longest held id its id starts with up to a `:` or `@`
+ * ({@link longestKnownPrefix}, the rule a gone identity follows too), and an OpenRouter requested-id clone whose id
+ * holds no such id (a date stripped from it) as the held model it was cloned from, with its suffix only where that is
+ * one of {@link OPENROUTER_VARIANTS} and an `@` part as a route left out. A held id that is cut prints in its own
+ * spelling. Any other id is not printed.
  */
 function printableModelId(
 	model: Model<Api>,
@@ -916,31 +931,34 @@ function printableModelId(
 		.getAll("all")
 		.filter(candidate => candidate.provider === model.provider)
 		.map(candidate => candidate.id);
-	if (held.includes(model.id)) return { id: model.id };
+	const known = knownIds(held);
+	if (known(model.id) !== undefined) return { id: model.id };
 	if (model.provider.toLowerCase() === AMAZON_BEDROCK_PROVIDER && BEDROCK_INFERENCE_PROFILE_ARN.test(model.id)) {
 		return { id: model.id };
 	}
-	const known = knownIds(held);
 	const prefixed = longestKnownPrefix(model.id, known);
 	if (prefixed) return prefixed;
 	if (model.provider.toLowerCase() === "openrouter") {
 		for (const fallbackId of getOpenRouterFallbackModelIds(model.id).slice(1)) {
 			const base = known(fallbackId);
 			if (base === undefined) continue;
+			// An `@` the clone's id holds beyond its base's starts a route, whatever it holds.
+			const routeHidden = model.id.split("@").length > base.split("@").length;
 			const variant = model.id.toLowerCase().startsWith(`${base.toLowerCase()}:`)
 				? model.id.slice(base.length + 1).toLowerCase()
 				: undefined;
 			return variant !== undefined && OPENROUTER_VARIANTS[variant] === true
-				? { id: `${base}:${variant}` }
-				: { id: base, idHidden: "suffix" };
+				? { id: `${base}:${variant}`, routeHidden }
+				: { id: base, routeHidden, idHidden: "suffix" };
 		}
 	}
 	return { id: undefined, idHidden: "id" };
 }
 
 /**
- * What a message may print of the identity of a model the registry no longer holds: the bundled catalog `provider/id`
- * it is, or the longest one it starts with up to a `:` or `@` ({@link longestKnownPrefix}, as a held model prints);
+ * What a message may print of the identity of a model the registry no longer holds: the identity exactly as stored,
+ * where it is a bundled catalog `provider/id` ({@link knownIds}) and so leaves nothing out; else the longest bundled id
+ * it starts with up to a `:` or `@` ({@link longestKnownPrefix}, as a held model prints), in that id's own spelling;
  * else the identity cut at the first `@` that can start a route (one after the provider segment and the id's first
  * character, since an id is never empty), whatever the route holds, and an OpenRouter id cut again at its first `:`
  * unless what follows is one of {@link OPENROUTER_VARIANTS} (a requested-id clone's suffix). What comes before that
@@ -951,8 +969,7 @@ function printableGoneIdentity(identity: string): PrintedSelector {
 	if (slash <= 0) return { selector: "an unknown model", routeHidden: false, idHidden: "id" };
 	const provider = identity.slice(0, slash);
 	const known = knownIds(getBundledModels(provider as GeneratedProvider).map(model => model.id));
-	const whole = known(identity.slice(slash + 1));
-	if (whole !== undefined) return { selector: `${provider}/${whole}`, routeHidden: false };
+	if (known(identity.slice(slash + 1)) !== undefined) return { selector: identity, routeHidden: false };
 	const prefixed = longestKnownPrefix(identity.slice(slash + 1), known);
 	if (prefixed) {
 		return { selector: `${provider}/${prefixed.id}`, routeHidden: prefixed.routeHidden, idHidden: prefixed.idHidden };

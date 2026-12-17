@@ -13,7 +13,7 @@ import * as path from "node:path";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import * as accountPoolsModule from "@oh-my-pi/pi-coding-agent/config/account-pools";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { describeModelIdentity, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCompaction, cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
@@ -1072,6 +1072,15 @@ describe("persisted subagent revival", () => {
 			disabledProviders: ["openrouter"],
 			named: "openrouter/arcee-ai/trinity-mini:free (route not shown)",
 		},
+		// Two distinct nanogpt models whose ids differ only in case: each routed identity names its own model.
+		...["qwen/qwen3-235b-a22b", "Qwen/Qwen3-235B-A22B"].map(id => ({
+			label: `the routed nanogpt case-pair model ${id}`,
+			identity: `nanogpt/${id}@deepinfra`,
+			held: ["nanogpt/qwen/qwen3-235b-a22b", "nanogpt/Qwen/Qwen3-235B-A22B"],
+			nonChat: undefined,
+			disabledProviders: [],
+			named: `nanogpt/${id} (route not shown)`,
+		})),
 	])(
 		"names $label as the identity says in a per-call refusal",
 		async ({ identity, held, nonChat, disabledProviders, named }) => {
@@ -1114,6 +1123,30 @@ describe("persisted subagent revival", () => {
 			}
 		},
 	);
+
+	it("names each of two models whose ids differ only in case as itself, whole or cut", async () => {
+		const cwd = makeTempDir("@pi-revive-case-pair-");
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			const modelRegistry = new ModelRegistry(auth, path.join(cwd, "models.yml"), {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			const pair = ["qwen/qwen3-235b-a22b", "Qwen/Qwen3-235B-A22B"];
+			for (const id of pair) {
+				const model = modelRegistry.getAll("all").find(held => held.provider === "nanogpt" && held.id === id);
+				if (!model) throw new Error(`Expected the bundled nanogpt/${id} model`);
+				const identity = `nanogpt/${id}`;
+				// Held, and as the identity of a model the registry no longer holds.
+				expect(describeModelIdentity(identity, model, modelRegistry)).toBe(identity);
+				expect(describeModelIdentity(identity, undefined, modelRegistry)).toBe(identity);
+				expect(describeModelIdentity(`${identity}:MARKERVALUE123`, undefined, modelRegistry)).toBe(
+					`${identity} (suffix not shown)`,
+				);
+			}
+		} finally {
+			auth.close();
+		}
+	});
 
 	it("revives a per-call worker on its exact model, not on a session-local switch", async () => {
 		const models = [perCallModelFixture("coding-router"), perCallModelFixture("switched")];

@@ -1241,8 +1241,9 @@ describe("subagent runtime fallback on a real provider error", () => {
 		);
 		expect(parent.calls).toHaveLength(0);
 		expect(result.exitCode).not.toBe(0);
+		// The `@` inside the URL suffix cannot be told from a route, so it is left out and said so.
 		expect(result.error).toContain(
-			"No working credentials for named subagent model: openrouter/fixture-lab/fixture-named (suffix not shown)",
+			"No working credentials for named subagent model: openrouter/fixture-lab/fixture-named (suffix not shown, route not shown)",
 		);
 		expect(result.error).not.toContain(urlCanary);
 		expect(result.error).not.toContain("probehost.example");
