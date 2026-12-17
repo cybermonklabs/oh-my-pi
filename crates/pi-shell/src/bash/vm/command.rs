@@ -631,13 +631,7 @@ fn assignment_statement(
 			return None;
 		};
 		let word = &unit.words[w as usize];
-		if a.index.is_some()
-			|| word.parks
-			|| word.parts.iter().any(|p| match p {
-				Part::Lit(b) => b.contains(&b'~'),
-				Part::Zsh(_) => true,
-				_ => false,
-			}) {
+		if a.index.is_some() || word.parks || word.parts.iter().any(|p| matches!(p, Part::Zsh(_))) {
 			return None;
 		}
 	}
@@ -736,11 +730,11 @@ fn plain_statement(
 	for &w in words {
 		let word = &unit.words[w as usize];
 		if word.parks
-			|| word.parts.iter().any(|p| match p {
-				Part::Lit(b) => b.contains(&b'~'),
-				Part::Zsh(_) | Part::Compound(_) => true,
-				_ => false,
-			}) {
+			|| word
+				.parts
+				.iter()
+				.any(|p| matches!(p, Part::Zsh(_) | Part::Compound(_)))
+		{
 			return None;
 		}
 	}

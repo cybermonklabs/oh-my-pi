@@ -1842,11 +1842,10 @@ impl Lower {
 	fn part_parks(&self, p: &Part) -> bool {
 		let word = |w: u32| self.unit.words[w as usize].parks;
 		match p {
-			Part::Lit(_)
-			| Part::Quoted(_)
-			| Part::AnsiC(_)
-			| Part::BadSubst(..)
-			| Part::ComsubSyntax { .. } => false,
+			// `~user` reads the password database (`Stop::Probe`), in a word
+			// of its own or one inside a parameter expansion's operand.
+			Part::Lit(b) => b.contains(&b'~'),
+			Part::Quoted(_) | Part::AnsiC(_) | Part::BadSubst(..) | Part::ComsubSyntax { .. } => false,
 			Part::Comsub { .. } | Part::ProcSub { .. } => true,
 			// zsh words are parsed when they expand: any may substitute.
 			Part::Zsh(text) => crate::bash::syntax::zsh::tok::has_token(text),

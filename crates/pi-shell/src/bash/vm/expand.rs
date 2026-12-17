@@ -988,8 +988,14 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	/// Where a `kind` word expands tilde-prefixes (bash expands them after
-	/// `=` and `:` in assignment-like arguments only outside posix mode).
+	/// `=` and `:` in assignment-like arguments only outside posix mode). A
+	/// keyed value of an associative compound assignment expands none (bash:
+	/// `declare -A m=([k]=~root)` keeps `~root`, where `a=([0]=~root)` does
+	/// not).
 	fn tilde_mode(&mut self, kind: WordKind) -> X<Tilde> {
+		if self.assoc_value {
+			return Ok(Tilde::Off);
+		}
 		Ok(match kind {
 			WordKind::Text => Tilde::Off,
 			WordKind::Plain => Tilde::Start,
@@ -1006,7 +1012,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	/// An unquoted literal part with its tilde-prefixes expanded. A prefix
-	/// runs to the first `/` (or `:` in assignment contexts); one that does
+	/// runs to the first `/` or `:` (bash: `echo ~root:x` prints `/root:x`;
+	/// only an assignment context starts a prefix after `:`); one that does
 	/// not end inside this part (a quoted or expanded part follows) or names
 	/// no known directory stays literal. `eq_seen`: the word's first `=` has
 	/// passed.
@@ -1032,7 +1039,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			if cand && c == b'~' {
 				let end = b[j + 1..]
 					.iter()
-					.position(|&d| d == b'/' || (assign && d == b':'))
+					.position(|&d| d == b'/' || d == b':')
 					.map(|k| j + 1 + k)
 					.or_else(|| at.last.then_some(b.len()));
 				if let Some(end) = end

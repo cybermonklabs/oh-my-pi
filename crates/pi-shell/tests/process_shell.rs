@@ -282,7 +282,11 @@ fn links_a_readline_library(path: &std::path::Path) -> bool {
 /// `~user` is that user's home from the password database, in bash
 /// (`tilde_expand_word`, `getpwnam`) as in zsh, and an unknown user's stays
 /// as written: obash's bash left every other user's `~root` as written (seen
-/// on macOS, where the stand-in database's check ran it).
+/// on macOS, where the stand-in database's check ran it). The same inside a
+/// parameter expansion's word, for a builtin, a function and an assignment
+/// (`${v:-~root}` once stopped those commands: the lookup can wait, and the
+/// words were taken for words that cannot), where `~$me` stays as written
+/// (tilde expansion comes before parameter expansion).
 #[test]
 fn a_tilde_with_another_users_name_is_that_users_home() {
 	// SAFETY: getpwnam returns null or an entry in static storage, read
@@ -295,16 +299,28 @@ fn a_tilde_with_another_users_name_is_that_users_home() {
 		}
 		CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()
 	};
-	let script = "echo ~root ~root/x ~no-such-user-pi/x";
-	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", script).go();
+	let script = format!(
+		"echo ~root ~root/x ~no-such-user-pi/x\nunset v; me=root\necho ${{v:-~root}} ${{v-~root/x}} \
+		 ${{v:-~$me}} ${{v:-~no-such-user-pi}}\nx=${{v:-~root}}; echo \"$x\"\nf() {{ echo \"$@\"; \
+		 }}; f ${{v:-~root}}\nw={root_home}/x; echo ${{w#~root}}\necho ~root:x ~no-such-user-pi:x \
+		 a:~root\ndeclare -A m=([k]=~root); a=([0]=~root); echo \"${{m[k]}} ${{a[0]}}\"\n"
+	);
+	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", &script).go();
 	assert_eq!(
 		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
-		(format!("{root_home} {root_home}/x ~no-such-user-pi/x\n"), Some(0)),
+		(
+			format!(
+				"{root_home} {root_home}/x ~no-such-user-pi/x\n{root_home} {root_home}/x ~root \
+				 ~no-such-user-pi\n{root_home}\n{root_home}\n/x\n{root_home}:x ~no-such-user-pi:x \
+				 a:~root\n~root {root_home}\n"
+			),
+			Some(0)
+		),
 		"{}",
 		String::from_utf8_lossy(&ours.stderr)
 	);
 	if let Some(bash) = real_bash() {
-		assert_eq!(ours, Run::script(&bash, "bash", script).go());
+		assert_eq!(ours, Run::script(&bash, "bash", &script).go());
 	}
 }
 
@@ -571,9 +587,11 @@ type LoginRun = Box<dyn Fn(&OsStr) -> Outcome>;
 /// (`DYLD_INSERT_LIBRARIES`; neither obash nor Homebrew's bash is a protected
 /// program) gives the entry of the shell's own user, and no other, the home
 /// ([`PW_INTERPOSER`]); `/etc/profile` is the machine's, which prints
-/// nothing. Before the case, obash under the library must still name root's
-/// own home for `~root`, or a shell that looked up the wrong account would
-/// pass. `None`, the test reported uncompared, where neither can be made.
+/// nothing. Before the case, obash under the library must still name a
+/// witness account's own home for `~witness` (root, daemon or nobody: the
+/// first that is not the test's own user, whose entry the library does
+/// change), or a library that changed every entry would pass.
+/// `None`, the test reported uncompared, where neither can be made.
 fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Option<LoginRun> {
 	if cfg!(target_os = "macos") {
 		let (src, lib) = (dir.join("pw.c"), dir.join("pw.dylib"));
@@ -599,18 +617,30 @@ fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Opti
 				.env_remove("ENV")
 				.go()
 		};
-		// SAFETY: getpwnam returns null or an entry in static storage, read
-		// before any other call can replace it.
-		let root_home = unsafe {
-			let pw = libc::getpwnam(c"root".as_ptr());
-			assert!(!pw.is_null(), "no password database entry for root");
-			CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()
+		// SAFETY: getuid cannot fail; getpwnam returns null or an entry in
+		// static storage, read before any other call can replace it.
+		let witness = unsafe {
+			let me = libc::getuid();
+			[c"root", c"daemon", c"nobody"]
+				.into_iter()
+				.find_map(|name| {
+					let pw = libc::getpwnam(name.as_ptr());
+					(!pw.is_null() && (*pw).pw_uid != me).then(|| {
+						(
+							name.to_string_lossy().into_owned(),
+							CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned(),
+						)
+					})
+				})
 		};
-		let root = run(OsStr::new(env!("CARGO_BIN_EXE_obash")), &["-c", "echo ~root"]);
+		let (name, witness_home) =
+			witness.expect("an account other than the test's user: root, daemon or nobody");
+		let seen = run(OsStr::new(env!("CARGO_BIN_EXE_obash")), &["-c", &format!("echo ~{name}")]);
 		assert_eq!(
-			String::from_utf8_lossy(&root.stdout),
-			format!("{root_home}\n"),
-			"the stand-in password database gives another user's entry the test's home: {root:?}"
+			String::from_utf8_lossy(&seen.stdout),
+			format!("{witness_home}\n"),
+			"the stand-in password database gives another user's entry ({name}) the test's home: \
+			 {seen:?}"
 		);
 		return Some(Box::new(move |program: &OsStr| run(program, &["-l", "-c", "echo body"])));
 	}
