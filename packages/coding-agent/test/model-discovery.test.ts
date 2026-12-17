@@ -4,7 +4,7 @@ import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -4240,15 +4240,17 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("a listed none lets thinking stop for a locked model through proxy and models-list discovery", async () => {
 		// `o3` is locked by the catalog's rules; a gateway that lists `none` says thinking may stop,
-		// so a thinking-off request sends `none` instead of being clamped to the lowest tier.
-		for (const discovery of [{ type: "proxy" }, { type: "openai-models-list" }]) {
+		// so a thinking-off request sends `none` instead of being clamped to the lowest tier. A
+		// model served over the Gemini API never sends `none`, so it keeps its lock.
+		const discovered = async (
+			discovery: { type: string },
+			api: Api,
+			id: string,
+			efforts: string[],
+			endpoint: string,
+		) => {
 			writeRawModelsJson({
-				"locked-gateway": {
-					baseUrl: "http://127.0.0.1:9997",
-					auth: "none",
-					api: "openai-completions",
-					discovery,
-				},
+				"locked-gateway": { baseUrl: "http://127.0.0.1:9997", auth: "none", api, discovery },
 			});
 			const fetchMock: FetchImpl = async input => {
 				const url = String(input);
@@ -4256,10 +4258,10 @@ describe("ModelRegistry runtime discovery", () => {
 					return Response.json({
 						data: [
 							{
-								id: "o3",
+								id,
 								object: "model",
-								supported_endpoint_types: ["openai"],
-								supported_reasoning_levels: [{ effort: "none" }, { effort: "low" }, { effort: "high" }],
+								supported_endpoint_types: [endpoint],
+								supported_reasoning_levels: efforts.map(effort => ({ effort })),
 							},
 						],
 					});
@@ -4268,12 +4270,14 @@ describe("ModelRegistry runtime discovery", () => {
 			};
 			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
 			await registry.refresh();
-			const o3 = registry.find("locked-gateway", "o3");
-			if (!o3 || o3.api !== "openai-completions")
-				throw new Error(`expected o3 over OpenAI Completions (${discovery.type})`);
-			let requestPayload: Record<string, unknown> | undefined;
+			const model = registry.find("locked-gateway", id);
+			if (!model) throw new Error(`expected ${id} through ${String(discovery.type)}`);
+			return model;
+		};
+		const thinkingOffEffort = async (model: Model) => {
+			let payload: Record<string, unknown> | undefined;
 			const chatFetch: FetchImpl = async (_input, init) => {
-				requestPayload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
+				payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
 				const events = [
 					{ id: "chatcmpl-locked", choices: [{ index: 0, delta: { role: "assistant", content: "OK" } }] },
 					{ id: "chatcmpl-locked", choices: [{ index: 0, finish_reason: "stop", delta: {} }] },
@@ -4281,17 +4285,39 @@ describe("ModelRegistry runtime discovery", () => {
 				const body = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\ndata: [DONE]\n\n`;
 				return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 			};
-			await streamOpenAICompletions(
-				o3 as Model<"openai-completions">,
+			// streamSimple applies the lock: a locked model's thinking-off request is clamped.
+			await streamSimple(
+				model,
 				{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
 				{ apiKey: "TEST_KEY", fetch: chatFetch, disableReasoning: true },
 			).result();
-			expect([discovery.type, o3.thinking?.requiresEffort, requestPayload?.reasoning_effort]).toEqual([
+			return payload?.reasoning_effort;
+		};
+		const rows: unknown[] = [];
+		for (const discovery of [{ type: "proxy" }, { type: "openai-models-list" }]) {
+			const unlocked = await discovered(discovery, "openai-completions", "o3", ["none", "low", "high"], "openai");
+			const locked = await discovered(discovery, "openai-completions", "o3", ["low", "high"], "openai");
+			const gemini = await discovered(
+				discovery,
+				"google-generative-ai",
+				"gemini-2.5-pro",
+				["none", "low", "high"],
+				"gemini",
+			);
+			rows.push([
 				discovery.type,
-				false,
-				"none",
+				unlocked.thinking?.requiresEffort,
+				await thinkingOffEffort(unlocked),
+				locked.thinking?.requiresEffort,
+				await thinkingOffEffort(locked),
+				gemini.thinking?.requiresEffort,
+				gemini.thinking?.mode,
 			]);
 		}
+		expect(rows).toEqual([
+			["proxy", false, "none", true, "low", true, "budget"],
+			["openai-models-list", false, "none", true, "low", true, "budget"],
+		]);
 	});
 
 	test("proxy discovery pins an advertised ladder's default so catalog policy cannot inject a tier it omits", async () => {

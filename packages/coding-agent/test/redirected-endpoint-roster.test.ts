@@ -1355,12 +1355,13 @@ describe("ModelRegistry runtime discovery", () => {
 					const none = { supported_reasoning_levels: ["none", "low", "high"] };
 					expect([
 						await lockAt(none),
+						await lockAt(levels, "google/gemini-2.5-pro"),
 						await lockAt(none, "google/gemini-2.5-pro"),
 						await lockAt(levels, "acme/zeta-thinking"),
 						await lockAt(none, "acme/zeta-thinking"),
 						// An explicit lock outranks the listed `none`.
 						await lockAt({ ...none, reasoning_required: true }),
-					]).toEqual([false, false, true, false, true]);
+					]).toEqual([false, true, false, true, false, true]);
 				});
 
 				test("reads the `reasoning` object whole and keeps the catalog's default when it names none", async () => {
