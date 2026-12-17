@@ -320,10 +320,11 @@ export interface OwnFields {
  *   `reasoning` there, else top level), else `supports_reasoning`, else whether
  *   `supported_parameters` lists `reasoning`
  * - effort levels, unless the answer above is no: the row's ladder
- *   ({@link extractAdvertisedLadder}: `supported_reasoning_levels`, under
- *   `metadata` or top level, read past the row's `reasoning: false` so a stated
- *   `own.reasoning` of true keeps it), else the `reasoning.supported_efforts`
- *   object {@link mapOpenRouterThinking} reads
+ *   ({@link extractAdvertisedLadder}: `supported_reasoning_levels` with
+ *   `default_reasoning_level`, under `metadata` or top level, read past the
+ *   row's `reasoning: false` so a stated `own.reasoning` of true keeps it), else
+ *   the `reasoning.supported_efforts` object with `default_effort` and
+ *   `mandatory`, under `metadata` or top level ({@link mapOpenRouterThinking})
  *
  * `own` gives what the provider's list states under its own field names; it
  * outranks the table for each field it gives.
@@ -345,7 +346,8 @@ export function withEndpointDescription<TApi extends Api>(
 	const parameters = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : undefined;
 	// One answer to whether the model reasons: what the list states under its own
 	// name, else the row's `reasoning: false`, else the table's fields. The row's
-	// ladder is read whatever answered, so a stated `true` keeps it.
+	// ladder is read unless the answer is no; it ignores the row's `reasoning:
+	// false`, so a stated `true` keeps it.
 	const reasons =
 		own.reasoning ??
 		(rowDeniesReasoning(entry)
