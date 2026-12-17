@@ -2735,12 +2735,12 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 	let busy = r#"{B} & {C} & {A} & until [ -e "$F.end" ]; do :; done; echo end"#;
 	let subst = r#"{B} & {C} & {A} & until [ -e "$F.end" ]; do :; done; :; x=$(:); echo end"#;
 	let mid =
-		r#"{B} & {C} & {A} & until [ -e "$F.end" ]; do :; done; echo mid; /bin/true; echo end"#;
+		r#"{B} & {C} & {A} & until [ -e "$F.end" ]; do :; done; echo mid; /usr/bin/true; echo end"#;
 	let a_waits = "{A} & wait; echo end";
 	let a_busy = r#"{A} & until [ -e "$F.end" ]; do :; done; echo end"#;
-	let a_mid = r#"{A} & until [ -e "$F.end" ]; do :; done; echo mid; /bin/true; echo end"#;
+	let a_mid = r#"{A} & until [ -e "$F.end" ]; do :; done; echo mid; /usr/bin/true; echo end"#;
 	let read = |print: &str| format!(r#"read -r x <"$F.go"; {print} chld"#);
-	let guard = format!(r#"{bt}; [ -n "$g" ] || {{ g=1; /bin/true & wait "$!"; }}; echo T"#);
+	let guard = format!(r#"{bt}; [ -n "$g" ] || {{ g=1; /usr/bin/true & wait "$!"; }}; echo T"#);
 	let procsub = "exec 4< <({P}); ";
 	let fn_writes = |tail: &str| format!("TRAPCHLD() {{ {zt}; print chld{tail}; }}; ");
 	let three = lines("chld chld chld end");
@@ -2757,16 +2757,22 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 			format!("{}{subst}", trap(&format!("{bt}; {}", read("echo")))),
 			lines("chld chld chld chld end"),
 		),
-		// A wait of the trap's own reaps the children that ended: dropped.
+		// A wait of the trap's own reaps the children that ended: dropped. The
+		// trap's own child ({D}) still runs when that wait starts, so the wait
+		// reaps the others first whatever order the kernel returns zombies in.
 		("bash", format!("{}{jobs}", trap(&format!("{bt}; /bin/echo chld"))), one.clone()),
 		("bash", format!("{}{busy}", trap(&format!("{bt}; /bin/echo chld"))), one.clone()),
-		("bash", format!("{}{jobs}", trap(&format!("{bt}; echo chld; /bin/true"))), one.clone()),
+		("bash", format!("{}{jobs}", trap(&format!("{bt}; echo chld; {{D}}"))), one.clone()),
 		(
 			"bash",
-			format!("{}{jobs}", trap(&format!(r#"{bt}; echo chld; /bin/true & wait "$!""#))),
+			format!("{}{jobs}", trap(&format!(r#"{bt}; echo chld; {{D}} & wait "$!""#))),
 			one.clone(),
 		),
-		("bash", format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$(:)"))), one.clone()),
+		(
+			"bash",
+			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$(exec >&-; {{D}})"))),
+			one.clone(),
+		),
 		// Between commands: kept until the next child is reaped, or for ever.
 		(
 			"bash",
@@ -2776,7 +2782,7 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 		("bash", format!("{}{busy}", trap(&format!("{bt}; echo chld"))), one.clone()),
 		(
 			"bash",
-			format!("{}{mid}", trap(&format!("{bt}; echo chld; /bin/true"))),
+			format!("{}{mid}", trap(&format!("{bt}; echo chld; /usr/bin/true"))),
 			lines("chld mid chld chld chld chld end"),
 		),
 		// The trap's own job, waited for with `wait "$!"`, or its program.
@@ -2785,7 +2791,7 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 		("bash", format!("{}{a_mid}", trap(&guard)), lines("T mid T T end")),
 		(
 			"bash",
-			format!("{}{a_mid}", trap(&format!("{bt}; /bin/true; echo T"))),
+			format!("{}{a_mid}", trap(&format!("{bt}; /usr/bin/true; echo T"))),
 			lines("T mid T T end"),
 		),
 		// A process substitution opened before the trap ends while it runs.
@@ -2853,25 +2859,32 @@ fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
 /// standard output on a pipe this test filled, so the trap's line waits
 /// until the test reads; what it printed, or why the run failed. Its
 /// standard error must be empty but for bash's `bad value in
-/// trap_list[17]` warnings where `warns`.
+/// trap_list[N]` warnings where `warns` (N is the platform's `SIGCHLD`: 17
+/// on Linux, 20 on macOS).
 ///
-/// `{A}`, `{B}`, `{C}` and `{P}` in `script` are children that each hold a
-/// FIFO of their own, `$F.g<x>`, write their pid to `$F.<x>`, block reading
-/// it and make `$F.<x>.done` as they end. One FIFO each: XNU gives a FIFO's
-/// end of file to one blocked reader and then takes it back (`fifo_read`
-/// clears `SS_CANTRCVMORE`), so a second reader of a shared one never ends
-/// (the macOS hang of runs 49939506067 and 49942187812).
+/// `{A}`, `{B}`, `{C}`, `{D}` and `{P}` in `script` are children that each
+/// hold a FIFO of their own, `$F.g<x>`, write their pid to `$F.<x>`, block
+/// reading it and make `$F.<x>.done` as they end. One FIFO each: XNU gives a
+/// FIFO's end of file to one blocked reader and then takes it back
+/// (`fifo_read` clears `SS_CANTRCVMORE`), so a second reader of a shared
+/// one never ends (the macOS hang of runs 49939506067 and 49942187812).
+/// `{D}` is the trap's own program, so it has no single quotes: the trap's
+/// text is in single quotes.
 ///
 /// The steps, each a fact the test waits for rather than a time: every
-/// child holds its FIFO; `A`'s goes, `A` ends, and the trap marks `$F.t`
-/// and blocks (its write, a `read` of the FIFO `$F.go`, its program's
-/// write); once the shell and all below it are blocked ([`quiet_below`]),
-/// the other FIFOs go and their children end; once all are blocked again,
-/// by then each shell has taken in their ends or left them for later, the
-/// test makes `$F.end`, gives `$F.go` its lines and reads the output to its
-/// end. Bounded: a failed step, or a shell still running after
-/// [`EVENT_LIMIT`], kills the whole group, and the output is waited for at
-/// most [`EVENT_LIMIT`] more, as a child outside the group could hold it.
+/// child but `D` holds its FIFO, and a shell that waits for its jobs blocks
+/// in that wait; `A`'s goes, `A` ends, and the trap marks
+/// `$F.t` and blocks (its write, a `read` of the FIFO `$F.go`, its
+/// program's write); once the shell and all below it are blocked
+/// ([`quiet_below`]), the FIFOs of `B`, `C` and `P` go and their children
+/// end; once all are blocked again, by then each shell has taken in their
+/// ends or left them for later, the test makes `$F.end`, gives `$F.go` its
+/// lines and reads the output to its end. With a `D`, once `D` holds its
+/// FIFO and all are blocked again (the shell in its wait for `D`, having
+/// reaped every child that had ended), `D`'s FIFO goes too. Bounded: a
+/// failed step, or a shell still running after [`EVENT_LIMIT`], kills the
+/// whole group, and the output is waited for at most [`EVENT_LIMIT`] more,
+/// as a child outside the group could hold it.
 fn trap_running_run(
 	shell: &OsStr,
 	name: &'static str,
@@ -2899,20 +2912,38 @@ fn trap_running_run(
 			.open(at(ext))
 			.expect("open the FIFO")
 	};
+	// A shell that waits for its jobs (`& wait;`) must be in `wait` when `A`
+	// ends: an `A` that ends before, between commands, starts the trap the
+	// check between commands runs, which keeps the later runs for good (bash
+	// 5.3.20 printed `chld end` so once in 20 runs here, at load 600).
+	let waits = script.contains("& wait;");
 	let mut script = script.to_owned();
 	let mut gates = Vec::new();
-	for c in ['A', 'B', 'C', 'P'] {
+	for c in ['A', 'B', 'C', 'D', 'P'] {
 		let mark = format!("{{{c}}}");
 		if script.contains(&mark) {
 			let x = c.to_ascii_lowercase();
-			let child = format!(
-				"/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3; : >\"$F.{x}.done\"'"
-			);
+			let child = if c == 'D' {
+				format!(
+					r#"/bin/sh -c "exec 3<\"\$F.g{x}\"; echo \$\$ >\"\$F.{x}\"; read y <&3; : >\"\$F.{x}.done\"""#
+				)
+			} else {
+				format!(
+					"/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3; : \
+					 >\"$F.{x}.done\"'"
+				)
+			};
 			script = script.replace(&mark, &child);
 			gates.push((x, fifo(&format!(".g{x}"))));
 		}
 	}
-	let names: Vec<char> = gates.iter().map(|(x, _)| *x).collect();
+	// The children there before the trap runs; `D` is the trap's own.
+	let names: Vec<char> = gates
+		.iter()
+		.map(|(x, _)| *x)
+		.filter(|x| *x != 'd')
+		.collect();
+	let own = gates.iter().any(|(x, _)| *x == 'd');
 	let mut go = fifo(".go");
 	let (out, filled) = io::pipe().expect("a pipe for the output");
 	let fd = filled.as_raw_fd();
@@ -2936,45 +2967,53 @@ fn trap_running_run(
 	let err = child.stderr.take().expect("the shell's error pipe");
 	let marked = |ext: &str| fs::metadata(at(ext)).is_ok_and(|m| m.len() > 0);
 	let deadline = Instant::now() + EVENT_LIMIT;
-	let stepped =
-		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
-			let mut until = |what: &str, done: &dyn Fn() -> bool| {
-				while !done() {
-					if let Ok(Some(status)) = child.try_wait() {
-						return Err(format!("the shell ended ({status}) before {what}"));
-					}
-					if Instant::now() >= deadline {
-						return Err(format!("no {what} after {EVENT_LIMIT:?}"));
-					}
-					std::thread::sleep(Duration::from_millis(5));
-				}
-				Ok(())
-			};
-			until("children holding their FIFOs", &|| names.iter().all(|x| marked(&format!(".{x}"))))?;
-			gates.retain(|(x, _)| *x != 'a');
-			until("trap run", &|| marked(".t"))?;
-			quiet_below(pid);
-			gates.clear();
-			until("ends of the other children", &|| {
-				names
-					.iter()
-					.filter(|x| **x != 'a')
-					.all(|x| at(&format!(".{x}.done")).exists())
-			})?;
-			quiet_below(pid);
-			fs::write(at(".end"), "").expect("make $F.end");
-			go.write_all(&b"go\n".repeat(8))
-				.expect("give the trap its lines");
-			Ok(())
-		}))
-		.unwrap_or_else(|panic| {
+	// Wait for `done`; an error once the shell ended or at the deadline.
+	let until = |child: &mut std::process::Child, what: &str, done: &dyn Fn() -> bool| {
+		while !done() {
+			if let Ok(Some(status)) = child.try_wait() {
+				return Err(format!("the shell ended ({status}) before {what}"));
+			}
+			if Instant::now() >= deadline {
+				return Err(format!("no {what} after {EVENT_LIMIT:?}"));
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		Ok(())
+	};
+	// Steps, with a panic in one (a bound of `quiet_below`) as their error.
+	let caught = |steps: &mut dyn FnMut() -> Result<(), String>| {
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(steps)).unwrap_or_else(|panic| {
 			let text = panic
 				.downcast_ref::<String>()
 				.map(String::as_str)
 				.or_else(|| panic.downcast_ref::<&str>().copied())
 				.unwrap_or("a panic");
 			Err(format!("a step failed: {text}"))
-		});
+		})
+	};
+	let mut stepped = caught(&mut || {
+		until(&mut child, "children holding their FIFOs", &|| {
+			names.iter().all(|x| marked(&format!(".{x}")))
+		})?;
+		if waits {
+			quiet_below(pid);
+		}
+		gates.retain(|(x, _)| *x != 'a');
+		until(&mut child, "trap run", &|| marked(".t"))?;
+		quiet_below(pid);
+		gates.retain(|(x, _)| *x == 'd');
+		until(&mut child, "ends of the other children", &|| {
+			names
+				.iter()
+				.filter(|x| **x != 'a')
+				.all(|x| at(&format!(".{x}.done")).exists())
+		})?;
+		quiet_below(pid);
+		fs::write(at(".end"), "").expect("make $F.end");
+		go.write_all(&b"go\n".repeat(8))
+			.expect("give the trap its lines");
+		Ok(())
+	});
 	if stepped.is_err() {
 		kill_group();
 	}
@@ -2989,6 +3028,17 @@ fn trap_running_run(
 		});
 	}
 	drop(tx);
+	if own && stepped.is_ok() {
+		stepped = caught(&mut || {
+			until(&mut child, "the trap's own child holding its FIFO", &|| marked(".d"))?;
+			quiet_below(pid);
+			gates.clear();
+			Ok(())
+		});
+		if stepped.is_err() {
+			kill_group();
+		}
+	}
 	let end = Instant::now() + EVENT_LIMIT;
 	let status = loop {
 		match child.try_wait() {
@@ -3015,9 +3065,10 @@ fn trap_running_run(
 		unreachable!("both read")
 	};
 	let printed = String::from_utf8_lossy(&out).replace('.', "");
+	let warning = format!("run_pending_traps: bad value in trap_list[{}]", libc::SIGCHLD);
 	let errors: String = String::from_utf8_lossy(&err)
 		.lines()
-		.filter(|l| !(warns && l.contains("run_pending_traps: bad value in trap_list[17]")))
+		.filter(|l| !(warns && l.contains(&warning)))
 		.collect();
 	stepped?;
 	match status {
@@ -3028,48 +3079,63 @@ fn trap_running_run(
 }
 
 /// Wait until process `pid` and every process below it is blocked, stopped
-/// or a zombie, each of its threads: on Linux every task's state in
-/// `/proc`, where [`pty_support::wait_blocked`] reads the main thread's
-/// alone (obash's helper threads take the ends of its children), and on
-/// macOS that wait, which counts every running thread. Bounded by
+/// or a zombie, each of its threads, in two looks in a row 5 ms apart: on
+/// Linux every task's state in `/proc`, where [`pty_support::wait_blocked`]
+/// reads the main thread's alone (obash's helper threads take the ends of
+/// its children), and on macOS the threads `proc_pidinfo` counts as running
+/// ([`pty_support::running_below`]). One look is not enough: it reads a
+/// parent before its children, and a child whose exit comes in between
+/// shows as a zombie while the `SIGCHLD` it sent still wakes the parent;
+/// the second look reads the parent after that. Bounded by
 /// [`EVENT_LIMIT`]: then it fails, naming the threads still running.
 fn quiet_below(pid: libc::pid_t) {
+	/// The running threads (state `R` or `D`) of `pid` and of the processes
+	/// below it, into `out`.
 	#[cfg(target_os = "linux")]
-	{
-		/// The running threads (state `R` or `D`) of `pid` and of the
-		/// processes below it, into `out`.
-		fn running(pid: libc::pid_t, out: &mut Vec<String>) {
-			let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
-				return;
-			};
-			for task in tasks.flatten() {
-				if let Ok(stat) = fs::read_to_string(task.path().join("stat"))
-					&& let Some(close) = stat.rfind(')')
-					&& matches!(stat[close + 1..].split_whitespace().next(), Some("R" | "D"))
-				{
-					out.push(stat.clone());
-				}
-				for kid in fs::read_to_string(task.path().join("children"))
-					.unwrap_or_default()
-					.split_whitespace()
-					.filter_map(|kid| kid.parse().ok())
-				{
-					running(kid, out);
-				}
+	fn running(pid: libc::pid_t, out: &mut Vec<String>) {
+		let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+			return;
+		};
+		for task in tasks.flatten() {
+			if let Ok(stat) = fs::read_to_string(task.path().join("stat"))
+				&& let Some(close) = stat.rfind(')')
+				&& matches!(stat[close + 1..].split_whitespace().next(), Some("R" | "D"))
+			{
+				out.push(stat.clone());
+			}
+			for kid in fs::read_to_string(task.path().join("children"))
+				.unwrap_or_default()
+				.split_whitespace()
+				.filter_map(|kid| kid.parse().ok())
+			{
+				running(kid, out);
 			}
 		}
+	}
+	/// The processes with a running thread, `pid` and below, into `out`.
+	#[cfg(target_os = "macos")]
+	fn running(pid: libc::pid_t, out: &mut Vec<String>) {
+		let mut found = Vec::new();
+		pty_support::running_below(pid, &mut found);
+		out.extend(found.into_iter().map(|p| format!("{p:?}")));
+	}
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	{
 		let deadline = Instant::now() + EVENT_LIMIT;
-		loop {
+		let mut quiet = 0;
+		while quiet < 2 {
 			let mut out = Vec::new();
 			running(pid, &mut out);
 			if out.is_empty() {
-				return;
+				quiet += 1;
+			} else {
+				quiet = 0;
+				assert!(Instant::now() < deadline, "after {EVENT_LIMIT:?}, still running: {out:?}");
 			}
-			assert!(Instant::now() < deadline, "after {EVENT_LIMIT:?}, still running: {out:?}");
 			std::thread::sleep(Duration::from_millis(5));
 		}
 	}
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	pty_support::wait_blocked(pid);
 }
 

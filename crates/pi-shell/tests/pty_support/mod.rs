@@ -1342,7 +1342,7 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 /// ([`wait_blocked`]); one gone is none. The Linux reading is the state
 /// `R` or `D` of `/proc/PID/stat`.
 #[cfg(target_os = "macos")]
-fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
+pub fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	if running_itself(pid, out) {
 		for kid in children(pid) {
 			running_below(kid, out);
