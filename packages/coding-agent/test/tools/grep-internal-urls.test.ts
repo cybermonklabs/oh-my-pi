@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as capability from "@oh-my-pi/pi-coding-agent/capability";
@@ -520,6 +523,34 @@ describe("GrepTool internal URL resolution", () => {
 		// Mutable local:// sources keep a hashline section header plus numbered match lines.
 		expect(text).toMatch(/^\[[^#\r\n]+#[0-9A-F]{4}\]$/m);
 		expect(text).toMatch(/^\*\d+:.*needle/m);
+	});
+
+	// A local:// URL and its backing path name one file: grep tags each, and a write between the two
+	// tags gives them different snapshots. Each alias's rows are judged against its own snapshot.
+	it("judges each alias of one file against its own snapshot when the file changes between their tags", async () => {
+		const localRoot = path.join(artifactsDir, "local");
+		await fs.mkdir(localRoot, { recursive: true });
+		const hostPath = path.join(localRoot, "plan.md");
+		await Bun.write(hostPath, "keep\nneedle old\nkeep\n");
+		LocalProtocolHandler.setOverride({ getArtifactsDir: () => artifactsDir, getSessionId: () => "session" });
+		const session = createSession({ hasEditTool: true });
+		const store = getEditStore(session);
+		const recordSnapshotFile = store.recordSnapshotFile.bind(store);
+		let mints = 0;
+		const spy = vi.spyOn(store, "recordSnapshotFile").mockImplementation((snapshotPath, seenLines) => {
+			const tag = recordSnapshotFile(snapshotPath, seenLines);
+			if (++mints === 1) writeFileSync(hostPath, "keep\nneedle new\nkeep\n");
+			return tag;
+		});
+		const text = getResultText(
+			await new GrepTool(session).execute("aliases", { pattern: "^needle", path: `${hostPath};local://plan.md` }),
+		);
+		spy.mockRestore();
+		expect(new Set([...text.matchAll(/#([0-9A-F]{4})$/gm)].map(match => match[1])).size).toBe(2);
+		await new EditTool(session, "hashline").execute("edit-alias", {
+			input: `[${hostPath}#${store.headHash(hostPath)}]\nPUT 2.=2:\n+EDITED\n`,
+		});
+		expect(await fs.readFile(hostPath, "utf8")).toBe("keep\nneedle new\nkeep\n");
 	});
 
 	it("accepts the single-slash local:/ spelling in find and search like read", async () => {

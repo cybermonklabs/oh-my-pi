@@ -1,5 +1,5 @@
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -431,6 +431,68 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		}
 		return tag;
 	});
+}
+
+/**
+ * Latest change time (ns) of what `target` names: its own mtime and ctime (`lstat`), and through a
+ * symlink those of what it points at too. Undefined when either cannot be read.
+ */
+async function pathChangeNs(target: string): Promise<bigint | undefined> {
+	const own = await lstat(target, { bigint: true }).catch(() => null);
+	if (!own) return undefined;
+	let latest = own.mtimeNs > own.ctimeNs ? own.mtimeNs : own.ctimeNs;
+	if (own.isSymbolicLink()) {
+		const pointed = await stat(target, { bigint: true }).catch(() => null);
+		if (!pointed) return undefined;
+		if (pointed.mtimeNs > latest) latest = pointed.mtimeNs;
+		if (pointed.ctimeNs > latest) latest = pointed.ctimeNs;
+	}
+	return latest;
+}
+
+/**
+ * The files of `filePaths` whose path may no longer name the text a search that started at `sinceNs`
+ * read: the file, its symlink (retargeted), or a directory from the file's own up to the widest search
+ * root holding it (renamed into place, or a directory symlink retargeted or its target renamed) changed
+ * at or after `sinceNs`, or could not be stat'ed. A file under no root walks its own directory only.
+ * A rename moves the ctime of the entry it moves, and a ctime, unlike an mtime, cannot be set back.
+ */
+async function filesChangedSince(
+	filePaths: readonly string[],
+	searchRoots: readonly string[],
+	sinceNs: bigint,
+): Promise<Set<string>> {
+	const changeNsByPath = new Map<string, Promise<bigint | undefined>>();
+	const changeNs = (target: string): Promise<bigint | undefined> => {
+		let pending = changeNsByPath.get(target);
+		if (!pending) {
+			pending = pathChangeNs(target);
+			changeNsByPath.set(target, pending);
+		}
+		return pending;
+	};
+	const changed = new Set<string>();
+	await Promise.all(
+		filePaths.map(async filePath => {
+			const dir = path.dirname(filePath);
+			let root = dir;
+			for (const candidate of searchRoots) {
+				const relative = path.relative(candidate, dir);
+				const holds =
+					relative === "" ||
+					(relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+				if (holds && candidate.length < root.length) root = candidate;
+			}
+			const targets = [filePath];
+			for (let current = dir; ; current = path.dirname(current)) {
+				targets.push(current);
+				if (current === root || path.dirname(current) === current) break;
+			}
+			const times = await Promise.all(targets.map(changeNs));
+			if (times.some(ns => ns === undefined || ns >= sinceNs)) changed.add(filePath);
+		}),
+	);
+	return changed;
 }
 
 /**
@@ -1309,14 +1371,17 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
 					}
 				}
-				// Each tagged file's snapshot lines, copied out of the store (byHashText copies the whole text)
-				// at most once per file, and only when a row has to be judged against them.
-				const snapshotLinesByPath = new Map<string, string[] | null>();
+				// Each tagged snapshot's lines, copied out of the store (byHashText copies the whole text) at
+				// most once per snapshot, and only when a row has to be judged against them. A snapshot is a
+				// path and a tag: two aliases of one file (a local:// URL and its backing path) can be
+				// tagged on either side of a write.
+				const snapshotLinesBySnapshot = new Map<string, string[] | null>();
 				const snapshotLinesOf = (tag: { tag: string; path: string }): string[] | null => {
-					let lines = snapshotLinesByPath.get(tag.path);
+					const key = `${tag.path}\0${tag.tag}`;
+					let lines = snapshotLinesBySnapshot.get(key);
 					if (lines === undefined) {
 						lines = getEditStore(this.session).byHashText(tag.path, tag.tag)?.split("\n") ?? null;
-						snapshotLinesByPath.set(tag.path, lines);
+						snapshotLinesBySnapshot.set(key, lines);
 					}
 					return lines;
 				};
@@ -1470,18 +1535,22 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (Buffer.byteLength(suffix) <= reserved) break;
 				}
 				const keptPhysical = truncation.truncated ? (truncation.outputLines ?? 0) : physicalLines;
-				// grep printed each row from its search, but minted the tag from a later read of the file. A file
-				// whose change time is older than the search start (less the racy window) was not written
-				// since, so both reads saw the same text; any other tagged file has each row it would record
-				// as seen compared with its snapshot line first.
-				const changedSinceSearch = new Set<string>();
-				await Promise.all(
-					renderedFiles.map(async ({ relativePath, hashContext }) => {
-						if (!hashContext) return;
-						const st = await stat(hashContext.path, { bigint: true }).catch(() => null);
-						const changedNs = st ? (st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs) : undefined;
-						if (changedNs === undefined || changedNs >= searchStartNs) changedSinceSearch.add(relativePath);
-					}),
+				// grep printed each row from its search, but minted the tag from a later read of the path. A
+				// path whose file, link and directories up to the search root all last changed before the
+				// search start (less the racy window) names the text both reads saw; any other tagged file
+				// has each row it would record as seen compared with its snapshot line first.
+				const searchRoots = (multiTargets?.map(target => target.basePath) ?? exactFilePaths ?? [searchPath])
+					.filter(base => !router.canHandle(base))
+					.map(base => path.resolve(this.session.cwd, base));
+				const taggedFiles = new Map<string, string>();
+				for (const { relativePath, hashContext } of renderedFiles) {
+					if (hashContext) taggedFiles.set(relativePath, hashContext.path);
+				}
+				const changedPaths = await filesChangedSince([...taggedFiles.values()], searchRoots, searchStartNs);
+				const changedSinceSearch = new Set(
+					[...taggedFiles]
+						.filter(([, filePath]) => changedPaths.has(filePath))
+						.map(([relativePath]) => relativePath),
 				);
 				// Native grep prints a line trimmed of trailing Unicode white space (Rust's `trim_end`), with a
 				// byte-order mark on line 1 that the snapshot drops; a row spanning lines is checked by its

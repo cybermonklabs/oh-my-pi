@@ -11,6 +11,7 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import { unlinkSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
@@ -28,6 +29,7 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 import { normalizeToLF } from "@oh-my-pi/pi-coding-agent/edit/normalize";
 import { RACY_STAMP_WINDOW_MS } from "@oh-my-pi/pi-coding-agent/tools/racy-stamp";
+import { lastContentLine, lfNormalizedLength } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as piNatives from "@oh-my-pi/pi-natives";
 
@@ -989,6 +991,39 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			});
 		}
 
+		// write.ts measures a read projection without normalizing it; its copy-free helpers must give
+		// what normalizeToLF would, over random text dense in CR runs, lone CRs and blank lines.
+		it("write's lfNormalizedLength and lastContentLine agree with normalizeToLF", () => {
+			const alphabet = ["a", "b", " ", "\t", "\r", "\r", "\n"];
+			// mulberry32: a seeded generator, so a failure names a string that reproduces.
+			let seed = 0x5eed;
+			const random = () => {
+				seed = (seed + 0x6d2b79f5) | 0;
+				let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+				t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+				return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+			};
+			// The last non-blank line of normalized text, as write.ts's notice scan reads it.
+			const lastLine = (text: string): string | undefined => {
+				let end = text.length;
+				while (end > 0) {
+					const start = text.lastIndexOf("\n", end - 1) + 1;
+					const line = text.slice(start, end);
+					if (line.trim().length > 0) return line;
+					end = start - 1;
+				}
+				return undefined;
+			};
+			for (let run = 0; run < 5_000; run++) {
+				const length = Math.floor(random() * 24);
+				let text = "";
+				for (let index = 0; index < length; index++) text += alphabet[Math.floor(random() * alphabet.length)];
+				const normalized = normalizeToLF(text);
+				expect({ text, length: lfNormalizedLength(text) }).toEqual({ text, length: normalized.length });
+				expect({ text, line: lastContentLine(text) }).toEqual({ text, line: lastLine(normalized) });
+			}
+		});
+
 		it("read: the line shown as 6 is the line an edit of 6 replaces, and the lone CR stays", async () => {
 			const filePath = path.join(tmpDir, "lone-cr-read.txt");
 			await fs.writeFile(filePath, probe);
@@ -1059,16 +1094,16 @@ describe("read tool column truncation vs hashline snapshot", () => {
 
 		// A file last written before the search start minus the racy window is trusted on its change
 		// time alone; one written during the search is checked against its snapshot. The clock is set
-		// just past that window from the file's own change time instead of waiting it out.
-		async function ageFile(filePath: string, byMs: number): Promise<void> {
-			const { ctimeMs } = await fs.stat(filePath);
-			setSystemTime(new Date(Math.ceil(ctimeMs) + RACY_STAMP_WINDOW_MS + byMs));
+		// `byMs` past that window from the latest change time among `paths` instead of waiting it out.
+		async function ageAll(paths: readonly string[], byMs: number): Promise<void> {
+			const ctimes = await Promise.all(paths.map(async target => (await fs.lstat(target)).ctimeMs));
+			setSystemTime(new Date(Math.ceil(Math.max(...ctimes)) + RACY_STAMP_WINDOW_MS + byMs));
 		}
 
 		it("checks a file written before the search that changes during it", async () => {
 			const filePath = path.join(tmpDir, "race-old-changed.txt");
 			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
-			await ageFile(filePath, 200);
+			await ageAll([filePath, tmpDir], 200);
 			// The write during the search is stamped with the moved clock's "now", after the search start.
 			const { session } = await grepWhileChanging(filePath, async () => {
 				await fs.writeFile(filePath, "keep\nneedle new\nkeep\n");
@@ -1081,13 +1116,152 @@ describe("read tool column truncation vs hashline snapshot", () => {
 		it("trusts a file written before the search without copying its snapshot", async () => {
 			const filePath = path.join(tmpDir, "race-old-unchanged.txt");
 			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
-			await ageFile(filePath, 200);
+			await ageAll([filePath, tmpDir], 200);
 			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
 			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
 			await new GrepTool(session).execute("grep-race-old", { pattern: "^needle", path: filePath });
 			expect(byHashText).not.toHaveBeenCalled();
 			await editLine2(session, filePath);
 			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nEDITED\nkeep\n");
+		});
+
+		// The changes below happen in real time, after a clock set 1 ms past the window: each one's
+		// change time is real "now", after the search start, while every file's mtime is old. The
+		// pause lets the real clock pass the search start even on a file system with coarse stamps.
+		const settle = () => Bun.sleep(50);
+
+		it("checks a file rewritten during the search with its mtime set back", async () => {
+			const filePath = path.join(tmpDir, "race-mtime-back.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageAll([filePath, tmpDir], 1);
+			const { session, grepText } = await grepWhileChanging(filePath, async () => {
+				await settle();
+				await fs.writeFile(filePath, "keep\nneedle new\nkeep\n");
+				// `touch -d`: the mtime goes back, the ctime cannot.
+				await fs.utimes(filePath, new Date("2000-01-01T00:00:00Z"), new Date("2000-01-01T00:00:00Z"));
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("checks a file whose symlink is retargeted during the search", async () => {
+			const oldPath = path.join(tmpDir, "race-link-old.txt");
+			const newPath = path.join(tmpDir, "race-link-new.txt");
+			const linkPath = path.join(tmpDir, "race-link.txt");
+			await fs.writeFile(oldPath, "keep\nneedle old\nkeep\n");
+			await fs.writeFile(newPath, "keep\nneedle new\nkeep\n");
+			await fs.symlink(oldPath, linkPath);
+			await ageAll([oldPath, newPath, linkPath, tmpDir], 1);
+			const { session, grepText } = await grepWhileChanging(linkPath, async () => {
+				await settle();
+				await fs.symlink(newPath, `${linkPath}.next`);
+				await fs.rename(`${linkPath}.next`, linkPath);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, linkPath);
+			expect(await fs.readFile(newPath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("checks a file whose directory is swapped during the search", async () => {
+			const dir = path.join(tmpDir, "race-dir");
+			const next = path.join(tmpDir, "race-dir-next");
+			await fs.mkdir(dir);
+			await fs.mkdir(next);
+			await fs.writeFile(path.join(dir, "f.txt"), "keep\nneedle old\nkeep\n");
+			await fs.writeFile(path.join(next, "f.txt"), "keep\nneedle new\nkeep\n");
+			await ageAll([dir, next, path.join(dir, "f.txt"), path.join(next, "f.txt"), tmpDir], 1);
+			const filePath = path.join(dir, "f.txt");
+			const { session, grepText } = await grepWhileChanging(dir, async () => {
+				await settle();
+				await fs.rename(dir, `${dir}-old`);
+				await fs.rename(next, dir);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("checks a file under a directory symlink whose target is swapped during the search", async () => {
+			const real = path.join(tmpDir, "race-real");
+			const next = path.join(tmpDir, "race-real-next");
+			const link = path.join(tmpDir, "race-real-link");
+			await fs.mkdir(real);
+			await fs.mkdir(next);
+			await fs.writeFile(path.join(real, "f.txt"), "keep\nneedle old\nkeep\n");
+			await fs.writeFile(path.join(next, "f.txt"), "keep\nneedle new\nkeep\n");
+			await fs.symlink(real, link);
+			await ageAll([real, next, link, path.join(real, "f.txt"), path.join(next, "f.txt"), tmpDir], 1);
+			const filePath = path.join(link, "f.txt");
+			const { session, grepText } = await grepWhileChanging(link, async () => {
+				await settle();
+				await fs.rename(real, `${real}-old`);
+				await fs.rename(next, real);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		// The searched directory is itself a symlink, retargeted: only the link's own ctime moves, since
+		// its parent is above the search root and both targets are old.
+		it("checks a file under a searched directory symlink retargeted during the search", async () => {
+			const real = path.join(tmpDir, "race-root-a");
+			const next = path.join(tmpDir, "race-root-b");
+			const link = path.join(tmpDir, "race-root-link");
+			await fs.mkdir(real);
+			await fs.mkdir(next);
+			await fs.writeFile(path.join(real, "f.txt"), "keep\nneedle old\nkeep\n");
+			await fs.writeFile(path.join(next, "f.txt"), "keep\nneedle new\nkeep\n");
+			await fs.symlink(real, link);
+			await ageAll([real, next, link, path.join(real, "f.txt"), path.join(next, "f.txt"), tmpDir], 1);
+			const filePath = path.join(link, "f.txt");
+			const { session, grepText } = await grepWhileChanging(link, async () => {
+				await settle();
+				await fs.symlink(next, `${link}.next`);
+				await fs.rename(`${link}.next`, link);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		// A path grep cannot stat after the tag is compared, never trusted. A dangling symlink fails its
+		// stat while no directory on its path changes: the target is removed from another directory.
+		it("compares a file whose stat fails after the tag", async () => {
+			const targetDir = path.join(tmpDir, "race-target");
+			await fs.mkdir(targetDir);
+			const targetPath = path.join(targetDir, "f.txt");
+			const linkPath = path.join(tmpDir, "race-dangling.txt");
+			await fs.writeFile(targetPath, "keep\nneedle old\nkeep\n");
+			await fs.symlink(targetPath, linkPath);
+			await ageAll([targetPath, targetDir, linkPath, tmpDir], 200);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const store = getEditStore(session);
+			const recordSnapshotFile = store.recordSnapshotFile.bind(store);
+			vi.spyOn(store, "recordSnapshotFile").mockImplementation((...args) => {
+				const tag = recordSnapshotFile(...args);
+				unlinkSync(targetPath);
+				return tag;
+			});
+			const byHashText = vi.spyOn(store, "byHashText");
+			const grepText = textOutput(
+				await new GrepTool(session).execute("grep-race-dangling", { pattern: "^needle", path: linkPath }),
+			);
+			expect(grepText).toContain("needle old");
+			expect(byHashText).toHaveBeenCalled();
+		});
+
+		// The racy window exists: a file last changed less than RACY_STAMP_WINDOW_MS before the search
+		// is compared, since a coarse stamp cannot order it against the search's own reads.
+		it("compares a file changed just inside the racy window", async () => {
+			const filePath = path.join(tmpDir, "race-window.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageAll([filePath, tmpDir], -200);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+			await new GrepTool(session).execute("grep-race-window", { pattern: "^needle", path: filePath });
+			expect(byHashText).toHaveBeenCalled();
 		});
 	});
 });

@@ -244,7 +244,7 @@ function readTruncationNoticeStart(text: string): number {
 }
 
 /** `normalizeToLF(text).length` without the copy: each LF absorbs the run of CR before it; any other CR stays. */
-function lfNormalizedLength(text: string): number {
+export function lfNormalizedLength(text: string): number {
 	let length = text.length;
 	for (let at = text.indexOf("\r\n"); at !== -1; at = text.indexOf("\r\n", at + 2)) {
 		for (let cr = at; cr >= 0 && text.charCodeAt(cr) === 0x0d; cr--) length--;
@@ -257,7 +257,7 @@ function lfNormalizedLength(text: string): number {
  * by LF less the CR run before it (exactly the line normalization would produce); `undefined` when
  * blank.
  */
-function lastContentLine(content: string): string | undefined {
+export function lastContentLine(content: string): string | undefined {
 	const contentEnd = content.trimEnd().length;
 	if (contentEnd === 0) return undefined;
 	const start = content.lastIndexOf("\n", contentEnd - 1) + 1;

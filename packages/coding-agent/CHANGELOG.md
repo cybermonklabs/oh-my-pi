@@ -15,7 +15,7 @@
 - In a session, `ast_grep` caps a result past `tools.artifactSpillThreshold` itself, saves the full text as an artifact the notice links (`Read artifact://N for full output`), and records as seen only the rows its view shows; before, the spill cut its rows after they were recorded as seen
 - `grep`'s byte-cap notice no longer ends with a `Use :N to continue` read selector, which named a line of no file
 - A lone CR (one no LF follows) no longer ends a line in the edit snapshot: `read`, `grep` and `ast_grep` number lines at LF alone, so the line one of them shows as N is the line an edit of N replaces, and the lone CR survives an edit. Before, every line after a lone CR named a later snapshot line, so an edit could replace a line never shown, and an edit rewrote each lone CR as a line break
-- `grep` records a row as seen only when its file was not written since the search started, or the row still matches its line in the snapshot it tagged; before, a file written in between had the old rows recorded against the new text
+- `grep` records a row as seen only when its path still names the text the search read, or the row still matches its line in the snapshot it tagged; before, a file written in between had the old rows recorded against the new text. The path counts as unchanged only when the file, its symlink and each directory up to the search root (through a directory symlink, what it points at too) last changed, by mtime or ctime, before the search started, and each could be stat'ed: a rewrite with its mtime set back, a symlink retargeted or a directory renamed into place in between is checked row by row
 
 ## [18.18.6] - 2026-11-09
 

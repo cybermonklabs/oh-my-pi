@@ -36,6 +36,7 @@ pub fn detect_line_ending(content: &str) -> LineEnding {
 }
 
 /// Normalize line ends to `\n`: each `\n` absorbs the run of `\r` before it.
+///
 /// A `\r` no `\n` follows stays inside its line, since grep, ast-grep and read
 /// number lines at `\n` alone; a snapshot that split there would number lines
 /// past it differently. Absorbing the whole run, not one `\r`, keeps this
