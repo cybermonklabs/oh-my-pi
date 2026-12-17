@@ -3819,6 +3819,10 @@ describe("ModelRegistry runtime discovery", () => {
 		return payload;
 	}
 
+	/** The `thinkingConfig` a Gemini API or Vertex request carries. */
+	const googleThinkingConfig = (payload: Record<string, unknown>) =>
+		(payload.config as { thinkingConfig?: unknown } | undefined)?.thinkingConfig;
+
 	test("a listed none lets thinking stop for a locked model through proxy and models-list discovery", async () => {
 		// `o3` is locked by the catalog's rules; a gateway that lists `none` says thinking may stop,
 		// so a thinking-off request sends `none` instead of being clamped to the lowest tier, unless
@@ -3877,6 +3881,65 @@ describe("ModelRegistry runtime discovery", () => {
 			["proxy", false, "none", true, true, "low", true, "budget", true, "budget", true, "budget"],
 			["openai-models-list", false, "none", true, true, "low", true, "budget", true, "budget", true, "budget"],
 		]);
+	});
+
+	test("a custom Gemini API or Vertex provider's Gemini 2.5 Pro takes the catalog's thinking budgets", async () => {
+		// The budgets belong to the wire, not to the built-in provider's name: without them every tier
+		// sends Google's dynamic budget (-1), so a thinking-off request, clamped to the lowest tier
+		// because 2.5 Pro cannot stop thinking, still thinks without limit.
+		const rows: unknown[] = [];
+		for (const discovery of [{ type: "proxy" }, { type: "openai-models-list" }]) {
+			for (const api of ["google-generative-ai", "google-vertex"] as const) {
+				// The lowest listed tier is `low`; with no listed ladder it is the catalog's `minimal`.
+				for (const efforts of [["none", "low", "high"], undefined]) {
+					const model = await discoveredGatewayModel(discovery, api, "gemini-2.5-pro", efforts, "gemini");
+					const off = googleThinkingConfig(await sentPayload(model, { disableReasoning: true }));
+					const high = googleThinkingConfig(await sentPayload(model, { reasoning: Effort.High }));
+					rows.push([discovery.type, api, efforts ? "listed" : "catalog", off, high]);
+				}
+			}
+		}
+		const budgets = (low: number) => [
+			{ includeThoughts: true, thinkingBudget: low },
+			{ includeThoughts: true, thinkingBudget: 32_768 },
+		];
+		expect(rows).toEqual(
+			["proxy", "openai-models-list"].flatMap(discovery =>
+				["google-generative-ai", "google-vertex"].flatMap(api => [
+					[discovery, api, "listed", ...budgets(2048)],
+					[discovery, api, "catalog", ...budgets(128)],
+				]),
+			),
+		);
+	});
+
+	test("a custom Gemini API or Vertex provider never offers or sends minimal for Gemini 3.7+ Flash or Argon", async () => {
+		// Google rejects thinkingLevel MINIMAL for these models (400 THINKING_LEVEL_MINIMAL) on any
+		// Gemini API or Vertex host, so a thinking-off request, clamped to the lowest tier because
+		// Gemini 3+ cannot stop thinking, must send LOW.
+		const rows: unknown[] = [];
+		for (const discovery of [{ type: "proxy" }, { type: "openai-models-list" }]) {
+			for (const api of ["google-generative-ai", "google-vertex"] as const) {
+				for (const id of ["gemini-3.7-flash", "gemini-4-argon"]) {
+					const model = await discoveredGatewayModel(discovery, api, id, undefined, "gemini");
+					const off = googleThinkingConfig(await sentPayload(model, { disableReasoning: true }));
+					rows.push([discovery.type, api, id, model.thinking?.efforts, off]);
+				}
+			}
+		}
+		expect(rows).toEqual(
+			["proxy", "openai-models-list"].flatMap(discovery =>
+				["google-generative-ai", "google-vertex"].flatMap(api =>
+					["gemini-3.7-flash", "gemini-4-argon"].map(id => [
+						discovery,
+						api,
+						id,
+						[Effort.Low, Effort.Medium, Effort.High],
+						{ includeThoughts: true, thinkingLevel: "LOW" },
+					]),
+				),
+			),
+		);
 	});
 
 	test("a custom Bedrock Claude row with a listed ladder keeps Claude's thinking; a Bedrock GPT row keeps effort", async () => {
