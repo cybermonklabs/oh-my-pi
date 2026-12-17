@@ -78,6 +78,13 @@ const FORK_BUILDS = [
 	release(18, 18, 5, "### Fixed\n\n- Already seen."),
 ];
 
+/** Two fork builds of 18.18.6: the newer ends in a Fixed bullet, the older opens with an uncategorized bullet. */
+const FORK_BUILDS_UNCATEGORIZED = [
+	forkRelease("18.18.6", "20261216-034156", "### Fixed\n\n- Fork fix."),
+	forkRelease("18.18.6", "20261215-120000", "- Loose fork note.\n\n### Added\n\n- Fork feature."),
+	release(18, 18, 5, "### Fixed\n\n- Already seen."),
+];
+
 describe("startup changelog mode settings", () => {
 	test("keeps the legacy key out of the public schema while migrating raw config", async () => {
 		expect(lookup("collapseChangelog")).toBeUndefined();
@@ -220,6 +227,13 @@ describe("selectStartupChangelog", () => {
 		}
 		expect(selection.markdown).not.toContain("Already seen.");
 		expect(formatStartupChangelogSummary(selection)).toStartWith("Updated to v18.18.6 · 5 changes in 1 release\n");
+	});
+
+	test("counts each grouped section's bullets above its first category heading as Other", () => {
+		const selection = selectStartupChangelog(FORK_BUILDS_UNCATEGORIZED, "18.18.5", "18.18.6");
+
+		expect(selection.totalUnseenEntries).toBe(1);
+		expect(selection.categoryCounts).toEqual({ Fixed: 1, Other: 1, Added: 1 });
 	});
 
 	test("caps one oversized startup release and appends the full-changelog hint", () => {
@@ -426,6 +440,27 @@ describe("last changelog marker", () => {
 			expect(selection?.selectedEntries).toBe(1);
 			for (const text of ["Fork four.", "Fork one.", "Upstream six."]) expect(selection?.markdown).toContain(text);
 			expect(selection?.markdown).not.toContain("Already seen.");
+		});
+	});
+
+	test("summary mode counts each grouped section's bullets above its first category heading as Other", async () => {
+		await withTempAgentDir(async agentDir => {
+			const changelogPath = path.join(agentDir, "CHANGELOG.md");
+			await Bun.write(
+				changelogPath,
+				`# Changelog\n\n## [Unreleased]\n\n${FORK_BUILDS_UNCATEGORIZED.map(entry => entry.content).join("\n\n")}\n`,
+			);
+
+			const selection = await resolveStartupChangelogForDisplay({
+				mode: "summary",
+				currentVersion: "18.18.6",
+				lastVersion: "18.18.5",
+				changelogPath,
+				agentDir,
+			});
+
+			expect(selection?.totalUnseenEntries).toBe(1);
+			expect(selection?.categoryCounts).toEqual({ Fixed: 1, Other: 1, Added: 1 });
 		});
 	});
 });

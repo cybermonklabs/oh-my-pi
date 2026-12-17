@@ -106,6 +106,12 @@ function summarizeChangelogEntries(entries: readonly ChangelogEntry[]): {
 		// Count what the renderer shows: top-level list items per `###` section, straight
 		// from the shared lexer. There is no parallel list grammar left here to drift.
 		for (const token of Lexer.lex(entry.content)) {
+			// A release grouped from several sections (a fork's builds of one version) holds each
+			// section's `##` heading: bullets above that section's first `###` are its own, uncategorized.
+			if (token.type === "heading" && token.depth === 2) {
+				category = UNCATEGORIZED_CHANGELOG_CATEGORY;
+				continue;
+			}
 			if (token.type === "heading" && token.depth === 3) {
 				const name = token.text.trim();
 				category = name === "" ? UNCATEGORIZED_CHANGELOG_CATEGORY : name;
