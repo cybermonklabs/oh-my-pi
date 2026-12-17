@@ -1307,7 +1307,14 @@ where
 			helper_returned(&mut s);
 			// The look's end goes once the helper's `open(2)` returned: the
 			// helper's end reads what the FIFO holds. Closed under the lock,
-			// so a drop never finds it afterwards.
+			// so a drop never finds it afterwards. A step of the look in
+			// flight holds that end outside the lock: it closes it once it
+			// sees the open over, and the helper waits for that before it
+			// hands over its own, so the caller's end is then the FIFO's only
+			// reader.
+			while s.looking {
+				shared.done.wait(&mut s);
+			}
 			if let Some(look) = s.look.as_mut() {
 				drop(look.held.take());
 			}
@@ -2358,6 +2365,60 @@ mod tests {
 		let wrote = writer.write_all(b"x");
 		drop(no_spawn);
 		drop((opened, writer));
+		assert_eq!(
+			wrote.as_ref().map_err(io::Error::kind).err(),
+			Some(io::ErrorKind::BrokenPipe),
+			"a write after the caller closed its end: {wrote:?}"
+		);
+	}
+
+	/// The helper hands over its end only once no look holds one: a look in
+	/// flight when the helper's `open(2)` returns (the `pause` hook holds it
+	/// there, its end open) closes its end first, so once the caller closes
+	/// the helper's end a writer of the FIFO has no reader and its write fails
+	/// with `EPIPE`. A helper that handed over its end while the look still
+	/// held one left the writer a reader, for as long as that look ran.
+	#[test]
+	fn the_helper_hands_over_its_end_once_a_look_in_flight_has_closed_its_own() {
+		const LIMIT: Duration = Duration::from_secs(10);
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot { pause: true, ..Slot::default() });
+		let shared = Arc::clone(&opened.shared);
+		let deadline = std::time::Instant::now() + LIMIT;
+		while !shared.slot.lock().paused {
+			assert!(std::time::Instant::now() < deadline, "no look in {LIMIT:?}");
+			thread::sleep(Duration::from_millis(1));
+		}
+		// The paused look's end is a reader, so this open does not wait, and
+		// the helper's open returns.
+		let mut writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path)
+			.unwrap();
+		let deadline = std::time::Instant::now() + LIMIT;
+		while !shared.slot.lock().returned {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the helper's open had not returned after {LIMIT:?}"
+			);
+			thread::sleep(Duration::from_millis(1));
+		}
+		let handed_over = shared.slot.lock().result.is_some();
+		shared.slot.lock().pause = false;
+		shared.done.notify_all();
+		let reader = opened
+			.wait_for(LIMIT)
+			.unwrap_or_else(|| panic!("no result {LIMIT:?} after the look went on"))
+			.unwrap();
+		// No other test's process spawn or fork is under way from the close
+		// to the write ([`crate::tests::SPAWNS`]).
+		let no_spawn = crate::tests::SPAWNS.read();
+		drop(reader);
+		let wrote = writer.write_all(b"x");
+		drop(no_spawn);
+		drop((opened, writer));
+		assert!(!handed_over, "the helper handed over its end while a look held one");
 		assert_eq!(
 			wrote.as_ref().map_err(io::Error::kind).err(),
 			Some(io::ErrorKind::BrokenPipe),
