@@ -1538,6 +1538,15 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
 		if (held.writers === 0) return "free";
 		return held.writerPath !== undefined && isSameJournalFile(held.writerPath, sessionPath) ? "here" : "copy";
 	}
+	// Asked without taking the lease: a probe that took it would make a
+	// concurrent claim in another process fail, and it created and locked a
+	// sidecar in the owners directory for every journal it met — 62,891 of them
+	// on one box, and most of a roster scan's time (about 90 s for 2,400
+	// transcripts). Where the lock cannot be queried (Android), take it. On
+	// Windows the lease is a named mutex with no sidecar, and the query lists
+	// every named object on each call, so take it there too.
+	const leaseHeld = process.platform === "win32" ? null : isSessionLeaseHeld(id);
+	if (leaseHeld !== null) return leaseHeld ? "elsewhere" : "free";
 	let lease: FileLockHandle | null;
 	try {
 		lease = tryAcquireSessionLease(id);
