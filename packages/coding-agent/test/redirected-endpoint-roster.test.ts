@@ -1029,6 +1029,17 @@ describe("ModelRegistry runtime discovery", () => {
 					});
 				});
 
+				test("Ollama's /api/show capabilities outrank the list row's reasoning: false, and keep its ladder", async () => {
+					const registry = await atGateway("ollama", {
+						[`${GATEWAY}/models`]: {
+							data: [{ id: "qwen3:8b", reasoning: false, supported_reasoning_levels: ["low", "high"] }],
+						},
+						"https://gateway.example/api/show": { capabilities: ["completion", "thinking"] },
+					});
+					const model = registry.find("ollama", "qwen3:8b");
+					expect([model?.reasoning, model?.thinking?.efforts]).toEqual([true, [Effort.Low, Effort.High]]);
+				});
+
 				test("Ollama Cloud, whose rows come from /api/tags and /api/show", async () => {
 					const show: Route = ({ body }) =>
 						body?.model === "kimi-k2.6"

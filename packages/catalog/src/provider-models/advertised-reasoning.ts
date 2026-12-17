@@ -69,19 +69,33 @@ export type AdvertisedReasoning =
  * reference) from "the endpoint is silent" (which leaves the reference in
  * charge). A stray ladder beside `reasoning: false` is ignored.
  */
-export function extractAdvertisedReasoning(item: {
+export function extractAdvertisedReasoning(item: AdvertisedReasoningFields): AdvertisedReasoning | undefined {
+	return rowDeniesReasoning(item) ? { kind: "none" } : extractAdvertisedLadder(item);
+}
+
+/** The row fields {@link extractAdvertisedReasoning} reads. */
+type AdvertisedReasoningFields = {
 	metadata?: unknown;
 	supported_reasoning_levels?: unknown;
 	default_reasoning_level?: unknown;
 	reasoning?: unknown;
 	reasoning_effort_map?: unknown;
 	reasoning_required?: unknown;
-}): AdvertisedReasoning | undefined {
+};
+
+/**
+ * Whether the row states `reasoning: false`. codex-lb nests every reasoning
+ * field under `metadata`; the denial is read from the same place the ladder
+ * comes from, or a nested `reasoning: false` would keep the reference dial alive.
+ */
+function rowDeniesReasoning(item: AdvertisedReasoningFields): boolean {
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	// codex-lb nests every reasoning field under `metadata`; read the denial from
-	// the same place the ladder below comes from, or a nested `reasoning: false`
-	// would keep the reference dial alive.
-	if ((metadata?.reasoning ?? item.reasoning) === false) return { kind: "none" };
+	return (metadata?.reasoning ?? item.reasoning) === false;
+}
+
+/** The effort ladder a row advertises, whatever it says of reasoning itself. */
+function extractAdvertisedLadder(item: AdvertisedReasoningFields): AdvertisedReasoning | undefined {
+	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 	const raw = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
 	const efforts = extractReasoningLevels(raw);
 	if (efforts === undefined) return undefined;
@@ -324,11 +338,18 @@ export function withEndpointDescription<TApi extends Api>(
 	const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 	const modalities = architecture?.input_modalities ?? entry.input_modalities;
 	const parameters = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : undefined;
+	// One answer to whether the model reasons: what the list states under its own
+	// name, else the row's `reasoning: false`, else the table's fields. The row's
+	// ladder is read whatever answered, so a stated `true` keeps it.
 	const reasons =
 		own.reasoning ??
-		(typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : parameters?.includes("reasoning"));
+		(rowDeniesReasoning(entry)
+			? false
+			: typeof entry.supports_reasoning === "boolean"
+				? entry.supports_reasoning
+				: parameters?.includes("reasoning"));
 	const advertised: AdvertisedReasoning | undefined =
-		reasons === false ? { kind: "none" } : (extractAdvertisedReasoning(entry) ?? reasoningObjectLadder(entry));
+		reasons === false ? { kind: "none" } : (extractAdvertisedLadder(entry) ?? reasoningObjectLadder(entry));
 	const listedWindow =
 		own.contextWindow ??
 		toPositiveNumber(
