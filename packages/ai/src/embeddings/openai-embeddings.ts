@@ -3,6 +3,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
 export interface EmbeddingOptions {
@@ -103,6 +104,7 @@ export async function embedOpenAI(
 	options: EmbeddingOptions,
 ): Promise<EmbeddingResult> {
 	const fetchImpl = options.fetch ?? fetch;
+	const url = `${requestBaseUrl(model)}/embeddings`;
 	const body = {
 		model: model.requestModelId ?? model.id,
 		input: request.input,
@@ -113,7 +115,7 @@ export async function embedOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/embeddings`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "Content-Type": "application/json" },
 				body: JSON.stringify(body),

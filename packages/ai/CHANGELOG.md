@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- An `openai-responses` request whose model has an empty base URL, and a judgment request (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`) with one, now fail with "did not resolve a base URL" instead of being sent to a relative URL. A model with no base URL of its own still reaches the transport's own endpoint.
+- A request whose model has an empty or whitespace base URL now fails with "did not resolve a base URL" before anything is sent, instead of going to a relative URL: `openai-responses`, the judgment APIs (`typesafe`, `openai-decisions`, `openrouter-decisions`, `workers-ai-systemone`), and the embedding, speech, rerank, video and transcription runners, which share one guard (`requestBaseUrl`). A model with no base URL of its own still reaches the transport's own endpoint.
 
 ## [18.18.4] - 2026-11-09
 

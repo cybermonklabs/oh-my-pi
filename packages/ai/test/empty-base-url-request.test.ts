@@ -1,14 +1,20 @@
 /**
  * A model whose `baseUrl` is empty reaches its transport: the registry no longer decides which
  * rows can resolve a root, because provider-specific resolution (an environment variable, a
- * credential's endpoint) happens here. A transport that still has no root after its own
- * resolution refuses before it sends, instead of building a request on a relative URL.
+ * credential's endpoint) happens here. Every transport that still has no root after its own
+ * resolution (OpenAI chat, the judges, and the embedding, speech, rerank, video and transcription
+ * runners) refuses before it sends, instead of building a request on a relative URL.
  */
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { describe, expect, it } from "bun:test";
 import { NativeJudge, stream } from "@oh-my-pi/pi-ai";
+import { embed } from "@oh-my-pi/pi-ai/embeddings";
 import { ConfigurationError } from "@oh-my-pi/pi-ai/error";
+import { rerank } from "@oh-my-pi/pi-ai/rerank";
+import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 
 const request = {
 	state: "Decide the request.",
@@ -68,6 +74,84 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		});
 		await expect(judge.judge(request)).rejects.toThrow(ConfigurationError);
 		await expect(judge.judge(request)).rejects.toThrow("did not resolve a base URL");
+		expect(urls).toEqual([]);
+	});
+
+	it("a judge whose base URL is only whitespace throws and sends nothing", async () => {
+		const urls: string[] = [];
+		const judge = new NativeJudge({
+			apiKey: "ts-key",
+			model: "jev-test",
+			baseUrl: "   ",
+			fetch: async url => {
+				urls.push(String(url));
+				return Response.json({});
+			},
+		});
+		await expect(judge.judge(request)).rejects.toThrow(ConfigurationError);
+		await expect(judge.judge(request)).rejects.toThrow("did not resolve a base URL");
+		expect(urls).toEqual([]);
+	});
+
+	type Send = (model: Model<Api>, options: { apiKey: string; fetch: typeof fetch }) => Promise<unknown>;
+	it.each([
+		{
+			api: "openai-embeddings",
+			send: ((model, options) => embed(model, { input: ["probe"] } as never, options)) as Send,
+		},
+		{
+			api: "openai-speech",
+			send: ((model, options) =>
+				synthesizeSpeech(model, { text: "probe", format: "mp3" } as never, options)) as Send,
+		},
+		{
+			api: "xai-tts",
+			send: ((model, options) =>
+				synthesizeSpeech(model, { text: "probe", format: "mp3" } as never, options)) as Send,
+		},
+		{
+			api: "openrouter-rerank",
+			send: ((model, options) => rerank(model, { query: "q", documents: ["d"] }, options)) as Send,
+		},
+		{
+			api: "openrouter-video",
+			send: ((model, options) => submitVideo(model, { prompt: "probe" } as never, options)) as Send,
+		},
+		{
+			api: "openrouter-video",
+			send: ((model, options) => pollVideo(model, "job-1", options)) as Send,
+		},
+		{
+			api: "openrouter-video",
+			send: ((model, options) => downloadVideo(model, "job-1", options)) as Send,
+		},
+		{
+			api: "openai-transcriptions",
+			send: ((model, options) =>
+				transcribeAudio(
+					model,
+					{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", responseFormat: "json" } as never,
+					options,
+				)) as Send,
+		},
+	] as const)("an $api request throws and sends nothing", async ({ api, send }) => {
+		const urls: string[] = [];
+		const fetch = (async (input: string | URL | Request) => {
+			urls.push(input instanceof Request ? input.url : String(input));
+			return new Response("{}", { status: 599 });
+		}) as typeof globalThis.fetch;
+		for (const baseUrl of ["", "   "]) {
+			const model = { ...rootlessModel(api, "rootless-probe"), baseUrl };
+			const failure = await send(model, { apiKey: "probe-key", fetch }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect({ baseUrl, configuration: failure instanceof ConfigurationError, message: String(failure) }).toEqual({
+				baseUrl,
+				configuration: true,
+				message: expect.stringContaining("did not resolve a base URL"),
+			});
+		}
 		expect(urls).toEqual([]);
 	});
 
