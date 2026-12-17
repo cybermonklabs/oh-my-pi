@@ -1549,9 +1549,25 @@ pub(crate) fn temp_root() -> PathBuf {
 /// umask), so no other test of the same process changes it meanwhile.
 #[cfg(all(test, unix))]
 pub(crate) fn alone(name: &str) -> bool {
+	let Some((status, out, err)) = alone_run(name) else {
+		return false;
+	};
+	assert!(status.success(), "{name} failed in a process of its own:\n{out}\n{err}");
+	assert!(out.contains("1 passed"), "{name} ran no test in a process of its own:\n{out}\n{err}");
+	// What the test reported of itself (counts, notes), for the run's log.
+	eprint!("{err}");
+	true
+}
+
+/// Runs the test `name` again in a process of its own, as [`alone`] does,
+/// and gives back how that process ended and its standard output and error:
+/// `None` in that process, which runs the test's body. For a test whose
+/// process is to end in a way a test cannot pass by (an `abort`).
+#[cfg(all(test, unix))]
+pub(crate) fn alone_run(name: &str) -> Option<(std::process::ExitStatus, String, String)> {
 	const ALONE: &str = "PI_VFS_TEST_ALONE";
 	if std::env::var_os(ALONE).is_some_and(|alone| alone == name) {
-		return false;
+		return None;
 	}
 	// Without `/proc` (a root where none is mounted) `current_exe` cannot
 	// read `/proc/self/exe`; the path this process was started by names the
@@ -1588,10 +1604,6 @@ pub(crate) fn alone(name: &str) -> bool {
 		.wait_with_output()
 		.expect("run the test in a process of its own");
 	let out = String::from_utf8_lossy(&[first, output.stdout].concat()).into_owned();
-	let err = String::from_utf8_lossy(&output.stderr);
-	assert!(output.status.success(), "{name} failed in a process of its own:\n{out}\n{err}");
-	assert!(out.contains("1 passed"), "{name} ran no test in a process of its own:\n{out}\n{err}");
-	// What the test reported of itself (counts, notes), for the run's log.
-	eprint!("{err}");
-	true
+	let err = String::from_utf8_lossy(&output.stderr).into_owned();
+	Some((output.status, out, err))
 }
