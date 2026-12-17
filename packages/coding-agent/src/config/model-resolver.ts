@@ -861,55 +861,101 @@ export interface PrintedSelector {
 	idHidden?: "suffix" | "id";
 }
 
+/** What a message prints of a model id: an id, and whether a route or a suffix after it was left out. */
+interface PrintableId {
+	id: string;
+	routeHidden: boolean;
+	idHidden?: "suffix";
+}
+
+/**
+ * The longest id that `known` names (in its own spelling) that `id` starts with up to a `:` or an `@`, and what a
+ * message prints after it: an `@` part is a route, whatever it holds; a `:` part prints only as one of
+ * {@link OPENROUTER_VARIANTS} (a route after it left out), else as a hidden suffix. Undefined where `id` starts with
+ * no id `known` names. An `@` as the id's first character starts no route, since an id is never empty.
+ */
+function longestKnownPrefix(id: string, known: (candidate: string) => string | undefined): PrintableId | undefined {
+	for (let end = id.length - 1; end > 0; end--) {
+		const mark = id[end];
+		if (mark !== ":" && mark !== "@") continue;
+		const base = known(id.slice(0, end));
+		if (base === undefined) continue;
+		if (mark === "@") return { id: base, routeHidden: true };
+		const rest = id.slice(end + 1);
+		const at = rest.indexOf("@");
+		const variant = (at === -1 ? rest : rest.slice(0, at)).toLowerCase();
+		return OPENROUTER_VARIANTS[variant] === true
+			? { id: `${base}:${variant}`, routeHidden: at !== -1 }
+			: { id: base, routeHidden: false, idHidden: "suffix" };
+	}
+	return undefined;
+}
+
+/** A lookup of `ids` without regard to case, giving each id's own spelling. */
+function knownIds(ids: Iterable<string>): (candidate: string) => string | undefined {
+	const byLowerCase = new Map<string, string>();
+	for (const id of ids) if (!byLowerCase.has(id.toLowerCase())) byLowerCase.set(id.toLowerCase(), id);
+	return candidate => byLowerCase.get(candidate.toLowerCase());
+}
+
 /**
  * What a message may print of `model`'s own id: the id where the registry holds that exact `provider/id`, or where it
- * is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such a model from. An OpenRouter
- * requested-id clone (`openrouter/<id>:<suffix>`) prints as the held model it was cloned from, by that model's own id
- * (the resolver finds it without regard to case), with its suffix only where that is one of
- * {@link OPENROUTER_VARIANTS}. Any other id is not printed.
+ * is an Amazon Bedrock inference-profile ARN, the only form the resolver builds such a model from. Otherwise the model
+ * prints as the longest held id its id starts with up to a `:` or `@` ({@link longestKnownPrefix}, the rule a gone
+ * identity follows too), and an OpenRouter requested-id clone whose id holds no such id (a date stripped from it) as
+ * the held model it was cloned from, with its suffix only where that is one of {@link OPENROUTER_VARIANTS}. Held ids
+ * are found without regard to case, as the resolver finds them, and print in their own spelling. Any other id is not
+ * printed.
  */
 function printableModelId(
 	model: Model<Api>,
 	registry: HeldModelRegistry,
-): { id: string | undefined; idHidden?: "suffix" | "id" } {
+): { id: string | undefined; routeHidden?: boolean; idHidden?: "suffix" | "id" } {
 	// Every kind: a held judge or image model is as printable as a chat model (`getAll()` alone is chat-only).
-	const held = registry.getAll("all").filter(candidate => candidate.provider === model.provider);
-	if (held.some(candidate => candidate.id === model.id)) return { id: model.id };
+	const held = registry
+		.getAll("all")
+		.filter(candidate => candidate.provider === model.provider)
+		.map(candidate => candidate.id);
+	if (held.includes(model.id)) return { id: model.id };
 	if (model.provider.toLowerCase() === AMAZON_BEDROCK_PROVIDER && BEDROCK_INFERENCE_PROFILE_ARN.test(model.id)) {
 		return { id: model.id };
 	}
+	const known = knownIds(held);
+	const prefixed = longestKnownPrefix(model.id, known);
+	if (prefixed) return prefixed;
 	if (model.provider.toLowerCase() === "openrouter") {
 		for (const fallbackId of getOpenRouterFallbackModelIds(model.id).slice(1)) {
-			const base = held.find(candidate => candidate.id.toLowerCase() === fallbackId.toLowerCase());
-			if (!base) continue;
-			const variant = model.id.toLowerCase().startsWith(`${base.id.toLowerCase()}:`)
-				? model.id.slice(base.id.length + 1).toLowerCase()
+			const base = known(fallbackId);
+			if (base === undefined) continue;
+			const variant = model.id.toLowerCase().startsWith(`${base.toLowerCase()}:`)
+				? model.id.slice(base.length + 1).toLowerCase()
 				: undefined;
 			return variant !== undefined && OPENROUTER_VARIANTS[variant] === true
-				? { id: `${base.id}:${variant}` }
-				: { id: base.id, idHidden: "suffix" };
+				? { id: `${base}:${variant}` }
+				: { id: base, idHidden: "suffix" };
 		}
 	}
 	return { id: undefined, idHidden: "id" };
 }
 
 /**
- * What a message may print of the identity of a model the registry no longer holds: the identity, or its longest
- * prefix that ends where an `@` begins, where that is a bundled catalog `provider/id`; else the identity cut at the
- * first `@` that can start a route (one after the provider segment and the id's first character, since an id is never
- * empty), whatever the route holds, and an OpenRouter id cut again at its first `:` unless what follows is one of
- * {@link OPENROUTER_VARIANTS} (a requested-id clone's suffix). What comes before that `@` still prints. An identity
- * with no provider segment, which this code never writes, prints none of its text.
+ * What a message may print of the identity of a model the registry no longer holds: the bundled catalog `provider/id`
+ * it is, or the longest one it starts with up to a `:` or `@` ({@link longestKnownPrefix}, as a held model prints);
+ * else the identity cut at the first `@` that can start a route (one after the provider segment and the id's first
+ * character, since an id is never empty), whatever the route holds, and an OpenRouter id cut again at its first `:`
+ * unless what follows is one of {@link OPENROUTER_VARIANTS} (a requested-id clone's suffix). What comes before that
+ * `@` still prints. An identity with no provider segment, which this code never writes, prints none of its text.
  */
 function printableGoneIdentity(identity: string): PrintedSelector {
 	const slash = identity.indexOf("/");
 	if (slash <= 0) return { selector: "an unknown model", routeHidden: false, idHidden: "id" };
 	const provider = identity.slice(0, slash);
-	const bundled = (text: string): boolean =>
-		getBundledModels(provider as GeneratedProvider).some(model => model.id === text.slice(slash + 1));
-	if (bundled(identity)) return { selector: identity, routeHidden: false };
-	for (let at = identity.lastIndexOf("@"); at > slash + 1; at = identity.lastIndexOf("@", at - 1)) {
-		if (bundled(identity.slice(0, at))) return { selector: identity.slice(0, at), routeHidden: true };
+	const known = knownIds(getBundledModels(provider as GeneratedProvider).map(model => model.id));
+	const whole = known(identity.slice(slash + 1));
+	if (whole !== undefined) return { selector: `${provider}/${whole}`, routeHidden: false };
+	const prefixed = longestKnownPrefix(identity.slice(slash + 1), known);
+	if (prefixed) {
+		return { selector: `${provider}/${prefixed.id}`, routeHidden: prefixed.routeHidden, idHidden: prefixed.idHidden };
 	}
 	const at = identity.indexOf("@", slash + 2);
 	const base = at === -1 ? identity : identity.slice(0, at);
@@ -958,12 +1004,16 @@ export function printableModelSelector(
 	const ownSelector = own.id === undefined ? model.provider : `${model.provider}/${own.id}`;
 	const plain = formatModelString(model);
 	if (trimmed === formatModelStringWithRouting(model)) {
-		return { selector: ownSelector, routeHidden: trimmed !== plain, idHidden: own.idHidden };
-	}
-	if (own.idHidden !== undefined) {
 		return {
 			selector: ownSelector,
-			routeHidden: splitUpstreamRouting(trimmed) !== undefined,
+			routeHidden: trimmed !== plain || own.routeHidden === true,
+			idHidden: own.idHidden,
+		};
+	}
+	if (own.id !== model.id || own.idHidden !== undefined || own.routeHidden === true) {
+		return {
+			selector: ownSelector,
+			routeHidden: own.routeHidden === true || splitUpstreamRouting(trimmed) !== undefined,
 			idHidden: own.idHidden,
 		};
 	}

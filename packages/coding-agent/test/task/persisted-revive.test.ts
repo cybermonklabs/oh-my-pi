@@ -41,6 +41,7 @@ import {
 	resolveRetryFallbackChainKey,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -1041,52 +1042,78 @@ describe("persisted subagent revival", () => {
 		expect(create).not.toHaveBeenCalled();
 	});
 
-	// A real registry: the refusal names the model of any kind the registry holds exactly as the identity, else the
-	// identity by the gone-identity rule. A routed identity of a held judge model is not that model's own.
+	// A real registry: the refusal names the chat model the registry resolves the identity to, else the model of any
+	// other kind whose own identity it is exactly, else the gone-identity rule; either way the longest held id the
+	// identity starts with, up to a `:` or `@`, is the model it names.
 	it.each([
 		{
 			label: "a routed identity of a held non-chat model",
 			identity: "openrouter/inception/mercury-decide:free@deepinfra",
+			held: ["openrouter/inception/mercury-decide:free", "openrouter/inception/mercury-decide"],
+			nonChat: "openrouter/inception/mercury-decide:free",
+			disabledProviders: [],
 			named: "openrouter/inception/mercury-decide:free (route not shown)",
 		},
 		{
 			label: "a held judge model's own identity",
 			identity: "cloudflare-workers-ai/@cf/cloudflare/clef",
+			held: ["cloudflare-workers-ai/@cf/cloudflare/clef"],
+			nonChat: "cloudflare-workers-ai/@cf/cloudflare/clef",
+			disabledProviders: [],
 			named: "cloudflare-workers-ai/@cf/cloudflare/clef",
 		},
-	])("names $label as the identity says in a per-call refusal", async ({ identity, named }) => {
-		const cwd = makeTempDir("@pi-revive-per-call-real-registry-");
-		const auth = await AuthStorage.create(":memory:");
-		try {
-			const modelRegistry = new ModelRegistry(auth, path.join(cwd, "models.yml"), {
-				fetch: async () => new Response("", { status: 404 }),
-			});
-			const create = vi.spyOn(sdkModule, "createAgentSession");
-			const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
-				perCallModel: true,
-				resolvedModel: identity,
-				perCallModelIdentity: identity,
-				perCallThinkingLevel: null,
-			});
-			const ref = createRef(sessionFile);
-			const reviver = await createFactory(cwd, undefined, {
-				settings: Settings.isolated({ modelRoles: { review: identity } }),
-				modelRegistry,
-				authStorage: auth,
-			})(ref);
-			if (!reviver) throw new Error("Expected a persisted reviver");
+		{
+			// A route that is no slug, which models.yml once gave the `:free` model, on a disabled provider: the chat
+			// lookup finds a requested-id clone of the shorter `trinity-mini`, whose id carries `:free` and the route.
+			label: "a chat variant whose stored route no longer applies",
+			identity: "openrouter/arcee-ai/trinity-mini:free@https://u:MARKERPW@host.example/v1",
+			held: ["openrouter/arcee-ai/trinity-mini:free", "openrouter/arcee-ai/trinity-mini"],
+			nonChat: undefined,
+			disabledProviders: ["openrouter"],
+			named: "openrouter/arcee-ai/trinity-mini:free (route not shown)",
+		},
+	])(
+		"names $label as the identity says in a per-call refusal",
+		async ({ identity, held, nonChat, disabledProviders, named }) => {
+			const cwd = makeTempDir("@pi-revive-per-call-real-registry-");
+			const auth = await AuthStorage.create(":memory:");
+			try {
+				const modelRegistry = new ModelRegistry(auth, path.join(cwd, "models.yml"), {
+					fetch: async () => new Response("", { status: 404 }),
+				});
+				// The catalog must still hold what makes the case: otherwise the gone-identity rule prints the same text.
+				const all = new Map(modelRegistry.getAll("all").map(model => [`${model.provider}/${model.id}`, model]));
+				for (const id of held) expect(all.has(id)).toBe(true);
+				if (nonChat) expect(modelKind(all.get(nonChat)!)).not.toBe("chat");
+				const create = vi.spyOn(sdkModule, "createAgentSession");
+				const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
+					perCallModel: true,
+					resolvedModel: identity,
+					perCallModelIdentity: identity,
+					perCallThinkingLevel: null,
+				});
+				const ref = createRef(sessionFile);
+				const reviver = await createFactory(cwd, undefined, {
+					settings: Settings.isolated({ modelRoles: { review: identity }, disabledProviders }),
+					modelRegistry,
+					authStorage: auth,
+				})(ref);
+				if (!reviver) throw new Error("Expected a persisted reviver");
 
-			const failure = await reviver(ref).then(
-				() => undefined,
-				(error: unknown) => error,
-			);
-			expect(failure).toBeInstanceOf(PerCallModelError);
-			expect((failure as Error).message).toContain(`its per-call model ${named} is no longer available`);
-			expect(create).not.toHaveBeenCalled();
-		} finally {
-			auth.close();
-		}
-	});
+				const failure = await reviver(ref).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				expect(failure).toBeInstanceOf(PerCallModelError);
+				const message = (failure as Error).message;
+				expect(message).toContain(`its per-call model ${named} is no longer available`);
+				expect(message).not.toContain("MARKERPW");
+				expect(create).not.toHaveBeenCalled();
+			} finally {
+				auth.close();
+			}
+		},
+	);
 
 	it("revives a per-call worker on its exact model, not on a session-local switch", async () => {
 		const models = [perCallModelFixture("coding-router"), perCallModelFixture("switched")];

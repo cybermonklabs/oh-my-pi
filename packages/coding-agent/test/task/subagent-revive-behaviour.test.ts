@@ -1251,6 +1251,60 @@ describe("a named model with a route, held to its own list, whose model is gone"
 	}, 30_000);
 });
 
+describe("a held named variant whose configured route no longer applies, on a disabled provider", () => {
+	const id = "HeldVariantRouteDropped";
+	const urlCanary = "MARKERPW";
+	const route = `https://u:${urlCanary}@host.example/v1`;
+	const aggregatorModel = (modelId: string, compat?: { openRouterRouting: { only: string[] } }) =>
+		buildModel({
+			id: modelId,
+			name: modelId,
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+			...(compat ? { compat } : {}),
+		});
+	const base = aggregatorModel("fixture-lab/fixture-variant");
+	const variant = `${base.id}:free`;
+	let env: ReviveEnv | undefined;
+	let failure: unknown;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({ "task.namedModelFallback": false });
+		env = opened.env;
+		env.scriptDiscovery();
+		env.addProviderModel(base);
+		// models.yml routes the `:free` variant to a URL, so its stored identity carries that route.
+		env.addProviderModel(aggregatorModel(variant, { openRouterRouting: { only: [route] } }));
+		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: `openrouter/${variant}` }));
+		// The route leaves the configuration and the provider is disabled: the registry still holds both models.
+		env.removeModel(`openrouter/${variant}`);
+		env.addProviderModel(aggregatorModel(variant));
+		cfgDisabledProviders.set(env.settings, ["openrouter"]);
+		try {
+			await reviveCold(env, id);
+		} catch (error) {
+			failure = error;
+		}
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("refuses the cold revive naming the variant the identity starts with, without its route", () => {
+		expect(failure).toBeInstanceOf(Error);
+		const message = (failure as Error).message;
+		expect(message).toContain(`its named model openrouter/${variant} (route not shown) is no longer available`);
+		expect(message).not.toContain(urlCanary);
+	}, 30_000);
+});
+
 // The spawn names its model (`SPAWN_MODEL`, no role alias): with task.namedModelFallback off its spawn spec holds
 // it to the `subagent:<id>` role, and a warm and a cold revive of the record build on that role as the spawn did.
 for (const held of [true, false]) {
