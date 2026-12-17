@@ -770,23 +770,16 @@ type LoginRun = Box<dyn Fn(&OsStr) -> Outcome>;
 /// nothing. Before the case, obash under the library must still name a
 /// witness account's own home for `~witness` (root, daemon or nobody: the
 /// first that is not the test's own user, whose entry the library does
-/// change), or a library that changed every entry would pass. A machine
-/// with no C compiler (no `cc`, or macOS without its developer tools,
-/// `xcode-select -p` failing) cannot build the library: the test says so.
-/// A compiler that runs and fails is a broken fixture, and fails the test.
-/// `None`, the test reported uncompared, where neither can be made.
+/// change), or a library that changed every entry would pass. Only a machine
+/// with no C compiler at all (`cc` not on PATH) cannot build the library,
+/// and the test says so; the CI runner carries Xcode and its tools, so a
+/// `cc` that runs and fails, or any other reason the probe cannot prove the
+/// compiler absent, is a broken fixture and fails the test. `None`, the test
+/// reported uncompared, where neither case can be made.
 fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Option<LoginRun> {
 	if cfg!(target_os = "macos") {
 		let (src, lib) = (dir.join("pw.c"), dir.join("pw.dylib"));
 		fs::write(&src, PW_INTERPOSER).expect("write the library's source");
-		let tools = Command::new("xcode-select").arg("-p").output();
-		if !tools.as_ref().is_ok_and(|out| out.status.success()) {
-			zsh_oracle::uncompared(&format!(
-				"no developer tools to build a library giving the shell a password database home: \
-				 xcode-select -p: {tools:?}"
-			));
-			return None;
-		}
 		let built = match Command::new("cc")
 			.args(["-dynamiclib", "-o"])
 			.arg(&lib)
