@@ -801,6 +801,49 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(Object.keys(body).filter(key => key.includes("reasoning"))).toEqual([]);
 	});
 
+	test.each([
+		{ patch: "reasoning", override: { reasoning: true } },
+		{ patch: "thinking", override: { thinking: { mode: "effort", efforts: ["low", "medium", "high"] } } },
+		{
+			patch: "reasoning and thinking",
+			override: { reasoning: true, thinking: { mode: "effort", efforts: ["low", "medium", "high"] } },
+		},
+	])(
+		"a configured $patch override makes a row reason whose effort variants the gateway does not list",
+		async ({ override }) => {
+			// The gateway lists only the base, so discovery leaves the row with no effort and
+			// no reasoning (the test above). A configured capability outranks that verdict: the
+			// row reasons, and a high-effort request names the listed base with the effort.
+			const listed = "baidu/ernie-4-5-21b-a3b";
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({
+				aimlapi: {
+					baseUrl: "https://gateway.example/v1",
+					...credentials,
+					modelOverrides: { [listed]: override },
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					return Response.json({ data: [{ id: listed }] });
+				},
+			});
+
+			await registry.refreshProvider("aimlapi", "online");
+			const model = registry.find("aimlapi", listed);
+			if (!model) throw new Error("the base is not offered");
+			expect(model.reasoning).toBe(true);
+			expect(model.thinking?.efforts ?? []).toContain(Effort.High);
+			expect(model.thinking?.effortRouting).toBeUndefined();
+			const body = await sentRequestBody(model, Effort.High);
+			expect(body.model).toBe(listed);
+			expect(body.reasoning_effort).toBe("high");
+		},
+	);
+
 	test("sends a bare listing's effort variant listed only under the prefix under that id", async () => {
 		// The base is listed bare and its thinking variant only as `aimlapi/...-thinking`:
 		// a high-effort request goes to the id the gateway listed, not the bare variant.

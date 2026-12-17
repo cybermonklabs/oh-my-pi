@@ -457,6 +457,10 @@ effort variant or an alias's target goes out as the endpoint lists it; an effort
 endpoint does not list is not offered, an alias whose target it does not list is not offered, and a
 proxy offers an authored seed row only when it lists it.
 
+If discovery removes all routed efforts, the base model offers no reasoning by default. A
+`modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this
+when the listed base model itself accepts reasoning requests.
+
 ## Provider and model identity
 
 The registry retains concrete `provider` + `id` identities. Use an exact

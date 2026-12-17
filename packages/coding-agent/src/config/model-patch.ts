@@ -278,6 +278,7 @@ export interface ModelPatch {
  *   transport metadata must not be re-merged (see `#mergeCustomModels`).
  */
 type ModelTransportPolicy = "merge" | "replace";
+
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
 	const result = { ...base };
 	if (patch.name !== undefined) result.name = patch.name;
@@ -285,6 +286,19 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
+	}
+	let inheritedCompat = base.compatConfig;
+	// Discovery disables derived thinking when no effort route is listed. An explicit
+	// capability patch replaces that verdict; unrelated patches must keep it.
+	if (
+		(patch.reasoning !== undefined || patch.thinking !== undefined) &&
+		inheritedCompat &&
+		"trustExplicitThinkingOnly" in inheritedCompat &&
+		inheritedCompat.trustExplicitThinkingOnly
+	) {
+		const { trustExplicitThinkingOnly: _, ...rest } = inheritedCompat;
+		inheritedCompat = rest;
+		if (patch.thinking !== undefined && patch.reasoning === undefined) result.reasoning = true;
 	}
 	if (patch.reasoning !== undefined) {
 		result.reasoning = patch.reasoning;
@@ -330,7 +344,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 				patch.resolveHeaders ?? patch.headers,
 			]);
 		}
-		compat = mergeCompat(base.compatConfig, patch.compat);
+		compat = mergeCompat(inheritedCompat, patch.compat);
 	} else {
 		result.headers = patch.headers;
 		result.resolveHeaders = patch.resolveHeaders;
