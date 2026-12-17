@@ -9,7 +9,7 @@
  * `tools.outputMaxColumns` failed with a permanent hash-mismatch loop
  * (`Section is bound to #XYZ, but the current file hashes to #ABC`).
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -430,6 +430,52 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			);
 			expect(grepText).toContain(dotted);
 			expect(await fs.readFile(filePath, "utf8")).toBe("EDITED 1\nneedle\n");
+		});
+	}
+
+	// The snapshot's text is copied out of the store only to judge a context line ending in `...`;
+	// a grep with no such line copies nothing. The dotted line is the control.
+	for (const [label, lines, contextBefore, reads] of [
+		["no context lines", ["note: plain", "needle"], 0, false],
+		["context lines, none ending in `...`", ["note: plain", "needle"], 1, false],
+		["a context line ending in `...` (control)", ["note: dotted...", "needle"], 1, true],
+	] as const) {
+		it(`reads the tagged snapshot's text only for a dotted context line: ${label}`, async () => {
+			const filePath = path.join(tmpDir, `grep-snapshot-reads-${contextBefore}-${reads}.txt`);
+			await fs.writeFile(filePath, `${lines.join("\n")}\n`);
+			const session = createSession(tmpDir, { "grep.contextBefore": contextBefore, "grep.contextAfter": 0 });
+			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+			await new GrepTool(session).execute("grep-snapshot-reads", { pattern: "^needle$", path: filePath });
+			expect(byHashText.mock.calls.length > 0).toBe(reads);
+		});
+	}
+
+	// Native grep keeps a trailing U+FEFF that JavaScript's trim drops, so a cut line whose hidden
+	// tail is U+FEFF can match its trimmed snapshot line; only a line no longer than the fetch width
+	// can have been shown whole.
+	const feff = "\uFEFF";
+	for (const [label, lines, overrides, target] of [
+		["at grep.maxColumns 0", [`${"x".repeat(509)}...${feff}`, "needle"], { "grep.maxColumns": 0 }, 1],
+		["at the default width", [`${"x".repeat(509)}...${feff}`, "needle"], {}, 1],
+		["with two U+FEFF", [`${"x".repeat(509)}...${feff}${feff}`, "needle"], {}, 1],
+		["at grep.maxColumns 100", [`${"x".repeat(97)}...${feff}`, "needle"], { "grep.maxColumns": 100 }, 1],
+		[
+			"after the match",
+			["needle", `${"x".repeat(509)}...${feff}`],
+			{ "grep.contextBefore": 0, "grep.contextAfter": 1 },
+			2,
+		],
+		["on a BOM line 1", [`${feff}${"x".repeat(506)}...${feff}`, "needle"], {}, 1],
+	] as const) {
+		it(`does not treat a cut context line whose hidden tail is U+FEFF as seen: ${label}`, async () => {
+			const { filePath } = await grepThenEdit(
+				`grep-feff-${label.replaceAll(/\W+/g, "-")}.txt`,
+				[...lines],
+				"^needle$",
+				{ "grep.contextBefore": 1, "grep.contextAfter": 0, ...overrides },
+				[target],
+			);
+			expect(await fs.readFile(filePath, "utf8")).toBe(`${lines.join("\n")}\n`);
 		});
 	}
 

@@ -760,10 +760,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// applies (`spillLargeResultToArtifact` reads it from the same context), so the spill never
 				// cuts a result whose rows grep has already recorded as seen.
 				const resultBytes = toolContext?.sessionManager
-					? Math.max(
-							0,
-							Math.min(DEFAULT_MAX_BYTES, Math.floor(resolveArtifactSpillThreshold(toolContext.settings))),
-						)
+					? Math.min(DEFAULT_MAX_BYTES, Math.floor(resolveArtifactSpillThreshold(toolContext.settings)))
 					: DEFAULT_MAX_BYTES;
 				// Bytes of each reported match line kept before it is cut. No line can be longer than the
 				// room the result leaves for one, so 0 (no cut) and any larger value cut there: such a
@@ -1189,6 +1186,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				}
 				const outputLines: string[] = [];
 				let linesTruncated = false;
+				// The rows the full-width fetch below replaced: a cut row among them was cut at `maxColumns`,
+				// any other cut row at `fetchColumns`.
+				const widened = new Set<GrepMatch>();
 				const matchesByFile = new Map<string, GrepMatch[]>();
 				for (const match of selectedMatches) {
 					const relativePath = formatPath(match.path);
@@ -1265,6 +1265,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								// A row the second fetch no longer finds (the file changed) keeps its cut.
 								if (!full) continue;
 								match.line = full.line;
+								widened.add(match);
 								match.truncated = full.truncated;
 								match.column = full.column;
 								widenedBytes += Buffer.byteLength(full.line);
@@ -1308,7 +1309,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					hashContext: { tag: string; path: string } | undefined;
 					rowLines: Array<number | undefined>;
 					cutLines: Set<number> | undefined;
-					cutMatchRows: number[];
+					cutMatchRows: Array<{ index: number; width: number }>;
 				}> = [];
 				const renderMatchesForFile = (relativePath: string): FileMatchSection => {
 					const modelOut: string[] = [];
@@ -1316,18 +1317,30 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					// The source line number of each `modelOut` row; undefined for a `...` gap.
 					const rowLines: Array<number | undefined> = [];
 					let cutLines: Set<number> | undefined;
-					// The `modelOut` index of each match row native grep cut.
-					const cutMatchRows: number[] = [];
+					// The `modelOut` index of each match row native grep cut, and the width it was cut at.
+					const cutMatchRows: Array<{ index: number; width: number }> = [];
 					const fileMatches = matchesByFile.get(relativePath) ?? [];
 					const hashContext = hashContexts.get(relativePath);
 					const useHashLines = hashContext !== undefined;
-					// The tagged snapshot's lines: a context line native grep cut ends in `...`, but so can a
-					// whole one, so a context line ending in `...` counts as whole only when it is its
-					// snapshot line (trailing whitespace trimmed, as native grep prints it). Without a
-					// snapshot nothing is recorded as seen, so nothing needs judging.
-					const snapshotLines = hashContext
-						? getEditStore(this.session).byHashText(hashContext.path, hashContext.tag)?.split("\n")
-						: undefined;
+					// A context line native grep cut ends in `...`, but so can a whole one. Native grep cuts only
+					// a line longer than `fetchColumns`, so a context line ending in `...` counts as whole only
+					// when its line in the tagged snapshot fits that width and, trailing whitespace trimmed as
+					// native grep prints it, is the printed text. The length test does not depend on which
+					// characters each side trims (JavaScript trims U+FEFF, Rust keeps it). The snapshot's
+					// text is copied out of the store once per file, and only for such a line. Without a tag
+					// nothing is recorded as seen, so nothing needs judging.
+					let snapshotLines: string[] | null | undefined;
+					const isWholeContextLine = (tag: { tag: string; path: string }, lineNumber: number, line: string) => {
+						if (snapshotLines === undefined) {
+							snapshotLines = getEditStore(this.session).byHashText(tag.path, tag.tag)?.split("\n") ?? null;
+						}
+						const source = snapshotLines?.[lineNumber - 1];
+						if (source === undefined) return false;
+						// The snapshot drops a byte-order mark that native grep reads as part of line 1.
+						const bom = lineNumber === 1 && line.startsWith("\uFEFF");
+						if (Buffer.byteLength(source) + (bom ? 3 : 0) > fetchColumns) return false;
+						return source.trimEnd() === (bom ? line.slice(1) : line);
+					};
 					const lineNumberWidth = fileMatches.reduce((width, match) => {
 						let nextWidth = Math.max(width, String(match.lineNumber).length);
 						for (const ctx of match.contextBefore ?? []) {
@@ -1349,11 +1362,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							}
 							modelOut.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines }));
 							rowLines.push(lineNumber);
-							if (!isMatch && line.endsWith("...")) {
-								const source = snapshotLines?.[lineNumber - 1];
-								const printed = lineNumber === 1 ? line.replace(/^\uFEFF/, "") : line;
-								if (source === undefined || source.trimEnd() !== printed)
-									(cutLines ??= new Set()).add(lineNumber);
+							if (
+								!isMatch &&
+								hashContext &&
+								line.endsWith("...") &&
+								!isWholeContextLine(hashContext, lineNumber, line)
+							) {
+								(cutLines ??= new Set()).add(lineNumber);
 							}
 							displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
 							lastEmittedLine = lineNumber;
@@ -1367,7 +1382,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						const matchLine = match.column === undefined ? match.line : `${match.line} [col ${match.column}]`;
 						if (match.truncated) (cutLines ??= new Set()).add(match.lineNumber);
 						pushLine(match.lineNumber, matchLine, true);
-						if (match.truncated) cutMatchRows.push(modelOut.length - 1);
+						if (match.truncated) {
+							cutMatchRows.push({
+								index: modelOut.length - 1,
+								width: widened.has(match) ? maxColumns : fetchColumns,
+							});
+						}
 						if (match.contextAfter) {
 							for (const ctx of match.contextAfter) {
 								pushLine(ctx.lineNumber, ctx.line, false);
@@ -1431,6 +1451,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (Buffer.byteLength(suffix) <= reserved) break;
 				}
 				const keptPhysical = truncation.truncated ? (truncation.outputLines ?? 0) : physicalLines;
+				// The narrowest width a cut row the model sees was cut at, for the column notice.
+				let shownCutWidth: number | undefined;
 				for (const { relativePath, hashContext, rowLines, cutLines, cutMatchRows } of renderedFiles) {
 					const end = matchOutput.modelEnds.get(relativePath);
 					if (end === undefined) continue;
@@ -1444,8 +1466,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						shownRows++;
 					}
 					// The column notice names a cut the model sees: a cut match row whose first line was kept.
-					if (cutMatchRows.some(index => (rowEnds[first + index - 1] ?? 0) < keptPhysical)) {
-						linesTruncated = true;
+					for (const { index, width } of cutMatchRows) {
+						if ((rowEnds[first + index - 1] ?? 0) < keptPhysical) {
+							linesTruncated = true;
+							shownCutWidth = Math.min(shownCutWidth ?? width, width);
+						}
 					}
 					if (!hashContext) continue;
 					// Seen lines come from each row's own line number, never from its text: a continuation
@@ -1508,7 +1533,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (linesTruncated) details.linesTruncated = true;
 				const resultBuilder = toolResult(details)
 					.text(output)
-					.limits({ columnMax: linesTruncated ? maxColumns : undefined, columnUnit: "bytes" });
+					.limits({ columnMax: shownCutWidth, columnUnit: "bytes" });
 				if (truncation.truncated) {
 					// No `:N` continuation: grep cannot read on from a line of its own output, and `skip`
 					// pages by file, not past a cut inside one.

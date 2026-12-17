@@ -323,18 +323,27 @@ describe("grep.maxColumns", () => {
 			expect(formatOutputNotice(result.details?.meta)).toContain("Some lines truncated to 6144 bytes");
 		});
 
-		// A threshold below zero leaves no room at all; the byte cap gets a budget of 0, not less.
-		it("never hands the byte cap a negative budget under a negative threshold", async () => {
-			await Bun.write(path.join(cwd, "records.jsonl"), `${record("needle")}\n`);
-			const truncateHead = vi.spyOn(streamingOutput, "truncateHead");
-			try {
-				await grepWithSpill(-1, {}, { pattern: '"id":"needle"', path: "records.jsonl" });
-				expect(truncateHead).toHaveBeenCalled();
-				for (const [, options] of truncateHead.mock.calls) expect(options?.maxBytes ?? 0).toBeGreaterThanOrEqual(0);
-			} finally {
-				truncateHead.mockRestore();
-			}
-		});
+		// The byte cap never gets a budget below 0: not under a negative threshold, and not when the
+		// closing notes alone pass a tiny one.
+		for (const [label, thresholdKb, lineCount] of [
+			["a negative threshold", -1, 1],
+			["a threshold smaller than the closing notes", 0.05, 201],
+		] as const) {
+			it(`never hands the byte cap a negative budget under ${label}`, async () => {
+				const lines = Array.from({ length: lineCount }, (_, index) => `needle ${index}`);
+				await Bun.write(path.join(cwd, "records.txt"), `${lines.join("\n")}\n`);
+				const truncateHead = vi.spyOn(streamingOutput, "truncateHead");
+				try {
+					await grepWithSpill(thresholdKb, {}, { pattern: "needle", path: "records.txt" });
+					expect(truncateHead).toHaveBeenCalled();
+					for (const [, options] of truncateHead.mock.calls) {
+						expect(options?.maxBytes ?? 0).toBeGreaterThanOrEqual(0);
+					}
+				} finally {
+					truncateHead.mockRestore();
+				}
+			});
+		}
 	});
 
 	// A file that changes between the first fetch and the full-width one keeps the first fetch's cut
@@ -371,7 +380,8 @@ describe("grep.maxColumns", () => {
 			expect(text).toContain(record("needle-kept"));
 			expect(text).not.toContain(record("needle-gone"));
 			expect(text).toContain('{"id":"needle-gone"');
-			expect(formatOutputNotice(result.details?.meta)).toContain("Some lines truncated to ");
+			// Its row was cut at the fetch width, so the notice names that width, not grep.maxColumns.
+			expect(formatOutputNotice(result.details?.meta)).toContain("Some lines truncated to 512 bytes");
 		});
 
 		it("at 0, reports a timeout of the full-width fetch as grep's timeout", async () => {
@@ -383,6 +393,17 @@ describe("grep.maxColumns", () => {
 			await expect(
 				newTool({ "grep.maxColumns": 0 }).execute("timeout", { pattern: '"id":"needle"', path: "records.jsonl" }),
 			).rejects.toThrow("Grep timed out after 30s");
+		});
+
+		it("at 0, passes on a cancel of the full-width fetch", async () => {
+			await Bun.write(path.join(cwd, "records.jsonl"), `${record("needle")}\n`);
+			failWidening("records.jsonl", () => {
+				throw new Error("Aborted: Signal");
+			});
+
+			await expect(
+				newTool({ "grep.maxColumns": 0 }).execute("cancel", { pattern: '"id":"needle"', path: "records.jsonl" }),
+			).rejects.toThrow("Aborted: Signal");
 		});
 	});
 
