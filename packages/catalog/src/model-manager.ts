@@ -68,7 +68,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 *
 	 * `"described"`: only a lack of reasoning the row's `endpointDescription`
 	 * states replaces the fallback; otherwise reasoning merges additively, as
-	 * with `false`.
+	 * with `false`. A live effort ladder that states no lock
+	 * (`thinking.requiresEffort` unset) keeps the fallback's lock.
 	 */
 	dynamicReasoningAuthoritative?: DynamicFieldAuthority;
 	/**
@@ -823,8 +824,9 @@ function mergeDynamicModel<TApi extends Api>(
 		"trustExplicitThinkingOnly" in liveCompat &&
 		liveCompat.trustExplicitThinkingOnly === true;
 	// A ladder an endpoint lists without a word on the lock keeps the fallback's
-	// lock: `reasoning_required` or `mandatory: true` would have set it, and a
-	// listed `none` is the endpoint's word that thinking may stop.
+	// lock. Its word is `reasoning_required`, `mandatory: true` or, on a row
+	// that sends it as the off-switch, a listed `none`; withEndpointDescription
+	// records each as the live row's `requiresEffort`.
 	const liveThinking = dynamicModel.thinking;
 	const fallbackLock = existingModel.thinking?.requiresEffort;
 	const keepsFallbackLock =
@@ -832,8 +834,7 @@ function mergeDynamicModel<TApi extends Api>(
 		!trustsOwnThinking &&
 		liveThinking !== undefined &&
 		liveThinking.requiresEffort === undefined &&
-		fallbackLock !== undefined &&
-		(liveCompat as { reasoningDisableMode?: string } | undefined)?.reasoningDisableMode !== "none-effort";
+		fallbackLock !== undefined;
 	return buildModel({
 		...existingModel,
 		...dynamicModel,

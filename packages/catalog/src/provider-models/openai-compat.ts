@@ -3765,7 +3765,10 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 							const params = Array.isArray(entry.supported_parameters)
 								? entry.supported_parameters.filter((value): value is string => typeof value === "string")
 								: [];
-							const thinking = mapOpenRouterThinking(entry);
+							// At another endpoint withEndpointDescription reads the ladder against the
+							// catalog's thinking (the object taken whole, `metadata` first, the catalog's
+							// default kept); laying the top-level object over it here would lose both.
+							const thinking = redirected ? undefined : mapOpenRouterThinking(entry);
 							const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 							const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
 								? toInputCapabilities(architecture.input_modalities)
