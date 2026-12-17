@@ -835,22 +835,26 @@ fn expandmb_sorting_follows_lc_collate() {
 	// byte order everywhere, and glibc's and macOS's put `oracle_ob.py`
 	// before `oracle.py` where the Universal C Runtime (Windows) puts `.`
 	// before `_` (its `_strcoll_l` and `_strxfrm_l` agree, platform checks
-	// run 49818971819). Whether the host has the locale is asked apart from
-	// obash: `locale -a` (glibc lists `en_US.utf8`, macOS `en_US.UTF-8`),
-	// and every supported Windows' C runtime has it (the same run). Where
-	// the host has it, obash must find its collator; where not, the test
-	// says so.
-	let host_has_it = cfg!(windows)
-		|| std::process::Command::new("locale")
-			.arg("-a")
-			.output()
-			.is_ok_and(|o| {
-				String::from_utf8_lossy(&o.stdout)
-					.lines()
-					.any(|l| matches!(l, "en_US.utf8" | "en_US.UTF-8"))
-			});
+	// run 49818971819). Whether the host has the locale is asked of the C
+	// library apart from obash: `newlocale` on a POSIX C library (no program
+	// on PATH needed), and every supported Windows' C runtime has it (the
+	// same run). Where the host has it, obash must find its collator; only
+	// where the C library has no such locale does the test say so.
+	#[cfg(unix)]
+	// SAFETY: a valid C string and no base locale; a locale object made is
+	// freed at once.
+	let host_has_it = unsafe {
+		let loc =
+			libc::newlocale(libc::LC_COLLATE_MASK, c"en_US.UTF-8".as_ptr(), core::ptr::null_mut());
+		!loc.is_null() && {
+			libc::freelocale(loc);
+			true
+		}
+	};
+	#[cfg(windows)]
+	let host_has_it = true;
 	if !host_has_it {
-		eprintln!("skipped: no en_US.UTF-8 locale on this host");
+		eprintln!("skipped: the C library has no en_US.UTF-8 locale on this host");
 		return;
 	}
 	assert!(
