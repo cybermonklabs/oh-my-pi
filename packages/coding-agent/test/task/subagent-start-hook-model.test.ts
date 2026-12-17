@@ -3,8 +3,9 @@
  * extension may still give it one at `session_start`; only a subagent left with no model after
  * startup fails, and it fails with the SDK's reason. The same holds for a list whose later model
  * was refused as another provider's flat id, also when an earlier model the catalog lacks has an
- * empty `retry.fallbackChains` entry, and for a model the catalog lacks whose own chain entry was
- * refused that way; the reason then names the entry.
+ * empty `retry.fallbackChains` entry, and for a model the catalog lacks whose fallback chain asked
+ * for a match refused that way; the reason then names the chain entry as configured, under the key
+ * it is written under, or the role model that heads the chain.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -180,9 +181,10 @@ it("runs a subagent whose list had a refused swap beside an empty chain once its
 it("fails a subagent whose list had a refused swap beside an empty chain, naming the refused match", async () => {
 	const { result } = await runMixedList(undefined);
 	expect(result.exitCode).not.toBe(0);
-	// The refused match came from a pattern the spawn requested, so the message names no chain entry.
+	// The refused match came from a pattern the spawn requested, so the message names no part of a fallback chain.
 	expect(result.error).toContain(`${flatOpenaiId()} matched, but `);
-	expect(result.error).not.toContain("retry.fallbackChains");
+	expect(result.error).not.toContain("fallback chain entry");
+	expect(result.error).not.toContain("model role");
 }, 30_000);
 
 /**
@@ -218,4 +220,46 @@ it("fails a subagent whose chain entry had a refused swap, naming the entry and 
 	);
 	expect(result.error).toContain(`/${flat}, but `);
 	expect(result.error).toContain("has no credentials; add them, then select it by that name)");
+}, 30_000);
+
+/** Runs `spawn` with no `session_start` handler, `openai` keyed and no other provider keyed. */
+function runKeyedOpenai(spawn: Pick<SpawnInputs, "modelOverride" | "settings">) {
+	return withoutAmbientCredentials(() => runWithStartHook(undefined, { ...spawn, openaiKey: true }));
+}
+
+it("names a role's model, not a chain entry, when the refused match is the model that heads the role's chain", async () => {
+	// The catalog lacks the spawn's model, so it takes the `default` chain, which `modelRoles.default` heads.
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: {
+			modelRoles: { default: flat },
+			"retry.fallbackChains": { default: ["openai/gpt-planted-unserved-7"] },
+		},
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`Model "${UNRESOLVED}" not found (model role "default" ("${flat}") matched `);
+	expect(result.error).toContain(`/${flat}, but `);
+	expect(result.error).not.toContain("fallback chain entry");
+}, 30_000);
+
+it("names the default chain for a role that takes it, as the key the entry is written under", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: "@smol",
+		settings: { modelRoles: { smol: UNRESOLVED }, "retry.fallbackChains": { default: [flat] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry "${flat}" of "default" matched `);
+}, 30_000);
+
+it("names a wildcard chain entry as configured, with the model it expanded to", async () => {
+	const flat = flatOpenaiId();
+	const requested = `anthropic/${flat.slice("openai/".length)}`;
+	const { result } = await runKeyedOpenai({
+		modelOverride: [requested],
+		settings: { "retry.fallbackChains": { [requested]: ["openai/*"] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry "openai/*" (${flat}) of "${requested}" matched `);
 }, 30_000);

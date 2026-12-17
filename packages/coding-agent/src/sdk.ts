@@ -73,6 +73,7 @@ import { ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
 	enabledProviderModels,
+	type FallbackChainSource,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -259,9 +260,12 @@ import {
 } from "./session/provider-image-budget";
 import {
 	areCandidatesOf,
+	configuredRetryFallbackChainKey,
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
+	findRetryFallbackChainCandidates,
 	installRetryFallbackRole,
+	isRetryFallbackModelKey,
 	type ModelCandidates,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
@@ -3610,6 +3614,42 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getModelRole: role => settings.getModelRole(role),
 				modelLookup: modelRegistry,
 			};
+			/**
+			 * A pattern of the deferred selection: one the session was given, or a candidate of a fallback chain
+			 * (`retryFallback`), with the part of the chain that asked for it (`via`).
+			 */
+			type DeferredPattern = {
+				pattern: string;
+				retryFallback: InitialRetryFallbackState | undefined;
+				via?: FallbackChainSource;
+			};
+			/**
+			 * The candidates of `chainKey`'s chain after `selector`. A candidate's `via` names its entry as configured,
+			 * under the key it is written under (a role that takes the `default` chain writes its entries there), or,
+			 * for the primary of a role key's chain, the role's own model. The primary of a model or wildcard key's
+			 * chain is the model the session was given, and has none.
+			 */
+			const chainPatterns = (
+				context: RetryFallbackResolutionContext,
+				chainKey: string,
+				selector: string,
+				model: Model | undefined,
+				retryFallback: InitialRetryFallbackState,
+			): DeferredPattern[] => {
+				const key = configuredRetryFallbackChainKey(cfgRetryFallbackChains.get(settings), chainKey);
+				return findRetryFallbackChainCandidates(context, chainKey, selector, model, {
+					allowMissingPrimary: true,
+				}).map(({ selector: candidate, entry }) => ({
+					pattern: candidate.raw,
+					retryFallback,
+					via:
+						entry !== undefined
+							? { kind: "entry", key, entry, expanded: candidate.raw }
+							: isRetryFallbackModelKey(chainKey)
+								? undefined
+								: { kind: "role", role: chainKey, selector: candidate.raw },
+				}));
+			};
 			/** The chain key of a spawn's model the catalog does not hold, when it has one. */
 			const absentModelChainKey = (selector: string): string | undefined => {
 				if (!chainFallback || options.exclusiveRetryFallbackRole !== undefined) return undefined;
@@ -3617,20 +3657,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (parseModelPattern(selector, allEnabledModels, matchPreferences).model) return undefined;
 				return resolveRetryFallbackChainKey(absentChainContext, selector, undefined, "default");
 			};
-			const absentModelChain = (
-				selector: string,
-			): Array<{ pattern: string; retryFallback: InitialRetryFallbackState | undefined }> => {
+			const absentModelChain = (selector: string): DeferredPattern[] => {
 				const chainKey = absentModelChainKey(selector);
 				if (!chainKey) return [];
-				const retryFallback: InitialRetryFallbackState = {
+				return chainPatterns(absentChainContext, chainKey, selector, undefined, {
 					role: chainKey,
 					originalSelector: selector,
 					originalThinkingLevel: parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true })
 						?.thinkingLevel,
-				};
-				return findRetryFallbackCandidates(absentChainContext, chainKey, selector, undefined, {
-					allowMissingPrimary: true,
-				}).map(candidate => ({ pattern: candidate.raw, retryFallback }));
+				});
 			};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
@@ -3643,10 +3678,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						preferences: matchPreferences,
 					});
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-						}> = resolved.configuredPatterns.map(pattern => ({
+						const primaryPatterns: DeferredPattern[] = resolved.configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
 						}));
@@ -3685,9 +3717,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						};
 						return [
 							...primaryPatterns,
-							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
-								allowMissingPrimary: true,
-							}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
+							...chainPatterns(fallbackContext, chainKey, originalSelector, originalModel, retryFallback),
 						];
 					}
 					if (resolved.model) {
@@ -3730,7 +3760,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
 			let refusedSwap: RefusedMatch | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback, via } = expandedModelPatterns[patternIndex];
 				const primary = parsePattern(pattern);
 				// The first pattern that names a model is the requested model. Startup passes over none for
 				// its key, usage or cooldown: the patterns after it, its configured chain and the parent's
@@ -3738,13 +3768,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// chooses among them, so startup never fails for a candidate that cannot serve.
 				if (!primary.model) continue;
 				// `parsePattern` falls back to every enabled model so a requested model without a key is still
-				// the requested one; another provider's flat id is not. A pattern that carries `retryFallback` is an
-				// entry of the fallback chain keyed `retryFallback.role`, and the notice names it as that entry.
+				// the requested one; another provider's flat id is not. A fallback chain's candidate carries the
+				// part of the chain that asked for it (`via`), which the notice names.
 				if (swapsToUncredentialedProvider(pattern, primary.model, swapCredentials)) {
-					refusedSwap ??= {
-						model: primary.model,
-						chainEntry: retryFallback ? { key: retryFallback.role, entry: pattern } : undefined,
-					};
+					refusedSwap ??= { model: primary.model, via };
 					continue;
 				}
 				let selectedThinkingLevel = primary.thinkingLevel;
@@ -3823,9 +3850,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// A task spawn's model the catalog does not hold, whose own `retry.fallbackChains` entry names no model,
 			// has no requested model: the spawn is refused. With no entry of its own it starts as any session whose
 			// model the catalog lacks does, with the not-found notice below. So does a spawn left with no model when
-			// one of its patterns, or an entry of a fallback chain, matched only a refused swap (`refusedSwap`): the
-			// notice names that match, and the chain entry if one asked for it, and a `session_start` handler can
-			// still give the session a model.
+			// one of its patterns, or a candidate of a fallback chain, matched only a refused swap (`refusedSwap`):
+			// the notice names that match, and the part of the chain that asked for it, and a `session_start`
+			// handler can still give the session a model.
 			const refusedChain =
 				model || refusedSwap ? undefined : deferredModelPatterns.map(absentModelChainKey).find(Boolean);
 			if (refusedChain !== undefined) {
@@ -3834,7 +3861,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			}
 			if (!model) {
-				// A refused swap is named in the message, with its chain entry when one asked for it (`refusedSwapNote`).
+				// A refused swap is named in the message, with the part of a chain that asked for it (`refusedSwapNote`).
 				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels, refusedSwap);
 			}
 		}

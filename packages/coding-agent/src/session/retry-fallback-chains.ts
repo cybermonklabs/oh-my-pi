@@ -210,6 +210,14 @@ export function expandDefaultRetryFallbackChains(
 	return chains;
 }
 
+/**
+ * The `retry.fallbackChains` key a chain key of {@link expandDefaultRetryFallbackChains}'s result is written under:
+ * the key itself, or `default` for a role that takes the default chain.
+ */
+export function configuredRetryFallbackChainKey(configuredChains: RetryFallbackChains, chainKey: string): string {
+	return configuredChains[chainKey] === undefined && Array.isArray(configuredChains.default) ? "default" : chainKey;
+}
+
 /** Resolves configured fallback chains, applying the default chain to named roles. */
 export function getRetryFallbackChains(settings: Settings): RetryFallbackChains {
 	const configuredChains = cfgRetryFallbackChains.get(settings);
@@ -685,6 +693,16 @@ export function parseRetryFallbackChainEntry(
 	return { raw: `${provider}/${id}`, provider, id, thinkingLevel: undefined };
 }
 
+/**
+ * A candidate of an effective fallback chain, with where it came from: `entry` is the `retry.fallbackChains` entry as
+ * configured (a wildcard before its expansion into `selector`), and undefined for the chain's primary: the key's own
+ * model, a role key's model (`modelRoles.<role>`), or the current model.
+ */
+export interface RetryFallbackChainCandidate {
+	selector: RetryFallbackSelector;
+	entry: string | undefined;
+}
+
 /** Builds a fallback chain beginning with its effective primary selector. */
 function getRetryFallbackEffectiveChain(
 	context: RetryFallbackResolutionContext,
@@ -692,7 +710,7 @@ function getRetryFallbackEffectiveChain(
 	currentSelector: string,
 	currentModel: Model | null | undefined,
 	allowMissingPrimary: boolean,
-): RetryFallbackSelector[] {
+): RetryFallbackChainCandidate[] {
 	const parsedConfigured = parseRetryFallbackSelector(currentSelector, context.modelLookup);
 	const parsedCurrent =
 		parsedConfigured ??
@@ -703,31 +721,31 @@ function getRetryFallbackEffectiveChain(
 				)
 			: undefined);
 	const seen = new Set<string>();
-	const chain: RetryFallbackSelector[] = [];
+	const chain: RetryFallbackChainCandidate[] = [];
 	if (isRetryFallbackWildcardKey(chainKey)) {
 		// A wildcard key has no fixed primary: the active model is the
 		// primary, followed by the configured provider-level fallbacks.
 		if (parsedCurrent) {
-			chain.push(parsedCurrent);
+			chain.push({ selector: parsedCurrent, entry: undefined });
 			seen.add(parsedCurrent.raw);
 		}
 	} else {
 		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
 		if (primarySelector) {
-			chain.push(primarySelector);
+			chain.push({ selector: primarySelector, entry: undefined });
 			seen.add(primarySelector.raw);
 		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
-			chain.push(parsedCurrent);
+			chain.push({ selector: parsedCurrent, entry: undefined });
 			seen.add(parsedCurrent.raw);
 		} else if (!allowMissingPrimary) {
 			return [];
 		}
 	}
-	for (const selector of context.chains[chainKey] ?? []) {
-		const parsed = parseRetryFallbackChainEntry(context, selector, parsedCurrent);
+	for (const entry of context.chains[chainKey] ?? []) {
+		const parsed = parseRetryFallbackChainEntry(context, entry, parsedCurrent);
 		if (!parsed || seen.has(parsed.raw)) continue;
 		seen.add(parsed.raw);
-		chain.push(parsed);
+		chain.push({ selector: parsed, entry });
 	}
 	return chain;
 }
@@ -744,6 +762,19 @@ export function findRetryFallbackCandidates(
 	currentModel?: Model | null,
 	options?: { allowMissingPrimary?: boolean; wrapAround?: boolean },
 ): RetryFallbackSelector[] {
+	return findRetryFallbackChainCandidates(context, chainKey, currentSelector, currentModel, options).map(
+		candidate => candidate.selector,
+	);
+}
+
+/** {@link findRetryFallbackCandidates}, with the configured entry each candidate came from. */
+export function findRetryFallbackChainCandidates(
+	context: RetryFallbackResolutionContext,
+	chainKey: string,
+	currentSelector: string,
+	currentModel?: Model | null,
+	options?: { allowMissingPrimary?: boolean; wrapAround?: boolean },
+): RetryFallbackChainCandidate[] {
 	const chain = getRetryFallbackEffectiveChain(
 		context,
 		chainKey,
@@ -766,14 +797,14 @@ export function findRetryFallbackCandidates(
 			? formatRetryFallbackBaseSelector(parseRetryFallbackSelector(currentPlainSelector) ?? parsedCurrent)
 			: undefined;
 	const exactIndex = chain.findIndex(
-		selector => selector.raw === currentSelector || selector.raw === currentPlainSelector,
+		({ selector }) => selector.raw === currentSelector || selector.raw === currentPlainSelector,
 	);
 	if (exactIndex >= 0) {
 		const candidatesAfter = chain.slice(exactIndex + 1);
 		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, exactIndex)] : candidatesAfter;
 	}
 	const baseIndex = currentBaseSelector
-		? chain.findIndex(selector => {
+		? chain.findIndex(({ selector }) => {
 				const selectorBase = formatRetryFallbackBaseSelector(selector);
 				return selectorBase === currentBaseSelector || selectorBase === currentPlainBaseSelector;
 			})

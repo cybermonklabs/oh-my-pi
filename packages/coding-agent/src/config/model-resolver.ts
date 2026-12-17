@@ -833,21 +833,34 @@ export function swapsToUncredentialedProvider(
 }
 
 /**
- * A match {@link swapsToUncredentialedProvider} refused. `chainEntry` is set when a `retry.fallbackChains` entry
- * asked for it instead of a pattern the caller gave: the entry as written and the key of its chain.
+ * The part of a fallback chain that asked for a match: an entry of `retry.fallbackChains["<key>"]`, as configured
+ * (`expanded` is the model it named, which differs from `entry` for a wildcard), or the model of a role whose chain
+ * it heads (`modelRoles.<role>`).
  */
+export type FallbackChainSource =
+	| { kind: "entry"; key: string; entry: string; expanded: string }
+	| { kind: "role"; role: string; selector: string };
+
+/** A match {@link swapsToUncredentialedProvider} refused; `via` is set when a fallback chain asked for it. */
 export interface RefusedMatch {
 	model: Model<Api>;
-	chainEntry?: { key: string; entry: string };
+	via?: FallbackChainSource;
+}
+
+/** How a not-found message names the part of a fallback chain that asked for a match. */
+function describeFallbackChainSource(via: FallbackChainSource): string {
+	if (via.kind === "role") return `model role "${via.role}" ("${via.selector}")`;
+	const expansion = via.expanded === via.entry ? "" : ` (${via.expanded})`;
+	return `fallback chain entry "${via.entry}"${expansion} of "${via.key}"`;
 }
 
 /**
- * The clause a "not found" message adds for a match {@link swapsToUncredentialedProvider} refused, naming the
- * fallback chain entry that asked for it when one did.
+ * The clause a "not found" message adds for a match {@link swapsToUncredentialedProvider} refused, naming the part
+ * of a fallback chain that asked for it when one did.
  */
-export function refusedSwapNote(model: Model<Api>, chainEntry?: RefusedMatch["chainEntry"]): string {
-	const matched = chainEntry
-		? `fallback chain entry "${chainEntry.entry}" of "${chainEntry.key}" matched ${formatModelString(model)}`
+export function refusedSwapNote(model: Model<Api>, via?: FallbackChainSource): string {
+	const matched = via
+		? `${describeFallbackChainSource(via)} matched ${formatModelString(model)}`
 		: `${formatModelString(model)} matched`;
 	return ` (${matched}, but ${model.provider} has no credentials; add them, then select it by that name)`;
 }
@@ -1057,8 +1070,8 @@ export function providerModelHint(selector: string, models: readonly Model<Api>[
  * The message for model patterns that resolve to no model: `Model "<pattern>" not found`, or
  * `Model one of "<a>", "<b>" not found`; a single provider-qualified pattern also names its
  * provider's closest ids ({@link providerModelHint} over `models`). `refused`, a match
- * {@link swapsToUncredentialedProvider} refused, is named with the fallback chain entry that asked
- * for it, if one did ({@link refusedSwapNote}), so a user who meant it can select it outright.
+ * {@link swapsToUncredentialedProvider} refused, is named with the part of a fallback chain that
+ * asked for it, if one did ({@link refusedSwapNote}), so a user who meant it can select it outright.
  */
 export function modelNotFoundMessage(
 	patterns: readonly string[],
@@ -1068,7 +1081,7 @@ export function modelNotFoundMessage(
 	const requested =
 		patterns.length === 1 ? `"${patterns[0]}"` : `one of ${patterns.map(pattern => `"${pattern}"`).join(", ")}`;
 	const hint = patterns.length === 1 ? providerModelHint(patterns[0], models) : "";
-	const note = refused ? refusedSwapNote(refused.model, refused.chainEntry) : "";
+	const note = refused ? refusedSwapNote(refused.model, refused.via) : "";
 	return `Model ${requested} not found${note}${hint ? `.${hint}` : ""}`;
 }
 
