@@ -3817,8 +3817,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			// A task spawn's model the catalog does not hold, whose own `retry.fallbackChains` entry names no model,
 			// has no requested model: the spawn is refused. With no entry of its own it starts as any session whose
-			// model the catalog lacks does, with the not-found notice below.
-			const refusedChain = model ? undefined : deferredModelPatterns.map(absentModelChainKey).find(Boolean);
+			// model the catalog lacks does, with the not-found notice below. So does a spawn with such an entry when
+			// another of its patterns matched only a refused swap (`refusedSwap`): the notice names that match, and a
+			// `session_start` handler can still give the session a model.
+			const refusedChain =
+				model || refusedSwap ? undefined : deferredModelPatterns.map(absentModelChainKey).find(Boolean);
 			if (refusedChain !== undefined) {
 				throw new Error(
 					`Subagent ${options.agentName ?? "(unnamed)"} requested ${deferredModelPatterns.join(", ")}, which matches no model in the catalog, and retry.fallbackChains["${refusedChain}"] names none.`,

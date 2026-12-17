@@ -1,7 +1,9 @@
 /**
  * A subagent whose requested model does not resolve starts with no model. An inherited
  * extension may still give it one at `session_start`; only a subagent left with no model after
- * startup fails, and it fails with the SDK's reason.
+ * startup fails, and it fails with the SDK's reason. The same holds for a list whose later model
+ * was refused as another provider's flat id, also when an earlier model the catalog lacks has an
+ * empty `retry.fallbackChains` entry.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -10,6 +12,7 @@ import * as path from "node:path";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -20,6 +23,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "../helpers/ambient-credentials";
 
 const MOCK_API_SOURCE = "test/subagent-start-hook-model";
 const UNRESOLVED = "openai/gpt-planted-unserved-9";
@@ -63,9 +67,20 @@ afterEach(async () => {
 	await removeWithRetries(root);
 });
 
-async function runWithStartHook(hook: ((pi: Parameters<ExtensionFactory>[0], mock: Model) => void) | undefined) {
+interface SpawnInputs {
+	modelOverride?: string | string[];
+	/** Key the bundled `openai` provider, so a match on another provider's flat id is a refused swap. */
+	openaiKey?: boolean;
+	settings?: Parameters<typeof Settings.isolated>[0];
+}
+
+async function runWithStartHook(
+	hook: ((pi: Parameters<ExtensionFactory>[0], mock: Model) => void) | undefined,
+	spawn: SpawnInputs = {},
+) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
+	if (spawn.openaiKey) authStorage.keys.setRuntime("openai", "openai-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	let requests = 0;
 	const mock = createMockModel({
@@ -84,7 +99,7 @@ async function runWithStartHook(hook: ((pi: Parameters<ExtensionFactory>[0], moc
 			task: "work",
 			index: 0,
 			id: "StartHook",
-			modelOverride: UNRESOLVED,
+			modelOverride: spawn.modelOverride ?? UNRESOLVED,
 			parentAgentId: MAIN_AGENT_ID,
 			authStorage,
 			modelRegistry,
@@ -99,6 +114,7 @@ async function runWithStartHook(hook: ((pi: Parameters<ExtensionFactory>[0], moc
 				"todo.enabled": false,
 				"todo.reminders": false,
 				"advisor.enabled": false,
+				...spawn.settings,
 			}),
 			enableLsp: false,
 			enableMCP: false,
@@ -124,4 +140,44 @@ it("fails a subagent left with no model after startup with the SDK's reason", as
 	const { result } = await runWithStartHook(undefined);
 	expect(result.exitCode).not.toBe(0);
 	expect(result.error).toContain(`"${UNRESOLVED}" not found`);
+}, 30_000);
+
+/** A kilo row whose id is `openai/<id>` for an id the bundled `openai` catalog lacks: another provider's flat id. */
+function flatOpenaiId(): string {
+	const flat = getBundledModels("kilo").find(
+		candidate => candidate.id.startsWith("openai/") && !getBundledModel("openai", candidate.id.slice(7) as never),
+	);
+	if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+	return flat.id;
+}
+
+/**
+ * The list `[UNRESOLVED, openai/<id>]` with `openai` keyed and no other provider keyed: the catalog lacks the first
+ * model, whose `retry.fallbackChains` entry is empty, and the second matches only another provider's flat id, a
+ * refused swap.
+ */
+function runMixedList(hook: Parameters<typeof runWithStartHook>[0]) {
+	return withoutAmbientCredentials(() =>
+		runWithStartHook(hook, {
+			modelOverride: [UNRESOLVED, flatOpenaiId()],
+			openaiKey: true,
+			settings: { "retry.fallbackChains": { [UNRESOLVED]: [] } },
+		}),
+	);
+}
+
+it("runs a subagent whose list had a refused swap beside an empty chain once its session_start handler gives it a model", async () => {
+	let selected: boolean | undefined;
+	const { result, requests } = await runMixedList((pi, mock) => {
+		pi.on("session_start", async () => {
+			selected = await pi.setModel(mock);
+		});
+	});
+	expect([selected, result.exitCode, requests]).toEqual([true, 0, 1]);
+}, 30_000);
+
+it("fails a subagent whose list had a refused swap beside an empty chain, naming the refused match", async () => {
+	const { result } = await runMixedList(undefined);
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`${flatOpenaiId()} matched, but `);
 }, 30_000);
