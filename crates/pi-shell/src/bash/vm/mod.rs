@@ -3267,12 +3267,12 @@ impl Shell {
 		}
 		let job = background.then_some(vpid);
 		for _ in 0..owed {
-			owe_chld(&mut self.k, cx, &mut self.procs[i], job, Some(vpid));
+			owe_chld(&mut self.k, cx, &mut self.procs[i], job, Some(vpid), false);
 		}
 		// A process of a pipeline job, reaped by the job's vproc: bash's
 		// parent of the job reaps it (zsh owes none for it, [`owe_chld`]).
 		if let Some(s) = owner {
-			owe_chld(&mut self.k, cx, &mut self.procs[s], None, Some(vpid));
+			owe_chld(&mut self.k, cx, &mut self.procs[s], None, Some(vpid), false);
 		}
 	}
 
@@ -4509,8 +4509,14 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 ///   takes it once the trap is over if the write was its last command (the run
 ///   is owed then), or as its next command starts (none).
 ///
+/// `forked` is a command `p` ran in the foreground that failed to run: bash
+/// forked for it, and its `wait_for` reaps that child at once, so in the
+/// trap a `wait` started it is a wait the trap makes, as a program's is,
+/// though no frame of `p` waits for it ([`Vproc::waits_for_a_child_from`]).
+///
 /// `process_signals`'
-/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`
+/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`,
+/// `bash_runs_the_chld_trap_for_a_command_that_fails_to_run`
 /// and `bash_runs_chld_traps_for_jobs_keeps_bang_and_ignores_quit_after_trap_reset`
 /// hold these.
 pub fn owe_chld(
@@ -4519,6 +4525,7 @@ pub fn owe_chld(
 	p: &mut Vproc,
 	job: Option<Vpid>,
 	child: Option<Vpid>,
+	forked: bool,
 ) {
 	let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	if zsh && job.is_none() {
@@ -4541,7 +4548,7 @@ pub fn owe_chld(
 		return;
 	}
 	if let Some(t) = p.chld_trap() {
-		let waits = !zsh && p.waits_for_a_child_from(t);
+		let waits = !zsh && (forked || p.waits_for_a_child_from(t));
 		// macOS: the trap's `$( )` whose output is still open, and its child.
 		let read_on = (k.engine.config().platform == crate::bash::Platform::MacOs)
 			.then(|| p.substitution_read_from(t))

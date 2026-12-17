@@ -2736,24 +2736,63 @@ fn killed_once_it_waits(run: Run, what: &str, stages: usize, sig: libc::c_int) -
 /// execute permission. Golden: bash 5.3.20 on Linux (the trap's line, then
 /// the next command's, on standard output; the message on standard error),
 /// compared live with a bash 5.3 or later ([`real_bash_golden`]).
+///
+/// Inside the trap a `wait` started, such a command is the trap's own
+/// child, which the trap's own `wait_for` reaps: its run is dropped
+/// (`run_pending_traps` warns `bad value in trap_list[N]`, N the platform's
+/// `SIGCHLD`), and the trap runs once. Each run is bounded: a shell that
+/// ran the trap again for it would run it for ever.
 #[test]
 fn bash_runs_the_chld_trap_for_a_command_that_fails_to_run() {
 	let dir = tempfile::tempdir().expect("a directory for the file");
 	let plain = dir.path().join("plain");
 	fs::write(&plain, "echo never\n").expect("write the file");
 	let bash = real_bash_golden();
-	let mut wrong = Vec::new();
+	let mut rows = Vec::new();
 	for (cmd, status) in
 		[("nosuchcmd", 127), ("/no/such", 127), ("./no/such", 127), ("/", 126), (r#""$F""#, 126)]
 	{
 		let script = format!("trap 'echo chld' CHLD; {cmd}; echo \"st=$?\"; echo end");
-		let want = format!("chld\nst={status}\nend\n");
+		rows.push((script, format!("chld\nst={status}\nend\n"), true));
+	}
+	for cmd in ["nosuchcmd", "/no/such", "./no/such"] {
+		let script =
+			format!("trap 'echo chld; {cmd} 2>/dev/null' CHLD; /usr/bin/true & wait; echo end");
+		rows.push((script, "chld\nend\n".to_owned(), false));
+	}
+	let warning = format!("run_pending_traps: bad value in trap_list[{}]", libc::SIGCHLD);
+	let mut wrong = Vec::new();
+	for (script, want, says) in &rows {
 		let shells = std::iter::once(("obash", OsString::from(env!("CARGO_BIN_EXE_obash"))))
 			.chain(bash.clone().map(|b| ("the real bash", b.into_os_string())));
 		for (who, shell) in shells {
-			let got = Run::script(&shell, "bash", &script).env("F", &plain).go();
+			let got = match Run::script(&shell, "bash", script)
+				.env("F", &plain)
+				.own_group()
+				.spawn()
+				.ended_within(EVENT_LIMIT)
+			{
+				Ok(got) => got,
+				Err(got) => {
+					let out = String::from_utf8_lossy(&got.stdout);
+					wrong.push(format!(
+						"{who}: {script:?}\n  still running after {EVENT_LIMIT:?}, killed; {} lines, \
+						 first {:?}",
+						out.lines().count(),
+						out.lines().take(3).collect::<Vec<_>>()
+					));
+					continue;
+				},
+			};
 			let out = String::from_utf8_lossy(&got.stdout);
-			if out != want || got.end() != Some(Exit(0)) || got.stderr.is_empty() {
+			let err = String::from_utf8_lossy(&got.stderr);
+			// The command's message, or nothing but bash's warning.
+			let stderr_right = if *says {
+				!err.is_empty()
+			} else {
+				err.lines().all(|l| l.contains(&warning))
+			};
+			if out != **want || got.end() != Some(Exit(0)) || !stderr_right {
 				wrong.push(format!("{who}: {script:?}\n  got:  {got:?}\n  want: {want:?}"));
 			}
 		}
