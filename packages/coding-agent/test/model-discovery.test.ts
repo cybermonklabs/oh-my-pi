@@ -702,6 +702,21 @@ describe("ModelRegistry runtime discovery", () => {
 		return sent[0];
 	}
 
+	/** The JSON body of the first request `model` sends; the request is answered with an error. */
+	async function sentRequestBody(model: Model, reasoning?: Effort): Promise<Record<string, unknown>> {
+		const sent: Record<string, unknown>[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			return Response.json({ error: { message: "captured" } }, { status: 400 });
+		};
+		await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+			{ apiKey: "gateway-key", fetch, ...(reasoning ? { reasoning } : {}) },
+		).result();
+		return sent[0] ?? {};
+	}
+
 	test("sends an authored chat alias listed under the provider's prefix to its target under that prefix", async () => {
 		// `gpt-5.6-sol-pro` is GPT-5.6 Sol asked for pro reasoning: a gateway listing the
 		// alias and its target under `openai/` serves the target under that prefix, still in pro mode.
@@ -727,17 +742,9 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await sentWireModel(model)).toBe("openai/gpt-5.6-sol");
 	});
 
-	test.each([
-		{
-			variant: "listed under the same prefix",
-			siblingListed: true,
-			high: "aimlapi/baidu/ernie-4-5-21b-a3b-thinking",
-		},
-		{ variant: "not listed", siblingListed: false, high: undefined },
-	])("routes a prefixed-only listing's efforts to a variant $variant", async ({ siblingListed, high }) => {
+	test("routes a prefixed-only listing's efforts to a variant listed under the same prefix", async () => {
 		// The bundled row routes thinking efforts to the `-thinking` variant by bare id. A
-		// gateway listing both under `aimlapi/` routes them to the variant under that
-		// prefix; a gateway listing only the base drops the routes it does not list.
+		// gateway listing both under `aimlapi/` routes them to the variant under that prefix.
 		const listed = "aimlapi/baidu/ernie-4-5-21b-a3b";
 		const bundled = getBundledModel("aimlapi", "baidu/ernie-4-5-21b-a3b");
 		expect(bundled?.thinking?.effortRouting?.off).toBe("baidu/ernie-4-5-21b-a3b");
@@ -745,13 +752,12 @@ describe("ModelRegistry runtime discovery", () => {
 		writeRawModelsJson({
 			aimlapi: { baseUrl: "https://gateway.example/v1", ...credentials },
 		});
-		const data = siblingListed ? [{ id: listed }, { id: `${listed}-thinking` }] : [{ id: listed }];
 		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
 			fetch: async input => {
 				const url = new URL(String(input));
 				if (url.host === "catalog.stencil.so") return Response.json({});
 				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
-				return Response.json({ data });
+				return Response.json({ data: [{ id: listed }, { id: `${listed}-thinking` }] });
 			},
 		});
 
@@ -759,7 +765,40 @@ describe("ModelRegistry runtime discovery", () => {
 		const model = registry.find("aimlapi", "baidu/ernie-4-5-21b-a3b");
 		expect(model?.requestModelId).toBe(listed);
 		expect(model?.thinking?.effortRouting?.off).toBe(listed);
-		expect(model?.thinking?.effortRouting?.high).toBe(high);
+		expect(model?.thinking?.effortRouting?.high).toBe(`${listed}-thinking`);
+	});
+
+	test.each([
+		{ listing: "under the provider's prefix", listed: "aimlapi/baidu/ernie-4-5-21b-a3b" },
+		{ listing: "bare", listed: "baidu/ernie-4-5-21b-a3b" },
+	])("offers no effort whose variant the gateway does not list, base listed $listing", async ({ listed }) => {
+		// Every effort of the bundled row goes to the `-thinking` variant. A gateway listing
+		// only the base cannot serve them: the row offers no effort and sends no effort to the
+		// base, which does not reason.
+		const bundled = getBundledModel("aimlapi", "baidu/ernie-4-5-21b-a3b");
+		expect(bundled?.reasoning).toBe(true);
+		expect(bundled?.thinking?.effortRouting?.high).toBe("baidu/ernie-4-5-21b-a3b-thinking");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			aimlapi: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: listed }] });
+			},
+		});
+
+		await registry.refreshProvider("aimlapi", "online");
+		const model = registry.find("aimlapi", "baidu/ernie-4-5-21b-a3b");
+		if (!model) throw new Error("the base is not offered");
+		expect(model.reasoning).toBe(false);
+		expect(model.thinking?.efforts ?? []).toEqual([]);
+		const body = await sentRequestBody(model, Effort.High);
+		expect(body.model).toBe(listed);
+		expect(Object.keys(body).filter(key => key.includes("reasoning"))).toEqual([]);
 	});
 
 	test("sends a bare listing's effort variant listed only under the prefix under that id", async () => {

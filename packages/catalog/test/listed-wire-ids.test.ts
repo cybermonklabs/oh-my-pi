@@ -12,6 +12,7 @@
  * property was written for.
  */
 import { describe, expect, test } from "bun:test";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	aimlApiModelManagerOptions,
@@ -169,9 +170,21 @@ async function checkCase({ family, rowForm, siblingForm, listing }: Case): Promi
 		expect(row && sentAs(family.provider, row).wire).toBe(expected);
 		return;
 	}
-	// A row is offered when it is listed; its effort route goes to the sibling as listed, or is dropped.
+	// A row is offered when it is listed; its effort route goes to the sibling as listed, or is
+	// dropped. An effort is offered only when the id it is routed to is listed: a row left with
+	// no effort does not reason.
 	expect(row && sentAs(family.provider, row).wire).toBe(rowWire);
-	if (row) expect(sentAs(family.provider, row).high).toBe(siblingWire);
+	if (row) {
+		expect(sentAs(family.provider, row).high).toBe(siblingWire);
+		const efforts =
+			"thinking" in row
+				? (row.thinking?.efforts ?? [])
+				: (getBundledModel(family.provider, row.id)?.thinking?.efforts ?? []);
+		expect({ high: efforts.includes(Effort.High), reasoning: row.reasoning }).toEqual({
+			high: siblingWire !== undefined,
+			reasoning: siblingWire !== undefined,
+		});
+	}
 }
 
 describe("discovery sends only ids the endpoint listed", () => {

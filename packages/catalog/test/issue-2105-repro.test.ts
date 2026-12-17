@@ -57,7 +57,7 @@ describe("AIML API built-in provider (issue #2105)", () => {
 	])("routes a listing under its own prefix to an effort variant $listing", async ({ siblingListed, high }) => {
 		// The bundled row routes thinking to the `-thinking` variant by bare id. A gateway
 		// listing both under `aimlapi/` sends that variant under the prefix; a gateway that
-		// lists only the base drops the route, so no request names an id it never listed.
+		// lists only the base cannot serve any effort, so the row offers none and does not reason.
 		const listed = "aimlapi/baidu/ernie-4-5-21b-a3b";
 		const data = siblingListed ? [{ id: listed }, { id: `${listed}-thinking` }] : [{ id: listed }];
 		const fetchMock = (async () => Response.json({ data })) as unknown as typeof fetch;
@@ -70,7 +70,8 @@ describe("AIML API built-in provider (issue #2105)", () => {
 		const model = models?.find(row => row.id === "baidu/ernie-4-5-21b-a3b");
 
 		expect(model?.requestModelId).toBe(listed);
-		expect(model?.thinking?.effortRouting?.off).toBe(listed);
+		expect(model?.reasoning).toBe(siblingListed);
+		expect(model?.thinking?.effortRouting?.off).toBe(siblingListed ? listed : undefined);
 		expect(model?.thinking?.effortRouting?.high).toBe(high);
 	});
 

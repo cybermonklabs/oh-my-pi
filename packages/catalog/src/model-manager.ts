@@ -755,10 +755,22 @@ function mergeDynamicModel<TApi extends Api>(
 	const supportsImage = dynamicInputAuthoritative
 		? dynamicModel.input.includes("image")
 		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
-	// Providers with authoritative reasoning metadata must not regain a
-	// stale bundled dial after explicitly reporting no reasoning. Others
-	// retain the additive fallback for discovery that omits capabilities.
-	const reasoning = authority.reasoning ? dynamicModel.reasoning : existingModel.reasoning || dynamicModel.reasoning;
+	// A live row that trusts only its own thinking (e.g. CoralBricks' advertised
+	// ladder, or a row whose every effort variant its endpoint does not list) must
+	// not inherit the fallback's dial. Cached rows lose an explicit
+	// `thinking: undefined` to JSON, so the spread alone would.
+	const liveCompat = dynamicModel.compatConfig;
+	const trustsOwnThinking =
+		liveCompat !== undefined &&
+		"trustExplicitThinkingOnly" in liveCompat &&
+		liveCompat.trustExplicitThinkingOnly === true;
+	// Providers with authoritative reasoning metadata, and a row that trusts only its
+	// own thinking, must not regain a stale bundled dial after explicitly reporting no
+	// reasoning. Others retain the additive fallback for discovery that omits capabilities.
+	const reasoning =
+		authority.reasoning || trustsOwnThinking
+			? dynamicModel.reasoning
+			: existingModel.reasoning || dynamicModel.reasoning;
 	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
 	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
@@ -779,14 +791,6 @@ function mergeDynamicModel<TApi extends Api>(
 	// the effort dial once the id is pinned to Responses (#12901).
 	const compat =
 		dynamicModel.compatConfig ?? (dynamicModel.api === existingModel.api ? existingModel.compatConfig : undefined);
-	// A live row that trusts only its own thinking (e.g. CoralBricks' advertised
-	// ladder) must not inherit the fallback's dial. Cached rows lose an
-	// explicit `thinking: undefined` to JSON, so the spread alone would.
-	const liveCompat = dynamicModel.compatConfig;
-	const trustsOwnThinking =
-		liveCompat !== undefined &&
-		"trustExplicitThinkingOnly" in liveCompat &&
-		liveCompat.trustExplicitThinkingOnly === true;
 	return buildModel({
 		...existingModel,
 		...dynamicModel,

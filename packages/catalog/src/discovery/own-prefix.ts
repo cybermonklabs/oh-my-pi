@@ -71,9 +71,10 @@ export class ListingRoster<TApi extends Api> {
 	 * provider's prefix is sent under that id. Every other wire id a row carries, its routed
 	 * effort variants and an authored alias's target (`gpt-5.6-sol-pro` sends `gpt-5.6-sol`),
 	 * goes out as the endpoint lists it: bare when it is listed bare, under the prefix when it
-	 * is listed only that way. A route to an id the endpoint does not list is dropped, so that
-	 * effort is sent under the row's own wire id, as the collapse drops a route to a member a
-	 * listing lacks. An alias whose target the endpoint does not list is not offered.
+	 * is listed only that way. An effort routed to an id the endpoint does not list is not
+	 * offered, since nothing listed serves it; a row left with no effort does not reason. A
+	 * route for `off` to an unlisted id is dropped, so thinking off is sent under the row's
+	 * own wire id. An alias whose target the endpoint does not list is not offered.
 	 */
 	rows(): ModelSpec<TApi>[] {
 		const rows: ModelSpec<TApi>[] = [];
@@ -127,7 +128,38 @@ export class ListingRoster<TApi extends Api> {
 		return {
 			...row,
 			...(requestModelId !== row.requestModelId && { requestModelId }),
-			...(thinking && routingChanged && { thinking: { ...thinking, effortRouting: listedRouting } }),
+			...(thinking && routingChanged && withListedEfforts(row, thinking, routing, listedRouting)),
 		};
 	}
+}
+
+/**
+ * The thinking fields of `row` once its effort routes became `listed`: an effort whose
+ * route was dropped is no longer offered, and a row left with none does not reason. Such
+ * a row trusts only its own thinking, so the model manager neither regrows a dial for it
+ * nor takes the catalog's reasoning back.
+ */
+function withListedEfforts<TApi extends Api>(
+	row: ModelSpec<TApi>,
+	thinking: ThinkingConfig,
+	routing: EffortRouting,
+	listed: EffortRouting | undefined,
+): Partial<ModelSpec<TApi>> {
+	const dropped = new Set(
+		Object.keys(routing).filter(effort => listed?.[effort as keyof EffortRouting] === undefined),
+	);
+	const efforts = thinking.efforts.filter(effort => !dropped.has(effort));
+	if (efforts.length === 0) {
+		const compat = { ...row.compat, trustExplicitThinkingOnly: true } as ModelSpec<TApi>["compat"];
+		return { reasoning: false, thinking: undefined, compat };
+	}
+	const { defaultLevel, ...rest } = thinking;
+	return {
+		thinking: {
+			...rest,
+			efforts,
+			effortRouting: listed,
+			...(defaultLevel !== undefined && !dropped.has(defaultLevel) && { defaultLevel }),
+		},
+	};
 }
