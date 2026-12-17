@@ -1827,6 +1827,25 @@ export class ModelRegistry {
 		return models;
 	}
 
+	/**
+	 * Read `provider`'s standard cache slice again at its next composition: its endpoint
+	 * changed, so the slice and the cached authority read from the old startup cache key
+	 * no longer apply. Rows a discovery pass replaced stay replaced until the next refresh.
+	 */
+	#requeueStandardCacheSlice(provider: string): void {
+		this.#cachedStandardModelsByProvider.delete(provider);
+		this.#cachedAuthoritativeProviders.delete(provider);
+		if (
+			this.#replacedCacheProviders.has(provider) ||
+			!STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(provider) ||
+			isCredentialScopedModelCacheProvider(provider) ||
+			this.#discoverableProviders.some(entry => entry.provider === provider)
+		) {
+			return;
+		}
+		this.#pendingStandardCacheProviders.add(provider);
+	}
+
 	#canRestoreConfiguredDiscoveryHeaders(providerId: string): boolean {
 		const override = this.#providerOverrides.get(providerId);
 		return override?.authHeader === true && override.apiKey !== undefined;
@@ -4174,12 +4193,25 @@ export class ModelRegistry {
 				remoteCompaction: config.remoteCompaction,
 				transport: config.transport,
 			};
+			const previousCacheProviderId = this.#resolveStartupModelCacheProviderId(providerName);
 			const nextRuntimeOverride = this.#mergeProviderOverride(
 				this.#runtimeProviderOverrides.get(providerName),
 				transportOverride,
 			);
 			this.#runtimeProviderOverrides.set(providerName, nextRuntimeOverride);
-			if (this.#hasFullSnapshot) {
+			// A new endpoint can move the provider's startup cache key: the slice read
+			// from the old key no longer applies, so it is read again from the new one.
+			const cacheMoved = this.#resolveStartupModelCacheProviderId(providerName) !== previousCacheProviderId;
+			if (cacheMoved) this.#requeueStandardCacheSlice(providerName);
+			if (this.#hasFullSnapshot && cacheMoved) {
+				const providers = new Set([providerName]);
+				this.#baseModels = this.#mergeResolvedModels(
+					dropProviderModels(this.#baseModels, providers),
+					this.#composeBaseModels(providers),
+				);
+				this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
+				this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
+			} else if (this.#hasFullSnapshot) {
 				this.#unprojectedModels = this.#applyDiscoveryPolicies(
 					this.#unprojectedModels.map(model => {
 						if (model.provider !== providerName) return model;

@@ -1022,6 +1022,46 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(restarted.getProviderDiscoveryState("zai")?.models.length).toBeGreaterThan(0);
 	});
 
+	test.each([
+		// Control: registered before any lookup, the gateway's cache is read at the first one.
+		{ lookup: "no lookup", look: undefined },
+		{ lookup: "a provider-scoped lookup", look: (registry: ModelRegistry) => registry.find("openai", "gpt-4o") },
+		{ lookup: "a full catalog read", look: (registry: ModelRegistry) => registry.getAll() },
+	])("reads the cache of the endpoint a runtime registration moves a provider to, after $lookup", async ({ look }) => {
+		// An earlier session discovered openai at a gateway; its endpoint-scoped cache holds a
+		// model only that gateway lists. This session reads openai once at the vendor's
+		// endpoint, then an extension registers the gateway: the gateway's cached models appear.
+		const gateway = "https://gateway.example/v1";
+		expect(getBundledModel("openai", "gpt-6.3-astra")).toBeUndefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ openai: { baseUrl: gateway, ...credentials } });
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+			return Response.json({ data: [{ id: "openai/gpt-6.3-astra" }] });
+		};
+		await new ModelRegistry(authStorage, modelsJsonPath, { fetch }).refreshProvider("openai", "online");
+
+		writeRawModelsJson({});
+		const offline: FetchImpl = async input => {
+			throw new Error(`Unexpected request: ${String(input)}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+		if (look) {
+			look(registry);
+			expect(registry.find("openai", "gpt-6.3-astra")).toBeUndefined();
+		}
+		registry.registerProvider("openai", { baseUrl: gateway });
+
+		const model = registry.find("openai", "gpt-6.3-astra");
+		expect(model?.requestModelId).toBe("openai/gpt-6.3-astra");
+		expect(model?.baseUrl).toBe(gateway);
+		expect(
+			registry.getAll().some(candidate => candidate.provider === "openai" && candidate.id === "gpt-6.3-astra"),
+		).toBe(true);
+	});
+
 	test("a redirected provider that pins its own cache id keeps its full roster", async () => {
 		// commandcode is a generated provider whose manager sets its own
 		// cacheProviderId. A redirected vendor is filtered to its families, but a
