@@ -532,13 +532,28 @@ mod tests {
 	/// The version native grep reports for a match and the one a file
 	/// snapshot's read reports agree for an unchanged file, whether grep
 	/// opened it as the root or found it in a directory, and differ after a
-	/// write in place: grep trusts rows unread only when the two are equal.
+	/// write in place: grep trusts rows unread only when the two are equal. The
+	/// mtime is set back first, so a version that reported the mtime as the
+	/// ctime would disagree with grep's, and set back again after the rewrite,
+	/// so only the ctime tells the two apart.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn record_file_versioned_reports_the_version_grep_reads() {
 		let dir = tempfile::tempdir().expect("temp dir");
 		let path = dir.path().join("a.txt");
+		let set_back = |path: &Path| {
+			std::fs::File::options()
+				.write(true)
+				.open(path)
+				.and_then(|file| {
+					file.set_modified(
+						std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+					)
+				})
+				.expect("set the mtime back");
+		};
 		std::fs::write(&path, "keep\nneedle\n").expect("write");
+		set_back(&path);
 		let engine =
 			Arc::new(pi_walker::grep::Engine::compile("needle", false, false).expect("pattern"));
 		let grep_version = |root: PathBuf| {
@@ -561,7 +576,9 @@ mod tests {
 		let recorded = recorded.expect("a version on unix");
 		assert_eq!(grep_version(path.clone()).await, recorded);
 		assert_eq!(grep_version(dir.path().to_owned()).await, recorded);
-		std::fs::write(&path, "keep\nneedle!\n").expect("rewrite");
+		assert_ne!(recorded.stamp.mtime, recorded.stamp.ctime);
+		std::fs::write(&path, "kEep\nneedle\n").expect("rewrite, same size");
+		set_back(&path);
 		let (_, rewritten) = store
 			.record_file_versioned(&path, None)
 			.expect("recorded again");

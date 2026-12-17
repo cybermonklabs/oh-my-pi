@@ -1317,6 +1317,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								widened.add(match);
 								match.truncated = full.truncated;
 								match.column = full.column;
+								// The row now shows this second read: one of another file version leaves it with no
+								// version (its context lines still came from the first read), so it is compared.
+								if (full.stamp !== match.stamp) match.stamp = undefined;
 								widenedBytes += Buffer.byteLength(full.line);
 								if (widenedBytes > resultBytes) break widen;
 							}

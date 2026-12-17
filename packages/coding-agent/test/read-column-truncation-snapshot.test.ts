@@ -1405,6 +1405,158 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
 		});
 
+		// A long match row is fetched again at full width by a second native read. Whatever names
+		// another file for that read alone, and the first file again for the tag, leaves the search's
+		// version and the tag's equal while the row shown came from the other file: the widened row's
+		// own read must count. `around` changes the path before the second read and restores it after.
+		const WIDE_A = `keep\nneedle ${"a".repeat(1_000)}\nkeep\n`;
+		const WIDE_B = `keep\nneedle ${"b".repeat(1_000)}\nkeep\n`;
+		async function grepAroundWidening(
+			searchPath: string,
+			around?: { before(): Promise<void>; after(): Promise<void> },
+		) {
+			const session = createSession(tmpDir, {
+				"grep.contextBefore": 0,
+				"grep.contextAfter": 0,
+				"grep.maxColumns": 4_096,
+			});
+			const realGrep = piNatives.grep;
+			let calls = 0;
+			vi.spyOn(piNatives, "grep").mockImplementation(async (options, ...rest) => {
+				if (++calls !== 2 || !around) return realGrep(options, ...rest);
+				await around.before();
+				try {
+					return await realGrep(options, ...rest);
+				} finally {
+					await around.after();
+				}
+			});
+			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+			const grepText = textOutput(
+				await new GrepTool(session).execute("grep-widen", { pattern: "^needle", path: searchPath }),
+			);
+			expect(calls).toBe(2);
+			return { session, grepText, byHashText };
+		}
+
+		/** A symlink to A, with B beside it, all older than the window. */
+		async function linkedPair() {
+			const fileA = path.join(tmpDir, "widen-a.txt");
+			const fileB = path.join(tmpDir, "widen-b.txt");
+			const link = path.join(tmpDir, "widen-link.txt");
+			await fs.writeFile(fileA, WIDE_A);
+			await fs.writeFile(fileB, WIDE_B);
+			await fs.symlink(fileA, link);
+			await ageAll([fileA, fileB, link, tmpDir], 200);
+			const point = async (target: string) => {
+				await fs.symlink(target, `${link}.next`);
+				await fs.rename(`${link}.next`, link);
+			};
+			return { fileA, fileB, link, point };
+		}
+
+		it("compares a row the full-width read took from another file than the search did", async () => {
+			const { fileA, fileB, link, point } = await linkedPair();
+			const { session, grepText } = await grepAroundWidening(link, {
+				before: () => point(fileB),
+				after: () => point(fileA),
+			});
+			expect(grepText).toContain("b".repeat(1_000));
+			await editLine2(session, link);
+			expect(await fs.readFile(fileA, "utf8")).toBe(WIDE_A);
+		});
+
+		// The file's own directory is swapped for the second read alone: the file's own ctime never
+		// moves, only which file the path names.
+		it("compares a row the full-width read took through a directory swapped for that read alone", async () => {
+			const root = path.join(tmpDir, "widen-root");
+			const dir = path.join(root, "a");
+			const next = path.join(tmpDir, "widen-next");
+			await fs.mkdir(dir, { recursive: true });
+			await fs.mkdir(next);
+			const filePath = path.join(dir, "f.txt");
+			await fs.writeFile(filePath, WIDE_A);
+			await fs.writeFile(path.join(next, "f.txt"), WIDE_B);
+			await ageAll([root, dir, next, filePath, path.join(next, "f.txt"), tmpDir], 200);
+			const { ctimeMs } = await fs.stat(filePath);
+			const { session, grepText } = await grepAroundWidening(root, {
+				before: async () => {
+					await fs.rename(dir, `${dir}-old`);
+					await fs.rename(next, dir);
+				},
+				after: async () => {
+					await fs.rename(dir, next);
+					await fs.rename(`${dir}-old`, dir);
+				},
+			});
+			expect((await fs.stat(filePath)).ctimeMs).toBe(ctimeMs);
+			expect(grepText).toContain("b".repeat(1_000));
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe(WIDE_A);
+		});
+
+		it("keeps trusting a row the full-width read took from the same file version", async () => {
+			const { fileA, link, point } = await linkedPair();
+			const { session, grepText, byHashText } = await grepAroundWidening(link, {
+				before: () => point(fileA),
+				after: () => point(fileA),
+			});
+			expect(grepText).toContain("a".repeat(1_000));
+			expect(byHashText).not.toHaveBeenCalled();
+			await editLine2(session, link);
+			expect(await fs.readFile(fileA, "utf8")).toBe("keep\nEDITED\nkeep\n");
+		});
+
+		// Same inode, same size, mtime put back exactly, the session's clock 200 ms ahead: only the
+		// ctime tells the search's read from the tag's.
+		it("checks a file rewritten in place with its size and mtime restored, by its ctime", async () => {
+			const filePath = path.join(tmpDir, "race-ctime-only.txt");
+			const mtime = new Date("2025-01-01T00:00:00.000Z");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await fs.utimes(filePath, mtime, mtime);
+			await ageAll([filePath, tmpDir], 200);
+			const before = await fs.stat(filePath);
+			const { session, grepText } = await grepWhileChanging(filePath, async () => {
+				await fs.writeFile(filePath, "keep\nneedle new\nkeep\n");
+				await fs.utimes(filePath, mtime, mtime);
+			});
+			const after = await fs.stat(filePath);
+			expect([after.ino, after.size, after.mtimeMs]).toEqual([before.ino, before.size, before.mtimeMs]);
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("compares a file whose matches carry no version", async () => {
+			const filePath = path.join(tmpDir, "race-no-match-version.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageAll([filePath, tmpDir], 200);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const realGrep = piNatives.grep;
+			vi.spyOn(piNatives, "grep").mockImplementation(async (options, ...rest) => {
+				const result = await realGrep(options, ...rest);
+				for (const match of result.matches) delete match.stamp;
+				return result;
+			});
+			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+			await new GrepTool(session).execute("grep-race-no-match-version", { pattern: "^needle", path: filePath });
+			expect(byHashText).toHaveBeenCalled();
+		});
+
+		// The window is judged by the later of mtime and ctime: an old mtime with a ctime 1 s before the
+		// search is inside it.
+		it("compares a file whose mtime is old but whose ctime is inside the racy window", async () => {
+			const filePath = path.join(tmpDir, "race-ctime-window.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await fs.utimes(filePath, new Date("2025-01-01T00:00:00Z"), new Date("2025-01-01T00:00:00Z"));
+			const { ctimeMs } = await fs.stat(filePath);
+			setSystemTime(new Date(Math.ceil(ctimeMs) + 1_000));
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+			await new GrepTool(session).execute("grep-race-ctime-window", { pattern: "^needle", path: filePath });
+			expect(byHashText).toHaveBeenCalled();
+		});
+
 		// The racy window exists: a file last changed less than RACY_STAMP_WINDOW_MS before the search
 		// is compared, since a coarse stamp cannot order it against the search's own reads.
 		it("compares a file changed just inside the racy window", async () => {
