@@ -47,7 +47,7 @@ describe.skipIf(!SHOULD_RUN)("python eval workflow helpers", () => {
 			const code = [
 				"p = write('local://notes/merge-map.md', 'hello')",
 				"print('WROTE', str(p))",
-				"append('local://notes/merge-map.md', ' world')",
+				"write('local://notes/merge-map.md', read('local://notes/merge-map.md') + ' world')",
 				"print('READ', read('local://notes/merge-map.md'))",
 			].join("\n");
 			const result = await executePythonWithKernel(kernel, code, { localRoots: { local: root } });
