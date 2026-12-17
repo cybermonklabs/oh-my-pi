@@ -253,6 +253,19 @@ it("names the default chain for a role that takes it, as the key the entry is wr
 	expect(result.error).toContain(`(fallback chain entry "${flat}" of "default" matched `);
 }, 30_000);
 
+it("names a role's own chain, not the default chain beside it, as the key the entry is written under", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: "@smol",
+		settings: {
+			modelRoles: { smol: UNRESOLVED },
+			"retry.fallbackChains": { smol: [flat], default: ["openai/gpt-planted-unserved-7"] },
+		},
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry "${flat}" of "smol" matched `);
+}, 30_000);
+
 it("names a wildcard chain entry as configured, with the model it expanded to", async () => {
 	const flat = flatOpenaiId();
 	const requested = `anthropic/${flat.slice("openai/".length)}`;
