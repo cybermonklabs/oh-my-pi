@@ -1239,6 +1239,23 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test("a blank OpenCode Zen URL leaves the vendor judge request roots intact", async () => {
+		const provider = "opencode-zen";
+		writeRawModelsJson({ [provider]: { baseUrl: "   ", ["api" + "Key"]: "zen-key" } });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input =>
+				String(input) === "https://opencode.ai/zen/v1/models"
+					? Response.json({ data: [{ id: "glm-5" }] })
+					: Response.json({}, { status: 503 }),
+		});
+		await registry.refreshProvider(provider, "online");
+		const judges = registry.getAvailable("judge").filter(model => model.provider === provider);
+		expect(judges.map(model => [model.id, model.baseUrl]).sort()).toEqual([
+			["jev-1.13", "https://opencode.ai/zen"],
+			["jev-1.13-free", "https://opencode.ai/zen"],
+		]);
+	});
+
 	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
 		// lm-studio is not a generated provider, so the redirect filter must skip
 		// it (the isGeneratedProvider gate). Removing the gate filters its roster

@@ -2142,9 +2142,15 @@ export class ModelRegistry {
 				baseUrlApis.add(providerConfig.api);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
+			// OpenCode discovery treats a blank URL as omitted. Do not override the
+			// vendor's per-API request roots with whitespace after discovery.
+			const baseUrl =
+				providerName === "opencode-zen" || providerName === "opencode-go"
+					? providerConfig.baseUrl?.trim() || undefined
+					: providerConfig.baseUrl;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
 			if (
-				providerConfig.baseUrl ||
+				baseUrl ||
 				providerConfig.headers ||
 				providerConfig.apiKey ||
 				providerConfig.authHeader !== undefined ||
@@ -2164,7 +2170,7 @@ export class ModelRegistry {
 							: providerConfig.discovery?.type === "openai-models-list" &&
 								  providerConfig.discovery.injectV1 === false
 								? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
-								: providerConfig.baseUrl,
+								: baseUrl,
 					headers: providerConfig.headers,
 					apiKey: providerConfig.apiKey,
 					authHeader: providerConfig.authHeader,

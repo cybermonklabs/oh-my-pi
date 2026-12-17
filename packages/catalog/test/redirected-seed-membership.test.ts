@@ -154,6 +154,27 @@ describe("a redirected endpoint's resolved roster offers a seed only when the en
 	});
 
 	test.each([
+		{ form: "whitespace", baseUrl: "   " },
+		{ form: "empty", baseUrl: "" },
+		{ form: "omitted", baseUrl: undefined },
+		{ form: "canonical", baseUrl: "https://opencode.ai/zen" },
+		{ form: "canonical /v1", baseUrl: "https://opencode.ai/zen/v1" },
+	])("OpenCode Zen keeps vendor judges with a $form base URL", async ({ baseUrl }) => {
+		await withCacheDb(async cacheDbPath => {
+			const urls: string[] = [];
+			const fetch: FetchImpl = async input => {
+				const url = String(input);
+				if (new URL(url).host === "catalog.stencil.so") return Response.json({}, { status: 503 });
+				urls.push(url);
+				return Response.json({ data: [{ id: "glm-5" }] });
+			};
+			const result = await resolveProviderModels({ ...opencodeZen(baseUrl, fetch), cacheDbPath }, "online");
+			expect(urls).toEqual(["https://opencode.ai/zen/v1/models"]);
+			expect(offeredSeeds(result.models)).toEqual({ "jev-1.13": "jev-1.13", "jev-1.13-free": "jev-1.13-free" });
+		});
+	});
+
+	test.each([
 		{ name: "Command Code", manager: commandcode, expected: { "typesafe/jev": "typesafe/jev" } },
 		{
 			name: "OpenCode Zen",

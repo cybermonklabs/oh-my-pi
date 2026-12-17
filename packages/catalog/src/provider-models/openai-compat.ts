@@ -3424,7 +3424,7 @@ function openCodeModelManagerOptions(
 		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey, baseUrl: discoveryBaseUrl }),
 		dynamicModelsAuthoritative: true,
 		// A proxy serves only the seeds it lists: a bundled seed row alone is not offered there.
-		listedOnlyModelIds: listedOnlySeedIds(providerId, config?.baseUrl),
+		listedOnlyModelIds: listedOnlySeedIds(providerId, discoveryBaseUrl),
 		// Per-id route pins and capability migrations are cache identity:
 		// without this, rows cached before a correction keep the stale route or
 		// thinking surface until TTL expiry (#8957, #9960, #10543).
@@ -3510,7 +3510,7 @@ function openCodeModelManagerOptions(
 				// A proxy in front of the gateway serves only the seeds it lists.
 				const seeds = seedsServedAt(
 					providerId,
-					config?.baseUrl,
+					discoveryBaseUrl,
 					seedModels(providerId).map(seed => ({ ...seed, baseUrl: basePath })),
 					discovered,
 				);
