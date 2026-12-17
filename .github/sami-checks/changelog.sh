@@ -5,9 +5,15 @@
 # on PATH and a fresh HOME, so an archive link names the tree's default repository as on the release
 # owner's box, not this runner's GITHUB_REPOSITORY. When the check says it would rewrite a CHANGELOG,
 # the tool's write mode runs once in the same tree, and a `diff -u` of each CHANGELOG against its
-# state before gives the first lines the rewrite changes. sc.py changelog reads both. SC_PLANT=changelog
-# first adds sc.py's planted empty heading (the row's control). The verdict is the summary's: this
-# script ends 0 once it wrote its result.
+# state before gives the first lines the rewrite changes. sc.py changelog reads both, and then
+# measures that copy of each CHANGELOG against the tool's own ceiling, its export MAX_CHANGELOG_BYTES
+# as bun reads it: the tool keeps [Unreleased] and the newest release whatever their size, so its
+# --check passes a file they alone put over its ceiling. The files are the tool's own list, which
+# bun reads from the tool as it reads the ceiling (its changelogPaths, the list runChangelogFixer
+# reads); each copy is listed with cp's exit and its source's bytes, so that sc.py measures only a
+# copy that is whole. SC_PLANT=changelog first adds sc.py's planted empty heading (the row's
+# control). The verdict is the summary's: this script ends 0 once sc.py wrote its result, and 1 with
+# no result (which the summary reads UNKNOWN) when sc.py stopped.
 set -uo pipefail
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
 logs=$SC/res/logs
@@ -16,39 +22,66 @@ mkdir -p "$logs"
 if [ "${SC_PLANT:-}" = changelog ]; then
 	python3 "$tool/sc.py" plant changelog "$SC_TREE" || exit 1
 fi
-mapfile -t files < <(cd "$SC_TREE" && printf '%s\n' packages/*/CHANGELOG.md)
-before=$(mktemp -d)
-for f in "${files[@]}"; do
-	mkdir -p "$before/$(dirname "$f")" && cp "$SC_TREE/$f" "$before/$f"
-done
-fix() { # <log> <fix-changelogs args...>: one run of the tool; returns its exit
-	local log=$1 home rc
-	shift
+run() { # <stdout file> <stderr file, or - for the stdout file> <bun args...>: one bun run in the tree; returns its exit
+	local out=$1 err=$2 home rc
+	shift 2
 	home=$(mktemp -d)
-	(cd "$SC_TREE" && timeout -k 10 600 env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		"$bun" scripts/fix-changelogs.ts "$@" < /dev/null) > "$log" 2>&1
+	(cd "$SC_TREE" && if [ "$err" = - ]; then exec 2>&1; else exec 2> "$err"; fi &&
+		timeout -k 10 600 env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" "$bun" "$@" < /dev/null) > "$out"
 	rc=$?
 	rm -rf "${home:?}"
 	return "$rc"
 }
+# The ceiling and the files as the tool sees them: importing the tool runs none of it (its CLI runs
+# only under import.meta.main), and runChangelogFixer reads the files that
+# changelogPaths(resolveRepoRoot()) lists. bun's stdout alone (its stderr goes to its own log), each
+# value ended by a NUL: the ceiling, then each file.
+run "$logs/changelog-tool.out" "$logs/changelog-tool.err" -e '
+	const m = await import(process.argv[1]);
+	const files = await m.changelogPaths(await m.resolveRepoRoot(undefined));
+	await Bun.write(Bun.stdout, [String(m.MAX_CHANGELOG_BYTES), ...files].map(s => `${s}\0`).join(""));
+' "$SC_TREE/scripts/fix-changelogs.ts"
+crc=$?
+mapfile -d '' -t listed < "$logs/changelog-tool.out"
+ceiling=${listed[0]:-}
+files=("${listed[@]:1}")
+if [ "$crc" != 0 ]; then
+	ceiling="bun exit $crc: $(tr '\0\n' '//' < "$logs/changelog-tool.err")"
+	files=()
+fi
+before=$(mktemp -d)
+copies=$logs/changelog-copies.tsv
+: > "$copies"
+for f in "${files[@]}"; do
+	mkdir -p "$before/$(dirname "$f")" && cp "$SC_TREE/$f" "$before/$f"
+	printf '%s\t%s\t%s\n' "$?" "$(stat -L -c %s -- "$SC_TREE/$f" 2> /dev/null)" "$f" >> "$copies"
+done
 s=$(date +%s)
-fix "$logs/changelog.log" --check
+run "$logs/changelog.log" - scripts/fix-changelogs.ts --check
 rc=$?
 secs=$(($(date +%s) - s))
 : > "$logs/changelog.diff"
 wrc=-
 if [ "$rc" = 1 ]; then
-	fix "$logs/changelog-write.log"
+	run "$logs/changelog-write.log" - scripts/fix-changelogs.ts
 	wrc=$?
 	echo "the write run: exit $wrc / $(tr '\n' '/' < "$logs/changelog-write.log")"
 	for f in "${files[@]}"; do
 		diff -u --label "a/$f" --label "b/$f" "$before/$f" "$SC_TREE/$f" >> "$logs/changelog.diff"
 	done
 fi
+python3 "$tool/sc.py" changelog "$logs/changelog.log" "$rc" "$secs" "${#files[@]}" "$logs/changelog.diff" "$wrc" \
+	"$before" "$copies" "$ceiling" > "$SC/res/changelog.json"
+prc=$?
 rm -rf "${before:?}"
-python3 "$tool/sc.py" changelog "$logs/changelog.log" "$rc" "$secs" "${#files[@]}" "$logs/changelog.diff" "$wrc" > "$SC/res/changelog.json"
-echo "CHANGELOG --check exit=$rc ${secs}s over ${#files[@]} files"
+echo "CHANGELOG --check exit=$rc ${secs}s over the ${#files[@]} files the tool listed; MAX_CHANGELOG_BYTES read: $ceiling"
+[ -s "$logs/changelog-tool.err" ] && echo "bun's stderr while it read the tool: $(tr '\n' '/' < "$logs/changelog-tool.err")"
 cat "$logs/changelog.log"
+if [ "$prc" != 0 ]; then
+	rm -f "$SC/res/changelog.json"
+	echo "sc.py changelog exit $prc: the row has no result"
+	exit 1
+fi
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], r["note"]); [print(" ", f) for f in r["failures"]]' "$SC/res/changelog.json"
 head -n 200 "$logs/changelog.diff"
 exit 0

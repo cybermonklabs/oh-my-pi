@@ -29,7 +29,10 @@
   sc.py junit-merge OUT JUNIT...           one JUnit report of several (nextest.sh's two passes)
   sc.py selftest                           the counters and the summary against hand-made inputs
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p pi-shell`: each broken intra-doc link (docs.sh)
-  sc.py changelog LOG EXIT SECS FILES DIFF WRITE_EXIT  `fix-changelogs.ts --check`: each CHANGELOG it would rewrite (changelog.sh)
+  sc.py changelog LOG EXIT SECS FILES DIFF WRITE_EXIT BEFORE COPIES CEILING
+                                           `fix-changelogs.ts --check`: each CHANGELOG it would rewrite, and each of the FILES
+                                           CHANGELOGs the tool listed, copied into BEFORE (COPIES lists the copies), over
+                                           CEILING, the tool's MAX_CHANGELOG_BYTES as bun reads it (changelog.sh)
   sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control: puts its
                                            planted fault in TREE
   sc.py rustfmt-workspaces                 the manifests of the cargo workspaces the rustfmt row checks, one a line
@@ -1773,6 +1776,9 @@ FINDING_MOVES = (
     # line and column, its assertion kept whole.
     (("membench",), re.compile(r"^([^:]+): .*\(target\b.*$"), r"\1"),
     (("membench",), re.compile(r"^(exit [^\s:]+: .*? panicked at [^\s:]+):\d+:\d+(?=:)"), r"\1"),
+    # A CHANGELOG over the tool's ceiling (parse_changelog), its whole path, spaces included: its
+    # sizes, which move at every cut.
+    (("changelog",), re.compile(r"^(.+ is over the \d+-byte ceiling): .*$"), r"\1"),
     # A command's exit, `unit: exit N: <its last lines>` (check:ts): each error's place in its last
     # lines (`(line,col)`, `:line:col`), so the same errors elsewhere are standing and another is not.
     (("checkts",), re.compile(r"^(.*?: exit [^\s:]+: )(.*)$"), lambda m: m[1] + re.sub(r"\(\d+,\d+\)|:\d+:\d+", "(#)", m[2])),
@@ -5026,11 +5032,48 @@ def selftest():
     relay_diff = ("--- a/packages/browser-relay/CHANGELOG.md\n+++ b/packages/browser-relay/CHANGELOG.md\n@@ -2,8 +2,6 @@\n"
                   " \n ## [Unreleased]\n \n-### Planted empty heading\n-\n ## [18.18.2] - 2026-11-08\n \n ### Added\n")
 
-    def clog(text, code, diff_text="", write_exit="0"):
+    # The CHANGELOGs as the tool saw them (changelog.sh's copy before any run), its list of the copies
+    # (`<cp's exit>\t<the source's bytes>\t<path>`, one line a counted file), and the ceiling bun read
+    # from the tool (256 bytes here, so that a ceiling written into sc.py instead of read reads wrong).
+    # Each file is `# Changelog` (13 bytes), [Unreleased] of `u` bytes and one release of `r` bytes.
+    # MISSING: a file whose copy failed (cp exit 1, no copy); SHORT: {name: (bytes kept, cp's exit)},
+    # a copy that stopped part way; UNREADABLE: a whole copy sc.py may not read (mode 000).
+    def clog_section(title, n):
+        head = f"## [{title}]\n\n- "
+        return head + "x" * (n - len(head) - 2) + "\n\n"
+
+    def clog_tree(sizes=None, missing=(), short=None, root_name=None, unreadable=()):
+        root = tempfile.mkdtemp(dir=d)
+        names = ("agent", "ai", "browser-relay", "coding-agent", "natives", "tui", "a", "b", "c", "e", "f", "g", "h", "i")
+        if root_name:
+            names = names[:-1] + (root_name,)
+        lines = []
+        for name in names:
+            u, r = (sizes or {}).get(name, (40, 40))
+            text = "# Changelog\n\n" + clog_section("Unreleased", u) + clog_section("1.0.0", r)
+            rel = f"packages/{name}/CHANGELOG.md"
+            kept, code = (short or {}).get(name, (len(text), 0))
+            if name in missing:
+                kept, code = None, 1
+            lines.append(f"{code}\t{len(text)}\t{rel}\n")
+            if kept is None:
+                continue
+            os.makedirs(os.path.join(root, "packages", name))
+            with open(os.path.join(root, rel), "w") as f:
+                f.write(text[:kept])
+            if name in unreadable:
+                os.chmod(os.path.join(root, rel), 0)
+        copies = os.path.join(root, "copies.tsv")
+        with open(copies, "w") as f:
+            f.writelines(lines)
+        return root, copies
+
+    def clog(text, code, diff_text="", write_exit="0", tree=None, ceiling="256", files="14"):
         lp, dp = os.path.join(d, "changelog.log"), os.path.join(d, "changelog.diff")
         open(lp, "w").write(text)
         open(dp, "w").write(diff_text)
-        return parse_changelog(lp, code, 1, "14", dp, write_exit)
+        before, copies = tree or clog_tree()
+        return parse_changelog(lp, code, 1, files, dp, write_exit, before, copies, ceiling)
 
     r = clog(six, "1", relay_diff)
     check("changelog: the planted heading", (r["status"], r["passed"], r["failed"], r["note"], r["failures"][2:3]),
@@ -5051,6 +5094,100 @@ def selftest():
           clog("Unknown argument: --bogus\n", "1")["note"]), ("UNKNOWN", "exit 1: Unknown argument: --bogus"))
     check("changelog: git failed", clog("Failed with exit code 128\n", "1")["note"], "exit 1: Failed with exit code 128")
     check("changelog: the time bound", clog(six, "124")["note"], "exit 124: the time bound or a signal ended it")
+    # A file over the tool's ceiling the tool cannot bring under it: --check exits 0 for a file whose
+    # [Unreleased] alone is over (the tool keeps [Unreleased] and the newest release whatever their
+    # size), so the row measures each file itself. Over is upstream's `>`: a file of exactly the
+    # ceiling passes.
+    clean = "Changelogs already clean since v1.0.0.\n"
+    r = clog(clean, "0", tree=clog_tree({"coding-agent": (300, 40)}))
+    check("changelog: a file over the ceiling only in [Unreleased]",
+          (r["status"], r["passed"], r["failed"], r["note"], r["failures"]),
+          ("FAIL", 13, 1, "14 CHANGELOGs, clean since v1.0.0; 1 over the tool's 256-byte ceiling",
+           ["packages/coding-agent/CHANGELOG.md is over the 256-byte ceiling: 353 bytes, [Unreleased] 300 bytes"]))
+    r = clog(clean, "0", tree=clog_tree({"tui": (200, 43)}))
+    check("changelog: a file of exactly the ceiling", (r["status"], r["passed"], r["failures"]), ("PASS", 14, []))
+    # A file over the ceiling that the tool would collapse: the tool's own line, as before, and the
+    # file's size; one failed file, not two.
+    r = clog(six, "1", relay_diff, tree=clog_tree({"ai": (100, 200)}))
+    check("changelog: a file over the ceiling the tool would collapse",
+          (r["status"], r["passed"], r["failed"], r["note"], r["failures"][1], r["failures"][6:]),
+          ("FAIL", 8, 6, "6 of 14 CHANGELOGs would be rewritten (since v18.18.6-sami.20261123-214229); "
+           "1 over the tool's 256-byte ceiling",
+           "packages/ai/CHANGELOG.md: 0 promoted item(s), 0 merged duplicate heading(s), 0 dropped released "
+           "duplicate(s), 0 removed empty heading(s), 18 collapsed release(s); the write run left it unchanged",
+           ["packages/ai/CHANGELOG.md is over the 256-byte ceiling: 313 bytes, [Unreleased] 100 bytes"]))
+    # The ceiling is what bun read from the tool's export (changelog.sh), as the tool itself sees it:
+    # anything but a whole number of bytes (bun failed, the export is gone or not a number) is no
+    # reading, and so is a copy that failed or stopped part way, or fewer copies than the row counted.
+    for said in ("", "undefined", "262144.5", "bun exit 1: error: Cannot find module"):
+        r = clog(clean, "0", ceiling=said)
+        check(f"changelog: the ceiling bun read was {said!r}", (r["status"], r["note"]),
+              ("UNKNOWN", f"the sizes not read: no ceiling (MAX_CHANGELOG_BYTES read {said!r})"))
+    r = clog(clean, "0", tree=clog_tree(missing=("tui",)))
+    check("changelog: a copy that failed", (r["status"], r["note"]),
+          ("UNKNOWN", "the sizes not read: packages/tui/CHANGELOG.md: cp exit 1"))
+    r = clog(clean, "0", tree=clog_tree(short={"coding-agent": (20, 1)}))
+    check("changelog: a copy that stopped part way", (r["status"], r["note"]),
+          ("UNKNOWN", "the sizes not read: packages/coding-agent/CHANGELOG.md: cp exit 1"))
+    r = clog(clean, "0", tree=clog_tree(short={"coding-agent": (20, 0)}))
+    check("changelog: a short copy cp did not report", (r["status"], r["note"]),
+          ("UNKNOWN", "the sizes not read: packages/coding-agent/CHANGELOG.md: the copy has 20 of 93 bytes"))
+    r = clog(clean, "0", tree=clog_tree(sizes={"coding-agent": (300, 40)}, short={"coding-agent": (20, 1)}))
+    check("changelog: an oversize file whose copy stopped part way", (r["status"], r["failures"]),
+          ("UNKNOWN", []))
+    r = clog(clean, "0", files="15")
+    check("changelog: fewer copies than counted", (r["status"], r["note"]),
+          ("UNKNOWN", "the sizes not read: 14 of the 15 CHANGELOGs the tool listed were copied"))
+    r = clog(clean, "0", tree=clog_tree(unreadable=("tui",)))
+    check("changelog: a copy that cannot be read", (r["status"], r["note"]),
+          ("UNKNOWN", "the sizes not read: packages/tui/CHANGELOG.md: the copy could not be read (Permission denied)"))
+    # The files are the tool's own list (changelog.sh asks bun for it): a list of none is no reading.
+    root0, copies0 = clog_tree()
+    open(copies0, "w").close()
+    r = clog(clean, "0", tree=(root0, copies0), files="0")
+    check("changelog: the tool listed no CHANGELOG", (r["status"], r["note"]),
+          ("UNKNOWN", "the sizes not read: the tool listed no CHANGELOG"))
+    # bun could not list the files (changelog.sh then counts none) but --check ran: its rewrites stay
+    # the row's faults, and no count goes below zero.
+    r = clog(six, "1", relay_diff, tree=(root0, copies0), files="0")
+    check("changelog: the tool's rewrites when it listed no CHANGELOG", (r["status"], r["passed"], r["failed"], r["note"]),
+          ("FAIL", 0, 6, "6 of 0 CHANGELOGs would be rewritten (since v18.18.6-sami.20261123-214229); "
+           "the sizes not read: the tool listed no CHANGELOG"))
+    # A size over the ceiling that was read is a fault whatever else the row could not read: the
+    # tool stopped or failed, another file's copy failed, or the tool already found a fault.
+    over = {"coding-agent": (300, 40)}
+    line = "packages/coding-agent/CHANGELOG.md is over the 256-byte ceiling: 353 bytes, [Unreleased] 300 bytes"
+    r = clog(six, "124", tree=clog_tree(over))
+    check("changelog: an oversize file when the time bound ended the tool",
+          (r["status"], r["passed"], r["failed"], r["note"], r["failures"]),
+          ("FAIL", 0, 1, "exit 124: the time bound or a signal ended it; 1 over the tool's 256-byte ceiling", [line]))
+    r = clog("Failed with exit code 128\n", "1", tree=clog_tree(over))
+    check("changelog: an oversize file when the tool failed", (r["status"], r["failures"]), ("FAIL", [line]))
+    r = clog(clean, "0", tree=clog_tree(over, missing=("tui",)))
+    check("changelog: an oversize file when another file's copy failed",
+          (r["status"], r["passed"], r["failed"], r["note"], r["failures"]),
+          ("FAIL", 13, 1, "14 CHANGELOGs, clean since v1.0.0; 1 over the tool's 256-byte ceiling; "
+           "the sizes not all read: packages/tui/CHANGELOG.md: cp exit 1", [line]))
+    r = clog(clean, "0", tree=clog_tree(over, unreadable=("tui",)))
+    check("changelog: an oversize file when another copy cannot be read",
+          (r["status"], r["passed"], r["failed"], r["note"], r["failures"]),
+          ("FAIL", 13, 1, "14 CHANGELOGs, clean since v1.0.0; 1 over the tool's 256-byte ceiling; "
+           "the sizes not all read: packages/tui/CHANGELOG.md: the copy could not be read (Permission denied)", [line]))
+    r = clog(six, "1", relay_diff, ceiling="undefined")
+    check("changelog: the tool's fault when no ceiling was read", (r["status"], r["failed"], r["note"]),
+          ("FAIL", 6, "6 of 14 CHANGELOGs would be rewritten (since v18.18.6-sami.20261123-214229); "
+           "the sizes not read: no ceiling (MAX_CHANGELOG_BYTES read 'undefined')"))
+    r = clog("Failed with exit code 128\n", "1", tree=clog_tree(missing=("tui",)))
+    check("changelog: the tool failed and a copy failed", (r["status"], r["note"]),
+          ("UNKNOWN", "exit 1: Failed with exit code 128; the sizes not read: packages/tui/CHANGELOG.md: cp exit 1"))
+    # A file over the ceiling is one finding at every cut while its size moves, whatever its path.
+    for path in ("packages/x/CHANGELOG.md", "packages/probe name/CHANGELOG.md"):
+        check(f"changelog: an oversize file's finding without its sizes ({path})",
+              finding_keys("changelog", f"{path} is over the 262144-byte ceiling: 334803 bytes, [Unreleased] 306176 bytes"),
+              finding_keys("changelog", f"{path} is over the 262144-byte ceiling: 329558 bytes, [Unreleased] 300931 bytes"))
+    r = clog(clean, "0", tree=clog_tree({"probe name": (300, 40)}, root_name="probe name"))
+    check("changelog: an oversize file whose path has a space", r["failures"],
+          ["packages/probe name/CHANGELOG.md is over the 256-byte ceiling: 353 bytes, [Unreleased] 300 bytes"])
     # An internal compiler error: the level rustc's JSON gives one (rustc_errors Level::Bug).
     ice = json.dumps({"reason": "compiler-message", "package_id": "pi-shell", "message": {
         "level": "error: internal compiler error", "code": None, "message": "unexpected panic", "spans": [],
@@ -6041,6 +6178,10 @@ DOCS_UNITS = ("public", "private")
 CHANGELOG_CLEAN = re.compile(r"^Changelogs already clean since (.*)\.$", re.M)
 CHANGELOG_FIXED = re.compile(r"^Fixed (\d+) changelog\(s\) since (.*) \(check, not written\):$", re.M)
 CHANGELOG_FILE = re.compile(r"^  (\S+): (\d+ promoted item\(s\), .*)$", re.M)
+# The tool's per-file ceiling is its export MAX_CHANGELOG_BYTES as bun reads it (changelog.sh), a whole
+# number of bytes; a release heading as the tool reads one (its isReleaseHeading).
+CHANGELOG_CEILING = re.compile(r"[1-9]\d*")
+CHANGELOG_RELEASE = re.compile(rb"^## \[[^\]]+\]")
 # Each row's control, the dispatch input `plant`: row key -> (the file, the line the job adds to it
 # before it runs, the words a failure of the row must then hold). pi-shell's first public module
 # gets a doc comment that links to no item; a small CHANGELOG gets an empty category heading after
@@ -6248,7 +6389,89 @@ def changed_lines(diff_path):
     return out
 
 
-def parse_changelog(log, exit_code, secs, files, diff, write_exit="0", row="changelog", unit="changelogs"):
+def changelog_sizes(before, copies):
+    """The CHANGELOGs changelog.sh copied into BEFORE before any run (the files the tool reads), by
+    COPIES, its list of them (`<cp's exit>\t<the source's bytes>\t<path>`, one line a file):
+    ({path: (bytes, bytes of its [Unreleased] or None)} of each copy that cp finished, that sc.py
+    could read and that has its source's bytes, [the other files, each with why]). [Unreleased] runs
+    from its heading to the next release heading, or to the end of the file."""
+    lines = read_lines(copies)
+    if lines is None:
+        return {}, [f"no list of the copies ({copies})"]
+    out, bad = {}, []
+    for line in lines:
+        code, src, path = (line.split("\t", 2) + ["", ""])[:3]
+        copy = os.path.join(before, path)
+        if code != "0":
+            bad.append(f"{path}: cp exit {code}")
+            continue
+        if not path or not os.path.isfile(copy):
+            bad.append(f"{path or line!r}: no copy")
+            continue
+        try:
+            with open(copy, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            bad.append(f"{path}: the copy could not be read ({e.strerror or e})")
+            continue
+        if src != str(len(data)):
+            bad.append(f"{path}: the copy has {len(data)} of {src} bytes")
+            continue
+        start = unreleased = None
+        off = 0
+        for text in data.splitlines(keepends=True):
+            if CHANGELOG_RELEASE.match(text):
+                if start is not None:
+                    unreleased = off - start
+                    break
+                if text.startswith(b"## [Unreleased]"):
+                    start = off
+            off += len(text)
+        if start is not None and unreleased is None:
+            unreleased = len(data) - start
+        out[path] = (len(data), unreleased)
+    return out, bad
+
+
+def parse_changelog(log, exit_code, secs, files, diff, write_exit, before, copies, ceiling,
+                    row="changelog", unit="changelogs"):
+    """The changelog row: fix-changelogs.ts --check (parse_changelog_check), then each CHANGELOG
+    changelog.sh copied into BEFORE before any run (COPIES, its list) over CEILING, the tool's
+    MAX_CHANGELOG_BYTES as bun read it. The tool cannot bring under its ceiling a file whose
+    [Unreleased] and newest release alone are over it, and its --check then passes, so the row measures
+    each file itself: one over is a failure (`path is over the N-byte ceiling: B bytes, [Unreleased] U
+    bytes`) beside the tool's own line for it, whatever else the row could not read (the tool stopped
+    or failed, another copy failed). A ceiling that is not a whole number, a copy cp did not finish,
+    that sc.py could not read or that lacks bytes of its source, fewer copies than FILES (the files
+    the tool listed), or no file listed, is a size not read: UNKNOWN when nothing else found a fault."""
+    r = parse_changelog_check(log, exit_code, secs, files, diff, write_exit, row, unit)
+    n = int(files)
+    sizes, why = changelog_sizes(before, copies)
+    if n == 0:
+        why.append("the tool listed no CHANGELOG")
+    elif len(sizes) + len(why) != n:
+        why.append(f"{len(sizes) + len(why)} of the {n} CHANGELOGs the tool listed were copied")
+    if not CHANGELOG_CEILING.fullmatch(ceiling):
+        why.insert(0, f"no ceiling (MAX_CHANGELOG_BYTES read {ceiling!r})")
+        sizes = {}
+    why = ", ".join(why)[:400]
+    over = [(p, b, u) for p, (b, u) in sizes.items() if b > int(ceiling)]
+    if not over:
+        if not why:
+            return r
+        if r["status"] == "PASS":
+            return result(row, unit, "runner", "UNKNOWN", exit_code, secs, note=f"the sizes not read: {why}")
+        return dict(r, note=f"{r['note']}; the sizes not read: {why}")
+    listed = {f.partition(": ")[0] for f in r["failures"]}
+    new = sum(p not in listed for p, _, _ in over)
+    fails = r["failures"] + [f"{p} is over the {ceiling}-byte ceiling: {b} bytes, "
+                             + (f"[Unreleased] {u} bytes" if u is not None else "no [Unreleased]") for p, b, u in over]
+    note = f"{r['note']}; {len(over)} over the tool's {ceiling}-byte ceiling" + (f"; the sizes not all read: {why}" if why else "")
+    return result(row, unit, "runner", "FAIL", exit_code, secs, max(r["passed"] - new, 0), r["failed"] + new,
+                  failures=fails, note=note)
+
+
+def parse_changelog_check(log, exit_code, secs, files, diff, write_exit, row, unit):
     """fix-changelogs.ts --check (LOG, its stdout and stderr) over FILES CHANGELOGs. PASS on exit 0
     with its clean line; FAIL on exit 1 with its list of the files it would rewrite, each named with
     its counts and the first lines the rewrite changes (DIFF: changelog.sh's `diff -u` of each file
@@ -6277,7 +6500,8 @@ def parse_changelog(log, exit_code, secs, files, diff, write_exit="0", row="chan
         extra = sorted(set(heads) - {p for p, _ in listed})
         if extra:
             note += "; the write run also changed " + ", ".join(extra)
-        return result(row, unit, "runner", "FAIL", exit_code, secs, n - len(listed), len(listed), failures=fails, note=note)
+        return result(row, unit, "runner", "FAIL", exit_code, secs, max(n - len(listed), 0), len(listed), failures=fails,
+                      note=note)
     said = " / ".join(line.strip() for line in text.splitlines() if line.strip())
     return result(row, unit, "runner", "UNKNOWN", exit_code, secs, note=f"exit {exit_code}: {said[:400] or 'no output'}")
 
