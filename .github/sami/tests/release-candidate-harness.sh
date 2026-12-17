@@ -12,29 +12,49 @@ WF="${RC_WORKFLOW:-$(dirname -- "$RC")/../workflows/sami-build.yml}"
 # verify step runs with, read with yq (mikefarah's yq v4, as sc.py reads the
 # workflows; the ubuntu-22.04 and macos-15 runner images and mise carry it),
 # not by matching lines: text inside another value is not a key. It prints the
-# value, or prints why not and returns 1: no yq v4, no publish job, no env
-# mapping, no declaration there, a step's env that sets RELEASE_TARGETS or is
-# not a mapping (a step's env overrides the job's), a value that is not a
+# value, or prints why not and returns 1: no yq v4; anything yq prints on
+# stderr; a YAML merge key (<<) anywhere in the workflow, named by its path
+# (what it merges depends on yq's merge precedence, which yq warns about); no
+# publish job; no env mapping; the document, jobs, the publish job or its env
+# in flow style (the check takes the publish env as a block mapping only); no
+# declaration there; a step's env that sets RELEASE_TARGETS or is not a
+# mapping (a step's env overrides the job's); a value that is not a
 # plain-style string (quoted, a block scalar, a number, empty), or one that is
-# not target names.
+# not target names. yq collects whole step objects and jq names them: yq
+# 4.44.3 turns an empty selection into ["a step"] when a name fallback is
+# applied inside it.
+yq_read() { # <expression> <file>: yq's JSON answer; a failure or any stderr is printed and returns 1
+  local err out rc
+  err="$(mktemp)"
+  out="$(yq -o=json -I=0 "$1" "$2" 2>"$err")"; rc=$?
+  if [ "$rc" != 0 ]; then echo "yq cannot read it: $(tr -s '\n' ' ' <"$err")"; rm -f -- "$err"; return 1; fi
+  if [ -s "$err" ]; then echo "yq warned while reading it: $(tr -s '\n' ' ' <"$err")"; rm -f -- "$err"; return 1; fi
+  rm -f -- "$err"; printf '%s\n' "$out"
+}
 publish_targets() {
-  local ver tag out
+  local ver out
   [ -f "$1" ] || { echo "no workflow at [$1]"; return 1; }
   ver="$(yq --version 2>&1)" || { echo "this check reads the workflow with yq (mikefarah's yq v4), and there is none on PATH"; return 1; }
   case "$ver" in *mikefarah*" version v4."*) ;; *) echo "the yq on PATH is not mikefarah's yq v4: [$ver]"; return 1 ;; esac
-  tag="$(yq 'explode(.) | .jobs.publish | tag' "$1" 2>&1)" || { echo "yq cannot read it: $tag"; return 1; }
-  [ "$tag" = '!!map' ] || { echo "the workflow has no publish job"; return 1; }
-  tag="$(yq 'explode(.) | .jobs.publish.env | tag' "$1" 2>&1)" || { echo "yq cannot read it: $tag"; return 1; }
-  [ "$tag" = '!!map' ] || { echo "the publish job has no env mapping"; return 1; }
-  out="$(yq -o=json -I=0 'explode(.) | .jobs.publish as $p | {
+  out="$(yq_read '[.. | select(key == "<<") | path | join(".")]' "$1")" || { printf '%s\n' "$out"; return 1; }
+  [ "$out" = '[]' ] || { echo "the workflow has a YAML merge key (<<) at $(jq -r 'join(", ")' <<<"$out" 2>&1), which this check refuses: what it merges depends on yq's merge precedence"; return 1; }
+  out="$(yq_read 'explode(.) | .jobs.publish as $p | {
+      "job": ($p | tag), "env": ($p.env | tag),
+      "flow": [{"at": "the document", "style": (. | style)}, {"at": "jobs", "style": (.jobs | style)},
+               {"at": "jobs.publish", "style": ($p | style)}, {"at": "jobs.publish.env", "style": ($p.env | style)}],
       "tag": ($p.env.RELEASE_TARGETS | tag), "style": ($p.env.RELEASE_TARGETS | style), "value": $p.env.RELEASE_TARGETS,
-      "sets": [($p.steps // [])[] | select((.env | tag) == "!!map") | select(.env | has("RELEASE_TARGETS")) | (.name // .id // .uses // "a step")],
-      "opaque": [($p.steps // [])[] | select(has("env")) | select((.env | tag) != "!!map") | (.name // .id // .uses // "a step")]
-    }' "$1" 2>&1)" || { echo "yq cannot read it: $out"; return 1; }
+      "sets": [($p.steps // [])[] | select((.env | tag) == "!!map") | select(.env | has("RELEASE_TARGETS"))],
+      "opaque": [($p.steps // [])[] | select(has("env")) | select((.env | tag) != "!!map")]
+    }' "$1")" || { printf '%s\n' "$out"; return 1; }
   out="$(jq -r '
-    if .tag == "!!null" then "the publish job env mapping does not declare RELEASE_TARGETS, or declares it empty"
-    elif (.sets | length) > 0 then "a step of the publish job sets RELEASE_TARGETS in its own env, which overrides the job env: \(.sets | join("; "))"
-    elif (.opaque | length) > 0 then "a step of the publish job has an env that is not a mapping, so it could set RELEASE_TARGETS: \(.opaque | join("; "))"
+    def names: map(.name // .id // .uses // "a step") | join("; ");
+    [.flow[] | select(.style == "flow") | .at] as $flow |
+    if .job != "!!map" then "the workflow has no publish job"
+    elif .env != "!!map" then "the publish job has no env mapping (its env is \(.env))"
+    elif ($flow | length) > 0 then "flow style at \($flow | join(", ")): this check takes the publish job env only as a block mapping"
+    elif .tag == "!!null" then "the publish job env mapping does not declare RELEASE_TARGETS, or declares it empty"
+    elif (.sets | length) > 0 then "a step of the publish job sets RELEASE_TARGETS in its own env, which overrides the job env: \(.sets | names)"
+    elif (.opaque | length) > 0 then "a step of the publish job has an env that is not a mapping, so it could set RELEASE_TARGETS: \(.opaque | names)"
     elif .tag != "!!str" or .style != "" then "the publish job RELEASE_TARGETS is not a plain-style string (tag \(.tag), style [\(.style)])"
     elif (.value | test("^[a-z0-9-]+( [a-z0-9-]+)*$") | not) then "the publish job RELEASE_TARGETS is not target names: [\(.value)]"
     else "OK \(.value)" end' <<<"$out" 2>&1)" || { echo "jq cannot read what yq printed: $out"; return 1; }
@@ -202,23 +222,77 @@ fcase F6-other-sha 1 'no green sami-build run' "{\"total_count\":1,\"workflow_ru
 # where the verify step does not get it from the job's env; a second
 # declaration in a step's env (T3); none (T4); a quoted value (T5); the line
 # inside another variable's multi-line quoted value (T6) or literal block
-# (T7), where it is text, not a key; a step env from an expression (T8).
-tcase() { # name want(0|1) msg-regex sed-script-for-the-workflow
-  local name="$1" want="$2" msg="$3" out rc ok=1
-  sed -e "${4:-p;d}" "$WF" > "$W/wf.yml"
+# (T7), where it is text, not a key; a step env from an expression (T8); the
+# publish env (T9) or the publish job (T10) in flow style; a merge key (T11);
+# a warning on yq's stderr (T12).
+# Each mutation is checked to have made the change it names before its
+# verdict counts: the mutated file differs from the workflow, a yq expression
+# about it is true, and (for T6, T7, T9) a line of it reads as the text the
+# case is about. A mutation that matched nothing fails its case as UNKNOWN,
+# so a workflow written another way cannot turn a case into a pass by
+# accident. Structural mutations are made with yq, so they hold whatever the
+# workflow's layout; T6, T7 and T11 are made with sed, since what they test
+# is text.
+tcase() { # name want(0|1) msg-regex none|yq|sed [script yq-check [text-ERE]]
+  local name="$1" want="$2" msg="$3" kind="$4" script="${5:-}" check="${6:-}" text="${7:-}" out rc ok=1 why=""
+  case "$kind" in
+  none) cp -- "$WF" "$W/wf.yml" ;;
+  yq) yq "$script" "$WF" > "$W/wf.yml" 2>"$W/wf.err" || why="UNKNOWN: the yq mutation failed: $(cat "$W/wf.err")" ;;
+  sed) sed -e "$script" "$WF" > "$W/wf.yml" || why="UNKNOWN: the sed mutation failed" ;;
+  esac
+  if [ -z "$why" ] && [ "$kind" != none ]; then
+    if cmp -s -- "$WF" "$W/wf.yml"; then why="UNKNOWN: the mutation changed nothing"
+    elif ! yq -e "$check" "$W/wf.yml" >/dev/null 2>&1; then why="UNKNOWN: the mutation did not make [$check] true"
+    elif [ -n "$text" ] && ! grep -Eq -- "$text" "$W/wf.yml"; then why="UNKNOWN: the mutated workflow has no line /$text/"
+    fi
+  fi
+  if [ -n "$why" ]; then failn=$((failn+1)); echo "FAIL $name $why"; return; fi
   out="$(publish_targets "$W/wf.yml")"; rc=$?
   if [ "$want" = 0 ] && [ "$rc" != 0 ]; then ok=0; fi; if [ "$want" != 0 ] && [ "$rc" = 0 ]; then ok=0; fi
   if [ -n "$msg" ] && ! printf '%s\n' "$out" | grep -Eq -- "$msg"; then ok=0; fi
   if [ "$ok" = 1 ]; then pass=$((pass+1)); echo "PASS $name rc=$rc"; else failn=$((failn+1)); echo "FAIL $name rc=$rc want=$want msg=/$msg/"; printf '%s\n' "$out" | sed 's/^/    | /'; fi
 }
 P='/^  publish:$/,/^  [A-Za-z_][A-Za-z0-9_-]*:$/'
-tcase T0-publish-env-declaration 0 '^linux-x64 darwin-arm64 linux-arm64$' ''
-tcase T1-declaration-moved-to-outputs 1 'does not declare RELEASE_TARGETS' "$P"'{/^      RELEASE_TARGETS: /d;s/^    steps:$/    outputs:\n      RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\n    steps:/;}'
-tcase T2-declaration-moved-to-a-step-env 1 'does not declare RELEASE_TARGETS' "$P"'{/^      RELEASE_TARGETS: /d;s/^          RUN_ID: .*$/&\n          RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64/;}'
-tcase T3-second-declaration-in-a-step-env 1 "a step of the publish job sets RELEASE_TARGETS in its own env, which overrides the job env: Check the archives and notes against the candidate run's attestations" "$P"'{s/^          RUN_ID: .*$/&\n          RELEASE_TARGETS: linux-x64/;}'
-tcase T4-declaration-missing 1 'does not declare RELEASE_TARGETS' "$P"'{/^      RELEASE_TARGETS: /d;}'
-tcase T5-quoted-value 1 'is not a plain-style string \(tag !!str, style \[double\]\)' "$P"'{s/^      RELEASE_TARGETS: \(.*\)$/      RELEASE_TARGETS: "\1"/;}'
-tcase T6-declaration-inside-another-quoted-value 1 'does not declare RELEASE_TARGETS' "$P"'{s/^      RELEASE_TARGETS: \(.*\)$/      PUBLISH_DESCRIPTION: "the release\n      RELEASE_TARGETS: \1\n        is described here"/;}'
-tcase T7-declaration-inside-a-literal-block 1 'does not declare RELEASE_TARGETS' "$P"'{s/^      RELEASE_TARGETS: \(.*\)$/      PUBLISH_DESCRIPTION: |\n        RELEASE_TARGETS: \1/;}'
-tcase T8-a-step-env-from-an-expression 1 'has an env that is not a mapping, so it could set RELEASE_TARGETS: Find the candidate run' "$P"'{s/^        id: candidate$/&\n        env: ${{ fromJSON(vars.PUBLISH_ENV) }}/;}'
+V='"linux-x64 darwin-arm64 linux-arm64"'
+NOENV='(.jobs.publish.env | has("RELEASE_TARGETS") | not)'
+VSTEP='.jobs.publish.steps[] | select(.id == "verify")'
+tcase T0-publish-env-declaration 0 '^linux-x64 darwin-arm64 linux-arm64$' none
+tcase T1-declaration-moved-to-outputs 1 'does not declare RELEASE_TARGETS' yq \
+  ".jobs.publish.outputs.RELEASE_TARGETS = $V | del(.jobs.publish.env.RELEASE_TARGETS)" \
+  "$NOENV and .jobs.publish.outputs.RELEASE_TARGETS == $V"
+tcase T2-declaration-moved-to-a-step-env 1 'does not declare RELEASE_TARGETS' yq \
+  "($VSTEP | .env.RELEASE_TARGETS) = $V | del(.jobs.publish.env.RELEASE_TARGETS)" \
+  "$NOENV and ([$VSTEP | .env.RELEASE_TARGETS] | length) == 1 and ([$VSTEP | .env.RELEASE_TARGETS] | .[0]) == $V"
+tcase T3-second-declaration-in-a-step-env 1 "a step of the publish job sets RELEASE_TARGETS in its own env, which overrides the job env: Check the archives and notes against the candidate run's attestations" yq \
+  "($VSTEP | .env.RELEASE_TARGETS) = \"linux-x64\"" \
+  ".jobs.publish.env.RELEASE_TARGETS == $V and ([$VSTEP | .env.RELEASE_TARGETS] | length) == 1 and ([$VSTEP | .env.RELEASE_TARGETS] | .[0]) == \"linux-x64\""
+tcase T4-declaration-missing 1 'does not declare RELEASE_TARGETS' yq \
+  'del(.jobs.publish.env.RELEASE_TARGETS)' "$NOENV and (.jobs.publish.env | length) > 0"
+tcase T5-quoted-value 1 'is not a plain-style string \(tag !!str, style \[double\]\)' yq \
+  '.jobs.publish.env.RELEASE_TARGETS style="double"' "(.jobs.publish.env.RELEASE_TARGETS | style) == \"double\" and .jobs.publish.env.RELEASE_TARGETS == $V"
+tcase T6-declaration-inside-another-quoted-value 1 'does not declare RELEASE_TARGETS' sed \
+  "$P"'{s/^\( *\)RELEASE_TARGETS: \(.*\)$/\1PUBLISH_DESCRIPTION: "the release\n\1RELEASE_TARGETS: \2\n\1  is described here"/;}' \
+  "$NOENV and (.jobs.publish.env.PUBLISH_DESCRIPTION | style) == \"double\" and (.jobs.publish.env.PUBLISH_DESCRIPTION | test(\"RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\"))" \
+  '^ +RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64$'
+tcase T7-declaration-inside-a-literal-block 1 'does not declare RELEASE_TARGETS' sed \
+  "$P"'{s/^\( *\)RELEASE_TARGETS: \(.*\)$/\1PUBLISH_DESCRIPTION: |\n\1  RELEASE_TARGETS: \2/;}' \
+  "$NOENV and (.jobs.publish.env.PUBLISH_DESCRIPTION | style) == \"literal\" and (.jobs.publish.env.PUBLISH_DESCRIPTION | test(\"^RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\"))" \
+  '^ +RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64$'
+tcase T8-a-step-env-from-an-expression 1 'has an env that is not a mapping, so it could set RELEASE_TARGETS: Find the candidate run' yq \
+  '(.jobs.publish.steps[] | select(.id == "candidate") | .env) = "${{ fromJSON(vars.PUBLISH_ENV) }}"' \
+  '([.jobs.publish.steps[] | select(.id == "candidate") | .env] | length) == 1 and ([.jobs.publish.steps[] | select(.id == "candidate") | .env | tag] | .[0]) == "!!str"'
+tcase T9-publish-env-in-flow-style 1 'flow style at jobs\.publish\.env: ' yq \
+  '.jobs.publish.env style="flow"' "(.jobs.publish.env | style) == \"flow\" and .jobs.publish.env.RELEASE_TARGETS == $V" \
+  '^    env: \{'
+tcase T10-publish-job-in-flow-style 1 'flow style at jobs\.publish, jobs\.publish\.env: ' yq \
+  '.jobs.publish style="flow"' "(.jobs.publish | style) == \"flow\" and .jobs.publish.env.RELEASE_TARGETS == $V"
+tcase T11-merge-key 1 'has a YAML merge key \(<<\) at jobs\.publish\.env\.<<, which this check refuses' sed \
+  '1s/^name: .*$/x-publish-env: \&publish_env\n  RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64\n&/;'"$P"'{s/^\( *\)RELEASE_TARGETS: .*$/\1<<: *publish_env/;}' \
+  '[.. | select(key == "<<")] | length == 1'
+# T12: a yq that prints a warning on stderr beside a good answer is refused,
+# with the warning, not read as the answer.
+REAL_YQ="$(command -v yq)"; mkdir -p "$W/warnbin"
+printf '#!/usr/bin/env bash\n"%s" "$@"; rc=$?\n[ "$1" = --version ] || echo "level=WARN msg=a stand-in warning" >&2\nexit "$rc"\n' "$REAL_YQ" > "$W/warnbin/yq"; chmod +x "$W/warnbin/yq"
+out="$(PATH="$W/warnbin:$PATH" publish_targets "$WF")"; rc=$?
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q '^yq warned while reading it: level=WARN msg=a stand-in warning'; then pass=$((pass+1)); echo "PASS T12-yq-warning-refused"; else failn=$((failn+1)); echo "FAIL T12-yq-warning-refused rc=$rc"; printf '%s\n' "$out" | sed 's/^/    | /'; fi
 echo "release-candidate.sh harness: $pass passed, $failn failed"
