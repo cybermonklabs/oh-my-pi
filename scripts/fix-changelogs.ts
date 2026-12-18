@@ -1335,10 +1335,11 @@ function gitArgs(args: readonly string[]): string[] {
 /**
  * `base` without configuration from the user (an empty global file), the system (GIT_CONFIG_NOSYSTEM) or the
  * environment (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and its keys), with no system attributes, no replacement
- * objects and, within a verify, no lazy fetch ({@link fetchless}), so that what git shows depends on the
- * repository and {@link GIT_OPTIONS} only. Every git call of the fixer runs with it (the plain run, `--check`,
- * `--release`, the backfill and `--verify-compose` alike) but one: the network call (`ls-remote` of `--tags-remote`),
- * which keeps the caller's configuration, since it may hold what reaching the remote needs.
+ * objects, git's own English messages (LC_ALL=C: the fixer reads `git describe`'s, and a translated git would hide
+ * them) and, within a verify, no lazy fetch ({@link fetchless}), so that what git shows depends on the repository and
+ * {@link GIT_OPTIONS} only. Every git call of the fixer runs with it (the plain run, `--check`, `--release`, the
+ * backfill and `--verify-compose` alike) but one: the network call (`ls-remote` of `--tags-remote`), which keeps the
+ * caller's configuration, since it may hold what reaching the remote needs.
  */
 function hardenedGitEnv(base: GitEnv): GitEnv {
 	const env: GitEnv = {};
@@ -1352,6 +1353,7 @@ function hardenedGitEnv(base: GitEnv): GitEnv {
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ATTR_NOSYSTEM: "1",
 		GIT_NO_REPLACE_OBJECTS: "1",
+		LC_ALL: "C",
 		...(fetchless() ? { GIT_NO_LAZY_FETCH: "1" } : {}),
 	};
 }
@@ -1402,9 +1404,10 @@ export async function resolveRepoRoot(repoRoot: string | undefined): Promise<str
 
 /**
  * The latest `v*` tag below `head`, or "" when there is none (git describe's "No names found" or "No tags can
- * describe", with no error before it). Any other failure throws, naming git's error: describe walks the history,
- * and a commit it cannot read (a partial clone that lacks one) prints "error: Could not read" and then the same "No
- * tags can describe", which must not read as "no version tag": that falls back to another baseline.
+ * describe", with no `error:` line). Any `error:` line throws, naming git's error, whatever describe's exit: describe
+ * walks the history, and a commit it cannot read (a partial or damaged clone that lacks one) prints "error: Could not
+ * read <commit>" and walks on, so it either finds no tag (exit 128) or an older tag by another parent (exit 0). Either
+ * way the baseline would be another one than a full clone's.
  */
 async function latestTag(repoRoot: string, head: string): Promise<string> {
 	const run = await runGit(
@@ -1412,7 +1415,7 @@ async function latestTag(repoRoot: string, head: string): Promise<string> {
 		repoRoot,
 		hardenedGitEnv(process.env),
 	);
-	if (run.exitCode === 0) return run.stdout.toString("utf8").trim();
+	if (run.exitCode === 0 && !/^error:/m.test(run.stderr)) return run.stdout.toString("utf8").trim();
 	const noTag = /^fatal: (No names found|No tags can describe)/m.test(run.stderr);
 	if (noTag && !/^error:/m.test(run.stderr)) return "";
 	throw new Error(`git describe --tags --abbrev=0 --match v* ${head} exited ${run.exitCode}: ${run.stderr.trim()}`);
@@ -1477,8 +1480,9 @@ async function gitMaybe(args: readonly string[], cwd: string): Promise<string | 
 /**
  * The tree entry of `changelogPath` at `revision` (a commit, or a tag of a commit or of a tree), or undefined when
  * there is no such revision, it names neither a commit nor a tree, or its tree has no such path. An object this clone
- * lacks throws (a partial clone with `--filter=tree:0`; git fetches nothing within a verify): absent and missing are
- * different answers, and a read must not turn the second into the first.
+ * lacks throws (a partial clone with `--filter=tree:0`; git fetches nothing within a verify), and so does a full
+ * object id with no object behind it (`rev-parse --verify` takes any 40 hex digits): absent and missing are different
+ * answers, and a read must not turn the second into the first.
  */
 async function entryAt(repoRoot: string, revision: string, changelogPath: string): Promise<TreeEntry | undefined> {
 	let treeish = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
@@ -2794,7 +2798,9 @@ async function composeVerification(options: Parameters<typeof verifyCompose>[0])
 						`the archive footer links ${target.slice(0, 12)}, not ${expected?.slice(0, 12) ?? "(no commit)"} (the last commit to change the file before the collapse)`,
 					);
 				}
-				const targetRaw = await blobAt(repoRoot, target, changelogPath);
+				// The footer names a full commit id; one this clone lacks is a problem of the footer, named as such.
+				const targetHere = (await gitMaybe(["cat-file", "-t", target], repoRoot))?.trim() === "commit";
+				const targetRaw = targetHere ? await blobAt(repoRoot, target, changelogPath) : undefined;
 				if (targetRaw === undefined) problem(`the archive footer's commit ${target.slice(0, 12)} is not here`);
 				else {
 					const targetFile = splitArchiveFooter(targetRaw);

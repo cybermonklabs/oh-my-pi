@@ -3225,6 +3225,33 @@ describe("--verify-compose runs the plain fixer once more on the commit checked,
 /** foo with a UTF-8 byte-order mark first and an empty `### Added` heading, which the plain run removes. */
 const MARKED_FOO = `\uFEFF${fooChangelog(["Fixed", ["- A."]], ["Added", []])}`;
 
+describe("--verify-compose names a footer whose commit this clone lacks", () => {
+	it("reports the archive footer's commit as not here, beside the other checks, not as a bare git error (Claude's case)", async () => {
+		const repoRoot = await changelogRepo(FOO, seventyKilobyteReleases(4));
+		const git = fixtureGit(repoRoot);
+		try {
+			const merge = (await git("rev-parse", "HEAD")).text().trim();
+			expect((await runFixer(repoRoot, { OMP_REPO: FORK_REPO }, [])).exitCode).toBe(0);
+			const collapsed = await Bun.file(path.join(repoRoot, FOO)).text();
+			expect(collapsed).toContain(`/blob/${merge}/`);
+			// A full commit id with no object behind it, in both places the footer names the commit.
+			const absent = "0123456789abcdef0123456789abcdef01234567";
+			await Bun.write(
+				path.join(repoRoot, FOO),
+				collapsed.replaceAll(merge, absent).replaceAll(merge.slice(0, 12), absent.slice(0, 12)),
+			);
+			await git("commit", "-qam", "the collapse, its footer pointing at a commit nobody has");
+
+			const run = await runVerifyAsIs(repoRoot, merge, "--plain");
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain(`${FOO}: the archive footer's commit ${absent.slice(0, 12)} is not here`);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("--verify-compose checks only a commit that descends from the merge", () => {
 	it("refuses a --plain commit off the merge whose tree is the plain run's output on the merge", async () => {
 		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]], ["Added", []]));
@@ -3418,15 +3445,17 @@ describe("--verify-compose fetches no object", () => {
 		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
 		const savedPath = process.env.PATH;
 		const release = path.join(shims, "release");
+		const expired = path.join(shims, "expired");
 		let first: Promise<ComposeVerification> | undefined;
 		try {
 			const realGit = Bun.which("git");
 			const held = await fs.realpath(fixture.clone);
 			// Each git call in the partial clone waits until the release file exists, for at most 60 s; every other
-			// call runs at once. The finally block releases the gate before cleanup, whatever happened.
+			// call runs at once. A wait that runs out records it and fails the call, so the test fails: no call runs
+			// out of the order the test proves. The finally block releases the gate before cleanup, whatever happened.
 			await Bun.write(
 				path.join(shims, "git"),
-				`#!/bin/sh\nif [ "$(pwd -P)" = "${held}" ]; then\n\tn=0\n\twhile [ ! -e "${release}" ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\nfi\nexec "${realGit}" "$@"\n`,
+				`#!/bin/sh\nif [ "$(pwd -P)" = "${held}" ]; then\n\tn=0\n\twhile [ ! -e "${release}" ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\n\tif [ ! -e "${release}" ]; then : > "${expired}"; exit 97; fi\nfi\nexec "${realGit}" "$@"\n`,
 			);
 			await fs.chmod(path.join(shims, "git"), 0o755);
 			process.env.PATH = `${shims}:${savedPath}`;
@@ -3438,6 +3467,7 @@ describe("--verify-compose fetches no object", () => {
 			const firstResult = await first;
 			process.env.PATH = savedPath;
 
+			expect(await Bun.file(expired).exists()).toBe(false);
 			expect(second.problems).toEqual([]);
 			expect(firstResult.problems.join("\n")).toContain(
 				`this clone does not have the object(s) ${fixture.baseline}`,
@@ -3567,6 +3597,140 @@ describe("--verify-compose fetches no object", () => {
 			expect(partial.stderr).toContain("git describe");
 		} finally {
 			for (const directory of [repoRoot, clone]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	/**
+	 * A merge whose first parent's history holds v1.0.0 (`- Late.` taken out of its released section) behind an
+	 * intermediate commit, and whose second parent reaches v0.9.0 (`- Late.` in it); the head puts `- Late.` back. From
+	 * v1.0.0 the plain run moves it to [Unreleased]; from v0.9.0 nothing changes. git describe that cannot read the
+	 * intermediate commit prints "error: Could not read" and exits 0 with v0.9.0. Each commit is a day after the one
+	 * before: describe walks by commit date, and commits made in one second can tie, so that even a full clone's
+	 * describe gives v0.9.0.
+	 */
+	async function describeMergeRepo() {
+		const plain = fooChangelog(["Fixed", ["- A."]]);
+		const withLate = plain.replace("- Old.", "- Old.\n- Late.");
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-describe-"));
+		let day = 0;
+		const source = (...args: string[]) => {
+			const date = `2025-02-${String(++day).padStart(2, "0")}T00:00:00Z`;
+			return fixtureGit(repoRoot, { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date })(...args);
+		};
+		await source("init", "-q", "-b", "main");
+		await Bun.write(path.join(repoRoot, FOO), withLate);
+		await source("add", "-A");
+		await source("commit", "-qm", "0.9.0");
+		await source("tag", "v0.9.0");
+		await source("branch", "side");
+		await Bun.write(path.join(repoRoot, FOO), plain);
+		await source("commit", "-qam", "1.0.0");
+		await source("tag", "v1.0.0");
+		await Bun.write(path.join(repoRoot, "README.md"), "readme\n");
+		await source("add", "README.md");
+		await source("commit", "-qm", "an intermediate commit");
+		const intermediate = (await source("rev-parse", "HEAD")).text().trim();
+		await source("checkout", "-q", "side");
+		await Bun.write(path.join(repoRoot, "NOTES.md"), "notes\n");
+		await source("add", "NOTES.md");
+		await source("commit", "-qm", "a side commit");
+		await source("checkout", "-q", "main");
+		await source("merge", "-q", "--no-ff", "--no-edit", "side");
+		await source("branch", "merged");
+		await Bun.write(path.join(repoRoot, FOO), withLate);
+		await source("commit", "-qam", "a late bullet in the released section");
+		const head = (await source("rev-parse", "HEAD")).text().trim();
+		return { repoRoot, intermediate, head };
+	}
+
+	it("--check and the verify in a clone that lacks a commit stop on describe's error, though describe exits 0 with an older tag (both reviewers' merge)", async () => {
+		const { repoRoot, intermediate, head } = await describeMergeRepo();
+		const damaged = await fs.mkdtemp(path.join(os.tmpdir(), "clog-damaged-"));
+		try {
+			// The control: in the full clone the baseline is v1.0.0, so --check and the verify fail on the head.
+			expect((await runCheck(repoRoot)).exitCode).toBe(1);
+			expect((await runVerifyAsIs(repoRoot, head, "--plain")).exitCode).toBe(1);
+			// A copy with the intermediate commit's loose object taken out.
+			await fs.cp(repoRoot, damaged, { recursive: true });
+			const object = path.join(damaged, ".git", "objects", intermediate.slice(0, 2), intermediate.slice(2));
+			expect(await Bun.file(object).exists()).toBe(true);
+			await fs.rm(object);
+			const describe = await fixtureGit(damaged)(
+				"describe",
+				"--tags",
+				"--abbrev=0",
+				"--match",
+				"v*",
+				head,
+			).nothrow();
+			expect(describe.exitCode).toBe(0);
+			expect(describe.stderr.toString()).toContain("Could not read");
+
+			const check = await runRelease(damaged, "--check");
+			const verify = await runVerifyAsIs(damaged, head, "--plain");
+
+			expect(check.stdout).not.toContain("already clean");
+			expect(check.exitCode).toBe(1);
+			expect(check.stderr).toContain("git describe");
+			expect(verify.exitCode).toBe(1);
+			expect(verify.stderr).toContain("git describe");
+		} finally {
+			for (const directory of [repoRoot, damaged]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("--check in an object:type=tree partial clone that lacks a commit stops on describe's error, though describe exits 0 with an older tag (GPT's clone)", async () => {
+		const { repoRoot, intermediate, head } = await describeMergeRepo();
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-partial-"));
+		try {
+			expect((await runCheck(repoRoot)).exitCode).toBe(1);
+			await fixtureGit(repoRoot)("config", "uploadpack.allowFilter", "true");
+			const git = fixtureGit(clone);
+			// Trees, the ref tips (head, the merge, the side commit, the tags) and the checkout's blobs come; the
+			// intermediate commit does not.
+			await git("clone", "--quiet", "--filter=object:type=tree", `file://${repoRoot}`, ".");
+			for (const branch of ["merged", "side"]) await git("branch", branch, `origin/${branch}`);
+			for (const revision of [head, "v1.0.0", "v0.9.0"]) await git("cat-file", "blob", `${revision}:${FOO}`);
+			await git("remote", "set-url", "origin", path.join(clone, "no-such-remote"));
+			const absent = await fixtureGit(clone, { GIT_NO_LAZY_FETCH: "1" })("cat-file", "-e", intermediate).nothrow();
+			expect(absent.exitCode).not.toBe(0);
+
+			const check = await runRelease(clone, "--check");
+
+			expect(check.stdout).not.toContain("already clean");
+			expect(check.exitCode).toBe(1);
+			expect(check.stderr).toContain("git describe");
+		} finally {
+			for (const directory of [repoRoot, clone]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("reads git's messages in English whatever the caller's language: a translated git with no version tag still means no tag (GPT's probe)", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
+		try {
+			const git = fixtureGit(repoRoot);
+			await git("tag", "-d", "v1.0.0");
+			await git("update-ref", "refs/clog", "HEAD");
+			// A git that speaks French, as gettext does, unless LC_ALL=C: describe's "No names found" and its error
+			// prefix, translated. Not every machine's git carries French messages (this box's does, a CI image's may
+			// not), so the shim makes the run a translated one everywhere.
+			await Bun.write(
+				path.join(shims, "git"),
+				`#!/bin/sh\nfor a in "$@"; do [ "$a" = describe ] && d=1; done\nif [ -z "$d" ] || [ "\${LC_ALL-}" = C ]; then exec "${Bun.which("git")}" "$@"; fi\n"${Bun.which("git")}" "$@" 2>"${shims}/err"; rc=$?\nsed -e 's/^fatal: No names found, cannot describe anything\\./fatal : Aucun nom trouvé, impossible de décrire quoi que ce soit./' -e 's/^error: /erreur : /' "${shims}/err" >&2\nexit $rc\n`,
+			);
+			await fs.chmod(path.join(shims, "git"), 0o755);
+			const env = { PATH: `${shims}:${process.env.PATH}`, LC_ALL: "en_US.UTF-8", LANGUAGE: "fr" };
+			// The control: through the shim, describe answers in French.
+			const french = await fixtureGit(repoRoot, env)("describe", "--tags").nothrow();
+			expect(french.stderr.toString()).toContain("Aucun nom");
+
+			const run = await runFixer(repoRoot, env, ["--check"]);
+
+			expect(run.stderr).toBe("");
+			expect(run.exitCode).toBe(0);
+		} finally {
+			for (const directory of [repoRoot, shims]) await fs.rm(directory, { recursive: true, force: true });
 		}
 	});
 });
