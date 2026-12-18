@@ -103,7 +103,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		});
 
 		const sessionManager = SessionManager.create(tempDir, tempDir);
-		const settings = Settings.isolated();
+		// A one- or two-turn session fits in the default recent-history budget, which leaves nothing to compact.
+		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1 });
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
 
