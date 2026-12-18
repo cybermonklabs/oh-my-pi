@@ -3007,6 +3007,8 @@ interface FinalizeRunArgs {
 		abortReason?: string;
 		durationMs: number;
 		refused?: boolean;
+		/** The SDK's notice about the model the session started on (`SingleResult.modelNotice`). */
+		modelNotice?: string;
 	};
 	index: number;
 	id: string;
@@ -3278,6 +3280,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
 		resolvedModelRoute: progress.resolvedModelRoute,
+		...(done.modelNotice ? { modelNotice: done.modelNotice } : {}),
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
 		aborted: wasAborted,
@@ -4602,6 +4605,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		let aborted = false;
 		let abortReasonText: string | undefined;
 		let refused = false;
+		// The SDK's notice about the model a session that did start on one runs on (a chain served in place of the
+		// requested selector): the parent reads it in the task result.
+		let modelNotice: string | undefined;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -5283,6 +5289,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// `session_start` handler gave one, fails with the SDK's reason instead of the
 			// first prompt's generic "No model selected" advice to log in.
 			if (!session.model && modelFallbackMessage) throw new Error(modelFallbackMessage);
+			modelNotice = modelFallbackMessage;
 
 			unsubscribe = monitor.attach(session);
 
@@ -5580,6 +5587,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
 			refused,
+			modelNotice,
 		};
 	};
 

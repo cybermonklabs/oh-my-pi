@@ -23,6 +23,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { withoutAmbientCredentials } from "../helpers/ambient-credentials";
@@ -187,6 +188,31 @@ it("reports a spawn served by its requested model's chain entry as a fallback", 
 		true,
 		true,
 	]);
+}, 30_000);
+
+it("tells the parent that its chain entry served in place of the requested model", async () => {
+	const probe = createMockModel({ handler: () => ({}) });
+	const entry = `${probe.provider}/${probe.id}`;
+	const flat = flatOpenaiId();
+	const { result } = await withoutAmbientCredentials(() =>
+		runWithStartHook(undefined, {
+			modelOverride: [flat],
+			openaiKey: true,
+			settings: { "retry.fallbackChains": { [flat]: [entry] } },
+		}),
+	);
+	const summary = formatTaskResultSummary(result, { totalDurationMs: 0 });
+	expect([result.exitCode, result.modelNotice]).toEqual([0, expect.stringContaining(`Model "${flat}" not started`)]);
+	expect(summary).toContain(`<model-notice>Model "${flat}" not started`);
+	expect(summary).toContain("served by its retry.fallbackChains entry</model-notice>");
+}, 30_000);
+
+it("adds no model notice for a spawn that runs on the model it asked for", async () => {
+	// The control: the harness's mock model, asked for by name.
+	const probe = createMockModel({ handler: () => ({}) });
+	const { result } = await runWithStartHook(undefined, { modelOverride: [`${probe.provider}/${probe.id}`] });
+	expect([result.exitCode, result.modelNotice]).toEqual([0, undefined]);
+	expect(formatTaskResultSummary(result, { totalDurationMs: 0 })).not.toContain("<model-notice>");
 }, 30_000);
 
 /**
