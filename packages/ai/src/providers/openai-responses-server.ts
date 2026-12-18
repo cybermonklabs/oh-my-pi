@@ -1402,7 +1402,9 @@ export function encodeStream(
 									cur.actions = tc.providerMetadata.actions;
 									cur.pendingSafetyChecks = tc.providerMetadata.pendingSafetyChecks;
 								}
-								closeComputerCall(cur);
+								// A call the decoder has not found cut stays open until the final message
+								// settles its status, so its item and the terminal `output` agree.
+								if (cur.incomplete) closeComputerCall(cur);
 								break;
 							}
 							// Promote possibly-late info from the canonical ToolCall.
@@ -1437,7 +1439,9 @@ export function encodeStream(
 									name: cur.name,
 								});
 							}
-							closeFunctionCall(cur);
+							// A call the decoder has not found cut stays open until the final message
+							// settles its status, so its item and the terminal `output` agree.
+							if (cur.incomplete) closeFunctionCall(cur);
 							break;
 						}
 						case "done": {

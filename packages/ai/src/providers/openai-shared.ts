@@ -3836,10 +3836,10 @@ export async function processResponsesStream<TApi extends Api>(
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall" && args !== undefined) {
 				finalizeToolCallArgumentsDone(entry.block, args);
 				// A blank `.done` proves nothing by itself: it closes the arguments only when the
-				// buffered deltas already form complete JSON.
-				if (args.trim() || classifyJsonPrefix(entry.block[kStreamingPartialJson] ?? "") === "complete") {
-					entry.block[kStreamingArgumentsDone] = true;
-				}
+				// buffered deltas already form complete JSON. Otherwise `false` records that a blank
+				// `.done` came, so an explicitly completed item can still supply the arguments.
+				entry.block[kStreamingArgumentsDone] =
+					!!args.trim() || classifyJsonPrefix(entry.block[kStreamingPartialJson] ?? "") === "complete";
 			}
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
@@ -3918,6 +3918,14 @@ export async function processResponsesStream<TApi extends Api>(
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
 				markIncompleteResponsesCall(item, toolCall, block);
+				// After a blank `.done`, a `completed` item whose arguments parse finishes the call.
+				if (
+					block?.[kStreamingArgumentsDone] === false &&
+					item.status === "completed" &&
+					!(isRecord(args) && "__parseError" in args)
+				) {
+					block[kStreamingArgumentsDone] = true;
+				}
 				let contentIndex: number;
 				if (block) {
 					// Persist the authoritative final args on the stored block. The
@@ -4154,9 +4162,10 @@ function markIncompleteResponsesCall(item: object, toolCall: ToolCall, block: To
  * Marks each call that the terminal response's `output` lists as `incomplete`, matched by call id,
  * so a host that skipped the call's `output_item.done` cannot promote it.
  */
-function markIncompleteTerminalResponsesCalls(output: AssistantMessage, items: readonly unknown[] | undefined): void {
+function markIncompleteTerminalResponsesCalls(output: AssistantMessage, items: unknown): void {
+	if (!Array.isArray(items)) return;
 	const cutCallIds = new Set<string>();
-	for (const item of items ?? []) {
+	for (const item of items) {
 		if (!isRecord(item) || item.status !== "incomplete" || typeof item.call_id !== "string") continue;
 		if (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "computer_call") {
 			cutCallIds.add(item.call_id);

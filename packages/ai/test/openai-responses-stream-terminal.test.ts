@@ -500,6 +500,82 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.stopReason).toBe(stopReason);
 	});
 
+	test("promotes a call whose blank arguments.done is followed by a completed item with valid arguments", async () => {
+		const item = { type: "function_call", id: "fc_blank", call_id: "call_blank", name: "reply", arguments: "" };
+		const output = makeOutput();
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_blank", arguments: "" },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { ...item, arguments: "{}", status: "completed" },
+				},
+				maxOutputIncomplete(),
+			]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+
+		expect(output.stopReason).toBe("toolUse");
+	});
+
+	test("ignores a terminal output that is not an array", async () => {
+		const item = { type: "function_call", id: "fc_obj", call_id: "call_obj", name: "reply", arguments: "" };
+		const output = makeOutput();
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_obj", arguments: "{}" },
+				{ ...maxOutputIncomplete(), response: { ...maxOutputIncomplete().response, output: {} } },
+			]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+
+		expect(output.stopReason).toBe("toolUse");
+	});
+
+	test("sends a call that only the terminal output marks cut as incomplete in its item too", async () => {
+		const done = { type: "function_call", id: "fc_done", call_id: "call_done", name: "reply", arguments: "" };
+		const open = { type: "function_call", id: "fc_open", call_id: "call_open", name: "reply", arguments: "" };
+		const args = '{"text":"The sea."}';
+
+		const { client, frames } = await throughGateway([
+			{ type: "response.output_item.added", output_index: 0, item: { ...done, status: "in_progress" } },
+			{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_done", delta: args },
+			{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_done", arguments: args },
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: { ...done, arguments: args, status: "completed" },
+			},
+			{ type: "response.output_item.added", output_index: 1, item: { ...open, status: "in_progress" } },
+			{ type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_open", delta: "{}" },
+			{ type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_open", arguments: "{}" },
+			{ type: "response.output_item.done", output_index: 1, item: { ...open, arguments: "{}" } },
+			maxOutputIncomplete([
+				{ ...done, arguments: args, status: "completed" },
+				{ ...open, arguments: "{}", status: "incomplete" },
+			]),
+		]);
+
+		const itemStatuses = frames
+			.filter(frame => frame.type === "response.output_item.done")
+			.map(frame => frame.item as Record<string, unknown>)
+			.map(item => [item.call_id, item.status]);
+		expect(itemStatuses).toEqual([
+			["call_done", "completed"],
+			["call_open", "incomplete"],
+		]);
+		expect(client.stopReason).toBe("length");
+	});
+
 	test("keeps a cut call incomplete through the Responses gateway encoder", async () => {
 		const item = { type: "function_call", id: "fc_cut", call_id: "call_cut", name: "reply", arguments: "" };
 
