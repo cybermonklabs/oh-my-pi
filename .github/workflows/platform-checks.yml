@@ -85,9 +85,12 @@
 # grant covers the report job's actions: read too.
 name: platform checks
 
+# A dispatch's title ends with its request_id, which `legion gh` sends and finds this run by after
+# a lost answer.
 run-name: >-
-  ${{ github.event_name == 'push' && 'platform checks: the tool''s own controls' || format('platform checks {0}{1}{2} [{3}]',
-  inputs.head, inputs.base && format(' vs {0}', inputs.base) || '', inputs.plant && format(' + plant {0}', inputs.plant) || '', inputs.platforms) }}
+  ${{ github.event_name == 'push' && 'platform checks: the tool''s own controls' || format('platform checks {0}{1}{2} [{3}]{4}',
+  inputs.head, inputs.base && format(' vs {0}', inputs.base) || '', inputs.plant && format(' + plant {0}', inputs.plant) || '', inputs.platforms,
+  inputs.request_id && format(' · {0}', inputs.request_id) || '') }}
 
 on:
   workflow_dispatch:
@@ -166,6 +169,11 @@ on:
         required: false
         default: false
         type: boolean
+      request_id:
+        description: "The id `legion gh` gives a dispatch, which this run's title carries; leave it empty"
+        required: false
+        default: ""
+        type: string
   # A call from another workflow of this repository: the same inputs.
   workflow_call:
     inputs: *inputs
