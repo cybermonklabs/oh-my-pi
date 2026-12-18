@@ -8,6 +8,7 @@ import { EpisodicGraph } from "../episodic-graph";
 import { type ExtractedFactCategories, heuristicExtractFacts } from "../extraction";
 import { clampVeracity, VERACITY_WEIGHTS, type Veracity, VeracityConsolidator } from "../veracity-consolidation";
 import { scheduleEmbedding } from "./helpers";
+import { sourceLiveParams, sourceLiveSql } from "./source-lifecycle";
 import type { BeamMemoryState, BeamStats, JsonValue, MemoriaRetrieveResult, Metadata, SleepResult } from "./types";
 
 type Row = Record<string, unknown>;
@@ -803,17 +804,13 @@ function factRetrieve(beam: BeamMemoryState, query: string, topK: number): Memor
 		params.push(like, like, like);
 	}
 	const where = clauses.length === 0 ? "1=1" : clauses.join(" OR ");
-	// A projection is retired with its source the way recall retires a fact: a superseded or
-	// expired working or episodic source hides it; a projection whose source is gone stays.
-	const now = isoNow();
-	const retired = (table: string) =>
-		`NOT EXISTS (SELECT 1 FROM ${table} s WHERE s.id = memoria_facts.source_memory_id AND (s.superseded_by IS NOT NULL OR (s.valid_until IS NOT NULL AND s.valid_until <= ?)))`;
-	params.push(now, now, topK);
+	// A projection is retired with its source by the same rule as fact recall.
+	params.push(...sourceLiveParams(isoNow()), topK);
 	const results = asRows(
 		beam.db
 			.query(
 				`SELECT * FROM memoria_facts WHERE session_id = ? AND (${where})
-				 AND ${retired("working_memory")} AND ${retired("episodic_memory")}
+				 AND ${sourceLiveSql("memoria_facts.source_memory_id")}
 				 ORDER BY importance DESC, id DESC LIMIT ?`,
 			)
 			.all(...params),
@@ -831,11 +828,13 @@ function timelineRetrieve(beam: BeamMemoryState, query: string, topK: number): M
 		params.push(like, like);
 	}
 	const where = clauses.length === 0 ? "1=1" : clauses.join(" OR ");
-	params.push(topK);
+	params.push(...sourceLiveParams(isoNow()), topK);
 	const results = asRows(
 		beam.db
 			.query(
-				`SELECT * FROM memoria_timelines WHERE session_id = ? AND (${where}) ORDER BY date ASC, event_id ASC LIMIT ?`,
+				`SELECT * FROM memoria_timelines WHERE session_id = ? AND (${where})
+				 AND ${sourceLiveSql("memoria_timelines.source_memory_id")}
+				 ORDER BY date ASC, event_id ASC LIMIT ?`,
 			)
 			.all(...params),
 	);
@@ -854,11 +853,13 @@ function kgRetrieve(beam: BeamMemoryState, query: string, topK: number): Memoria
 		params.push(like, like, like);
 	}
 	const where = clauses.length === 0 ? "1=1" : clauses.join(" OR ");
-	params.push(topK);
+	params.push(...sourceLiveParams(isoNow()), topK);
 	const results = asRows(
 		beam.db
 			.query(
-				`SELECT * FROM memoria_kg WHERE session_id = ? AND (${where}) ORDER BY confidence DESC, id DESC LIMIT ?`,
+				`SELECT * FROM memoria_kg WHERE session_id = ? AND (${where})
+				 AND ${sourceLiveSql("memoria_kg.source_memory_id")}
+				 ORDER BY confidence DESC, id DESC LIMIT ?`,
 			)
 			.all(...params),
 	);

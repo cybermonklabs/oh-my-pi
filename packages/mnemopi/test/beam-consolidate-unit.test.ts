@@ -350,7 +350,7 @@ describe("beam consolidation free functions", () => {
 		expect(facts.count).toBeGreaterThanOrEqual(4);
 	});
 
-	it("memoriaRetrieve leaves out fact projections whose source is retired", () => {
+	it("memoriaRetrieve leaves out fact, timeline and KG projections whose source is retired", () => {
 		const beam = trackedState();
 		const past = new Date(Date.now() - 60_000).toISOString();
 		insertWorking(beam.db, "wm-live", "s1", "deploy host notes");
@@ -362,19 +362,35 @@ describe("beam consolidation free functions", () => {
 			"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
 			["ep-retired", "deploy host summary", "sleep_consolidation", oldIso(), "s1", 0.6, "wm-live"],
 		);
-		const insertProjection = beam.db.prepare(
+		const sources = [
+			["live-1", "wm-live"],
+			["expired-2", "wm-expired"],
+			["superseded-3", "wm-superseded"],
+			["episodic-4", "ep-retired"],
+			["sourceless-5", null],
+		] as const;
+		const insertFact = beam.db.prepare(
 			"INSERT INTO memoria_facts (session_id, fact_type, key, value, importance, source_memory_id) VALUES ('s1', 'entity', 'deploy host', ?, 0.7, ?)",
 		);
-		insertProjection.run("deploy host is live-1", "wm-live");
-		insertProjection.run("deploy host is expired-2", "wm-expired");
-		insertProjection.run("deploy host is superseded-3", "wm-superseded");
-		insertProjection.run("deploy host is episodic-4", "ep-retired");
-		insertProjection.run("deploy host is sourceless-5", null);
-
-		const values = memoriaRetrieve(beam, "what is the deploy host", "IE", 10).results.map(row =>
-			String((row as Record<string, unknown>).value),
+		const insertTimeline = beam.db.prepare(
+			"INSERT INTO memoria_timelines (session_id, date, description, source_memory_id) VALUES ('s1', '2026-12-01', ?, ?)",
 		);
-		expect(values.toSorted()).toEqual(["deploy host is live-1", "deploy host is sourceless-5"]);
+		const insertKg = beam.db.prepare(
+			"INSERT INTO memoria_kg (session_id, subject, predicate, object, confidence, source_memory_id) VALUES ('s1', 'deploy host', 'runs on', ?, 0.7, ?)",
+		);
+		for (const [label, source] of sources) {
+			insertFact.run(`deploy host is ${label}`, source);
+			insertTimeline.run(`deploy host moved to ${label}`, source);
+			insertKg.run(label, source);
+		}
+		const read = (ability: string, column: string) =>
+			memoriaRetrieve(beam, "deploy host", ability, 10)
+				.results.map(row => String((row as Record<string, unknown>)[column]))
+				.toSorted();
+
+		expect(read("IE", "value")).toEqual(["deploy host is live-1", "deploy host is sourceless-5"]);
+		expect(read("TR", "description")).toEqual(["deploy host moved to live-1", "deploy host moved to sourceless-5"]);
+		expect(read("MR", "object")).toEqual(["live-1", "sourceless-5"]);
 	});
 
 	it("skips pattern fact extraction for oversized raw transcripts", () => {

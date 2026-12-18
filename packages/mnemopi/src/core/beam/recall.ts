@@ -22,6 +22,7 @@ import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
 import { cosineSimilarity } from "../vector-math";
+import { sourceLiveParams, sourceLiveSql } from "./source-lifecycle";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
 type DbValue = string | number | null | Uint8Array;
@@ -441,18 +442,12 @@ function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where
 		? `(${prefix}session_id = ? OR ${prefix}scope = 'global')`
 		: `${prefix}session_id = ?`;
 	// A fact is a derivative of the working_memory or episodic_memory row it was extracted from
-	// (sleep consolidation extracts facts from each episodic summary): once that row is explicitly
-	// superseded (`memory_edit invalidate`) or has expired, the fact must stop surfacing —
-	// otherwise an explicit invalidation is silently defeated at the fact layer. Correlated EXISTS
-	// probes the source's primary key or unique id (same shape as the fts_working / fts_episodes
-	// visibility predicates). Facts whose source row no longer exists stay visible: nothing
-	// contradicts them.
-	const retired = (table: string, alias: string) =>
-		`NOT EXISTS (SELECT 1 FROM ${table} ${alias} WHERE ${alias}.id = ${prefix}source_msg_id AND (${alias}.superseded_by IS NOT NULL OR (${alias}.valid_until IS NOT NULL AND ${alias}.valid_until <= ?)))`;
-	const now = nowIso();
+	// (sleep consolidation extracts facts from each episodic summary): once that row is retired,
+	// the fact must stop surfacing, or an explicit invalidation is silently defeated at the fact
+	// layer.
 	return {
-		where: `${scope} AND ${retired("working_memory", "w")} AND ${retired("episodic_memory", "e")}`,
-		params: [beam.sessionId, now, now],
+		where: `${scope} AND ${sourceLiveSql(`${prefix}source_msg_id`)}`,
+		params: [beam.sessionId, ...sourceLiveParams(nowIso())],
 	};
 }
 
@@ -1094,8 +1089,8 @@ export async function recallEnhanced(
 			}
 			scope = enhancedRecallCacheScope(beam, topK, options, polyphonic);
 			const cached = cache.get(query, queryEmbedding, scope);
-			// A ranking that shows a row expired since it was ranked is recomputed, not served.
-			if (cached !== null && !rankingHasExpired(beam, cached)) {
+			// A ranking that shows a row retired since it was ranked is recomputed, not served.
+			if (cached !== null && !rankingShowsRetiredRow(beam, cached)) {
 				const results = structuredClone(cached) as RecallResult[];
 				if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, token);
 				return results;
@@ -1222,26 +1217,23 @@ function databaseWriteToken(beam: BeamMemoryState): string {
 }
 
 /**
- * Whether a cached ranking shows a row that has expired since it was ranked: a memory
- * past its `valid_until`, or a fact whose working or episodic source is. Retiring a row
- * by hand is a write, which already drops the cache; only the clock expires a row
+ * Whether a cached ranking shows a row retired since it was ranked: a memory superseded or
+ * past its `valid_until`, or a fact whose source is, by the same rule as fact recall. A
+ * retirement by hand is a write, which already drops the cache; the clock retires a row
  * without one. One statement covers the whole ranking.
  */
-function rankingHasExpired(beam: BeamMemoryState, results: readonly RecallResult[]): boolean {
+function rankingShowsRetiredRow(beam: BeamMemoryState, results: readonly RecallResult[]): boolean {
 	const ids = results.map(result => result.id).filter((id): id is string => typeof id === "string" && id.length > 0);
 	if (ids.length === 0) return false;
 	const now = nowIso();
-	const list = placeholders(ids.length);
-	const expired = (alias: string) => `${alias}.valid_until IS NOT NULL AND ${alias}.valid_until <= ?`;
+	const values = ids.map(() => "(?)").join(",");
 	const hit = queryGet(
 		beam,
-		`SELECT 1 FROM working_memory w WHERE w.id IN (${list}) AND ${expired("w")}
-		 UNION ALL SELECT 1 FROM episodic_memory e WHERE e.id IN (${list}) AND ${expired("e")}
-		 UNION ALL SELECT 1 FROM facts f WHERE f.fact_id IN (${list}) AND (
-			EXISTS (SELECT 1 FROM working_memory w WHERE w.id = f.source_msg_id AND ${expired("w")})
-			OR EXISTS (SELECT 1 FROM episodic_memory e WHERE e.id = f.source_msg_id AND ${expired("e")}))
+		`WITH ranked(id) AS (VALUES ${values})
+		 SELECT 1 FROM ranked WHERE NOT (${sourceLiveSql("ranked.id")})
+		 UNION ALL SELECT 1 FROM facts f WHERE f.fact_id IN (SELECT id FROM ranked) AND NOT (${sourceLiveSql("f.source_msg_id")})
 		 LIMIT 1`,
-		[...ids, now, ...ids, now, ...ids, now, now],
+		[...ids, ...sourceLiveParams(now), ...sourceLiveParams(now)],
 	);
 	return hit !== null;
 }
