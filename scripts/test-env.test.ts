@@ -360,6 +360,33 @@ describe("test environment", () => {
 		}
 	});
 
+	it("keeps a test's opt-in knob, and the machine name a knob opts in to only when it is 1", () => {
+		for (const name of ["PI_PYTHON_INTEGRATION", "PI_SESSION_2GIB_INTEGRATION"]) {
+			expect({ name, removed: isMachineEnvName(name, {}) }).toEqual({ name, removed: false });
+		}
+		for (const [name, optIn] of [
+			["DISPLAY", "OMP_TEST_VISIBLE_BROWSER"],
+			["XDG_RUNTIME_DIR", "PI_SESSION_2GIB_INTEGRATION"],
+			["DBUS_SESSION_BUS_ADDRESS", "PI_SESSION_2GIB_INTEGRATION"],
+		]) {
+			expect({ name, optIn: "unset", removed: isMachineEnvName(name, {}) }).toEqual({
+				name,
+				optIn: "unset",
+				removed: true,
+			});
+			expect({ name, optIn: "0", removed: isMachineEnvName(name, { [optIn]: "0" }) }).toEqual({
+				name,
+				optIn: "0",
+				removed: true,
+			});
+			expect({ name, optIn: "1", removed: isMachineEnvName(name, { [optIn]: "1" }) }).toEqual({
+				name,
+				optIn: "1",
+				removed: false,
+			});
+		}
+	});
+
 	it.skipIf(process.platform === "win32")("starts this process and its children without them", () => {
 		// The preload ran in this process: the ambient names are gone from every place a child
 		// reads, and the only machine names left are the omp directories and git and jj

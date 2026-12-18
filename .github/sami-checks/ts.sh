@@ -7,7 +7,9 @@
 # twice, while such a test has not passed; the summary reads its failure KNOWN only when it passed in
 # such a retry.
 #   ts.sh small           the suites sc.py's TS_SMALL lists, one after another
-#   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1
+#   ts.sh ca SHARD        coding-agent --isolate, the files sc.py ca-files assigns to shard SHARD
+#   ts.sh ca soak         the deadlock soak alone, against the MariaDB server with innodb_snapshot_isolation OFF
+#   ts.sh ca web          the nightly row `web`: the live-site files (sc.py web-files), with WEB_FETCH_INTEGRATION
 #   ts.sh checkts         bun run check:ts
 # The verdicts are the summary's: this script ends 0 once every unit wrote its result.
 set -uo pipefail
@@ -18,6 +20,14 @@ mkdir -p "$SC/res/logs"
 # The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
 chrome_env=()
 [ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH")
+# The servers, tools and temporary directory ts-host.sh gave this job's tests: SC_TEST_ENV names its
+# file of NAME=value lines, passed into the scrubbed environment as they are. Without it a test that
+# needs a server or a capability skips itself, and the row reads green over what it did not run.
+test_env=()
+if [ -n "${SC_TEST_ENV:-}" ]; then
+	mapfile -t test_env < "$SC_TEST_ENV"
+	echo "TESTENV ${#test_env[@]} variables from $SC_TEST_ENV: $(printf '%s\n' "${test_env[@]}" | cut -d= -f1 | tr '\n' ' ')"
+fi
 # The per-test timeout the tree's own runner gives `bun test`: scripts/ci-test-ts.ts (testTimeoutMs,
 # applyChunkBudget) passes --timeout=OMP_TEST_TIMEOUT seconds, 30 when unset, and the tree's
 # .github/workflows/ci.yml sets OMP_TEST_TIMEOUT for its whole run (120 at 509a2d77). bun's own
@@ -61,7 +71,7 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	shift 4
 	home=$(mktemp -d)
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
+		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} ${test_env[@]+"${test_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"
@@ -90,14 +100,39 @@ small)
 	;;
 ca)
 	shard=$2
-	mapfile -t files < <(cd "$SC_TREE/packages/coding-agent" && find test -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) | LC_ALL=C sort)
-	mine=()
-	for i in "${!files[@]}"; do
-		[ $((i % SC_CA_SHARDS + 1)) = "$shard" ] && mine+=("./${files[$i]}")
-	done
-	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files"
-	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file in this shard"; exit 1; }
-	one ts-ca "shard $shard/$SC_CA_SHARDS" packages/coding-agent 3000 --isolate "${mine[@]}"
+	if [ "$shard" = web ]; then
+		# The nightly row: the test files sc.py web-files names (those whose text names WEB_FETCH_INTEGRATION), run once
+		# with the variable set for this unit alone, and read as every unit is (sc.py bun): a case bun skips, or one the
+		# report cannot tell apart, reads UNKNOWN; the list of files (SC_UNIT_FILES) makes a file that did not load,
+		# or a run that stopped early, UNKNOWN too.
+		web_list=$SC/res/logs/web.files
+		python3 "$tool/sc.py" web-files "$SC_TREE" > "$web_list" || { echo "::error::sc.py web-files failed"; exit 1; }
+		mapfile -t files < "$web_list"
+		echo "WEB live-site files: ${#files[@]}"
+		[ "${#files[@]}" -gt 0 ] || { echo "::error::sc.py web-files names no file: the nightly row would run nothing"; exit 1; }
+		test_env+=(WEB_FETCH_INTEGRATION=1)
+		SC_UNIT_FILES=$web_list one web "live sites" packages/coding-agent 3000 --isolate "${files[@]/#/./}"
+		exit 0
+	fi
+	# The unit's files (sc.py ca-files): shard N of SC_CA_SHARDS, or `soak`, the deadlock soak alone. The list goes to
+	# sc.py (SC_UNIT_FILES), which checks that bun ran each of them and reported no other.
+	list=$SC/res/logs/ts-ca-$shard.files
+	python3 "$tool/sc.py" ca-files "$SC_TREE" "$shard" "$SC_CA_SHARDS" > "$list" || { echo "::error::sc.py ca-files failed"; exit 1; }
+	mapfile -t mine < "$list"
+	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file for unit $shard"; exit 1; }
+	if [ "$shard" = soak ]; then
+		# The soak, against the MariaDB server ts-host.sh started for it with innodb_snapshot_isolation OFF (its header:
+		# with it ON a write conflict is a normal path of the store, and the soak requires none). $SC/soak-env holds that
+		# server's URL and OMP_TEST_SQL_SOAK_MS; each comes after the shared environment's lines, and env(1) keeps the last.
+		[ -s "$SC/soak-env" ] || { echo "::error::ts-host.sh wrote no $SC/soak-env: the soak has no server"; exit 1; }
+		mapfile -t soak_env < "$SC/soak-env"
+		test_env+=("${soak_env[@]}")
+		echo "SOAK $(printf '%s\n' "${soak_env[@]}" | cut -d= -f1 | tr '\n' ' ')"
+		SC_UNIT_FILES=$list one ts-ca "deadlock soak" packages/coding-agent 3000 --isolate "${mine[@]}"
+		exit 0
+	fi
+	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} files"
+	SC_UNIT_FILES=$list one ts-ca "shard $shard/$SC_CA_SHARDS" packages/coding-agent 3000 --isolate "${mine[@]}"
 	;;
 checkts)
 	s=$(date +%s)
@@ -108,7 +143,7 @@ checkts)
 	tail -n 40 "$SC/res/logs/checkts.log"
 	;;
 *)
-	echo "usage: ts.sh small | ca SHARD | checkts" >&2
+	echo "usage: ts.sh small | ca SHARD | ca web | checkts" >&2
 	exit 2
 	;;
 esac

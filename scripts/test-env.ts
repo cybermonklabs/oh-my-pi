@@ -67,6 +67,10 @@ const KEEP: Record<string, string> = {
 	BUN_ENV: "the runtime's test signal",
 	BUN_BE_BUN: "Bun's own re-exec marker",
 	OMP_FORCE_RUST_TASKS: "the test runner's own control (scripts/run-rs-task.ts)",
+	PI_PYTHON_INTEGRATION:
+		"the test runner's own control: the Python kernel's integration tests run only with it (core/python-runner.integration.test.ts)",
+	PI_SESSION_2GIB_INTEGRATION:
+		"the test runner's own control: the multi-gigabyte session rewrite runs only with it (large-session-rewrite.integration.test.ts)",
 	OMP_APPLEFM_SWIFTC: "the Swift compiler pi-natives' build.rs builds the macOS bridge with; test:rs builds first",
 	OMP_APPLEFM_MODULE_CACHE: "the Swift module cache pi-natives' build.rs builds the macOS bridge with",
 	APPVEYOR: "the CI system the run is on",
@@ -78,12 +82,37 @@ const KEEP: Record<string, string> = {
 	TRAVIS: "the CI system the run is on",
 };
 
+/**
+ * Names a test process keeps only when the run opts in, with the variable named here set to 1, to
+ * the test that needs the machine's own value; each with why.
+ */
+const KEEP_WHEN_OPTED_IN: Record<string, { optIn: string; why: string }> = {
+	DISPLAY: {
+		optIn: "OMP_TEST_VISIBLE_BROWSER",
+		why: "the headful browser smoke test opens its window there (tools/browser-tab-worker-startup.test.ts)",
+	},
+	WAYLAND_DISPLAY: {
+		optIn: "OMP_TEST_VISIBLE_BROWSER",
+		why: "the headful browser smoke test opens its window there (tools/browser-tab-worker-startup.test.ts)",
+	},
+	XDG_RUNTIME_DIR: {
+		optIn: "PI_SESSION_2GIB_INTEGRATION",
+		why: "the multi-gigabyte rewrite's `systemd-run --user` finds the user's manager by it (large-session-rewrite.integration.test.ts)",
+	},
+	DBUS_SESSION_BUS_ADDRESS: {
+		optIn: "PI_SESSION_2GIB_INTEGRATION",
+		why: "the multi-gigabyte rewrite's `systemd-run --user` reaches the user's manager on it (large-session-rewrite.integration.test.ts)",
+	},
+};
+
 /** The test runner's own controls: the test-runtime marker and the knobs a test reads. */
 const KEEP_PREFIXES = ["PI_TEST_", "OMP_TEST_"];
 
-/** Whether a test process starts without `name`. */
-export function isMachineEnvName(name: string): boolean {
+/** Whether a test process started from `env` starts without `name`. */
+export function isMachineEnvName(name: string, env: Record<string, string | undefined> = process.env): boolean {
 	if (name in KEEP || KEEP_PREFIXES.some(prefix => name.startsWith(prefix))) return false;
+	const kept = KEEP_WHEN_OPTED_IN[name];
+	if (kept !== undefined && env[kept.optIn] === "1") return false;
 	return CENSUS_NAMES.has(name) || name in UNSEEN || MACHINE_ENV_PREFIXES.some(prefix => name.startsWith(prefix));
 }
 
@@ -348,7 +377,7 @@ export function windowsLauncher(file: string, args: readonly string[] = []): str
 export function createTestChildEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {};
 	for (const [name, value] of Object.entries(base)) {
-		if (!isMachineEnvName(name)) env[name] = value;
+		if (!isMachineEnvName(name, base)) env[name] = value;
 	}
 	const name = pathKey(env);
 	return {
@@ -402,7 +431,7 @@ export function createProductionChildEnv(
 ): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [name, value] of Object.entries(base)) {
-		if (value !== undefined && name !== "PI_TEST_RUNTIME" && !isMachineEnvName(name)) env[name] = value;
+		if (value !== undefined && name !== "PI_TEST_RUNTIME" && !isMachineEnvName(name, base)) env[name] = value;
 	}
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-home-"));
 	removeWhenScopeEnds(home);

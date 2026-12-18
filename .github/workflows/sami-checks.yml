@@ -14,7 +14,15 @@
 #     checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root, gv-lib4-uid1000,
 #     gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000, gv-orphan-root, docs,
 #     changelog, rustfmt, membench, builtins-lint, bazel-lock, rust_test, rust_test_macos. A name that
-#     is no row fails the plan, which lists them.
+#     is no row fails the plan, which lists them. One more name is no row of the cut, so neither
+#     rows=all nor the push of release-candidate runs it: `web`, the nightly live-site row (sc.py
+#     NIGHTLY_ROWS). It is one more entry of the ts-ca job (ts.sh ca web: every coding-agent test file
+#     whose text names WEB_FETCH_INTEGRATION, run with the variable set), read as every bun unit is:
+#     a failure fails it, and a case bun skips or cannot tell apart reads UNKNOWN. main's
+#     sami-live-sites-nightly.yml is to dispatch it at the head of sami every night; its summary
+#     lists each failing test with its text and the row's owner. The gate's ts-ca shards run those
+#     files with the variable unset, where bun skips the live cases, so those shards read UNKNOWN,
+#     each skipped case named with its reason: nothing in the source can establish that a test ran.
 #     The plan runs the jobs whose results the selected rows read and the jobs those need by their
 #     `needs:` (the reference tools, the test archive, the host addon), and no other job: a proof of
 #     the docs row builds nothing else. A row reads the same alone as in a run of every row, so rows
@@ -152,8 +160,9 @@
 # `first_seen_why` says why; `first_seen_against` names the report, `first_seen_not_compared` what
 # could not be compared, and on a planted run `plant_first_seen` says whether the plant read first
 # seen: the comparison's own control.
-# Artifacts: sc-report (summary.md, verdict.json, and results.json, each unit's result, which the
-# next cut's summary compares with), sc-res-<job> (each unit's result and log), sc-build, and the
+# Artifacts: sc-report (summary.md, verdict.json, results.json, each unit's result, which the next
+# cut's summary compares with, and run.json, the run id and attempt that wrote it), sc-res-<job>
+# (each unit's result and log), sc-build, and the
 # platform checks' own (pc-report, pc-results-*, pc-build-*).
 # Known failures: .github/sami-checks/known-failures.txt names tests that fail on every tree for a
 # reason the tree does not own yet; the summary shows each failure KNOWN (with the reason) or NEW, a
@@ -325,6 +334,10 @@ jobs:
             .github/sami-checks
             .github/sami
             .github/workflows
+      # The self-test runs its runner-evidence cases end to end through the same pinned bun the
+      # TypeScript shards install.
+      - name: bun 1.4.5
+        run: bash tool/.github/sami-checks/bun.sh
       - name: Controls of the counters, the plan and the summary (hand-made inputs)
         run: python3 tool/.github/sami-checks/sc.py selftest
       # The release this candidate carries: the newest `sami release CutN` commit in its history
@@ -708,6 +721,8 @@ jobs:
       - name: WebMCP probe (the runner's Chrome and the pinned one; a diagnostic)
         continue-on-error: true
         run: bash tool/.github/sami-checks/ts.sh webmcp-probe
+      - name: The capabilities the tests need
+        run: bash tool/.github/sami-checks/ts-host.sh small
       - name: Tests
         run: bash tool/.github/sami-checks/ts.sh small
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -729,12 +744,77 @@ jobs:
     timeout-minutes: 90
     env:
       SC_CA_SHARDS: ${{ needs.plan.outputs.ca_shards }}
+    # The servers the SQL and Redis session-store tests run against; without them each such test
+    # skips itself and the row reads green over it. ts-host.sh ca makes their databases, adds the hot
+    # standby, checks each and writes the URLs the tests read (OMP_TEST_SQL_*, OMP_TEST_REDIS_URL...).
+    # Each image is pinned by its index digest. The versions:
+    #   - PostgreSQL 18, the newest the store names (session/sql-session-postgres-settings.ts lists 16,
+    #     Cloud SQL 16 and 18; docs/session.md: 16 or later), so the cases that need 17 or later run
+    #     (sql-session-postgres-transaction.test.ts); on port 5432, its own, so the tests that tell a
+    #     direct connection by the URL's port read it as direct.
+    #   - MariaDB 11.8 (LTS) for OMP_TEST_SQL_MYSQL_URL: the store's MySQL adapter serves MySQL 8.0 and
+    #     MariaDB 10.3 or later (sql-session-storage.ts), the tests branch on the server where the two
+    #     differ, and only MariaDB leaves no MySQL test skipped (sql-session-lease-sweep*.test.ts run
+    #     their row-by-row cases on MariaDB alone, with innodb_snapshot_isolation=ON). The deadlock soak
+    #     runs in its own unit (coding-agent soak) against a second server of this image that ts-host.sh
+    #     starts with innodb_snapshot_isolation OFF, as the soak's header asks.
+    #   - MySQL 8.4 (LTS) started with innodb_rollback_on_timeout=ON (OMP_TEST_SQL_MYSQL_ROT_URL), and
+    #     MySQL 5.7, on which a store that claims sessions must refuse to start (OMP_TEST_SQL_MYSQL57_URL).
+    #   - PgBouncer 1.25.2 in transaction mode, the pool sql-session-pgbouncer.test.ts names.
+    #   - Redis 7.4, the newest Redis 7: the tests take Redis 7's branches (EVAL_RO, acl_check_cmd).
+    services:
+      postgres:
+        image: postgres@sha256:d61945156bb80d74caf2b77220d826eca2c1bc4e28fc8d9a4b3b7addd490ad3d # 18-bookworm
+        env:
+          # Every local connection trusted: postgres-left-settings.test.ts logs in as roles it makes.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: omp_test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 2s --health-timeout 5s --health-retries 60
+      pgbouncer:
+        image: edoburu/pgbouncer@sha256:7d7a27d9e90985cab5cf42256f5c13a3120baa4b055b69df37beb272b89b2340 # v1.25.2-p0
+        env:
+          DATABASE_URL: postgres://postgres:sc-test@postgres:5432/omp_pgbouncer
+          AUTH_TYPE: plain
+          POOL_MODE: transaction
+          MAX_CLIENT_CONN: "200"
+        ports: ["6432:5432"]
+        options: --health-cmd "nc -z 127.0.0.1 5432" --health-interval 2s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8 # 11.8
+        env:
+          MARIADB_ROOT_PASSWORD: sc-test
+          MARIADB_DATABASE: omp_test
+        ports: ["3306:3306"]
+        options: --health-cmd "mariadb-admin ping -h 127.0.0.1 -uroot -psc-test" --health-interval 2s --health-timeout 5s --health-retries 90
+      mysqlrot:
+        image: mysql@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac # 8.4
+        env:
+          MYSQL_ROOT_PASSWORD: sc-test
+          MYSQL_DATABASE: omp_test
+        ports: ["3307:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psc-test" --health-interval 2s --health-timeout 5s --health-retries 90
+      mysql57:
+        image: mysql@sha256:4bc6bc963e6d8443453676cae56536f4b8156d78bae03c0145cbe47c2aad73bb # 5.7
+        env:
+          MYSQL_ROOT_PASSWORD: sc-test
+          MYSQL_DATABASE: omp_test
+        ports: ["3308:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psc-test" --health-interval 2s --health-timeout 5s --health-retries 90
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738 # 7.4
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
+      # The tool checkout holds .github/sami: ts-host.sh downloads its pinned tools with fetch-verified.sh from there.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for fetch-verified.sh, which bun.sh downloads bun with.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -753,6 +833,13 @@ jobs:
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: The Chrome the tree's puppeteer-core pins
         run: bash tool/.github/sami-checks/bun.sh chrome
+      - name: The servers, tools and temporary filesystem the tests need
+        env:
+          SC_PG_NETWORK: ${{ job.services.postgres.network }}
+          SC_PG_CONTAINER: ${{ job.services.postgres.id }}
+          SC_MYSQLROT_CONTAINER: ${{ job.services.mysqlrot.id }}
+          SC_MARIADB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: bash tool/.github/sami-checks/ts-host.sh ca "${{ matrix.shard }}"
       - name: Tests
         run: bash tool/.github/sami-checks/ts.sh ca "${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1322,6 +1409,14 @@ jobs:
             echo "::error title=sami-checks verdict::the summary wrote no verdict"
           fi
           exit "$rc"
+      # run.json names the run and the attempt that wrote this sc-report: a download by run id gets the
+      # latest attempt's, and the nightly launcher (sami-live-sites-nightly.yml on main) reads only its
+      # own child's first attempt.
+      - name: The run and attempt the report is from
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/sc/report"
+          printf '{"run_id": %s, "run_attempt": %s}\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$GITHUB_WORKSPACE/sc/report/run.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

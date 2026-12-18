@@ -28,6 +28,9 @@
                                            SCOPE whole-unit (the default) or own-process (nextest)
   sc.py junit-merge OUT JUNIT...           one JUnit report of several (nextest.sh's two passes)
   sc.py selftest                           the counters and the summary against hand-made inputs
+  sc.py web-files TREE                     the coding-agent test files whose text names WEB_FETCH_INTEGRATION, one a line:
+                                           the files the nightly row `web` runs (a pick of files, never an excuse)
+  sc.py ca-files TREE SHARD SHARDS         the coding-agent test files a ts-ca unit runs (SHARD a number, or `soak`)
   sc.py docs UNIT STREAM LOG EXIT SECS     `cargo doc --message-format=json -p pi-shell`: each broken intra-doc link (docs.sh)
   sc.py changelog LOG EXIT SECS FILES DIFF WRITE_EXIT  `fix-changelogs.ts --check`: each CHANGELOG it would rewrite (changelog.sh)
   sc.py plant WHAT TREE                    the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control: puts its
@@ -92,13 +95,17 @@ step whose findings file is missing or was cut short reads UNKNOWN, named under 
 step whose job did not run reads NOT RUN, which is no gap.
 """
 
+import collections
 import fnmatch
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -108,6 +115,11 @@ SET_SHARDS = 4
 SET_WHO = ("runner", "root")
 WORKSPACE_PARTS = 2
 CODING_AGENT_SHARDS = 10
+# The deadlock soak (OMP_TEST_SQL_SOAK_MS) runs in a ts-ca unit of its own, against a MariaDB server with
+# innodb_snapshot_isolation OFF, as its header asks: with it ON (the gate's main MariaDB, which the lease-sweep tests
+# need) a write conflict (1020) is a normal path of the store, and the soak, which requires none, fails by design.
+SOAK_FILE = "test/session/sql-session-storage-deadlock-soak.test.ts"
+SOAK_UNIT = "deadlock soak"
 # The small TypeScript suites, run one after another in one job (ts.sh small reads this):
 # (unit, directory in the tree, bound in seconds, `bun test` arguments).
 TS_SMALL = (
@@ -219,8 +231,42 @@ RUST_JOBS = (
     ("Rust tests, Bazel and the other cargo workspaces (sami-rust-test.yml rust_test)", "rust_test"),
     ("Rust tests, macOS only (sami-rust-test.yml rust_test_macos)", "rust_test_macos"),
 )
-# The names the dispatch input `rows` takes, one per row of the summary.
+# The cut's rows: the names the dispatch input `rows` takes, one per row of the summary, beside NIGHTLY_ROW_KEYS.
 ROW_KEYS = tuple(k for _, k in ROWS) + tuple(k for _, k in RUST_JOBS)
+# The live-site tests: the coding-agent test files that name WEB_FETCH_INTEGRATION (web_files, a text match that only
+# picks the files the nightly row runs), which fetch third-party sites. A site that changes is no regression of the
+# tree, so they are no row of the cut: the gate's ts-ca shards run them with WEB_VAR unset, and each case bun skips
+# there reads UNKNOWN like any other skip (parse_bun: nothing in the source can establish that a test ran). The nightly
+# row `web` runs those files in the ts-ca job (the same services, bun and launch) with WEB_VAR set, read by the same
+# rules. NIGHTLY_WORKFLOW on main dispatches rows=web at the head of sami every night once NIGHTLY_PREREQUISITES hold.
+# The red run is the signal: its summary lists each failing test with what bun printed for it, the row's owner
+# (NIGHTLY_OWNER) and its known limits (NIGHTLY_KNOWN_LIMITS), and whoever holds the sami checks rows reads it each
+# morning.
+WEB_VAR = "WEB_FETCH_INTEGRATION"
+NIGHTLY_ROWS = (("live sites, nightly (WEB_FETCH_INTEGRATION; owner: SamiChecksGreen2's lane): no row of the cut", "web"),)
+NIGHTLY_ROW_KEYS = tuple(k for _, k in NIGHTLY_ROWS)
+NIGHTLY_WORKFLOW = "sami-live-sites-nightly.yml"
+NIGHTLY_OWNER = "SamiChecksGreen2's lane (whoever holds the sami checks rows)"
+
+
+def NIGHTLY_PREREQUISITES(where):
+    """What must hold before anything runs the live-site row on a schedule, stated in the row's section: true as
+    conditions whether or not they hold yet (WHERE links the launcher's page, which shows its state)."""
+    return (
+        "sami's own sami-checks.yml knows the row `web`: a sami release carries fix/sami-checks-tsca-self-skips "
+        "(until it does, a dispatch of rows=web at sami fails at the plan step);",
+        f"then the reviewed launcher, {where} from fix/sami-checks-live-sites-nightly, is on main and enabled (main's "
+        "first launcher is older and stays disabled until the reviewed one replaces it).",
+    )
+
+
+NIGHTLY_KNOWN_LIMITS = (
+    "live Discogs API: needs a Discogs account, not created (fix/sami-checks-tsca-newly-run-web replaces the live "
+    "Discogs tests with stub tests, which leave this row by construction; no Discogs secret is set anywhere)",
+    "after the fork syncs past upstream 791261a9b92, which removed every WEB_FETCH_INTEGRATION test, the tree has no "
+    "live file and this row reads UNKNOWN (sc.py web-files names no file)",
+)
+WEB_UNIT = "live sites"
 # The row keys of the Rust rows, whose findings move between their jobs (FINDING_MOVES, ANY_UNIT_ROWS).
 RUST_ROW_KEYS = tuple(k for _, k in RUST_JOBS)
 # The steps of each Rust row that write a findings file, by the job they run in: the unit of the
@@ -266,7 +312,14 @@ def workspace_matrix():
 
 
 def ts_matrix():
-    return [{"shard": s, "name": f"ts-ca-{s}"} for s in range(1, CODING_AGENT_SHARDS + 1)]
+    """The ts-ca job's entries: the shards, and the deadlock soak's unit of its own (SOAK_UNIT)."""
+    return [{"shard": s, "name": f"ts-ca-{s}"} for s in range(1, CODING_AGENT_SHARDS + 1)] + [
+        {"shard": "soak", "name": "ts-ca-soak"}]
+
+
+def web_matrix():
+    """The nightly row's one entry of the ts-ca job (ts.sh ca web): the live-site files, WEB_VAR set."""
+    return [{"shard": "web", "name": "ts-web"}]
 
 
 def gvisor_matrix():
@@ -279,7 +332,7 @@ def gvisor_matrix():
 
 def all_job_names():
     names = [m["name"] for m in set_matrix()] + [m["name"] for m in workspace_matrix()]
-    names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
+    names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()] + [m["name"] for m in web_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
     names += ["ts-small", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
@@ -323,6 +376,7 @@ def row_work():
         # of the same commit (rust-test-cold) and the comparison of the two (rust-test-compare).
         "rust_test": one("rust-test") | one("rust-test-drift") | one("rust-test-cold") | one("rust-test-compare"),
         "rust_test_macos": one("rust-test-macos"),
+        "web": entries("ts-ca", web_matrix()),
     }
     for r in ("set-runner", "set-root", "lib4"):
         work[r] = entries("set", set_matrix())
@@ -359,7 +413,7 @@ def plan_rows(selected, jobs):
     runs needs it, transitively; the prerequisite builds come only from the workflow's own `needs:`."""
     work = row_work()
     planned = frozenset().union(*(work[r] for r in selected))
-    rows = [k for k in ROW_KEYS if work[k] <= planned]
+    rows = [k for k in ROW_KEYS + NIGHTLY_ROW_KEYS if work[k] <= planned]
     run, todo = set(), sorted({j for j, _ in planned})
     while todo:
         j = todo.pop()
@@ -373,14 +427,15 @@ def plan_rows(selected, jobs):
 
 
 def parse_rows(text):
-    """The rows the dispatch input `rows` selects: `all`, or a comma list of ROW_KEYS."""
+    """The rows the dispatch input `rows` selects: `all` (the cut's rows, ROW_KEYS), or a comma list of ROW_KEYS
+    and NIGHTLY_ROW_KEYS."""
     names = [n.strip() for n in text.split(",")]
     if names == ["all"]:
         return list(ROW_KEYS)
-    bad = [n for n in names if n not in ROW_KEYS]
+    bad = [n for n in names if n not in ROW_KEYS + NIGHTLY_ROW_KEYS]
     if bad:
         sys.exit(f"::error::the rows input names no row: {', '.join(repr(n) for n in bad)}. Give all (alone), or a comma "
-                 f"list of row names: {', '.join(ROW_KEYS)}")
+                 f"list of row names: {', '.join(ROW_KEYS + NIGHTLY_ROW_KEYS)}")
     return names
 
 
@@ -451,7 +506,7 @@ def cmd_plan():
         "workspace": only("workspace", workspace_matrix()),
         "builtins": only("builtins", builtins_matrix()),
         "workspace_parts": WORKSPACE_PARTS,
-        "ts": only("ts-ca", ts_matrix()),
+        "ts": only("ts-ca", ts_matrix() + web_matrix()),
         "ca_shards": CODING_AGENT_SHARDS,
         "platforms": ",".join(p for p in PLATFORMS if ("platforms", p) in planned),
         "platform_crates": PLATFORM_CRATES,
@@ -862,23 +917,226 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     return skip_verdict(r("FAIL" if failures else "PASS"))
 
 
+def web_files(tree):
+    """The coding-agent test files whose text names WEB_VAR, as `test/...`, sorted: the files the nightly row runs with
+    WEB_VAR set. This picks files and nothing else: no case is excused or counted from the source. A file it misses
+    still runs in its ts-ca shard, where each case bun skips reads UNKNOWN; a file it takes by mistake runs once more,
+    with the variable set, read by the same rules."""
+    root = os.path.join(tree, "packages", "coding-agent")
+    out = []
+    for d, dirs, files in os.walk(os.path.join(root, "test")):
+        dirs[:] = sorted(x for x in dirs if x != "node_modules")
+        for f in sorted(files):
+            if f.endswith((".test.ts", ".test.tsx")):
+                p = os.path.join(d, f)
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    if WEB_VAR in fh.read():
+                        out.append(os.path.relpath(p, root).replace(os.sep, "/"))
+    return sorted(out)
+
+
+def ca_files(tree, shard, shards):
+    """The coding-agent test files a ts-ca unit runs, as `./test/...`, sorted as `LC_ALL=C sort` sorts them: for
+    shard N of SHARDS, each file whose index mod SHARDS is N - 1, without SOAK_FILE; for `soak`, SOAK_FILE alone (the
+    deadlock soak needs a MariaDB server with innodb_snapshot_isolation OFF, which ts-host.sh starts for that unit)."""
+    root = os.path.join(tree, "packages", "coding-agent")
+    if shard == "soak":
+        return [f"./{SOAK_FILE}"] if os.path.exists(os.path.join(root, SOAK_FILE)) else []
+    files = []
+    for d, dirs, names in os.walk(os.path.join(root, "test")):
+        for f in names:
+            if f.endswith((".test.ts", ".test.tsx")):
+                files.append(os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/"))
+    files = sorted(f for f in files if f != SOAK_FILE)
+    return [f"./{f}" for i, f in enumerate(files) if i % int(shards) + 1 == int(shard)]
+
+
+def junit_path_cases(junit):
+    """[(file, path, line, status)] of each case of a bun JUnit report: its path the names of the suites below its
+    file's, then its own; its line the source line bun reports for it (a string, or None when the report gives none);
+    its status `passed`, `failed`, `skipped` or `todo` (bun writes `<skipped message="TODO"/>` for test.todo)."""
+    root = ET.parse(junit).getroot()
+    parent = {c: p for p in root.iter() for c in p}
+    out = []
+    for case in root.iter("testcase"):
+        f, path, node = case.get("file", ""), [case.get("name", "?")], parent.get(case)
+        while node is not None and node.tag == "testsuite" and node.get("name") != f:
+            path.insert(0, node.get("name", ""))
+            node = parent.get(node)
+        skip = case.find("skipped")
+        status = ("todo" if skip is not None and skip.get("message") == "TODO" else "skipped" if skip is not None else
+                  "failed" if any(e.tag in ("failure", "error") for e in case) else "passed")
+        out.append((f, tuple(path), case.get("line"), status))
+    return out
+
+
+def case_name(f, p, ln):
+    return f"{' > '.join(p)} ({f}:{ln if ln is not None else '?'})"
+
+
+def bun_load_errors(text):
+    """The files a bun run's log names with `# Unhandled error between tests` under their header (`test/x.test.ts:`):
+    a file that did not load (a syntax error, a throw at its top level), whose cases are in no JUnit report; `?` for
+    such an error before any file's header."""
+    out, current = [], "?"
+    for line in text.splitlines():
+        m = re.match(r"^(\S+\.test\.[cm]?[jt]sx?):$", line)
+        if m:
+            current = m.group(1)
+        elif line.startswith("# Unhandled error between tests") and current not in out:
+            out.append(current)
+    return out
+
+
+def bun_evidence(junit, text, files):
+    """What the runner says ran, from one bun run's own JUnit report and log (TEXT, ANSI codes taken out) and the files
+    it was given (FILES, `test/...` paths, or None when the run was given a directory): (why the run as a whole cannot
+    be read, or None; [[case, why it did not run or cannot be told apart]]).
+
+    The run cannot be read when bun printed no summary line (`Ran N tests across M files.`, or the last one when several
+    runs share a log), counted an error between tests (a file that did not load, named from the log, bun_load_errors),
+    counts other cases than its report holds (tests; pass, fail, and skip with todo), ran another number of files than
+    it was given, or reported a file it was not given. Each case it skipped (test.skip, skipIf, if, xit, describe.skip,
+    a skipping describe around it) or wrote as a todo did not run, whatever its source says; and cases of one identity
+    (file, suites, name, source line, which may be absent) that did not all pass cannot be told apart: which of them
+    ran, passed or failed is not known. Nothing here reads the tree."""
+    ran = re.findall(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M)
+    if not ran:
+        return "bun printed no summary line (`Ran N tests across M files.`), so the run did not end", []
+    errors = re.findall(r"^\s*(\d+) errors?\s*$", text, re.M)
+    if errors and int(errors[-1]):
+        bad = bun_load_errors(text)
+        return (f"bun counts {errors[-1]} error(s) between tests: {', '.join(bad) or 'a file'} did not load, and its "
+                "cases are in no report"), []
+    tests, nfiles = (int(x) for x in ran[-1])
+    if files is not None and nfiles != len(files):
+        return f"bun ran {nfiles} files, the run was given {len(files)}", []
+    cases = junit_path_cases(junit)
+    if files is not None:
+        # Bun 1.4.5 writes some files as absolute paths (two of run 50440528342's 2,698 file entries): one that ends
+        # with exactly one given file is that file.
+        def given(f):
+            if f in files or not f.startswith("/"):
+                return f
+            hits = [g for g in files if f.endswith("/" + g)]
+            return hits[0] if len(hits) == 1 else f
+        cases = [(given(f), p, ln, st) for f, p, ln, st in cases]
+        stray = sorted({f for f, _, _, _ in cases} - set(files))
+        if stray:
+            return f"its report holds files the run was not given: {', '.join(stray[:5])}", []
+    own = collections.Counter()
+    for n, k in re.findall(r"^\s*(\d+) (pass|fail|skip|todo)\s*$", text, re.M):
+        own[k] = int(n)
+    got = collections.Counter(s for _, _, _, s in cases)
+    want = (tests, own["pass"], own["fail"], own["skip"] + own["todo"])
+    have = (len(cases), got["passed"], got["failed"], got["skipped"] + got["todo"])
+    if want != have:
+        return (f"bun counts {want[0]} tests ({want[1]} pass, {want[2]} fail, {want[3]} skip or todo), its JUnit "
+                f"report {have[0]} ({have[1]}, {have[2]}, {have[3]})"), []
+    by_id = collections.defaultdict(list)
+    for f, p, ln, s in cases:
+        by_id[(f, p, ln)].append(s)
+    unrun = []
+    for (f, p, ln), ss in by_id.items():
+        name = case_name(f, p, ln)
+        if len(ss) > 1 and any(s != "passed" for s in ss):
+            unrun.append([name, f"{len(ss)} cases share this identity ({', '.join(sorted(ss))}): which of them ran, "
+                                "passed or failed is not known"])
+        else:
+            for s in ss:
+                if s in ("skipped", "todo"):
+                    unrun.append([name, "bun skipped it (a skip, skipIf, if or a skipping describe around it)"
+                                        if s == "skipped" else "bun wrote it as a todo: it did not run"])
+    return None, sorted(unrun)
+
+
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def bun_failure_texts(text, failures):
+    """{failure name: what bun printed for it}: the lines between the result line before its first `(fail)` line and
+    that line, from the first `error` line on (bun prints the source excerpt first), then the notes bun prints right
+    after the `(fail)` line, each starting `^ ` (`^ this test timed out after 60000ms.`), at most 40 lines. The first:
+    bun lists every `(fail)` line again after `N tests failed:` at its end, where no output precedes it. A failure whose
+    `(fail)` line is not found has no entry. A name `describe::test` is bun's `describe > test`."""
+    lines = [ANSI.sub("", l) for l in text.splitlines()]
+    out = {}
+    for f in failures:
+        want = f.replace("::", " > ")
+        at = next((i for i, l in enumerate(lines)
+                   if l.startswith("(fail) ") and BUN_TIME.sub("", l[len("(fail) "):]).strip() == want), None)
+        if at is None:
+            continue
+        start = at
+        while start > 0 and not lines[start - 1].startswith(("(pass) ", "(fail) ", "(skip) ", "(todo) ")) \
+                and not re.match(r"^test/\S+\.test\.tsx?:$", lines[start - 1]):
+            start -= 1
+        block = lines[start:at]
+        first = next((i for i, l in enumerate(block) if "error" in l.lower()), 0)
+        block = [l.rstrip() for l in block[first:] if l.strip()]
+        after = []
+        for l in lines[at + 1:]:
+            if not l.strip().startswith("^ "):
+                break
+            after.append(l.strip())
+        after = after[:40]
+        out[f] = "\n".join(block[:40 - len(after)] + after)[:4000]
+    return out
+
+
+BUN_TIME = re.compile(r" \[[0-9]+(?:\.[0-9]+)?m?s\]\s*$")
+
+
 def parse_bun(junit, log, exit_code, secs, row, unit):
+    """One `bun test` run's result, from the runner's own evidence: its JUnit report and its log, and, for a ts-ca or
+    nightly unit, the files ts.sh gave it (SC_UNIT_FILES). A case that ran and passed is a pass; one that ran and failed
+    is a failure, the only thing the exception policy (known-failures.txt) can read, in the summary; any other case
+    (skipped, a todo, or one the report cannot tell apart: bun_evidence) did not run, and the unit reads UNKNOWN naming
+    each with why. A run that cannot be read as a whole (no report, an exit other than 0 or 1, no case, a file that did
+    not load, counts that disagree, other files than it was given) is UNKNOWN for the unit. Nothing in the tree's source
+    is read: it cannot establish that a test ran."""
     try:
-        text = open(log, encoding="utf-8", errors="replace").read()
+        text = ANSI.sub("", open(log, encoding="utf-8", errors="replace").read())
     except OSError:
         text = ""
     res = parse_junit(junit, exit_code, secs, row, unit, "runner", (0,), (1,))
-    m = re.search(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M)
-    if res["status"] != "UNKNOWN" and not m:
+    res["unrun"] = []
+
+    def unknown(why):
         res["status"] = "UNKNOWN"
-        res["note"] = "bun ended without its summary line (`Ran N tests across M files.`), so the files after its last output never ran"
+        res["note"] = why if not res.get("note") else f"{res['note']}; {why}"
         return res
-    # bun's own counts must agree with what the JUnit reader counted.
-    own = {k: int(n) for n, k in re.findall(r"^\s*(\d+) (pass|fail)\s*$", text, re.M)}
-    if res["status"] != "UNKNOWN" and (own.get("pass"), own.get("fail", 0)) != (res["passed"] + len(res["self_skipped"]), res["failed"]):
-        res["status"] = "UNKNOWN"
-        res["note"] = (f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the JUnit report "
-                       f"{res['passed'] + len(res['self_skipped'])} and {res['failed']}")
+    if res["status"] == "UNKNOWN" and not res.get("skip_only"):
+        bad = bun_load_errors(text)
+        return unknown(f"{', '.join(bad)} did not load (bun: an error between tests)") if bad else res
+    listed = os.environ.get("SC_UNIT_FILES", "")
+    files = None
+    if listed:
+        try:
+            files = [l.strip().removeprefix("./") for l in open(listed, encoding="utf-8") if l.strip()]
+        except OSError as e:
+            return unknown(f"the list of the files the run was given ({listed}) cannot be read: {e}")
+    try:
+        broken, unrun = bun_evidence(junit, text, files)
+    except (OSError, ET.ParseError) as e:
+        return unknown(f"its report could not be read ({e})")
+    if broken:
+        return unknown(broken)
+    # A failure the exception policy would match by a name several cases of the report share: the policy cannot tell
+    # which of them it names, so the unit cannot read KNOWN on it.
+    names = collections.Counter(c[0] for c in junit_cases(junit))
+    unrun += [[f, f"{names[f]} cases of the report share this name, so the exception policy cannot tell which failed"]
+              for f in sorted(set(res["failures"])) if names[f] > 1]
+    res["unrun"] = unrun
+    if unrun:
+        why = f"{len(unrun)} case(s) did not run or cannot be told apart, each named below"
+        if res["status"] == "PASS":
+            unknown(why)
+        else:
+            res["note"] = why if not res.get("note") else f"{res['note']}; {why}"
+    # The nightly row reports each failure with what bun printed for it (the summary's line under it).
+    if row in NIGHTLY_ROW_KEYS and res["failures"]:
+        res["failure_text"] = bun_failure_texts(text, res["failures"])
     return res
 
 
@@ -1414,6 +1672,8 @@ def expected_units(build_dir):
         exp.append(("ts-small", unit, "runner"))
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
+    exp.append(("ts-ca", SOAK_UNIT, "runner"))
+    exp.append(("web", WEB_UNIT, "runner"))
     exp.append(("checkts", "check:ts", "runner"))
     for p in PLATFORMS:
         exp.append((p, PLATFORM_CRATES, "runner"))
@@ -2210,10 +2470,31 @@ def summary_rows():
     if text is None:
         return list(ROW_KEYS)
     rows = [r for r in text.split(",") if r]
-    bad = [r for r in rows if r not in ROW_KEYS]
+    bad = [r for r in rows if r not in ROW_KEYS + NIGHTLY_ROW_KEYS]
     if bad or not rows:
         sys.exit(f"::error::SC_ROWS names no row of the summary: {', '.join(bad) or '(nothing)'}")
     return rows
+
+
+def known_verdict(r, reason_of, unlisted=()):
+    """A unit result after the exception policy (known-failures.txt): REASON_OF(failure) is the policy's reason for one
+    executed failure, or None. A unit that FAILed only on failures the policy names reads KNOWN, unless something else
+    is open: a case that did not run or cannot be told apart (r["unrun"], parse_bun), a test that skipped itself here and
+    passed as no other user (UNLISTED), or a crate unit that was not linted; then it reads UNKNOWN. The policy reads only
+    r["failures"], each a case the runner ran and reported failed: a skip, a todo, a missing case or a run that did not
+    end is never among them, so no entry makes one a pass or a known failure."""
+    if r["status"] == "FAIL" and r["failures"] and all(reason_of(f) for f in r["failures"]):
+        if r.get("unrun"):
+            return dict(r, status="UNKNOWN", note=f"every failure is known, but {len(r['unrun'])} case(s) did not run or "
+                                                  "cannot be told apart, each named below")
+        if unlisted:
+            return dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unlisted)} test(s) skipped themselves "
+                                                  "here and passed as no other user: " + ", ".join(list(unlisted)[:12]))
+        if r.get("not_linted"):
+            return dict(r, status="UNKNOWN", note=f"every failure is known, but {len(r['not_linted'])} unit(s) of the crate "
+                                                  "were not linted, each named below")
+        return dict(r, status="KNOWN")
+    return r
 
 
 def cmd_summary(results_dir, build_dir, known_path=None):
@@ -2312,9 +2593,11 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     lines.append("| Row | Verdict | Units: pass / known / fail / UNKNOWN | Tests: passed / failed / ignored / skipped themselves | Longest unit |")
     lines.append("|---|---|---|---|---|")
     details = []
+    unrun_cases = []
     verdicts = {}
     row_verdicts = {}
-    for title, key in ROWS:
+    # A nightly row is a line of the table only in a run that ran it: a run of the cut's rows never shows it.
+    for title, key in ROWS + tuple(t for t in NIGHTLY_ROWS if t[1] in run_rows):
         if key not in run_rows:
             lines.append(f"| {title} | **NOT RUN** | - | - | - |")
             row_verdicts[key] = "NOT RUN"
@@ -2340,24 +2623,14 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                         listed[s] = why
                 unlisted = [s for s in open_ if s not in listed]
                 r = dict(r, known_skips=listed)
-                if r.get("skip_only") and r["status"] == "UNKNOWN":
+                if r.get("skip_only") and r["status"] == "UNKNOWN" and not r.get("unrun"):
                     if unlisted:
                         r["note"] = f"{len(unlisted)} test(s) skipped themselves here and passed as no other user: " + ", ".join(unlisted[:12])
                     elif listed:
                         r.update(status="KNOWN", note=f"{len(listed)} test(s) skipped themselves as the known-failure list says")
                     else:
                         r.update(status="PASS", note=f"{len(r['self_skipped'])} test(s) skipped themselves as {r['who']} and passed as {', '.join(others)}")
-            # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
-            # itself here, passed as no other user and is not a known skip makes it UNKNOWN.
-            if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
-                if unlisted:
-                    r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unlisted)} test(s) skipped themselves here "
-                                                       "and passed as no other user: " + ", ".join(unlisted[:12]))
-                elif r.get("not_linted"):
-                    r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(r['not_linted'])} unit(s) of the crate "
-                                                       "were not linted, each named below")
-                else:
-                    r = dict(r, status="KNOWN")
+            r = known_verdict(r, lambda f, r=r: failure_reason(r, key, f)[0], unlisted)
             rs.append(r)
         if key in notes and not units:
             verdict, counts = "UNKNOWN", "-"
@@ -2376,9 +2649,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         verdicts[key] = (verdict, rs)
         row_verdicts[key] = verdict
         # This row's failures that the previous cut's report does not hold (row_first_seen); on a
-        # planted run, a unit entry of the planted row names the plant among its failures.
+        # planted run, a unit entry of the planted row names the plant among its failures. A nightly
+        # row is compared with no cut, which never runs it: its summary lists every failure each run.
         planted_here = os.environ.get("SC_PLANT", "") == key and key in PLANTS
-        seen_here = [] if prev_index is None else row_first_seen(
+        seen_here = [] if prev_index is None or key in NIGHTLY_ROW_KEYS else row_first_seen(
             key, rs, prev_index, lambda r, f: "NEW" if failure_reason(r, key, f)[0] is None else "KNOWN",
             keep=(lambda f: PLANTS[key][2] in f) if planted_here else None)
         first_seen += seen_here
@@ -2396,9 +2670,15 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                                    "below counts them by lint and file; the sc-report artifact's results.json lists each)")
 
             for f in r["failures"][:cap]:
-                details.append(f"- **{title}** `{r['unit']}` ({r['who']}): FAILED `{f}`: {failure_reason(r, key, f)[1]}"
+                # A nightly row is compared with nothing (no cut runs it), so its failures carry no NEW or KNOWN.
+                said = (f"failed (a nightly row, compared with nothing); owner: {NIGHTLY_OWNER}" if key in NIGHTLY_ROW_KEYS
+                        else failure_reason(r, key, f)[1])
+                details.append(f"- **{title}** `{r['unit']}` ({r['who']}): FAILED `{f}`: {said}"
                                + (f"; **first seen at this cut** ({seen_said[(r['unit'], r['who'], f)]})"
                                   if (r["unit"], r["who"], f) in seen_said else ""))
+                said = r.get("failure_text", {}).get(f)
+                if said:
+                    details.append("  ```\n" + "\n".join("  " + l.replace("```", "'''") for l in said.splitlines()) + "\n  ```")
             more("FAILED", r["failures"])
             for f in r.get("baseline_fell", []):
                 details.append(f"- **{title}** `{r['unit']}`: fewer here than in the clippy baseline (a change of the baseline, not a failure): {f}")
@@ -2415,6 +2695,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             for f in r.get("unsorted_places", [])[:cap]:
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNSORTED `{f}`")
             more("UNSORTED", r.get("unsorted_places", []))
+            unrun_cases += [(title, r["unit"], r["who"], f, why) for f, why in r.get("unrun", [])]
             for f in r.get("self_skipped", []):
                 why = r.get("known_skips", {}).get(f)
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): SKIPPED ITSELF `{f}`" + (f": KNOWN ({why})" if why else ""))
@@ -2489,7 +2770,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # summary, before the table and the standing failures below it. A report that could not be read
     # reads UNKNOWN, and says why, never as nothing first seen. On a planted run the plant must be in
     # the list (plant_first_seen): the comparison's own control.
-    row_title = {k: t for t, k in ROWS + RUST_JOBS}
+    row_title = {k: t for t, k in ROWS + RUST_JOBS + NIGHTLY_ROWS}
     plant_seen = None
     if prev_index is None:
         seen_record, blind = "UNKNOWN", []
@@ -2503,6 +2784,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         stopped, stopped_blind = stopped_first_seen(row_verdicts, prev_rows)
         first_seen += rust_seen + stopped
         blind += stopped_blind
+        # A nightly row is compared with no cut (the cut never runs it): its failures are never first seen or standing.
+        blind += [f"{t} (`{k}`): a nightly row, which no cut runs, so its failures are compared with nothing"
+                  for t, k in NIGHTLY_ROWS if k in run_rows]
         seen_record = first_seen
         seen_top = [f"### First seen at this cut: {len(first_seen) or 'none'}, against {prev_from}", "",
                     "Each failure here was not in the previous cut's report; one that was is standing, and is listed "
@@ -2587,12 +2871,45 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         lines.append("")
         lines.extend(stale)
         lines.append("")
+    # A run of a nightly row: its owner and its known limits, above its failures. The red run is the signal; nothing is
+    # filed anywhere else.
+    for title, key in NIGHTLY_ROWS:
+        if key in run_rows:
+            lines.append(f"### {title}: {row_verdicts.get(key, 'UNKNOWN')}")
+            lines.append("")
+            server, repo = os.environ.get("GITHUB_SERVER_URL", "https://github.com"), os.environ.get("GITHUB_REPOSITORY", "")
+            where = f"[{NIGHTLY_WORKFLOW}]({server}/{repo}/actions/workflows/{NIGHTLY_WORKFLOW})" if repo else f"`{NIGHTLY_WORKFLOW}`"
+            lines.append(f"**Owner:** {NIGHTLY_OWNER}. Each failing test is listed below with what bun printed for it; "
+                         "this run fails while any test fails, and whoever holds the sami checks rows reads this summary "
+                         "each morning.")
+            lines.append("")
+            lines.append("**Nothing runs this row on a schedule until both hold** (until then it runs only when someone "
+                         "dispatches sami-checks.yml with rows=web):")
+            lines.extend(f"- {p}" for p in NIGHTLY_PREREQUISITES(where))
+            lines.append("")
+            lines.append("Known limits:")
+            lines.extend(f"- {limit}" for limit in NIGHTLY_KNOWN_LIMITS)
+            lines.append("")
     if details:
         lines.append("### Each failing test, each UNKNOWN and each partial pass")
         lines.append("")
         lines.extend(details[:400])
         if len(details) > 400:
             lines.append(f"- ... and {len(details) - 400} more (sc-report artifact, results.json)")
+        lines.append("")
+    # Each case the runner did not run, or whose result cannot be told apart (parse_bun): its unit reads UNKNOWN, and no
+    # exception policy entry reaches it. Listed whole, apart from the failures above, with the count of each reason.
+    if unrun_cases:
+        why_count = collections.Counter(w for *_, w in unrun_cases)
+        lines.append(f"### Cases that did not run, or cannot be told apart: {len(unrun_cases)} (each unit with one reads UNKNOWN)")
+        lines.append("")
+        lines.extend(f"- {n}: {w}" for w, n in why_count.most_common())
+        lines.append("")
+        lines.append("<details><summary>Each case, by unit</summary>")
+        lines.append("")
+        lines.extend(f"- **{t}** `{u}` ({who}): `{f}`: {w}" for t, u, who, f, w in unrun_cases)
+        lines.append("")
+        lines.append("</details>")
         lines.append("")
     # The units that count their findings (the builtins-lint row): its note, then the count of the
     # fork's, upstream's own and unsorted findings by lint and by file, the most of the fork's first.
@@ -2660,18 +2977,18 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     shown = [v for v in row_verdicts.values() if v != "NOT RUN"]
     verdict = "FAIL" if "FAIL" in shown or stale or plant else "UNKNOWN" if "UNKNOWN" in shown else "PASS"
     record = {"commit": commit, "verdict": verdict, "subset": bool(not_run),
-              "rows_run": [k for k in ROW_KEYS if k in run_rows], "rows_not_run": not_run,
-              "rows": {k: row_verdicts[k] for k in ROW_KEYS if k in row_verdicts},
+              "rows_run": [k for k in ROW_KEYS + NIGHTLY_ROW_KEYS if k in run_rows], "rows_not_run": not_run,
+              "rows": {k: row_verdicts[k] for k in ROW_KEYS + NIGHTLY_ROW_KEYS if k in row_verdicts},
               "plant": plant or None, "plant_caught": caught,
               # First seen at this cut: the list of entries, or the string UNKNOWN (never an empty list)
               # when the previous cut's report could not be read, first_seen_why saying why.
               "first_seen": seen_record, "first_seen_against": prev_from, "first_seen_why": prev_why,
               "first_seen_not_compared": blind, "plant_first_seen": plant_seen}
     line = json.dumps(record, separators=(",", ":"))
-    title_of = {k: t for t, k in ROWS + RUST_JOBS}
+    title_of = {k: t for t, k in ROWS + RUST_JOBS + NIGHTLY_ROWS}
 
     def named(v):
-        return ", ".join(f"{title_of[k]} (`{k}`)" for k in ROW_KEYS if row_verdicts.get(k) == v)
+        return ", ".join(f"{title_of[k]} (`{k}`)" for k in ROW_KEYS + NIGHTLY_ROW_KEYS if row_verdicts.get(k) == v)
 
     # The verdict is reached here. A verdict file or a summary that cannot be written does not undo a
     # fault the summary found (still FAIL, 1), and a pass that nobody can read is no pass (UNKNOWN, 2).
@@ -2771,6 +3088,19 @@ def cmd_unreadable_pass(summary_md, verdict_path, why):
     except OSError as e:
         print(f"::error title=sami-checks summary::{summary_md} could not be made UNKNOWN ({e})", file=sys.stderr)
     print(said)
+
+
+def web_fixture_tree(d):
+    """A tree for the web-files self-test row: two test files whose text names WEB_VAR (one only in a comment), one
+    that does not, and a helper that names it but is no test file."""
+    root = os.path.join(d, "webfiles")
+    for rel, text in {"test/tools/web/live.test.ts": f"const SKIP = !Bun.env.{WEB_VAR};\n",
+                      "test/tools/web/z.test.ts": f"// {WEB_VAR}\n", "test/other.test.ts": "const x = 1;\n",
+                      "test/helper.ts": f"export const SKIP = !Bun.env.{WEB_VAR};\n"}.items():
+        p = os.path.join(root, "packages/coding-agent", rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(text)
+    return root
 
 
 def selftest():
@@ -2885,6 +3215,209 @@ def selftest():
     with open(blog2, "w") as f:
         f.write(" 2 pass\n 1 fail\nRan 3 tests across 1 file. [2.00s]\n")
     check("bun counts that differ from the JUnit report", parse_bun(ju, blog2, "1", 1, "ts-small", "u")["status"], "UNKNOWN")
+    # The runner establishes what ran (parse_bun, bun_evidence): rows on bun 1.4.5's report shapes (one file per
+    # `<testsuite name="test/...">`, the cases under it, `<skipped/>` for a skip, `<skipped message="TODO"/>` for a todo,
+    # each case's `line`), and its log's summary (` N pass`, ` N skip`, ` N todo`, ` N fail`, ` N errors`,
+    # `Ran N tests across M files.`). The end-to-end cases through the real bun follow these.
+    def bun_report(name, files, summary):
+        """A bun JUnit report of FILES ({file: [(path, status, line)]}) and its log with SUMMARY lines; (report, log)."""
+        def esc(x):
+            return quoteattr(x)
+        out = ["<testsuites>"]
+        for f, cases in files.items():
+            out.append(f"<testsuite name={esc(f)}>")
+            for path, st, ln in cases:
+                body = {"pass": "", "fail": '<failure message="x"/>', "skip": "<skipped/>",
+                        "todo": '<skipped message="TODO"/>'}[st]
+                suites, title = path[:-1], path[-1]
+                out += [f"<testsuite name={esc(x)}>" for x in suites]
+                lattr = f" line={esc(ln)}" if ln is not None else ""
+                out.append(f"<testcase name={esc(title)} classname={esc(' &gt; '.join(suites))} file={esc(f)}{lattr}>"
+                           f"{body}</testcase>")
+                out += ["</testsuite>"] * len(suites)
+            out.append("</testsuite>")
+        out.append("</testsuites>")
+        j, l = os.path.join(d, name + ".xml"), os.path.join(d, name + ".log")
+        open(j, "w").write("".join(out))
+        open(l, "w").write(summary)
+        return j, l
+
+    def bun_summary(npass=0, nfail=0, nskip=0, ntodo=0, nerr=0, tests=None, files=1):
+        out = f" {npass} pass\n"
+        out += f" {nskip} skip\n" if nskip else ""
+        out += f" {ntodo} todo\n" if ntodo else ""
+        out += f" {nfail} fail\n"
+        out += f" {nerr} errors\n" if nerr else ""
+        n = tests if tests is not None else npass + nfail + nskip + ntodo
+        return out + f"Ran {n} tests across {files} file{'s' if files != 1 else ''}. [1.00s]\n"
+    from xml.sax.saxutils import quoteattr
+    fa, fb = "test/a.test.ts", "test/b.test.ts"
+    listing = os.path.join(d, "unit.files")
+    open(listing, "w").write(f"{fa}\n{fb}\n")
+    kept_list = os.environ.get("SC_UNIT_FILES")
+
+    def unit(name, files, summary, code="1", listed=True, row="ts-ca"):
+        j, l = bun_report(name, files, summary)
+        if listed:
+            os.environ["SC_UNIT_FILES"] = listing
+        else:
+            os.environ.pop("SC_UNIT_FILES", None)
+        try:
+            return parse_bun(j, l, code, 1, row, "u")
+        finally:
+            if kept_list is None:
+                os.environ.pop("SC_UNIT_FILES", None)
+            else:
+                os.environ["SC_UNIT_FILES"] = kept_list
+    ok_b = [(("b", "ok"), "pass", "3")]
+    r_pass = unit("e-pass", {fa: [(("a", "x"), "pass", "3")], fb: ok_b}, bun_summary(2, files=2), "0")
+    check("runner evidence: every case ran and passed reads PASS", (r_pass["status"], r_pass["unrun"]), ("PASS", []))
+    r_skip = unit("e-skip", {fa: [(("a", "x"), "pass", "3"), (("a", "live"), "skip", "4")], fb: ok_b},
+                  bun_summary(2, nskip=1, files=2), "0")
+    check("runner evidence: a case bun skipped reads UNKNOWN naming it, whatever the source says",
+          (r_skip["status"], [c[0] for c in r_skip["unrun"]]), ("UNKNOWN", ["a > live (test/a.test.ts:4)"]))
+    r_todo = unit("e-todo", {fa: [(("a", "x"), "pass", "3"), (("a", "later"), "todo", "5")], fb: ok_b},
+                  bun_summary(2, ntodo=1, files=2), "0")
+    check("runner evidence: a todo did not run and reads UNKNOWN", (r_todo["status"], len(r_todo["unrun"])), ("UNKNOWN", 1))
+    r_dup = unit("e-dup", {fa: [(("d", "same"), "pass", "3"), (("d", "same"), "fail", "3")], fb: ok_b},
+                 bun_summary(2, 1, files=2))
+    check("runner evidence: two cases of one identity that did not all pass read UNKNOWN (which failed is not known)",
+          (r_dup["status"], "share this identity" in r_dup["unrun"][0][1] if r_dup["unrun"] else None), ("FAIL", True))
+    r_noline = unit("e-noline", {fa: [(("a", "x"), "pass", None), (("a", "x"), "fail", None)], fb: ok_b},
+                    bun_summary(2, 1, files=2))
+    check("runner evidence: two cases with no source line, one name and not all passed cannot be told apart",
+          (r_noline["status"], "share this identity" in (r_noline["unrun"] or [["", ""]])[0][1]), ("FAIL", True))
+    r_load = unit("e-load", {fa: [(("a", "x"), "pass", "3")]}, "test/b.test.ts:\n# Unhandled error between tests\n"
+                  "-------------------------------\nerror: load failed\n-------------------------------\n"
+                  + bun_summary(1, nerr=1, files=2), "1")
+    check("runner evidence: a file that did not load (bun: an error between tests) reads UNKNOWN naming it",
+          (r_load["status"], "test/b.test.ts did not load" in r_load["note"]), ("UNKNOWN", True))
+    r_load0 = unit("e-load0", {fa: [(("a", "x"), "pass", "3")]}, "test/b.test.ts:\n# Unhandled error between tests\n"
+                   + bun_summary(1, nerr=1, files=2), "0")
+    check("runner evidence: an error between tests reads UNKNOWN even when bun exits 0",
+          (r_load0["status"], "test/b.test.ts did not load" in r_load0["note"]), ("UNKNOWN", True))
+    r_short = unit("e-short", {fa: [(("a", "x"), "pass", "3")]}, bun_summary(1, files=1), "0")
+    check("runner evidence: a run that reports fewer files than it was given (one exited early or never loaded) reads "
+          "UNKNOWN", (r_short["status"], "given 2" in r_short["note"]), ("UNKNOWN", True))
+    r_stray = unit("e-stray", {fa: [(("a", "x"), "pass", "3")], "test/c.test.ts": ok_b}, bun_summary(2, files=2), "0")
+    check("runner evidence: a report holding a file the run was not given reads UNKNOWN",
+          (r_stray["status"], "not given" in r_stray["note"]), ("UNKNOWN", True))
+    r_abs = unit("e-abs", {"/home/runner/work/tree/packages/coding-agent/" + fa: [(("a", "x"), "pass", "3")], fb: ok_b},
+                 bun_summary(2, files=2), "0")
+    check("runner evidence: a file bun writes as an absolute path counts as the one given file it ends with",
+          r_abs["status"], "PASS")
+    r_count = unit("e-count", {fa: [(("a", "x"), "pass", "3")], fb: ok_b}, bun_summary(3, files=2), "0")
+    check("runner evidence: bun's counts that differ from its report read UNKNOWN", r_count["status"], "UNKNOWN")
+    r_none = unit("e-none", {}, "Ran 0 tests across 2 files. [1.00s]\n", "0")
+    check("runner evidence: zero results never read PASS", r_none["status"], "UNKNOWN")
+    r_nosum = unit("e-nosum", {fa: [(("a", "x"), "pass", "3")], fb: ok_b}, " 2 pass\n 0 fail\n", "0")
+    check("runner evidence: a run with no summary line (it did not end) reads UNKNOWN", r_nosum["status"], "UNKNOWN")
+    r_crash = unit("e-crash", {fa: [(("a", "x"), "pass", "3")], fb: ok_b}, bun_summary(2, files=2), "137")
+    check("runner evidence: a runner killed by a signal (exit 137) reads UNKNOWN", r_crash["status"], "UNKNOWN")
+    # The exception policy reads executed failures only (known_verdict): a policy-matched failure that ran reads KNOWN,
+    # the contrast that shows the gate does not reject everything; a skip beside it keeps the unit UNKNOWN; a skip is
+    # never a failure, so no entry reaches it.
+    r_known = unit("e-known", {fa: [(("a", "x"), "pass", "3"), (("a", "flaky"), "fail", "4")], fb: ok_b},
+                   bun_summary(2, 1, files=2))
+    policy = {"a::flaky"}.__contains__
+    check("exception policy: an executed failure the policy names reads KNOWN",
+          (r_known["status"], known_verdict(r_known, policy)["status"]), ("FAIL", "KNOWN"))
+    check("exception policy: an executed failure the policy does not name stays FAIL",
+          known_verdict(r_known, lambda f: False)["status"], "FAIL")
+    r_mixed = unit("e-mixed", {fa: [(("a", "flaky"), "fail", "4"), (("a", "live"), "skip", "5")], fb: ok_b},
+                   bun_summary(1, 1, 1, files=2))
+    check("exception policy: a known failure beside a case that did not run reads UNKNOWN, not KNOWN",
+          known_verdict(r_mixed, lambda f: True)["status"], "UNKNOWN")
+    check("exception policy: a skipped case is never among the failures the policy reads",
+          ("a::live" in r_skip["failures"], known_verdict(r_skip, lambda f: True)["status"]), (False, "UNKNOWN"))
+    r_dupname = unit("e-dupname", {fa: [(("a", "same"), "fail", "4"), (("a", "same"), "pass", "9")], fb: ok_b},
+                     bun_summary(2, 1, files=2))
+    check("exception policy: a failure whose name several cases share cannot read KNOWN",
+          known_verdict(r_dupname, lambda f: True)["status"], "UNKNOWN")
+    # End to end through the bun on PATH (the plan job installs the pinned one): each input four review rounds found,
+    # where the old source reader excused a test bun did not run, run by bun and read by parse_bun. With an exception
+    # policy that names every failure, none of them reads PASS or KNOWN; an executed failure the policy names reads
+    # KNOWN, the contrast that shows the gate does not reject everything.
+    bun = shutil.which("bun")
+    check("end to end: bun is on PATH for the runner-evidence cases", bool(bun), True)
+    e2e_cases = (
+        ("a test behind a call that skips it (`quietly(() => {...})`, round 7)",
+         {"test/h2.ts": 'import { describe } from "bun:test";\nexport function quietly(fn: () => void) { describe.skip(fn); }\n',
+          "test/x.test.ts": 'import { describe, it } from "bun:test";\nimport { quietly } from "./h2";\n'
+                            'describe("b", () => { it("runs", () => {}); quietly(() => { it("hidden", () => {}); }); });\n'}),
+        ("a helper's skip of a title the file registers only behind a condition (round 7)",
+         {"test/hs.ts": 'import { test } from "bun:test";\nexport function more() {\n  test.skip("same line", () => {});\n}\n',
+          "test/x.test.ts": 'import { describe, it } from "bun:test";\nimport { more } from "./hs";\ndescribe("a", () => {\n'
+                            '  it("runs", () => {});\n  if (process.env.NEVER_SET) it("same line", () => {});\n  more();\n});\n'}),
+        ("`h.describe.skip` and `.todo` through a module that re-exports bun:test (round 7)",
+         {"test/h.ts": 'export * from "bun:test";\n',
+          "test/x.test.ts": 'import { describe, it } from "bun:test";\nimport * as h from "./h";\ndescribe("a", () => {\n'
+                            '  it("runs", () => {});\n  h.describe.skip("", () => { it("x1", () => {}); });\n'
+                            '  h.describe.todo("", () => { it("x3", () => {}); });\n});\n'}),
+        ("a callback bun never receives (`true ? replaceCase : () => {...}`, round 1)",
+         {"test/x.test.ts": 'import { describe, it, test } from "bun:test";\nconst replaceCase = () => { test.skip("x", () => {}); };\n'
+                            'describe("a", true ? replaceCase : () => { it("x", () => {}); });\ndescribe("b", () => { it("runs", () => {}); });\n'}),
+        ("a describe in an expression-bodied arrow passed to describe.skip (round 1)",
+         {"test/x.test.ts": 'import { describe, it } from "bun:test";\nconst g = () => describe("in", () => { it("hidden", () => {}); });\n'
+                            'describe.skip(g);\ndescribe("b", () => { it("runs", () => {}); });\n'}),
+        ("a function in an argument bun does not call (`(\"a\", helper, {}, () => {...})`, round 2)",
+         {"test/x.test.ts": 'import { describe, it, test } from "bun:test";\nconst helper = () => { test.skip("same line", () => {}); };\n'
+                            'describe("a", helper, {}, () => { it("same line", () => {}); });\ndescribe("b", () => { it("runs", () => {}); });\n'}),
+        ("a test inside a test that skips (round 2)",
+         {"test/x.test.ts": 'import { describe, it } from "bun:test";\ndescribe("a", () => {\n'
+                            '  it.skipIf(true)("outer", () => { it("inner", () => {}); });\n  it("runs", () => {});\n});\n'}),
+        ("a preload's `import \"type\"` then `{}`, loading a shim that turns bun:test's test into test.skip (round 3)",
+         {"bunfig.toml": '[test]\npreload = ["./test/pre.ts"]\n', "test/pre.ts": 'import "type"\n{}\n',
+          "tsconfig.json": '{"compilerOptions": {"paths": {"type": ["./test/shim.ts"]}}}',
+          "test/shim.ts": 'import { mock } from "bun:test";\nimport * as real from "bun:test";\nconst t = real.test.skip;\n'
+                          'mock.module("bun:test", () => ({ ...real, test: t, it: t }));\n',
+          "test/x.test.ts": 'import { describe, it } from "bun:test";\n'
+                            'describe("a", () => { it("must run", () => { throw new Error("planted: it ran"); }); });\n'}),
+        ("the live-site guard split across lines (the redesign's report)",
+         {"test/x.test.ts": 'import { describe, it } from "bun:test";\nconst SKIP =\n  !Bun.env.WEB_FETCH_INTEGRATION;\n'
+                            'describe.skipIf(SKIP)("a", () => { it("must run", () => {}); });\ndescribe("b", () => { it("runs", () => {}); });\n'}),
+    )
+    contrast = {"test/x.test.ts": 'import { describe, expect, it } from "bun:test";\n'
+                                  'describe("a", () => { it("runs", () => {}); it("flaky", () => { expect(1).toBe(2); }); });\n'}
+
+    def e2e_unit(name, files):
+        """One bun run of test/x.test.ts in its own package (FILES), read by parse_bun as a ts-ca unit."""
+        root = os.path.join(d, "e2e", re.sub(r"\W+", "-", name)[:60])
+        for rel, text in {"package.json": '{"name": "e2e"}', **files}.items():
+            os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+            open(os.path.join(root, rel), "w").write(text)
+        junit, log, listed = (os.path.join(root, n) for n in ("r.xml", "r.log", "unit.files"))
+        open(listed, "w").write("test/x.test.ts\n")
+        env = {k: v for k, v in os.environ.items() if k != WEB_VAR}
+        env["BUN_RUNTIME_TRANSPILER_CACHE_PATH"] = "0"
+        with open(log, "w") as fh:
+            rc = subprocess.run([bun, "test", "--reporter=junit", f"--reporter-outfile={junit}", "./test/x.test.ts"],
+                                cwd=root, env=env, stdout=fh, stderr=subprocess.STDOUT, timeout=300).returncode
+        kept = os.environ.get("SC_UNIT_FILES")
+        os.environ["SC_UNIT_FILES"] = listed
+        try:
+            return parse_bun(junit, log, str(rc), 1, "ts-ca", name)
+        finally:
+            if kept is None:
+                os.environ.pop("SC_UNIT_FILES", None)
+            else:
+                os.environ["SC_UNIT_FILES"] = kept
+    if bun:
+        for name, files in e2e_cases:
+            r = e2e_unit(name, files)
+            check(f"end to end: {name}: with a policy that names every failure, the unit reads neither PASS nor KNOWN, "
+                  "and names the case bun did not run",
+                  (known_verdict(r, lambda f: True)["status"] in ("PASS", "KNOWN"), bool(r.get("unrun"))), (False, True))
+        r = e2e_unit("an executed failure the policy names", contrast)
+        check("end to end: an executed failure the policy names reads KNOWN (the contrast); one it does not name, FAIL",
+              (r["status"], r["failures"], known_verdict(r, {"a::flaky"}.__contains__)["status"],
+               known_verdict(r, lambda f: False)["status"]), ("FAIL", ["a::flaky"], "KNOWN", "FAIL"))
+    check("web-files: the test files whose text names the variable, sorted, and no other",
+          web_files(bun_tree := web_fixture_tree(d)), ["test/tools/web/live.test.ts", "test/tools/web/z.test.ts"])
+    check("nightly failure text: bun's note after the (fail) line (a timeout) is kept, the next test's output is not",
+          bun_failure_texts("(pass) a\n(fail) site > slow [60001.00ms]\n  ^ this test timed out after 60000ms.\n"
+                            "next test output\n(pass) b\n", ["site::slow"]),
+          {"site::slow": "^ this test timed out after 60000ms."})
     check("check:ts timed out", parse_plain("124", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts could not run", parse_plain("127", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts failed", parse_plain("2", 1, "checkts", "check:ts", blog)["status"], "FAIL")
@@ -4794,7 +5327,12 @@ def selftest():
     # summary runs only when the plan names it in `jobs`, and some row's work reaches it.
     wf = workflow_jobs()
     gated = [j for j in wf if j not in ALWAYS_JOBS]
-    check("plan: each row has its work", sorted(row_work()), sorted(ROW_KEYS))
+    check("plan: each row has its work", sorted(row_work()), sorted(ROW_KEYS + NIGHTLY_ROW_KEYS))
+    check("plan: rows=all runs no nightly row", [k for k in parse_rows("all") if k in NIGHTLY_ROW_KEYS], [])
+    planned_web, rows_web, _ = plan_rows(["web"], wf)
+    check("plan: rows=web plans the ts-ca job's web entry alone and runs that row alone",
+          (sorted(planned_web), rows_web), ([("ts-ca", "ts-web")], ["web"]))
+    check("plan: rows=all runs no web entry", [p for p in plan_rows(parse_rows("all"), wf)[0] if p[1] == "ts-web"], [])
     check("plan: each job's if: holds its gate", [j for j in gated if gate(j) not in wf[j]["if"]], [])
     check("plan: each job needs the plan", [j for j in gated if "plan" not in wf[j]["needs"]], [])
     check("plan: the summary needs each job", [j for j in gated if j not in wf["summary"]["needs"]], [])
@@ -5493,6 +6031,33 @@ def selftest():
           "unit with no result there and the Rust row that passed there",
           (seen3(rec), rec.get("first_seen_why"), rec.get("first_seen_against")),
           (want3, None, from3))
+    # A run of the nightly row alone, against a previous cut that never ran it: the row reads FAIL with
+    # its failure and what bun printed, no entry of first_seen names it, and the summary completes.
+    web3 = ("web", WEB_UNIT, "runner")
+    kept_web = open(at3[web3]).read()
+    json.dump(dict(unit3(web3, ["site::parses"]), failure_text={"site::parses": "error: expected 1"}), open(at3[web3], "w"))
+    out_w, rec_w = summary3(previous3(prev_units3, about={"from": from3, "why": None}), rows_env="web")
+    open(at3[web3], "w").write(kept_web)
+    check("nightly: a run of the web row reads it FAIL with its failure text, its owner and its known limits, compares "
+          "it with no cut, and labels its failure neither NEW nor KNOWN (GPT's round-4 report)",
+          ((rec_w.get("rows") or {}).get("web"), [e for e in (rec_w.get("first_seen") or []) if e.get("row") == "web"],
+           "FAILED `site::parses`: failed (a nightly row, compared with nothing)" in out_w, "FAILED `site::parses`: **NEW**" in out_w,
+           "error: expected 1" in out_w, f"**Owner:** {NIGHTLY_OWNER}" in out_w,
+           all(f"- {limit}" in out_w for limit in NIGHTLY_KNOWN_LIMITS)),
+          ("FAIL", [], True, False, True, True, True))
+    # A gate run whose shard did not run a case (a live-site skip, say): the unit reads UNKNOWN whatever the policy
+    # says, and the summary lists the case with its reason, apart from the failures.
+    ca3 = next(k for k in at3 if k[0] == "ts-ca" and k[1].startswith("shard "))
+    kept_ca = open(at3[ca3]).read()
+    unrun_case = ["site > fetches (test/tools/web/site.test.ts:6)", "bun skipped it (a skip, skipIf, if or a skipping describe around it)"]
+    json.dump(dict(json.loads(kept_ca), status="UNKNOWN", unrun=[unrun_case]), open(at3[ca3], "w"))
+    out_x, _ = summary3(previous3(prev_units3, about={"from": from3, "why": None}))
+    open(at3[ca3], "w").write(kept_ca)
+    check("did not run: the summary lists each case a unit did not run, with its reason and their count, and the unit "
+          "reads UNKNOWN",
+          ("### Cases that did not run, or cannot be told apart: 1 (each unit with one reads UNKNOWN)" in out_x,
+           f"`{unrun_case[0]}`: {unrun_case[1]}" in out_x, f"- 1: {unrun_case[1]}" in out_x),
+          (True, True, True))
     head = out.find(f"### First seen at this cut: 7, against {from3}")
     check("first seen: the summary lists them first, before the table and the standing failures",
           (head > 0, head < out.find("| Row | Verdict |"), head < out.find("### Each failing test"),
@@ -7189,6 +7754,12 @@ def main(argv):
         cmd_shard(*a)
     elif c == "ts-small":
         cmd_ts_small()
+    elif c == "web-files":
+        for f in web_files(*a):
+            print(f)
+    elif c == "ca-files":
+        for f in ca_files(*a):
+            print(f)
     elif c == "libtest":
         print(json.dumps(parse_libtest(*a)))
     elif c == "nextest":
