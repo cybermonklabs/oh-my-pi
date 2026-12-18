@@ -5421,22 +5421,25 @@ fn a_cleanup_that_cannot_read_a_process_its_signal_missed_fails() {
 /// The cleanup, asking `os`, of the session of a `/bin/cat` leading it and
 /// reading a held FIFO, with a 300 ms deadline: its failure, which a test
 /// requires, and the `cat`'s identity. The `cat` must still run after it,
-/// and a cleanup asking the system must then end it with `SIGKILL`; where
-/// that cleanup fails, the test kills its own `cat` (an unreaped child)
-/// before it reports, so the failure cannot hang it
+/// and a cleanup asking the system must then end it with `SIGKILL`
 /// ([`cleanup_of_a_cat_then`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cleanup_of_a_cat(os: &mut dyn pty_support::Os) -> (String, pty_support::Id) {
-	cleanup_of_a_cat_then(os, &mut pty_support::Kernel)
+	let (failure, leader, ended) = cleanup_of_a_cat_then(os, &mut pty_support::Kernel);
+	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
+	(failure, leader)
 }
 
 /// [`cleanup_of_a_cat`], its second cleanup asking `then` (a test makes
-/// that one fail).
+/// that one fail), whose end it returns. Where that cleanup fails, the
+/// helper kills its own `cat` (an unreaped child) before it waits for it,
+/// so the failure cannot hang the test; the `cat` then must have died of
+/// that `SIGKILL` all the same.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cleanup_of_a_cat_then(
 	os: &mut dyn pty_support::Os,
 	then: &mut dyn pty_support::Os,
-) -> (String, pty_support::Id) {
+) -> (String, pty_support::Id, Result<(), String>) {
 	let dir = tempfile::tempdir().expect("a directory for the FIFO");
 	let hold = dir.path().join("hold");
 	let held = held_fifo(&hold);
@@ -5452,9 +5455,8 @@ fn cleanup_of_a_cat_then(
 	drop(held);
 	let failure = first.expect_err("the cleanup ended clean");
 	assert!(lived, "process {} ended though no signal reached it: {failure}", leader.0);
-	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
 	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
-	(failure, leader)
+	(failure, leader, ended)
 }
 
 /// A cat test whose second cleanup fails reports that failure and ends: it
@@ -5464,7 +5466,6 @@ fn cleanup_of_a_cat_then(
 /// test gives).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-#[should_panic(expected = "the cleanup asking the system failed")]
 fn a_cat_test_whose_second_cleanup_fails_ends() {
 	struct Blind;
 	impl pty_support::Os for Blind {
@@ -5472,7 +5473,13 @@ fn a_cat_test_whose_second_cleanup_fails_ends() {
 			Err(std::io::Error::from_raw_os_error(libc::EMFILE))
 		}
 	}
-	cleanup_of_a_cat_then(&mut Blind, &mut Blind);
+	let error = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+	let (_, _, ended) = cleanup_of_a_cat_then(&mut Blind, &mut Blind);
+	let failure = ended.expect_err("a second cleanup that could not list ended clean");
+	assert!(
+		failure.contains(&error),
+		"the second cleanup's failure names not its list's error: {failure}"
+	);
 }
 
 /// A pin that fails (here `ENOSYS`, as `pidfd_open` on a kernel before
