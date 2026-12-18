@@ -210,12 +210,13 @@ impl NativeHost {
 	/// `ctl` controls: each one caught stops the running vproc at its next
 	/// op, which has the engine ask for it ([`WakeOnSignal`],
 	/// [`crate::bash::Host::forward_signals`]); one caught before an
-	/// external's exit is handed over as soon as the engine observes that
-	/// exit, before the command after it runs. bash handles a signal as it
-	/// comes while it runs shell code, and one that came while it waited for
-	/// a foreground child before its next command (`/bin/kill -USR1 $$; echo
-	/// after` printed `after` without the trap's output, as did a trap whose
-	/// signal came while a loop of builtins ran the script to its end).
+	/// external's exit is handed over as the engine polls that exit, and the
+	/// exit waits for its next poll, so the engine takes the signal while it
+	/// still waits for the external. bash handles a signal as it comes while
+	/// it runs shell code, and one that came while it waited for a foreground
+	/// child before its next command (`/bin/kill -USR1 $$; echo after`
+	/// printed `after` without the trap's output, as did a trap whose signal
+	/// came while a loop of builtins ran the script to its end).
 	/// Called by `main` and the fault injector right after `Shell::create` /
 	/// `Shell::restore`; externals spawned for an earlier shell keep its
 	/// handle.
@@ -295,7 +296,9 @@ impl crate::bash::Host for NativeHost {
 			.map(|(ctl, root, _)| (ctl.clone(), *root));
 		let bridged = move |child: Box<dyn ExtProc>| -> Box<dyn ExtProc> {
 			match bridge {
-				Some((ctl, root)) => Box::new(SignalsOnExit { child, ctl, root }),
+				Some((ctl, root)) => {
+					Box::new(SignalsOnExit { child, ctl, root, dispatch: Signals::dispatch, held: None })
+				},
 				None => child,
 			}
 		};
@@ -572,16 +575,43 @@ impl crate::bash::Host for NativeHost {
 }
 
 /// An external spawned by a [`NativeHost`] bound to a shell
-/// ([`NativeHost::bind_signals`]): when its exit is observed, the OS signals
-/// caught until then reach the shell's control first, so the engine (which
-/// checks the control word before every op) handles them before the next
-/// command. A signal the child sent to the shell before exiting is pending
-/// in this process by then: the handler runs before the call that observed
-/// the exit returns.
+/// ([`NativeHost::bind_signals`]): the OS signals caught until its exit (or
+/// stop) is observed reach the shell's control first. A signal the child
+/// sent to the shell before exiting is pending in this process by then: the
+/// handler has run before the call that observed the exit returned. When
+/// the poll that observed the exit hands any over, it reports nothing and
+/// wakes the engine; the exit comes at the next poll. The engine checks its
+/// control word before each op, so it takes those signals while it still
+/// waits for the external, as bash's handler has run before `waitpid`
+/// returns: an `INT` the child sent before it died of one runs the shell's
+/// trap as the foreground job ends, with the job list frozen. Reported
+/// with the exit in one poll, the engine took the exit first and the signal
+/// after the command, as if it had come then. The engine can get there
+/// with the signal caught after its last check: it polls the external
+/// again when anything wakes it, not only after a park the signal ended.
 struct SignalsOnExit {
-	child: Box<dyn ExtProc>,
-	ctl:   ControlHandle,
-	root:  Vpid,
+	child:    Box<dyn ExtProc>,
+	ctl:      ControlHandle,
+	root:     Vpid,
+	/// Hands the signals caught so far to `ctl`, saying whether there were
+	/// any: [`Signals::dispatch`], whose set of caught signals is the
+	/// process's.
+	dispatch: fn(&ControlHandle, Vpid) -> bool,
+	/// The exit or stop observed in a poll that handed signals over,
+	/// reported at the next poll.
+	held:     Option<ProcEvent>,
+}
+
+impl SignalsOnExit {
+	/// Hand the signals caught so far to the shell's control: `true` when
+	/// there were any, and then the engine is woken to take them.
+	fn hand_over(&self, cx: &Context<'_>) -> bool {
+		let any = (self.dispatch)(&self.ctl, self.root);
+		if any {
+			cx.waker().wake_by_ref();
+		}
+		any
+	}
 }
 
 impl ExtProc for SignalsOnExit {
@@ -590,16 +620,29 @@ impl ExtProc for SignalsOnExit {
 	}
 
 	fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
-		let status = std::task::ready!(self.child.poll_wait(cx));
-		Signals::dispatch(&self.ctl, self.root);
+		let status = match self.held.take() {
+			Some(ProcEvent::Exited(status)) => return Poll::Ready(status),
+			// A stop `poll_event` held: `poll_wait` reports exits only.
+			_ => std::task::ready!(self.child.poll_wait(cx)),
+		};
+		if self.hand_over(cx) {
+			self.held = Some(ProcEvent::Exited(status));
+			return Poll::Pending;
+		}
 		Poll::Ready(status)
 	}
 
 	/// A stop hands the terminal back to the shell as an exit does: the
 	/// signals caught until then go first.
 	fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
+		if let Some(event) = self.held.take() {
+			return Poll::Ready(event);
+		}
 		let event = std::task::ready!(self.child.poll_event(cx));
-		Signals::dispatch(&self.ctl, self.root);
+		if self.hand_over(cx) {
+			self.held = Some(event);
+			return Poll::Pending;
+		}
 		Poll::Ready(event)
 	}
 
@@ -808,4 +851,110 @@ fn read_login_shell() -> Option<BString> {
 	}
 	#[cfg(not(unix))]
 	from_env()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use std::{
+		sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		},
+		task::{Wake, Waker},
+	};
+
+	use super::*;
+	use crate::{
+		bash::{Cx, Engine, EngineConfig, MemStore, Shell, SigTarget, Signal},
+		testkit::{FakeHost, fault::skeleton_init},
+	};
+
+	/// A child that has exited, with status 0, by its first poll.
+	struct Exited;
+
+	impl ExtProc for Exited {
+		fn pid(&self) -> u32 {
+			1
+		}
+
+		fn poll_wait(&mut self, _: &mut Context<'_>) -> Poll<ExitStatus> {
+			Poll::Ready(ExitStatus::Exited(0))
+		}
+
+		fn signal(&mut self, _: Signal) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn stop(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+
+		fn cont(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	/// A waker that counts its wakes.
+	struct Wakes(AtomicUsize);
+
+	impl Wake for Wakes {
+		fn wake(self: Arc<Self>) {
+			self.0.fetch_add(1, Ordering::SeqCst);
+		}
+	}
+
+	/// A dispatch that had caught nothing.
+	const fn caught_nothing(_: &ControlHandle, _: Vpid) -> bool {
+		false
+	}
+
+	/// A dispatch that had caught an `URG`, sent from outside to `root`.
+	fn caught_urg(ctl: &ControlHandle, root: Vpid) -> bool {
+		ctl.signal(SigTarget::Outside(root), Signal::Urg);
+		true
+	}
+
+	/// A signal the shell caught before the poll that observed its child's
+	/// exit reaches the shell's control first: that poll hands it over, wakes
+	/// the engine and reports nothing; the exit comes at the next poll. So
+	/// the engine takes the signal at its safepoint while it still waits for
+	/// the child, as bash's handler has run before `waitpid` returns (an
+	/// `INT` the child sent before it died of one runs the trap with the job
+	/// list frozen). With nothing caught the exit comes at once. The test
+	/// hands the signals over with a dispatch of its own: the process's set
+	/// of caught signals is every test's, and a test that drops a `Signals`
+	/// clears it.
+	#[test]
+	fn an_exit_observed_with_a_caught_signal_comes_after_the_signal() {
+		let mut host = FakeHost::new();
+		let mut store = MemStore::new();
+		let engine = Engine::new(EngineConfig::default());
+		let shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, skeleton_init(&[]))
+				.unwrap();
+		let ctl = shell.control();
+		let root = Vpid(1);
+		let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+		let waker = Waker::from(Arc::clone(&wakes));
+		let mut cx = Context::from_waker(&waker);
+		let child = |dispatch: fn(&ControlHandle, Vpid) -> bool| SignalsOnExit {
+			child: Box::new(Exited),
+			ctl: ctl.clone(),
+			root,
+			dispatch,
+			held: None,
+		};
+
+		let mut quiet = child(caught_nothing);
+		assert_eq!(quiet.poll_event(&mut cx), Poll::Ready(ProcEvent::Exited(ExitStatus::Exited(0))));
+		assert_eq!(wakes.0.load(Ordering::SeqCst), 0, "nothing wakes the engine");
+		assert!(ctl.0.take_signals().0.is_empty(), "nothing was caught");
+
+		let mut after = child(caught_urg);
+		assert_eq!(after.poll_event(&mut cx), Poll::Pending, "the exit waits for the signal");
+		assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "the engine is woken to take it");
+		assert_eq!(ctl.0.take_signals().0, [(SigTarget::Outside(root), Signal::Urg)]);
+		assert_eq!(after.poll_event(&mut cx), Poll::Ready(ProcEvent::Exited(ExitStatus::Exited(0))));
+		assert!(ctl.0.take_signals().0.is_empty(), "the held exit hands nothing over again");
+	}
 }

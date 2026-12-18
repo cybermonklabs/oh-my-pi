@@ -285,6 +285,71 @@ mod unix {
 			assert_eq!(deliver(libc::SI_USER), (true, false));
 		}
 
+		/// `dispatch` says whether it delivered any signal, which decides
+		/// whether a child's exit waits for the next poll (`process::host`'s
+		/// `SignalsOnExit`): false with nothing caught, true and the signal
+		/// handed over with one. The set of caught signals is the process's,
+		/// and any test that drops a `Signals` clears it, so the body runs in
+		/// a child, this test binary again with `CHILD` set.
+		#[test]
+		fn dispatch_says_whether_it_delivered_a_signal() {
+			const CHILD: &str = "PI_SHELL_SIGNALS_DISPATCH_CHILD";
+			const NAME: &str =
+				"process::signals::unix::tests::dispatch_says_whether_it_delivered_a_signal";
+			if std::env::var_os(CHILD).is_some() {
+				use crate::{
+					bash::{Cx, Engine, EngineConfig, MemStore, Shell},
+					testkit::{FakeHost, fault::skeleton_init},
+				};
+				let (mut host, mut store) = (FakeHost::new(), MemStore::new());
+				let engine = Engine::new(EngineConfig::default());
+				let cx = &mut Cx { host: &mut host, store: &mut store };
+				let shell = Shell::create(&engine, cx, skeleton_init(&[])).unwrap();
+				let (ctl, root) = (shell.control(), Vpid(1));
+				PENDING.store(0, Ordering::Release);
+				assert!(!Signals::dispatch(&ctl, root), "nothing was caught");
+				assert!(ctl.0.take_signals().0.is_empty(), "nothing was caught");
+				PENDING.fetch_or(bit(libc::SIGUSR2), Ordering::AcqRel);
+				assert!(Signals::dispatch(&ctl, root), "a USR2 was caught");
+				assert_eq!(ctl.0.take_signals().0, [(SigTarget::Outside(root), Signal::Usr2)]);
+				assert!(!Signals::dispatch(&ctl, root), "the USR2 was delivered twice");
+				return;
+			}
+			let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", NAME])
+				.env(CHILD, "1")
+				.stdout(std::process::Stdio::piped())
+				.stderr(std::process::Stdio::piped())
+				.spawn()
+				.unwrap();
+			// The child runs 30 s at most; once killed, it is waited for 5 s at
+			// most, and the test fails either way without a wait of no bound.
+			let ran_out = |within: std::time::Duration, child: &mut std::process::Child| {
+				let deadline = std::time::Instant::now() + within;
+				loop {
+					if child.try_wait().unwrap().is_some() {
+						return false;
+					}
+					if std::time::Instant::now() > deadline {
+						return true;
+					}
+					std::thread::sleep(std::time::Duration::from_millis(10));
+				}
+			};
+			if ran_out(std::time::Duration::from_secs(30), &mut child) {
+				let killed = child.kill();
+				let reaped = !ran_out(std::time::Duration::from_secs(5), &mut child);
+				panic!(
+					"the child still ran 30 s after it started (kill: {killed:?}; ended within 5 s of \
+					 it: {reaped})"
+				);
+			}
+			let output = child.wait_with_output().unwrap();
+			let said = String::from_utf8_lossy(&output.stdout);
+			assert!(output.status.success(), "the child failed: {said}");
+			assert!(said.contains("1 passed"), "the child ran no test: {said}");
+		}
+
 		/// Which deliveries end the process at once ([`ends_the_process`]):
 		/// a fault an instruction raised before it completed (a fault's small
 		/// positive code on `SEGV`, `BUS`, `ILL`, `FPE`, or `SI_KERNEL`: x86-64's
@@ -474,16 +539,17 @@ mod unix {
 		/// Deliver the OS signals caught since the last call to the root
 		/// vproc: one the kernel sent the whole process group as
 		/// [`SigTarget::Group`] ([`batch`]), any other as
-		/// [`SigTarget::Outside`].
-		pub fn dispatch(ctl: &ControlHandle, root: Vpid) {
+		/// [`SigTarget::Outside`]. Whether it delivered any.
+		pub fn dispatch(ctl: &ControlHandle, root: Vpid) -> bool {
 			let pending = PENDING.swap(0, Ordering::AcqRel);
 			if pending == 0 {
-				return;
+				return false;
 			}
 			// Those of this batch; a later delivery's mark stays for the next.
 			let kernel = FROM_KERNEL.fetch_and(!pending, Ordering::AcqRel) & pending;
 			// SAFETY: getsid and getpid take no pointer and cannot fail here.
 			let leads_session = unsafe { libc::getsid(0) == libc::getpid() };
+			let mut any = false;
 			for (number, group) in batch(pending, kernel, leads_session) {
 				if let Some(signal) = Signal::from_number(number, Platform::current()) {
 					let target = if group {
@@ -492,8 +558,10 @@ mod unix {
 						SigTarget::Outside(root)
 					};
 					ctl.signal(target, signal);
+					any = true;
 				}
 			}
+			any
 		}
 	}
 
@@ -840,16 +908,19 @@ mod windows {
 		pub fn forget_ignored(&mut self, _sig: Signal) {}
 
 		/// Deliver the console events caught since the last call to the
-		/// root vproc.
-		pub fn dispatch(ctl: &ControlHandle, root: Vpid) {
+		/// root vproc. Whether it delivered any.
+		pub fn dispatch(ctl: &ControlHandle, root: Vpid) -> bool {
 			let mut pending = PENDING.swap(0, Ordering::AcqRel);
+			let mut any = false;
 			while pending != 0 {
 				let number = pending.trailing_zeros() as u8 + 1;
 				pending &= pending - 1;
 				if let Some(signal) = Signal::from_number(number, Platform::Windows) {
 					ctl.signal(SigTarget::Vpid(root), signal);
+					any = true;
 				}
 			}
+			any
 		}
 	}
 
