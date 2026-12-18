@@ -1482,6 +1482,72 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					});
 				});
 
+				// A failure of the entry serving the selector moves on to the selector's next usable entry, as when
+				// startup served the chain: the chain belongs to the selector, not only to the entry serving it.
+				describe("a failing first entry", () => {
+					const secondModel = claude[2];
+					if (!secondModel) throw new Error("Expected a third bundled anthropic chat model");
+					const secondEntry = `anthropic/${secondModel.id}`;
+					/** Runs `command`, then one prompt whose requests to `chainEntry` fail with `error`; reports the models asked. */
+					const failoverAfter = (command: string, error: string) =>
+						withSession(
+							[chainEntry, secondEntry],
+							{ "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 },
+							async ({ session, settings }) => {
+								await executeAcpBuiltinSlashCommand(command, {
+									session,
+									sessionManager: session.sessionManager,
+									settings,
+									cwd: tempDir,
+									output: () => {},
+									refreshCommands: () => {},
+									reloadPlugins: async () => {},
+								});
+								if (!schedulerClockMocked) {
+									mockSchedulerWaitWithClock();
+									schedulerClockMocked = true;
+								}
+								const requests: string[] = [];
+								const mock = createMockModel();
+								session.agent.streamFn = (model, context, streamOptions) => {
+									const selector = `${model.provider}/${model.id}`;
+									requests.push(selector);
+									mock.push(selector === chainEntry ? { throw: error } : { content: ["ok"] });
+									return mock.stream(model, context, streamOptions);
+								};
+								try {
+									await session.prompt("Work");
+									await session.waitForIdle();
+								} catch {}
+								return { requests, answered: session.messages.at(-1)?.role === "assistant" };
+							},
+						);
+
+					for (const verb of ["/model", "/switch"]) {
+						for (const [kind, error] of [
+							["a usage limit", "429 usage_limit_reached"],
+							["a 503", "overloaded_error: provider returned error 503"],
+						]) {
+							test(`\`${verb}\`: ${kind} on the served entry moves on to the selector's next entry`, async () => {
+								const { requests } = await failoverAfter(`${verb} ${flat.id}`, error);
+								expect(requests[0]).toBe(chainEntry);
+								expect(requests).toContain(secondEntry);
+								expect(requests.at(-1)).toBe(secondEntry);
+							});
+						}
+					}
+
+					test("a model named outright keeps its own chain only", async () => {
+						// The control: `/model <entry>` is no selector's fallback, so the selector's chain does not follow it.
+						const { requests } = await failoverAfter(
+							`/model ${chainEntry}`,
+							"overloaded_error: provider returned error 503",
+						);
+						expect(requests[0]).toBe(chainEntry);
+						expect(requests).not.toContain(secondEntry);
+					});
+				});
+
 				test("a prewalk target arms the chain's entry", async () => {
 					const { prewalk, output } = await runTyped(`/prewalk ${flat.id}`, [chainEntry]);
 					expect(prewalk).toBe(chainEntry);

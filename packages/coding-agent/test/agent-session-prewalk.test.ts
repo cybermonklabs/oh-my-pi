@@ -251,6 +251,36 @@ describe("AgentSession prewalk", () => {
 		});
 	});
 
+	it("a prewalk target serving a selector's chain moves on to the selector's next entry when it fails", async () => {
+		// `/prewalk <selector>` armed the selector's chain entry (`fallbackOf`); after the handoff, a 503 on that entry
+		// moves on to the selector's next entry, as when startup served the chain.
+		mockSchedulerWaitWithClock();
+		const selector = "openai/gpt-planted-refused-9";
+		const next = modelOrThrow("claude-opus-4-6");
+		const created = createLifecycleSession(
+			[
+				toolCall("todo", "todo"),
+				toolCall("write", "write"),
+				{ throw: "overloaded_error: provider returned error 503" },
+				{ content: ["done"] },
+			],
+			{ armed: false },
+		);
+		cfgRetryBaseDelayMs.override(created.settings, 1);
+		cfgRetryFallbackChains.override(created.settings, {
+			[selector]: [`${created.target.provider}/${created.target.id}`, `${next.provider}/${next.id}`],
+		});
+		const fallbackOf = {
+			selector,
+			chainKey: selector,
+			notice: `Model "${selector}" not started; served by its retry.fallbackChains entry`,
+		};
+		expect(created.session.armPrewalk(created.target, Effort.Low, fallbackOf)).toBe(true);
+		await created.session.prompt("task");
+		await created.session.waitForIdle();
+		expect(created.requested).toEqual([created.primary.id, created.primary.id, created.target.id, next.id]);
+	});
+
 	it("resumes on the handoff target while retry-role lookup keeps the assigned role", async () => {
 		const created = createLifecycleSession([
 			toolCall("todo", "todo"),

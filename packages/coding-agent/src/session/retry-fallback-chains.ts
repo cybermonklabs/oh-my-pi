@@ -418,16 +418,7 @@ export function resolveUnservedSelectorChain(args: {
 }): UnservedSelectorChain | undefined {
 	const { selector, role, keyless, settings, modelRegistry, preferences } = args;
 	if (!cfgRetryModelFallback.get(settings)) return undefined;
-	// Startup matches among the enabled providers' models (`sdk.ts`, `enabledProviderModels`): those with credentials
-	// first, then every one.
-	const disabled = disabledProviderIds(settings);
-	const catalog = enabledProviderModels(modelRegistry.getAll(), disabled);
-	const keyed = enabledProviderModels(modelRegistry.getAvailable(), disabled);
-	const parse = (pattern: string) => {
-		const found = parseModelPattern(pattern, keyed, preferences);
-		return found.model ? found : parseModelPattern(pattern, catalog, preferences);
-	};
-	const credentials = registrySwapCredentials(modelRegistry);
+	const { catalog, parse, credentials, usable } = unservedEntryFilter(settings, modelRegistry, preferences);
 	let context: RetryFallbackResolutionContext;
 	let primary: string;
 	let primaryModel: Model | undefined;
@@ -462,20 +453,81 @@ export function resolveUnservedSelectorChain(args: {
 	for (const candidate of findRetryFallbackCandidates(context, chainKey, primary, primaryModel, {
 		allowMissingPrimary: true,
 	})) {
-		const resolved = parse(candidate.raw);
-		if (
-			!resolved.model ||
-			swapsToUncredentialedProvider(candidate.raw, resolved.model, credentials) ||
-			!modelRegistry.hasConfiguredAuth(resolved.model)
-		) {
-			continue;
-		}
+		const resolved = usable(candidate.raw);
+		if (!resolved) continue;
 		entries.push({
 			model: resolved.model,
 			thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : level,
 		});
 	}
 	return { chainKey, refused, entries };
+}
+
+/**
+ * The entries of a selector's chain after the one serving it (`served`), that can serve, in order: while a session
+ * serves a selector's fallback (`ModelChangeEntry.fallbackOf`), a failure of that entry moves on to these, as it
+ * does when startup served the chain. `fallbackOf.chainKey` names the chain: a role's, read as a typed role alias
+ * reads it ({@link roleChainContext}), else the selector's own ({@link absentModelChainContext}). The filter is
+ * {@link resolveUnservedSelectorChain}'s; each entry keeps the spelling and the thinking level the chain gives it.
+ */
+export function selectorChainContinuation(args: {
+	fallbackOf: ModelFallbackOf;
+	served: Model;
+	settings: Settings;
+	modelRegistry: UnservedChainRegistry;
+	preferences?: ModelMatchPreferences;
+}): Array<{ model: Model; candidate: RetryFallbackSelector }> {
+	const { fallbackOf, served, settings, modelRegistry, preferences } = args;
+	if (!cfgRetryModelFallback.get(settings)) return [];
+	const { usable } = unservedEntryFilter(settings, modelRegistry, preferences);
+	const context =
+		settings.getModelRole(fallbackOf.chainKey) !== undefined
+			? roleChainContext(settings, modelRegistry, fallbackOf.chainKey)
+			: absentModelChainContext(settings, modelRegistry);
+	const continuation: Array<{ model: Model; candidate: RetryFallbackSelector }> = [];
+	for (const candidate of findRetryFallbackCandidates(
+		context,
+		fallbackOf.chainKey,
+		formatModelString(served),
+		served,
+		{
+			allowMissingPrimary: true,
+		},
+	)) {
+		const resolved = usable(candidate.raw);
+		if (resolved) continuation.push({ model: resolved.model, candidate });
+	}
+	return continuation;
+}
+
+/**
+ * How startup and a typed selector judge a chain entry ({@link resolveUnservedSelectorChain}): matched among the
+ * enabled providers' models with credentials first, then among every enabled model (`sdk.ts`,
+ * `enabledProviderModels`); usable when it names a model with credentials that is no other provider's copy without
+ * credentials.
+ */
+function unservedEntryFilter(
+	settings: Settings,
+	modelRegistry: UnservedChainRegistry,
+	preferences: ModelMatchPreferences | undefined,
+) {
+	const disabled = disabledProviderIds(settings);
+	const catalog = enabledProviderModels(modelRegistry.getAll(), disabled);
+	const keyed = enabledProviderModels(modelRegistry.getAvailable(), disabled);
+	const parse = (pattern: string) => {
+		const found = parseModelPattern(pattern, keyed, preferences);
+		return found.model ? found : parseModelPattern(pattern, catalog, preferences);
+	};
+	const credentials = registrySwapCredentials(modelRegistry);
+	const usable = (raw: string) => {
+		const resolved = parse(raw);
+		return resolved.model &&
+			!swapsToUncredentialedProvider(raw, resolved.model, credentials) &&
+			modelRegistry.hasConfiguredAuth(resolved.model)
+			? { ...resolved, model: resolved.model }
+			: undefined;
+	};
+	return { catalog, parse, credentials, usable };
 }
 
 /** Resolves configured fallback chains, applying the default chain to named roles. */

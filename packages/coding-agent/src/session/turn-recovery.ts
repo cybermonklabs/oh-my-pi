@@ -108,6 +108,7 @@ import {
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
 	type ServingModel,
+	selectorChainContinuation,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import { describeUsageFallback } from "./retry-fallback-reason";
@@ -3017,8 +3018,26 @@ export class TurnRecovery {
 		// The session's own role (a list's or a spawn's, recorded with the requested model) leads the requested
 		// model's chains: its own chain key, possibly empty, does not hide the candidates the list gave it.
 		const sessionRole = this.#sessionListRole();
+		// While the requested model serves a selector's fallback, the rest of that selector's chain follows it, as when
+		// startup served the chain: a failure of the served entry moves on to the selector's next usable entry, not
+		// only to the served model's own chain. A session held to its own chain walks that chain alone.
+		const selectorFallback =
+			this.#exclusiveRetryFallbackRole === undefined ? this.requestedSelectorFallback(requested) : undefined;
 		for (let index = 0; index < walked.length; index++) {
 			const { selector, model: from } = walked[index];
+			if (index === 0 && selectorFallback) {
+				for (const { model, candidate } of selectorChainContinuation({
+					fallbackOf: selectorFallback.fallbackOf,
+					served: requested,
+					settings: this.#host.settings,
+					modelRegistry: registry,
+				})) {
+					const autoThinking = candidate.thinkingLevel === AUTO_THINKING;
+					const thinkingLevel = candidate.thinkingLevel === AUTO_THINKING ? undefined : candidate.thinkingLevel;
+					if (add({ model, spelling: candidate.raw, thinkingLevel, autoThinking }))
+						walked.push({ selector: candidate.raw, model });
+				}
+			}
 			const roles =
 				index === 0 && sessionRole
 					? this.retryFallbackChainKeys(selector, from, { pinnedRole: sessionRole })
