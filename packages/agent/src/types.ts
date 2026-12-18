@@ -1413,10 +1413,21 @@ export type AgentToolExecFn<TParameters extends TSchema = TSchema, TDetails = an
 export interface AgentToolArgStream {
 	/** Raw wire fragment of the arguments (JSON text, or verbatim payload for custom-format tools). */
 	push(delta: string): void;
-	/** Arguments are complete; `args` is the final parsed object the loop will pass to `execute`. */
+	/**
+	 * Arguments are complete; `args` is the object the provider sent. `execute` can get other arguments: a
+	 * `beforeToolCall` hook or an argument transform can revise them, so compare before reusing streamed work.
+	 */
 	end(args: unknown): void;
-	/** The call will never execute (stream error, abort, blocked). Release resources. */
+	/** The stream stopped before its arguments completed (stream error, abort): the call will never execute. Release resources. */
 	cancel(): void;
+	/**
+	 * The call whose arguments completed is over. Called once: after the tool results of its whole reply
+	 * (also for a call blocked by a hook, failed validation, skipped, or denied inside `execute`), or with
+	 * no result when the loop drops the reply (a retry of the response, an error after the arguments, an
+	 * exception out of the loop). An `execute` whose deadline passed can still be running, so release only
+	 * what `execute` has not taken over.
+	 */
+	settle?(): void;
 }
 
 export interface AgentToolArgStreamInit {

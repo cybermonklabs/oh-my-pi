@@ -487,11 +487,44 @@ impl Shared {
 		true
 	}
 
-	/// Stop previews ahead of `apply`, which takes over the session.
-	fn begin_apply(&self) {
+	/// Stop previews ahead of `apply`, which takes over the session until the
+	/// returned claim drops.
+	fn begin_apply(self: &Arc<Self>) -> ApplyClaim {
 		self.applying.store(true, Ordering::Release);
 		self.closed.store(true, Ordering::Release);
 		let _ = self.wake.try_send(());
+		ApplyClaim { shared: Arc::clone(self) }
+	}
+
+	/// The pump's last step: a session that closed while the pump held its lock
+	/// (so `close()` or a dropped claim could not take it) is released here,
+	/// unless an apply owns it.
+	async fn release_after_pump(&self) {
+		if !self.closed.load(Ordering::Acquire) || self.applying.load(Ordering::Acquire) {
+			return;
+		}
+		let mut session = self.session.lock().await;
+		if !self.applying.load(Ordering::Acquire) {
+			self.queue.lock().clear();
+			Self::release(&mut session);
+		}
+	}
+
+	/// End the session: stop previews, and release the resolver and buffers
+	/// unless an apply owns them (its claim releases them when it drops). A
+	/// busy lock otherwise belongs to a preview pass, which releases on its way
+	/// out once it observes `closed`.
+	fn close(&self) {
+		self.closed.store(true, Ordering::Release);
+		let _ = self.wake.try_send(());
+		if self.applying.load(Ordering::Acquire) {
+			return;
+		}
+		self.release_resolver();
+		if let Ok(mut session) = self.session.try_lock() {
+			self.queue.lock().clear();
+			Self::release(&mut session);
+		}
 	}
 
 	/// One preview computation under the session lock (blocking pool): the
@@ -518,6 +551,26 @@ impl Shared {
 				ArgOp::SetArgs(json) => session.set_args_json(&json),
 				ArgOp::Finish => session.finish(),
 			}
+		}
+	}
+}
+
+/// What `apply` owns from `begin_apply` on: the session's arguments and the
+/// host's resolver. Dropped however the apply ends (an outcome, a panic in the
+/// worker, or a worker that never started), it stops rooting the resolver and
+/// drops the buffers. A preview pass that holds the lock at that moment sees
+/// the session unclaimed and the pump releases it on its way out.
+struct ApplyClaim {
+	shared: Arc<Shared>,
+}
+
+impl Drop for ApplyClaim {
+	fn drop(&mut self) {
+		self.shared.release_resolver();
+		self.shared.queue.lock().clear();
+		self.shared.applying.store(false, Ordering::Release);
+		if let Ok(mut session) = self.shared.session.try_lock() {
+			Shared::release(&mut session);
 		}
 	}
 }
@@ -768,16 +821,20 @@ impl EditSession {
 		let cancel = task::CancelToken::new(None, request.signal);
 		let request =
 			ApplyRequest { lsp_batch_id: request.lsp_batch_id, lsp_flush: request.lsp_flush };
+		// Claimed here, not in the worker: a `close()` between this call and the
+		// worker's first poll must leave the arguments and the resolver to the
+		// apply that was already handed them. The worker owns the claim; a
+		// worker that never runs drops it with the future.
+		let claim = self.shared.begin_apply();
 		let shared = Arc::clone(&self.shared);
 		task::future(env, "edit.apply", async move {
-			shared.begin_apply();
+			// Declared first, dropped last: after the session lock, however this
+			// ends.
+			let _claim = claim;
 			let mut session = shared.session.lock().await;
 			shared.drain_into(&mut session);
 			let writer = TsfnWriter { tsfn: writer, cancel: cancel.clone() };
 			let outcome = apply_locked(&shared, &mut session, &writer, request, &cancel).await;
-			Shared::release(&mut session);
-			drop(session);
-			shared.release_resolver();
 			Ok(outcome_to_js(outcome))
 		})
 	}
@@ -785,20 +842,7 @@ impl EditSession {
 	/// Stop the preview pump and release buffers.
 	#[napi]
 	pub fn close(&self) {
-		self.shared.closed.store(true, Ordering::Release);
-		let _ = self.shared.wake.try_send(());
-		// While `apply` runs it owns the buffers and the resolver, and releases
-		// them itself. A
-		// busy lock otherwise belongs to a preview pass, which releases on its
-		// way out once it observes `closed`.
-		if self.shared.applying.load(Ordering::Acquire) {
-			return;
-		}
-		self.shared.release_resolver();
-		if let Ok(mut session) = self.shared.session.try_lock() {
-			self.shared.queue.lock().clear();
-			Shared::release(&mut session);
-		}
+		self.shared.close();
 	}
 }
 
@@ -903,12 +947,26 @@ async fn apply_locked(
 /// session closed. One callback is in flight at a time so the JS event
 /// loop's consumption rate backpressures preview work.
 async fn preview_pump(shared: Arc<Shared>, rx: flume::Receiver<()>, on_preview: PreviewCallback) {
+	pump_previews(&shared, &rx, &on_preview).await;
+	shared.release_after_pump().await;
+}
+
+async fn pump_previews(
+	shared: &Arc<Shared>,
+	rx: &flume::Receiver<()>,
+	on_preview: &PreviewCallback,
+) {
 	while rx.recv_async().await.is_ok() {
 		while rx.try_recv().is_ok() {}
 		if shared.closed.load(Ordering::Acquire) {
 			return;
 		}
-		let Some(batch) = settled_preview(&shared).await else {
+		let Some(batch) = settled_preview(shared).await else {
+			// A pass that stopped because the session closed ends the pump: no
+			// wake may follow.
+			if shared.closed.load(Ordering::Acquire) {
+				return;
+			}
 			continue;
 		};
 		// Held until the delivery below has converted and released the batch
@@ -1424,9 +1482,9 @@ mod tests {
 	/// single shared `closed` flag.
 	#[tokio::test]
 	async fn preview_pass_keeps_buffers_when_apply_closed_the_session() {
-		let shared = shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH);
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
 		let mut session = shared.session.lock().await;
-		shared.begin_apply();
+		let _claim = shared.begin_apply();
 		assert!(shared.preview_pass(&mut session).is_none());
 		assert!(shared.queue.lock().is_empty(), "the pass drained the queue");
 		let batch = session.preview();
@@ -1442,6 +1500,47 @@ mod tests {
 		shared.closed.store(true, Ordering::Release);
 		assert!(shared.preview_pass(&mut session).is_none());
 		assert!(session.preview().files.is_empty());
+	}
+
+	/// The worker that runs an apply first polls after `apply()` returned to
+	/// JS, where the edit tool can close the session at once. That close must
+	/// leave the apply its arguments.
+	#[tokio::test]
+	async fn a_close_before_the_apply_worker_starts_keeps_its_arguments() {
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
+		let claim = shared.begin_apply();
+		shared.close();
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		assert_eq!(session.preview().files.len(), 1, "the apply still has its patch");
+		drop(session);
+		drop(claim);
+	}
+
+	/// A claim that drops without its worker running (a scheduling failure,
+	/// a panic in the worker) releases the session it claimed.
+	#[tokio::test]
+	async fn a_dropped_apply_claim_releases_the_session() {
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
+		drop(shared.begin_apply());
+		assert!(shared.queue.lock().is_empty(), "the queued arguments are dropped");
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		assert!(session.preview().files.is_empty(), "nothing is left to apply");
+	}
+
+	/// A claim that drops while a preview pass holds the lock cannot release
+	/// the session itself; the pump does on its way out.
+	#[tokio::test]
+	async fn the_pump_releases_a_session_a_claim_dropped_while_a_pass_held_it() {
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		drop(shared.begin_apply());
+		assert_eq!(session.preview().files.len(), 1, "the busy lock kept the buffers");
+		drop(session);
+		shared.release_after_pump().await;
+		assert!(shared.session.lock().await.preview().files.is_empty());
 	}
 
 	/// Writes each staged file to disk itself, in place of the host's callback.
@@ -1518,7 +1617,7 @@ mod tests {
 		let shared = Arc::new(shared_with_finished_patch(&tree.0, UPDATE_PATCH));
 		let (done_tx, done_rx) = std::sync::mpsc::channel();
 		host.spawn(async move {
-			shared.begin_apply();
+			let _claim = shared.begin_apply();
 			let mut session = shared.session.lock().await;
 			shared.drain_into(&mut session);
 			let outcome = session.apply(ApplyRequest::default(), &DiskWriter).await;

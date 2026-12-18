@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012))
 - `Process.terminate()` now kills the tree at once when its abort signal fires during the grace period, then fails with the abort without waiting for the processes to exit
 - Fixed missing shell diagnostics when file descriptors run out before the first write, including on macOS
 - On Linux, external shell commands and the programs that shell utilities start (`rsync`'s remote shell and `RSYNC_CONNECT_PROG`, `sort --compress-program`, `rg -z`'s decompressors, `sed`'s `s///e`, the locale query of locale-aware utilities) are preferred over the host when the kernel selects individual processes to kill for lack of memory.
