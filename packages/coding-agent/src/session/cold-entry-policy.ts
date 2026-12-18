@@ -287,9 +287,12 @@ function payloadField(entry: SessionEntry, field: string): unknown {
 let coreCarryTypes: ReadonlySet<string> | undefined;
 
 /**
- * The `customType`s the core writes whose readers are session reducers (`core-reducers.ts`): the record stores those
- * readers' states, so it copies none of their entries, and no extension declares a rule for them. Any entry that is
- * not a `custom` entry, a `custom_message` or a tool result is copied by no rule either.
+ * The `customType`s the core writes. Their readers are session reducers (`core-reducers.ts`), or read only the
+ * entries from the cut on, or load the whole session: the record stores those reducers' states, and no reader reads a
+ * copy, so it copies none of their entries, and no extension declares a rule for them. A core type left out of this
+ * list would be copied wherever it lies, as a type of an extension's that declares no rule is, and grow every later
+ * record by each such entry. Any entry that is not a `custom` entry, a `custom_message` or a tool result is copied by
+ * no rule either.
  */
 function coreCarryCustomTypes(): ReadonlySet<string> {
 	// Built at the first lookup, as the cold-kind table is: the modules that
@@ -329,8 +332,85 @@ function coreCarryCustomTypes(): ReadonlySet<string> {
 		TOOL_RESULT_PRUNE_CUSTOM_TYPE,
 		TOOL_EXECUTION_START_CUSTOM_TYPE,
 		"plan-reference-prompt",
+		// Results, notices and reminders the host writes into the conversation, and its own records.
+		"accepted-terminal-empty-stop",
+		"additional-tools",
+		"advisor",
+		"anthropic-usage-wrap-up",
+		"async-result",
+		"autolearn-nudge",
+		"autoresearch-resume",
+		"background-tan-dispatch",
+		"checkpoint-active-reminder",
+		"cleanse",
+		"cleanse_discovery",
+		"cleanse_dispatch",
+		"cleanse_follow_up",
+		"collab-entry-too-large",
+		"collab-prompt",
+		"continue-reminder",
+		"eager-task-prelude",
+		"eager-todo-prelude",
+		"eval-agent-job",
+		"eval-prelude-notice",
+		"eval-state-context",
+		"experimental-context-notes-reminder",
+		"foreign_session_import",
+		"gemini-tool-call-reminder",
+		"goal-budget-limit",
+		"goal-continuation",
+		"goal-mode-context",
+		"image-attachment-description",
+		"instruction-section-notice",
+		"interrupted-thinking",
+		"irc:incoming",
+		"irc:relay",
+		"irc:workpool",
+		"launch-completion",
+		"live-delegation",
+		"lsp-late-diagnostic",
+		"mid-run-todo-nudge",
+		"model-fallback-notice",
+		"openai-responses-prefix",
+		"per-call-model-notice",
+		"plan-mode-context",
+		"plan-mode-reference",
+		"plan-yolo-handoff",
+		"prewalk-checklist",
+		"prewalk-continue",
+		"prewalk-plan",
+		"resolve-reminder",
+		"resume-position",
+		"retry-replaced-turn",
+		"session-persistence-error",
+		"settings-notice",
+		"skill-notice",
+		"skill-prompt",
+		"skillful-notice",
+		"source_session_init",
+		"streaming-edit-recovery",
+		"subagent-irc-roster",
+		"system-prompt-change",
+		"task-launch-discarded",
+		"thinking-loop-redirect",
+		"todo-error-reminder",
+		"tool-call-loop-redirect",
+		"tool-roster-notice",
+		"ttsr-injection",
+		"unavailable-custom-tools",
+		"vibe-mode-context",
+		"vibe-session-lifecycle",
+		"xdev-mount-notice",
 	]);
 	return coreCarryTypes;
+}
+
+let coreCarryTypesDigest: string | undefined;
+
+/** A digest of the `customType`s the core writes and copies into no record ({@link coreCarryCustomTypes}). */
+export function coreCarryDigest(): string {
+	coreCarryTypesDigest ??= Bun.hash(JSON.stringify([...coreCarryCustomTypes()].sort())).toString(16);
+	return coreCarryTypesDigest;
 }
 
 /** Carry rules extensions declared for their own `customType`s and tools ({@link registerCarryRule}). */
@@ -471,6 +551,15 @@ function carryRuleOf(entry: SessionEntry): { kind: string; spec?: CarrySpec; dec
 /** The kind a record over its size cap, or a warning, names `entry` by ({@link EntryCarry.kind}); calls no extension's function. */
 export function carryKindOf(entry: SessionEntry): string {
 	return carryRuleOf(entry).kind;
+}
+
+/**
+ * The rule `entry`'s kind is carried under, before the rule's `accepts`, its keys or its expiry decide the entry
+ * itself: `none` for a kind no rule carries. Calls no extension's function.
+ */
+export function carryKindRuleOf(entry: SessionEntry): CarryRule {
+	const { declared, spec } = carryRuleOf(entry);
+	return declared?.rule ?? spec?.rule ?? "none";
 }
 
 const NO_CONTEXT: CarryContext = { sessionId: "", now: 0 };

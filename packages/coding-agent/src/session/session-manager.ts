@@ -10804,8 +10804,10 @@ export class SessionManager {
 	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
 	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
 	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
-	 * record, with a warning naming the cause, and a resume reads the whole session. A partial manager composes the
-	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed.
+	 * record, with a warning naming the cause, and a resume reads the whole session. A record left out for its size
+	 * marks the compaction ({@link CompactionEntry.resumeLeftOut}), so a later compaction builds none either. A partial
+	 * manager composes the previous reducer states with the intervening entries; no synthetic pre-cut core entries are
+	 * reconstructed.
 	 */
 	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
 		if (this.#released || this.#entriesReleased) return undefined;
@@ -10820,6 +10822,9 @@ export class SessionManager {
 			copy: entry => JSON.parse(this.#lineFor(entry, mask)) as SessionEntry,
 			held: id => this.#index.get(id),
 			line: id => this.#storedLines.get(id),
+			leftOut: leftOut => {
+				compaction.resumeLeftOut = leftOut;
+			},
 			holdsEveryEntry: this.#history === undefined,
 			maskChanged: (entry, source) =>
 				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
@@ -10887,11 +10892,29 @@ export class SessionManager {
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.#bodyRevision++;
-		if (!this.#persist || !this.#sessionFile) return;
+		if (!this.#persist || !this.#sessionFile) {
+			this.#dropSizeMarks();
+			return;
+		}
 		// The file is written whole: the entries before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
+		this.#dropSizeMarks();
 		this.#rewriteRequired = true;
 		await this.#rewriteAtomically();
+	}
+
+	/**
+	 * An in-place update can make any entry smaller and appends no entry a later compaction reads, so the size marks
+	 * that let compactions skip their resume records ({@link CompactionEntry.resumeLeftOut}) no longer hold.
+	 */
+	#dropSizeMarks(): void {
+		for (const entry of this.#entries) {
+			if (entry.type === "compaction" && entry.resumeLeftOut !== undefined) {
+				this.updateEntryBody(entry.id, compaction => {
+					delete (compaction as CompactionEntry).resumeLeftOut;
+				});
+			}
+		}
 	}
 
 	/**

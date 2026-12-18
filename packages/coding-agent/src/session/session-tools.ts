@@ -2448,7 +2448,7 @@ export class SessionTools {
 		// A transcript prompt before a partial open's cut is applied at the first operation that sends or writes the
 		// prompt; until then rebuilds render, and their commits wait for it.
 		this.#promptApplyPlan = this.#pendingPromptPlan();
-		if (!this.#promptApplyPlan?.restore) this.#restoreTranscriptPrompt();
+		if (!this.#promptApplyPlan?.restore) this.#restoreAtConstruction();
 		this.#recordPromptModel(this.#host.model());
 	}
 
@@ -4488,6 +4488,29 @@ export class SessionTools {
 		const record = this.#storedPromptRecord(digest);
 		if (!record || storedPromptEntries.has(record)) return undefined;
 		return { sessionId: manager.getSessionId(), restore: this.#restoreInputs(digest), commits: [], restored: false };
+	}
+
+	/**
+	 * The restore at construction ({@link #restoreTranscriptPrompt}) of a whole session, or of a partial one whose stored
+	 * prompt is in its loaded tail. Where its check of the prompt's last block reads a recall past the record's bound, it
+	 * becomes the apply a prompt stored before the cut leaves pending: that apply's check reads the recall state in full
+	 * ({@link #readOpenRecallState}) before any startup handler or request, so the open decides as a full open does.
+	 */
+	#restoreAtConstruction(): void {
+		try {
+			this.#restoreTranscriptPrompt();
+		} catch (error) {
+			const digest = this.#restoredTranscript?.promptDigest;
+			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound || !digest) throw error;
+			const restore = this.#restoreInputs(digest);
+			if (!restore) throw error;
+			this.#promptApplyPlan = {
+				sessionId: this.#host.sessionManager.getSessionId(),
+				restore,
+				commits: [],
+				restored: false,
+			};
+		}
 	}
 
 	/**

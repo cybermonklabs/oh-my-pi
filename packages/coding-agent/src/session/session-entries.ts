@@ -207,6 +207,52 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	 * pass its size cap.
 	 */
 	resume?: ResumeRecord;
+	/**
+	 * Why the entry holds no {@link resume} although its build writes records: the record passed its size cap. A later
+	 * compaction on the path of the same session builds none either, and records the same, while the mark holds
+	 * (`resume-record.ts`, `buildResumeRecord`).
+	 */
+	resumeLeftOut?: ResumeLeftOut;
+}
+
+/** {@link CompactionEntry.resumeLeftOut}: a record left out for its size, and what it was built under. */
+export interface ResumeLeftOut {
+	reason: "size";
+	/** The session whose record passed the cap: a fork or a copy of its entries builds its own. */
+	sessionId: string;
+	/** The digest of the carry rules extensions declared ({@link ResumeRecord.rules}). */
+	rules: string;
+	/** The digest of the registered reducers (`SessionReducerSnapshot.digest`). */
+	reducers: string;
+	/**
+	 * A digest of the host's own carry list, the size cap, the record's format version and the store's mask rules: a
+	 * build that changes one of them builds again.
+	 */
+	host: string;
+	/**
+	 * What passed the cap: the copies an `all` rule keeps in force, carried whatever else the record holds (`copies`);
+	 * the copies the selection carries (`selection`); or those with the reducer states and the record's frame (`states`).
+	 */
+	cause: "copies" | "selection" | "states";
+	/** The compaction whose record passed the cap, whose warning named the kinds that overflowed. */
+	compactionId: string;
+	/**
+	 * The soonest time (Unix ms) after the build that the record can fit its cap as the copies it counted go out of
+	 * force by their carry rules' `maxAgeMs` or `untilField`: the soonest such time at which the copies still carried
+	 * then fit. A boundary carried after its own expiry sets no time and leaves with the copies that keep it. From then
+	 * a compaction builds again. Absent where no copy going out of force brings the record within the cap.
+	 */
+	retryAt?: number;
+	/**
+	 * For `selection` and `states`: the bytes of the entries the build read, from its previous record's cut, or the
+	 * first entry, to its own. An entry that can make the record smaller lifts such a mark only once
+	 * {@link grownBytes} reaches this, so each build past the cap reads at least twice what the one before read.
+	 */
+	readBytes?: number;
+	/** For `selection` and `states`: the bytes of the entries written since the build, as compactions copy the mark. */
+	grownBytes?: number;
+	/** For `selection` and `states`: whether an entry written since the build can make the record smaller. */
+	shrinkSeen?: boolean;
 }
 
 /**

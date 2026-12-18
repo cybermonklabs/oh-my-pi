@@ -619,6 +619,37 @@ describe("compaction resume records", () => {
 		);
 	});
 
+	it("builds again past a size mark of another session or another host carry list, cap or record version", () => {
+		for (const [change, builds] of [
+			["none", false],
+			["another session, as a fork's copy holds it", true],
+			["another host carry list, cap or record version", true],
+		] as const) {
+			const session = SessionManager.inMemory();
+			// An unruled entry is copied wherever it lies, so every record of this session passes the cap.
+			session.appendCustomEntry("test.resume-record.large", { text: "x".repeat(300 * 1024) });
+			const first = session.getEntry(
+				session.appendCompaction("one", undefined, session.appendMessage(user("kept", NOW)), 10),
+			) as CompactionEntry;
+			const mark = first.resumeLeftOut!;
+			expect(mark.compactionId).toBe(first.id);
+			if (change === "another session, as a fork's copy holds it") {
+				first.resumeLeftOut = { ...mark, sessionId: "another-session" };
+			}
+			if (change === "another host carry list, cap or record version") {
+				first.resumeLeftOut = { ...mark, host: "the digest of an older build" };
+			}
+			const second = session.getEntry(
+				session.appendCompaction("two", undefined, session.appendMessage(user("kept two", NOW + 1)), 10),
+			) as CompactionEntry;
+			// A build that runs passes the cap again and marks the compaction as its own; a skipped one copies the mark.
+			expect({ change, builtAgain: second.resumeLeftOut?.compactionId === second.id }).toEqual({
+				change,
+				builtAgain: builds,
+			});
+		}
+	});
+
 	it("refuses a record with a negative count, an empty or short id set, a build time or a state it cannot read, or a copy that is no entry", () => {
 		const session = SessionManager.inMemory();
 		session.appendMessage(user("older", NOW));
@@ -899,6 +930,24 @@ describe("compaction resume records", () => {
 			}
 			expect(view.record.carried.some(item => item.entry.id === high)).toBe(false);
 		}
+	});
+
+	it("copies none of the results, notices and reminders the host writes into the conversation before its cut", () => {
+		const hostTypes = ["async-result", "irc:incoming", "advisor", "ttsr-injection", "goal-continuation"];
+		const session = SessionManager.inMemory();
+		session.appendModelChange("anthropic/claude-sonnet-4-5");
+		for (const customType of hostTypes) {
+			session.appendCustomMessageEntry(customType, `${customType} body`, true, { job: customType });
+			session.appendCustomEntry(customType, { job: customType });
+		}
+		session.appendMessage(user("after them", NOW));
+		const kept = session.appendMessage(user("kept", NOW));
+		const id = session.appendCompaction("summary", undefined, kept, 10);
+		const record = (session.getEntry(id) as CompactionEntry).resume!;
+		expect(record).toBeDefined();
+		expect(
+			record.carried.map(item => `${item.entry.type}:${(item.entry as { customType?: string }).customType}`),
+		).toEqual([]);
 	});
 
 	it("gives an extension's fold over its cards, through its reducer, a full read's answer, and a record built on it the same", () => {

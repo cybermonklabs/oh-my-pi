@@ -307,18 +307,83 @@ describe("the cap the writer uses", () => {
 			"Compaction written without its resume record: the record passes its size cap",
 		]);
 	});
+
+	it("marks a compaction whose record passes it, and builds no record past it at two later compactions", () => {
+		setSystemTime(new Date(START));
+		const s = SessionManager.inMemory();
+		const turns = (round: number) => {
+			for (let index = 0; index < 20; index++) {
+				// Unruled entries are copied wherever they lie: 20 of them pass the cap.
+				s.appendCustomEntry("rv3.unruled-pad", { pad: `${round}/${index} `.padEnd(14_000, "p") });
+				s.appendMessage({ role: "user", content: `request ${round}/${index}`, timestamp: START });
+				s.appendMessage(assistant(`reply ${round}/${index}`));
+			}
+			return s.appendMessage({ role: "user", content: `kept ${round}`, timestamp: START });
+		};
+		const step = usageReducer.step;
+		let folded = 0;
+		const steps = spyOn(usageReducer, "step").mockImplementation((state, entry, context) => {
+			folded++;
+			step(state, entry, context);
+		});
+		try {
+			const builds: { compaction: CompactionEntry; folded: number }[] = [];
+			for (const round of [1, 2, 3]) {
+				const kept = turns(round);
+				folded = 0;
+				const id = s.appendCompaction(`c${round}`, undefined, kept, 1);
+				builds.push({ compaction: s.getEntry(id) as CompactionEntry, folded });
+			}
+			const [first] = builds;
+			for (const { compaction, folded } of builds) {
+				expect(readResumeRecord(compaction)).toBeUndefined();
+				expect(compaction.resumeLeftOut).toEqual({
+					reason: "size",
+					sessionId: s.getSessionId(),
+					rules: first!.compaction.resumeLeftOut!.rules,
+					reducers: first!.compaction.resumeLeftOut!.reducers,
+					host: first!.compaction.resumeLeftOut!.host,
+					cause: "copies",
+					compactionId: first!.compaction.id,
+				});
+				// The first build folds no reducer once its copies pass the cap; the later two build nothing.
+				expect(folded).toBe(0);
+			}
+			expect(capWarnings().map(([message]) => message)).toEqual([
+				"Compaction written without its resume record: the record passes its size cap",
+				"Compaction written without its resume record: an earlier compaction's record passed its size cap",
+				"Compaction written without its resume record: an earlier compaction's record passed its size cap",
+			]);
+			const [details] = capWarnings().map(([, detail]) => detail as { bytes: number; kinds: string[] });
+			// Past the cap the build copies nothing more and sums the stored size of every copy left in the span.
+			const pads = s
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "rv3.unruled-pad")
+				.slice(0, 20);
+			const padBytes = pads.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
+			expect(details!.bytes).toBeGreaterThan(RESUME_RECORD_MAX_BYTES);
+			expect(Math.abs(details!.bytes - padBytes)).toBeLessThanOrEqual(pads.length);
+			expect(details!.kinds[0]).toStartWith("custom:rv3.unruled-pad (");
+		} finally {
+			steps.mockRestore();
+		}
+	});
 });
 
 describe("the record's growth with the entries before its cut and with its window", () => {
 	/** The last turns before the cut: the window of the default memory settings (3 retain turns, 2 overlap, 1 more). */
 	const LAST_TURNS = 6;
-	/** The memory modes the case runs in, each with the default settings but for its backend and retain mode. */
+	/**
+	 * The memory modes the case runs in, each with the default settings but for its backend and retain mode, and a
+	 * Mnemopi session whose retains never ran (no cursor, as with `mnemopi.autoRetain` off).
+	 */
 	const MODES = [
 		"memory-off",
 		"hindsight-full-session",
 		"hindsight-last-turn",
 		"hindsight-append",
 		"mnemopi",
+		"mnemopi-unretained",
 	] as const;
 	type Mode = (typeof MODES)[number];
 	/** The scope the Hindsight records name: a state's for bank `bank` on the default server. */
@@ -341,10 +406,9 @@ describe("the record's growth with the entries before its cut and with its windo
 		await Settings.init({
 			agentDir: settingsDir.path(),
 			inMemory: true,
-			overrides:
-				mode === "mnemopi"
-					? { "memory.backend": "mnemopi" }
-					: { "memory.backend": "hindsight", "hindsight.retainMode": mode.slice("hindsight-".length) },
+			overrides: mode.startsWith("mnemopi")
+				? { "memory.backend": "mnemopi" }
+				: { "memory.backend": "hindsight", "hindsight.retainMode": mode.slice("hindsight-".length) },
 		});
 	}
 

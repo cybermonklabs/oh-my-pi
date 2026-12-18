@@ -15,7 +15,7 @@ describe("a long role session's record, with no rule declared for its extensions
 	});
 
 	for (const framesPerHour of [2, 6, 12]) {
-		it(`at ${framesPerHour} cards an hour over 5 days, past the cap leaves the record out with a warning naming the kinds, and the resume reads in full`, () => {
+		it(`at ${framesPerHour} cards an hour over 5 days, past the cap leaves the record out with a warning naming the kinds, builds none after it, and the resume reads in full`, () => {
 			const warn = spyOn(logger, "warn");
 			try {
 				const { sizes } = longSession(FREE, framesPerHour, 120);
@@ -26,11 +26,12 @@ describe("a long role session's record, with no rule declared for its extensions
 					String(message).startsWith("Compaction written without its resume record"),
 				);
 				expect(warnings.length).toBe(leftOut.length);
-				for (const [, meta] of warnings) {
-					if (!isRecord(meta) || !Array.isArray(meta.kinds)) throw new Error("Overflow warning omitted its kinds");
-					const named: string[] = meta.kinds.map(String);
-					expect(named.some(kind => kind.includes(FREE.message) || kind.includes(FREE.gate))).toBe(true);
-				}
+				const [[, first], ...later] = warnings;
+				if (!isRecord(first) || !Array.isArray(first.kinds)) throw new Error("Overflow warning omitted its kinds");
+				const named: string[] = first.kinds.map(String);
+				expect(named.some(kind => kind.includes(FREE.message) || kind.includes(FREE.gate))).toBe(true);
+				// Each later compaction builds nothing and names the one whose record passed the cap.
+				expect(later.map(([, meta]) => isRecord(meta) && meta.leftOutAt)).toEqual(later.map(() => leftOut[0]!.id));
 				expect(sizes.flatMap(size => size.differences)).toEqual([]);
 			} finally {
 				warn.mockRestore();

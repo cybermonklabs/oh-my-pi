@@ -326,18 +326,23 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 	/**
 	 * A record's compaction keeps the first entry from its cut, so its usage window starts at the newest window
 	 * boundary before the cut: the side calls from there on are kept, and no entry's position (a later compaction that
-	 * keeps an entry from before the cut throws the typed error). The origins are kept whole, packed.
+	 * keeps an entry from before the cut throws the typed error). The origins are kept whole, packed. The window is
+	 * stored as starting there too, with no compaction lost: a resume, and the next record, step the record's own
+	 * compaction before any read, and it sets the window again. So the window an earlier compaction set leaves no trace,
+	 * and a record built on the previous record stores what a record built from every entry stores.
 	 */
 	bound(state) {
 		const from = state.boundary;
-		const trimmed = state.trimmed || Object.keys(state.positions).length > 0;
+		const offset = Math.max(from, state.offset);
+		const { lost: _lost, ...rest } = state;
 		return {
-			...state,
+			...rest,
 			origins: isPackedOrigins(state.origins) ? state.origins : packOrigins(Object.keys(state.origins)),
 			calls: state.calls.slice(Math.max(from - state.offset, 0)),
-			offset: Math.max(from, state.offset),
+			offset,
 			positions: {},
-			trimmed,
+			start: offset,
+			trimmed: state.trimmed || Object.keys(state.positions).length > 0,
 		};
 	},
 	read(state) {

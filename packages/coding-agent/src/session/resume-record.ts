@@ -9,11 +9,19 @@
  * any branch, while in force.
  */
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
-import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { toolResultPruneTargets } from "./tool-result-prunes";
 import { storedSessionLine, rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
-import { CarryRuleError, carryKindOf, carryOf, carryRulesDigest, type EntryCarry } from "./cold-entry-policy";
+import {
+	CarryRuleError,
+	carryKindOf,
+	carryKindRuleOf,
+	carryOf,
+	carryRulesDigest,
+	coreCarryDigest,
+	type EntryCarry,
+} from "./cold-entry-policy";
 import "./core-reducers";
 import {
 	type CompactionEntry,
@@ -21,11 +29,20 @@ import {
 	type ResumeCarriedEntry,
 	type ResumeIdFilter,
 	type ResumeIdSet,
+	type ResumeLeftOut,
 	type ResumeRecord,
 	type SessionEntry,
 } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import { changesBeforeCut, decodeReducerState, foldSessionReducers } from "./session-reducers";
+import {
+	changesBeforeCut,
+	decodeReducerState,
+	foldSessionReducers,
+	type SessionReducerSnapshot,
+	SessionReducerStateInexact,
+	SessionReducerStatesPastBudget,
+	sessionReducersDigest,
+} from "./session-reducers";
 import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
 
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
@@ -106,6 +123,11 @@ export interface ResumeRecordSource {
 	readonly stateMaskChanged?: (id: string, state: unknown) => boolean;
 	/** Whether the base compaction's journal provenance is unverified; runs with masking on or off. */
 	readonly baseProvenanceInvalid?: (base: CompactionEntry) => boolean;
+	/**
+	 * Told what the compaction records ({@link CompactionEntry.resumeLeftOut}) where {@link buildResumeRecord} leaves
+	 * its record out for its size, or builds none because the newest compaction before it on the path did so.
+	 */
+	readonly leftOut?: (leftOut: ResumeLeftOut) => void;
 }
 
 /** Where a compaction's cut lies: the index on the path and in the file of the first entry its context keeps. */
@@ -134,6 +156,14 @@ interface Candidate {
  * on that one: its states fold the entries between the two cuts, and its copies and id set are carried on. A record
  * whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id set when that brings it within the
  * cap (and one built on such a record has none either), else not at all; either way a warning names what overflowed.
+ * Once the record cannot be written (its copies pass the cap without the id set, or `maskChanged` finds a changed
+ * entry or copy, which the build asks until the first one), the build copies and folds nothing more: it reads the rest
+ * of the span only to measure each copy an `all` rule keeps in force, as `copy` makes it, and drops it. It also stops
+ * once the copies with the states it folds pass the cap. A record left out for its size is recorded in its compaction with
+ * what passed the cap ({@link ResumeLeftOut}, through `source.leftOut`), and a later compaction on the path of the same
+ * session copies that mark instead of building while the mark holds ({@link heldMark}): only where the record it would
+ * build from every entry, with no mark, cannot fit, but for the growth a mark of the selection or the states waits for.
+ * Until then the session's records stay left out, and a resume reads the whole session.
  * Where `maskChanged` finds a changed entry or carried copy, the record is left out. With masking on, a base whose rule
  * identity or decoded states fail the mask checks is refused: a partial caller omits the record, while a whole caller
  * rebuilds from `init()` under the entry checks. A clean base and all mask-off builds keep the usual composition.
@@ -142,6 +172,36 @@ interface Candidate {
  * not copy, or the rule whose function threw ({@link CarryRuleError}).
  */
 export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | undefined {
+	const rules = carryRulesDigest();
+	const reducers = sessionReducersDigest();
+	const host = hostDigest(source.storeMaskRules ?? "off");
+	const now = source.now ?? Date.now();
+	const earlier = leftOutBefore(source.path, source.sessionId, rules);
+	const held = earlier && heldMark(earlier, source, { rules, reducers, host, now });
+	if (held) {
+		logger.warn("Compaction written without its resume record: an earlier compaction's record passed its size cap", {
+			compactionId: source.compaction.id,
+			leftOutAt: held.compactionId,
+			capBytes: RESUME_RECORD_MAX_BYTES,
+		});
+		source.leftOut?.(held);
+		return undefined;
+	}
+	const leftOut = (
+		cause: ResumeLeftOut["cause"],
+		retryAt: number | undefined,
+		readBytes: number | undefined,
+	): ResumeLeftOut => ({
+		reason: "size",
+		sessionId: source.sessionId,
+		rules,
+		reducers,
+		host,
+		cause,
+		compactionId: source.compaction.id,
+		...(retryAt !== undefined && { retryAt }),
+		...(cause !== "copies" && { readBytes: readBytes ?? 0, grownBytes: 0, shrinkSeen: false }),
+	});
 	let uncopied: { entryId: string; kind: string } | undefined;
 	const copy = (entry: SessionEntry): SessionEntry => {
 		try {
@@ -152,12 +212,24 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 		}
 	};
 	try {
-		const record = buildResumeRecordCandidate({ ...source, copy });
-		return record === undefined ? undefined : recordWithinCap(record);
+		const record = buildResumeRecordCandidate({ ...source, copy, now }, RESUME_RECORD_MAX_BYTES);
+		if (record === undefined) return undefined;
+		const within = recordWithinCap(record);
+		if (!within) {
+			source.leftOut?.(leftOut("states", recordFitAt(record, source.sessionId, now), spanReadBytes.get(record)?.()));
+		}
+		return within;
 	} catch (error) {
 		if (error instanceof SessionHistoryNotLoadedError) throw error;
 		const message = "Compaction written without its resume record";
-		if (uncopied) {
+		if (error instanceof RecordPastCap) {
+			logger.warn(`${message}: the record passes its size cap`, {
+				bytes: error.bytes,
+				capBytes: RESUME_RECORD_MAX_BYTES,
+				kinds: largestKinds(error.byKind),
+			});
+			source.leftOut?.(leftOut(error.passed, error.retryAt, error.readBytes));
+		} else if (uncopied) {
 			logger.warn(`${message}: entry ${uncopied.entryId} (${uncopied.kind}) before its cut could not be copied`, {
 				...uncopied,
 				error: String(error),
@@ -175,14 +247,290 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 	}
 }
 
-/** The record {@link buildResumeRecord} builds, before its size cap and error policy: for measurement. */
-export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRecord | undefined {
+/**
+ * Where a build stopped because the record passes {@link RESUME_RECORD_MAX_BYTES} without its id set: `bytes` counted
+ * so far, which the whole record's JSON text passes too, those bytes by kind (a kind of copies, or `reducer <id>`), the
+ * soonest time after the build that the record can fit as its copies go out of force ({@link ResumeLeftOut.retryAt}),
+ * what passed the cap, and, for the selection or the states, the bytes of the span the build read.
+ */
+class RecordPastCap extends Error {
+	constructor(
+		readonly bytes: number,
+		readonly byKind: ReadonlyMap<string, number>,
+		readonly retryAt: number | undefined,
+		readonly passed: ResumeLeftOut["cause"],
+		readonly readBytes?: number,
+	) {
+		super("the resume record passes its size cap");
+	}
+}
+
+/** For each record the candidate build returns, the bytes of the span it read ({@link ResumeLeftOut.readBytes}). */
+const spanReadBytes = new WeakMap<ResumeRecord, () => number>();
+
+/**
+ * The soonest of `times` at which `bytesAt` falls to `cap`; undefined where none does. `bytesAt` never grows with
+ * time: the copies a record carries only go out of force.
+ */
+function soonestFit(times: readonly number[], bytesAt: (at: number) => number, cap: number): number | undefined {
+	const sorted = [...new Set(times)].sort((a, b) => a - b);
+	let low = 0;
+	let high = sorted.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (bytesAt(sorted[middle]!) <= cap) high = middle;
+		else low = middle + 1;
+	}
+	return sorted[low];
+}
+
+/** A copy an `all` rule carries while it is in force: its bytes and the time it goes out of force, if it does. */
+interface AllCopy {
+	readonly until: number | undefined;
+	readonly bytes: number;
+}
+
+/** The soonest `until` after `now` at which the `all` copies still in force then fall to `cap`. */
+function allCopiesFitAt(copies: readonly AllCopy[], now: number, cap: number): number | undefined {
+	const times = copies.flatMap(({ until }) => (until !== undefined && until > now ? [until] : []));
+	const bytesAt = (at: number) =>
+		copies.reduce((sum, copy) => (copy.until === undefined || copy.until > at ? sum + copy.bytes : sum), 0);
+	return soonestFit(times, bytesAt, cap);
+}
+
+/**
+ * The soonest `until` after `now` of `carried` at which the copies the selection still carries then
+ * ({@link selectCarried}), each of its `bytes`, fall to `cap` with `fixedBytes`, which time does not change. A boundary
+ * carried after its own expiry sets no time: it leaves with the copies that keep it. Undefined where no copy going out
+ * of force brings them within the cap.
+ */
+function carriedFitAt(
+	carried: readonly ResumeCarriedEntry[],
+	bytes: readonly number[],
+	fixedBytes: number,
+	context: { sessionId: string; now: number },
+	cap: number,
+): number | undefined {
+	const candidates: Candidate[] = carried.map(item => ({ entry: item.entry, onPath: item.onPath, stored: true }));
+	const bytesOf = new Map(candidates.map((candidate, index) => [candidate, bytes[index]!]));
+	const times: number[] = [];
+	for (const candidate of candidates) {
+		const { until } = carryOf(candidate.entry, { ...context, onPath: candidate.onPath });
+		if (until !== undefined && until > context.now) times.push(until);
+	}
+	const bytesAt = (at: number) => {
+		let total = fixedBytes;
+		for (const candidate of selectCarried(candidates, { sessionId: context.sessionId, now: at })) {
+			total += bytesOf.get(candidate)!;
+		}
+		return total;
+	};
+	return soonestFit(times, bytesAt, cap);
+}
+
+/** {@link carriedFitAt} for a whole record that passes its cap without its id set: all of it but its copies stays. */
+function recordFitAt(record: ResumeRecord, sessionId: string, now: number): number | undefined {
+	const { ids: _ids, ...withoutIds } = record;
+	const frame = jsonBytes({ ...withoutIds, carried: [] });
+	const bytes = record.carried.map(item => jsonBytes(item));
+	return carriedFitAt(record.carried, bytes, frame, { sessionId, now }, RESUME_RECORD_MAX_BYTES);
+}
+
+/** The kinds of `byKind`, largest first, each with its bytes, as a warning names them. */
+function largestKinds(byKind: ReadonlyMap<string, number>): string[] {
+	return [...byKind].sort((a, b) => b[1] - a[1]).map(([kind, bytes]) => `${kind} (${bytes} bytes)`);
+}
+
+/** A mark {@link leftOutBefore} found, and the place on the path of the compaction that holds it. */
+interface MarkOnPath {
+	readonly mark: ResumeLeftOut;
+	readonly pathIndex: number;
+}
+
+/**
+ * The mark of the newest compaction on `path` that holds a record this build reads (of session `sessionId`, under
+ * carry rules `rules`) or a well-formed {@link ResumeLeftOut} of session `sessionId`, where it holds the mark, with
+ * that compaction's place on the path; undefined where it holds a record, or where no compaction holds either. A mark
+ * of another session (a fork or a copy of its entries) and a malformed one, as a line edited by hand can hold, are
+ * passed over.
+ */
+function leftOutBefore(path: readonly SessionEntry[], sessionId: string, rules: string): MarkOnPath | undefined {
+	for (let index = path.length - 1; index >= 0; index--) {
+		const entry = path[index]!;
+		if (entry.type !== "compaction") continue;
+		if (readResumeRecord(entry, sessionId, { rules })) return undefined;
+		const mark = wellFormedMark(entry.resumeLeftOut, sessionId);
+		if (mark) return { mark, pathIndex: index };
+	}
+	return undefined;
+}
+
+/** `value` as a {@link ResumeLeftOut} of session `sessionId`, where it holds that shape; undefined where not. */
+function wellFormedMark(value: unknown, sessionId: string): ResumeLeftOut | undefined {
+	if (
+		!isRecord(value) ||
+		value.reason !== "size" ||
+		value.sessionId !== sessionId ||
+		typeof value.rules !== "string" ||
+		typeof value.reducers !== "string" ||
+		typeof value.host !== "string" ||
+		typeof value.compactionId !== "string" ||
+		(value.retryAt !== undefined && !Number.isFinite(value.retryAt))
+	) {
+		return undefined;
+	}
+	const mark = {
+		reason: "size",
+		sessionId,
+		rules: value.rules,
+		reducers: value.reducers,
+		host: value.host,
+		compactionId: value.compactionId,
+		...(typeof value.retryAt === "number" && { retryAt: value.retryAt }),
+	} as const;
+	if (value.cause === "copies") return { ...mark, cause: "copies" };
+	const { cause, readBytes, grownBytes, shrinkSeen } = value;
+	const byteCount = (bytes: unknown): bytes is number => Number.isSafeInteger(bytes) && (bytes as number) >= 0;
+	if (
+		(cause !== "selection" && cause !== "states") ||
+		!byteCount(readBytes) ||
+		!byteCount(grownBytes) ||
+		typeof shrinkSeen !== "boolean"
+	) {
+		return undefined;
+	}
+	return { ...mark, cause, readBytes, grownBytes, shrinkSeen };
+}
+
+/**
+ * The mark a compaction copies instead of building its record, from `earlier`, the newest mark on its path; undefined
+ * where the mark no longer holds and the compaction builds. A mark holds only while the digests it was built under
+ * match (`expected`), its {@link ResumeLeftOut.retryAt} has not come, the compaction's cut is not before the cut of the
+ * compaction that holds it, and no entry since that compaction can make the record smaller ({@link canShrink}). For a
+ * mark of the selection or the states such an entry lifts it only once the session has grown since the mark by the
+ * bytes its build read, so that each build past the cap reads at least twice what the one before read: the copy this
+ * returns adds the entries since that compaction to the mark's growth.
+ */
+function heldMark(
+	earlier: MarkOnPath,
+	source: ResumeRecordSource,
+	expected: { rules: string; reducers: string; host: string; now: number },
+): ResumeLeftOut | undefined {
+	const { mark, pathIndex } = earlier;
+	if (mark.rules !== expected.rules || mark.reducers !== expected.reducers || mark.host !== expected.host) {
+		return undefined;
+	}
+	if (mark.retryAt !== undefined && expected.now >= mark.retryAt) return undefined;
+	const { entries, path, sessionId } = source;
+	const holder = path[pathIndex] as CompactionEntry;
+	const holderCut = cutOf(entries, path, holder, pathIndex);
+	const cut = cutOf(entries, path, source.compaction, path.length);
+	if (!holderCut || !cut || cut.fileIndex < holderCut.fileIndex) return undefined;
+	let holderIndex = entries.length - 1;
+	while (holderIndex >= 0 && entries[holderIndex]!.id !== holder.id) holderIndex--;
+	if (holderIndex < 0) return undefined;
+	let byId: Map<string, SessionEntry> | undefined;
+	const held = (id: string) =>
+		source.held?.(id) ?? (byId ??= new Map(entries.map(entry => [entry.id, entry]))).get(id);
+	let grown = 0;
+	let shrinks = false;
+	try {
+		for (let index = holderIndex + 1; index < entries.length; index++) {
+			const entry = entries[index]!;
+			if (canShrink(entry, mark.cause, { sessionId, now: expected.now }, held)) {
+				if (mark.cause === "copies") return undefined;
+				shrinks = true;
+			}
+			if (mark.cause !== "copies") grown += storedBytes(entry, source);
+		}
+	} catch (error) {
+		// The build reports the extension rule that threw.
+		if (error instanceof CarryRuleError) return undefined;
+		throw error;
+	}
+	if (mark.cause === "copies") return mark;
+	const grownBytes = mark.grownBytes! + grown;
+	const shrinkSeen = mark.shrinkSeen === true || shrinks;
+	if (shrinkSeen && grownBytes >= mark.readBytes!) return undefined;
+	return { ...mark, grownBytes, shrinkSeen };
+}
+
+/**
+ * Whether `entry`, written after a mark of `cause`, can make the record smaller than the build that marked it found
+ * it: for the states, any entry, which a reducer folds; else a patch or prune record that changes an entry of a kind
+ * the cause counts (an entry the session does not hold counts), and for the selection also an entry of a newest rule,
+ * which can replace a carried copy. The cause counts the kinds an `all` rule carries, and the selection also the
+ * kinds of newest rules. A changed entry is judged by its kind, not by what its rule's `accepts`, keys or expiry say
+ * of it now: the change can have taken out of the record a copy that the marking build counted.
+ */
+function canShrink(
+	entry: SessionEntry,
+	cause: ResumeLeftOut["cause"],
+	context: { sessionId: string; now: number },
+	held: (id: string) => SessionEntry | undefined,
+): boolean {
+	if (cause === "states") return true;
+	const counted = (target: SessionEntry) => {
+		const rule = carryKindRuleOf(target);
+		return rule === "all" || rule === "all-on-path" || (cause === "selection" && rule !== "none");
+	};
+	const targets = mutatedIds(entry);
+	if (targets.length > 0) {
+		return targets.some(id => {
+			const target = held(id);
+			return target === undefined || counted(target);
+		});
+	}
+	if (cause === "copies") return false;
+	const { rule } = carryOf(entry, { ...context, onPath: true });
+	return rule === "newest" || rule === "newest-on-path";
+}
+
+/** The ids of the entries a patch or prune record changes in place; none for any other entry. */
+function mutatedIds(entry: SessionEntry): readonly string[] {
+	if (entry.type !== "custom") return [];
+	return (
+		(isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ??
+		toolResultPruneTargets(entry)
+	);
+}
+
+/**
+ * The bytes of `entry`'s stored line, or of its JSON text where it has none: what reading it costs, which a mark's
+ * growth counts. A stored line keeps its length across a patch, so it is no measure of what a record copies.
+ */
+function storedBytes(entry: SessionEntry, source: ResumeRecordSource): number {
+	const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
+	return line?.bytes ?? jsonBytes(withoutRecord(entry));
+}
+
+/**
+ * The digest of what decides a record's size besides the extensions' rules and the reducers: the host's own carry
+ * list, the cap, the record's format version and the store's mask rules ({@link ResumeLeftOut.host}).
+ */
+function hostDigest(maskRules: string): string {
+	return Bun.hash(
+		JSON.stringify([coreCarryDigest(), RESUME_RECORD_MAX_BYTES, RESUME_RECORD_VERSION, maskRules]),
+	).toString(16);
+}
+
+/**
+ * The record {@link buildResumeRecord} builds, before its size cap and error policy: for measurement. With `maxBytes`,
+ * it throws {@link RecordPastCap} once the copies the record carries, and then those with its states, pass it. Where a
+ * reducer refuses its state folded on from the previous record as not exact ({@link SessionReducerStateInexact}), it
+ * builds the record from every entry (`fromEveryEntry`).
+ */
+export function buildResumeRecordCandidate(
+	source: ResumeRecordSource,
+	maxBytes?: number,
+	fromEveryEntry = false,
+): ResumeRecord | undefined {
 	const { entries, path, copy, sessionId } = source;
 	const now = source.now ?? Date.now();
 	const cut = cutOf(entries, path, source.compaction, path.length);
 	if (cut === undefined) return undefined;
 	const rules = carryRulesDigest();
-	let base = previousRecord(entries, path, cut.fileIndex, now, { sessionId, rules });
+	let base = fromEveryEntry ? undefined : previousRecord(entries, path, cut.fileIndex, now, { sessionId, rules });
 	if (!base && source.holdsEveryEntry === false) {
 		throw new SessionHistoryNotLoadedError("build a resume record without a usable previous record");
 	}
@@ -212,11 +560,7 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	const from = base?.cut.fileIndex ?? 0;
 	let afterCut: Set<string> | undefined;
 	for (let index = from; index < cut.fileIndex; index++) {
-		const entry = entries[index]!;
-		if (entry.type !== "custom") continue;
-		const targets =
-			(isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ??
-			toolResultPruneTargets(entry);
+		const targets = mutatedIds(entries[index]!);
 		if (targets.length === 0) continue;
 		const afterCutIds = (afterCut ??= new Set([
 			source.compaction.id,
@@ -226,7 +570,7 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 			logger.warn(
 				"Compaction written without its resume record: a pre-cut mutation targets an entry at or after the cut",
 				{
-					entryId: entry.id,
+					entryId: entries[index]!.id,
 					compactionId: source.compaction.id,
 				},
 			);
@@ -241,17 +585,77 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		const held = source.held?.(carried.entry.id);
 		candidates.push({ entry: held ?? carried.entry, onPath: carried.onPath, stored: held === undefined });
 	}
+	const byKind = new Map<string, number>();
+	let counted = 0;
+	const count = (kind: string, bytes: number) => {
+		byKind.set(kind, (byKind.get(kind) ?? 0) + bytes);
+		counted += bytes;
+	};
+	const pastCap = () => maxBytes !== undefined && counted > maxBytes;
+	// An `all` rule's copy in force is carried whatever the rest of the selection keeps ({@link selectCarried}): its
+	// bytes count before the span is read to its end, and set when a record past the cap can fit again. Each is measured
+	// as `copy` makes it, what the record would carry, masked as the mask writes it. Once a changed mask refuses the
+	// record, no copy is asked again: the build asks once, as the session counts and warns of each refusal it answers.
+	let refused = false;
+	const allCopies: AllCopy[] = [];
+	const guaranteed = (entry: SessionEntry, entryOnPath: boolean): EntryCarry | undefined => {
+		const carry = carryOf(entry, { sessionId, now, onPath: entryOnPath });
+		const all = carry.rule === "all" || (carry.rule === "all-on-path" && entryOnPath);
+		return all && inForce(carry, now) ? carry : undefined;
+	};
+	const countAll = (carry: EntryCarry, bytes: number) => {
+		count(carry.kind, bytes);
+		allCopies.push({ until: carry.until, bytes });
+	};
+	if (maxBytes !== undefined) {
+		for (const [index, candidate] of candidates.entries()) {
+			const carry = guaranteed(candidate.entry, candidate.onPath);
+			if (!carry) continue;
+			if (!refused && maskChanged?.(candidate.entry, candidate.stored ? "copy" : "entry")) refused = true;
+			const copied = candidate.stored ? candidate.entry : copy(candidate.entry);
+			// The selection carries this copy on unless the build stops.
+			if (!refused) candidates[index] = { ...candidate, copied };
+			countAll(carry, jsonBytes(withoutRecord(copied)));
+		}
+	}
 	const folded: SessionEntry[] = [];
 	for (let index = from; index < cut.fileIndex; index++) {
 		const entry = entries[index]!;
-		if (maskChanged?.(entry, "entry")) return undefined;
+		const entryOnPath = onPath.has(entry.id);
+		if (refused || pastCap()) {
+			// The record is not written: the rest of the span is neither copied nor folded, and each copy measured is
+			// dropped.
+			const carry = guaranteed(entry, entryOnPath);
+			if (carry) countAll(carry, jsonBytes(copy(withoutRecord(entry))));
+			continue;
+		}
+		if (maskChanged?.(entry, "entry")) {
+			if (maxBytes === undefined) return undefined;
+			refused = true;
+			const carry = guaranteed(entry, entryOnPath);
+			if (carry) countAll(carry, jsonBytes(copy(withoutRecord(entry))));
+			continue;
+		}
 		ids?.add(entry.id);
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
 		if (line) rememberStoredSessionLine(copied, line);
-		candidates.push({ entry, onPath: onPath.has(entry.id), stored: false, copied });
+		candidates.push({ entry, onPath: entryOnPath, stored: false, copied });
 		folded.push(copied);
+		if (maxBytes === undefined) continue;
+		const carry = guaranteed(entry, entryOnPath);
+		if (carry) countAll(carry, jsonBytes(copied));
 	}
+	if (maxBytes !== undefined && pastCap()) {
+		throw new RecordPastCap(counted, byKind, allCopiesFitAt(allCopies, now, maxBytes), "copies");
+	}
+	if (refused) return undefined;
+	// The bytes of the span this build read, for a mark of the selection or the states.
+	const spanBytes = () => {
+		let bytes = 0;
+		for (let index = from; index < cut.fileIndex; index++) bytes += storedBytes(entries[index]!, source);
+		return bytes;
+	};
 	const selected = selectCarried(candidates, { sessionId, now });
 	// A previous record's copy the record carries on is read as its source is: again from the entry the session holds,
 	// else in its stored form. The entries of this build's span were asked above.
@@ -267,19 +671,55 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		};
 		return kept;
 	});
+	let reducers: SessionReducerSnapshot;
+	try {
+		if (maxBytes === undefined) {
+			reducers = foldSessionReducers(folded, onPath, now, base?.record.reducers);
+		} else {
+			byKind.clear();
+			counted = 0;
+			const copyBytes = carried.map(item => jsonBytes(item));
+			for (const [index, item] of carried.entries()) {
+				count(carryOf(item.entry, { sessionId, now, onPath: item.onPath }).kind, copyBytes[index]!);
+			}
+			const fitAt = (fixedBytes: number) =>
+				carriedFitAt(carried, copyBytes, fixedBytes, { sessionId, now }, maxBytes);
+			if (pastCap()) throw new RecordPastCap(counted, byKind, fitAt(0), "selection", spanBytes());
+			try {
+				reducers = foldSessionReducers(folded, onPath, now, base?.record.reducers, maxBytes - counted);
+			} catch (error) {
+				if (!(error instanceof SessionReducerStatesPastBudget)) throw error;
+				for (const [id, bytes] of Object.entries(error.bytes)) byKind.set(`reducer ${id}`, bytes);
+				const reducerBytes = Object.values(error.bytes).reduce((sum, bytes) => sum + bytes, 0);
+				throw new RecordPastCap(counted + reducerBytes, byKind, fitAt(reducerBytes), "states", spanBytes());
+			}
+		}
+	} catch (error) {
+		if (!(error instanceof SessionReducerStateInexact)) throw error;
+		logger.debug(
+			"Compaction resume record built from every entry: a reducer's state on the previous record is not exact",
+			{
+				reducer: error.reducerId,
+				compactionId: source.compaction.id,
+			},
+		);
+		return buildResumeRecordCandidate(source, maxBytes, true);
+	}
 	const idSet = ids?.finish();
-	return {
+	const record: ResumeRecord = {
 		version: RESUME_RECORD_VERSION,
 		sessionId,
 		rules,
 		storeMaskRules: source.storeMaskRules ?? "off",
 		builtAt: now,
-		reducers: foldSessionReducers(folded, onPath, now, base?.record.reducers),
+		reducers,
 		entryCount: (base?.record.entryCount ?? 0) + (cut.fileIndex - from),
 		cutEntryId: cut.fileIndex < entries.length ? entries[cut.fileIndex]!.id : source.compaction.id,
 		...(idSet && { ids: idSet }),
 		carried,
 	};
+	spanReadBytes.set(record, spanBytes);
+	return record;
 }
 
 export function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined {

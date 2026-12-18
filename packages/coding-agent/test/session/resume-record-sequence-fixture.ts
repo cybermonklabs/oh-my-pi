@@ -22,6 +22,7 @@ import {
 	retainedPosition,
 	toCodes,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import { MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { countUserTurns, extractMessagesFrom, messageEntryAt } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import {
 	findConversationRecall,
@@ -61,6 +62,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import {
+	decodeReducerState,
 	fullReadSessionReducer,
 	registerSessionReducer,
 	type SessionReducer,
@@ -212,7 +214,9 @@ function toolResult(toolName: string, details: unknown, at: number): ToolResultM
 }
 
 const SCOPES = ["scope-a", "scope-b"];
-const RECALL_TEXTS = ["recall one", "recall two", "recall three"];
+// More texts than the two scopes' newest and followed recalls hold, so a bound trims some and a hidden recall message
+// repeats a trimmed one.
+const RECALL_TEXTS = ["recall one", "recall two", "recall three", "recall four", "recall five"];
 const DIGESTS = ["d0", "d1", "d2"];
 
 /**
@@ -597,6 +601,13 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 				...(r.next() < 0.2 && { movedFrom: `user#${step - 1}` }),
 			});
 			return;
+		case 67:
+			// A Mnemopi retain cursor, through any user turn so far: a retain that captured an earlier turn appends late.
+			s.appendCustomEntry(MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE, {
+				scope: r.pick(BANKS),
+				userTurns: r.int(countUserTurns({ getEntries: () => s.getBranch() }) + 1),
+			});
+			return;
 		default:
 			// A branch switch: to any entry, on any branch.
 			if (all.length > 0) s.branch(r.pick(all).id);
@@ -664,12 +675,12 @@ function compact(s: SessionManager, r: Rng, step: number): string {
 	});
 }
 
-/** The record of `compaction` built from every entry before it, with no previous record to build on. */
+/** The record of `compaction` built from every entry before it, with no previous record to build on, when it was built. */
 function builtAnew(session: SessionManager, compaction: CompactionEntry): ResumeRecord | undefined {
 	const all = session.getEntries();
 	const before = all.slice(0, all.indexOf(compaction)).map(entry => {
 		if (entry.type !== "compaction") return entry;
-		const { resume: _resume, ...rest } = entry;
+		const { resume: _resume, resumeLeftOut: _leftOut, ...rest } = entry;
 		return rest as SessionEntry;
 	});
 	const byId = new Map(before.map(entry => [entry.id, entry]));
@@ -679,14 +690,13 @@ function builtAnew(session: SessionManager, compaction: CompactionEntry): Resume
 		path: session.getBranch(compaction.parentId!).map(entry => byId.get(entry.id)!),
 		compaction,
 		copy: clone,
+		now: compaction.resume?.builtAt,
 	});
 }
 
 /**
- * The parts of a record a rebuild must reproduce: the count, the id set's size and the copies. The reducers' states
- * are not among them: a state may hold its build time, and one built on the previous record may hold less than one
- * built from every entry. Their answers from both records are compared with the readers at every compaction of these
- * generators (`session-reducers-compare.test.ts`).
+ * The parts of a record a rebuild must reproduce: the count, the id set's size, the copies and each reducer's state.
+ * The rebuild has the record's build time ({@link builtAnew}), so a state that holds its build time holds the same.
  */
 function comparable(record: ResumeRecord | undefined) {
 	if (!record) return undefined;
@@ -694,6 +704,9 @@ function comparable(record: ResumeRecord | undefined) {
 		entryCount: record.entryCount,
 		idCount: record.ids?.filters.reduce((total, filter) => total + filter.count, 0),
 		carried: record.carried.map(carried => `${carried.entry.id}:${carried.entry.type}:${carried.onPath}`),
+		states: Object.fromEntries(
+			Object.keys(record.reducers.states).map(id => [id, decodeReducerState(record.reducers, id)]),
+		) as Record<string, unknown>,
 	};
 }
 
@@ -1010,9 +1023,13 @@ function generatedDifferences(seeds: number, hiddenRecalls: boolean): string[] {
 				if (stable(composed) !== stable(anew)) {
 					const onlyAnew = anew?.carried.filter(item => !composed?.carried.includes(item));
 					const onlyComposed = composed?.carried.filter(item => !anew?.carried.includes(item));
+					const states = Object.keys({ ...composed?.states, ...anew?.states }).filter(
+						reducer => stable(composed?.states[reducer]) !== stable(anew?.states[reducer]),
+					);
 					failures.push(
 						`seed ${seed} step ${step}: built on the previous record, the record lacks ${stable(onlyAnew)} ` +
-							`and adds ${stable(onlyComposed)} against one built from every entry`,
+							`and adds ${stable(onlyComposed)}, and holds other states of ${stable(states)}, against one ` +
+							"built from every entry",
 					);
 				}
 				for (const line of differences(s, id)) failures.push(`seed ${seed} step ${step}: ${line}`);

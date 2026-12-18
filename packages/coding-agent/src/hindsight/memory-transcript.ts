@@ -133,6 +133,15 @@ const HINDSIGHT_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 export const MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE = "mnemopi_retain_cursor";
+/**
+ * The user turns, in retain cadences (`mnemopiEveryNTurns`), whose entries a record keeps for the next Mnemopi retain:
+ * the newest two cadences, whatever the cursors say. A retain on cadence reads one cadence of turns, and each failed
+ * retain before it one turn more, so this serves a retain up to a cadence late. The window follows the count of user
+ * turns alone, which only grows, so a record built on the previous record keeps what one built from every entry keeps,
+ * also where a cursor that arrives late widens a retain's window. A retain that waited longer (no cursor yet with
+ * `autoRetain` off, or a store that keeps failing) reads its window in full ({@link checkMemoryTranscriptBound}).
+ */
+const MNEMOPI_KEPT_RETAIN_CADENCES = 2;
 /** The native size cases retain several MiB; 16 MiB leaves room for their pending requests without unbounded reads. */
 export const MEMORY_TRANSCRIPT_RANGE_LIMIT = 16 * 1024 * 1024;
 /** Coalesce adjacent named lines only, not unrelated history between them. */
@@ -533,16 +542,10 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 		nthFromEnd(journal, settings.recallTurns, userMessage),
 	);
 	if (settings.mnemopiEnabled) {
-		const cursors = Object.values(state.mnemopiCursors);
-		if (cursors.length === 0) {
-			start = 0;
-		} else {
-			let totalUserTurns = state.userTurnsBefore;
-			for (const entry of journal) if (countsAsUserTurn(entry)) totalUserTurns++;
-			const minCursor = Math.min(...cursors);
-			const unretained = Math.max(0, totalUserTurns - minCursor);
-			start = Math.min(start, nthFromEnd(journal, Math.max(settings.mnemopiEveryNTurns, unretained), userTurn));
-		}
+		start = Math.min(
+			start,
+			nthFromEnd(journal, MNEMOPI_KEPT_RETAIN_CADENCES * settings.mnemopiEveryNTurns, userTurn),
+		);
 	}
 	const picks = new Set<number>();
 	for (const scope of retainScopes(journal).keys()) {
@@ -1045,9 +1048,9 @@ export const memoryTranscriptReducer: SessionReducer<
 	scope: "file",
 	retains:
 		"by id and without their bodies, the messages and Hindsight records from each scope's retain position entry " +
-		"and from where the next retain, append and recall windows can start, by the memory settings; before that " +
-		"each scope's position marker and newer markers, newest pending record and append documents' newest claim " +
-		"and marker",
+		"and from where the next retain, append and recall windows can start, by the memory settings, with Mnemopi " +
+		"the newest two retain cadences of user turns; before that each scope's position marker and " +
+		"newer markers, newest pending record and append documents' newest claim and marker",
 	init: () => ({
 		journal: [],
 		orders: [],

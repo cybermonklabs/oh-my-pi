@@ -373,6 +373,43 @@ interface RecallScopeState {
 	hidden?: { text: string; at: number };
 }
 
+/** Bits of {@link RecallState.seen}. */
+const SEEN_BITS = 4096;
+/** The bits each text sets in {@link RecallState.seen}. */
+const SEEN_HASHES = 7;
+
+/** The {@link SEEN_HASHES} bits of `text`: 16-bit words of its SHA-256, each taken below {@link SEEN_BITS}. */
+function seenBits(text: string): number[] {
+	const digest = new Uint8Array(new Bun.CryptoHasher("sha256").update(text).digest());
+	const bits: number[] = [];
+	for (let index = 0; index < SEEN_HASHES; index++) {
+		bits.push(((digest[index * 2]! << 8) | digest[index * 2 + 1]!) % SEEN_BITS);
+	}
+	return bits;
+}
+
+/** `seen` with each of `texts` added; `seen` itself when `texts` is empty. */
+function addSeen(seen: string | undefined, texts: readonly string[]): string | undefined {
+	if (texts.length === 0) return seen;
+	const filter = seen === undefined ? new Uint8Array(SEEN_BITS / 8) : Buffer.from(seen, "base64");
+	for (const text of texts) for (const bit of seenBits(text)) filter[bit >> 3]! |= 1 << (bit & 7);
+	return Buffer.from(filter).toString("base64");
+}
+
+/** Whether `seen` may hold `text`: false only for a text never added to it. */
+function maySee(seen: string | undefined, text: string): boolean {
+	if (seen === undefined) return false;
+	const filter = Buffer.from(seen, "base64");
+	return seenBits(text).every(bit => (filter[bit >> 3]! & (1 << (bit & 7))) !== 0);
+}
+
+/** Whether `seen` is a filter as {@link addSeen} writes it. */
+function isSeen(seen: unknown): seen is string {
+	if (typeof seen !== "string") return false;
+	const filter = Buffer.from(seen, "base64");
+	return filter.length === SEEN_BITS / 8 && filter.toString("base64") === seen;
+}
+
 /** State of {@link recallReducer}: the branch's recalls since its last context reset, as the recall readers read them. */
 export interface RecallState {
 	/** Entries folded: the place of each held recall and message. */
@@ -380,13 +417,22 @@ export interface RecallState {
 	scopes: Record<string, RecallScopeState>;
 	/** By recall text, the scope of the newest recall recorded with it. */
 	texts: Record<string, string>;
-	/** Whether a bounded state dropped texts of older recalls. */
-	textsTrimmed: boolean;
+	/**
+	 * A Bloom filter, base64, of every recall text recorded since the last context reset that a bound saw: a text it
+	 * does not hold was never recorded, so only a text it may hold and {@link texts} does not needs the entries before
+	 * the cut. Absent until a bound sees a recall. Each bound adds the texts it holds, so a record built on the previous
+	 * record holds the filter a record built from every entry holds.
+	 */
+	seen?: string;
 	/** The newest hidden recall message, of any scope. */
 	newestHidden?: { text: string; at: number };
 	/** The newest hidden recall message no recorded recall resolves: of every scope. */
 	unresolved?: { text: string; at: number };
-	/** The place of the newest hidden recall message whose scope a bounded state cannot tell. */
+	/**
+	 * The place of the newest hidden recall message whose scope a bounded state cannot tell. A fold from every entry
+	 * knows every scope and never sets it, so a record is not built on a state that holds it ({@link recallReducer}'s
+	 * `exact`).
+	 */
 	unknown?: number;
 }
 
@@ -429,12 +475,13 @@ export const recallReducer: SessionReducer<
 	{ readonly scope: string | undefined; readonly texts?: readonly string[] }
 > = {
 	id: "core.memory-recall",
-	version: 1,
+	version: 2,
 	scope: "path",
 	retains:
 		"since the last context reset: per scope the newest recall, the newest one a turn followed, the change reports " +
-		"since the newest and the newest hidden recall message; the newest hidden message; the texts of the newest recalls",
-	init: () => ({ at: 0, scopes: {}, texts: {}, textsTrimmed: false }),
+		"since the newest and the newest hidden recall message; the newest hidden message; the texts of the newest " +
+		"recalls, and a fixed-size digest of every recall text",
+	init: () => ({ at: 0, scopes: {}, texts: {} }),
 	step(state, entry) {
 		state.at++;
 		if (entry.type === "reset_boundary") {
@@ -477,7 +524,7 @@ export const recallReducer: SessionReducer<
 		const hidden = { text: entry.content, at: state.at };
 		state.newestHidden = hidden;
 		if (Object.hasOwn(state.texts, entry.content)) scopeState(state, state.texts[entry.content]!).hidden = hidden;
-		else if (state.textsTrimmed) state.unknown = state.at;
+		else if (maySee(state.seen, entry.content)) state.unknown = state.at;
 		else state.unresolved = hidden;
 	},
 	bound(state) {
@@ -488,8 +535,10 @@ export const recallReducer: SessionReducer<
 		}
 		const texts: Record<string, string> = {};
 		for (const [text, scope] of Object.entries(state.texts)) if (kept.has(text)) setOwnField(texts, text, scope);
-		return { ...state, texts, textsTrimmed: state.textsTrimmed || kept.size < Object.keys(state.texts).length };
+		const seen = addSeen(state.seen, Object.keys(state.texts));
+		return seen === undefined ? { ...state, texts } : { ...state, texts, seen };
 	},
+	exact: state => state.unknown === undefined,
 	read(state, _now, { scope, texts = [] }) {
 		const held = scope !== undefined && Object.hasOwn(state.scopes, scope) ? state.scopes[scope] : undefined;
 		const followed = held?.newestFollowed ? held.newest : held?.followed;
@@ -513,7 +562,7 @@ export const recallReducer: SessionReducer<
 			changes: held ? [...held.reports] : [],
 			recorded: texts.map(text => {
 				if (Object.hasOwn(state.texts, text)) return true;
-				if (state.textsTrimmed) throw pastReducerBound(recallReducer, "a recall text from before the cut");
+				if (maySee(state.seen, text)) throw pastReducerBound(recallReducer, "a recall text from before the cut");
 				return false;
 			}),
 		};
@@ -523,7 +572,7 @@ export const recallReducer: SessionReducer<
 		Number.isSafeInteger(state.at) &&
 		isRecord(state.scopes) &&
 		isRecord(state.texts) &&
-		typeof state.textsTrimmed === "boolean",
+		(state.seen === undefined || isSeen(state.seen)),
 };
 
 /**

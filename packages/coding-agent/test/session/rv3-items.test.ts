@@ -276,10 +276,11 @@ describe("recalls since /clear and newest valid records", () => {
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
 		expect(isRecordedRecall(v.path, "first after")).toBe(true);
-		// The record keeps the text of each scope's newest recall: those are read from it. A text it dropped throws the
-		// typed error, and the resume reads every entry.
+		// The record keeps the text of each scope's newest recall: those are read from it. A text it dropped, which its
+		// filter of every text since /clear holds, throws the typed error, and the resume reads every entry. A text from
+		// before /clear is in no filter: the record answers it.
 		for (const [text, fenced] of [
-			["before the clear", true],
+			["before the clear", false],
 			["first after", true],
 			["second after", false],
 			["third after", false],
@@ -486,10 +487,10 @@ describe("Hindsight and record composition", () => {
 		const c3 = s.getEntry(s.appendCompaction("three", undefined, k3, 100)) as CompactionEntry;
 		expect(carriedIds(c3.resume)).toEqual(carriedIds(builtAnew(s, c3)));
 		const v = view(s, c3.id);
-		// The record built on the previous one holds no text of the old recall, so it cannot tell whose the hidden recall
-		// is: the read throws the typed error, and the resume reads every entry.
+		// On the previous record the recall state could not tell whose the hidden recall is, so the third record is built
+		// from every entry: it knows the scope, and the read answers from it.
 		const recall = resumeRead(s, c3.id, recallReducer, { scope: "scope-a", texts: [] });
-		expect(recall).toEqual({ answer: expect.anything(), fenced: true });
+		expect(recall).toEqual({ answer: expect.anything(), fenced: false });
 		expect(recall.answer.conversation).toEqual(findConversationRecall(v.path, () => "scope-a"));
 		expect(readFromRecord(s, c3.id, memoryTranscriptReducer, { scope: "bank" }).retained?.entryId).toBe(
 			retainedEntryId(v.all, "bank"),

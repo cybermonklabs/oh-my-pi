@@ -88,6 +88,12 @@ export interface SessionReducer<State, Answer, Query = void> {
 	 */
 	bound?(state: State, builtAt: number): State;
 	/**
+	 * False for a state folded on from a bounded state that is not the state a fold from every entry gives: a later
+	 * entry needed a fact the bound dropped. A record is then built from every entry instead of on the previous record.
+	 * Without it, every state folded on from a bounded one is taken as exact.
+	 */
+	exact?(state: State): boolean;
+	/**
 	 * The reader's answer; throws {@link SessionHistoryNotLoadedError} for a read past what a bounded state retains.
 	 * `history` reads the entries the caller holds by id: a state that keeps an entry by its id alone reads its body
 	 * there, and throws the same error where the caller gives no reader or its reader does not hold the entry.
@@ -288,26 +294,52 @@ function startState(reducer: AnySessionReducer, base: SessionReducerSnapshot | u
 	return state;
 }
 
+/** Thrown by {@link foldSessionReducers} once the states it encoded pass its `maxBytes`: the bytes of each, so far. */
+export class SessionReducerStatesPastBudget extends Error {
+	constructor(readonly bytes: Readonly<Record<string, number>>) {
+		super("the encoded reducer states pass their byte budget");
+	}
+}
+
+/** Thrown by {@link foldSessionReducers} for a state folded on from `base` that its reducer's `exact` refuses. */
+export class SessionReducerStateInexact extends Error {
+	constructor(readonly reducerId: string) {
+		super(`the state of session reducer ${reducerId} folded on from a bounded state is not exact`);
+	}
+}
+
 /**
  * Every registered reducer's state after `entries` (file order; `onPath` holds the ids on the branch), started from
- * `base` (a previous record's states) or from `init()`, each bounded as a record built at `builtAt` stores it.
+ * `base` (a previous record's states) or from `init()`, each bounded as a record built at `builtAt` stores it. With
+ * `maxBytes`, it throws {@link SessionReducerStatesPastBudget} once the encoded states pass it, and folds no further
+ * reducer. With `base`, it throws {@link SessionReducerStateInexact} for a state its reducer's `exact` refuses.
  */
 export function foldSessionReducers(
 	entries: readonly SessionEntry[],
 	onPath: ReadonlySet<string>,
 	builtAt: number,
 	base?: SessionReducerSnapshot,
+	maxBytes?: number,
 ): SessionReducerSnapshot {
 	const digest = sessionReducersDigest();
 	const states: Record<string, string> = Object.create(null);
+	let bytes = 0;
 	for (const [id, { reducer }] of registered()) {
 		let state = startState(reducer, base);
 		for (const entry of entries) {
 			const entryOnPath = onPath.has(entry.id);
 			if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
 		}
+		if (base && reducer.exact && !reducer.exact(state)) throw new SessionReducerStateInexact(id);
 		if (reducer.bound) state = reducer.bound(state, builtAt);
-		states[id] = encodeReducerState(state);
+		const encoded = encodeReducerState(state);
+		states[id] = encoded;
+		bytes += encoded.length;
+		if (maxBytes !== undefined && bytes > maxBytes) {
+			throw new SessionReducerStatesPastBudget(
+				Object.fromEntries(Object.entries(states).map(([key, value]) => [key, value.length])),
+			);
+		}
 	}
 	return { digest, states };
 }

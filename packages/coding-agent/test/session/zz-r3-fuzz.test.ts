@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { gatewayModelsYml } from "../helpers/anthropic-gateway";
@@ -24,6 +25,28 @@ describe("resume records over generated sessions with sequences", () => {
 	it("does so too with hidden memory-recall messages, 400 seeds", () => {
 		expect(byReader(generatedDifferences(400, true))).toEqual([]);
 		console.log(`reads the record could not serve, by reader: ${JSON.stringify(Object.fromEntries(fenceHits))}`);
+	}, 300_000);
+
+	it("does so too with Mnemopi retaining every three turns, its cursors arriving late, 400 seeds", async () => {
+		using dir = TempDir.createSync("@omp-sequence-fuzz-mnemopi-");
+		// The other memory windows are narrowed below the Mnemopi window, so that window decides what a record keeps.
+		await Settings.init({
+			agentDir: dir.path(),
+			inMemory: true,
+			overrides: {
+				"memory.backend": "mnemopi",
+				"mnemopi.retainEveryNTurns": 3,
+				"mnemopi.recallContextTurns": 1,
+				"hindsight.retainEveryNTurns": 1,
+				"hindsight.retainOverlapTurns": 0,
+			},
+		});
+		try {
+			expect(byReader(generatedDifferences(400, true))).toEqual([]);
+			console.log(`reads the record could not serve, by reader: ${JSON.stringify(Object.fromEntries(fenceHits))}`);
+		} finally {
+			resetSettingsForTest();
+		}
 	}, 300_000);
 
 	it("preserves file and branch sequence order at each compaction of seed 374", () => {

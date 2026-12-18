@@ -5,6 +5,10 @@ import {
 	importExtensionModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import {
+	MEMORY_RECALL_MESSAGE_TYPE,
+	persistRecall,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
@@ -41,6 +45,17 @@ it("builds each reducer's state on a previous record's, through a JSON round tri
 	session.appendMessage({ role: "user", content: "side branch", timestamp: 124 });
 	session.branch(leaf);
 	session.appendMessage({ role: "user", content: "selected branch", timestamp: 125 });
+	// A recall text a bound in between trims and a later recall records again, and a hidden recall message no recall
+	// recorded: the bound keeps what lets a record built on it hold what one built from every entry holds.
+	persistRecall(session, "bank", { text: "older recall", memories: [] });
+	session.appendMessage({ role: "user", content: "after the older recall", timestamp: 126 });
+	persistRecall(session, "bank", { text: "newer recall", memories: [] });
+	const kept = session.appendMessage({ role: "user", content: "after the newer recall", timestamp: 127 });
+	session.appendCustomMessageEntry(MEMORY_RECALL_MESSAGE_TYPE, "a recall no entry recorded", false);
+	persistRecall(session, "bank", { text: "older recall", memories: [] });
+	session.appendMessage({ role: "user", content: "after the older recall again", timestamp: 128 });
+	// A compaction that keeps an entry whose position a bound in between dropped.
+	session.appendCompaction("summary", undefined, kept, 100);
 	const entries = session.getEntries();
 	const path = new Set(session.getBranch().map(entry => entry.id));
 	for (let split = 0; split <= entries.length; split++) {
