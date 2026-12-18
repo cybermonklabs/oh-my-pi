@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { pendingArtifactCopyInto } from "../session/artifact-copies";
 import { readSessionHeaderIdSync } from "../session/session-header-id";
 import {
 	defaultSessionStorage,
@@ -382,26 +383,33 @@ export async function ensurePersistedRoster(
 	// Chain the scan body behind any other root's in-flight scan (same-root
 	// calls never reach here: they joined the latch above). The tail always
 	// stores a settled wrapper, so a failed scan settles it and the next root
-	// still proceeds.
+	// still proceeds. An artifact copy still running into this root (see
+	// `registerPersistedSubagents`) is awaited before the scan takes its place
+	// in the tail, so other roots' scans never queue behind that copy.
 	const latch: PersistedRosterLatch = {
 		pending: undefined!,
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
 	};
-	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
-	const scan = tail.then(() =>
-		registerPersistedSubagents(registry, root, {
-			hydrateHistory: false,
-			owned: latch.owned,
-			suppressed: latch.suppressed,
-			storage,
-		}),
-	);
-	taggedRegistry[kPersistedRosterScanTail] = scan.then(
-		() => {},
-		() => {},
-	);
+	const chainScan = (): Promise<void> => {
+		const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
+		const scan = tail.then(() =>
+			registerPersistedSubagents(registry, root, {
+				hydrateHistory: false,
+				owned: latch.owned,
+				suppressed: latch.suppressed,
+				storage,
+			}),
+		);
+		taggedRegistry[kPersistedRosterScanTail] = scan.then(
+			() => {},
+			() => {},
+		);
+		return scan;
+	};
+	const copy = pendingArtifactCopyInto(root);
+	const scan = copy ? copy.catch(() => undefined).then(chainScan) : chainScan();
 	latch.pending = scan.then(
 		() => {
 			const current = latches.get(root);
@@ -444,6 +452,9 @@ export async function registerPersistedSubagents(
 	options: PersistedScanOptions = {},
 ): Promise<void> {
 	if (!sessionFile?.endsWith(".jsonl")) return;
+	// A move or branch goes on in this file before its artifacts land here: list them once the copy settles,
+	// and list what it left when it failed.
+	await pendingArtifactCopyInto(sessionFile)?.catch(() => undefined);
 	const { scanPersistedSubagents } = await import("./persisted-scan");
 	await scanPersistedSubagents(registry, sessionFile, options);
 }

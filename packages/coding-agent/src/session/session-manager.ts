@@ -48,6 +48,7 @@ import {
 } from "../secrets/session-store-mask";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
+import { trackArtifactCopy } from "./artifact-copies";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
@@ -3407,6 +3408,7 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to, this.#storage) };
+		trackArtifactCopy(to, this.#pendingArtifactCopy.done);
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
 		this.#movedOffFrom.add(path.resolve(from));
 		this.#rememberBreadcrumb(this.#cwd, to);
@@ -9498,6 +9500,7 @@ export class SessionManager {
 				sessionFile: newSessionFile,
 				done: copySessionArtifacts(sourceSessionFile, newSessionFile, this.#storage),
 			};
+			trackArtifactCopy(newSessionFile, this.#pendingArtifactCopy.done);
 		}
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
