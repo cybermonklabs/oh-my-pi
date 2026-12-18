@@ -4830,7 +4830,9 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 		return new CodexProviderStreamError("Codex response failed", false);
 	}
 	const nestedError = event.error ?? event.response?.error;
-	const code = nestedError?.code ?? nestedError?.type ?? event.code ?? "";
+	// The code through the shared body reader (`response.status_details.error` and a wrapped error too, OpenAI's
+	// refusal by its sentence), else the error's type or the event's own code.
+	const code = AIError.responseErrorCode(rawEvent) ?? nestedError?.type ?? event.code ?? "";
 	const message = event.message ?? "";
 	const formattedMessage =
 		event.type === "error"

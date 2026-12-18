@@ -1088,6 +1088,15 @@ export function markReplyOfHeldModelCall(reply: object): void {
 }
 
 /**
+ * Marks `copy` as held when `original` is a held call's failure (`isHeldModelCall`), for a caller that publishes its
+ * own copy of a reply (the agent loop's snapshots). It records the copy only: no model call is marked.
+ */
+export function copyHeldModelCallMark<T extends object>(original: object, copy: T): T {
+	if (heldModelCalls.has(original)) heldModelCalls.add(copy);
+	return copy;
+}
+
+/**
  * Whether `error`, or a cause it wraps (a native compaction failure's, say), is the failure of a model call a guard
  * held ({@link markHeldModelCall}). No request went out, so no provider judged it.
  */

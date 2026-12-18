@@ -3,9 +3,11 @@ import { responseErrorCode, responseErrorDetail, responseFailure } from "@oh-my-
 import { embedOpenAI } from "@oh-my-pi/pi-ai/embeddings/openai-embeddings";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
+import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { throwOpenAIResponsesEventError } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { postSpeechRequest } from "@oh-my-pi/pi-ai/speech/transport";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
+import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 /**
@@ -201,5 +203,48 @@ describe("a Responses stream failure's code", () => {
 		const wrapped = failure({ type: "error", error: { error: { code: "other_error", message: "boom" } } });
 		expect((wrapped as { code?: string }).code).toBe("other_error");
 		expect(isCyberPolicyRefusal(wrapped)).toBe(false);
+	});
+});
+
+// An HTTP error body whose wrapper carries its own message, with the code in the inner error (an Azure-compatible
+// gate's double wrap): the captured error takes the code through the shared reader. Another inner code is no refusal.
+describe("an OpenAI HTTP error's code under a wrapper with its own message", () => {
+	const capture = (code: string) =>
+		captureOpenAIHttpError(
+			Response.json(
+				{ error: { message: "Upstream request failed", error: { code, message: "Request rejected." } } },
+				{ status: 400 },
+			),
+		);
+
+	it("is the captured error's code", async () => {
+		const error = await capture("cyber_policy");
+		expect(error.code).toBe("cyber_policy");
+		expect(isCyberPolicyRefusal(error)).toBe(true);
+	});
+
+	it("names another code, which is no refusal (control)", async () => {
+		const error = await capture("other_error");
+		expect(isCyberPolicyRefusal(error)).toBe(false);
+	});
+});
+
+// A Codex failure event whose error sits under `response.status_details.error`: the stream error takes the code
+// through the shared reader. Another code there is no refusal.
+describe("a Codex failure event's code under response.status_details", () => {
+	const failed = (code: string) =>
+		createCodexProviderStreamError({
+			type: "response.failed",
+			response: { status: "failed", status_details: { error: { code, message: "Request rejected." } } },
+		});
+
+	it("is the stream error's code", () => {
+		const error = failed("cyber_policy");
+		expect((error as { code?: string }).code).toBe("cyber_policy");
+		expect(isCyberPolicyRefusal(error)).toBe(true);
+	});
+
+	it("names another code, which is no refusal (control)", () => {
+		expect(isCyberPolicyRefusal(failed("other_error"))).toBe(false);
 	});
 });

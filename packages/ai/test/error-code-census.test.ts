@@ -2,10 +2,14 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { type ErrorSite, findErrorSites } from "../scripts/error-code-census";
 
 /**
- * Every site that reads a provider error out of a response body or a stream frame takes the failure's code through
- * the shared body reader (`responseFailure`, `responseErrorCode`, `responseErrorDetail`), so a refusal's structured
- * code reaches the classifiers whatever shape the body or frame has. `scripts/error-code-census.ts` finds the sites
- * by reading the source; a new site that reads the code its own way fails here.
+ * A partial guard: each site `scripts/error-code-census.ts` sees reading a provider error's code out of a response
+ * body or a stream frame takes it through the shared body reader (`responseFailure`, `responseErrorCode`,
+ * `responseErrorDetail`), so a refusal's structured code reaches the classifiers. It sees a direct read of `error`
+ * or `code` from untyped data or from a value cast in the same expression, and fails on such a site that does not
+ * call the reader. It does not see every read: destructuring, a read from a schema-decoded object, a reader call whose
+ * result is discarded, a variable cast (as `OpenAIHttpError.parseEnvelope` at `src/error/classes.ts:48` had, now
+ * reading through `responseErrorCode`) and `in`-narrowing (as `readConnectTrailerError` at
+ * `src/providers/devin.ts:944` has, for a Connect protocol code) escape it; the script's header lists them.
  *
  * A site that reads an `error` or `code` member which is no provider body's error code is listed below with its
  * reason. An entry that is no longer a site fails too, so the list never outlives its code.
@@ -23,7 +27,7 @@ const NOT_A_BODY_CODE: Readonly<Record<string, string>> = {
 		"a WebSocket ErrorEvent's `error`, an Error, not a frame",
 	"packages/ai/src/utils/request-debug.ts#isFileExistsError": "a file-system errno, not a provider body",
 	"packages/coding-agent/src/web/search/providers/zai.ts#readJsonRpcPayload":
-		"a JSON-RPC protocol error's numeric code (Z.ai's MCP search), not a provider body code",
+		"Z.AI's search API reports a numeric code used as the error's status (a direct API error's `code`, a JSON-RPC error's `error.code`), never a string refusal code",
 	"packages/mnemopi/src/dr/recovery.ts#hasErrorCode": "a file-system errno during a backup, not a provider body",
 };
 

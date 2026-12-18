@@ -1,17 +1,29 @@
 /**
- * Census of the sites that read a provider error out of a response body or a stream frame, for
- * `test/error-code-census.test.ts`.
+ * A partial census of the sites that read a provider error's code out of a response body or a stream frame, for
+ * `test/error-code-census.test.ts`. It is a guard against the common shapes, not a proof that every read is found.
  *
- * A body or frame is untyped data (`unknown`, `any`, a record with a string index, or a value cast to an anonymous
- * shape), so a site is any function that reads an `error` or `code` member from such a value: `x.error`, `x["code"]`
- * or `Reflect.get(x, "error")`. Each site must take the failure's code through the shared body reader
- * ({@link SHARED_READERS}, all of which read it through `responseFailure`), so a refusal's structured code reaches
- * the classifiers whatever shape the body or frame has. Typed reads (an `AssistantMessageEvent`'s `error`, an SDK's
- * typed error, a cast of a thrown Error) are not bodies and are not sites. The census covers the code that handles
- * model responses: pi-ai's sources except login and usage APIs, the agent package (its compaction requests),
- * Mnemopi (its remote completions and embeddings), and the web search providers.
+ * What it sees: a function that reads an `error` or `code` member, directly from untyped data (`unknown`, `any`, a
+ * record with a string index) or from a value cast to an anonymous shape in the same expression:
+ * `body.error`, `body["code"]`, `(body as { code?: unknown }).code`, or `Reflect.get(body, "error")`. Such a function
+ * counts as reading the code through the shared body reader when it calls one of {@link SHARED_READERS} (each reads
+ * the code through `responseFailure`) anywhere inside it. Typed reads (an `AssistantMessageEvent`'s `error`, an
+ * SDK's typed error, a cast of a thrown Error) are not counted as bodies. It reads pi-ai's sources except login and
+ * usage APIs, the agent package (its compaction requests), Mnemopi (its remote completions and embeddings), and the
+ * web search providers.
  *
- * Usage: `bun packages/ai/scripts/error-code-census.ts` prints every site and whether it calls the reader.
+ * What it cannot see (a read in one of these shapes escapes it):
+ * - destructuring: `const { code } = body.error`;
+ * - a read from a schema-decoded object: `const event = failureSchema(raw); event.error?.code`;
+ * - a reader call whose result is discarded: the function is counted as reading the code if it calls the reader
+ *   at all, whether or not that result reaches the error it builds;
+ * - a variable cast: `const envelope = body as { error?: unknown }; envelope.error` (the cast and the read are in
+ *   different expressions). Real site: `OpenAIHttpError.parseEnvelope` (`src/error/classes.ts:48`), which now
+ *   takes the code through `responseErrorCode`;
+ * - `in`-narrowing: `if ("error" in parsed) parsed.error.code`. Real site: `readConnectTrailerError`
+ *   (`src/providers/devin.ts:944`), whose code is a Connect protocol code (`invalid_argument`, `unavailable`), not
+ *   a provider refusal code.
+ *
+ * Usage: `bun packages/ai/scripts/error-code-census.ts` prints every site it sees and whether it calls the reader.
  */
 import * as path from "node:path";
 import { type Node, Project, SyntaxKind, type Type } from "ts-morph";
