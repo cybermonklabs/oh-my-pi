@@ -1308,6 +1308,18 @@ export function resolveExplicitModelRole(
 	return undefined;
 }
 
+/**
+ * The role alias a bare role name spells (`default` → `@default`, `review:high` → `@review:high`), where `roles`
+ * configures that role; undefined for a prefixed alias, or a word no role is configured under.
+ */
+export function bareRoleNameAlias(selector: string, roles: ModelRoleLookup | undefined): string | undefined {
+	const trimmed = selector.trim();
+	if (modelRoleAliasPrefixLength(trimmed) !== undefined) return undefined;
+	const { base, level } = splitThinkingSuffix(trimmed, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	if (roles?.getModelRole(base) === undefined) return undefined;
+	return `${formatModelRoleAlias(base)}${level ? `:${level}` : ""}`;
+}
+
 function isSessionInheritedAgentPattern(value: string): boolean {
 	return (
 		value === DEFAULT_MODEL_ROLE ||
@@ -2603,18 +2615,9 @@ function resolveCliModelInScope(
 	}
 	let configuredPatterns: string[] | undefined;
 	if (!cliProvider) {
-		const { base: bareRoleName, level: bareRoleThinkingLevel } = splitThinkingSuffix(
-			trimmedModel,
-			-1,
-			MAX_THINKING_SUFFIX_OPTIONS,
-		);
 		const roles: ModelRoleLookup | undefined = options.roleLookup ?? settings;
 		const roleSelector =
-			modelRoleAliasPrefixLength(trimmedModel) !== undefined
-				? trimmedModel
-				: roles?.getModelRole(bareRoleName) !== undefined
-					? `${formatModelRoleAlias(bareRoleName)}${bareRoleThinkingLevel ? `:${bareRoleThinkingLevel}` : ""}`
-					: undefined;
+			modelRoleAliasPrefixLength(trimmedModel) !== undefined ? trimmedModel : bareRoleNameAlias(trimmedModel, roles);
 		if (roleSelector) {
 			const { base: roleAlias } = splitThinkingSuffix(
 				roleSelector,

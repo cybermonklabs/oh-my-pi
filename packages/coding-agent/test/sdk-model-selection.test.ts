@@ -1684,6 +1684,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				const start = "openai/gpt-4";
 				const keyed = "anthropic/claude-fable-5";
 				const keyless = `google/${gemini.id}`;
+				if (!getBundledModel("cursor", "default" as never))
+					throw new Error("Expected a bundled cursor/default model");
 				interface RoleShape {
 					name: string;
 					value: string;
@@ -1751,6 +1753,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						value: `${keyed},${flat.id}`,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
+						expected: "chain served",
+					},
+					// With cursor keyed, `cursor/default` is a model with credentials whose id is the bare word `default`:
+					// a bare `default` target is still the role, as at launch before 7df7a994.
+					{
+						name: "a credentialed model whose id is the bare role name",
+						value: keyless,
+						disabledProviders: [],
+						keys: ["cursor"],
 						expected: "chain served",
 					},
 				];

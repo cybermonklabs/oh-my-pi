@@ -32,6 +32,7 @@ import {
 	resolveThinkingLevelForModel,
 } from "@oh-my-pi/pi-tui/thinking";
 import {
+	bareRoleNameAlias,
 	normalizeModelPatternList,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
@@ -357,21 +358,24 @@ export function resolveTypedModelSelector(args: {
  * entry that names a model with credentials arms; where none does, the first entry whose chain serves arms that
  * chain's entry, with its notice. This is the order a role whose value is the same list resolves in (`resolveCliModel`
  * prefers a model with credentials among all the role's patterns before its chain). With neither, the first entry's
- * resolution stands, with its refusal. A launch target and a typed one both resolve here, so the two agree on a list
- * as they do on one selector.
+ * resolution stands, with its refusal. An entry that is a bare role name (`default`) is that role (`@default`), as
+ * a launch has always read a bare `default`: before a model whose id is the same word (`cursor/default`). A launch
+ * target and a typed one both resolve here, so the two agree on a list as they do on one selector.
  */
 export function resolvePrewalkSelector(
 	args: Parameters<typeof resolveTypedModelSelector>[0],
 ): TypedModelSelectorResolution {
-	const entries = normalizeModelPatternList(args.selector);
-	if (entries.length <= 1) return resolveTypedModelSelector(args);
-	const resolutions = entries.map(selector => resolveTypedModelSelector({ ...args, selector }));
+	const roles = args.roleLookup ?? args.settings;
+	const resolutions = normalizeModelPatternList(args.selector).map(entry =>
+		resolveTypedModelSelector({ ...args, selector: bareRoleNameAlias(entry, roles) ?? entry }),
+	);
 	return (
 		resolutions.find(
 			resolved => resolved.model && !resolved.fallbackOf && args.modelRegistry.hasConfiguredAuth(resolved.model),
 		) ??
 		resolutions.find(resolved => resolved.model && resolved.fallbackOf) ??
-		resolutions[0]
+		resolutions[0] ??
+		resolveTypedModelSelector(args)
 	);
 }
 
