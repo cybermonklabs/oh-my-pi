@@ -13039,13 +13039,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * — queued into a running turn, or a new turn started synchronously. A drop
 	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
 	 * a drop during image preparation or aside queueing resolves `true`, and a
-	 * drop during turn setup resolves `false`.
+	 * drop during turn setup resolves `false`. So does a custom prompt made after
+	 * {@link beginDispose}, which is dropped before any admission.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "tag">,
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
+		// Disposal rejects new work at once ({@link beginDispose}): a custom prompt made after it is dropped here, as
+		// prompt() drops one. One admitted before disposal still runs to a settled turn.
+		if (this.#isDisposed) {
+			this.#reportDroppedCustomPrompt(message, options, this.#createPromptFollowUps(options?.followUps));
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return false;
+		}
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		if (!options?.queueOnly && !this.isStreaming) this.#trackRunSetup(outcome, options?.inputAdmission);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, outcome), outcome);
@@ -15578,9 +15586,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return false;
 				}
 				// A refresh that ended while the check awaited can leave the preparation out of date, and so can a dispose
-				// that began while it awaited: the message was admitted before the dispose and still runs, on a preparation
-				// made on the disposing session.
-				if (this.#preparationOutdated(preparedModel, preparedBase, preparedDisposing)) {
+				// that began while it awaited: a message that asked for its turn was admitted before the dispose and still
+				// runs, on a preparation made on the disposing session. An aside sent without `triggerTurn` does not: its
+				// preparation is not redone on a disposing session, and it gets no turn.
+				if (
+					(options.admittedTurn || !this.#isDisposed) &&
+					this.#preparationOutdated(preparedModel, preparedBase, preparedDisposing)
+				) {
 					preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
 				}
 			}

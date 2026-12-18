@@ -1602,6 +1602,8 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
+		// A dropped skill message starts no turn: it rejects, as a dropped prompt does, so the request fails rather than
+		// waiting for an `agent_end` that never comes.
 		await record.session.promptCustomMessage(
 			{
 				customType: SKILL_PROMPT_MESSAGE_TYPE,
@@ -1610,7 +1612,7 @@ export class AcpAgent implements Agent {
 				details: built.details,
 				attribution: "user",
 			},
-			{ streamingBehavior: "steer", origin: "outside" },
+			{ streamingBehavior: "steer", origin: "outside", throwOnDrop: true },
 		);
 		return true;
 	}

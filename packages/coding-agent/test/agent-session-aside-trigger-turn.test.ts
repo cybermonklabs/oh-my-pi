@@ -2438,6 +2438,32 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(agentEnds).toEqual([true]);
 	});
 
+	it("drops a custom prompt made after disposal began, with no turn", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		session.beginDispose();
+		const refused = await session.promptCustomMessage(card("CUSTOM_AFTER_DISPOSE"), { throwOnDrop: true }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await session.dispose();
+
+		expect(mock.calls).toHaveLength(0);
+		expect(agentEnds).toEqual([]);
+		expect(refused).toBeInstanceOf(PromptDroppedError);
+	});
+
+	it("finishes a custom prompt admitted just before disposal began", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		const prompting = session.promptCustomMessage(card("CUSTOM_BEFORE_DISPOSE"), { throwOnDrop: true });
+		session.beginDispose();
+		expect(await prompting).toBe(true);
+		await session.dispose();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CUSTOM_BEFORE_DISPOSE");
+		expect(agentEnds).toEqual([true]);
+	});
+
 	/** Runs `onFirst` inside the first preparation's stored-prompt step of the next turn this session prepares. */
 	function interruptFirstPreparation(target: AgentSession, onFirst: () => void): () => void {
 		const applyPendingPrompt = target.applyPendingPrompt.bind(target);

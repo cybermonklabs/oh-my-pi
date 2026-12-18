@@ -293,8 +293,8 @@ async function runPrintModeCore(
 	let admittedAgentTurn = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
-	// The drop of an input the session handed back unserved (it was disposing, say): the run fails, and no earlier
-	// answer is printed as that input's.
+	// The drop of an input the session handed back unserved (it was disposing, say): no earlier answer is printed as
+	// that input's, and the run fails unless a signal's teardown owns its exit.
 	let droppedInput: PromptDroppedError | undefined;
 	// The route stop the last run ended with, when the router let no request go out. Only a run that starts clears
 	// it: an input that starts none (a local extension command) leaves the last run's outcome as the result.
@@ -527,11 +527,12 @@ async function runPrintModeCore(
 			);
 		} catch (error) {
 			if (!(error instanceof PromptDroppedError)) throw error;
-			// The session handed the input back with no turn. A cost-cap refusal reports itself below and a signal's
-			// teardown owns the exit; any other drop leaves this input unserved.
-			if (session.costCapRefusal !== costCapRefusalBeforeTurn || signalTeardownActive()) return;
+			// The session handed the input back with no turn. A cost-cap refusal reports itself below. Any other drop
+			// leaves this input unserved, so no earlier answer is printed as its result; a signal's teardown still owns
+			// the error report and the exit status then.
+			if (session.costCapRefusal !== costCapRefusalBeforeTurn) return;
 			droppedInput = error;
-			writeStderrLine(`Error: ${error.message}`);
+			if (!signalTeardownActive()) writeStderrLine(`Error: ${error.message}`);
 		}
 	};
 
@@ -729,7 +730,16 @@ async function runPrintModeCore(
 	}
 
 	await stderrTail;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired || droppedInput) {
+	// A signal's teardown owns the exit status of a run whose input it dropped (postmortem: 130/143/129).
+	const droppedFailure = droppedInput !== undefined && !signalTeardownActive();
+	if (
+		terminalFailure ||
+		durabilityFailure ||
+		strictMCPFailure ||
+		builtinFailed ||
+		asyncWaitExpired ||
+		droppedFailure
+	) {
 		return 1;
 	}
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
