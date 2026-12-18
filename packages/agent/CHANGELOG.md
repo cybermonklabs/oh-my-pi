@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut; then the run ends on that turn.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
