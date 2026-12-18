@@ -231,6 +231,13 @@ export interface SessionBlobTier {
 	backfillReferences?(sessionPath: string, hashes: readonly string[]): Promise<void>;
 	/** Of `hashes`, the ones a session's reference names. */
 	referenced?(hashes: readonly string[]): Promise<Set<string>>;
+	/**
+	 * The files of a session's tree (its artifacts directory `dir`, no separator after it) whose bytes the tier
+	 * keeps: each reference row under `dir` whose path the kept-file rule keeps and that is no session's own path (a
+	 * subagent's transcript or a draft, kept as rows), with the SHA-256 of the blob it names (see
+	 * `session-tree-files.ts`). Optional: a tier without it keeps no session file.
+	 */
+	files?(dir: string): Promise<Array<{ path: string; sha256: string }>>;
 }
 
 /** What {@link SessionBlobTier.sweep} found and deleted. */

@@ -12,6 +12,7 @@
  * breaks the order fails here. Each kind's sequence is printed (`LOCK ORDER`).
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fsp from "node:fs/promises";
 import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
@@ -205,6 +206,11 @@ describe("SqlSessionStorage lock order", () => {
 				for (const path of [`${dir}/gone-z.jsonl`, `${dir}/gone-y.jsonl`]) {
 					await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [path, hashes[3]]);
 				}
+				// Two session tree files' references (see session-tree-files.ts): one under a stored transcript's tree,
+				// which the sweep keeps, and one under a tree whose transcript is gone, which it drops.
+				for (const path of [`${b.slice(0, -6)}/9.bash.log`, `${dir}/2026-11-19T00-00-00-000Z_gone/9.bash.log`]) {
+					await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [path, hashes[3]]);
+				}
 
 				const kinds: Array<[string, () => Promise<unknown>]> = [
 					[
@@ -233,6 +239,19 @@ describe("SqlSessionStorage lock order", () => {
 					[
 						"open-time write-back",
 						() => storage.blobTier.reference(c, [hashes[5] as string, hashes[0] as string]),
+					],
+					[
+						"session tree reconcile, a file added, then changed and another removed",
+						async () => {
+							const tree = c.slice(0, -6);
+							await fsp.mkdir(tree, { recursive: true });
+							await Bun.write(`${tree}/0.bash.log`, "spill");
+							await Bun.write(`${tree}/1.bash.log`, "removed next");
+							await storage.drain(c);
+							await fsp.rm(`${tree}/1.bash.log`);
+							await Bun.write(`${tree}/0.bash.log`, "spill, changed");
+							await storage.drain(c);
+						},
 					],
 					["replacing rename, source before destination", () => storage.rename(a, c)],
 					["delete with artifacts", () => storage.deleteSessionWithArtifacts(d)],

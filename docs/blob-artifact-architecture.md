@@ -198,6 +198,7 @@ Read tool integration:
 - `ArtifactManager` scans existing `{id}.*.log` files once on first allocation and continues numbering.
 - `AgentOutputManager` scans existing `.md` and child `.jsonl` IDs and continues name suffixing.
 - `SessionManager` rehydrates blob refs to base64/data URLs on load.
+- Under a session storage whose blob tier keeps files (SQL storage), the tier reconciles each session's tree with the store (from the session's first transcript write, every 30 seconds until its last holder lets it go, and at every drain): each new or changed file becomes a blob referenced from its own path, and a file this process saw deleted loses its reference. No writer names its files. Opening a session whose tree is not on disk writes the stored tree back, checked against its hashes, before any artifact id is allocated, and new ids start past every id the loaded entries link. So a session resumed in a new pod, or moved off another machine, reads `artifact://`, `agent://` and its other tree files byte for byte; a kill loses at most the last 30 seconds of non-transcript files (plus the time a reconcile takes). The kept files are every regular file of the tree except `*.jsonl`, dotfiles, `*.tmp`/`*.tmp-<uuid>`, and `local/` apart from `local/<digits>.log`, which is where upstream's `local://` layout puts spills. See [`src/session/session-tree-files.ts`](../packages/coding-agent/src/session/session-tree-files.ts) and `docs/session.md` ("Session tree files").
 
 ### Fork
 

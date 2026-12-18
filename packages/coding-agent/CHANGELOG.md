@@ -37,6 +37,7 @@
 
 ### Added
 
+- Under SQL session storage a session's tree files (spilled tool output, subagent outputs, any file a tool writes beside the transcript) are kept in the session database by a reconcile every 30 seconds while the session is open and at every flush and close, so a session resumed in a new pod or moved off another machine reads `artifact://` and `agent://` byte for byte (a kill loses at most the last 30 seconds of those files, plus the time a reconcile takes); `omp gc --blobs` keeps them while the session is stored, and a session move takes them along
 - Added `hindsight.retainMode: append`: one Hindsight document per session, appended to, with tool actions as turns, configurable metadata, entities and cut texts, and references in the recall output
 - Extensions can use `ctx.withdrawQueued` to remove tagged input from a queue or stop `sendUserInput` from queuing it. Input that starts its own run and live steering already sent are reported as taken and follow ordinary abort behavior. Withdrawal does not undo a local command or release a model-call hold for an input withdrawn before queueing. If withdrawing a dequeued input rolls back a prewalk switch, the restored model keeps its inherited prompt-cache key. Queued input authorizes model aliases when the session records it. A tool in the same live response can use an alias once the provider accepts its input.
 - `--resume-in-cwd` keeps the launch directory for a named resume and its restored subagents that shared the original project, without moving session files.

@@ -39,7 +39,7 @@ import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "@oh-my-pi/
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
-import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { moveFileAcrossDevices, placeFileWithoutReplacing } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
@@ -258,6 +258,7 @@ import {
 	sessionLeaseRoot,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import { restoreSessionTreeFiles } from "./session-tree-files";
 import {
 	copyTranscriptTree,
 	moveTranscriptTree,
@@ -494,24 +495,35 @@ function artifactIdOf(name: string): string | undefined {
 	return /^(\d+)\./.exec(name)?.[1];
 }
 
+/** An artifact link in an entry's JSON text: `artifact://<id>`. */
+const ARTIFACT_LINK = /artifact:\/\/(\d+)/g;
+/** Above any id an artifact counter reaches: a larger `artifact://<id>` in an entry's text is no link omp wrote. */
+const MAX_LINKED_ARTIFACT_ID = 2 ** 31;
+
+/** One past the largest artifact id `entries` link (`artifact://<id>`), or 0 when they link none. */
+function linkedArtifactIdFloor(entries: readonly SessionEntry[]): number {
+	let floor = 0;
+	for (const entry of entries) {
+		for (const match of JSON.stringify(entry).matchAll(ARTIFACT_LINK)) {
+			const id = Number(match[1]);
+			if (id < MAX_LINKED_ARTIFACT_ID && id + 1 > floor) floor = id + 1;
+		}
+	}
+	return floor;
+}
+
 /**
  * Move one directory entry without replacing anything that has appeared at
- * `to` since the caller listed the destination. `link(2)` refuses an existing
- * target where `rename(2)` would silently overwrite it; where hard links are
- * unavailable an exclusive copy keeps the same guarantee. A directory rename
- * only ever replaces an empty directory, which is harmless.
+ * `to` since the caller listed the destination (see
+ * {@link placeFileWithoutReplacing}). A directory rename only ever replaces an
+ * empty directory, which is harmless.
  */
 async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: boolean): Promise<void> {
 	if (isDirectory) {
 		await fs.promises.rename(from, to);
 		return;
 	}
-	try {
-		await fs.promises.link(from, to);
-	} catch (err) {
-		if (isEexist(err)) throw err;
-		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
-	}
+	await placeFileWithoutReplacing(from, to);
 	try {
 		await fs.promises.unlink(from);
 	} catch (err) {
@@ -6196,10 +6208,14 @@ export class SessionManager {
 		if (this.#artifactManager && this.#artifactManagerSessionFile === sessionFile) return this.#artifactManager;
 
 		const pendingCopy = this.#pendingArtifactCopy;
+		// Under a storage that keeps the session's tree files (see session-tree-files.ts), a file the store never got
+		// (written in the last moments before a kill) is missing wherever the session opens: new ids start past every
+		// id the loaded entries link, so no old link comes to name a new file. Read once, at the first allocation.
 		this.#artifactManager = new ArtifactManager(
 			sessionFile.slice(0, -JSONL_SUFFIX_LENGTH),
 			pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
 			this.getSeanceSourceArtifactsDir() ?? undefined,
+			this.#storage.blobTier?.files ? linkedArtifactIdFloor(this.#entries) : undefined,
 		);
 		this.#artifactManagerSessionFile = sessionFile;
 		return this.#artifactManager;
@@ -6791,6 +6807,9 @@ export class SessionManager {
 					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 				);
 			}
+			// A session opened where its tree is not on disk (a new pod, a session moved off another machine) gets back
+			// the files the store keeps before anything allocates an artifact id or reads one (session-tree-files.ts).
+			await restoreSessionTreeFiles(resolvedSessionFile, this.#storage.blobTier);
 			// Every await of the load runs before the new file is set, so the file, the id and the entries change in
 			// one step: a write in between would claim the session left's id at the new file's path. The load itself
 			// migrates the entries, applies their prune and patch records, and gives the blobs they name their

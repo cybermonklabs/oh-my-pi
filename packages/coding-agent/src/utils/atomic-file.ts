@@ -212,3 +212,17 @@ export async function replaceFileAcrossDevices(source: string, destination: stri
 		logger.warn("Failed to remove moved file's source", { source, error: toError(error).message });
 	});
 }
+
+/**
+ * Give the finished file at `source` the name `target` too, unless something is there: `link(2)` refuses an existing
+ * target where `rename(2)` would replace it, and where hard links are unavailable an exclusive copy keeps the same
+ * guarantee. Throws `EEXIST` when something is there; `source` stays.
+ */
+export async function placeFileWithoutReplacing(source: string, target: string): Promise<void> {
+	try {
+		await fs.promises.link(source, target);
+	} catch (error) {
+		if (isEexist(error)) throw error;
+		await fs.promises.copyFile(source, target, fs.constants.COPYFILE_EXCL);
+	}
+}

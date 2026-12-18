@@ -50,6 +50,17 @@ import {
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
+import {
+	isKeptSessionTreeFile,
+	listSessionTree,
+	readSyncRecord,
+	type SessionTreeFileStat,
+	sessionTreeFileOwners,
+	sessionTreeRoot,
+	storedTreeFiles,
+	writeStoredFiles,
+	writeSyncRecord,
+} from "./session-tree-files";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
 
 /**
@@ -582,8 +593,9 @@ interface DialectQueries {
 	maxPacket: Statement | undefined;
 	/**
 	 * The reference table, `<table>_refs`: one row per session path and blob
-	 * hash its transcript names, and per parted blob (`blob:sha256:<hash>`)
-	 * and each of its parts.
+	 * hash its transcript names, per parted blob (`blob:sha256:<hash>`) and
+	 * each of its parts, and per file of a session's tree the tier keeps (the
+	 * file's own path and its bytes' hash, see `session-tree-files.ts`).
 	 */
 	createRefsTable: string;
 	/** The reference table's index on `sha256` (PostgreSQL and SQLite; MySQL's is in its `CREATE TABLE`). */
@@ -592,6 +604,12 @@ interface DialectQueries {
 	insertRef: Statement;
 	/** The references of `count` paths (path and hash), bound as `@p0` to `@p<count - 1>`. */
 	refsOf(count: number): Statement;
+	/**
+	 * The references (path and hash) whose path lies under `@dir`, a session's tree with its separator, by the
+	 * directory's range with the prefix compared exactly ({@link DialectQueries.deleteStagedUnder}'s compare); read
+	 * without a lock. On PostgreSQL no index of the reference table holds `path COLLATE "C"`, so it reads the table.
+	 */
+	fileRefs: Statement;
 	/**
 	 * Of `count` hashes, the ones a reference row names, read without a lock: a delete's on PostgreSQL and SQLite
 	 * (MySQL's is {@link referencedOne}), and a marked `gc`'s check of its local blob files on every dialect.
@@ -606,11 +624,16 @@ interface DialectQueries {
 	deleteRef: Statement;
 	/**
 	 * The references (path and hash) of session paths that have no session row (deleted by a build that kept no
-	 * references): neither a parted blob's nor the mark {@link REFS_COMPLETE_PATH}.
+	 * references, or a file of a session tree whose transcript may be gone): neither a parted blob's nor the mark
+	 * {@link REFS_COMPLETE_PATH}. The sweep keeps a tree file's reference while a transcript whose tree holds it
+	 * has a row (see `sessionTreeFileOwners`).
 	 */
 	danglingRefs: Statement;
-	/** PostgreSQL and SQLite: drop the reference of `@path` to `@sha256` while `@path` has no session row. */
-	deleteDanglingRef: Statement;
+	/**
+	 * PostgreSQL and SQLite: drop the reference of `@path` to `@sha256` while none of `count` paths, its keepers
+	 * (`@k0` to `@k<count - 1>`: `@path` and the transcripts whose trees hold it), has a session row.
+	 */
+	deleteDanglingRef(count: number): Statement;
 	/**
 	 * PostgreSQL and MySQL: lock exclusive, in path order, the session rows of
 	 * `count` paths, with `under` every row under `@dir` too, by the
@@ -1164,6 +1187,21 @@ type UnderDirectory = {
 	/** The directory with its final "/" made "0": where its key range ends. */
 	dir_end: string;
 };
+
+/**
+ * The range of every path under `dir` (with its final separator): from `dir` without that separator up to `dir`
+ * with it raised by one character ("/" to "0"). In code-point order (PostgreSQL's `COLLATE "C"`) and under MySQL's
+ * PAD SPACE every path under `dir` sorts within it, whatever follows the separator.
+ */
+function directoryRange(dir: string): UnderDirectory {
+	const stem = dir.slice(0, -1);
+	return {
+		dir,
+		len: [...dir].length,
+		stem,
+		dir_end: `${stem}${String.fromCharCode(dir.charCodeAt(dir.length - 1) + 1)}`,
+	};
+}
 
 /** What `#lockSessionRowsForWrite` answers. */
 interface LockedSessionRows {
@@ -2810,6 +2848,7 @@ function buildQueries(
 				(mysql ? "ON DUPLICATE KEY UPDATE path = path" : "ON CONFLICT (path, sha256) DO NOTHING"),
 		),
 		refsOf: count => sql(`SELECT sha256, path FROM ${refs} WHERE path IN (${inList("p", count)})`),
+		fileRefs: sql(`SELECT path, sha256 FROM ${refs} WHERE ${underDirectory("path")}`),
 		referenced: count => sql(`SELECT DISTINCT sha256 FROM ${refs} WHERE sha256 IN (${inList("h", count)})`),
 		referencedOne: mysql ? sql(`SELECT sha256 FROM ${refs} WHERE sha256 = @h LIMIT 1 LOCK IN SHARE MODE`) : undefined,
 		deleteRef: sql(`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256`),
@@ -2818,13 +2857,14 @@ function buildQueries(
 				`WHERE substr(r.path, 1, ${BLOB_PARTS_PATH.length}) <> '${BLOB_PARTS_PATH}' AND r.path <> '${REFS_COMPLETE_PATH}' ` +
 				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = r.path)`,
 		),
-		// The statement looks for the session row again: PostgreSQL's look sees every commit before it, and SQLite
+		// The statement looks for the session rows again: PostgreSQL's look sees every commit before it, and SQLite
 		// runs one writer at a time. MySQL's sweep reads the rows itself and drops each reference by its key (see
 		// #dropDanglingRefs).
-		deleteDanglingRef: sql(
-			`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256 ` +
-				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = @path)`,
-		),
+		deleteDanglingRef: count =>
+			sql(
+				`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256 ` +
+					`AND NOT EXISTS (SELECT 1 FROM ${table} AS k WHERE k.path IN (${inList("k", count)}))`,
+			),
 		lockSessionRowsForWrite:
 			adapter === "sqlite"
 				? undefined
@@ -3510,9 +3550,24 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		return this.#backend.sweepExpiredLeases();
 	}
 
+	/** {@link IndexedSessionStorage.holdPath}; a holder also keeps its session's tree reconciled (see {@link SqlBlobTier.releaseTree}). */
+	override holdPath(path: string): void {
+		super.holdPath(path);
+		this.#backend.blobs.holdTree(path);
+	}
+
+	/** {@link IndexedSessionStorage.releasePath}; the last holder of a session's tree stops its reconciles. */
+	override releasePath(path: string): void {
+		super.releasePath(path);
+		this.#backend.blobs.releaseTree(path);
+	}
+
 	/**
 	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
-	 * then the claim releases in flight, so a closed session's lease is gone.
+	 * then a reconcile of the session tree of `path` (of every tree this
+	 * process wrote a transcript of, without `path`; see
+	 * {@link SqlBlobTier.reconcileTrees}), then the claim releases in flight,
+	 * so a closed session's lease is gone and its files are in the store.
 	 */
 	override async drain(path?: string): Promise<void> {
 		try {
@@ -3521,6 +3576,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
 			await this.#backend.blobs.land().catch(() => undefined);
+			await this.#backend.blobs.reconcileTrees(path);
 		} finally {
 			await this.#backend.releasesSettled();
 		}
@@ -3562,10 +3618,15 @@ export class SqlSessionStorage extends IndexedSessionStorage {
  * image and writes no reference: it closes r. A drain
  * ({@link SqlSessionStorage.drain}, which lands every queued blob) is a call
  * of its own and one land, so it closes at most r more, however many blobs
- * stay queued.
+ * stay queued, then a reconcile of each session tree it covers
+ * ({@link reconcileTrees}): per tree at most one read of its references (the
+ * first), one land, and one reference transaction, r closes each.
  *
  * Bytes that do not hash to their reference are never stored. A blob larger
  * than one row takes is stored as parts (see {@link BLOB_PARTS_PATH}).
+ *
+ * The tier also keeps the files of each session tree this process writes a
+ * transcript of (see `session-tree-files.ts` and {@link reconcileTrees}).
  */
 class SqlBlobTier implements SessionBlobTier {
 	readonly #backend: SqlSessionStorageBackend;
@@ -3575,6 +3636,12 @@ class SqlBlobTier implements SessionBlobTier {
 	/** The last error of each queued blob whose write failed. */
 	readonly #failed = new Map<string, Error>();
 	#tail: Promise<void> = Promise.resolve();
+	/** The session trees this process keeps, by their session's transcript (see {@link keepTree}). */
+	readonly #trees = new Map<string, SessionTree>();
+	/** How many holders of a session file of each tree there are, by the tree's session transcript (see {@link releaseTree}). */
+	readonly #treeHolds = new Map<string, number>();
+	/** Where a tree file a reconcile stores is on this machine, by its blob's hash: a land after a delete reads it again. */
+	readonly #fileSources = new Map<string, string>();
 
 	constructor(backend: SqlSessionStorageBackend) {
 		this.#backend = backend;
@@ -3620,21 +3687,30 @@ class SqlBlobTier implements SessionBlobTier {
 	}
 
 	/**
-	 * Queue again, from this machine's blob store, each of `hashes` whose row a
-	 * delete took after it landed. Answers the hashes it queued; one this
-	 * machine no longer holds is not among them.
+	 * Queue again, from this machine's blob store or the session tree file a
+	 * reconcile stored it from, each of `hashes` whose row a delete took after
+	 * it landed. Answers the hashes it queued; one this machine no longer
+	 * holds is not among them.
 	 */
 	async reland(hashes: readonly string[]): Promise<string[]> {
 		const queued: string[] = [];
 		for (const hash of hashes) {
 			const mimeType = this.#landed.get(hash);
 			this.#landed.delete(hash);
-			const data = await localBlob(hash);
+			const data = (await localBlob(hash)) ?? (await this.#treeFileBytes(hash));
 			if (!data) continue;
 			this.store(hash, data, mimeType);
 			queued.push(hash);
 		}
 		return queued;
+	}
+
+	/** The bytes of the session tree file `hash` was stored from, while that file still holds them. */
+	async #treeFileBytes(hash: string): Promise<Buffer | null> {
+		const source = this.#fileSources.get(hash);
+		if (source === undefined) return null;
+		const data = await fs.promises.readFile(source).catch(() => null);
+		return data && blobSha256(data) === hash ? data : null;
 	}
 
 	/** One land's pass over the queued blobs, in the order they were queued (see {@link SqlBlobTier}). */
@@ -3767,6 +3843,312 @@ class SqlBlobTier implements SessionBlobTier {
 
 	referenced(hashes: readonly string[]): Promise<Set<string>> {
 		return this.#backend.referencedBlobs(hashes);
+	}
+
+	files(dir: string): Promise<Array<{ path: string; sha256: string }>> {
+		return this.#backend.fileRefs(dir);
+	}
+
+	/**
+	 * Keep the tree of `path`'s session (see `session-tree-files.ts`): a reconcile now, then one every
+	 * {@link TREE_RECONCILE_MS} until its session's last holder lets it go ({@link releaseTree}). A writer's acts
+	 * start it: a transcript write of the session, a claim of this store taking it (`claim`), and a
+	 * drain naming it ({@link reconcileTrees}). Answers the tree, `undefined` for a path that is no transcript.
+	 */
+	keepTree(path: string): SessionTree | undefined {
+		const root = sessionTreeRoot(path);
+		if (root === undefined) return undefined;
+		let tree = this.#trees.get(root);
+		if (!tree || tree.released) {
+			// A stopped tree's reconcile may still run: the new tree's first one starts after it.
+			const after = tree?.running;
+			tree = {
+				root,
+				dir: root.slice(0, -".jsonl".length),
+				seen: new Map(),
+				lastRun: 0,
+				claimed: false,
+				released: false,
+				after,
+			};
+			this.#trees.set(root, tree);
+		}
+		// A tree this process keeps under a claim is reconciled only while the claim holds (see #reconcile).
+		tree.claimed ||= this.#backend.claimsPath(root);
+		this.#schedule(tree);
+		return tree;
+	}
+
+	/**
+	 * {@link SqlSessionStorage.holdPath}: a holder of `path` (a session opened through `SessionManager`) keeps its
+	 * session's tree from now on ({@link keepTree}). A reconcile by a store that does not write the session is safe:
+	 * it decides each file by the tree's sync record (see #reconcile), so it never undoes the writer's changes.
+	 */
+	holdTree(path: string): void {
+		const root = sessionTreeRoot(path);
+		if (root === undefined) return;
+		this.#treeHolds.set(root, (this.#treeHolds.get(root) ?? 0) + 1);
+		this.keepTree(path);
+	}
+
+	/**
+	 * {@link SqlSessionStorage.releasePath}: once no holder is left, the tree's reconciles stop and the tree is
+	 * forgotten (a close drained it first). A tree no holder ever held (a writer through the storage alone) is kept
+	 * until the process ends.
+	 */
+	releaseTree(path: string): void {
+		const root = sessionTreeRoot(path);
+		if (root === undefined) return;
+		const holds = (this.#treeHolds.get(root) ?? 0) - 1;
+		if (holds > 0) {
+			this.#treeHolds.set(root, holds);
+			return;
+		}
+		this.#treeHolds.delete(root);
+		const tree = this.#trees.get(root);
+		if (tree) this.#stopTree(tree);
+	}
+
+	/**
+	 * Stop `tree`: no reconcile is scheduled again, and it leaves the map once no reconcile of it runs (the end of the
+	 * one running takes it out). The next {@link keepTree} of its session starts a tree afresh.
+	 */
+	#stopTree(tree: SessionTree): void {
+		clearTimeout(tree.timer);
+		tree.timer = undefined;
+		tree.released = true;
+		if (!tree.running && this.#trees.get(tree.root) === tree) this.#trees.delete(tree.root);
+	}
+
+	/** Start a timer for `tree`'s next reconcile, {@link TREE_RECONCILE_MS} after the last began, unless one waits or runs. */
+	#schedule(tree: SessionTree): void {
+		if (tree.timer || tree.running || tree.released) return;
+		const wait = Math.max(0, tree.lastRun + TREE_RECONCILE_MS - Date.now());
+		const timer = setTimeout(() => {
+			tree.timer = undefined;
+			void this.#run(tree);
+		}, wait);
+		timer.unref?.();
+		tree.timer = timer;
+	}
+
+	/**
+	 * Reconcile now the tree of `path`'s session, or, without `path`, every tree this process keeps: a drain's, so a
+	 * flush or a close leaves every file of its tree in the store. Waits for a reconcile running. Never rejects: a
+	 * failure is warned about, and the next reconcile tries again.
+	 */
+	async reconcileTrees(path?: string): Promise<void> {
+		const trees = path === undefined ? [...this.#trees.values()] : [this.keepTree(path)];
+		await Promise.all(
+			trees.map(async tree => {
+				if (!tree) return;
+				await tree.running;
+				await this.#run(tree);
+			}),
+		);
+	}
+
+	/** Stop `path`'s tree, as a session delete or a move leaves it: its next write starts it afresh. */
+	forgetTree(path: string): void {
+		const tree = this.#trees.get(path);
+		if (tree) this.#stopTree(tree);
+	}
+
+	/**
+	 * One reconcile of `tree`, after the one running; then, while the session is held or claimed in this process, the
+	 * next is scheduled, after a failure too. A tree no one holds (a writer through the storage alone) is reconciled
+	 * again only at its next write or drain.
+	 */
+	#run(tree: SessionTree): Promise<void> {
+		if (tree.running) return tree.running;
+		clearTimeout(tree.timer);
+		tree.timer = undefined;
+		tree.lastRun = Date.now();
+		const running = this.#reconcile(tree)
+			.catch(error => {
+				logger.warn("A session's files did not reach the session database yet", {
+					tree: tree.dir,
+					error: toError(error).message,
+				});
+			})
+			.finally(() => {
+				tree.running = undefined;
+				if (tree.released) {
+					if (this.#trees.get(tree.root) === tree) this.#trees.delete(tree.root);
+					return;
+				}
+				if (this.#treeHolds.has(tree.root) || this.#backend.claimsPath(tree.root)) this.#schedule(tree);
+			});
+		tree.running = running;
+		return running;
+	}
+
+	/**
+	 * Bring `tree`, the store's references under it and the tree's sync record (`readSyncRecord`: the hash this
+	 * machine last stored or restored for each file) together. For each kept file, by its bytes on disk (hashed only
+	 * when its size or time changed since this process last hashed it), its stored version and its recorded one:
+	 * - the same on disk and in the store: recorded;
+	 * - on disk, not in the store, or differing from a store that still holds the recorded version (a change made
+	 *   here): stored, as a blob referenced from its own path;
+	 * - missing from disk, the store still holding the recorded version (deleted here): its reference dropped;
+	 * - otherwise (the store changed since this machine's record, or this machine has no record of the file): the
+	 *   stored version is written to disk (`writeStoredFiles`, never over a change made meanwhile), so a copy another
+	 *   machine left behind gets the session's last stored versions and never replaces them.
+	 * A path the store references twice is left alone. The references change in one transaction (see
+	 * {@link SqlSessionStorageBackend.referenceTreeFiles}), and the record follows what committed and what was
+	 * written, so a failure leaves the record as it was and the next reconcile decides again. The store's references
+	 * and the record are read once per tree in a process (the first time the tree's folder exists), then kept in step
+	 * with this process's own changes. A tree this process keeps under a claim it no longer holds is not reconciled,
+	 * and is stopped.
+	 */
+	async #reconcile(tree: SessionTree): Promise<void> {
+		await tree.after;
+		tree.after = undefined;
+		if (tree.claimed && !this.#backend.claimsPath(tree.root)) {
+			this.#stopTree(tree);
+			return;
+		}
+		const onDisk = await listSessionTree(tree.dir);
+		if (tree.stored === undefined || tree.synced === undefined) {
+			if (onDisk.size === 0 && !(await fs.promises.lstat(tree.dir).catch(() => undefined))) return;
+			tree.stored = storedTreeFiles(await this.#backend.fileRefs(tree.dir));
+			tree.synced = await readSyncRecord(tree.dir);
+		}
+		const { stored, synced } = tree;
+		const local = new Map<string, { sha256: string; data?: Buffer }>();
+		for (const [file, stat] of onDisk) {
+			const seen = tree.seen.get(file);
+			if (seen?.size === stat.size && seen.mtimeMs === stat.mtimeMs) {
+				local.set(file, { sha256: seen.sha256 });
+				continue;
+			}
+			const data = await readTreeFile(file);
+			if (!data) continue;
+			const sha256 = blobSha256(data);
+			tree.seen.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, sha256 });
+			local.set(file, { sha256, data });
+		}
+		for (const file of tree.seen.keys()) if (!local.has(file)) tree.seen.delete(file);
+		const changes: TreeFileChange[] = [];
+		const fetch = new Map<string, string[]>();
+		const expected = new Map<string, SessionTreeFileStat | null>();
+		let recorded = false;
+		for (const file of new Set([...local.keys(), ...stored.keys(), ...synced.keys()])) {
+			const here = local.get(file);
+			const kept = stored.get(file);
+			const last = synced.get(file);
+			if (kept === null) continue;
+			if (here?.sha256 === kept) {
+				if (kept !== undefined && last !== kept) {
+					synced.set(file, kept);
+					recorded = true;
+				}
+				continue;
+			}
+			if (here === undefined && kept === undefined) {
+				recorded = synced.delete(file) || recorded;
+				continue;
+			}
+			if (here === undefined) {
+				if (last === kept) changes.push({ path: file, sha256: null });
+				else {
+					fetch.set(kept as string, [...(fetch.get(kept as string) ?? []), file]);
+					expected.set(file, null);
+				}
+				continue;
+			}
+			if (kept === undefined || last === kept) {
+				const data = here.data ?? (await readTreeFile(file));
+				if (!data || blobSha256(data) !== here.sha256) continue;
+				this.store(here.sha256, data, undefined);
+				this.#fileSources.set(here.sha256, file);
+				changes.push({ path: file, sha256: here.sha256 });
+				continue;
+			}
+			fetch.set(kept, [...(fetch.get(kept) ?? []), file]);
+			expected.set(file, onDisk.get(file) ?? null);
+		}
+		try {
+			if (changes.length > 0) {
+				await this.land(changes.flatMap(change => (change.sha256 === null ? [] : [change.sha256])));
+				for (const change of await this.#backend.referenceTreeFiles(tree.root, changes)) {
+					recorded = true;
+					if (change.sha256 === null) {
+						stored.delete(change.path);
+						synced.delete(change.path);
+					} else {
+						stored.set(change.path, change.sha256);
+						synced.set(change.path, change.sha256);
+					}
+				}
+			}
+			const read = (hashes: readonly string[], visit: (hash: string, data: Buffer) => Promise<void>) =>
+				this.read(hashes, visit);
+			for (const file of fetch.size > 0 ? await writeStoredFiles(tree.dir, fetch, read, expected) : []) {
+				const kept = stored.get(file);
+				const info = await fs.promises.lstat(file).catch(() => undefined);
+				if (typeof kept !== "string" || !info) continue;
+				tree.seen.set(file, { size: info.size, mtimeMs: info.mtimeMs, sha256: kept });
+				synced.set(file, kept);
+				recorded = true;
+			}
+		} finally {
+			for (const change of changes) {
+				if (change.sha256 !== null && this.#fileSources.get(change.sha256) === change.path) {
+					this.#fileSources.delete(change.sha256);
+				}
+			}
+			if (recorded) await writeSyncRecord(tree.dir, synced);
+		}
+	}
+}
+
+/** How long a session tree waits between two reconciles (see `session-tree-files.ts`). */
+const TREE_RECONCILE_MS = 30_000;
+
+/** A session tree {@link SqlBlobTier} keeps, by its session's transcript `root`; its directory is `dir`. */
+interface SessionTree {
+	root: string;
+	dir: string;
+	/** The references the store holds under the tree, as this process knows them; `null` for a path with several. */
+	stored?: Map<string, string | null>;
+	/** The tree's sync record as this process knows it, read with `stored` (see `readSyncRecord`). */
+	synced?: Map<string, string>;
+	/** Each file this process found in the tree, with the size, time and hash it had then: a cache of hashes. */
+	seen: Map<string, { size: number; mtimeMs: number; sha256: string }>;
+	/** When the last reconcile began. */
+	lastRun: number;
+	timer?: Timer;
+	running?: Promise<void>;
+	/** This process keeps the tree under a claim of its own. */
+	claimed: boolean;
+	/** Stopped (see `#stopTree`): the last holder let it go, its claim is gone, or a move or delete left it. */
+	released: boolean;
+	/** The reconcile of the stopped tree this one replaced, which its first reconcile waits for. */
+	after?: Promise<void>;
+}
+
+/** A change a reconcile makes: `path` is to reference the blob `sha256` alone, or (`null`) nothing. */
+interface TreeFileChange {
+	path: string;
+	sha256: string | null;
+}
+
+/** A reference of a session tree's file (see `#treeFiles`), with the file's path within its tree. */
+interface TreeFileRef extends RefRow {
+	rel: string;
+}
+
+/** How a backend read runs one statement: inside a transaction (`run`), or alone without a lock (`#readOne`). */
+type BackendRead = (statement: Statement, values: StatementValues) => Promise<SqlSessionStorageResult>;
+
+/** The bytes of the tree file `file`, or `undefined` once it is gone. */
+async function readTreeFile(file: string): Promise<Buffer | undefined> {
+	try {
+		return await fs.promises.readFile(file);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
 	}
 }
 
@@ -4254,6 +4636,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		claim.paths.set(file, (claim.paths.get(file) ?? 0) + 1);
 		claim.headers.set(file, sessionId);
 		this.#leasedPaths.set(file, claim);
+		// A writer holds the session now: its tree is kept from here on (see SqlBlobTier.keepTree).
+		this.blobs.keepTree(file);
 		claim.refs++;
 		if (onLost) {
 			claim.listeners.add(onLost);
@@ -5951,11 +6335,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const rows: SessionStorageIndexEntry[] = [];
 		const under = this.#scopeReads === "range" ? this.#q.loadUnder : this.#q.loadUnderScan;
 		for (const dir of scope.dirs) {
-			const stem = dir.slice(0, -1);
-			// The range ends where the prefix's last character is raised by one (a separator "/" to "0"): every path
-			// that starts with `dir` sorts below it.
-			const end = `${stem}${String.fromCharCode(dir.charCodeAt(dir.length - 1) + 1)}`;
-			rows.push(...(await this.#indexRows("loadIndex", under, { dir, len: [...dir].length, stem, dir_end: end })));
+			rows.push(...(await this.#indexRows("loadIndex", under, directoryRange(dir))));
 		}
 		for (const batch of batches(scope.paths, BLOB_READ_BATCH)) {
 			rows.push(...(await this.#indexRows("loadIndex", this.#q.loadPaths(batch.length), listValues("p", batch))));
@@ -6653,6 +7033,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#addRefs(transaction, path, named, allowGone, true);
 			}),
 		);
+		this.blobs.keepTree(path);
 	}
 
 	/**
@@ -6740,6 +7121,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
 				}),
 			);
+			this.blobs.keepTree(path);
 		} catch (err) {
 			try {
 				await fenced(transaction => this.#deleteParts(transaction, staging));
@@ -6901,6 +7283,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#addRefs(transaction, path, named, allowGone);
 			}),
 		);
+		this.blobs.keepTree(path);
 	}
 
 	/**
@@ -7117,6 +7500,94 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#withBlobRefs(named, allowGone =>
 			this.#transaction("blob.reference", transaction => this.#addRefs(transaction, path, named, allowGone)),
 		);
+	}
+
+	/**
+	 * {@link SessionBlobTier.files}: the references of the files of the session tree `dir` (see
+	 * {@link #treeFiles}), read without a lock.
+	 */
+	async fileRefs(dir: string): Promise<TreeFileRef[]> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		return this.#treeFiles(
+			(statement, values) => this.#exclusive(() => this.#readOne("blob.read", statement, values)),
+			dir,
+		);
+	}
+
+	/**
+	 * The references of the files of the session tree `dir` (no separator after it), each with its path within the
+	 * tree: those under the tree's range that the kept-file rule keeps (see `session-tree-files.ts`) and that are no
+	 * session's own path (a subagent's transcript or a draft, which the store keeps as rows). The restore, the
+	 * reconcile and a move all read a tree through this. On PostgreSQL the range reads the whole reference table (see
+	 * {@link DialectQueries.fileRefs}).
+	 */
+	async #treeFiles(read: BackendRead, dir: string): Promise<TreeFileRef[]> {
+		const prefix = `${dir}${path.sep}`;
+		const rows = ((await read(this.#q.fileRefs, directoryRange(prefix))) as RefRow[])
+			.map(row => ({ ...row, rel: row.path.slice(prefix.length) }))
+			.filter(row => row.path.startsWith(prefix) && isKeptSessionTreeFile(row.rel));
+		const sessions = await this.#sessionPaths(read, [...new Set(rows.map(row => row.path))]);
+		return rows.filter(row => !sessions.has(row.path));
+	}
+
+	/** Of `paths`, the ones that have a session row, read in batches through `read`. */
+	async #sessionPaths(read: BackendRead, paths: readonly string[]): Promise<Set<string>> {
+		const present = new Set<string>();
+		for (const batch of batches(paths, BLOB_READ_BATCH)) {
+			for (const row of (await read(this.#q.loadPaths(batch.length), listValues("p", batch))) as PathRow[]) {
+				present.add(row.path);
+			}
+		}
+		return present;
+	}
+
+	/**
+	 * A tree reconcile's reference write (see {@link SqlBlobTier.reconcileTrees}): make each changed file of the
+	 * tree of `root` reference its blob alone, or nothing (a removal), in a transaction of its own under no session's
+	 * fence, as {@link backfillReferences}: a reference only keeps a blob. Only while `root` has a session row: gc
+	 * keeps a tree file's reference while a transcript whose tree holds it is stored, so every reference this
+	 * commits is one gc keeps, and a tree whose transcript is gone gets none. The changed paths' references are read,
+	 * the blob rows they and the new versions name locked shared in one pass ({@link #lockBlobRows}), then each
+	 * reference other than the new version's goes by its key and the new one goes in, as a replacing transcript
+	 * write changes its own ({@link #addRefs}). A blob a delete took after it landed is landed again from its file
+	 * ({@link #withBlobRefs}). Answers the changes it committed: none when `root` is not stored, and no new version
+	 * whose blob is gone for good.
+	 */
+	async referenceTreeFiles(root: string, changes: readonly TreeFileChange[]): Promise<TreeFileChange[]> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const named = new Set(changes.flatMap(change => (change.sha256 === null ? [] : [change.sha256])));
+		let committed: TreeFileChange[] = [];
+		await this.#withBlobRefs(named, allowGone =>
+			this.#transaction("blob.reference", async transaction => {
+				committed = [];
+				const stored = (await run(transaction, this.#q.loadPaths(1), listValues("p", [root]))) as PathRow[];
+				if (stored.length === 0) return;
+				const current = await this.#refsOf(
+					transaction,
+					changes.map(change => change.path),
+				);
+				const locked = await this.#lockBlobRows(transaction, [...named, ...current.map(row => row.sha256)]);
+				const latest = new Map(changes.map(change => [change.path, change.sha256]));
+				for (const row of current) {
+					if (latest.get(row.path) !== row.sha256) {
+						await run(transaction, this.#q.deleteRef, { path: row.path, sha256: row.sha256 });
+					}
+				}
+				const applied: TreeFileChange[] = [];
+				for (const change of changes) {
+					if (change.sha256 !== null && !locked.has(change.sha256)) continue;
+					if (change.sha256 !== null) {
+						await run(transaction, this.#q.insertRef, { path: change.path, sha256: change.sha256 });
+					}
+					applied.push(change);
+				}
+				this.#refsGone(root, named, locked, allowGone);
+				committed = applied;
+			}),
+		);
+		return committed;
 	}
 
 	/**
@@ -7415,7 +7886,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * that have no session row, then delete each blob row created before
 	 * `beforeMs` that no reference names and `referenced` (the hashes gc found
 	 * named in any session's transcript) lacks, as a session delete does (see
-	 * {@link #deleteOrphans}). Without `apply`, only counts.
+	 * {@link #deleteOrphans}). Without `apply`, only counts. The reference of a
+	 * file of a session's tree (see `session-tree-files.ts`) has no session row
+	 * at its path: it is kept while a transcript whose tree holds it
+	 * ({@link sessionTreeFileOwners}) has one, and dropped once none has.
 	 */
 	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
 		const opening = this.#pendingOpen();
@@ -7425,21 +7899,33 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const dangling = (await this.#exclusive(() =>
 				this.#readOne("blob.sweep", this.#q.danglingRefs, {}),
 			)) as RefRow[];
+			// A reference is kept while its own path or a transcript whose tree holds it (see sessionTreeFileOwners) has
+			// a session row: its keepers. The drop below looks for those rows again.
+			const keepers = new Map(dangling.map(row => [row.path, [row.path, ...sessionTreeFileOwners(row.path)]]));
+			const stored = await this.#pathsWithRows([...new Set([...keepers.values()].flat())]);
 			const byHash = new Map<string, string[]>();
-			for (const row of dangling) byHash.set(row.sha256, [...(byHash.get(row.sha256) ?? []), row.path]);
+			for (const row of dangling) {
+				if (keepers.get(row.path)?.some(keeper => stored.has(keeper))) continue;
+				byHash.set(row.sha256, [...(byHash.get(row.sha256) ?? []), row.path]);
+			}
 			for (const batch of batches([...byHash.keys()].sort(), BLOB_READ_BATCH)) {
 				await this.#fencedTransaction("blob.sweep", [], async transaction => {
 					const look = this.#q.sessionRowsOf;
 					if (look) {
-						await this.#dropDanglingRefs(transaction, look, batch, byHash);
+						await this.#dropDanglingRefs(transaction, look, batch, byHash, keepers);
 						return;
 					}
-					// PostgreSQL's delete looks for the session row itself (see deleteDanglingRef); SQLite runs one
+					// PostgreSQL's delete looks for the session rows itself (see deleteDanglingRef); SQLite runs one
 					// writer at a time.
 					await this.#lockBlobRows(transaction, [], batch);
 					for (const sha256 of batch) {
 						for (const path of byHash.get(sha256) ?? []) {
-							await run(transaction, this.#q.deleteDanglingRef, { path, sha256 });
+							const looked = keepers.get(path) ?? [path];
+							await run(transaction, this.#q.deleteDanglingRef(looked.length), {
+								path,
+								sha256,
+								...listValues("k", looked),
+							});
 						}
 					}
 				});
@@ -7573,6 +8059,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (statementFailure?.error === err) throw new SessionAppendBatchRolledBackError(path, err);
 			throw err;
 		}
+		this.blobs.keepTree(path);
 	}
 
 	/**
@@ -7601,10 +8088,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// order (PostgreSQL's `COLLATE "C"`) and under MySQL's PAD SPACE every path under `dir` sorts within it,
 		// whatever follows the "/" (see DialectQueries.deleteStagedUnder). The lock of the rows under `dir` reads that
 		// range (#lockSessionRowsForWrite; on SQLite, which runs one writer at a time, a read of it).
-		const under: UnderDirectory | undefined =
-			dir === undefined
-				? undefined
-				: { dir, len: [...dir].length, stem: dir.slice(0, -1), dir_end: `${dir.slice(0, -1)}0` };
+		const under: UnderDirectory | undefined = dir === undefined ? undefined : directoryRange(dir);
 		const fences = this.#fencesOf(paths);
 		await this.#awaitClaims(fences);
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
@@ -7661,6 +8145,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// references read are those of the paths whose rows this delete took, and no other path's.
 			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
 		});
+		// A removed session's tree starts afresh if its transcript comes back; gc drops its files' references.
+		for (const removed of paths) this.blobs.forgetTree(removed);
 	}
 
 	/**
@@ -7821,6 +8307,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		this.#moveLease(src, dst);
+		// Both trees' references changed under the move: the next write of `dst` keeps its tree afresh.
+		this.blobs.forgetTree(src);
+		this.blobs.forgetTree(dst);
 	}
 
 	async #moveOnce(
@@ -7872,11 +8361,37 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// then insert into `dst`'s gap, where another rename's range can lie. `src`'s row is locked before this
 			// transaction's first read, and every write that adds a path's references takes its row first (the
 			// open-time write-back aside, which adds what the transcript names already), so the read misses none.
+			// The files of a transcript's tree (see session-tree-files.ts) move with it to the same paths under `dst`'s
+			// tree (#treeFileRefs), and whatever `dst`'s tree referenced before goes: a replaced session's files, or
+			// those a deleted session left for gc's sweep, which would otherwise stand beside the moved versions.
 			const moving = (await this.#refsOf(transaction, [src])).map(row => row.sha256);
-			const replaced = await this.#takeRefs(transaction, [dst], moving);
+			const read: BackendRead = (statement, values) => run(transaction, statement, values);
+			const movingFiles =
+				src.endsWith(".jsonl") && dst.endsWith(".jsonl")
+					? await this.#treeFiles(read, src.slice(0, -".jsonl".length))
+					: [];
+			// Of `dst`'s tree's references, those no other stored transcript keeps (see sessionTreeFileOwners) go: a
+			// replaced session's, or a deleted one's left for gc's sweep. A file a stored parent's tree holds stays: a
+			// subagent's files the parent's move just placed under it.
+			const underDst = dst.endsWith(".jsonl") ? await this.#treeFiles(read, dst.slice(0, -".jsonl".length)) : [];
+			const owners = new Map(
+				underDst.map(row => [row.path, sessionTreeFileOwners(row.path).filter(owner => owner !== dst)]),
+			);
+			const liveOwners = await this.#sessionPaths(read, [...new Set([...owners.values()].flat())]);
+			const replacedFiles = underDst.filter(row => !owners.get(row.path)?.some(owner => liveOwners.has(owner)));
+			const replaced = await this.#takeRefs(
+				transaction,
+				[dst, ...new Set(replacedFiles.map(row => row.path))],
+				[...moving, ...movingFiles.map(row => row.sha256)],
+			);
 			for (const sha256 of moving) {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
 				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
+			}
+			const dstTree = `${dst.slice(0, -".jsonl".length)}${path.sep}`;
+			for (const row of movingFiles) {
+				await run(transaction, this.#q.deleteRef, { path: row.path, sha256: row.sha256 });
+				await run(transaction, this.#q.insertRef, { path: `${dstTree}${row.rel}`, sha256: row.sha256 });
 			}
 			await this.#deleteOrphans(transaction, replaced);
 		});
@@ -7999,6 +8514,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return rows;
 	}
 
+	/** Of `paths`, the ones that have a session row, read without a lock and outside any transaction. */
+	#pathsWithRows(paths: readonly string[]): Promise<Set<string>> {
+		return this.#sessionPaths(
+			(statement, values) => this.#exclusive(() => this.#readOne("blob.sweep", statement, values)),
+			paths,
+		);
+	}
+
 	/**
 	 * MySQL and MariaDB: drop the references of `batch`'s blobs from the
 	 * paths `byHash` lists for each, paths that had no session row when the
@@ -8010,9 +8533,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * adds, moves or deletes a reference to one of these blobs takes the
 	 * blob's row before and keeps it until it commits, so the snapshot holds
 	 * each such write that committed, and none runs until this one commits.
-	 * A reference is dropped only where the snapshot has it and has no
-	 * session row at its path: a write creating the path meanwhile, not yet
-	 * committed, then waits for the blob's row and references it again.
+	 * A reference is dropped only where the snapshot has it and none of its
+	 * keepers (`keepers`: its path and the transcripts whose trees hold it,
+	 * see {@link sessionTreeFileOwners}) has a session row: a write creating
+	 * one of them meanwhile, not yet committed, then waits for the blob's row
+	 * and references it again.
 	 *
 	 * No session row is locked, nor a gap. A dangling path's row is often one
 	 * that was just deleted, which InnoDB keeps, delete-marked, until purge
@@ -8027,11 +8552,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		look: (count: number) => Statement,
 		batch: readonly string[],
 		byHash: ReadonlyMap<string, readonly string[]>,
+		keepers: ReadonlyMap<string, readonly string[]>,
 	): Promise<void> {
 		await this.#lockBlobRows(transaction, [], batch, false);
 		const paths = [...new Set(batch.flatMap(sha256 => byHash.get(sha256) ?? []))];
+		const looked = [...new Set(paths.flatMap(path => keepers.get(path) ?? [path]))];
 		const present = new Set<string>();
-		for (const group of batches(paths, BLOB_READ_BATCH)) {
+		for (const group of batches(looked, BLOB_READ_BATCH)) {
 			for (const row of (await run(transaction, look(group.length), listValues("p", group))) as PathRow[]) {
 				present.add(row.path);
 			}
@@ -8040,7 +8567,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const there = new Set((await this.#refsOf(transaction, paths)).map(row => `${row.sha256} ${row.path}`));
 		for (const sha256 of batch) {
 			for (const path of byHash.get(sha256) ?? []) {
-				if (present.has(path) || !there.has(`${sha256} ${path}`)) continue;
+				if ((keepers.get(path) ?? [path]).some(keeper => present.has(keeper))) continue;
+				if (!there.has(`${sha256} ${path}`)) continue;
 				await run(transaction, this.#q.deleteRef, { path, sha256 });
 			}
 		}

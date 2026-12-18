@@ -653,10 +653,15 @@ function answer(
 	if (sql.startsWith(`DELETE FROM ${REFS} `)) {
 		const sha256 = String(bound[1]);
 		const at = server.refs.findIndex(ref => ref.path === first && ref.sha256 === sha256);
-		// A dangling reference goes only while its path has no session row.
-		const kept = sql.includes(" NOT EXISTS ") && server.sessions.has(first);
+		// A dangling reference goes only while neither its path nor a transcript whose tree holds it has a row.
+		const kept =
+			sql.includes(" NOT EXISTS ") && [first, ...bound.slice(2).map(String)].some(path => server.sessions.has(path));
 		if (at >= 0 && !kept) server.refs.splice(at, 1);
 		return reply([]);
+	}
+	if (sql.startsWith(`SELECT path, sha256 FROM ${REFS} WHERE path COLLATE "C" >= `)) {
+		const dir = bound.map(String).find(value => value.endsWith("/")) ?? "";
+		return reply(server.refs.filter(ref => ref.path.startsWith(dir)).map(ref => ({ ...ref })));
 	}
 	if (sql.startsWith("SELECT r.path AS path, r.sha256 AS sha256 ")) {
 		return reply(
@@ -2257,6 +2262,15 @@ const OPERATIONS = {
 			);
 		},
 		sites: [[REFERENCED, "read"]],
+	},
+	files: {
+		async drive(fake) {
+			const spill = { path: `${FILE.slice(0, -".jsonl".length)}/0.bash.log`, sha256: ICON_HASH };
+			fake.server.refs.push(spill, { path: FILE, sha256: IMAGE_HASH });
+			const listed = { ...spill, rel: "0.bash.log" };
+			expect(await (await claiming(fake)).blobTier.files?.(FILE.slice(0, -".jsonl".length))).toEqual([listed]);
+		},
+		sites: [[/^SELECT path, sha256 FROM "public"\.omp_session_files_refs WHERE path COLLATE "C" >= /, "read"]],
 	},
 	claim: {
 		async drive(fake) {

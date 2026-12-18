@@ -105,6 +105,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	#initPromise: Promise<void> | null = null;
 	readonly #ready: Promise<void> | undefined;
 	readonly #reservedIdsDir: string | undefined;
+	readonly #idFloor: number;
 
 	/**
 	 * @param dir Directory that will hold artifact files. Created lazily on first save.
@@ -114,11 +115,15 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 * @param reservedIdsDir Read-only directory whose ids stay reserved: a seance
 	 *   fork allocates past its source's ids so `artifact://<n>` from the inherited
 	 *   transcript keeps naming the source artifact.
+	 * @param idFloor The lowest id to allocate: a session whose tree came back from
+	 *   the session store allocates past every id its loaded entries link, so a
+	 *   link to a file the store never got never comes to name a new file.
 	 */
-	constructor(dir: string, ready?: Promise<void>, reservedIdsDir?: string) {
+	constructor(dir: string, ready?: Promise<void>, reservedIdsDir?: string, idFloor = 0) {
 		this.#dir = dir;
 		this.#ready = ready;
 		this.#reservedIdsDir = reservedIdsDir;
+		this.#idFloor = idFloor;
 	}
 
 	/**
@@ -164,7 +169,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 				if (id > maxId) maxId = id;
 			}
 		}
-		this.#nextId = maxId + 1;
+		this.#nextId = Math.max(maxId + 1, this.#idFloor);
 	}
 
 	/**
