@@ -766,4 +766,26 @@ describe("fact recall respects source lifecycle", () => {
 			setSystemTime();
 		}
 	});
+
+	it("serves a cached memory ranking when a retired fact shares a ranked memory's id", async () => {
+		const beam = makeBeam();
+		beam.config.enhancedRecall = true;
+		insertWorking(beam, "wm-live", "release process notes", { importance: 0.6 });
+		insertWorking(beam, "src-retired", "older notes", { importance: 0.6 });
+		beam.db.run("UPDATE working_memory SET superseded_by = 'wm-live' WHERE id = 'src-retired'");
+		// The fact's id equals the ranked memory's id; facts are not ranked here.
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			["wm-live", beam.sessionId, "release process", "uses", "canary", "2026-05-30T00:00:00.000Z", 0.8, "src-retired"],
+		);
+		const options = { includeFacts: false, queryEmbedding: null };
+
+		const first = await recallEnhanced(beam, "release process notes", 10, options);
+		expect(first.map(row => row.id)).toContain("wm-live");
+		const put = spyOn(beam.caches.queryCache!, "put");
+		const second = await recallEnhanced(beam, "release process notes", 10, options);
+		expect(second.map(row => row.id)).toEqual(first.map(row => row.id));
+		// A cache hit stores nothing; a recomputed ranking is stored again.
+		expect(put).not.toHaveBeenCalled();
+	});
 });

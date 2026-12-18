@@ -199,8 +199,8 @@ describe("beam store free functions", () => {
 
 		const dest = makeState("dest-session");
 		expect(importFromDict(dest, exported)).toEqual({
-			working_memory: { inserted: 1, skipped: 0, overwritten: 0 },
-			episodic_memory: { inserted: 1, skipped: 0, overwritten: 0, embeddings_inserted: 0 },
+			working_memory: { inserted: 1, skipped: 0, overwritten: 0, id_conflicts: 0 },
+			episodic_memory: { inserted: 1, skipped: 0, overwritten: 0, embeddings_inserted: 0, id_conflicts: 0 },
 			scratchpad: { inserted: 1, updated: 0 },
 			consolidation_log: { inserted: 1 },
 		});
@@ -217,6 +217,50 @@ describe("beam store free functions", () => {
 		expect(get(dest, id)?.content).toBe("Exported working memory");
 		expect(dest.db.prepare("SELECT COUNT(*) AS count FROM scratchpad").get()).toEqual({ count: 1 });
 		expect(scratchpadRead(dest).map(row => row.content)).toEqual([]);
+	});
+
+	it("skips an imported row whose id the other tier already holds, in either direction and under force", () => {
+		const dest = makeState("dest-session");
+		const live = remember(dest, "Live working memory");
+		const retired = remember(dest, "Retired working memory");
+		expect(invalidate(dest, retired)).toBe(true);
+		const episode = (id: string, supersededBy: string | null) => ({
+			id,
+			content: "Imported episode",
+			source: "import",
+			timestamp: "2026-05-30T00:00:00.000Z",
+			session_id: "dest-session",
+			importance: 0.6,
+			summary_of: "",
+			superseded_by: supersededBy,
+		});
+		// A retired episode with a live working row's id, and a live episode with a retired one's.
+		const data = { episodic_memory: [episode(live, "elsewhere"), episode(retired, null)] };
+
+		for (const force of [false, true]) {
+			expect(importFromDict(dest, data, force).episodic_memory).toMatchObject({ inserted: 0, id_conflicts: 2 });
+		}
+		expect(dest.db.prepare("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({ count: 0 });
+		expect(
+			importFromDict(dest, { working_memory: [{ id: "episode-only", content: "w" }], episodic_memory: [episode("episode-only", null)] })
+				.episodic_memory,
+		).toMatchObject({ inserted: 0, id_conflicts: 1 });
+
+		// The reverse: a working row whose id an existing episode holds.
+		expect(importFromDict(dest, { episodic_memory: [episode("episode-first", null)] }).episodic_memory).toMatchObject({
+			inserted: 1,
+		});
+		for (const force of [false, true]) {
+			expect(
+				importFromDict(dest, { working_memory: [{ id: "episode-first", content: "w" }] }, force).working_memory,
+			).toMatchObject({ inserted: 0, overwritten: 0, id_conflicts: 1 });
+		}
+		expect(dest.db.prepare("SELECT COUNT(*) AS count FROM working_memory WHERE id = 'episode-first'").get()).toEqual({
+			count: 0,
+		});
+		expect(dest.db.prepare("SELECT content FROM episodic_memory WHERE id = 'episode-first'").get()).toEqual({
+			content: "Imported episode",
+		});
 	});
 
 	it("keeps restored durable rows and cascades linked artifacts on trim, force-import, and forget (issue #4819)", () => {

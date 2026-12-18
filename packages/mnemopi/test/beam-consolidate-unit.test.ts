@@ -13,6 +13,8 @@ import {
 	sleep,
 	sleepAllSessions,
 } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
+import { factRecall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { importFromDict } from "@oh-my-pi/pi-mnemopi/core/beam/store";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "@oh-my-pi/pi-mnemopi/core/entities";
 import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
@@ -391,6 +393,103 @@ describe("beam consolidation free functions", () => {
 		expect(read("IE", "value")).toEqual(["deploy host is live-1", "deploy host is sourceless-5"]);
 		expect(read("TR", "description")).toEqual(["deploy host moved to live-1", "deploy host moved to sourceless-5"]);
 		expect(read("MR", "object")).toEqual(["live-1", "sourceless-5"]);
+	});
+
+	/** Gives each label a fact, a timeline, a KG and a recallable `facts` row whose source is the paired id. */
+	function insertProjections(beam: BeamMemoryState, sources: readonly (readonly [string, string])[]): void {
+		const insertFact = beam.db.prepare(
+			"INSERT INTO memoria_facts (session_id, fact_type, key, value, importance, source_memory_id) VALUES ('s1', 'entity', 'deploy host', ?, 0.7, ?)",
+		);
+		const insertTimeline = beam.db.prepare(
+			"INSERT INTO memoria_timelines (session_id, date, description, source_memory_id) VALUES ('s1', '2026-12-01', ?, ?)",
+		);
+		const insertKg = beam.db.prepare(
+			"INSERT INTO memoria_kg (session_id, subject, predicate, object, confidence, source_memory_id) VALUES ('s1', 'deploy host', 'runs on', ?, 0.7, ?)",
+		);
+		const insertRecallable = beam.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, 's1', 'deploy host', 'runs on', ?, ?, 0.8, ?)",
+		);
+		for (const [label, source] of sources) {
+			insertFact.run(`deploy host is ${label}`, source);
+			insertTimeline.run(`deploy host moved to ${label}`, source);
+			insertKg.run(label, source);
+			insertRecallable.run(`fact-${label}`, label, oldIso(), source);
+		}
+	}
+
+	/** The labels each read path returns, sorted. */
+	function visibleLabels(beam: BeamMemoryState): Record<string, string[]> {
+		const read = (ability: string, column: string, prefix: string) =>
+			memoriaRetrieve(beam, "deploy host", ability, 20)
+				.results.map(row => String((row as Record<string, unknown>)[column]).replace(prefix, ""))
+				.toSorted();
+		return {
+			IE: read("IE", "value", "deploy host is "),
+			TR: read("TR", "description", "deploy host moved to "),
+			MR: read("MR", "object", ""),
+			facts: factRecall(beam, "deploy host", 20)
+				.map(row => String(row.content))
+				.toSorted(),
+		};
+	}
+
+	/** `instant` spelled in the local time of a fixed UTC offset, e.g. `…T03:30:00.000-02:00` for 05:30Z. */
+	function spellAtOffset(instant: Date, offsetMinutes: number): string {
+		const local = new Date(instant.getTime() + offsetMinutes * 60_000).toISOString().slice(0, -1);
+		const abs = Math.abs(offsetMinutes);
+		const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+		const mm = String(abs % 60).padStart(2, "0");
+		return `${local}${offsetMinutes < 0 ? "-" : "+"}${hh}:${mm}`;
+	}
+
+	it("compares a source's expiry as an instant, however its offset is spelled", () => {
+		const beam = trackedState();
+		const soon = new Date(Date.now() + 30 * 60_000);
+		const ago = new Date(Date.now() - 30 * 60_000);
+		const sources = [
+			["future-z", soon.toISOString()],
+			["future-minus2", spellAtOffset(soon, -120)],
+			["past-z", ago.toISOString()],
+			["past-plus2", spellAtOffset(ago, 120)],
+		] as const;
+		for (const [id, validUntil] of sources) {
+			insertWorking(beam.db, id, "s1", "deploy host notes");
+			beam.db.run("UPDATE working_memory SET valid_until = ? WHERE id = ?", [validUntil, id]);
+		}
+		insertProjections(
+			beam,
+			sources.map(([id]) => [id, id] as const),
+		);
+
+		const live = ["future-minus2", "future-z"];
+		expect(visibleLabels(beam)).toEqual({ IE: live, TR: live, MR: live, facts: live });
+	});
+
+	it("an import that reuses a source's id in the other tier changes no projection's visibility", () => {
+		const beam = trackedState();
+		insertWorking(beam.db, "live-src", "s1", "deploy host notes");
+		insertWorking(beam.db, "retired-src", "s1", "deploy host notes");
+		beam.db.run("UPDATE working_memory SET superseded_by = 'live-src' WHERE id = 'retired-src'");
+		insertProjections(beam, [
+			["live-src", "live-src"],
+			["retired-src", "retired-src"],
+		]);
+		const episode = (id: string, supersededBy: string | null) => ({
+			id,
+			content: "older deploy host summary",
+			source: "import",
+			timestamp: oldIso(),
+			session_id: "s1",
+			importance: 0.6,
+			summary_of: "",
+			superseded_by: supersededBy,
+		});
+
+		// A retired episode with the live source's id, and a live one with the retired source's.
+		const stats = importFromDict(beam, { episodic_memory: [episode("live-src", "x"), episode("retired-src", null)] });
+		const live = ["live-src"];
+		expect(visibleLabels(beam)).toEqual({ IE: live, TR: live, MR: live, facts: live });
+		expect(stats.episodic_memory).toMatchObject({ inserted: 0, id_conflicts: 2 });
 	});
 
 	it("skips pattern fact extraction for oversized raw transcripts", () => {

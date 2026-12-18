@@ -250,6 +250,8 @@ describe("proactive memory linking", () => {
 		try {
 			const expired = "2000-01-01T00:00:00.000Z";
 			const unrelated = "Grocery list includes bananas apples oranges and milk";
+			// importFromDict refuses an id the other tier holds, so a bank with ids shared across
+			// tiers (made by an older import) is seeded directly, with the values import would write.
 			beam.importFromDict({
 				working_memory: [
 					{ id: "related-live-working", content: "Alice set up the CI/CD pipeline for backend deployment" },
@@ -266,22 +268,20 @@ describe("proactive memory linking", () => {
 						valid_until: expired,
 					},
 				],
-				episodic_memory: [
-					{ id: "related-live-working", content: unrelated, valid_until: expired },
-					{ id: "related-live-episodic", content: "Alice reviewed the CI/CD pipeline for backend deployment" },
-					{ id: "related-retired-working", content: unrelated },
-					{
-						id: "related-retired-episodic",
-						content: "Alice verified the CI/CD pipeline for backend deployment",
-						superseded_by: "replacement-episodic",
-					},
-					{
-						id: "retired-in-both-tiers",
-						content: "Alice checked the CI/CD pipeline for backend deployment",
-						superseded_by: "replacement",
-					},
-				],
 			});
+			const insertEpisodic = beam.db.prepare(
+				`INSERT INTO episodic_memory (id, content, session_id, importance, metadata_json, summary_of, valid_until, superseded_by, scope, veracity, memory_type, trust_tier, event_date_precision, temporal_tags)
+				 VALUES (?, ?, 'default', 0.5, '{}', '', ?, ?, 'session', 'unknown', 'unknown', 'STATED', 'unknown', '[]')`,
+			);
+			for (const [id, content, validUntil, supersededBy] of [
+				["related-live-working", unrelated, expired, null],
+				["related-live-episodic", "Alice reviewed the CI/CD pipeline for backend deployment", null, null],
+				["related-retired-working", unrelated, null, null],
+				["related-retired-episodic", "Alice verified the CI/CD pipeline for backend deployment", null, "replacement-episodic"],
+				["retired-in-both-tiers", "Alice checked the CI/CD pipeline for backend deployment", null, "replacement"],
+			] as const) {
+				insertEpisodic.run(id, content, validUntil, supersededBy);
+			}
 
 			const next = beam.remember("Alice configured the CI/CD pipeline for backend deployment", {
 				importance: 0.8,

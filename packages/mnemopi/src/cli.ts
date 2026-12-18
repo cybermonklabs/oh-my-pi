@@ -129,7 +129,7 @@ function formatImportStats(stats: ImportStats): string {
 		`${asCount(episodic.inserted)} episodic`,
 		`${asCount(scratchpad.inserted)} scratchpad`,
 		`${asCount(consolidation.inserted)} consolidation`,
-		`${asCount(working.skipped) + asCount(episodic.skipped)} skipped`,
+		`${asCount(working.skipped) + asCount(episodic.skipped) + asCount(working.id_conflicts) + asCount(episodic.id_conflicts)} skipped`,
 		`${asCount(working.overwritten) + asCount(episodic.overwritten)} overwritten`,
 	].join(", ");
 }

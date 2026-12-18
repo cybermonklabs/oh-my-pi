@@ -354,6 +354,28 @@ describe("Mnemopi recall across a resume", () => {
 		expect(turn.notice?.content).not.toContain("sigma-8");
 	});
 
+	it("judges a fact's source by the rule recall uses when a bank already holds one id in both tiers", () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const sharedId = live.rememberScoped("Ops notes for the week.");
+		const beam = live.memory.beam;
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+			["fact-shared", beam.sessionId, "deploy host", "is", "zeta-5", sharedId],
+		);
+		expect(beam.factRecall("deploy host", 10).map(row => row.id)).toContain("fact-shared");
+		expect(live.getScopedMemory("fact-shared")?.invalidated).toBe(false);
+
+		// A bank collided before import refused such rows: a retired episodic row with the
+		// working row's id. get() reads the live working row; recall retires the fact.
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			[sharedId, "Ops summary for the week.", "import", new Date().toISOString(), beam.sessionId, 0.6, "replaced"],
+		);
+		expect(beam.factRecall("deploy host", 10).map(row => row.id)).not.toContain("fact-shared");
+		expect(live.getScopedMemory("fact-shared")?.invalidated).toBe(true);
+	});
+
 	it("reports a recalled fact whose value changed in place", async () => {
 		const dir = tempDir();
 		const live = startProcess(dir, newSession(dir));

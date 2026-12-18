@@ -956,8 +956,8 @@ export function exportToDict(beam: BeamMemoryState): Record<string, unknown> {
 
 export function importFromDict(beam: BeamMemoryState, data: Record<string, unknown>, force = false): ImportStats {
 	const stats = {
-		working_memory: { inserted: 0, skipped: 0, overwritten: 0 },
-		episodic_memory: { inserted: 0, skipped: 0, overwritten: 0, embeddings_inserted: 0 },
+		working_memory: { inserted: 0, skipped: 0, overwritten: 0, id_conflicts: 0 },
+		episodic_memory: { inserted: 0, skipped: 0, overwritten: 0, embeddings_inserted: 0, id_conflicts: 0 },
 		scratchpad: { inserted: 0, updated: 0 },
 		consolidation_log: { inserted: 0 },
 	} satisfies ImportStats;
@@ -981,6 +981,13 @@ export function importFromDict(beam: BeamMemoryState, data: Record<string, unkno
 			const item = jsonObject(raw);
 			const id = String(item.id ?? "");
 			if (id.length === 0) continue;
+			// Ids are unique across the two tiers: facts and memoria projections name their
+			// source by id alone, so a second row with that id in the other tier would make a
+			// live source's derivatives follow an unrelated row. Never overwritten, even by force.
+			if (episodicExists.get(id) !== null) {
+				stats.working_memory.id_conflicts++;
+				continue;
+			}
 			const exists = workingExists.get(id) !== null;
 			if (exists && !force) {
 				stats.working_memory.skipped++;
@@ -1035,6 +1042,10 @@ export function importFromDict(beam: BeamMemoryState, data: Record<string, unkno
 			const item = jsonObject(raw);
 			const id = String(item.id ?? "");
 			if (id.length === 0) continue;
+			if (workingExists.get(id) !== null) {
+				stats.episodic_memory.id_conflicts++;
+				continue;
+			}
 			const exists = episodicExists.get(id) !== null;
 			if (exists && !force) {
 				stats.episodic_memory.skipped++;

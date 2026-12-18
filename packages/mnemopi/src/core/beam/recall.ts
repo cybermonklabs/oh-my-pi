@@ -22,7 +22,7 @@ import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
 import { cosineSimilarity } from "../vector-math";
-import { sourceLiveParams, sourceLiveSql } from "./source-lifecycle";
+import { retiredRowSql, sourceLiveParams, sourceLiveSql } from "./source-lifecycle";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
 type DbValue = string | number | null | Uint8Array;
@@ -1217,23 +1217,29 @@ function databaseWriteToken(beam: BeamMemoryState): string {
 }
 
 /**
- * Whether a cached ranking shows a row retired since it was ranked: a memory superseded or
- * past its `valid_until`, or a fact whose source is, by the same rule as fact recall. A
- * retirement by hand is a write, which already drops the cache; the clock retires a row
- * without one. One statement covers the whole ranking.
+ * Whether a cached ranking shows a row retired since it was ranked: a ranked working or
+ * episodic memory that is now retired in its own tier, or a ranked fact whose source is, by
+ * the same rule as fact recall. A retirement by hand is a write, which already drops the
+ * cache; the clock retires a row without one. One statement covers the whole ranking.
  */
 function rankingShowsRetiredRow(beam: BeamMemoryState, results: readonly RecallResult[]): boolean {
-	const ids = results.map(result => result.id).filter((id): id is string => typeof id === "string" && id.length > 0);
-	if (ids.length === 0) return false;
+	const ranked: string[] = [];
+	for (const result of results) {
+		const tier = result.tier_label ?? result.tier;
+		if (typeof result.id !== "string" || result.id.length === 0) continue;
+		if (tier === "working" || tier === "episodic" || tier === "fact") ranked.push(result.id, tier);
+	}
+	if (ranked.length === 0) return false;
 	const now = nowIso();
-	const values = ids.map(() => "(?)").join(",");
+	const values = Array.from({ length: ranked.length / 2 }, () => "(?, ?)").join(",");
 	const hit = queryGet(
 		beam,
-		`WITH ranked(id) AS (VALUES ${values})
-		 SELECT 1 FROM ranked WHERE NOT (${sourceLiveSql("ranked.id")})
-		 UNION ALL SELECT 1 FROM facts f WHERE f.fact_id IN (SELECT id FROM ranked) AND NOT (${sourceLiveSql("f.source_msg_id")})
+		`WITH ranked(id, tier) AS (VALUES ${values})
+		 SELECT 1 FROM ranked r JOIN working_memory w ON r.tier = 'working' AND w.id = r.id WHERE ${retiredRowSql("w")}
+		 UNION ALL SELECT 1 FROM ranked r JOIN episodic_memory e ON r.tier = 'episodic' AND e.id = r.id WHERE ${retiredRowSql("e")}
+		 UNION ALL SELECT 1 FROM ranked r JOIN facts f ON r.tier = 'fact' AND f.fact_id = r.id WHERE NOT ${sourceLiveSql("f.source_msg_id")}
 		 LIMIT 1`,
-		[...ids, ...sourceLiveParams(now), ...sourceLiveParams(now)],
+		[...ranked, now, now, ...sourceLiveParams(now)],
 	);
 	return hit !== null;
 }

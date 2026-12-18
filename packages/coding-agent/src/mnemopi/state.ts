@@ -448,16 +448,17 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			if (!raw) continue;
 			const store: MnemopiMemoryStore =
 				raw.memory_store === "episodic" || raw.memory_store === "fact" ? raw.memory_store : "working";
-			// A fact is retired with its source the way recall decides it: a superseded or
-			// expired source in either tier, working or episodic, hides the fact.
-			const source = store === "fact" ? factSourceRow(target.memory, raw) : raw;
+			// A fact is retired with its source by the rule recall applies (Mnemopi's
+			// source-lifecycle predicate); a memory row by its own superseded_by and valid_until.
+			const invalidated =
+				store === "fact"
+					? typeof raw.id === "string" && target.memory.beam.factSourceRetired(raw.id)
+					: (typeof raw.superseded_by === "string" && raw.superseded_by.length > 0) ||
+						(typeof raw.valid_until === "string" && Date.parse(raw.valid_until) <= Date.now());
 			return {
 				bank: target.bank,
 				store,
-				invalidated:
-					source !== null &&
-					((typeof source.superseded_by === "string" && source.superseded_by.length > 0) ||
-						(typeof source.valid_until === "string" && Date.parse(source.valid_until) <= Date.now())),
+				invalidated,
 				row: {
 					id: typeof raw.id === "string" ? raw.id : id,
 					content: typeof raw.content === "string" ? raw.content : "",
@@ -1342,13 +1343,6 @@ function factRecallContent(metadata: unknown): string {
 	const { subject, predicate, object } = factMetadata(metadata);
 	if (typeof object === "string" && object.length > 0) return object;
 	return `${typeof subject === "string" ? subject : ""} ${typeof predicate === "string" ? predicate : ""}`.trim();
-}
-
-/** The memory a fact was extracted from, or null when the fact has no source or it no longer exists. */
-function factSourceRow(memory: Mnemopi, fact: MnemopiStoredMemoryRow): MnemopiStoredMemoryRow | null {
-	const sourceId = factMetadata(fact.metadata).source_msg_id;
-	if (typeof sourceId !== "string" || sourceId.length === 0) return null;
-	return memory.get(sourceId) as MnemopiStoredMemoryRow | null;
 }
 
 function flattenAgentMessages(messages: AgentMessage[]): Array<{ role: "user" | "assistant"; content: string }> {
