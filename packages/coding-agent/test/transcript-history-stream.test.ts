@@ -20,6 +20,7 @@ import { getKittyGraphics, setKittyGraphics } from "@oh-my-pi/pi-tui/kitty-graph
 import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
 import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { RenderScheduler } from "@oh-my-pi/pi-tui/tui";
 import { SlowOutputTerminal } from "../../tui/test/helpers/slow-output-terminal";
 import { withoutTerminalMultiplexer } from "../../tui/test/helpers/terminal-multiplexer";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
@@ -83,6 +84,30 @@ describe("full transcript history replay", () => {
 	});
 
 	/**
+	 * Polls `condition` on `terminal`'s renders until `timeoutMs` has passed; returns whether it held
+	 * before then. A poll can run past the deadline, and a condition first met after it does not count.
+	 */
+	async function pollUntil(terminal: VirtualTerminal, condition: () => boolean, timeoutMs = 20_000): Promise<boolean> {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (condition()) return true;
+			await terminal.waitForRender(condition);
+		}
+		return false;
+	}
+
+	it("does not count a wait's condition first met after its deadline", async () => {
+		const terminal = new VirtualTerminal(40, 4);
+		// Met 60 ms after the wait first checks it; its deadline passes 30 ms after the wait starts.
+		let first: number | undefined;
+		const lateCondition = (): boolean => {
+			first ??= Date.now();
+			return Date.now() - first >= 60;
+		};
+		expect(await pollUntil(terminal, lateCondition, 30)).toBe(false);
+	});
+
+	/**
 	 * A session of `count` messages (after `history`) before a compaction, then `tail` and a last
 	 * message, shown in interactive mode on a terminal whose output queue can back up. `journal`
 	 * records entries before `history` (an idle custom message, say). `beforeInit` runs once the mode
@@ -114,7 +139,82 @@ describe("full transcript history replay", () => {
 		test.sessionManager.appendMessage(userMsg("QUEUED-TAIL"));
 		// Room for every row: the default 1,000-line history would evict the oldest.
 		const terminal = new SlowOutputTerminal(100, 24, 20_000);
-		const composer = new Composer({ terminal });
+		// The TUI's real-time render scheduler, counting the frames it still owes. The TUI asks for a
+		// frame whenever it has more to paint: after each batch a live frame retires within its time
+		// budget, also one that commits no rows, and after each replay batch the composer acknowledges.
+		// While a frame is owed, rows may still be on their way to scrollback. A test can hold the
+		// frames asked for from some point on: they stay owed, and run once a settle check has seen
+		// them. The clock is the real one even when a test moves `performance.now`.
+		const clock = performance.now.bind(performance);
+		let framesOwed = 0;
+		let frameDepth = 0;
+		// Render requests so far (the TUI coalesces those a frame makes into one scheduled frame).
+		let renderRequests = (): number => 0;
+		const hold = {
+			active: false,
+			queue: [] as (() => void)[],
+			inHoldingFrame: false,
+			requestsAtHold: 0,
+			requestsByHoldingFrame: 0,
+		};
+		const runFrame = (callback: () => void): void => {
+			frameDepth++;
+			try {
+				callback();
+			} finally {
+				frameDepth--;
+				if (frameDepth === 0 && hold.inHoldingFrame) {
+					hold.requestsByHoldingFrame = renderRequests() - hold.requestsAtHold;
+					hold.inHoldingFrame = false;
+				}
+			}
+		};
+		const enqueue = (start: () => void): void => {
+			if (!hold.active) return start();
+			hold.queue.push(start);
+		};
+		const releaseHeldFrames = (): void => {
+			if (!hold.active) return;
+			hold.active = false;
+			for (const start of hold.queue.splice(0)) start();
+		};
+		const renderScheduler: RenderScheduler = {
+			now: clock,
+			scheduleImmediate: callback => {
+				framesOwed++;
+				enqueue(() =>
+					setImmediate(() => {
+						framesOwed--;
+						runFrame(callback);
+					}),
+				);
+			},
+			scheduleRender: (callback, delayMs) => {
+				framesOwed++;
+				let owed = true;
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				const drop = (): void => {
+					if (owed) framesOwed--;
+					owed = false;
+				};
+				enqueue(() => {
+					if (!owed) return;
+					timer = setTimeout(() => {
+						drop();
+						runFrame(callback);
+					}, delayMs);
+				});
+				return {
+					cancel: () => {
+						clearTimeout(timer);
+						drop();
+					},
+				};
+			},
+		};
+		const composer = new Composer({ terminal, tuiOptions: { renderScheduler } });
+		const requestRender = vi.spyOn(composer.ui, "requestRender");
+		renderRequests = () => requestRender.mock.calls.length;
 		const mode = new InteractiveMode(test.session, "test", undefined, undefined, undefined, undefined, composer);
 		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 		options.beforeInit?.(mode, test.session, test.tempDir);
@@ -125,10 +225,7 @@ describe("full transcript history replay", () => {
 				.getScrollBuffer()
 				.map(row => Bun.stripANSI(row).trim())
 				.filter(row => /^QUEUED-(?:\d+|TAIL)$/.test(row));
-		const until = async (condition: () => boolean): Promise<void> => {
-			const deadline = Date.now() + 20_000;
-			while (!condition() && Date.now() < deadline) await terminal.waitForRender(condition);
-		};
+		const until = (condition: () => boolean): Promise<boolean> => pollUntil(terminal, condition);
 		/** Returns what the stop delivered before the settle dropped the rest. */
 		const handoff = async (): Promise<string> => {
 			let resets = 0;
@@ -156,6 +253,28 @@ describe("full transcript history replay", () => {
 			mode,
 			rows,
 			until,
+			framesOwed: (): number => framesOwed,
+			/**
+			 * Holds every frame the TUI asks for from now on, until the next settle check. Returns
+			 * whether the frame running now, if any, requested a render after the hold started.
+			 */
+			holdFrames: (): (() => boolean) => {
+				hold.active = true;
+				hold.inHoldingFrame = frameDepth > 0;
+				hold.requestsAtHold = renderRequests();
+				hold.requestsByHoldingFrame = 0;
+				return () => hold.requestsByHoldingFrame > 0;
+			},
+			/**
+			 * The history replay has ended, the tail is shown and the TUI owes no frame: nothing is still on
+			 * its way to scrollback. A replay batch also asks for one more frame (the composer's
+			 * acknowledgement), which the count waits for. Releases the frames a test held.
+			 */
+			settled: (): boolean => {
+				const done = !composer.hasPendingHistoricalReplay() && framesOwed === 0 && rows().includes("QUEUED-TAIL");
+				releaseHeldFrames();
+				return done;
+			},
 			handoff,
 			/** The transcript written once, in order, oldest first. */
 			expected: [...Array.from({ length: count }, (_, index) => `QUEUED-${index}`), "QUEUED-TAIL"],
@@ -355,9 +474,11 @@ describe("full transcript history replay", () => {
 	/** Replay the session until its history and tail are written, and return the components on screen. */
 	async function settledTranscript(session: Awaited<ReturnType<typeof slowTerminalSession>>) {
 		await session.mode.renderInitialMessages();
-		await session.until(
-			() => !session.composer.hasPendingHistoricalReplay() && session.rows().includes("QUEUED-TAIL"),
-		);
+		if (!(await session.until(session.settled))) {
+			throw new Error(
+				`The transcript did not settle within 20 s: replay pending ${session.composer.hasPendingHistoricalReplay()}, frames owed ${session.framesOwed()}, QUEUED-TAIL shown ${session.rows().includes("QUEUED-TAIL")}`,
+			);
+		}
 		expect(session.rows()).toEqual(session.expected);
 		return [...session.mode.chatContainer.children];
 	}
@@ -1550,6 +1671,50 @@ describe("full transcript history replay", () => {
 				},
 			} as AgentSessionEvent);
 			expect({ whileRunning, afterEnd: await dumped() }).toEqual({ whileRunning: once, afterEnd: once });
+		} finally {
+			await session.dispose();
+		}
+	}, 60_000);
+
+	it("writes every row once when a retirement frame's budget ends on a block that renders nothing", async () => {
+		// The running job keeps the whole transcript live, so it reaches scrollback by retirement.
+		const session = await slowTerminalSession(40, { history: [userMsg("JOB-PROMPT"), ...backgroundTaskTurn()] });
+		vi.spyOn(session.agentSession, "getAsyncJobSnapshot").mockReturnValue({
+			running: [{ id: "job-bg", type: "task", status: "running", label: "Bg", startTime: Date.now() }],
+			recent: [],
+			delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+		} as never);
+		// A test clock for the retirement budget (8 ms of `performance.now`): the live tail's first block
+		// renders no rows and moves the clock 20 ms on, so the frame that retires it retires it alone and
+		// commits no rows. The TUI paces frames by its scheduler's real clock.
+		const now = performance.now.bind(performance);
+		let skew = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => now() + skew);
+		const render = UserMessageComponent.prototype.render;
+		vi.spyOn(UserMessageComponent.prototype, "render").mockImplementation(function (
+			this: UserMessageComponent,
+			width: number,
+		) {
+			const rows = render.call(this, width);
+			if (!rows.some(row => Bun.stripANSI(row).includes("JOB-PROMPT"))) return rows;
+			skew += 20;
+			return [];
+		});
+		// From that frame's paint on, the frames the TUI asks for wait for a settle check to see them.
+		let followUp: (() => boolean) | undefined;
+		session.mode.ui.addPaintListener(paint => {
+			if (followUp || skew === 0 || paint.history.length > 0 || session.composer.hasPendingHistoricalReplay())
+				return;
+			followUp = session.holdFrames();
+		});
+		try {
+			await settledTranscript(session);
+			// After its paint, the frame that committed no rows requested the next frame itself: a render
+			// requested earlier in that frame (by the replay's last page) does not count.
+			expect({ held: followUp !== undefined, askedForNext: followUp?.() }).toEqual({
+				held: true,
+				askedForNext: true,
+			});
 		} finally {
 			await session.dispose();
 		}
