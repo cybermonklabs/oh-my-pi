@@ -6966,6 +6966,37 @@ describe("agentLoop passive additionalContext", () => {
 		expect(messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
 	});
+	it("does not restart the cut-call continuation count on text in a cut reply", async () => {
+		const cutWithText = (n: number): MockResponse => ({
+			content: [
+				"Writing the file now.",
+				{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } },
+			],
+			stopReason: "length",
+		});
+		const mock = createMockModel({
+			responses: [
+				cutWithText(1),
+				cutWithText(2),
+				cutWithText(3),
+				cutWithText(4),
+				cutWithText(5),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// Text before a call the output limit cut is no progress: the run still ends on the fourth cut.
+		expect(mock.calls).toHaveLength(4);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
 	it("restarts the cut-call continuation count after a text reply and a follow-up", async () => {
 		const mock = createMockModel({
 			responses: [
@@ -7246,6 +7277,59 @@ describe("agentLoop passive additionalContext", () => {
 		// A chain of hosted web searches pauses with no visible text; eight in a row still reach the answer.
 		expect(mock.calls).toHaveLength(9);
 		expect(messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "done" }] });
+	});
+	/**
+	 * Runs `responses` with every tool call blocked; from turn `softFrom` on, the host asks for a
+	 * `resolve` call under a requirement id that changes every turn.
+	 */
+	const runChangingSoftRequirement = async (responses: MockResponse[], softFrom: number) => {
+		const mock = createMockModel({ responses: [...responses, { content: ["done"] }] });
+		let turn = 0;
+		let failure: unknown;
+		try {
+			await agentLoop(
+				[createUserMessage("reply")],
+				{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+				{
+					model: mock.model,
+					convertToLlm: identityConverter,
+					beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+					getToolChoice: () => {
+						turn++;
+						return turn >= softFrom && turn <= responses.length
+							? { soft: true, id: `requirement-${turn % 2}`, toolName: "resolve", reminder: [] }
+							: undefined;
+					},
+				},
+				undefined,
+				mock.stream,
+			).result();
+		} catch (error) {
+			failure = error;
+		}
+		return { mock, failure };
+	};
+	it("ends soft escalations that change the requirement id on the shared no-progress budget", async () => {
+		const { mock, failure } = await runChangingSoftRequirement(
+			pairs(24, n => [blockedCall(n)]),
+			1,
+		);
+
+		// A new id restarts the requirement's own cap of three forced turns, not the shared budget: the
+		// first reply and eight forced turns, then the run fails.
+		expect(mock.calls).toHaveLength(9);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("continuations without progress");
+	});
+	it("refuses a soft escalation after blocked calls spent the shared no-progress budget", async () => {
+		const { mock, failure } = await runChangingSoftRequirement(
+			pairs(24, n => [blockedCall(n)]),
+			9,
+		);
+
+		// Eight blocked calls spend the budget, so the first reply that ignores the requirement ends the run.
+		expect(mock.calls).toHaveLength(9);
+		expect((failure as Error).message).toContain("continuations without progress");
 	});
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });

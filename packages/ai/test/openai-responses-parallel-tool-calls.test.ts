@@ -316,6 +316,56 @@ describe("processResponsesStream: parallel function_call items", () => {
 		expect(byCallId.get("call_b")?.toolCall.arguments).toEqual({ command: "printf b" });
 	});
 
+	test.each([
+		{ name: "final arguments", siblingDeltas: [] as unknown[] },
+		{
+			name: "argument deltas",
+			siblingDeltas: [{ type: "response.function_call_arguments.delta", delta: '{"command":"printf b"}' }],
+		},
+	])(
+		"routes a sibling's identifierless $name past a call closed by a blank arguments done",
+		async ({ siblingDeltas }) => {
+			const output = makeOutput();
+			const emitted: EmittedEvent[] = [];
+			const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
+			const item = (k: string) => ({
+				type: "function_call",
+				id: `fc_${k}`,
+				call_id: `call_${k}`,
+				name: "bash",
+				arguments: "",
+			});
+
+			await processResponsesStream(
+				makeStream([
+					{ type: "response.output_item.added", output_index: 0, item: item("a") },
+					{ type: "response.output_item.added", output_index: 1, item: item("b") },
+					// A call with no arguments: its blank `.done` closes it, so it cannot take the sibling's.
+					{ type: "response.function_call_arguments.done", arguments: "" },
+					...siblingDeltas,
+					{ type: "response.function_call_arguments.done", arguments: '{"command":"printf b"}' },
+					{ type: "response.output_item.done", output_index: 0, item: item("a") },
+					{ type: "response.output_item.done", output_index: 1, item: item("b") },
+				]),
+				output,
+				stream,
+				makeModel(),
+			);
+
+			expect(output.content.map(block => (block.type === "toolCall" ? block.arguments : block.type))).toEqual([
+				{},
+				{ command: "printf b" },
+			]);
+			const ends = emitted.filter(e => e.type === "toolcall_end") as Array<{
+				toolCall: { id: string; arguments: Record<string, unknown> };
+			}>;
+			expect(ends.map(e => [e.toolCall.id.split("|")[0], e.toolCall.arguments])).toEqual([
+				["call_a", {}],
+				["call_b", { command: "printf b" }],
+			]);
+		},
+	);
+
 	test("routes identifierless argument deltas to sibling calls when a new JSON object starts", async () => {
 		const output = makeOutput();
 		const emitted: EmittedEvent[] = [];

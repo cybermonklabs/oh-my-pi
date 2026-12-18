@@ -171,11 +171,11 @@ const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
 
 /**
  * Cap on consecutive automatic continuations that make no progress, whatever asks for them: a cut
- * tool call, a pause, a DSML nudge, or a reply whose every call was blocked or never started. Each
- * kind also keeps its own cap above. Progress restores it: a tool that began executing, new input
- * (a follow-up, steering, an aside), or visible text in a reply with no tool call. It equals the
- * pause cap, so a run of pauses alone (a chain of hosted web searches, GitLab Duo checkpoints) keeps
- * all of its continuations.
+ * tool call, a pause, a DSML nudge, a soft tool requirement's forced turn, or a reply whose every call
+ * was blocked or never started. Each kind also keeps its own cap. Progress restores it: a tool that
+ * began executing, new input (a follow-up, steering, an aside), or visible text in a reply with no
+ * tool call. It equals the pause cap, so a run of pauses alone (a chain of hosted web searches,
+ * GitLab Duo checkpoints) keeps all of its continuations.
  */
 const MAX_NO_PROGRESS_CONTINUATIONS = MAX_PAUSED_TURN_CONTINUATIONS;
 
@@ -183,7 +183,9 @@ const MAX_NO_PROGRESS_CONTINUATIONS = MAX_PAUSED_TURN_CONTINUATIONS;
  * Cap on consecutive forced escalations for a single soft tool requirement.
  * A forced `toolChoice` guarantees the call, so this is purely defensive: if a
  * model somehow never satisfies the requirement, give up forcing rather than
- * spin the loop. Reset whenever the requirement id changes or clears.
+ * spin the loop. Reset whenever the requirement id changes or clears; the shared
+ * {@link MAX_NO_PROGRESS_CONTINUATIONS} budget is not, so a host that keeps changing the
+ * id still runs out of forced turns.
  */
 const MAX_SOFT_TOOL_ESCALATIONS = 3;
 
@@ -1735,6 +1737,11 @@ async function runLoopBody(
 							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
 						);
 					}
+					if (noProgressContinuations >= MAX_NO_PROGRESS_CONTINUATIONS) {
+						throw new Error(
+							`Soft tool requirement '${softRequiredTool}' was not satisfied before the run spent its ${MAX_NO_PROGRESS_CONTINUATIONS} continuations without progress; aborting to avoid an unbounded force loop.`,
+						);
+					}
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
 					// skipped result and force the required tool next turn. This is the
@@ -1758,6 +1765,7 @@ async function runLoopBody(
 						});
 					}
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
+					noProgressContinuations++;
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
 				} else if (hasMoreToolCalls) {

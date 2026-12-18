@@ -9,7 +9,7 @@
 //    accumulation buffer, mirroring the function_call branch.
 import { describe, expect, test } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import { encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
+import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
@@ -714,6 +714,146 @@ describe("processResponsesStream: terminal events", () => {
 				],
 			},
 		});
+	});
+
+	test("keeps a finished sibling completed beside a call cut inside its arguments through the Responses gateway encoder", async () => {
+		const done = { type: "function_call", id: "fc_done", call_id: "call_done", name: "reply", arguments: "" };
+		const open = { type: "function_call", id: "fc_open", call_id: "call_open", name: "reply", arguments: "" };
+		const args = '{"text":"The sea."}';
+
+		// No item and no terminal `output` says the open call was cut: only its unfinished arguments do.
+		const { client, frames } = await throughGateway([
+			{ type: "response.output_item.added", output_index: 0, item: { ...done, status: "in_progress" } },
+			{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_done", delta: args },
+			{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_done", arguments: args },
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: { ...done, arguments: args, status: "completed" },
+			},
+			{ type: "response.output_item.added", output_index: 1, item: { ...open, status: "in_progress" } },
+			{ type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_open", delta: '{"text":"The' },
+			{
+				type: "response.function_call_arguments.done",
+				output_index: 1,
+				item_id: "fc_open",
+				arguments: '{"text":"The',
+			},
+			maxOutputIncomplete(),
+		]);
+
+		const itemStatuses = frames
+			.filter(frame => frame.type === "response.output_item.done")
+			.map(frame => frame.item as Record<string, unknown>)
+			.map(item => [item.call_id, item.status]);
+		expect(itemStatuses).toEqual([
+			["call_done", "completed"],
+			["call_open", "incomplete"],
+		]);
+		expect(client.stopReason).toBe("length");
+	});
+
+	test("sends a computer call that only the terminal output marks cut as incomplete in its item too", async () => {
+		const item = {
+			type: "computer_call",
+			id: "cu_open",
+			call_id: "call_cu_open",
+			actions: [{ type: "screenshot" }],
+			pending_safety_checks: [],
+		};
+
+		const { client, frames } = await throughGateway([
+			{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } },
+			{ type: "response.output_item.done", output_index: 0, item: { ...item, status: "completed" } },
+			maxOutputIncomplete([{ ...item, status: "incomplete" }]),
+		]);
+
+		expect(frames.find(frame => frame.type === "response.output_item.done")).toMatchObject({
+			item: { call_id: "call_cu_open", status: "incomplete" },
+		});
+		expect(client.stopReason).toBe("length");
+	});
+
+	test("sends each call's status in a non-streaming Responses gateway body", async () => {
+		const done = { type: "function_call", id: "fc_done", call_id: "call_done", name: "reply", arguments: "" };
+		const open = { type: "function_call", id: "fc_open", call_id: "call_open", name: "reply", arguments: "" };
+		const custom = { type: "custom_tool_call", id: "ctc", call_id: "call_ctc", name: "apply_patch", input: "" };
+		const computer = {
+			type: "computer_call",
+			id: "cu",
+			call_id: "call_cu",
+			actions: [{ type: "screenshot" }],
+			pending_safety_checks: [],
+		};
+		const args = '{"text":"The sea."}';
+		const cut = makeOutput();
+		const unmarked = makeOutput();
+		const silent = { push: () => {}, end: () => {} } as never;
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...done, status: "in_progress" } },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_done", arguments: args },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { ...done, arguments: args, status: "completed" },
+				},
+				{ type: "response.output_item.added", output_index: 1, item: { ...open, status: "in_progress" } },
+				{
+					type: "response.function_call_arguments.delta",
+					output_index: 1,
+					item_id: "fc_open",
+					delta: '{"text":"The',
+				},
+				maxOutputIncomplete(),
+			]),
+			cut,
+			silent,
+			makeModel(),
+		);
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...done, status: "in_progress" } },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { ...done, arguments: args, status: "completed" },
+				},
+				{ type: "response.output_item.added", output_index: 1, item: { ...custom, status: "in_progress" } },
+				{
+					type: "response.output_item.done",
+					output_index: 1,
+					item: { ...custom, input: "*** Begin", status: "completed" },
+				},
+				{ type: "response.output_item.added", output_index: 2, item: { ...computer, status: "in_progress" } },
+				{ type: "response.output_item.done", output_index: 2, item: { ...computer, status: "completed" } },
+				{ type: "response.completed", response: { id: "resp_done", status: "completed" } },
+			]),
+			unmarked,
+			silent,
+			makeModel(),
+		);
+
+		expect(
+			(encodeResponse(cut, "gpt-test").output as Record<string, unknown>[]).map(item => [item.call_id, item.status]),
+		).toEqual([
+			["call_done", "completed"],
+			["call_open", "incomplete"],
+		]);
+		// A `length` turn that marks no call cut (as Chat Completions sends it) sends every kind of call
+		// `incomplete`.
+		expect(unmarked.stopReason).toBe("toolUse");
+		unmarked.stopReason = "length";
+		expect(
+			(encodeResponse(unmarked, "gpt-test").output as Record<string, unknown>[]).map(item => [
+				item.call_id,
+				item.status,
+			]),
+		).toEqual([
+			["call_done", "incomplete"],
+			["call_ctc", "incomplete"],
+			["call_cu", "incomplete"],
+		]);
 	});
 
 	test("keeps max-output incomplete custom tools at length when only output_item.done closes input", async () => {

@@ -3530,7 +3530,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (
 				candidate?.item.type === "function_call" &&
 				candidate.block.type === "toolCall" &&
-				!candidate.block[kStreamingArgumentsDone]
+				candidate.block[kStreamingArgumentsDone] === undefined
 			) {
 				return true;
 			}
@@ -3578,7 +3578,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (
 				target?.item.type === "function_call" &&
 				target.block.type === "toolCall" &&
-				!target.block[kStreamingArgumentsDone]
+				target.block[kStreamingArgumentsDone] === undefined
 			) {
 				const shouldAdvanceFromTarget =
 					shouldAdvanceIdentifierlessFunctionDelta(event, target) && hasLaterUnfinishedFunctionCall(targetIndex);
@@ -3593,7 +3593,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (
 				candidate.item.type === "function_call" &&
 				candidate.block.type === "toolCall" &&
-				!candidate.block[kStreamingArgumentsDone]
+				candidate.block[kStreamingArgumentsDone] === undefined
 			) {
 				if (shouldAdvanceIdentifierlessFunctionDelta(event, candidate) && hasLaterUnfinishedFunctionCall(index)) {
 					skippedStartedCandidate = true;
@@ -3837,7 +3837,8 @@ export async function processResponsesStream<TApi extends Api>(
 				finalizeToolCallArgumentsDone(entry.block, args);
 				// A blank `.done` proves nothing by itself: it closes the arguments only when the
 				// buffered deltas already form complete JSON. Otherwise `false` records that a blank
-				// `.done` came, so an explicitly completed item can still supply the arguments.
+				// `.done` came, so an explicitly completed item can still supply the arguments. Either
+				// value closes the call for routing events that carry no id.
 				entry.block[kStreamingArgumentsDone] =
 					!!args.trim() || classifyJsonPrefix(entry.block[kStreamingPartialJson] ?? "") === "complete";
 			}
