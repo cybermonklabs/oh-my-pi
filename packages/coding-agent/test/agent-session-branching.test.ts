@@ -13,7 +13,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -21,9 +20,15 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { assistantMsg, createTestSession, e2eApiKey } from "./utilities";
+import {
+	assistantMsg,
+	createScriptedBackend,
+	createTestSession,
+	SCRIPTED_API_KEY,
+	scriptedSessionModel,
+} from "./utilities";
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession branching", () => {
+describe("AgentSession branching", () => {
 	let session: AgentSession;
 	let tempDir: string;
 	let sessionManager: SessionManager;
@@ -56,11 +61,12 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession branching", () =>
 		};
 		const tools = await createTools(toolSession);
 
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const backend = createScriptedBackend();
 		const agent = new Agent({
-			getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
+			getApiKey: () => SCRIPTED_API_KEY,
+			streamFn: backend.stream,
 			initialState: {
-				model,
+				model: scriptedSessionModel(),
 				systemPrompt: ["You are a helpful assistant. Be extremely concise, reply with just a few words."],
 				tools,
 			},
@@ -69,6 +75,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession branching", () =>
 		sessionManager = noSession ? SessionManager.inMemory() : SessionManager.create(tempDir, tempDir);
 		const settings = Settings.isolated();
 		authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", SCRIPTED_API_KEY);
 		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
 
 		session = new AgentSession({
@@ -76,6 +83,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession branching", () =>
 			sessionManager,
 			settings,
 			modelRegistry,
+			sideStreamFn: backend.stream,
 		});
 
 		// Must subscribe to enable session persistence

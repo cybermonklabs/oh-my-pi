@@ -29,7 +29,7 @@ import type {
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { mockFetch } from "./helpers/fetch-mock";
-import { e2eApiKey } from "./utilities";
+import { createScriptedBackend, requestTexts, SCRIPTED_API_KEY, scriptedSessionModel } from "./utilities";
 
 const tokenizer = new Tokenizer();
 
@@ -1644,18 +1644,42 @@ describe("Large session fixture", () => {
 });
 
 // ============================================================================
-// LLM integration tests (skipped without API key)
+// LLM summarization on the scripted model backend (pi-ai's mock provider, no network)
 // ============================================================================
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("LLM summarization", () => {
+describe("LLM summarization", () => {
 	it("should produce valid session after compaction", async () => {
 		const entries = await loadLargeSessionEntries();
 		const loaded = buildSessionContext(entries);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		// Each reply names the request it answers: the split turn's prefix request carries the turn-prefix prompt, the
+		// history request the conversation summary prompt (first pass or update).
+		const backend = createScriptedBackend(context => {
+			const prompt = requestTexts(context).at(-1) ?? "";
+			const answer = prompt.includes("Turn prefix too large")
+				? "turn prefix reply"
+				: prompt.includes("handoff summary")
+					? "history reply"
+					: "other reply";
+			return { content: [answer], usage: { input: 100, output: 10 } };
+		});
 
 		const preparation = prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS);
 
-		const compactionResult = await compact(preparation!, model, e2eApiKey("ANTHROPIC_API_KEY")!);
+		const compactionResult = await compact(
+			preparation!,
+			scriptedSessionModel(),
+			SCRIPTED_API_KEY,
+			undefined,
+			undefined,
+			{
+				completeImpl: (model, context, options) => backend.stream(model, context, options).result(),
+			},
+		);
+		// The session ends inside a turn, so compaction summarizes the history and the split turn's prefix separately and
+		// merges both replies: the history's first, then the turn's under its heading.
+		expect(compactionResult.summary).toStartWith(
+			"history reply\n\n---\n\n**Turn Context (split turn):**\n\nturn prefix reply\n",
+		);
 
 		// Simulate appending compaction to entries by creating a proper entry
 		const lastEntry = entries[entries.length - 1];

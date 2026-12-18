@@ -25,9 +25,9 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { e2eApiKey } from "./utilities";
+import { createScriptedBackend, SCRIPTED_API_KEY, scriptedSessionModel } from "./utilities";
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
+describe("Compaction hooks", () => {
 	let session: AgentSession;
 	let tempDir: string;
 	let hookRunner: HookRunner;
@@ -94,11 +94,12 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 			settings: Settings.isolated(),
 		};
 		const tools = await createTools(toolSession);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const backend = createScriptedBackend();
 		const agent = new Agent({
-			getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
+			getApiKey: () => SCRIPTED_API_KEY,
+			streamFn: backend.stream,
 			initialState: {
-				model,
+				model: scriptedSessionModel(),
 				systemPrompt: ["You are a helpful assistant. Be concise."],
 				tools,
 			},
@@ -110,6 +111,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		// compaction.methodOrder, which asks session_before_compact again for its own preparation.
 		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1, "compaction.methodOrder": ["soft"] });
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
+		authStorage.keys.setRuntime("anthropic", SCRIPTED_API_KEY);
 		const modelRegistry = new ModelRegistry(authStorage);
 
 		hookRunner = new HookRunner(hooks, tempDir, sessionManager, modelRegistry);
@@ -140,6 +142,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 			settings,
 			extensionRunner: hookRunner as any,
 			modelRegistry,
+			sideStreamFn: backend.stream,
 		});
 
 		return session;

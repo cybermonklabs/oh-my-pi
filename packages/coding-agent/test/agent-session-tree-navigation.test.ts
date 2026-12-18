@@ -1,5 +1,6 @@
 /**
- * E2E tests for AgentSession tree navigation with branch summarization.
+ * End-to-end tests for AgentSession tree navigation with branch summarization, on the scripted model backend of
+ * `createTestSession` (turns and summaries answered by pi-ai's mock provider, no network).
  *
  * These tests verify:
  * - Navigation to user messages (root and non-root)
@@ -10,9 +11,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { createTestSession, e2eApiKey, type TestSessionContext } from "./utilities";
+import { createTestSession, requestTexts, type TestSessionContext } from "./utilities";
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e2e", () => {
+describe("AgentSession tree navigation e2e", () => {
 	let ctx: TestSessionContext;
 
 	let observeTreePreparation: boolean;
@@ -280,14 +281,22 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 			customInstructions: "Summarize in exactly 3 words.",
 		});
 
-		expect(result.summaryEntry).toBeDefined();
-		expect(result.summaryEntry?.summary).toBeTruthy();
-		// Can't reliably test 3 words exactly, but summary should be short
-		expect(result.summaryEntry?.summary.split(/\s+/).length).toBeLessThan(20);
+		// The instruction reaches the summary request in place of the default prompt, after the conversation, and the
+		// backend's reply becomes the summary.
+		const summaryRequests = ctx.backend.calls.filter(call =>
+			requestTexts(call.context).at(-1)?.startsWith("<conversation>"),
+		);
+		expect(summaryRequests).toHaveLength(1);
+		const summaryPrompt = requestTexts(summaryRequests[0].context).at(-1) ?? "";
+		expect(summaryPrompt.endsWith("</conversation>\n\nSummarize in exactly 3 words.")).toBe(true);
+		// The branch left behind is the turn's reply: the target user message goes back to the editor.
+		expect(summaryPrompt).toContain("Assistant: scripted reply 1");
+		const summaryReply = `scripted reply ${ctx.backend.calls.indexOf(summaryRequests[0]) + 1}`;
+		expect(result.summaryEntry?.summary).toContain(summaryReply);
 	}, 120000);
 });
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation - branch scenarios", () => {
+describe("AgentSession tree navigation - branch scenarios", () => {
 	let ctx: TestSessionContext;
 
 	beforeEach(async () => {

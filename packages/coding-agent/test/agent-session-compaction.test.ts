@@ -1,7 +1,6 @@
 /**
- * E2E tests for AgentSession compaction behavior.
- *
- * These tests use real LLM calls (no mocking) to verify:
+ * End-to-end tests for AgentSession compaction behavior, on the scripted model backend (turns and compaction
+ * summaries answered by pi-ai's mock provider, no network). They verify:
  * - Manual compaction works correctly
  * - Session persistence during compaction
  * - Compaction entry is saved to session file
@@ -12,7 +11,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -20,9 +18,9 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { e2eApiKey } from "./utilities";
+import { createScriptedBackend, SCRIPTED_API_KEY, scriptedSessionModel } from "./utilities";
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession compaction e2e", () => {
+describe("AgentSession compaction e2e", () => {
 	let session: AgentSession;
 	let tempDir: string;
 	let sessionManager: SessionManager;
@@ -59,11 +57,12 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession compaction e2e", 
 		};
 		const tools = await createTools(toolSession);
 
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const backend = createScriptedBackend();
 		const agent = new Agent({
-			getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
+			getApiKey: () => SCRIPTED_API_KEY,
+			streamFn: backend.stream,
 			initialState: {
-				model,
+				model: scriptedSessionModel(),
 				systemPrompt: ["You are a helpful assistant. Be concise."],
 				tools,
 			},
@@ -72,6 +71,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession compaction e2e", 
 		sessionManager = inMemory ? SessionManager.inMemory() : SessionManager.create(tempDir, tempDir);
 		const settings = Settings.isolated({ "compaction.keepRecentTokens": 1 });
 		authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", SCRIPTED_API_KEY);
 		const modelRegistry = new ModelRegistry(authStorage);
 
 		session = new AgentSession({
@@ -79,6 +79,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession compaction e2e", 
 			sessionManager,
 			settings,
 			modelRegistry,
+			sideStreamFn: backend.stream,
 		});
 
 		// Subscribe to track events
