@@ -2,7 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { nextSlice, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { Api, FetchImpl, ModelSpec, Provider } from "../types";
 import { discoveryFetch } from "../utils";
-import { ListingRoster } from "./own-prefix";
+import { ListingRoster, listingName } from "./own-prefix";
 
 const MODELS_PATH = "/models";
 
@@ -218,7 +218,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 			const entry = id === listed.id ? listed : { ...listed, id };
 			const defaults: ModelSpec<TApi> = {
 				id: entry.id,
-				name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : (unnamedName ?? entry.id),
+				name: listingName(entry.name) ?? unnamedName ?? entry.id,
 				api: options.api,
 				provider: options.provider,
 				baseUrl,

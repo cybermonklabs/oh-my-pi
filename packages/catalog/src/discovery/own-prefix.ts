@@ -131,9 +131,17 @@ export function seedsServedAt<TApi extends Api>(
 }
 
 /**
+ * A listing's own name: a string with something other than whitespace in it, else none.
+ * Every mapper reads a listing name through this, so an empty or blank name is no name.
+ */
+export function listingName(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+/**
  * The name {@link ListingRoster.add} hands a mapper to give a row when nothing else names it.
- * Every mapper reads an empty name in a listing as no name, so a row comes back with this one
- * only when nothing named it; the roster then names it by its listed id ({@link listingRowName}).
+ * No listing name can be empty ({@link listingName}), so a row comes back with this one only
+ * when nothing named it; the roster then names it by its listed id ({@link listingRowName}).
  */
 export const UNNAMED_LISTING_NAME = "";
 

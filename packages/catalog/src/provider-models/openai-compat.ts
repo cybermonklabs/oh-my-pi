@@ -33,6 +33,7 @@ import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/liste
 import {
 	ListingRoster,
 	listedOnlySeedIds,
+	listingName,
 	listingRowName,
 	seedsServedAt,
 	vendorSeedIds,
@@ -647,7 +648,7 @@ async function fetchOllamaNativeModels(
 			const metadata = await resolveMetadata(id);
 			const row: ModelSpec<"openai-responses"> = {
 				id,
-				name: entry.name ?? id,
+				name: listingName(entry.name) ?? id,
 				api: "openai-responses",
 				provider: "ollama",
 				baseUrl,
@@ -1605,7 +1606,7 @@ function mapNovitaModel(
 	const model = mapWithBundledReference(
 		{
 			...entry,
-			name: entry.display_name ?? entry.title ?? entry.name,
+			name: listingName(entry.display_name) ?? listingName(entry.title) ?? entry.name,
 		},
 		defaults,
 		reference,
@@ -2950,8 +2951,9 @@ async function fetchClinePassLiveCatalog(fetchImpl: FetchImpl): Promise<ClinePas
 			const modality = String(isRecord(raw.architecture) ? (raw.architecture.modality ?? "") : "");
 			const contextWindow = toPositiveNumber(raw.context_length, 0);
 			const maxTokens = toPositiveNumber(topProvider?.max_completion_tokens, 0);
+			const listedName = listingName(raw.name);
 			const entry: ClinePassLiveCatalogEntry = {
-				...(typeof raw.name === "string" && raw.name ? { name: raw.name.replace(/^[^:]+:\s*/, "") } : {}),
+				...(listedName ? { name: listedName.replace(/^[^:]+:\s*/, "") } : {}),
 				...(contextWindow > 0 ? { contextWindow } : {}),
 				...(maxTokens > 0 ? { maxTokens } : {}),
 				...(pricing
@@ -4495,7 +4497,7 @@ export function kimiCodeModelManagerOptions(
 						const thinking = reasoning ? mapKimiThinking(entry) : undefined;
 						return {
 							...defaults,
-							name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
+							name: listingName(entry.display_name) ?? defaults.name,
 							reasoning,
 							// K2.5's misreported vision support is rule-owned
 							// (`providers/kimi-code.kdl` input-modalities).
@@ -7105,10 +7107,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 								),
 							),
 						);
-						const name =
-							typeof entry.name === "string" && entry.name.trim().length > 0
-								? entry.name
-								: (reference?.name ?? defaults.name);
+						const name = listingName(entry.name) ?? reference?.name ?? defaults.name;
 						const api = inferCopilotApi(defaults.id);
 						const supportsVision = extractCopilotSupportsVision(entry);
 						const input: ModelSpec<Api>["input"] =
@@ -7318,11 +7317,7 @@ export function anthropicModelManagerOptions(
 							const prefixed = config?.redirected === true && context.listedId !== defaults.id;
 							const reference = references.get(defaults.id);
 							const discoveredName =
-								typeof entry.display_name === "string"
-									? entry.display_name
-									: prefixed && reference
-										? reference.name
-										: defaults.name;
+								listingName(entry.display_name) ?? (prefixed && reference ? reference.name : defaults.name);
 							if (!reference) {
 								const row = { ...defaults, name: discoveredName, baseUrl };
 								return config?.redirected ? withEndpointDescription(entry, row) : row;
