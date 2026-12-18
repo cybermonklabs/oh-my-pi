@@ -1837,13 +1837,19 @@ export async function buildSessionOptions(
 			await postmortem.exitAfterCleanup(1);
 		}
 		const matchedAfterMissingRolePattern = (resolved.configuredPatternIndex ?? 0) > 0;
+		// `--provider p --model id` names `p/id`; a model that already carries the `p/` prefix keeps it once. The
+		// refused-copy check and both deferrals below read this one spelling.
+		const qualifiedModel =
+			parsed.provider && !parsed.model.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
+				? `${parsed.provider}/${parsed.model}`
+				: parsed.model;
 		if (matchedAfterMissingRolePattern) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = parsed.model;
 		} else if (
 			resolved.refusedSwap ||
 			refusedSwapMatch(
-				parsed.provider ? `${parsed.provider}/${parsed.model}` : parsed.model,
+				qualifiedModel,
 				enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(activeSettings)),
 				modelMatchPreferences,
 				registrySwapCredentials(modelRegistry),
@@ -1856,10 +1862,7 @@ export async function buildSessionOptions(
 			// selector `resolveCliModel` reports as plain not-found (a provider that
 			// lists other models, a `:<level>` suffix); a valid suffix stays on the
 			// pattern for the deferred selection, and an invalid one matches nothing.
-			options.modelPattern =
-				parsed.provider && !parsed.model.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
-					? `${parsed.provider}/${parsed.model}`
-					: parsed.model;
+			options.modelPattern = qualifiedModel;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
@@ -1869,9 +1872,7 @@ export async function buildSessionOptions(
 			) {
 				// Same deferral as `provider/id` for a known provider: extensions and account
 				// discovery may still add the id. An unknown `--provider` still fails here.
-				options.modelPattern = parsed.model.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
-					? parsed.model
-					: `${parsed.provider}/${parsed.model}`;
+				options.modelPattern = qualifiedModel;
 			} else if (
 				!parsed.provider &&
 				((resolved.configuredPatterns?.length ?? 0) > 0 || !parsed.model.includes(":"))

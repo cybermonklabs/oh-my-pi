@@ -1565,7 +1565,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				if (!chainModel) throw new Error("Expected a bundled anthropic chat model");
 				const chainEntry = `anthropic/${chainModel.id}`;
 				/** The model and thinking level `--model <model>` starts on, or the launch's exit codes and error output. */
-				const cliStart = (model: string) =>
+				const cliStart = (model: string, provider?: string) =>
 					withoutAmbientCredentials(async () => {
 						const authStorage = createInMemoryAuthStorage();
 						authStoragesToClose.push(authStorage);
@@ -1584,7 +1584,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						}) as typeof process.stderr.write);
 						try {
 							const options = await buildCliSessionOptions(
-								parseArgs(["--model", model]),
+								parseArgs([...(provider ? ["--provider", provider] : []), "--model", model]),
 								[],
 								SessionManager.inMemory(),
 								modelRegistry,
@@ -1642,6 +1642,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					// The control: an invalid thinking suffix is no selector to defer.
 					const outcome = await cliStart(`${flat.id}:bogus`);
 					expect(outcome).toEqual({ exits: [1], error: expect.stringContaining("bogus") });
+				});
+
+				// `--provider openai` with a model that already names `openai/`: the selector is `openai/<id>`, never
+				// `openai/openai/<id>`, for the refused-copy check as for the deferral.
+				for (const level of ["high", "auto"] as const) {
+					test(`\`--provider openai --model <selector>:${level}\` starts on the chain's entry at that level`, async () => {
+						expect(await cliStart(`${flat.id}:${level}`, "openai")).toEqual({
+							started: chainEntry,
+							thinking: level,
+							isFallback: true,
+						});
+					});
+				}
+
+				test("`--provider openai --model <id>:high` without the prefix starts on the chain's entry", async () => {
+					// The control: the unprefixed id already worked.
+					expect(await cliStart(`${flat.id.slice("openai/".length)}:high`, "openai")).toEqual({
+						started: chainEntry,
+						thinking: "high",
+						isFallback: true,
+					});
 				});
 			});
 
