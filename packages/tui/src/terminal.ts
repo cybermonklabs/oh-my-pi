@@ -627,6 +627,17 @@ export interface Terminal {
 	 */
 	readonly hostOwnsGridOnResize?: boolean;
 
+	/**
+	 * True from start() until its size-refresh SIGWINCH is handled. A resize
+	 * notice delivered while it is true reports a size that changed while the
+	 * process was stopped (suspended): the terminal had already reflowed the
+	 * screen when start() read the old size. A terminal whose size reads are
+	 * never stale reports false. Optional; absent means the terminal cannot
+	 * say, and the renderer treats a resize before its first frame after a
+	 * restart as one that may have happened while stopped.
+	 */
+	readonly resizedWhileStopped?: boolean;
+
 	// Whether Kitty keyboard protocol is active
 	get kittyProtocolActive(): boolean;
 
@@ -864,6 +875,12 @@ export class ProcessTerminal implements Terminal {
 	#inputDeferred = false;
 	#isLoopStalled?: () => boolean;
 	#stdoutResizeListener?: () => void;
+	// The OS size the previous SIGWINCH found: a signal that changed it was
+	// already reported by stdout's `resize`.
+	#sigwinchColumns = 0;
+	#sigwinchRows = 0;
+	// start() signals itself to refresh a size that changed while stopped.
+	#ownSigwinchPending = false;
 	#kittyProtocolActive = false;
 	// Kitty flags omp pushed on its own stack frame; meaningful only while kitty is active.
 	#kittyFlags = 0;
@@ -888,6 +905,29 @@ export class ProcessTerminal implements Terminal {
 	};
 	#stdinErrorHandler = (err: Error) => {
 		this.#markTerminalDisconnected("stdin failed", err);
+	};
+	/**
+	 * The runtime's tty stream emits `resize` only when its size read changed,
+	 * and the kernel merges a SIGWINCH sent while another is pending: a resize
+	 * away and back that lands while the event loop is busy arrives as signals
+	 * that find the old size, and dtach's `-r winch` reattach signals at an
+	 * unchanged size on purpose. Such a signal asks the renderer for a repaint
+	 * at the current size, which keeps a cached DEC 2048 size: it brings no
+	 * newer OS size. The stream's own SIGWINCH listener, added when
+	 * `process.stdout` was first read, runs before this one and has emitted any
+	 * `resize`.
+	 */
+	#sigwinchHandler = () => {
+		const { columns, rows } = process.stdout;
+		const resized = columns !== this.#sigwinchColumns || rows !== this.#sigwinchRows;
+		const own = this.#ownSigwinchPending;
+		this.#sigwinchColumns = columns;
+		this.#sigwinchRows = rows;
+		this.#ownSigwinchPending = false;
+		if (resized || own) return;
+		// A client that just attached starts with its own modes.
+		this.#cursorVisible = undefined;
+		this.#resizeHandler?.();
 	};
 	#dead = false;
 	#active = false;
@@ -1178,11 +1218,21 @@ export class ProcessTerminal implements Terminal {
 			this.#reconcileInBandGeometryOnResize();
 			this.#resizeHandler?.();
 		};
+		// Attached before the SIGWINCH handler below, with `process.stdout` read
+		// by here at the latest: the stream's own SIGWINCH listener, added at its
+		// first read, emits `resize` before #sigwinchHandler clears
+		// #ownSigwinchPending, which `resizedWhileStopped` relies on.
 		process.stdout.on("resize", this.#stdoutResizeListener);
 
-		// Refresh terminal dimensions - they may be stale after suspend/resume
-		// (SIGWINCH is lost while process is stopped). Unix only.
 		if (process.platform !== "win32") {
+			this.#sigwinchColumns = process.stdout.columns;
+			this.#sigwinchRows = process.stdout.rows;
+			process.on("SIGWINCH", this.#sigwinchHandler);
+			// Refresh terminal dimensions - they may be stale after suspend/resume
+			// (SIGWINCH is lost while process is stopped). A size this signal finds
+			// changed is reported through `resize`; at an unchanged size it asks for
+			// no repaint, as the renderer paints its first frame after start().
+			this.#ownSigwinchPending = true;
 			process.kill(process.pid, "SIGWINCH");
 		}
 
@@ -2524,6 +2574,7 @@ export class ProcessTerminal implements Terminal {
 			process.stdout.removeListener("resize", this.#stdoutResizeListener);
 			this.#stdoutResizeListener = undefined;
 		}
+		process.removeListener("SIGWINCH", this.#sigwinchHandler);
 		this.#disarmStdoutStallWatchdog();
 		this.#resizeHandler = undefined;
 		// Flush the restore sequences enqueued above (bounded — a stalled PTY
@@ -2715,6 +2766,12 @@ export class ProcessTerminal implements Terminal {
 		// `conpty` value models one host for writes and kitty flags and the
 		// opposite host for resize routing.
 		return this.#conpty;
+	}
+
+	get resizedWhileStopped(): boolean {
+		// The stream's own SIGWINCH listener emits `resize` before
+		// #sigwinchHandler clears the flag start() set for its refresh signal.
+		return this.#ownSigwinchPending;
 	}
 
 	/**

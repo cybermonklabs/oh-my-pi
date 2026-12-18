@@ -874,6 +874,11 @@ export class TUI extends Container {
 				timer: RenderTimer;
 				epoch: number;
 				retried: boolean;
+				// A repaint request's report above the last frame's top, held for
+				// another client's reply until the timeout (see #resolveResizeAnchor),
+				// and the tag column it answered, kept live until the probe ends.
+				heldAbove?: boolean;
+				heldColumn?: number;
 		  }
 		| undefined;
 	// Pre-erase viewport snapshot for the settled resize-anchor probe: the erase
@@ -882,6 +887,13 @@ export class TUI extends Container {
 	// began (see #resolveResizeAnchor's `height - staleRows` clamp).
 	#resizeProbeWindow: readonly string[] = [];
 	#resizeProbeOffset = 0;
+	// A repaint request already asked the running anchor probe for the cursor
+	// again (see #requestUnchangedSizeRepaint).
+	#resizeProbeReasked = false;
+	// The size the previous resize notice found. A notice at that size asks for
+	// a repaint (see #requestUnchangedSizeRepaint).
+	#noticeColumns = 0;
+	#noticeRows = 0;
 	// Direction tracking for the current coalesced resize burst (reset when a
 	// plan frame commits, alongside #previousHeight). A burst containing any
 	// height grow invalidates the multiplexer clip model in
@@ -926,6 +938,16 @@ export class TUI extends Container {
 	// #providerWindow remains the exact normalized string projection used by
 	// the established differential comparison and resize accounting.
 	#providerWindow: string[] = [];
+	// The rows a replaced frame provider left on screen, until the new
+	// provider's first frame paints over them; empty otherwise. A resize probe
+	// still anchors against them (see #rowsOnScreen).
+	#replacedProviderRows: readonly string[] = [];
+	// Cell widths of the committed rows directly above the viewport that this
+	// TUI wrote, the last entry just above it; shorter than
+	// #providerViewportTop when rows above came from someone else (the shell
+	// before omp) or reflowed. A narrowing that no row above outgrows leaves
+	// the rows where they were.
+	#rowsAboveWidths: number[] = [];
 	#providerPreparedRows: PreparedLine[] = [];
 	// Rows of the last marker-stripping prepare pass keyed by their stripped
 	// raw line, so rows that only moved (a scroll or a history commit shifts
@@ -1057,6 +1079,29 @@ export class TUI extends Container {
 	// requestRender(true)) that must rewrite the viewport even when the diff
 	// believes nothing changed.
 	#forceViewportRepaintOnNextRender = false;
+	// A settled resize's anchored repaint has not reached the normal screen yet.
+	// A fullscreen overlay frame consumes the forced repaint and output backlog
+	// defers it, but the rows on screen may have reflowed, so the next normal
+	// frame rewrites them in full. A repaint request joins it.
+	#resizeRepaintOwed = false;
+	// The window cache and the parked cursor describe the normal screen: a
+	// normal frame painted it, or start() parked the cursor again where stop()
+	// left it. False after a new frame provider until its first frame (its
+	// cache is empty), and between start() and the first frame when start()
+	// could not park the cursor or the rows reflowed while stopped (#restart).
+	#normalScreenKnown = false;
+	// Between start() and the first frame after it. "parked": start() parked
+	// the cursor again with the last frame's geometry. "reflowed": a resize
+	// notice reported a size that changed while this TUI was suspended, after
+	// start() parked the cursor with the old geometry; the parked row places
+	// nothing, so no erase starts from the cursor and no cursor report anchors
+	// the resize until the first frame. "resized": start() read a size that
+	// changed while stopped (the previous owner took the SIGWINCH): the first
+	// frame anchors from the old geometry alone (#resizedRestartTop).
+	#restart: "parked" | "reflowed" | "resized" | undefined;
+	// stop()'s handoff newline scrolled the screen: the last frame's top before
+	// that scroll is one row below #providerViewportTop.
+	#handoffScrolled = false;
 	#hasEverRendered = false;
 	#stopped = false;
 	#appearanceReportUnsubscribe: (() => void) | undefined;
@@ -1094,6 +1139,21 @@ export class TUI extends Container {
 	#altPreparedRows: PreparedLine[] = [];
 	#altEnterWidth = 0;
 	#altEnterHeight = 0;
+	// The normal screen's rows and the parked cursor's row in them when a
+	// fullscreen overlay took the alternate buffer: `CSI ?1049h` saves that
+	// cursor and the overlay's exit restores it. Unset unless the normal screen
+	// was known then and owed no repaint.
+	#altEntry: { readonly window: readonly string[]; readonly offset: number } | undefined;
+	// A repaint request reached a fullscreen overlay. The covered normal screen
+	// can have rewrapped in a resize away and back that left the size as it
+	// was, so closing the overlay recovers its anchor.
+	#normalScreenResizedUnderOverlay = false;
+	// The overlay's repaint for such requests, one per settle window, whether
+	// it takes the alternate buffer again for a client that attached, and that
+	// re-entry while it waits for the modal's next frame.
+	#overlayRepaintTimer: RenderTimer | undefined;
+	#overlayReenter = false;
+	#pendingAltReentry = "";
 	#resizeAltActive = false;
 	#resizeSettleTimer: RenderTimer | undefined;
 	#suppressResizeUntil = 0;
@@ -1105,6 +1165,9 @@ export class TUI extends Container {
 	#altToggleColumns = 0;
 	#altToggleRows = 0;
 	#altToggleEchoPending = false;
+	// The re-entry for an attached client (#requestOverlayRepaint) is an exit
+	// and an entry: Warp can echo both, and the entry's echo is the one above.
+	#reentryExitEchoPending = false;
 	// True while an in-place resize waits for its settled rebuild (tmux) or
 	// anchor recovery (Warp): ordinary paints must not use the stale anchor.
 	#resizeInPlaceActive = false;
@@ -1194,8 +1257,11 @@ export class TUI extends Container {
 	/** Install the product-owned bounded frame provider. */
 	setFrameProvider(provider: TerminalFrameProvider | undefined): void {
 		this.#frameProvider = provider;
+		this.#replacedProviderRows = this.#rowsOnScreen();
 		this.#providerWindow = [];
 		this.#providerPreparedRows = [];
+		// The old rows stay on screen until the new provider's first frame.
+		this.#normalScreenKnown = false;
 		this.#resizeReplaySize = undefined;
 		this.requestRender(true);
 	}
@@ -1545,6 +1611,10 @@ export class TUI extends Container {
 
 	start(options?: TUIStartOptions): void {
 		this.#stopped = false;
+		this.#normalScreenKnown = false;
+		this.#restart = undefined;
+		this.#noticeColumns = this.terminal.columns;
+		this.#noticeRows = this.terminal.rows;
 		this.#appearanceReportUnsubscribe?.();
 		let backgroundRgb: number | undefined;
 		let subscribed = true;
@@ -1642,11 +1712,26 @@ export class TUI extends Container {
 		this.terminal.start(
 			data => this.#handleInput(data),
 			() => {
+				const repaint = this.terminal.columns === this.#noticeColumns && this.terminal.rows === this.#noticeRows;
+				this.#noticeColumns = this.terminal.columns;
+				this.#noticeRows = this.terminal.rows;
 				if (this.#nativeLive) {
 					// The terminal lays the surface out: a resize only refreshes the
 					// width `rows` fallback nodes render at. No replay.
 					this.#native!.noteTerminalColumns(this.terminal.columns);
 					return;
+				}
+				if (repaint) {
+					this.#requestUnchangedSizeRepaint();
+					return;
+				}
+				if (this.#restart === "parked" && this.terminal.resizedWhileStopped !== false) {
+					// The size changed while suspended, or a terminal that cannot say
+					// (no `resizedWhileStopped`) may have resized while stopped: the
+					// screen can have reflowed before start() parked the cursor with
+					// the old geometry, so the parked row places nothing.
+					this.#restart = "reflowed";
+					this.#normalScreenKnown = false;
 				}
 				if (this.#resizeProbe) {
 					// Warp echoes a height-only ±1 SIGWINCH on CSI ?1049l. The echo
@@ -1670,6 +1755,9 @@ export class TUI extends Container {
 					// A fullscreen overlay owns the alt buffer: repaint the modal at
 					// the new size. Never snapshot the normal window or probe its
 					// anchor against the alternate grid — not even for a toggle echo.
+					// The covered buffer rewraps at every step, also when the size
+					// ends where it was, so the close recovers its anchor.
+					this.#normalScreenResizedUnderOverlay = true;
 					this.requestRender(true);
 					return;
 				}
@@ -1681,7 +1769,7 @@ export class TUI extends Container {
 					// While the resize borrow is active the echo is swallowed
 					// without probing: a CPR issued now would snapshot the
 					// alternate grid and anchor the normal viewport to its row.
-					this.#resizeProbeWindow = this.#providerWindow;
+					this.#resizeProbeWindow = this.#rowsOnScreen();
 					this.#resizeProbeOffset = this.#parkedViewportOffset;
 					this.#trackResizeBurst();
 					this.#beginResizeAnchorProbe();
@@ -1704,6 +1792,7 @@ export class TUI extends Container {
 		// after that reset so an identical OSC 11 reply still repaints fallback rows.
 		backgroundRgb = TERMINAL.imageProtocol === ImageProtocol.Sixel ? getTerminalBackgroundColor() : undefined;
 		if (this.#stopped) return;
+		if (this.#hasEverRendered && this.#previousFrameLength > 0 && !nativeExpected) this.#anchorAfterRestart();
 		this.#cancelPostmortemRestore?.();
 		this.#cancelPostmortemRestore = postmortem.register("tui-restore", () => this.stop());
 		for (const listener of this.#startListeners) this.#runStartListener(listener);
@@ -1725,6 +1814,35 @@ export class TUI extends Container {
 			}, TUI.#NATIVE_PROBE_HOLD_MS);
 		}
 		this.requestRender(true, { clearScrollback: options?.clearScrollback === true });
+	}
+
+	/**
+	 * Place the rows a stop left on screen before the first frame after start().
+	 * At the last frame's size the terminal's previous owner (an external
+	 * editor, the shell) may only have moved the cursor: park it again where
+	 * stop() handed it off, on the row after the rows, so a cursor report places
+	 * them before the first frame does and a resize in between measures what it
+	 * moved. At another size the rows already reflowed away from that geometry
+	 * and no notice will come (the previous owner took the SIGWINCH): anchor the
+	 * first frame from the old geometry (#resizedRestartTop).
+	 */
+	#anchorAfterRestart(): void {
+		if (this.terminal.columns === this.#previousWidth && this.terminal.rows === this.#previousHeight) {
+			const row = Math.min(this.#providerViewportTop + this.#previousFrameLength, this.terminal.rows - 1);
+			this.terminal.write(`\x1b[${row + 1};1H`);
+			this.#hardwareCursorRow = row;
+			this.#parkedViewportOffset = row - this.#providerViewportTop;
+			this.#restart = "parked";
+			// A new frame provider set while stopped emptied the window cache: the
+			// screen stays unknown until its first frame.
+			this.#normalScreenKnown = this.#providerWindow.length > 0;
+			return;
+		}
+		this.#restart = "resized";
+		this.#resizeProbeWindow = this.#rowsOnScreen();
+		this.#resizeProbeOffset = this.#parkedViewportOffset;
+		this.#trackResizeBurst();
+		this.#beginResizeAnchorProbe();
 	}
 
 	/** Whether frames go to a Tern Surface Protocol surface instead of the row renderer. */
@@ -1862,6 +1980,7 @@ export class TUI extends Container {
 			this.terminal.write("\r\x1b[J");
 			this.#previousFrameLength = 0;
 			this.#providerWindow = [];
+			this.#replacedProviderRows = [];
 			this.#providerPreparedRows = [];
 		}
 		this.terminal.hideCursor();
@@ -1957,6 +2076,17 @@ export class TUI extends Container {
 	#isWarpAltToggleEcho(): boolean {
 		if (!this.#altToggleEchoPending) return false;
 		this.#altToggleEchoPending = false;
+		return this.#matchesWarpToggleEcho();
+	}
+
+	/** The same single-shot test for the exit of an attached client's re-entry. */
+	#isReentryExitEcho(): boolean {
+		if (!this.#reentryExitEchoPending) return false;
+		this.#reentryExitEchoPending = false;
+		return this.#matchesWarpToggleEcho();
+	}
+
+	#matchesWarpToggleEcho(): boolean {
 		// Inside a multiplexer the mux consumes alt toggles itself, so no echo is
 		// possible: every ±1 resize is real and must restart the transaction.
 		if (isInsideTerminalMultiplexer()) return false;
@@ -1989,8 +2119,10 @@ export class TUI extends Container {
 	 * Coalesced resize without borrowing the alt buffer. Once quiet, tmux can
 	 * rebuild directly under synchronized output; viewport-only repaints recover
 	 * their anchor with CPR. The existing screen remains visible while waiting.
+	 * `repaint` marks a repaint request at an unchanged size, which erases
+	 * nothing (see #requestUnchangedSizeRepaint).
 	 */
-	#beginResizeInPlacePaint(): void {
+	#beginResizeInPlacePaint(repaint = false): void {
 		if (this.#altActive) {
 			this.requestRender(true);
 			return;
@@ -2000,7 +2132,10 @@ export class TUI extends Container {
 		this.#resizeSettleTimer?.cancel();
 		this.#forgetHardwareCursorState();
 		this.#recordHardwareCursorHidden();
-		const erase = this.#liveViewportResizeErase();
+		// The erase keeps a reflow from pushing live rows into scrollback. A
+		// repaint request reflows nothing, and an erase would show a blank pane
+		// until the settled repaint.
+		const erase = repaint ? "" : this.#liveViewportResizeErase();
 		if (erase !== "") {
 			this.terminal.write(erase);
 			// The erase parked the hardware cursor on the viewport's top row;
@@ -2016,9 +2151,98 @@ export class TUI extends Container {
 				this.requestRender();
 				return;
 			}
-			this.#resizeProbeWindow = this.#providerWindow;
+			this.#resizeProbeWindow = this.#rowsOnScreen();
 			this.#resizeProbeOffset = this.#parkedViewportOffset;
 			this.#beginResizeAnchorProbe();
+		}, TUI.#RESIZE_VIEWPORT_SETTLE_MS);
+	}
+
+	/**
+	 * A resize notice at the size the previous one found: a SIGWINCH that
+	 * changed nothing (a resize away and back whose signals find the old size,
+	 * dtach's `-r winch` reattach, a pixel-only change). A client that just
+	 * attached shows nothing until omp paints, so repaint at this size. Nothing
+	 * reflowed for certain, so nothing borrows the alternate buffer or erases the
+	 * viewport, and the request never opens a second transaction while one is
+	 * open or its repaint is still owed: a stream of requests would hold that
+	 * repaint for as long as they came.
+	 */
+	#requestUnchangedSizeRepaint(): void {
+		if (this.#altActive) {
+			this.#requestOverlayRepaint();
+			return;
+		}
+		// The first notice after an alternate-buffer toggle answers Warp's echo of
+		// it, whatever its size (see #isWarpAltToggleEcho).
+		if (!this.#resizeAltActive) this.#altToggleEchoPending = false;
+		if (this.#resizeProbe) {
+			// A cursor report already in flight may predate a resize away and back
+			// that this request hides. Asking once per probe keeps a burst of
+			// requests from holding the repaint.
+			if (this.#resizeProbeReasked) return;
+			const retried = this.#resizeProbe.retried;
+			this.#geometryEpoch++;
+			this.#beginResizeAnchorProbe(retried);
+			// A report that cannot be asked resolved the probe already.
+			if (this.#resizeProbe) this.#resizeProbeReasked = true;
+			return;
+		}
+		// An open transaction repaints at this size when it settles, a settled
+		// repaint (the anchored one, a rebuild) rewrites the screen when it
+		// renders, and a pending destructive reset replays everything.
+		if (
+			this.#resizeAltActive ||
+			this.#resizeInPlaceActive ||
+			this.#resizeRepaintOwed ||
+			this.#clearScrollbackOnNextRender
+		) {
+			return;
+		}
+		if (!this.#normalScreenKnown) {
+			// The window cache does not describe the rows (a new provider's first
+			// frame has not painted, start() could not park the cursor, or the
+			// rows reflowed while stopped). The frame start() or the new provider
+			// asked for paints every row, so no probe is needed.
+			this.requestRender();
+			return;
+		}
+		this.#beginResizeInPlacePaint(true);
+	}
+
+	/**
+	 * A repaint request under a fullscreen overlay. The covered normal screen
+	 * can have rewrapped in a resize away and back, so the overlay's close
+	 * recovers its anchor; the modal repaints in full, once per settle window.
+	 */
+	#requestOverlayRepaint(): void {
+		// Warp echoes our own alternate-buffer toggles, both halves of a re-entry
+		// included: nothing changed, and answering an echo with another re-entry
+		// would loop.
+		if (this.#isWarpAltToggleEcho() || this.#isReentryExitEcho()) return;
+		this.#normalScreenResizedUnderOverlay = true;
+		// A client that just attached (dtach `-r winch`, `kubectl attach`) shows
+		// its own main buffer, and the modal would land there. A multiplexer
+		// keeps the pane's screens across clients.
+		if (!isInsideTerminalMultiplexer()) this.#overlayReenter = true;
+		// The full repaint waits for the paced callback: invalidating the modal
+		// now would make every ordinary render in the burst repaint it in full.
+		if (this.#overlayRepaintTimer) return;
+		this.#overlayRepaintTimer = this.#renderScheduler.scheduleRender(() => {
+			this.#overlayRepaintTimer = undefined;
+			if (this.#stopped || !this.#altActive) return;
+			if (this.#overlayReenter) {
+				this.#overlayReenter = false;
+				// Leave the alternate buffer and take it again in the frame's
+				// synchronized update: the client that had it keeps its normal
+				// screen and cursor, and one that just attached gets it, with the
+				// keyboard and mouse modes the modal uses.
+				const mouse = this.#mouseTracking === "off" ? "" : MOUSE_TRACKING_ON;
+				this.#pendingAltReentry = `${this.#altScreenExit()}${this.#altScreenEnter()}${mouse}`;
+				this.#forgetHardwareCursorState();
+				this.#reentryExitEchoPending = true;
+			}
+			this.#altPreviousLines = [];
+			this.requestRender();
 		}, TUI.#RESIZE_VIEWPORT_SETTLE_MS);
 	}
 
@@ -2043,7 +2267,13 @@ export class TUI extends Container {
 	 * committed rows).
 	 */
 	#liveViewportResizeErase(): string {
-		if (!this.#hasEverRendered || this.#providerWindow.length === 0 || isInsideTerminalMultiplexer()) {
+		if (
+			this.#restart === "reflowed" ||
+			this.#restart === "resized" ||
+			!this.#hasEverRendered ||
+			this.#providerWindow.length === 0 ||
+			isInsideTerminalMultiplexer()
+		) {
 			return "";
 		}
 		if (this.terminal.rows < this.#previousHeight) {
@@ -2069,6 +2299,9 @@ export class TUI extends Container {
 	 * to keep the good stash.
 	 */
 	#beginResizeAltPaint(restartingProbe = false): void {
+		// The borrow owns the resize now, also one a repaint request's in-place
+		// transaction began.
+		this.#resizeInPlaceActive = false;
 		if (this.#altActive) {
 			this.requestRender(true);
 			return;
@@ -2101,7 +2334,7 @@ export class TUI extends Container {
 			// under us) cannot anchor the settled repaint over pulled-back history
 			// rows or scroll-push the frame into scrollback again.
 			if (!restartingProbe) {
-				this.#resizeProbeWindow = this.#providerWindow;
+				this.#resizeProbeWindow = this.#rowsOnScreen();
 				this.#resizeProbeOffset = this.#parkedViewportOffset;
 			}
 			const erase = this.#liveViewportResizeErase();
@@ -2127,9 +2360,7 @@ export class TUI extends Container {
 				this.#providerPreparedRows = [];
 				this.#parkedViewportOffset = 0;
 			}
-			this.#noteAltBufferToggle();
-			this.#imageBudget.beginAltScreenLifecycle();
-			this.#pendingAltEnter = `${erase}\x1b[?1049h${this.#keyboardEnhancementEnter()}`;
+			this.#pendingAltEnter = `${erase}${this.#altScreenEnter()}`;
 		}
 		this.#resizeSettleTimer?.cancel();
 		this.#resizeSettleTimer = this.#renderScheduler.scheduleRender(() => {
@@ -2241,11 +2472,22 @@ export class TUI extends Container {
 			this.#resolveResizeAnchor(undefined);
 			return;
 		}
+		// The rows reflowed while stopped and no frame placed them since: a
+		// report of the cursor places nothing (the parked row predates the
+		// reflow, or the previous owner left the cursor anywhere), so anchor from
+		// the fallback, as for no reply.
+		if (this.#restart === "reflowed" || this.#restart === "resized") {
+			this.#resolveResizeAnchor(undefined);
+			return;
+		}
 		// Tags are never expired by age: a reply has no lifetime guarantee, and
 		// freeing a column while its reply may still arrive would let that
 		// reply match a newer tag on the reused column. Dead tags only
 		// accumulate from genuinely dropped replies; a terminal that drops
 		// enough of them to exhaust the span earns the timeout-only fallback.
+		// The one exception is a reply a probe held: it already arrived, only
+		// another client could still answer its tag, and the tag is freed when
+		// the probe ends, so repeated reattaches cannot exhaust the span.
 		// Park a distinct column for this request so its reply is
 		// self-identifying, then return the cursor to column 1 immediately:
 		// the reply snapshots the column when the terminal processes the CSI
@@ -2275,9 +2517,13 @@ export class TUI extends Container {
 	}
 
 	#cancelResizeProbe(): void {
-		if (!this.#resizeProbe) return;
-		this.#resizeProbe.timer.cancel();
+		const probe = this.#resizeProbe;
+		if (!probe) return;
+		probe.timer.cancel();
+		// The tag of a reply the probe held (see #resolveResizeAnchor) ends with it.
+		if (probe.heldColumn !== undefined) this.#cprColumnTags.delete(probe.heldColumn);
 		this.#resizeProbe = undefined;
+		this.#resizeProbeReasked = false;
 	}
 
 	/**
@@ -2294,23 +2540,55 @@ export class TUI extends Container {
 	 * monotonic shrinks use the deterministic clip model below, everything
 	 * else trusts the CPR directly.
 	 */
-	#resolveResizeAnchor(reportedRow: number | undefined): void {
+	#resolveResizeAnchor(reportedRow: number | undefined): boolean {
 		const probe = this.#resizeProbe;
-		if (!probe) return;
-		probe.timer.cancel();
-		this.#resizeProbe = undefined;
-		this.#resizeInPlaceActive = false;
-		// Column tags stay live across resolves: their replies are
-		// self-identifying and discarded by tag whenever they arrive.
+		if (!probe) return true;
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
-		const staleRows = this.#reflowedRowCount(probe.window, 0, probe.window.length, width);
 		const reportedTop =
 			reportedRow === undefined
 				? this.#providerViewportTop
 				: reportedRow - this.#reflowedRowCount(probe.window, 0, probe.offset, width);
+		// Only repaint requests at an unchanged size opened this probe, and a
+		// report came. A client that just attached (dtach, `kubectl attach`) gets
+		// the same output and may answer from its own screen.
+		const repaintReport =
+			reportedRow !== undefined &&
+			!this.#resizeBurstResized &&
+			width === this.#previousWidth &&
+			height === this.#previousHeight;
+		if (repaintReport && !probe.heldAbove && reportedTop < this.#providerViewportTop) {
+			// The report would move the rows up: wait for another client's reply
+			// until the timeout, which anchors at the last frame's top.
+			probe.heldAbove = true;
+			return false;
+		}
+		this.#cancelResizeProbe();
+		this.#resizeInPlaceActive = false;
+		// Every other column tag stays live across resolves: its reply is
+		// self-identifying and discarded by tag whenever it arrives.
+		const staleRows = this.#reflowedRowCount(probe.window, 0, probe.window.length, width);
+		// The narrower width rewraps rows on screen: ours, or committed rows above
+		// them that this TUI did not write or that no longer fit. When nothing
+		// rewraps the rows stay where they were.
+		const rewrapped =
+			width < this.#previousWidth &&
+			!(
+				staleRows === probe.window.length &&
+				this.#rowsAboveWidths.length >= this.#providerViewportTop &&
+				this.#rowsAboveWidths.every(cells => cells <= width)
+			);
 		let top: number;
-		if (isInsideTerminalMultiplexer()) {
+		if (this.#restart === "resized") {
+			top = this.#resizedRestartTop(height, staleRows, rewrapped);
+		} else if (this.#restart === "reflowed" && rewrapped) {
+			// The window narrowed while stopped and no report measures the rewrap:
+			// committed rows above ours wrap onto more rows and push ours down by an
+			// unknown amount. Anchor at the lowest top they can have: a wrong guess
+			// leaves a gap or a stale copy of the live rows, and overwrites committed
+			// rows only when the terminal's rewrap dropped live rows off the bottom.
+			top = Math.max(0, height - staleRows);
+		} else if (isInsideTerminalMultiplexer()) {
 			if (reportedRow !== undefined) {
 				// tmux can grow its grid before SIGWINCH reaches the app. A queued
 				// retirement frame can then overwrite pulled-down history at the old
@@ -2378,6 +2656,17 @@ export class TUI extends Container {
 					: reportedTop;
 			top = Math.max(0, Math.min(fallbackTop, height - staleRows));
 		}
+		if (repaintReport) {
+			// A second report above the last frame's top cannot be told apart from
+			// a client that just attached either, so the repaint never moves up: if
+			// a hidden resize away and back did move the rows up, it lands below
+			// them and leaves a stale copy, never a repaint over committed rows.
+			top = Math.max(top, this.#providerViewportTop);
+		}
+		if (rewrapped) {
+			// Rows above ours rewrapped: their widths no longer place them.
+			this.#rowsAboveWidths = [];
+		}
 		if ($flag("PI_DEBUG_REDRAW")) {
 			const msg = `[${new Date().toISOString()}] resize anchor: size=${width}x${height} cpr=${reportedRow ?? "timeout"} park=${probe.offset} stale=${staleRows} old=${this.#providerViewportTop} top=${top}\n`;
 			fs.appendFileSync(getDebugLogPath(), msg);
@@ -2387,7 +2676,34 @@ export class TUI extends Container {
 		// the forced repaint recomputes it (usually zero).
 		this.#providerViewportPadTop = 0;
 		this.#forceViewportRepaintOnNextRender = true;
+		this.#resizeRepaintOwed = true;
 		this.requestRender(true);
+		return true;
+	}
+
+	/**
+	 * The top of the first frame after a start() that read a size changed while
+	 * stopped. The terminal reflowed the rows before this TUI could ask, and
+	 * the previous owner may have printed lines below them or left the cursor
+	 * anywhere, so no cursor report places them: the anchor follows the old
+	 * geometry. A grow is taken to pull scrollback down only when the rows
+	 * reached the screen's bottom row, where scrollback is certain; on a
+	 * shorter screen any scrollback predates this TUI and is unknown, so the
+	 * rows stay where they were. A rewrapping narrower window anchors at the
+	 * lowest top the rows can have. A shrink paints at the last frame's top as
+	 * it was before stop()'s newline scrolled it, clamped to the screen: rows
+	 * the shrink pushed up can be lines the previous owner printed, and
+	 * nothing above that row is overwritten.
+	 */
+	#resizedRestartTop(height: number, staleRows: number, rewrapped: boolean): number {
+		const top = this.#providerViewportTop;
+		if (rewrapped) return Math.max(0, height - staleRows);
+		if (height > this.#previousHeight) {
+			const reachedBottom = top + this.#previousFrameLength >= this.#previousHeight - 1;
+			return reachedBottom ? Math.min(top + this.#resizeBurstPull, height - staleRows) : top;
+		}
+		if (height === this.#previousHeight) return Math.max(0, Math.min(top, height - staleRows));
+		return Math.min(top + (this.#handoffScrolled ? 1 : 0), height - 1);
 	}
 
 	/**
@@ -2407,6 +2723,11 @@ export class TUI extends Container {
 			rows += Math.max(1, Math.ceil(visibleWidth(window[index]!) / Math.max(1, width)));
 		}
 		return rows;
+	}
+
+	/** The rows the last normal frame painted, also before a new frame provider's first frame. */
+	#rowsOnScreen(): readonly string[] {
+		return this.#providerWindow.length > 0 ? this.#providerWindow : this.#replacedProviderRows;
 	}
 
 	/** Paint the full semantic tail on the borrowed resize buffer. */
@@ -2711,7 +3032,12 @@ export class TUI extends Container {
 			this.#hardwareCursorRow = this.terminal.rows - 1;
 		}
 		this.#resizeInPlaceActive = false;
+		this.#overlayRepaintTimer?.cancel();
+		this.#overlayRepaintTimer = undefined;
+		this.#overlayReenter = false;
+		this.#pendingAltReentry = "";
 		this.#altToggleEchoPending = false;
+		this.#reentryExitEchoPending = false;
 		this.#cancelResizeProbe();
 		if (this.#resizeAltActive) {
 			this.#resizeAltActive = false;
@@ -2786,6 +3112,14 @@ export class TUI extends Container {
 				this.terminal.write(`\x1b[${-lineDiff}A`);
 			}
 			this.terminal.write(targetRow <= viewportBottom ? "\r" : "\r\n");
+		}
+		this.#handoffScrolled =
+			this.#previousFrameLength > 0 &&
+			this.#providerViewportTop + this.#previousFrameLength > this.terminal.rows - 1;
+		if (this.#handoffScrolled) {
+			// The handoff's newline scrolled the rows up one: a restart's first
+			// frame, and a resize before it, repaint where they are now.
+			this.#providerViewportTop = Math.max(0, this.#providerViewportTop - 1);
 		}
 
 		// Force: the parent shell needs the cursor back regardless of what the
@@ -3020,14 +3354,20 @@ export class TUI extends Container {
 				// request was parked under the active probe's geometry; a reply
 				// from an older epoch is stale and discarded.
 				const tagEpoch = this.#cprColumnTags.get(column);
-				this.#cprColumnTags.delete(column);
 				const probe = this.#resizeProbe;
 				// tmux can resize its grid before the application receives SIGWINCH.
 				// A reply below our known screen is from that newer geometry: do not
 				// repaint it using the stale height. Wait for resize or the probe retry.
-				if (probe !== undefined && tagEpoch === probe.epoch && row >= 1 && row <= this.terminal.rows) {
-					this.#resolveResizeAnchor(Number(match[1]) - 1);
-				}
+				const held =
+					probe !== undefined &&
+					tagEpoch === probe.epoch &&
+					row >= 1 &&
+					row <= this.terminal.rows &&
+					!this.#resolveResizeAnchor(Number(match[1]) - 1);
+				// A reply held for another client's (see #resolveResizeAnchor) keeps
+				// its tag for that reply until the probe ends.
+				if (held) probe.heldColumn = column;
+				else this.#cprColumnTags.delete(column);
 			}
 			// Other unknown-column replies while expecting tagged ones are our
 			// requests answered with a clamped or mangled column: strip and
@@ -3887,6 +4227,7 @@ export class TUI extends Container {
 			historyRows.length === 0 &&
 			startTop === newTop &&
 			!this.#forceViewportRepaintOnNextRender &&
+			!this.#resizeRepaintOwed &&
 			!destructiveReset &&
 			this.#providerWindow.length > 0;
 		buffer += this.#retireImagePlacements(this.#screenImagePlacements, prepared.lines, newTop, !diffable);
@@ -3899,6 +4240,7 @@ export class TUI extends Container {
 			!destructiveReset &&
 			history?.kind !== "replay" &&
 			!this.#forceViewportRepaintOnNextRender &&
+			!this.#resizeRepaintOwed &&
 			this.#providerWindow.length > 0 &&
 			pendingAltExit === "" &&
 			this.#screenImagePlacements.size === 0
@@ -4020,13 +4362,29 @@ export class TUI extends Container {
 			setAltScreenActive(false);
 		}
 		if (target) this.#recordHardwareCursorState(target);
-		else this.#recordHardwareCursorHidden();
+		else {
+			// The hidden cursor parks on the viewport's top row; stop()'s handoff
+			// moves from there.
+			this.#hardwareCursorRow = mutableTop;
+			this.#recordHardwareCursorHidden();
+		}
 		this.#providerWindow = mutablePreparedLines;
+		this.#replacedProviderRows = [];
+		// The rows above the new top: those above the old top, then this frame's
+		// history; the oldest scroll off first. A replay places rows this record
+		// does not follow.
+		if (replayViewportRows > 0 || history?.kind === "replay") this.#rowsAboveWidths = [];
+		else {
+			const above = destructiveReset || startTop === 0 ? [] : this.#rowsAboveWidths.slice(-startTop);
+			for (const line of preparedHistory.lines) above.push(visibleWidth(line));
+			this.#rowsAboveWidths = mutableTop > 0 ? above.slice(-mutableTop) : [];
+		}
 		this.#providerPreparedRows = mutablePreparedRows;
 		this.#providerViewportTop = mutableTop;
 		this.#providerViewportPadTop = replayViewportRows - replayPrependedBlanks;
 		this.#previousWidth = width;
 		this.#previousHeight = height;
+		this.#restart = undefined;
 		this.#resizeBurstGrew = false;
 		this.#resizeBurstShrank = false;
 		this.#resizeBurstLastHeight = undefined;
@@ -4037,7 +4395,12 @@ export class TUI extends Container {
 		if (preparedHistory.lines.length > 0 || replayViewportRows > 0) this.#providerHistoryWritten = true;
 		this.#clearScrollbackOnNextRender = false;
 		this.#forceViewportRepaintOnNextRender = false;
+		this.#resizeRepaintOwed = false;
 		this.#hasEverRendered = true;
+		this.#normalScreenKnown = true;
+		// A normal frame emits under an overlay only to repaint every row (the
+		// stop's history flush, a destructive reset fused with its close).
+		this.#normalScreenResizedUnderOverlay = false;
 		this.#resizeReplaySize = undefined;
 		// Replay-split rows in `prepared.lines` now occupy the physical viewport;
 		// only `preparedHistory.lines` crossed above it into native scrollback.
@@ -4099,6 +4462,11 @@ export class TUI extends Container {
 					? "full"
 					: "off";
 		if (wantAlt && !this.#altActive) {
+			// The rows and cursor the switch below saves, for the close's probe.
+			this.#altEntry =
+				this.#normalScreenKnown && !this.#resizeRepaintOwed && !this.#resizeAltExitFused
+					? { window: this.#providerWindow, offset: this.#parkedViewportOffset }
+					: undefined;
 			// Enhanced keyboard modes can be buffer-local: re-push the active
 			// modified-key reporting sequence on the freshly entered alternate
 			// screen, or Esc/modified keys revert to legacy encoding inside
@@ -4112,9 +4480,7 @@ export class TUI extends Container {
 				this.#pendingAltExit = "";
 				this.#resizeAltExitFused = false;
 			} else {
-				this.#noteAltBufferToggle();
-				this.#imageBudget.beginAltScreenLifecycle();
-				this.terminal.write(`\x1b[?1049h${this.#keyboardEnhancementEnter()}`);
+				this.terminal.write(this.#altScreenEnter());
 			}
 			this.#setMouseTracking(wantMouse);
 			setAltScreenActive(true);
@@ -4155,12 +4521,28 @@ export class TUI extends Container {
 			// that buffer resized while covered, its cursor moved with width
 			// rewrap or a height-grow scrollback pull, while our viewport anchor
 			// stayed frozen. Recover the restored cursor position before any
-			// provider repaint can overwrite history at the stale row.
-			if (width !== this.#altEnterWidth || height !== this.#altEnterHeight) {
-				if (this.#frameProvider !== undefined) {
+			// provider repaint can overwrite history at the stale row. A repaint
+			// request under the overlay can hide a resize away and back that
+			// rewrapped the buffer at an unchanged size. A pending destructive
+			// reset repaints from row zero and carries this exit, so nothing is
+			// asked of the alternate buffer.
+			const resized = width !== this.#altEnterWidth || height !== this.#altEnterHeight;
+			const reflowed = resized || this.#normalScreenResizedUnderOverlay;
+			this.#normalScreenResizedUnderOverlay = false;
+			this.#overlayReenter = false;
+			this.#pendingAltReentry = "";
+			this.#reentryExitEchoPending = false;
+			if (reflowed && !this.#clearScrollbackOnNextRender) {
+				if (this.#frameProvider !== undefined && (resized || this.#altEntry)) {
+					if (this.#altEntry) {
+						this.#resizeProbeWindow = this.#altEntry.window;
+						this.#resizeProbeOffset = this.#altEntry.offset;
+					}
 					this.#beginResizeAnchorProbe();
 					return;
 				}
+				// Nothing from before the overlay places the rows (the terminal's
+				// previous owner may have moved the cursor): repaint every row.
 				this.#forceViewportRepaintOnNextRender = true;
 			}
 		} else if (wantMouse !== this.#mouseTracking) {
@@ -4683,6 +5065,13 @@ export class TUI extends Container {
 		return this.terminal.keyboardEnhancementEnterSequence ?? this.terminal.kittyEnableSequence ?? "";
 	}
 
+	/** Take the alternate screen: the toggle Warp echoes, a new image lifecycle, and the keyboard modes. */
+	#altScreenEnter(): string {
+		this.#noteAltBufferToggle();
+		this.#imageBudget.beginAltScreenLifecycle();
+		return `\x1b[?1049h${this.#keyboardEnhancementEnter()}`;
+	}
+
 	/**
 	 * Leave the alternate screen: pop its keyboard-enhancement frame first, then
 	 * re-assert the main-screen mode for terminals that lose it on `?1049l`.
@@ -4747,7 +5136,8 @@ export class TUI extends Container {
 		// fullscreen overlay (e.g. the settings shape preview) would render as
 		// blank placeholder cells until the overlay closed. A pending resize-borrow
 		// entry leads: the image commands address the alternate buffer's store.
-		let prelude = this.#takePendingAltEnter();
+		let prelude = this.#pendingAltReentry + this.#takePendingAltEnter();
+		this.#pendingAltReentry = "";
 		const purgeIds = this.#imageBudget.takePurgeIds();
 		if (TERMINAL.imageProtocol === ImageProtocol.Kitty) {
 			for (const id of purgeIds) prelude += encodeKittyDeleteImage(id);

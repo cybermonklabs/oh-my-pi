@@ -9,6 +9,7 @@ import type { PrivateModeReportHandler } from "@oh-my-pi/pi-tui/terminal";
 import * as capabilities from "@oh-my-pi/pi-tui/terminal-capabilities";
 import * as multiplexer from "@oh-my-pi/pi-tui/terminal-multiplexer";
 import { $ } from "bun";
+import { ClockScheduler } from "./clock-scheduler";
 import { VirtualRenderScheduler } from "./virtual-render-scheduler";
 import { VirtualTerminal } from "./virtual-terminal";
 import { WidthReplayProvider } from "./width-replay-provider";
@@ -170,6 +171,41 @@ describe("tmux synchronized rebuild", () => {
 			tui.stop();
 		}
 	});
+
+	for (const backlogged of [false, true]) {
+		it(`paints the settled rebuild while notices at an unchanged size keep coming${backlogged ? ", across output-backlog retries" : ""}`, () => {
+			// An attach can send the size the pane already has every millisecond. A
+			// notice that reopened the transaction before the rebuild's render ran would
+			// drop that render, and the next notice would do it again.
+			const terminal = new RecordingTerminal(80, 24, 102);
+			const scheduler = new ClockScheduler(3);
+			const provider = new CursorProvider(Array.from({ length: 2 }, (_, i) => `ROW${i}`));
+			const tui = new TUI(terminal, undefined, { renderScheduler: scheduler });
+			tui.setResizeScrollback("rebuild");
+			tui.setFrameProvider(provider);
+			try {
+				tui.start();
+				terminal.report?.(2026, true, true);
+				scheduler.advance(1000);
+				terminal.written = [];
+
+				terminal.resize(100, 30);
+				// The terminal drains nothing from before the settle until 300 ms after the resize.
+				if (backlogged) terminal.pendingBytes = 64 * 1024 * 1024;
+				for (let notice = 0; notice < 850; notice++) {
+					scheduler.advance(1);
+					if (notice === 300) terminal.pendingBytes = 0;
+					terminal.resize(100, 30);
+				}
+				expect(provider.resetCount).toBeGreaterThan(0);
+				const output = terminal.written.join("");
+				expect(output).toContain("\x1b[3J");
+				expect(output).toContain("editor@100");
+			} finally {
+				tui.stop();
+			}
+		});
+	}
 
 	it("publishes the notice as its own synchronized update right before a large replay", async () => {
 		const { terminal, scheduler, provider, tui } = await startLargeRig();
@@ -333,6 +369,34 @@ describe("tmux synchronized rebuild", () => {
 			expect(terminal.getScrollBuffer().filter(row => row.includes("ROW"))).toEqual(
 				Array.from({ length: 1000 }, (_, i) => `ROW${i.toString().padStart(5, "0")} 한글@80`),
 			);
+			expect(terminal.getScrollBuffer().join("\n")).not.toContain("stale-editor");
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps that recovery's replay when a notice at an unchanged size asks the probe again", async () => {
+		const { terminal, scheduler, provider, tui } = await startRig(1000);
+		// Reports wait for the test to send them.
+		const tags: string[] = [];
+		const write = terminal.write.bind(terminal);
+		terminal.write = (data: string) => {
+			for (const [, tag] of data.matchAll(/\x1b\[(\d+)G\x1b\[6n/g)) tags.push(tag!);
+			write(data.replaceAll("\x1b[6n", ""));
+		};
+		try {
+			terminal.resize(80, 30);
+			terminal.write("\x1b[24;1H\x1b[Jstale-editor\x1b[24;1H");
+			await scheduler.advance(terminal, 125);
+			expect(tags).toHaveLength(1);
+			// The notice can hide a resize away and back after the first report was
+			// asked for; the growth before it still asks for the replay.
+			terminal.resize(80, 30);
+			expect(tags).toHaveLength(2);
+			for (const tag of tags) terminal.sendInput(`\x1b[${terminal.getCursor().row + 1};${tag}R`);
+			await scheduler.advance(terminal, 160);
+			expect(provider.resetCount).toBe(1);
+			expect(terminal.getViewport().at(-1)?.trim()).toBe("editor@80");
 			expect(terminal.getScrollBuffer().join("\n")).not.toContain("stale-editor");
 		} finally {
 			tui.stop();

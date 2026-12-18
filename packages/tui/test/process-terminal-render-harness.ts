@@ -45,10 +45,20 @@ export interface ProcessTerminalRenderHarness {
 	readonly writes: string[];
 	/** Signals the terminal requested from the host process, in order. */
 	readonly signals: Array<{ pid: number; signal: string | number | undefined }>;
+	/** The geometry the terminal reported to the renderer at each resize notification, in order. */
+	readonly resizes: Array<{ columns: number; rows: number }>;
+	/** `terminal.resizedWhileStopped` at each resize notification, in order. */
+	readonly resizedWhileStopped: boolean[];
 	/** Let {@link SETTLE_MS} of virtual time pass, flushing any pending paint. */
 	settle(): Promise<void>;
-	/** Simulate an OS resize (SIGWINCH / ConPTY): refresh stdout dims, fire `resize`. */
+	/**
+	 * Simulate an OS resize: refresh stdout dims and fire `resize`, then deliver the
+	 * SIGWINCH that carried it, as the runtime's tty stream emits `resize` from its
+	 * own SIGWINCH listener ahead of the terminal's (ConPTY: no SIGWINCH listener).
+	 */
 	osResize(columns: number, rows: number): Promise<void>;
+	/** Deliver a SIGWINCH that left the size as it was (merged resizes, `kill -WINCH`, dtach's redraw). */
+	sigwinch(): Promise<void>;
 	/** Feed a complete DEC 2048 in-band resize report (`CSI 48 ; rows ; cols ; yPx ; xPx t`). */
 	inBand(rows: number, columns: number, yPixels?: number, xPixels?: number): Promise<void>;
 	/** Feed raw byte chunks through the real stdin pipeline (StdinBuffer reassembly included). */
@@ -97,11 +107,23 @@ export function createProcessTerminalRenderHarness(
 	Object.defineProperty(process.stdout, "columns", { value: initialColumns, configurable: true });
 	Object.defineProperty(process.stdout, "rows", { value: initialRows, configurable: true });
 
+	// Deliver a SIGWINCH to the listeners the terminal adds, not the runtime's own
+	// stdout listener, which would re-read the real descriptor's size.
+	const runtimeSigwinchListeners = new Set(process.listeners("SIGWINCH"));
+	const sigwinch = () => {
+		for (const listener of process.listeners("SIGWINCH")) {
+			if (!runtimeSigwinchListeners.has(listener)) listener("SIGWINCH");
+		}
+	};
 	const writes: string[] = [];
 	const signals: Array<{ pid: number; signal: string | number | undefined }> = [];
+	const resizes: Array<{ columns: number; rows: number }> = [];
+	const resizedWhileStopped: boolean[] = [];
 	const spies = [
 		vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
 			signals.push({ pid, signal });
+			// A signal a process sends itself still arrives, after the sending task.
+			if (pid === process.pid && signal === "SIGWINCH") queueMicrotask(sigwinch);
 			return true;
 		}),
 		vi.spyOn(process.stdin, "resume").mockImplementation(() => process.stdin),
@@ -118,19 +140,23 @@ export function createProcessTerminalRenderHarness(
 	// change what the suite observes. See ProcessTerminalOptions.
 	const terminal = new ProcessTerminal(terminalOptions);
 	const start = terminal.start.bind(terminal);
-	const startSpy =
-		observeInput &&
-		vi.spyOn(terminal, "start").mockImplementation((onInput, onResize, onDisconnect, options) =>
-			start(
-				data => {
-					observeInput(data);
-					onInput(data);
-				},
-				onResize,
-				onDisconnect,
-				options,
-			),
-		);
+	const startSpy = vi.spyOn(terminal, "start").mockImplementation((onInput, onResize, onDisconnect, options) =>
+		start(
+			observeInput
+				? data => {
+						observeInput(data);
+						onInput(data);
+					}
+				: onInput,
+			() => {
+				resizes.push({ columns: terminal.columns, rows: terminal.rows });
+				resizedWhileStopped.push(terminal.resizedWhileStopped);
+				onResize();
+			},
+			onDisconnect,
+			options,
+		),
+	);
 	const tui = new TUI(terminal);
 	const probe = new WidthProbe();
 	tui.addChild(probe);
@@ -161,11 +187,18 @@ export function createProcessTerminalRenderHarness(
 		probe,
 		writes,
 		signals,
+		resizes,
+		resizedWhileStopped,
 		settle,
 		async osResize(columns, rows) {
 			Object.defineProperty(process.stdout, "columns", { value: columns, configurable: true });
 			Object.defineProperty(process.stdout, "rows", { value: rows, configurable: true });
 			process.stdout.emit("resize");
+			sigwinch();
+			await settle();
+		},
+		async sigwinch() {
+			sigwinch();
 			await settle();
 		},
 		async inBand(rows, columns, yPixels = 0, xPixels = 0) {
@@ -189,7 +222,7 @@ export function createProcessTerminalRenderHarness(
 			setTerminalHeadless(previousHeadless);
 			if (ownsClock) vi.useRealTimers();
 			for (const spy of spies) spy.mockRestore();
-			if (startSpy) startSpy.mockRestore();
+			startSpy.mockRestore();
 			for (const [target, key, descriptor] of PRISTINE) {
 				// A piped test run has no own `isTTY`/`columns`/`rows` descriptor, so
 				// the captured pristine value is `undefined`. Deleting the forced

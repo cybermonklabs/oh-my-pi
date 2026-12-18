@@ -96,6 +96,9 @@ export class VirtualTerminal implements Terminal {
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;
 	#pendingEngineResize = false;
+	// Its size reads are never stale: a resize while the renderer is stopped is
+	// what start() reads. Undefined models a terminal that cannot say.
+	resizedWhileStopped: boolean | undefined = false;
 	// Memoized text of committed scrollback rows, keyed by absolute offset. A
 	// resize, clear, or bounded-history eviction renumbers offsets; those paths
 	// reset this cache. Eliminates the per-op O(history) WASM re-reads that made

@@ -32,6 +32,116 @@ describe("ProcessTerminal geometry reflow through the renderer", () => {
 		expect(harness.probe.last).toBe(160);
 	});
 
+	// Windows has no SIGWINCH: ConPTY resizes arrive as stdout `resize` alone.
+	it.skipIf(process.platform === "win32")(
+		"repaints at the current size on every SIGWINCH, also one that left the size as it was",
+		async () => {
+			// Two resizes that land while the event loop is busy (away and back, as a
+			// terminal attach sends them) arrive as one SIGWINCH at the old size, and
+			// dtach's `-r winch` reattach signals at an unchanged size on purpose. A
+			// client that just attached shows nothing until omp repaints.
+			harness = createProcessTerminalRenderHarness(100, 30);
+			const row = "x".repeat(100);
+			for (let signal = 0; signal < 2; signal++) {
+				// Past the resize transaction's settle and anchor probe, so each signal starts its own.
+				for (let frame = 0; frame < 8; frame++) await harness.settle();
+				const from = harness.writes.length;
+				await harness.sigwinch();
+				// The in-place path paints after its settle and probe timeout, the alt borrow at once.
+				for (let frame = 0; frame < 8; frame++) await harness.settle();
+				expect(harness.writes.slice(from).join("")).toContain(row);
+			}
+			expect(harness.resizes).toEqual([
+				{ columns: 100, rows: 30 },
+				{ columns: 100, rows: 30 },
+			]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"repaints while SIGWINCHes that change nothing come faster than a resize settles",
+		async () => {
+			// Restarting the open resize transaction on each such signal would hold the
+			// in-place path's repaint for as long as the signals kept coming. Nothing
+			// else asks for a frame here, so the repaint can only come from the signals.
+			const savedInPlace = Bun.env.PI_TUI_RESIZE_IN_PLACE;
+			Bun.env.PI_TUI_RESIZE_IN_PLACE = "1";
+			try {
+				harness = createProcessTerminalRenderHarness(100, 30);
+				const row = "x".repeat(100);
+				for (let frame = 0; frame < 8; frame++) await harness.settle();
+				const from = harness.writes.length;
+				let answered = from;
+				for (let signal = 0; signal < 15; signal++) {
+					await harness.sigwinch();
+					// A terminal answers each cursor probe (its tag is the column it parks on).
+					const unanswered = harness.writes.slice(answered).join("");
+					answered = harness.writes.length;
+					for (const [, column] of unanswered.matchAll(/\x1b\[(\d+)G\x1b\[6n/g))
+						await harness.feed(`\x1b[1;${column}R`);
+				}
+				expect(harness.writes.slice(from).join("")).toContain(row);
+			} finally {
+				if (savedInPlace === undefined) delete Bun.env.PI_TUI_RESIZE_IN_PLACE;
+				else Bun.env.PI_TUI_RESIZE_IN_PLACE = savedInPlace;
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"tells the renderer of an OS resize once, and of start()'s own SIGWINCH at an unchanged size not at all",
+		async () => {
+			harness = createProcessTerminalRenderHarness(100, 30);
+			await harness.settle();
+			expect(harness.signals).toContainEqual({ pid: process.pid, signal: "SIGWINCH" });
+			expect(harness.resizes).toEqual([]);
+
+			await harness.osResize(160, 40);
+
+			expect(harness.resizes).toEqual([{ columns: 160, rows: 40 }]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"repaints on a SIGWINCH after a restart, at the size the terminal took while stopped",
+		async () => {
+			harness = createProcessTerminalRenderHarness(100, 30);
+			await harness.settle();
+			harness.tui.stop();
+			Object.defineProperty(process.stdout, "columns", { value: 120, configurable: true });
+			harness.tui.start();
+			await harness.settle();
+			const reported = harness.resizes.length;
+
+			await harness.sigwinch();
+
+			expect(harness.resizes.slice(reported)).toEqual([{ columns: 120, rows: 30 }]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"reports a size that changed while suspended as resized while stopped, and later resizes as not",
+		async () => {
+			harness = createProcessTerminalRenderHarness(100, 30);
+			await harness.settle();
+			harness.tui.stop();
+			// Suspended: the size the process reads stays old until start()'s
+			// refresh signal, whose stream listener emits `resize` first.
+			harness.tui.start();
+			const reported = harness.resizes.length;
+			Object.defineProperty(process.stdout, "columns", { value: 120, configurable: true });
+			process.stdout.emit("resize");
+			await harness.settle();
+			await harness.osResize(130, 30);
+
+			expect(harness.resizes.slice(reported)).toEqual([
+				{ columns: 120, rows: 30 },
+				{ columns: 130, rows: 30 },
+			]);
+			expect(harness.resizedWhileStopped.slice(reported)).toEqual([true, false]);
+		},
+	);
+
 	it("reflows to the OS width when the post-resize in-band report is missed", async () => {
 		// The regression: SIGWINCH fires and process.stdout dims update, but the
 		// matching DEC 2048 report is dropped/malformed. Before the fix the getter
@@ -59,6 +169,14 @@ describe("ProcessTerminal geometry reflow through the renderer", () => {
 
 		await harness.inBand(30, 140, 700, 1400);
 
+		expect(harness.terminal.columns).toBe(140);
+		expect(harness.probe.last).toBe(140);
+
+		// A SIGWINCH that left the OS size as it was asks for a repaint at the
+		// in-band size: it brings no newer OS size.
+		const reported = harness.resizes.length;
+		await harness.sigwinch();
+		expect(harness.resizes.slice(reported)).toEqual([{ columns: 140, rows: 30 }]);
 		expect(harness.terminal.columns).toBe(140);
 		expect(harness.probe.last).toBe(140);
 	});
