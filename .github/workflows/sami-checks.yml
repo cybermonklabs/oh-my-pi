@@ -133,12 +133,15 @@
 # never the code of a fault. The summary job fails on 1 and on 2 alike, so the run is red unless
 # every row that ran passed; the summary's first line under its verdict says which exit it is and
 # names the rows. The step summary's first line, `sami-checks verdict: {...}`, is that result as one JSON
-# object (also the summary job's output `verdict`, a notice on the summary job and sc-report's
-# verdict.json): `verdict` over the rows that ran (FAIL when a row failed, a known-failure entry is
-# listed for removal or the run is planted; else UNKNOWN when a row is UNKNOWN; else PASS, KNOWN
-# rows passing), `subset` (true unless every row ran), `rows_run`, `rows_not_run`, `rows` (each
-# row's verdict, or NOT RUN), and `plant` and `plant_caught` (null unless a row was planted). Only
-# a run with subset false and verdict PASS is a pass of the cut checks.
+# object (also sc-report's verdict.json): `verdict` over the
+# rows that ran (FAIL when a row failed, a known-failure entry is listed for removal or the run is
+# planted; else UNKNOWN when a row is UNKNOWN; else PASS, KNOWN rows passing), `subset` (true unless
+# every row ran), `rows_run`, `rows_not_run`, `rows` (each row's verdict, or NOT RUN), and `plant` and
+# `plant_caught` (null unless a row was planted). Only a run with subset false and verdict PASS is a
+# pass of the cut checks. The summary job's notice `sami-checks verdict`, and its output `verdict`,
+# are that object's `commit`, `verdict`, `subset` and `rows` alone, which grow with the row count and
+# not with the failures: the runner keeps 4,096 characters of a notice, and a cut one does not parse.
+# A step summary past the 1 MiB the runner attaches keeps its top, its verdict line in that form.
 # First seen at this cut: the summary compares each failure with the previous cut's report (the
 # sc-report of the run `previous` names, by default the newest completed push of release-candidate
 # before this run, of another commit: the step "The previous cut's report", sc.py previous-report).
@@ -1170,9 +1173,9 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # The step summary's verdict line as one JSON object (sc.py cmd_summary: verdict, subset, rows_run,
-    # rows_not_run, rows, plant, plant_caught, and first seen at this cut: first_seen, first_seen_against,
-    # first_seen_why, first_seen_not_compared, plant_first_seen); empty when the summary wrote none.
+    # The verdict's commit, verdict, subset and rows as one JSON object (the notice's fields, sc.py
+    # verdict_notice, bounded under a job output's 1 MB); the whole verdict is sc-report's verdict.json.
+    # Empty when the step published no verdict.
     outputs:
       verdict: ${{ steps.summary.outputs.verdict }}
     steps:
@@ -1291,39 +1294,99 @@ jobs:
           python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" tool/.github/sami-checks/skip-forms-not-markers.txt \
             > "$SC/results/sc-skip-lines/skip-lines.json" || echo "::error title=skip-lines::sc.py skip-lines failed; its unit reads UNKNOWN"
           python3 tool/.github/sami-checks/sc.py summary "$SC/results" "$SC/build" tool/.github/sami-checks/known-failures.txt > "$SC/report/summary.md" || rc=$?
-          # From here the step ends with the summary's own exit (0 PASS, 1 FAIL, 2 UNKNOWN). A command
-          # below that fails is named and keeps a fault at 1; a pass it leaves unwritten is no pass, so
-          # the verdict file and summary.md then read UNKNOWN (sc.py unreadable-pass) and the step ends
-          # 2. Under bash -e an unguarded command would end the step 1 instead. results.json is written
-          # first and the job's output last, so each report written after a failure reads UNKNOWN.
-          summarised=
-          unwritten() {
-            if [ "$rc" = 1 ]; then
-              echo "::error title=sami-checks summary::$1"
-              return 0
-            fi
-            echo "::error title=sami-checks summary::UNKNOWN: $1, so the summary exits 2"
-            [ "$rc" = 0 ] || return 0
-            rc=2
-            line="$(python3 tool/.github/sami-checks/sc.py unreadable-pass "$SC/report/summary.md" "$SC_VERDICT" "$1")" || return 0
-            [ -z "$summarised" ] || printf '\n%s\n' "$line" >> "$GITHUB_STEP_SUMMARY" || true
-          }
-          python3 -c 'import json,os,sys; sys.path.insert(0, "tool/.github/sami-checks"); import sc; json.dump(sc.load_results(sys.argv[1]), open(sys.argv[2], "w"))' "$SC/results" "$SC/report/results.json" ||
-            unwritten "the units' results could not be written to sc-report's results.json"
-          if cat "$SC/report/summary.md" >> "$GITHUB_STEP_SUMMARY"; then
-            summarised=1
+          # From here the step ends with the exit sc.py publish gives. It decides the verdict the step
+          # stands by (the summary's, when it kept its contract: 0 PASS, 1 FAIL, 2 UNKNOWN or no
+          # verdict; FAIL whenever the summary found a fault; else UNKNOWN), writes sc-report's
+          # verdict.json, summary.md and results.json, and stages under $SC/stage the notice, the job's
+          # output (the notice's fields) and the step summary (summary.md cut under the 1 MiB the runner
+          # attaches), reading back and checking the staged reports and the two verdict reports. A
+          # report it cannot stage or check makes it stage the reason alone, under the verdict line of
+          # FAIL (when the summary found a fault, whose verdict file is kept) or UNKNOWN, with no notice
+          # and no job output. It writes nothing GitHub reads. It writes 10 + the step's exit to
+          # $SC/stage/published and exits with that (an unhandled exception gives 1, a signal 128 and
+          # more). sc.py publish always stages $SC/stage/notice.sha256: the sha256 of the notice it
+          # checked, or "none" where it staged no notice (its fallback). Only when the marker and the
+          # exit agree, that digest is there, the notice this shell read hashes to it (or there is none
+          # where it says none), and a PASS has a notice, does this shell copy the staged step summary
+          # and job output into GitHub's files and then write the notice it hashed. Any failure there
+          # (a crash, a kill of sc.py publish, a marker, digest or notice it cannot read, a notice
+          # changed or removed after it was checked, at any verdict, a copy or a notice write that
+          # fails) sends it to the recovery: it empties both GitHub files first (which needs them
+          # writable) and then publishes the reason alone, as FAIL when the summary found a fault by
+          # sc.py publish's own rule (sc.py verdict-of), else as
+          # UNKNOWN. SIGPIPE is ignored, so a notice written to a reader that is gone fails into the
+          # recovery. A kill of this shell after a copy and before the notice, or before the recovery
+          # has emptied the files, can still leave a copied step summary or job output with no notice;
+          # one after the notice and before the exit leaves the whole publication with a failed or
+          # cancelled step. A verdict file or summary.md left reading PASS, or no verdict, is withheld
+          # from sc-report by the step after this one.
+          trap '' PIPE
+          rm -f "$SC/stage/published" "$SC/stage/notice.json" "$SC/stage/notice.sha256" "$SC/stage/step-summary.md" "$SC/stage/job-output.txt"
+          pexit=0
+          python3 tool/.github/sami-checks/sc.py publish "$rc" "$SC" || pexit=$?
+          published="$(cat "$SC/stage/published" 2> /dev/null)" || published=
+          why="sc.py publish did not finish (exit $pexit)"
+          case "$pexit" in
+            10|11|12)
+              if [ "$published" = "$pexit" ]; then
+                notice=
+                fault=
+                if ! staged_sum="$(cat "$SC/stage/notice.sha256")"; then
+                  fault="the staged notice's digest could not be read"
+                elif [ "$staged_sum" = none ]; then
+                  if [ -e "$SC/stage/notice.json" ]; then
+                    fault="a notice was staged where sc.py publish staged none"
+                  elif [ "$pexit" = 10 ]; then
+                    fault="a PASS was staged with no notice"
+                  fi
+                elif ! { notice="$(cat "$SC/stage/notice.json")" && [ -n "$notice" ] &&
+                         sum="$(printf '%s\n' "$notice" | sha256sum)" && [ "${sum%% *}" = "$staged_sum" ]; }; then
+                  fault="the staged notice could not be read, or is not the one sc.py publish checked"
+                fi
+                if [ -n "$fault" ]; then
+                  why="$fault"
+                elif ! { cat "$SC/stage/step-summary.md" > "$GITHUB_STEP_SUMMARY" && cat "$SC/stage/job-output.txt" > "$GITHUB_OUTPUT"; }; then
+                  why="the staged step summary or job output could not be published"
+                elif [ -n "$notice" ] && ! echo "::notice title=sami-checks verdict::$notice"; then
+                  why="the verdict notice could not be written"
+                else
+                  exit $((pexit - 10))
+                fi
+              fi
+              ;;
+          esac
+          # The recovery. GitHub's files are emptied before anything else, so a fault from here on
+          # leaves no part of a publication in a file it could empty (emptying needs the files
+          # writable: one that cannot be written keeps what was copied into it); its messages are best
+          # effort.
+          : > "$GITHUB_STEP_SUMMARY" || true
+          : > "$GITHUB_OUTPUT" || true
+          found="$(python3 tool/.github/sami-checks/sc.py verdict-of "$rc" "$SC" 2> /dev/null)" || found=
+          if [ "$found" = FAIL ]; then
+            echo "::error title=sami-checks summary::$why; the summary found a fault, so the fault it found stands and the summary exits 1" || true
+            said="**Exit 1 (FAIL)**: it found a fault, but $why, so no other report of this run is published; the fault it found stands."
+            code=1
           else
-            unwritten "the summary could not be added to the step summary"
+            echo "::error title=sami-checks summary::UNKNOWN: $why, so this run gives no verdict and the summary exits 2" || true
+            said="**Exit 2 (UNKNOWN)**: $why, so this run gives no verdict. 2 is not the failure code."
+            code=2
           fi
-          if [ -s "$SC_VERDICT" ]; then
-            echo "verdict=$(cat "$SC_VERDICT")" >> "$GITHUB_OUTPUT" || unwritten "the verdict could not be set as the job's output"
-            echo "::notice title=sami-checks verdict::$(cat "$SC_VERDICT")"
-          else
-            echo "::error title=sami-checks verdict::the summary wrote no verdict"
-          fi
-          exit "$rc"
+          printf '%s\n' "$said" > "$GITHUB_STEP_SUMMARY" || : > "$GITHUB_STEP_SUMMARY" || true
+          exit "$code"
+      - name: Withhold a stale report
+        id: withhold
+        # A Summary step that did not pass never stands by a PASS, yet sc-report can hold a verdict.json
+        # or summary.md that reads PASS: one sc.py publish could neither rewrite nor remove, or one
+        # written before the job was cancelled or timed out. sc.py withhold reads each (verdict.json's
+        # own field; summary.md's verdict line and exit line) and moves one that reads PASS, or no
+        # verdict, out of sc-report. One it cannot read or move fails this step, and sc-report is
+        # uploaded only after a Summary step that passed or this withholding step's success.
+        if: always() && steps.summary.outcome != 'success'
+        env:
+          SC: ${{ github.workspace }}/sc
+        run: python3 tool/.github/sami-checks/sc.py withhold "$SC/report" "$SC/withheld"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && (steps.summary.outcome == 'success' || steps.withhold.outcome == 'success')
         with:
           name: sc-report
           path: ${{ github.workspace }}/sc/report/
