@@ -21,6 +21,8 @@ import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import {
+	disabledProviderIds,
+	enabledProviderModels,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	normalizeModelPatternList,
@@ -50,7 +52,9 @@ export function selectorCandidates(
 	settings: Settings,
 	registry: UnservedChainRegistry,
 ): Model<Api>[] {
-	const available = registry.getAvailable();
+	// A model on a provider the settings disable is no candidate, as a typed selector reads it: the chain expansion
+	// below resolves entries, and a role's other models, among the enabled providers' models only.
+	const available = enabledProviderModels(registry.getAvailable(), disabledProviderIds(settings));
 	const unique = (models: Model<Api>[]): Model<Api>[] => {
 		const seen = new Set<string>();
 		return models.filter(candidate => {

@@ -40,6 +40,7 @@ import { isRecord, isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sl
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	disabledProviderIds,
 	formatModelStringWithRouting,
 	resolveModelOverride,
 	resolveSpawnModelIdentity,
@@ -3039,6 +3040,9 @@ export class TurnRecovery {
 			if (standard) add({ model: standard, spelling: formatModelStringWithRouting(standard) });
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
+		// A model on a provider the settings disable is no route, as a typed selector's chain reads it
+		// (`resolveUnservedSelectorChain`): a chain entry, or a role's model it names, is skipped there.
+		const disabled = disabledProviderIds(this.#host.settings);
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
 		// The session's own role (a list's or a spawn's, recorded with the requested model) leads the requested
 		// model's chains: its own chain key, possibly empty, does not hide the candidates the list gave it.
@@ -3072,7 +3076,7 @@ export class TurnRecovery {
 					const model =
 						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
 						registry.find(entry.provider, entry.id);
-					if (!model || !registry.hasConfiguredAuth(model)) continue;
+					if (!model || disabled.has(model.provider) || !registry.hasConfiguredAuth(model)) continue;
 					const autoThinking = entry.thinkingLevel === AUTO_THINKING;
 					const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
 					if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
@@ -3087,7 +3091,8 @@ export class TurnRecovery {
 			const model =
 				resolveModelOverride([selector], registry, this.#host.settings).model ??
 				resolveSpawnModelIdentity(selector, registry);
-			if (model && registry.hasConfiguredAuth(model)) add({ model, spelling: selector });
+			if (model && !disabled.has(model.provider) && registry.hasConfiguredAuth(model))
+				add({ model, spelling: selector });
 		}
 		return candidates;
 	}

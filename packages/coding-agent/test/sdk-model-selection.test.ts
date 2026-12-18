@@ -2075,8 +2075,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					});
 					return { authStorage, modelRegistry, settings };
 				};
-				/** The model `--model <target>` starts on and whether it serves as a fallback, or the launch's exit codes and error output. */
-				const launch = (value: string, target: string) =>
+				/**
+				 * The model `--model <target>` starts on and whether it serves as a fallback (with `request`: the model its
+				 * first request goes to), or the launch's exit codes and error output.
+				 */
+				const launch = (value: string, target: string, { request = false }: { request?: boolean } = {}) =>
 					withoutAmbientCredentials(async () => {
 						const { authStorage, modelRegistry, settings } = setup(value);
 						const exits: number[] = [];
@@ -2120,6 +2123,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								toolNames: ["read"],
 							});
 							try {
+								if (request) {
+									const requests: string[] = [];
+									const mock = createMockModel();
+									session.agent.streamFn = (model, context, streamOptions) => {
+										requests.push(`${model.provider}/${model.id}`);
+										mock.push({ content: ["ok"] });
+										return mock.stream(model, context, streamOptions);
+									};
+									await session.prompt("hi");
+									await session.waitForIdle();
+									return { firstRequest: requests[0] };
+								}
 								return {
 									started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
 									isFallback: session.servingModel?.isFallback,
@@ -2151,6 +2166,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							expect(candidates.map(model => `${model.provider}/${model.id}`)).toEqual(
 								shape.servesChain ? [chainEntry] : [],
 							);
+						}));
+				}
+
+				// A model on a provider the settings disable is no runtime route and no gateway candidate, as a typed
+				// selector reads it (`resolveUnservedSelectorChain`). 9ae88b95 already sent `--model @review` for the first
+				// role to anthropic/claude-fable-5 and listed that model among the gateway's candidates for both.
+				const gemini = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
+				if (!gemini) throw new Error("Expected a bundled google gemini model");
+				const keyless = `google/${gemini.id}`;
+				for (const [name, value] of [
+					["a model without credentials, then disabled keyed", `${keyless},${keyed}`],
+					["disabled keyed, then a model without credentials", `${keyed},${keyless}`],
+				] as const) {
+					test(`\`--model @review\`, ${name}: the first request goes to the chain's entry, not the disabled provider`, async () => {
+						expect(await launch(value, "@review", { request: true })).toEqual({ firstRequest: chainEntry });
+					});
+					test(`the stdio gateway's candidates for \`@review\`, ${name}: none on the disabled provider`, () =>
+						withoutAmbientCredentials(async () => {
+							const { modelRegistry, settings } = setup(value);
+							const candidates = selectorCandidates("@review", settings, modelRegistry);
+							expect(candidates.map(model => `${model.provider}/${model.id}`)).toEqual([keyless, chainEntry]);
 						}));
 				}
 			});
