@@ -395,12 +395,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 */
 	async #findOutput(dirs: string[], id: string): Promise<OutputScan> {
 		const byId = new Map<string, string>();
-		const jsonById = new Map<string, string>();
+		const sidecars = new Set<string>();
 		const anyDirExists = await listOutputDirs(dirs, (dir, files) => {
 			for (const f of files) {
 				if (f.endsWith(".json")) {
-					const jsonId = f.slice(0, -5);
-					if (!jsonById.has(jsonId)) jsonById.set(jsonId, path.join(dir, f));
+					sidecars.add(path.join(dir, f));
 					continue;
 				}
 				if (!f.endsWith(".md")) continue;
@@ -413,11 +412,12 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const foundPath = byId.get(id);
 		if (!foundPath) return { anyDirExists, availableIds };
 		// Pair the sidecar with the SAME dir as the matched `<id>.md`: two
-		// coexisting roots can both hold `Worker`, and a first-hit sidecar
-		// from the other root would answer with a foreign agent's payload
-		// (see the `preferredDir` comment above and caller-root-ab.test.ts).
-		const sidecar = jsonById.get(id);
-		const jsonPath = sidecar && path.dirname(sidecar) === path.dirname(foundPath) ? sidecar : undefined;
+		// coexisting roots can both hold `Worker`, and a sidecar from the other
+		// root would answer with a foreign agent's payload (see the
+		// `preferredDir` comment above and caller-root-ab.test.ts), while a
+		// stray `<id>.json` in an earlier dir must not hide this one's own.
+		const sidecar = path.join(path.dirname(foundPath), `${id}.json`);
+		const jsonPath = sidecars.has(sidecar) ? sidecar : undefined;
 		return { foundPath, jsonPath, anyDirExists, availableIds };
 	}
 
