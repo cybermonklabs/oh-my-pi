@@ -97,6 +97,16 @@ pub trait Os {
 		kill_pinned(pin, pid)
 	}
 
+	/// Send `SIGCONT` to the process `pin` holds, which `pid` named
+	/// ([`signal_pinned`]): the cleanup's resume of a process its stop held.
+	///
+	/// # Errors
+	///
+	/// As [`signal_pinned`].
+	fn resume(&mut self, pid: i32, pin: &Pin) -> io::Result<()> {
+		signal_pinned(pin, pid, libc::SIGCONT)
+	}
+
 	/// Send `sig` to process group `pgid` (`kill(-pgid, sig)`): `Ok` too
 	/// where the group has no live member (Linux `ESRCH`). XNU answers a
 	/// group kill that signalled nobody with `EPERM`, which covers a group
@@ -162,33 +172,49 @@ pub fn end_session(leader: Id, deadline: Instant) -> Result<(), String> {
 /// read that fails otherwise, the session asked again among them, is kept
 /// for that look: a look with one is no clean end.
 ///
-/// Each look first stops the leader's process group (`SIGSTOP` to group
-/// `sid`, [`Os::signal_group`]), so no member of it can start a child
-/// during the look: one list is a snapshot, and a member that starts a
-/// child after it and ends before the look reads it leaves the child out
-/// of that look, once per look (GPT's and Claude's two-handoff probes, round
-/// 7). A stopped process forks nothing, and Linux gives a child forked
-/// while its group is signalled the group's signal too (`copy_process`'s
-/// "Process group and session signals" rule), so the list holds every
-/// member of that group. XNU has no such rule: it signals a snapshot of
-/// the group (`pgrp_iterate`, `bsd/kern/kern_proc.c:4050-4096`), so a child
-/// forked while the stop is sent can run on unstopped; it is alive when the
-/// look lists, so the look finds it, and only a child it forks and loses within
-/// that look escapes the look (the second clean look below covers one such
-/// generation). Group `sid` is the run's alone: the leader made it with the
-/// session, and its unreaped zombie keeps the id from reuse, as it keeps the
-/// session's. A stopped member dies of its `SIGKILL` all the same; an error
-/// exit sends the group `SIGCONT`, so a member left by a failed cleanup runs on
-/// as before.
+/// Each look ends by stopping the leader's process group (`SIGSTOP` to
+/// group `sid`, [`Os::signal_group`]), once it has signalled each process
+/// its list found: one list is a snapshot, and a member that starts a child
+/// after it and ends before the look reads it leaves the child out of that
+/// look, once per look (GPT's and Claude's two-handoff probes, round 7).
+/// The stop freezes every member of the group the next look will find: a
+/// stopped process forks nothing, and a member caught in a fork by the stop
+/// stays alive and stopped once its fork returns, so the next look finds it
+/// and is not clean. Linux also gives the child of a fork in flight the
+/// group's signal (`copy_process`'s "Process group and session signals"
+/// rule). XNU (`pgrp_iterate`, `bsd/kern/kern_proc.c:4050-4096`,
+/// xnu-11417.140.69) and gVisor (`Kill`, which signals the thread groups
+/// of a copy of its list, `pkg/sentry/syscalls/linux/sys_signal.go:118-144`,
+/// and `Clone`, which checks no pending signal,
+/// `pkg/sentry/kernel/task_clone.go`, release-20261116.0) signal a snapshot
+/// of the group, so such a child runs on unstopped there, and can start
+/// another and end before the next look reads it; but its parent, stopped
+/// and alive, is in that look's list, so that look is not clean either
+/// ([`end_session_with`]'s fixture opens the fork between the stop and the
+/// next list). So two clean looks in a row mean the group had no live
+/// member when the first of them stopped it, and none can join it after.
+/// Group `sid` is the run's alone: the leader made it with the session,
+/// and its unreaped zombie keeps the id from reuse, as it keeps the
+/// session's. A stopped member dies of its `SIGKILL` all the same.
+///
+/// Before it returns, ended clean or not, the cleanup resumes what its
+/// stops held: `SIGCONT` to group `sid`, and to each process it found that
+/// is still there stopped (its kill failed), through its pin, wherever it
+/// has gone since; a resume that fails is named, and fails a cleanup that
+/// ended clean. What none of that reaches is a process the run started
+/// during a look, after its list, that leaves the session (`setsid`) as
+/// the look's stop reaches it: its stop is queued in the group, it leaves
+/// the group in the call and stops on its return, outside the run, where
+/// no look sees it; it stays stopped.
 ///
 /// The cleanup ends clean only after two whole looks in a row found no
 /// process of the session and no failed read. That covers the members a
 /// group stop does not: one that made a process group of its own (job
 /// control), or, on macOS, one the list left out while it was taken (XNU
-/// sizes it before it takes its lock, [`list_processes`]): such a child is
-/// alive when the next look lists, so the next look finds it. What two
-/// looks still miss is a member of another group that starts a child and
-/// ends once in each look's window.
+/// sizes it before it takes its lock, [`list_processes`]): such a child,
+/// started before the next list, is in it. What two looks still miss is a
+/// member of another group that starts a child and ends once in each
+/// look's window.
 ///
 /// At the deadline every process still there is named, with its failure,
 /// and so is each failed read. The first look, and a look after a clean
@@ -211,16 +237,49 @@ pub fn end_session_with(leader: Id, deadline: Instant, os: &mut dyn Os) -> Resul
 			));
 		},
 	}
-	let ended = looks(sid, deadline, os);
-	if ended.is_err() {
-		// The leader is unreaped still: group `sid` is the run's.
-		let _ = os.signal_group(sid, libc::SIGCONT);
+	let mut held: Vec<(Id, Pin)> = Vec::new();
+	let ended = looks(sid, deadline, os, &mut held);
+	// The leader is unreaped still: group `sid` is the run's.
+	let resumed = resume(sid, held, os);
+	match (ended, resumed.is_empty()) {
+		(ended, true) => ended,
+		(Ok(()), false) => Err(format!(
+			"the run's session {sid} has no process left, but its resume failed: {resumed:?}"
+		)),
+		(Err(e), false) => Err(format!("{e}; its resume failed: {resumed:?}")),
 	}
-	ended
+}
+
+/// Resume what the stops of [`looks`] held: through its pin, each process
+/// of `held` still there and stopped, wherever it has gone since; then
+/// `SIGCONT` to group `sid`. Each resume, or read, that failed.
+fn resume(sid: i32, held: Vec<(Id, Pin)>, os: &mut dyn Os) -> Vec<String> {
+	let mut failed = Vec::new();
+	for ((pid, start), pin) in held {
+		match os.facts(pid) {
+			Ok(f) if f.start == start && !f.zombie && f.stopped => {
+				if let Err(e) = os.resume(pid, &pin) {
+					failed.push(format!("SIGCONT to {pid}: {e}"));
+				}
+			},
+			Ok(_) => {},
+			Err(e) if gone(&e) => {},
+			Err(e) => failed.push(format!("{pid}: its state, for its resume: {e}")),
+		}
+	}
+	if let Err(e) = os.signal_group(sid, libc::SIGCONT) {
+		failed.push(format!("SIGCONT to the leader's group {sid}: {e}"));
+	}
+	failed
 }
 
 /// The looks of [`end_session_with`], once its leader is known to be there.
-fn looks(sid: i32, deadline: Instant, os: &mut dyn Os) -> Result<(), String> {
+fn looks(
+	sid: i32,
+	deadline: Instant,
+	os: &mut dyn Os,
+	held: &mut Vec<(Id, Pin)>,
+) -> Result<(), String> {
 	let this = i32::try_from(std::process::id()).unwrap_or(0);
 	let mut failures: Vec<(Id, io::Error)> = Vec::new();
 	// The processes the last whole look found, and the reads that failed
@@ -234,9 +293,7 @@ fn looks(sid: i32, deadline: Instant, os: &mut dyn Os) -> Result<(), String> {
 		let mut there: Vec<(Id, String)> = Vec::new();
 		let mut unreadable: Vec<String> = Vec::new();
 		let mut cut = false;
-		if let Err(e) = os.signal_group(sid, libc::SIGSTOP) {
-			unreadable.push(format!("the stop of the leader's group {sid}: {e}"));
-		}
+		// The stop comes after the pass ([`end_session_with`]).
 		match os.list() {
 			Err(e) => unreadable.push(format!("the list of processes: {e}")),
 			Ok(pids) => {
@@ -324,8 +381,14 @@ fn looks(sid: i32, deadline: Instant, os: &mut dyn Os) -> Result<(), String> {
 						Err(e) => failures.push((id, e)),
 					}
 					there.push((id, command_line(pid)));
+					if !held.iter().any(|(kept, _)| *kept == id) {
+						held.push((id, pin));
+					}
 				}
 			},
+		}
+		if let Err(e) = os.signal_group(sid, libc::SIGSTOP) {
+			unreadable.push(format!("the stop of the leader's group {sid}: {e}"));
 		}
 		if !cut {
 			whole = true;
@@ -609,13 +672,23 @@ unsafe extern "C" {
 	fn proc_signal_with_audittoken(token: *mut AuditToken, sig: libc::c_int) -> libc::c_int;
 }
 
-/// Send `SIGKILL` to the process `pin` holds, which `pid` named.
+/// Send `SIGKILL` to the process `pin` holds, which `pid` named
+/// ([`signal_pinned`]).
+///
+/// # Errors
+///
+/// As [`signal_pinned`].
+pub fn kill_pinned(pin: &Pin, pid: i32) -> io::Result<()> {
+	signal_pinned(pin, pid, libc::SIGKILL)
+}
+
+/// Send `sig` to the process `pin` holds, which `pid` named.
 ///
 /// # Errors
 ///
 /// As `pidfd_send_signal` (Linux) or `proc_signal_with_audittoken`
 /// (macOS): `ESRCH` where the pin names no process any more.
-pub fn kill_pinned(pin: &Pin, pid: i32) -> io::Result<()> {
+pub fn signal_pinned(pin: &Pin, pid: i32, sig: libc::c_int) -> io::Result<()> {
 	match pin {
 		#[cfg(target_os = "linux")]
 		Pin::Fd(fd) => {
@@ -625,7 +698,7 @@ pub fn kill_pinned(pin: &Pin, pid: i32) -> io::Result<()> {
 				libc::syscall(
 					libc::SYS_pidfd_send_signal,
 					fd.as_raw_fd(),
-					libc::SIGKILL,
+					sig,
 					std::ptr::null::<libc::siginfo_t>(),
 					0,
 				)
@@ -642,7 +715,7 @@ pub fn kill_pinned(pin: &Pin, pid: i32) -> io::Result<()> {
 			token.val[5] = pid.cast_unsigned();
 			token.val[7] = version.cast_unsigned();
 			// SAFETY: `token` is one `audit_token_t`.
-			match unsafe { proc_signal_with_audittoken(&raw mut token, libc::SIGKILL) } {
+			match unsafe { proc_signal_with_audittoken(&raw mut token, sig) } {
 				0 => Ok(()),
 				e => Err(io::Error::from_raw_os_error(e)),
 			}

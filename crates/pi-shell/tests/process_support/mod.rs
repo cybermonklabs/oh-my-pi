@@ -292,11 +292,12 @@ impl Run {
 	/// command polls for; and the FIFO `started` with the extension `fifo`
 	/// (`$F.fifo`), made before the shell starts and held open here until
 	/// the signal is sent, which a command blocks on and cannot end by
-	/// itself (a poll is a forked `/bin/sleep` of its own, and a shell that
-	/// waits for one reads the signal as that child's business:
-	/// `process_signals`' `SENT`). A command still running once the mark is
-	/// released reads the end of the FIFO and ends, so a row it fails ends
-	/// at once rather than at a timeout.
+	/// itself (`process_signals`' `SENT`: a `/bin/cat` of it, which forks
+	/// nothing while the run waits for the shell to block and cannot end
+	/// before the signal; a poll forked a `/bin/sleep` each 10 ms, whose end
+	/// its shell read as the signal's answer). A command still running once
+	/// the mark is released reads the end of the FIFO and ends, so a row it
+	/// fails ends at once rather than at a timeout.
 	///
 	/// The shell starts a session of its own (`setsid`), whose processes are
 	/// the run's and no other's, and leads it (a session leader: obash takes

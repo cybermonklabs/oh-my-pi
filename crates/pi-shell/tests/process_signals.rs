@@ -4952,30 +4952,37 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 }
 
 /// Shell code of a command's `/bin/sh -c` script that waits until the run
-/// has sent its signal ([`Run::go_signalled`] makes `$F.sent` then), so the
-/// signal comes while the command runs, however late the run sends it, and
-/// not in a time the command allows.
+/// has sent its signal, so the signal comes while the command runs,
+/// however late the run sends it, and not in a time the command allows:
+/// a `/bin/cat` reads the FIFO the run holds open until the signal is
+/// sent (`$F.fifo`, [`Run::go_signalled`]), and it ends at that FIFO's end,
+/// which comes once the run drops its end after the send, or of the signal
+/// itself where the signal reaches it.
 ///
 /// Only for a command that traps an `INT`, or ignores it, or that the
-/// signal does not reach: it is a loop around a forked `/bin/sleep`, so an
-/// `INT` reaches the command's own `/bin/sh` while that `/bin/sh` waits
-/// for a child of its own, and what it then does is that shell's
-/// business. A bash there holds an `INT` that comes while it waits for
-/// its foreground child and acts on it only if that child died of the
-/// `INT` (`wait_sigint_handler` and `set_job_status_and_cleanup`, the
-/// rule this file's bash cases are about): a polled `/bin/sleep 0.01`
-/// that ends by itself in the moment the signal arrives leaves the whole
-/// `INT` swallowed, and the command goes on and exits 0. Measured with
-/// bash 5.2.21: a child that sends its parent an `INT` and exits 0 leaves
-/// bash going on, and the same child killed by the `INT` leaves bash dead
-/// of it. macOS's `/bin/sh` is a bash (Apple's 3.2); the ubuntu runners'
-/// is dash, which takes an untrapped `INT` as the script's end whatever
-/// the child it waits for did (`onsig`, then `onint`), so only the macOS
-/// legs showed it: 10 of 40 runs at Cut18 (platform checks run
-/// 46047970164), every failure a command that had to die of the signal.
+/// signal does not reach, as an `INT` reaches the command's own `/bin/sh`
+/// while that `/bin/sh` waits for its `cat`, and what it then does is that
+/// shell's business: where its `INT` is trapped the `cat` dies of it (a
+/// trap is reset to the default in a child) and the shell runs its trap
+/// once the `cat` has ended (POSIX defers a trap while a foreground
+/// command runs); where it is ignored, the `cat` inherits that and reads
+/// on to the FIFO's end. A bash there holds an `INT` that comes while it
+/// waits for its foreground child and acts on it only if that child died
+/// of the `INT` (`wait_sigint_handler` and `set_job_status_and_cleanup`,
+/// the rule this file's bash cases are about); the `cat` cannot end by
+/// itself before the signal, so it never swallows one. A poll in its place
+/// (a loop around `/bin/sleep 0.01`) did: one that ended by itself in the
+/// moment the signal arrived left the whole `INT` swallowed, and the
+/// command went on and exited 0 (macOS's `/bin/sh` is a bash, Apple's 3.2;
+/// 10 of 40 runs at Cut18, platform checks run 46047970164). And it forked
+/// a new `sleep` each 10 ms, so the processes below the shell changed while
+/// [`Run::when_blocked`]'s two looks read them, and a look slower than one
+/// poll natively found a new set each time until its bound ran out
+/// (`wait_blocked`'s two-look rule; the `fix/sami-checks-psig-int`
+/// member's 2e0e061c note). A `cat` blocked on the FIFO forks nothing.
 /// The rule is `INT`'s alone: a `TERM` or `HUP` that the command's shell
 /// does not trap ends it wherever it is.
-const SENT: &str = "until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done";
+const SENT: &str = "/bin/cat \"$F.fifo\" >/dev/null";
 
 /// A command that must die of the signal, which makes `mark` (a shell word,
 /// such as `"$F"`) once it is ready: it blocks `INT` (Perl's
@@ -5421,24 +5428,29 @@ fn a_cleanup_that_cannot_read_a_process_its_signal_missed_fails() {
 /// The cleanup, asking `os`, of the session of a `/bin/cat` leading it and
 /// reading a held FIFO, with a 300 ms deadline: its failure, which a test
 /// requires, and the `cat`'s identity. The `cat` must still run after it,
-/// and a cleanup asking the system must then end it with `SIGKILL`
+/// resumed from the stops of that cleanup, and a cleanup asking the system
+/// within [`TIMEOUT`] must then end it with `SIGKILL`
 /// ([`cleanup_of_a_cat_then`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cleanup_of_a_cat(os: &mut dyn pty_support::Os) -> (String, pty_support::Id) {
-	let (failure, leader, ended) = cleanup_of_a_cat_then(os, &mut pty_support::Kernel);
+	let (failure, leader, ended) = cleanup_of_a_cat_then(os, &mut pty_support::Kernel, TIMEOUT);
 	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
 	(failure, leader)
 }
 
 /// [`cleanup_of_a_cat`], its second cleanup asking `then` (a test makes
-/// that one fail), whose end it returns. Where that cleanup fails, the
-/// helper kills its own `cat` (an unreaped child) before it waits for it,
-/// so the failure cannot hang the test; the `cat` then must have died of
-/// that `SIGKILL` all the same.
+/// that one fail) with the deadline `within`, whose end it returns. Where
+/// that cleanup fails, the helper kills its own `cat` (an unreaped child)
+/// before it waits for it, so the failure cannot hang the test; the `cat`
+/// then must have died of that `SIGKILL` all the same. The first cleanup
+/// must leave the `cat` running, not stopped: it stops the leader's group
+/// in each look, and resumes it before it returns
+/// ([`pty_support::end_session_with`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cleanup_of_a_cat_then(
 	os: &mut dyn pty_support::Os,
 	then: &mut dyn pty_support::Os,
+	within: Duration,
 ) -> (String, pty_support::Id, Result<(), String>) {
 	let dir = tempfile::tempdir().expect("a directory for the FIFO");
 	let hold = dir.path().join("hold");
@@ -5447,7 +5459,8 @@ fn cleanup_of_a_cat_then(
 	let first =
 		pty_support::end_session_with(leader, Instant::now() + Duration::from_millis(300), os);
 	let lived = pty_support::live(leader.0);
-	let ended = pty_support::end_session_with(leader, Instant::now() + Duration::from_secs(2), then);
+	let resumed = !pty_support::stopped(leader.0);
+	let ended = pty_support::end_session_with(leader, Instant::now() + within, then);
 	if ended.is_err() {
 		let _ = cat.kill();
 	}
@@ -5455,6 +5468,7 @@ fn cleanup_of_a_cat_then(
 	drop(held);
 	let failure = first.expect_err("the cleanup ended clean");
 	assert!(lived, "process {} ended though no signal reached it: {failure}", leader.0);
+	assert!(resumed, "the failed cleanup left process {} stopped: {failure}", leader.0);
 	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
 	(failure, leader, ended)
 }
@@ -5463,7 +5477,7 @@ fn cleanup_of_a_cat_then(
 /// kills its own `cat` before it waits for it, so the `cat`, reading a
 /// FIFO the test holds open, cannot hold the test until its timeout. Both
 /// cleanups here cannot list the processes (an [`pty_support::Os`] the
-/// test gives).
+/// test gives); the second has 2 s.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_cat_test_whose_second_cleanup_fails_ends() {
@@ -5474,11 +5488,87 @@ fn a_cat_test_whose_second_cleanup_fails_ends() {
 		}
 	}
 	let error = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
-	let (_, _, ended) = cleanup_of_a_cat_then(&mut Blind, &mut Blind);
+	let (_, _, ended) = cleanup_of_a_cat_then(&mut Blind, &mut Blind, Duration::from_secs(2));
 	let failure = ended.expect_err("a second cleanup that could not list ended clean");
 	assert!(
 		failure.contains(&error),
 		"the second cleanup's failure names not its list's error: {failure}"
+	);
+}
+
+/// A resume that fails fails the cleanup, naming it: each signal to a
+/// `/bin/cat` leading a session of its own is refused (`EPERM`), so its
+/// pin is kept, and its resume through that pin fails (`EIO`, an
+/// [`pty_support::Os`] the test gives); the cleanup names both. The
+/// resume of the leader's group (the system's) still reaches the `cat`, so
+/// it runs on until a cleanup asking the system ends it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_resume_that_fails_fails_the_cleanup_naming_it() {
+	struct Stuck;
+	impl pty_support::Os for Stuck {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::EPERM))
+		}
+
+		fn resume(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::EIO))
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let (failure, leader) = cleanup_of_a_cat(&mut Stuck);
+	assert!(
+		failure.contains("its resume failed")
+			&& failure.contains(&format!("SIGCONT to {}", leader.0))
+			&& failure.contains(&error),
+		"the cleanup's failure names not the failed resume of {}: {failure}",
+		leader.0
+	);
+}
+
+/// A cleanup that found its session empty still fails if the resume of the
+/// leader's group fails: the session holds only its ended, unreaped
+/// leader, and `SIGCONT` to its group fails (`EIO`, an [`pty_support::Os`]
+/// the test gives), so the cleanup names that and ends with an error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_resume_that_fails_fails_a_cleanup_that_found_nothing() {
+	use std::os::unix::process::CommandExt as _;
+	struct NoCont;
+	impl pty_support::Os for NoCont {
+		fn signal_group(&mut self, pgid: i32, sig: libc::c_int) -> std::io::Result<()> {
+			if sig == libc::SIGCONT {
+				return Err(std::io::Error::from_raw_os_error(libc::EIO));
+			}
+			pty_support::Os::signal_group(&mut pty_support::Kernel, pgid, sig)
+		}
+	}
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell.args(["-c", "exit 0"]);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	let deadline = Instant::now() + TIMEOUT;
+	while pty_support::live(pid) {
+		assert!(Instant::now() < deadline, "the shell never ended");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let ended = pty_support::end_session_with(leader, Instant::now() + TIMEOUT, &mut NoCont);
+	shell.wait().expect("reap the shell");
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let failure = ended.expect_err("a cleanup whose resume failed ended clean");
+	assert!(
+		failure.contains("no process left, but its resume failed") && failure.contains(&error),
+		"the cleanup's failure names not the failed resume of the group: {failure}"
 	);
 }
 
@@ -5650,8 +5740,9 @@ fn a_process_list_of_none_is_a_failure() {
 /// A chain of members that each start the next and end, one handoff once
 /// each of the first `handoffs` lists of a cleanup is taken, the last
 /// member starting a `/bin/cat` that reads a held FIFO
-/// ([`pty_support::end_session_with`]): the cleanup's end, and those of
-/// the chain's processes still alive after it.
+/// ([`pty_support::end_session_with`]): the cleanup's end, those of the
+/// chain's processes still alive after it, and the `cat`'s pid where it
+/// was started.
 ///
 /// A `/bin/sh` leading a session of its own starts member 1 (in a process
 /// group of its own where `own_group`, through Perl's `setpgrp`) and ends;
@@ -5663,7 +5754,10 @@ fn a_process_list_of_none_is_a_failure() {
 /// pid), or once member `k` is stopped, so it can start no successor: the
 /// list then lacks the successor, whenever the handoff came.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn cleanup_of_a_chain(handoffs: usize, own_group: bool) -> (Result<(), String>, Vec<libc::pid_t>) {
+fn cleanup_of_a_chain(
+	handoffs: usize,
+	own_group: bool,
+) -> (Result<(), String>, Vec<libc::pid_t>, Option<libc::pid_t>) {
 	use std::{io::Write as _, os::unix::process::CommandExt as _};
 	struct Chain {
 		dir:      std::path::PathBuf,
@@ -5756,20 +5850,22 @@ fn cleanup_of_a_chain(handoffs: usize, own_group: bool) -> (Result<(), String>, 
 	if !alive.is_empty() {
 		let _ = pty_support::end_session(leader, Instant::now() + TIMEOUT);
 	}
+	let child = pid_in(&d.join("child"));
 	drop(os);
 	shell.wait().expect("reap the shell");
 	drop(held);
-	(ended, alive)
+	(ended, alive, child)
 }
 
 /// A chain of members in the leader's process group that hands off once
 /// in each of two looks (both reviewers' probe, round 7) ends with the
-/// run: each look stops the group before it lists, so no member starts a
-/// successor the look could not see ([`cleanup_of_a_chain`]).
+/// run: each look ends by stopping the group, so the member the next look
+/// lets go is stopped, starts no successor, and that look finds it
+/// ([`cleanup_of_a_chain`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_chain_that_hands_off_in_every_look_ends_with_the_run() {
-	let (ended, alive) = cleanup_of_a_chain(2, false);
+	let (ended, alive, _) = cleanup_of_a_chain(2, false);
 	assert!(ended.is_ok(), "the cleanup failed: {ended:?}");
 	assert!(alive.is_empty(), "the cleanup ended clean with {alive:?} of the chain still running");
 }
@@ -5778,16 +5874,162 @@ fn a_chain_that_hands_off_in_every_look_ends_with_the_run() {
 /// reach, that starts a child after a look's list and ends before that look
 /// reads it leaves the child out of that look: the cleanup ends clean only
 /// after two looks in a row found nothing, so the next look finds the
-/// child and ends it ([`cleanup_of_a_chain`]).
+/// child and ends it ([`cleanup_of_a_chain`]). The child must have been
+/// started: a member the stop reached would start none.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_child_started_after_a_list_is_found_by_the_next_look() {
-	let (ended, alive) = cleanup_of_a_chain(1, true);
+	let (ended, alive, child) = cleanup_of_a_chain(1, true);
 	assert!(ended.is_ok(), "the cleanup failed: {ended:?}");
+	assert!(child.is_some(), "the member in a group of its own started no child");
 	assert!(
 		alive.is_empty(),
 		"the cleanup ended clean with {alive:?}, started after its list, running"
 	);
+}
+
+/// A member caught in a fork by a look's stop keeps the next look unclean,
+/// where a stop reaches only a snapshot of the group (XNU, gVisor): the
+/// child it forked runs on unstopped, starts a `/bin/cat` that reads a
+/// held FIFO and ends before the next look reads it, but the member,
+/// stopped and alive, is in that look's list. The cleanup ends clean only
+/// once the `cat`, stopped by a later look's stop, is found and ended
+/// ([`pty_support::end_session_with`]).
+///
+/// A `/bin/sh` leading a session of its own starts `W` and ends (it stays
+/// unreaped). Each process waits on a FIFO the test holds, then: `W`
+/// starts `M` and ends; `M` starts `P` and waits for it; `P` starts the
+/// `cat` and ends. An [`pty_support::Os`] the test gives opens the gates:
+/// `W`'s once the first list is taken (`M` is in no list of that look);
+/// at that look's stop, `M`'s, and then it stops `M` alone, as a stop that
+/// caught `M` in its fork would, `P` left running; and `P`'s once the next
+/// list is taken, returning that list only once `P` has ended and the
+/// `cat` has started. Every later stop is the system's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_member_caught_in_a_fork_by_the_stop_keeps_the_next_look_unclean() {
+	use std::{io::Write as _, os::unix::process::CommandExt as _};
+	fn pid_in(path: &Path) -> Option<libc::pid_t> {
+		fs::read_to_string(path)
+			.ok()
+			.and_then(|p| p.trim().parse().ok())
+	}
+	fn until(what: &str, done: &mut dyn FnMut() -> bool) {
+		let deadline = Instant::now() + TIMEOUT;
+		while !done() {
+			assert!(Instant::now() < deadline, "{what}");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+	struct Snapshot {
+		dir:   std::path::PathBuf,
+		gates: Vec<fs::File>,
+		stage: usize,
+	}
+	impl Snapshot {
+		fn open(&mut self, k: usize) {
+			self.gates[k].write_all(b"go\n").expect("open a gate");
+		}
+
+		fn pid(&self, name: &str) -> Option<libc::pid_t> {
+			pid_in(&self.dir.join(name))
+		}
+	}
+	impl pty_support::Os for Snapshot {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			let pids = pty_support::Os::list(&mut pty_support::Kernel)?;
+			match self.stage {
+				0 => {
+					let w = self.pid("w").expect("W's pid");
+					self.open(0);
+					until("W never started M and ended", &mut || {
+						!pty_support::live(w) && self.pid("m").is_some()
+					});
+					self.stage = 1;
+				},
+				2 => {
+					let p = self.pid("p").expect("P's pid");
+					self.open(2);
+					until("P never started the cat and ended", &mut || {
+						!pty_support::live(p) && self.pid("c").is_some()
+					});
+					self.stage = 3;
+				},
+				_ => {},
+			}
+			Ok(pids)
+		}
+
+		fn signal_group(&mut self, pgid: i32, sig: libc::c_int) -> std::io::Result<()> {
+			if self.stage == 1 && sig == libc::SIGSTOP {
+				let m = self.pid("m").expect("M's pid");
+				self.open(1);
+				until("M never started P", &mut || self.pid("p").is_some());
+				// SAFETY: kill takes integer ids; M is this test's run's.
+				assert_eq!(unsafe { libc::kill(m, libc::SIGSTOP) }, 0, "stop M");
+				until("M never stopped", &mut || pty_support::stopped(m));
+				self.stage = 2;
+				return Ok(());
+			}
+			pty_support::Os::signal_group(&mut pty_support::Kernel, pgid, sig)
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let d = dir.path();
+	let held = held_fifo(&d.join("hold"));
+	let gates: Vec<fs::File> = (0..3)
+		.map(|k| held_fifo(&d.join(format!("g{k}"))))
+		.collect();
+	for (name, gate, next) in [
+		("w", 0, "/bin/sh \"$D/m.sh\" & exit 0"),
+		("m", 1, "/bin/sh \"$D/p.sh\" & wait"),
+		("p", 2, "/bin/cat \"$D/hold\" >/dev/null 2>&1 & echo $! >\"$D/c\"; exit 0"),
+	] {
+		fs::write(
+			d.join(format!("{name}.sh")),
+			format!("echo $$ >\"$D/{name}\"; read x <\"$D/g{gate}\"; {next}\n"),
+		)
+		.expect("write a script");
+	}
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell
+		.args(["-c", "/bin/sh \"$D/w.sh\" & exit 0"])
+		.env("D", d);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	until("the shell never ended, or W never started", &mut || {
+		!pty_support::live(pid) && pid_in(&d.join("w")).is_some()
+	});
+	let mut os = Snapshot { dir: d.to_path_buf(), gates, stage: 0 };
+	let ended = pty_support::end_session_with(leader, Instant::now() + TIMEOUT, &mut os);
+	let stage = os.stage;
+	let made: Vec<(&str, Option<libc::pid_t>)> = ["w", "m", "p", "c"]
+		.into_iter()
+		.map(|n| (n, pid_in(&d.join(n))))
+		.collect();
+	let alive: Vec<(&str, libc::pid_t)> = made
+		.iter()
+		.filter_map(|&(n, p)| p.filter(|&p| pty_support::live(p)).map(|p| (n, p)))
+		.collect();
+	if !alive.is_empty() {
+		let _ = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	}
+	drop(os);
+	shell.wait().expect("reap the shell");
+	drop(held);
+	assert_eq!(stage, 3, "the fixture's gates did not all open: {made:?}");
+	assert!(ended.is_ok(), "the cleanup failed: {ended:?}");
+	assert!(alive.is_empty(), "the cleanup ended clean with {alive:?} still running");
 }
 
 /// The deadline ends no cleanup whose looks find nothing: a look after a
