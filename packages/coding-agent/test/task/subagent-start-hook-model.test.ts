@@ -72,6 +72,11 @@ afterEach(async () => {
 
 interface SpawnInputs {
 	modelOverride?: string | string[];
+	/**
+	 * The models the agent's own definition names (`AgentDefinition.model`). With it the spawn passes no
+	 * `modelOverride` unless one is given, as `runSubprocess` called with an agent's frontmatter model does.
+	 */
+	agentModel?: string[];
 	/** Key the bundled `openai` provider, so a match on another provider's flat id is a refused swap. */
 	openaiKey?: boolean;
 	settings?: Parameters<typeof Settings.isolated>[0];
@@ -98,11 +103,17 @@ async function runWithStartHook(
 		const result = await runSubprocess({
 			cwd: path.join(root, "home", "work"),
 			artifactsDir: path.join(root, "artifacts"),
-			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+			agent: {
+				name: "task",
+				description: "test",
+				systemPrompt: "test",
+				source: "bundled",
+				...(spawn.agentModel ? { model: spawn.agentModel } : {}),
+			},
 			task: "work",
 			index: 0,
 			id: "StartHook",
-			modelOverride: spawn.modelOverride ?? UNRESOLVED,
+			modelOverride: spawn.agentModel ? spawn.modelOverride : (spawn.modelOverride ?? UNRESOLVED),
 			parentAgentId: MAIN_AGENT_ID,
 			authStorage,
 			modelRegistry,
@@ -337,4 +348,47 @@ it("names a wildcard chain entry as configured, with the model it expanded to", 
 	});
 	expect(result.exitCode).not.toBe(0);
 	expect(result.error).toContain(`(fallback chain entry "openai/*" (${flat}) of "${requested}" matched `);
+}, 30_000);
+
+/**
+ * Spawns an agent whose own definition names `agentModel`, with no `modelOverride`, `openai` keyed, and reports the
+ * model the session started on. Where it started on another model than the harness's mock, the `session_start`
+ * handler gives it the mock, so no request leaves the process whatever model startup chose.
+ */
+async function startOfAgentModel(agentModel: string[], settings: SpawnInputs["settings"]) {
+	let started: string | undefined;
+	const { result } = await withoutAmbientCredentials(() =>
+		runWithStartHook(
+			(pi, mock) => {
+				pi.on("session_start", async (_event, ctx) => {
+					started = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+					if (ctx.model && ctx.model.provider !== mock.provider) await pi.setModel(mock);
+				});
+			},
+			{ agentModel, openaiKey: true, settings },
+		),
+	);
+	return { started, result };
+}
+
+it("starts an agent whose own model is a refused copy on that model's chain entry", async () => {
+	const probe = createMockModel({ handler: () => ({}) });
+	const entry = `${probe.provider}/${probe.id}`;
+	const flat = flatOpenaiId();
+	const { started, result } = await startOfAgentModel([flat], { "retry.fallbackChains": { [flat]: [entry] } });
+	expect([started, result.exitCode]).toEqual([entry, 0]);
+}, 30_000);
+
+it("refuses an agent whose own model the catalog lacks, rather than starting on another model", async () => {
+	const { started, result } = await startOfAgentModel([UNRESOLVED], {});
+	expect([started, result.exitCode === 0]).toEqual([undefined, false]);
+	expect(result.error).toContain(`"${UNRESOLVED}" not found`);
+}, 30_000);
+
+it("starts an agent on its own model where that model resolves", async () => {
+	// The control: the harness's mock model, named by the agent's definition.
+	const probe = createMockModel({ handler: () => ({}) });
+	const entry = `${probe.provider}/${probe.id}`;
+	const { started, result } = await startOfAgentModel([entry], {});
+	expect([started, result.exitCode]).toEqual([entry, 0]);
 }, 30_000);

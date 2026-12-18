@@ -4760,10 +4760,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const model = deferToList ? undefined : resolution.model;
 			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
 			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
-			// Session creation resolves what dispatch could not: an explicit request
-			// it found no model for, a named model held to its own list, any
-			// requested model without credentials, or a list.
-			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || deferToList);
+			// Session creation resolves every model the spawn asked for that dispatch found none for, whether the
+			// request or the agent's definition named it (`modelOverride ?? agent.model`): a model dispatch found no
+			// match for, a named model held to its own list, any requested model without credentials, or a list. It
+			// applies that model's `retry.fallbackChains` entry, or refuses the spawn; the session's default model never
+			// stands in for a model the agent named.
+			const deferModelPatterns = !model && modelPatterns.length > 0;
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
