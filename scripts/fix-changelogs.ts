@@ -15,6 +15,8 @@ const CHANGELOG_BASELINE_NAME = "clog";
 export const MAX_CHANGELOG_BYTES = 256 * 1024;
 const ARCHIVE_REPO = process.env.OMP_REPO ?? process.env.GITHUB_REPOSITORY ?? "can1357/oh-my-pi";
 const ARCHIVE_LINK_PATTERN = /^Older entries are archived in \[[^\]]+@[0-9a-f]{7,40}\]\(https:\/\/[^)]+\)\.$/;
+/** A UTF-8 byte-order mark as a decoded string holds it: a file-level marker the fixer keeps, outside the Markdown. */
+const BYTE_ORDER_MARK = "\uFEFF";
 
 export interface NumberedLine {
 	text: string;
@@ -260,7 +262,8 @@ function createNumberedLine(text: string, lineNumber: number): NumberedLine {
 }
 
 export function parseChangelog(content: string): ChangelogDocument {
-	const lines = splitContentLines(content);
+	// A UTF-8 byte-order mark is a file-level marker, not Markdown: it would hide a heading on the first line.
+	const lines = splitContentLines(content.startsWith(BYTE_ORDER_MARK) ? content.slice(1) : content);
 	const numberedLines = lines.map((text, index) => createNumberedLine(text, index + 1));
 	const prefixLines: NumberedLine[] = [];
 	const sections: ReleaseSection[] = [];
@@ -807,9 +810,7 @@ function appendArchiveFooter(body: string, archiveLink: string): string {
  * than that limit, and the `parseChangelog` test in `test/utils/changelog.test.ts`
  * needs a release before the newest. Four keeps both.
  */
-const MIN_KEPT_RELEASES_BY_PATH: Partial<Record<string, number>> = {
-	"packages/coding-agent/CHANGELOG.md": 4,
-};
+const MIN_KEPT_RELEASES_BY_PATH: Partial<Record<string, number>> = { "packages/coding-agent/CHANGELOG.md": 4 };
 
 /**
  * Collapse the oldest release sections of a rendered changelog until the file
@@ -1058,11 +1059,7 @@ export function readReleasedItemDiff(diffText: string, releasedContent: string, 
 		});
 		for (const from of unpairedRemoved) {
 			const [best] = added
-				.map(to => ({
-					category: to.category,
-					text: to.text,
-					score: bulletSimilarity(from.text, to.text),
-				}))
+				.map(to => ({ category: to.category, text: to.text, score: bulletSimilarity(from.text, to.text) }))
 				.sort((left, right) => right.score - left.score);
 			if (!best) continue;
 			const key = categorizedKey(from);
@@ -1138,36 +1135,20 @@ export function releaseChangelogContent(
 		}
 		chosen.add(to);
 		missingItems.splice(missingItems.indexOf(from), 1);
-		editedItems.push({
-			from: from.text,
-			to: to.text,
-			fromCategory: from.category,
-			toCategory: to.category,
-		});
+		editedItems.push({ from: from.text, to: to.text, fromCategory: from.category, toCategory: to.category });
 	}
 
 	const moved = items.filter(entry => chosen.has(entry));
 	if (!unreleased || moved.length === 0) {
 		return { content, movedItems: 0, editedItems, missingItems, refusedEdits };
 	}
-	const release: ReleaseSection = {
-		heading: `## [${title}] - ${date}`,
-		title,
-		leadingLines: [],
-		subsections: [],
-	};
+	const release: ReleaseSection = { heading: `## [${title}] - ${date}`, title, leadingLines: [], subsections: [] };
 	moveSectionItems(unreleased, release, moved);
 	normalizeSection(unreleased);
 	normalizeSection(release);
 	document.sections.splice(document.sections.indexOf(unreleased) + 1, 0, release);
 	sortReleaseSections(document);
-	return {
-		content: renderChangelog(document),
-		movedItems: moved.length,
-		editedItems,
-		missingItems,
-		refusedEdits,
-	};
+	return { content: renderChangelog(document), movedItems: moved.length, editedItems, missingItems, refusedEdits };
 }
 
 /** `text` as one POSIX shell word: as it is when only letters, digits and `_./-` make it, else single-quoted with each `'` written `'\''`. Newlines stay as they are. */
@@ -1332,13 +1313,24 @@ const DIFF_OPTIONS = [
 type GitEnv = Record<string, string | undefined>;
 
 /**
+ * Set while `--verify-compose` runs ({@link verifyCompose}): every git call then fetches no object, also in a partial
+ * clone (`git --no-lazy-fetch`, and GIT_NO_LAZY_FETCH): the verify writes nothing, and an older git that lacks the
+ * option fails instead of fetching. The other modes write the changelogs anyway, and fetch as git does.
+ */
+let fetchless = false;
+
+/** The arguments of a git call: `--no-lazy-fetch` while the verify runs ({@link fetchless}), {@link GIT_OPTIONS}, `args`. */
+function gitArgs(args: readonly string[]): string[] {
+	return [...(fetchless ? ["--no-lazy-fetch"] : []), ...GIT_OPTIONS, ...args];
+}
+
+/**
  * `base` without configuration from the user (an empty global file), the system (GIT_CONFIG_NOSYSTEM) or the
  * environment (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and its keys), with no system attributes, no replacement
- * objects and no lazy fetch (GIT_NO_LAZY_FETCH: in a partial clone a missing object is an error, not a fetch that
- * writes a pack), so that what git shows depends on the repository and {@link GIT_OPTIONS} only. Every git call of the
- * fixer runs with it (the plain run, `--check`, `--release`, the backfill and `--verify-compose` alike) but one: the
- * network call (`ls-remote` of `--tags-remote`), which keeps the caller's configuration, since it may hold what
- * reaching the remote needs.
+ * objects and, while the verify runs, no lazy fetch ({@link fetchless}), so that what git shows depends on the
+ * repository and {@link GIT_OPTIONS} only. Every git call of the fixer runs with it (the plain run, `--check`,
+ * `--release`, the backfill and `--verify-compose` alike) but one: the network call (`ls-remote` of `--tags-remote`),
+ * which keeps the caller's configuration, since it may hold what reaching the remote needs.
  */
 function hardenedGitEnv(base: GitEnv): GitEnv {
 	const env: GitEnv = {};
@@ -1352,7 +1344,7 @@ function hardenedGitEnv(base: GitEnv): GitEnv {
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ATTR_NOSYSTEM: "1",
 		GIT_NO_REPLACE_OBJECTS: "1",
-		GIT_NO_LAZY_FETCH: "1",
+		...(fetchless ? { GIT_NO_LAZY_FETCH: "1" } : {}),
 	};
 }
 
@@ -1380,9 +1372,9 @@ async function runGit(args: readonly string[], cwd: string, env: GitEnv, stdin?:
 	return { exitCode, stdout: Buffer.from(stdout), stderr };
 }
 
-/** git `args` in `cwd` with {@link GIT_OPTIONS} and this process's environment hardened ({@link hardenedGitEnv}), as bytes; throws, with git's error output, when git fails. */
+/** git `args` in `cwd` ({@link gitArgs}) with this process's environment hardened ({@link hardenedGitEnv}), as bytes; throws, with git's error output, when git fails. */
 async function gitBytes(args: readonly string[], cwd: string, stdin?: Uint8Array): Promise<Buffer> {
-	const run = await runGit([...GIT_OPTIONS, ...args], cwd, hardenedGitEnv(process.env), stdin);
+	const run = await runGit(gitArgs(args), cwd, hardenedGitEnv(process.env), stdin);
 	if (run.exitCode !== 0) {
 		const shown = args.length > 8 ? [...args.slice(0, 8), "…"] : args;
 		throw new Error(`git ${shown.join(" ")} exited ${run.exitCode}: ${run.stderr.trim()}`);
@@ -1457,8 +1449,22 @@ async function pinChangelogBaseline(repoRoot: string): Promise<string> {
 
 /** {@link git}'s output, or undefined when git fails. */
 async function gitMaybe(args: readonly string[], cwd: string): Promise<string | undefined> {
-	const run = await runGit([...GIT_OPTIONS, ...args], cwd, hardenedGitEnv(process.env));
+	const run = await runGit(gitArgs(args), cwd, hardenedGitEnv(process.env));
 	return run.exitCode === 0 ? run.stdout.toString("utf8") : undefined;
+}
+
+/**
+ * The text of `changelogPath` at `revision`, or undefined when there is no such revision or its tree has no such
+ * path. A path whose blob this clone lacks throws, naming it ({@link readBlobs}): absent and missing are different
+ * answers, and an object read must not turn the second into the first.
+ */
+async function blobAt(repoRoot: string, revision: string, changelogPath: string): Promise<string | undefined> {
+	const tree = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{tree}`], repoRoot))?.trim();
+	if (!tree) return undefined;
+	const blob = (await git(["ls-tree", "-z", tree, "--", changelogPath], repoRoot)).match(
+		/^\d+ blob ([0-9a-f]+)\t/,
+	)?.[1];
+	return blob === undefined ? undefined : (await readBlobs(repoRoot, [blob])).get(blob);
 }
 
 async function collectHistoricalReleaseRecovery(
@@ -1470,7 +1476,7 @@ async function collectHistoricalReleaseRecovery(
 
 	for (const tag of tags) {
 		for (const changelogPath of paths) {
-			const content = await gitMaybe(["cat-file", "blob", `${tag}:${changelogPath}`], repoRoot);
+			const content = await blobAt(repoRoot, tag, changelogPath);
 			if (content === undefined) continue;
 
 			const document = parseChangelog(content);
@@ -1478,10 +1484,7 @@ async function collectHistoricalReleaseRecovery(
 			for (const section of document.sections) {
 				if (section.title === "Unreleased" || !sectionHasContent(section)) continue;
 				if (!recovery) {
-					recovery = {
-						itemKeys: new Set<string>(),
-						sectionsByTitle: new Map<string, ReleaseSection>(),
-					};
+					recovery = { itemKeys: new Set<string>(), sectionsByTitle: new Map<string, ReleaseSection>() };
 					recoveryByPath.set(changelogPath, recovery);
 				}
 				if (!recovery.sectionsByTitle.has(section.title)) {
@@ -1584,7 +1587,7 @@ async function changelogSource(repoRoot: string, commit: string | undefined): Pr
 					await Bun.write(releasedFile, released.content);
 					const run = await runGit(
 						[
-							...GIT_OPTIONS,
+							...gitArgs([]),
 							"diff",
 							"--no-index",
 							"--unified=0",
@@ -1649,6 +1652,8 @@ async function promotableAddedItemLines(
 ): Promise<Map<string, Set<number>>> {
 	const lines = new Map<string, Set<number>>();
 	for (const changelogPath of source.contents.keys()) {
+		// The baseline's blob is read first, so that a partial clone that lacks it stops here, naming it.
+		await blobAt(repoRoot, since, changelogPath);
 		lines.set(
 			changelogPath,
 			collectPromotableAddedItemLines(await git(source.diffArgs(since, changelogPath), repoRoot)),
@@ -1745,12 +1750,12 @@ async function releasedChangelogs(
 		if (source === undefined) continue;
 		byTreePath.set(treePath, {
 			path: source,
-			content: await git(["cat-file", "blob", `${commit}:${source}`], repoRoot),
+			content: (await blobAt(repoRoot, commit, source)) ?? "",
 		});
 	}
 	const accounted = new Set([...byTreePath.values()].map(released => released.path));
 	for (const releasedPath of releasedPaths.filter(candidate => !accounted.has(candidate))) {
-		const pending = unreleasedItems(await git(["cat-file", "blob", `${commit}:${releasedPath}`], repoRoot)).length;
+		const pending = unreleasedItems((await blobAt(repoRoot, commit, releasedPath)) ?? "").length;
 		if (pending === 0) continue;
 		problems.push(
 			`${releasedPath}: ${short}'s [Unreleased] holds ${pending} bullet(s), and this tree has no such changelog. A ` +
@@ -1829,7 +1834,12 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	for (const [changelogPath, rawContent] of source.contents) {
 		const absolutePath = path.join(repoRoot, changelogPath);
 		refuseCarriageReturn(changelogPath, rawContent);
-		const { body: currentContent, archiveLink: existingArchiveLink } = splitArchiveFooter(rawContent);
+		// A byte-order mark stays outside the Markdown the fixer rewrites, and goes back in front of what it writes.
+		const mark = rawContent.startsWith(BYTE_ORDER_MARK) ? BYTE_ORDER_MARK : "";
+		const markBytes = Buffer.byteLength(mark, "utf8");
+		const { body: currentContent, archiveLink: existingArchiveLink } = splitArchiveFooter(
+			rawContent.slice(mark.length),
+		);
 		const historicalRecovery = historicalRecoveryByPath.get(changelogPath);
 		const recoveredContent =
 			historicalRecovery === undefined
@@ -1896,7 +1906,9 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		let collapsedReleases = 0;
 		const maxBytes = options.maxBytes ?? MAX_CHANGELOG_BYTES;
 		const projectedBytes =
-			Buffer.byteLength(body, "utf8") + (archiveLink ? Buffer.byteLength(`\n${archiveLink}\n`, "utf8") : 0);
+			markBytes +
+			Buffer.byteLength(body, "utf8") +
+			(archiveLink ? Buffer.byteLength(`\n${archiveLink}\n`, "utf8") : 0);
 		if (projectedBytes > maxBytes) {
 			// The last commit touching this file must hold every section being collapsed
 			// (plus any earlier footer, chaining further back); it is checked below.
@@ -1910,12 +1922,11 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 				const collapsed = collapseChangelogTail(
 					body,
 					candidateLink,
-					maxBytes,
+					maxBytes - markBytes,
 					Math.max(MIN_KEPT_RELEASES_BY_PATH[changelogPath] ?? 1, newSectionIndex),
 				);
 				if (collapsed.collapsedReleases > 0) {
-					const archived =
-						(await gitMaybe(["cat-file", "blob", `${archiveCommit}:${changelogPath}`], repoRoot)) ?? "";
+					const archived = (await blobAt(repoRoot, archiveCommit, changelogPath)) ?? "";
 					const unheld = sectionsNotArchivedExactly(body, collapsed.content, archived);
 					if (unheld.length > 0) {
 						throw new Error(
@@ -1931,7 +1942,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			}
 		}
 
-		const finalContent = archiveLink ? appendArchiveFooter(body, archiveLink) : body;
+		const finalContent = mark + (archiveLink ? appendArchiveFooter(body, archiveLink) : body);
 		output.set(changelogPath, finalContent);
 		if (finalContent === rawContent) continue;
 
@@ -2037,7 +2048,9 @@ interface RawSection {
  * it, so that no byte of the body lies outside them.
  */
 function rawSections(body: string): { prefix: string; sections: RawSection[]; canonical: boolean } {
-	const lines = body.split("\n");
+	// A UTF-8 byte-order mark is a file-level marker, not Markdown ({@link parseChangelog}).
+	const unmarked = body.startsWith(BYTE_ORDER_MARK) ? body.slice(1) : body;
+	const lines = unmarked.split("\n");
 	const starts = lines.flatMap((line, index) => (isReleaseHeading(line) ? [index] : []));
 	const text = (from: number, to: number) => {
 		let end = to;
@@ -2051,7 +2064,7 @@ function rawSections(body: string): { prefix: string; sections: RawSection[]; ca
 		text: text(start, starts[index + 1] ?? lines.length),
 	}));
 	const parts = [...(prefix === "" ? [] : [prefix]), ...sections.map(section => section.text)];
-	return { prefix, sections, canonical: body === `${parts.join("\n\n")}\n` };
+	return { prefix, sections, canonical: unmarked === `${parts.join("\n\n")}\n` };
 }
 
 /** (category, text) counts, by {@link categorizedKey}, over every bullet of the given section texts. */
@@ -2282,11 +2295,7 @@ async function reproductionProblems(
 	try {
 		let from = merge;
 		if (step.kind === "backfill") {
-			const backfill = await runSamiSectionBackfill({
-				repoRoot,
-				commit: merge,
-				tagsRemote: step.tagsRemote,
-			});
+			const backfill = await runSamiSectionBackfill({ repoRoot, commit: merge, tagsRemote: step.tagsRemote });
 			const committed = await commitOfOutput(repoRoot, merge, commit, backfill.output);
 			if (committed === undefined) {
 				return [
@@ -2349,7 +2358,7 @@ async function lastCommitBeforeCollapse(
 ): Promise<string | undefined> {
 	for (const candidate of (await git(["rev-list", "-n", "16", commit, "--", changelogPath], repoRoot)).split("\n")) {
 		if (candidate === "") continue;
-		const content = await gitMaybe(["cat-file", "blob", `${candidate}:${changelogPath}`], repoRoot);
+		const content = await blobAt(repoRoot, candidate, changelogPath);
 		if (content !== undefined && splitArchiveFooter(content).archiveLink === mergeFooter) return candidate;
 	}
 	return undefined;
@@ -2392,7 +2401,7 @@ async function newSectionProblems(
 			problems.push(`${name}: not a <version>-sami.<YYYYMMDD-HHMMSS> title, so no sami tag placed it`);
 			continue;
 		}
-		if ((await gitMaybe(["cat-file", "-e", `refs/tags/v${title}:${changelogPath}`], repoRoot)) === undefined) {
+		if (!(await gitMaybe(["ls-tree", `refs/tags/v${title}`, "--", changelogPath], repoRoot))?.trim()) {
 			problems.push(`${name}: no tag v${title} here (with ${changelogPath}), so the backfill did not place it`);
 			continue;
 		}
@@ -2492,12 +2501,25 @@ function placementProblems(
 	return problems;
 }
 
+/** Whether `ancestor` is `commit` or an ancestor of it (`merge-base --is-ancestor`, which exits 0 or 1). */
+async function descendsFrom(repoRoot: string, ancestor: string, commit: string): Promise<boolean> {
+	const run = await runGit(
+		gitArgs(["merge-base", "--is-ancestor", ancestor, commit]),
+		repoRoot,
+		hardenedGitEnv(process.env),
+	);
+	if (run.exitCode > 1) throw new Error(`git merge-base --is-ancestor exited ${run.exitCode}: ${run.stderr.trim()}`);
+	return run.exitCode === 0;
+}
+
 /**
  * Check `commit` (default HEAD), the compose as it ships, read from git's objects, against `merge`, the release merge
  * before the CHANGELOG step, and the step (`step`, with the release owner's own arguments). It reads the repository's
  * objects and refs only: neither the checkout (its index, working tree or untracked files) nor a temporary
- * directory; it writes nothing and fetches no object (a changelog blob this clone lacks stops it, named). `commit`
- * must descend from `merge`. First, by reproduction: the step runs on the merge in memory
+ * directory; it writes nothing and fetches no object (`git --no-lazy-fetch`, git 2.45 or later; an older git refuses
+ * the option). Each blob it reads, a diff's included, is read on its own first, so a blob a partial clone lacks stops
+ * it, named, before a diff could fetch it. `commit` must descend from `merge`. First, by reproduction: the step runs
+ * on the merge in memory
  * ({@link reproductionProblems}), each package changelog of `commit` must be its output byte for byte, and a plain
  * run on `commit` must change nothing. Then, so that a wrong fixer is caught too, by independent checks: no file but
  * a package `CHANGELOG.md` changed (paths read NUL-delimited, submodules shown), and no file's mode; each changelog a
@@ -2531,6 +2553,16 @@ export async function verifyCompose(options: {
 	/** The `owner/repo` the step's collapse links; defaults as the fixer's (`OMP_REPO`, `GITHUB_REPOSITORY`). */
 	archiveRepo?: string;
 }): Promise<ComposeVerification> {
+	fetchless = true;
+	try {
+		return await composeVerification(options);
+	} finally {
+		fetchless = false;
+	}
+}
+
+/** {@link verifyCompose}'s checks, run with no object fetched ({@link fetchless}). */
+async function composeVerification(options: Parameters<typeof verifyCompose>[0]): Promise<ComposeVerification> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const commitOf = async (revision: string, option: string) => {
 		const commit = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
@@ -2539,27 +2571,18 @@ export async function verifyCompose(options: {
 	};
 	const merge = await commitOf(options.merge, "--verify-compose");
 	const commit = await commitOf(options.commit ?? "HEAD", "--commit");
-	// `merge-base --is-ancestor` exits 0 when the merge is an ancestor of the commit, 1 when not.
-	const descends = await runGit(
-		[...GIT_OPTIONS, "merge-base", "--is-ancestor", merge, commit],
-		repoRoot,
-		hardenedGitEnv(process.env),
-	);
-	if (descends.exitCode > 1) {
-		throw new Error(`git merge-base --is-ancestor exited ${descends.exitCode}: ${descends.stderr.trim()}`);
-	}
+	const descends = await descendsFrom(repoRoot, merge, commit);
 	const release = options.step.kind === "release" ? options.step.release : undefined;
 	const releasedAt = release ? await commitOf(release.commit, "--released-at") : undefined;
 	// `--released-at` as the commit the release owner named, whatever HEAD is now.
 	const step: ComposeStep =
 		release && releasedAt ? { kind: "release", release: { ...release, commit: releasedAt } } : options.step;
 	const releaseTitle = release?.version.replace(/^v/, "");
-	const problems: string[] =
-		descends.exitCode === 0
-			? []
-			: [
-					`the commit checked (${commit.slice(0, 12)}) does not descend from the merge ${merge.slice(0, 12)}: compose on the merge`,
-				];
+	const problems: string[] = descends
+		? []
+		: [
+				`the commit checked (${commit.slice(0, 12)}) does not descend from the merge ${merge.slice(0, 12)}: compose on the merge`,
+			];
 	if (release && releasedAt && releaseTitle !== undefined) {
 		const tagProblem = await releaseTagProblem(repoRoot, releaseTitle, releasedAt);
 		if (tagProblem) problems.push(`--release ${release.version}: ${tagProblem}`);
@@ -2702,10 +2725,18 @@ export async function verifyCompose(options: {
 						`the archive footer links ${target.slice(0, 12)}, not ${expected?.slice(0, 12) ?? "(no commit)"} (the last commit to change the file before the collapse)`,
 					);
 				}
-				const targetRaw = await gitMaybe(["cat-file", "blob", `${target}:${changelogPath}`], repoRoot);
+				const targetRaw = await blobAt(repoRoot, target, changelogPath);
 				if (targetRaw === undefined) problem(`the archive footer's commit ${target.slice(0, 12)} is not here`);
 				else {
 					const targetFile = splitArchiveFooter(targetRaw);
+					// The backfill's collapse links the backfill's commit, which the guard commits on the merge. A footer
+					// that history simplification walked past a merge to a backfill made off the merge names a commit
+					// that does not descend from it.
+					if (step.kind === "backfill" && !(await descendsFrom(repoRoot, merge, target))) {
+						problem(
+							`the archive footer links ${target.slice(0, 12)}, which does not descend from the merge ${merge.slice(0, 12)}: commit the backfill's output on the merge, then collapse`,
+						);
+					}
 					if (targetFile.archiveLink !== mergeFile.archiveLink) {
 						problem(
 							`the archive footer's commit ${target.slice(0, 12)} does not end in the merge's archive footer, so the chain of archived releases breaks`,
@@ -2908,7 +2939,7 @@ async function readBlobs(repoRoot: string, blobs: readonly string[]): Promise<Ma
 	}
 	if (missing.length > 0) {
 		throw new Error(
-			`this clone does not have the object(s) ${[...new Set(missing)].join(", ")} (a partial clone?): the fixer fetches no object; fetch them first`,
+			`this clone does not have the object(s) ${[...new Set(missing)].join(", ")} (a partial clone? --verify-compose fetches no object): fetch each first (git cat-file blob <id> >/dev/null, outside the verify, fetches it from the promisor remote), then run again`,
 		);
 	}
 	return contents;
@@ -3022,7 +3053,7 @@ export async function runSamiSectionBackfill(
 		const localTargets = new Map(tags.map(({ tag }, index) => [tag, peeled[index] ?? ""]));
 		const remoteTargets = new Map<string, string>();
 		// The network call keeps the caller's git configuration (a proxy, a credential helper): see hardenedGitEnv.
-		const listing = await runGit([...GIT_OPTIONS, "ls-remote", "--tags", options.tagsRemote], repoRoot, process.env);
+		const listing = await runGit(gitArgs(["ls-remote", "--tags", options.tagsRemote]), repoRoot, process.env);
 		if (listing.exitCode !== 0) {
 			throw new Error(
 				`git ls-remote --tags ${options.tagsRemote} exited ${listing.exitCode}: ${listing.stderr.trim()}`,
@@ -3067,7 +3098,9 @@ export async function runSamiSectionBackfill(
 		const absolutePath = path.join(repoRoot, changelogPath);
 		output.set(changelogPath, rawContent);
 		refuseCarriageReturn(changelogPath, rawContent);
-		const { body, archiveLink } = splitArchiveFooter(rawContent);
+		// A byte-order mark stays outside the Markdown, and goes back in front of what the backfill writes.
+		const mark = rawContent.startsWith(BYTE_ORDER_MARK) ? BYTE_ORDER_MARK : "";
+		const { body, archiveLink } = splitArchiveFooter(rawContent.slice(mark.length));
 		const document = parseChangelog(body);
 		const existing = document.sections.find(section => isSamiReleaseTitle(section.title));
 		if (existing) {
@@ -3126,9 +3159,9 @@ export async function runSamiSectionBackfill(
 			for (const section of sectionsByTag.values()) normalizeSection(section);
 			document.sections.splice(document.sections.indexOf(unreleased) + 1, 0, ...sectionsByTag.values());
 			sortReleaseSections(document);
-			const rendered = archiveLink
-				? appendArchiveFooter(renderChangelog(document), archiveLink)
-				: renderChangelog(document);
+			const rendered =
+				mark +
+				(archiveLink ? appendArchiveFooter(renderChangelog(document), archiveLink) : renderChangelog(document));
 			const changes = bulletMultisetChanges(rawContent, rendered);
 			if (changes.length > 0 || splitArchiveFooter(rendered).archiveLink !== archiveLink) {
 				throw new Error(
@@ -3433,8 +3466,11 @@ function usage(): string {
 		"With --verify-compose <merge>, check <commit> (--commit, default HEAD: the compose as it ships)",
 		"against the release merge before the CHANGELOG step, and exit 1 on any difference. It reads",
 		"git's objects and refs only: not the checkout (its index, working tree and untracked files are",
-		"not read) and not $TMPDIR; it writes nothing and fetches no object (in a partial clone it names",
-		"each object it lacks and exits 1). <commit> must descend from <merge>.",
+		"not read) and not $TMPDIR; it writes nothing and fetches no object (git --no-lazy-fetch: git 2.45",
+		"or later; an older git refuses the option and the verify exits 1). Each blob it reads, the baseline",
+		"blob a diff needs included, is read on its own first: in a partial clone the first blob it lacks",
+		"stops it, named (exit 1). <commit> must descend from <merge>; with the backfill, so must the commit",
+		"the new archive footer links.",
 		"It replays only the release owner's documented steps, as the release owner ran them, with the",
 		"same OMP_REPO and --max-bytes: --plain (the plain run: a collapse alone), --plain --layout-only",
 		"(the layout commit before a compose), --backfill-sami-sections [--tags-remote <remote>] (then",

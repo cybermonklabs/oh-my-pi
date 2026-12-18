@@ -718,19 +718,10 @@ const CANDIDATE = {
 async function runFixer(repoRoot: string, env: Record<string, string>, args: readonly string[]) {
 	const result =
 		await $`${process.execPath} ${path.join(import.meta.dir, "fix-changelogs.ts")} --repo-root ${repoRoot} ${args}`
-			.env({
-				...process.env,
-				GIT_CONFIG_GLOBAL: "/dev/null",
-				GIT_CONFIG_SYSTEM: "/dev/null",
-				...env,
-			})
+			.env({ ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", ...env })
 			.quiet()
 			.nothrow();
-	return {
-		exitCode: result.exitCode,
-		stdout: result.stdout.toString(),
-		stderr: result.stderr.toString(),
-	};
+	return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
 
 async function runRelease(repoRoot: string, ...args: string[]) {
@@ -937,10 +928,7 @@ describe("fix-changelogs --release", () => {
 	it("keeps every bullet through a collapse, counting archived sections through the archive link", async () => {
 		// The archived section must outweigh the footer for a collapse to shrink the file.
 		const old = `- Old. ${"x".repeat(400)}`;
-		const { repoRoot, released } = await releaseRepo({
-			...CANDIDATE,
-			foo: CANDIDATE.foo.replace("- Old.", old),
-		});
+		const { repoRoot, released } = await releaseRepo({ ...CANDIDATE, foo: CANDIDATE.foo.replace("- Old.", old) });
 		try {
 			const before = await Bun.file(path.join(repoRoot, FOO)).text();
 			const head = (await fixtureGit(repoRoot)("rev-parse", "HEAD")).text().trim();
@@ -948,11 +936,7 @@ describe("fix-changelogs --release", () => {
 			const link = `Older entries are archived in [${FOO}@${head.slice(0, 12)}](https://github.com/${repo}/blob/${head}/${FOO}).`;
 			// Budget for everything but the 1.0.0 section, which the collapse archives.
 			const maxBytes = RELEASED_FOO.indexOf("\n\n## [1.0.0]") + 1 + Buffer.byteLength(`\n${link}\n`, "utf8");
-			const result = await runChangelogFixer({
-				repoRoot,
-				maxBytes,
-				release: { version, commit: released },
-			});
+			const result = await runChangelogFixer({ repoRoot, maxBytes, release: { version, commit: released } });
 			const after = await Bun.file(path.join(repoRoot, FOO)).text();
 
 			expect(result.changedFiles.find(file => file.path === FOO)?.collapsedReleases).toBe(1);
@@ -1019,11 +1003,7 @@ describe("fix-changelogs --release", () => {
 		try {
 			const before = await Bun.file(path.join(repoRoot, FOO)).text();
 			// Room for less than [Unreleased] and [1.2.0]: everything a collapse may take, it takes.
-			const result = await runChangelogFixer({
-				repoRoot,
-				maxBytes: 200,
-				release: { version, commit: released },
-			});
+			const result = await runChangelogFixer({ repoRoot, maxBytes: 200, release: { version, commit: released } });
 			const after = await Bun.file(path.join(repoRoot, FOO)).text();
 
 			expect(parseChangelog(splitArchiveFooter(after).body).sections.map(section => section.title)).toEqual([
@@ -1051,10 +1031,7 @@ describe("fix-changelogs --release", () => {
 		);
 		const releasedBullet = releasedBullets.at(-1)!;
 		const editedBullet = editedBullets.at(-1)!;
-		const candidate = {
-			foo: fooChangelog(["Fixed", ["- Newer fix.", ...editedBullets]]),
-			bar: barChangelog("- C."),
-		};
+		const candidate = { foo: fooChangelog(["Fixed", ["- Newer fix.", ...editedBullets]]), bar: barChangelog("- C.") };
 		const { repoRoot, released } = await releaseRepo(candidate, {
 			foo: fooChangelog(["Fixed", releasedBullets]),
 			bar: barChangelog("- C."),
@@ -3134,6 +3111,42 @@ describe("--verify-compose starts the backfill's collapse at the commit of exact
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("refuses a backfill made off the merge and merged into it, whose collapse links the side commit (both reviewers' shape)", async () => {
+		const repoRoot = await backfillRepo(COMPOSED.replace("- Old.", `- Old. ${"x".repeat(400)}`));
+		const git = fixtureGit(repoRoot);
+		try {
+			const base = (await git("rev-parse", "HEAD")).text().trim();
+			await readme("readme\n")(repoRoot);
+			await git("add", "README.md");
+			await git("commit", "-m", "readme");
+			const merge = (await git("rev-parse", "HEAD")).text().trim();
+			// The backfill on a branch from the merge's parent, merged in: the merge commit is the merge with exactly the
+			// backfill's output, but the collapse's `rev-list -1` walks past it to the side commit.
+			await git("checkout", "--quiet", "-b", "side", base);
+			await readme("readme\n")(repoRoot);
+			expect((await runRelease(repoRoot, "--backfill-sami-sections")).exitCode).toBe(0);
+			await git("add", "-A");
+			await git("commit", "-m", "backfill on a side branch");
+			const side = (await git("rev-parse", "HEAD")).text().trim();
+			await git("checkout", "--quiet", "main");
+			await git("merge", "--quiet", "--no-ff", "--no-edit", "side");
+			expect(
+				(await runChangelogFixer({ repoRoot, maxBytes: 400, archiveRepo: FORK_REPO })).changedFiles.length,
+			).toBe(1);
+			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toContain(`/blob/${side}/`);
+			await git("commit", "-am", "collapse");
+
+			const run = await runVerifyAsIs(repoRoot, merge, "--backfill-sami-sections", "--max-bytes", "400");
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain(
+				`the archive footer links ${side.slice(0, 12)}, which does not descend from the merge ${merge.slice(0, 12)}`,
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("--verify-compose runs the plain fixer once more on the commit checked, as --check would", () => {
@@ -3198,23 +3211,58 @@ describe("--verify-compose checks only a commit that descends from the merge", (
 });
 
 describe("a changelog that starts with a UTF-8 byte-order mark", () => {
-	it("the plain run keeps the mark, --check passes on its commit, and --verify-compose --plain passes it", async () => {
-		const repoRoot = await changelogRepo(FOO, MARKED_FOO);
-		const git = fixtureGit(repoRoot);
+	/** Each shape of a marked file, each with an empty `### Added` heading, which the plain run removes. */
+	const shapes: [name: string, content: string][] = [
+		["before `# Changelog` (the control)", MARKED_FOO],
+		[
+			"directly before `## [Unreleased]` (GPT's case: it hid the heading)",
+			"\uFEFF## [Unreleased]\n\n### Fixed\n\n- A.\n\n### Added\n\n## [1.0.0] - 2025-01-01\n\n### Fixed\n\n- Old.\n",
+		],
+		[
+			"alone on the first line (GPT's case: the prefix trimming dropped it)",
+			`\uFEFF\n${fooChangelog(["Fixed", ["- A."]], ["Added", []])}`,
+		],
+	];
+	for (const [name, content] of shapes) {
+		it(`${name}: the plain run keeps the mark and fixes the rest, --check passes on its commit, and --verify-compose --plain passes it`, async () => {
+			const repoRoot = await changelogRepo(FOO, content);
+			const git = fixtureGit(repoRoot);
+			try {
+				const merge = (await git("rev-parse", "HEAD")).text().trim();
+				const plain = await runRelease(repoRoot);
+				expect(plain.exitCode).toBe(0);
+				expect(plain.stdout).toContain("1 removed empty heading(s)");
+				const bytes = new Uint8Array(await Bun.file(path.join(repoRoot, FOO)).arrayBuffer());
+				expect(Array.from(bytes.subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+				expect(Buffer.from(bytes).toString("utf8")).not.toContain("### Added");
+				await git("commit", "-qam", "layout");
+				expect((await runCheck(repoRoot)).exitCode).toBe(0);
+
+				const verify = await runVerifyAsIs(repoRoot, merge, "--plain");
+
+				expect(verify.stderr).toBe("");
+				expect(verify.exitCode).toBe(0);
+			} finally {
+				await fs.rm(repoRoot, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("--release reads the released commit's [Unreleased] behind a mark directly before its heading", async () => {
+		const marked = (...bullets: string[]) =>
+			`\uFEFF${fooChangelog(["Fixed", bullets]).replace("# Changelog\n\n", "")}`;
+		const { repoRoot, released } = await releaseRepo(
+			{ foo: marked("- A.", "- B."), bar: barChangelog("- C.") },
+			{ foo: marked("- A."), bar: barChangelog("- C.") },
+		);
 		try {
-			const merge = (await git("rev-parse", "HEAD")).text().trim();
-			const plain = await runRelease(repoRoot);
-			expect(plain.exitCode).toBe(0);
-			expect(plain.stdout).toContain("1 removed empty heading(s)");
-			const bytes = new Uint8Array(await Bun.file(path.join(repoRoot, FOO)).arrayBuffer());
+			const run = await runRelease(repoRoot, "--release", RELEASE_VERSION, "--released-at", released);
+			expect(run.stderr).toBe("");
+			expect(run.exitCode).toBe(0);
+			expect(run.stdout).toContain(`  ${FOO}: 1 bullet(s) moved`);
+			const bytes = Buffer.from(await Bun.file(path.join(repoRoot, FOO)).arrayBuffer());
 			expect(Array.from(bytes.subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
-			await git("commit", "-qam", "layout");
-			expect((await runCheck(repoRoot)).exitCode).toBe(0);
-
-			const verify = await runVerifyAsIs(repoRoot, merge, "--plain");
-
-			expect(verify.stderr).toBe("");
-			expect(verify.exitCode).toBe(0);
+			expect(sectionBullets(bytes.toString("utf8"), RELEASE_TITLE)).toEqual(["(Fixed) - A."]);
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
@@ -3249,6 +3297,76 @@ describe("--verify-compose fetches no object", () => {
 			expect(run.stderr).toContain(blob);
 			expect(await packs()).toEqual(before);
 			expect(await absent()).toBe(true);
+		} finally {
+			for (const directory of [repoRoot, clone]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("in a partial clone that holds both endpoints' blobs, it names the baseline blob its diff needs, and fetches it not", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-partial-"));
+		try {
+			const source = fixtureGit(repoRoot);
+			// A bullet added to the released section since v1.0.0: the plain run's diff from v1.0.0 promotes it.
+			await Bun.write(
+				path.join(repoRoot, FOO),
+				fooChangelog(["Fixed", ["- A."]]).replace("- Old.", "- Old.\n- Late."),
+			);
+			await source("commit", "-qam", "a late bullet in the released section");
+			const merge = (await source("rev-parse", "HEAD")).text().trim();
+			expect((await runRelease(repoRoot)).exitCode).toBe(0);
+			await source("commit", "-qam", "layout");
+			expect((await runVerifyAsIs(repoRoot, merge, "--plain")).exitCode).toBe(0);
+			await source("config", "uploadpack.allowFilter", "true");
+			const git = fixtureGit(clone);
+			await git("clone", "--quiet", "--filter=blob:none", "--no-checkout", `file://${repoRoot}`, ".");
+			// Both endpoints' blobs fetched (a read that may fetch); the baseline v1.0.0's is not.
+			for (const revision of [merge, "HEAD"]) await git("cat-file", "blob", `${revision}:${FOO}`);
+			const baseline = (await git("rev-parse", `v1.0.0:${FOO}`)).text().trim();
+			const absent = async () =>
+				(await fixtureGit(clone, { GIT_NO_LAZY_FETCH: "1" })("cat-file", "-e", baseline).nothrow()).exitCode !== 0;
+			const packs = async () =>
+				(await fs.readdir(path.join(clone, ".git", "objects", "pack")))
+					.filter(name => name.endsWith(".pack"))
+					.sort();
+			expect(await absent()).toBe(true);
+			const before = await packs();
+
+			const run = await runVerifyAsIs(clone, merge, "--plain");
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain(`this clone does not have the object(s) ${baseline}`);
+			expect(await packs()).toEqual(before);
+			expect(await absent()).toBe(true);
+		} finally {
+			for (const directory of [repoRoot, clone]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("--recover reads a tag's changelog, also in a partial clone (Claude's case)", () => {
+	it("--recover --check drops the released duplicate whether the clone holds the tag's blob or fetches it", async () => {
+		const tagged =
+			"# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2025-01-01\n\n### Fixed\n\n- Old.\n- Released fix.\n";
+		const head =
+			"# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Released fix.\n\n## [1.0.0] - 2025-01-01\n\n### Fixed\n\n- Old.\n";
+		const repoRoot = await changelogRepo(FOO, tagged);
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-partial-"));
+		try {
+			const source = fixtureGit(repoRoot);
+			await Bun.write(path.join(repoRoot, FOO), head);
+			await source("commit", "-qam", "the released bullet copied back into [Unreleased]");
+			await source("config", "uploadpack.allowFilter", "true");
+			const full = await runRelease(repoRoot, "--recover", "--check");
+			expect(full.exitCode).toBe(1);
+			expect(full.stdout).toContain("1 dropped released duplicate(s)");
+			// The checkout fetches HEAD's blob; v1.0.0's stays out of the clone until a read fetches it.
+			await fixtureGit(clone)("clone", "--quiet", "--filter=blob:none", `file://${repoRoot}`, ".");
+
+			const partial = await runRelease(clone, "--recover", "--check");
+
+			expect(partial.stdout).toContain("1 dropped released duplicate(s)");
+			expect(partial.exitCode).toBe(1);
 		} finally {
 			for (const directory of [repoRoot, clone]) await fs.rm(directory, { recursive: true, force: true });
 		}
@@ -3291,10 +3409,7 @@ describe("the fixer reads a commit's changelogs as it reads the working tree's",
 				return {
 					repoRoot,
 					run: options =>
-						runChangelogFixer({
-							...options,
-							release: { version: RELEASE_VERSION, commit: released },
-						}),
+						runChangelogFixer({ ...options, release: { version: RELEASE_VERSION, commit: released } }),
 				};
 			},
 		],
@@ -3306,19 +3421,13 @@ describe("the fixer reads a commit's changelogs as it reads the working tree's",
 				return {
 					repoRoot,
 					run: options =>
-						runChangelogFixer({
-							...options,
-							release: { version: RELEASE_VERSION, commit: released, renames },
-						}),
+						runChangelogFixer({ ...options, release: { version: RELEASE_VERSION, commit: released, renames } }),
 				};
 			},
 		],
 		[
 			"the backfill",
-			async () => ({
-				repoRoot: await backfillRepo(),
-				run: options => runSamiSectionBackfill(options),
-			}),
+			async () => ({ repoRoot: await backfillRepo(), run: options => runSamiSectionBackfill(options) }),
 		],
 		[
 			"the collapse after the backfill's commit",
@@ -3338,10 +3447,7 @@ describe("the fixer reads a commit's changelogs as it reads the working tree's",
 			const { repoRoot, run } = await make();
 			try {
 				const git = fixtureGit(repoRoot);
-				const fromCommit = await run({
-					repoRoot,
-					commit: (await git("rev-parse", "HEAD")).text().trim(),
-				});
+				const fromCommit = await run({ repoRoot, commit: (await git("rev-parse", "HEAD")).text().trim() });
 				const fromTree = await run({ repoRoot });
 				const written = new Map<string, string>();
 				for (const changelogPath of fromTree.output.keys()) {
@@ -3611,28 +3717,19 @@ describe("--verify-compose shows what git config would hide", () => {
 		],
 		[
 			"the global diff.ignoreSubmodules=all",
-			async () => ({
-				env: { GIT_CONFIG_GLOBAL: await configFile("diff.ignoreSubmodules", "all") },
-			}),
+			async () => ({ env: { GIT_CONFIG_GLOBAL: await configFile("diff.ignoreSubmodules", "all") } }),
 		],
 		[
 			// The test preload sets GIT_CONFIG_NOSYSTEM=1 for every test process; a release owner's shell does not.
 			"the system diff.ignoreSubmodules=all",
 			async () => ({
-				env: {
-					GIT_CONFIG_NOSYSTEM: "0",
-					GIT_CONFIG_SYSTEM: await configFile("diff.ignoreSubmodules", "all"),
-				},
+				env: { GIT_CONFIG_NOSYSTEM: "0", GIT_CONFIG_SYSTEM: await configFile("diff.ignoreSubmodules", "all") },
 			}),
 		],
 		[
 			"GIT_CONFIG_COUNT's diff.ignoreSubmodules=all",
 			async () => ({
-				env: {
-					GIT_CONFIG_COUNT: "1",
-					GIT_CONFIG_KEY_0: "diff.ignoreSubmodules",
-					GIT_CONFIG_VALUE_0: "all",
-				},
+				env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "diff.ignoreSubmodules", GIT_CONFIG_VALUE_0: "all" },
 			}),
 		],
 		[
@@ -3884,10 +3981,7 @@ describe("the step prints each paragraph it leaves in [Unreleased]", () => {
 				foo: fooChangelog(["Breaking Changes", breaking], ["Fixed", ["- Newer.", ...fixed]]),
 				bar: barChangelog("- C."),
 			},
-			{
-				foo: fooChangelog(["Breaking Changes", breaking], ["Fixed", fixed]),
-				bar: barChangelog("- C."),
-			},
+			{ foo: fooChangelog(["Breaking Changes", breaking], ["Fixed", fixed]), bar: barChangelog("- C.") },
 		);
 		try {
 			const run = await runRelease(repoRoot, "--release", RELEASE_VERSION, "--released-at", released);
