@@ -1,0 +1,15 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | device present; case 71 | export function throwFromHelper() {
+2 | 	throw new Error("the helper failed");
+                                        ^
+error: the helper failed
+      at throwFromHelper (/mnt/scratch/sami/session-tmp/bunskip9.vxIaGC/gen/retry-joined-col1/helper.ts:2:37)
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunskip9.vxIaGC/gen/retry-joined-col1/case.test.ts:8:3)
+(pass) backs up (attempt 2) [0.03ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [186.00ms]

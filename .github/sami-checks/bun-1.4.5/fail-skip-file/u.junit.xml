@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="2" failures="1" skipped="0" time="0.025076308">
+  <testsuite name="test/steering-skip-render.test.ts" file="test/steering-skip-render.test.ts" tests="2" assertions="2" failures="1" skipped="0" time="0.002888402" hostname="sami-devbox">
+    <testcase name="renders the steering note" classname="" time="0.000453" file="test/steering-skip-render.test.ts" line="2" assertions="1">
+      <failure type="AssertionError" message="expect(received).toBe(expected)&#10;&#10;Expected: &quot;b&quot;&#10;Received: &quot;a&quot;&#10;">AssertionError: expect(received).toBe(expected)&#10;&#10;Expected: &quot;b&quot;&#10;Received: &quot;a&quot;&#10;&#10;      at test/steering-skip-render.test.ts:3:14&#10;</failure>
+    </testcase>
+    <testcase name="passes plain" classname="" time="0.000041" file="test/steering-skip-render.test.ts" line="5" assertions="1" />
+  </testsuite>
+</testsuites>

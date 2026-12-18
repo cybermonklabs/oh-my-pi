@@ -1,0 +1,9 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+attempt 0 skipped: no device
+(pass) reads the device [74.27ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [561.00ms]

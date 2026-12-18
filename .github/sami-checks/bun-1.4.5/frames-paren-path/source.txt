@@ -1,0 +1,11 @@
+import {test, expect} from "bun:test";
+let n = 0;
+async function query() {
+	await Promise.resolve();
+	throw new Error("query skipped: no rows");
+}
+test("reads the rows", async () => {
+	n++;
+	if (n === 1) await query();
+	expect(n).toBe(2);
+}, { retry: 2 });

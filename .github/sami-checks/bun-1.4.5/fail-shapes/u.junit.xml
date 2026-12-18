@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="5" assertions="1" failures="4" skipped="0" time="0.127004847">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="5" assertions="1" failures="4" skipped="0" time="0.003284104" hostname="sami-devbox">
+    <testcase name="new Function" classname="" time="0.000286" file="case.test.ts" line="2" assertions="0">
+      <failure type="RangeError" message="from eval, skipping">RangeError: from eval, skipping&#10;      at anonymous (file:///mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-shapes/case.test.ts:3:44)&#10;      at case.test.ts:2:88&#10;</failure>
+    </testcase>
+    <testcase name="multi-line message" classname="" time="0.000134" file="case.test.ts" line="3" assertions="0">
+      <failure type="Error" message="line one&#10;line two skipped: x">Error: line one&#10;line two skipped: x&#10;      at case.test.ts:3:83&#10;</failure>
+    </testcase>
+    <testcase name="custom error" classname="" time="0.00031" file="case.test.ts" line="4" assertions="0">
+      <failure type="MyThing" message="Skipping">MyThing: Skipping&#10;      at case.test.ts:4:109&#10;</failure>
+    </testcase>
+    <testcase name="passes plain" classname="" time="0.000035" file="case.test.ts" line="5" assertions="1" />
+    <testsuite name="hooked" file="case.test.ts" line="6" tests="1" assertions="0" failures="1" skipped="0" time="0" hostname="sami-devbox">
+      <testcase name="(unnamed)" classname="hooked" time="0.000043" file="case.test.ts" assertions="0">
+        <failure type="Error" message="hook skipped: z">Error: hook skipped: z&#10;      at case.test.ts:6:79&#10;</failure>
+      </testcase>
+    </testsuite>
+  </testsuite>
+</testsuites>

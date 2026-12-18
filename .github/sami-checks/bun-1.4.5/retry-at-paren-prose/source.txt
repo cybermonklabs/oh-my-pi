@@ -1,0 +1,8 @@
+import {test, expect} from "bun:test";
+let n = 0;
+test("reads the device", () => {
+	n++;
+	if (n === 1) throw new Error("first attempt");
+	console.log("    at device check (skipped: no device until 08:30:00)");
+	console.log("    at stage 2 (skipped: retry at 10:30)");
+}, { retry: 2 });

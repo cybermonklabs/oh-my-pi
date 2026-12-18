@@ -22,7 +22,8 @@
   sc.py unreadable-pass SUMMARY VERDICT WHY   a passing summary's report that could not be written (WHY): the verdict
                                            file and SUMMARY read UNKNOWN, and the new exit line on stdout
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
-  sc.py skip-lines RESULTS NOT_MARKERS     each skip line a passing test printed is read or named (JSON)
+  sc.py skip-lines RESULTS NOT_MARKERS     each skip line a passing test printed, or a bun log's console output holds, is read or
+                                           named (JSON)
   sc.py flaky-failed RESULT KNOWN          the failed tests of one result with a `flaky: ` entry, one a line
   sc.py retried RESULT TEST REPORT SHAPE [SCOPE]   adds one retry (pass, partial, skip or fail) to RESULT;
                                            SCOPE whole-unit (the default) or own-process (nextest)
@@ -163,10 +164,12 @@ CLIPPY_CONTROL = "ScClippyControl"
 # test is a skip too: partial-skips.txt is where a test may skip a part and still pass. Each segment
 # ends at its first colon and takes all the blanks after it, and a subject is at most 200
 # characters, so a line is tried in a bounded number of ways.
+# The forms themselves, which a bun log's console output reads anywhere in a line (BUN_SKIP_MARKER).
+SKIP_FORM = r"(?:skipped\b|skipping\b|SKIP\b|not run\b|NOT-RUN\b|UNKNOWN:|not checked\b)"
 SKIP_MARKER = re.compile(
     r"^[ \t]*(?![ \t])(?:[^\n:]{0,200}:[ \t]+(?![ \t])){0,8}"
     r"(?:[A-Z][A-Z0-9_-]*[ \t]+|[^\n:]{0,200}?\b(?:is|are)[ \t]+)?"
-    r"(?:skipped\b|skipping\b|SKIP\b|not run\b|NOT-RUN\b|UNKNOWN:|not checked\b)"
+    + SKIP_FORM +
     r"|UNCOMPARED|nothing was checked|the test saw nothing|nothing to test",
     re.M,
 )
@@ -863,11 +866,18 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
 
 
 def parse_bun(junit, log, exit_code, secs, row, unit):
+    """One `bun test` run's result: its JUnit report (parse_junit), checked against bun's summary line and counts in its
+    log. Each skip line of its log's console output (bun_log_marks) is in `log_marks`: a test skipped itself there, and
+    no reader can say which, so a unit that read PASS reads UNKNOWN (skip_only), and the summary reads no known failure
+    as covering it."""
     try:
         text = open(log, encoding="utf-8", errors="replace").read()
     except OSError:
         text = ""
     res = parse_junit(junit, exit_code, secs, row, unit, "runner", (0,), (1,))
+    marks = bun_log_marks(log, junit)
+    if marks:
+        res["log_marks"] = marks
     m = re.search(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M)
     if res["status"] != "UNKNOWN" and not m:
         res["status"] = "UNKNOWN"
@@ -879,6 +889,12 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         res["status"] = "UNKNOWN"
         res["note"] = (f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the JUnit report "
                        f"{res['passed'] + len(res['self_skipped'])} and {res['failed']}")
+    if marks is None and res["status"] != "UNKNOWN":
+        res.update(status="UNKNOWN", note=f"bun's log is not read for skip lines: it or its report cannot be read: {log}")
+    elif marks and res["status"] == "PASS":
+        res.update(status="UNKNOWN", skip_only=True,
+                   note=f"{len(marks)} line(s) of bun's log say a test skipped itself, and no reader can tie them to one test: "
+                        + "; ".join(marks[:12]))
     return res
 
 
@@ -892,6 +908,386 @@ def parse_plain(exit_code, secs, row, unit, log):
     ok = exit_code == "0"
     return result(row, unit, "runner", "PASS" if ok else "FAIL", exit_code, secs, int(ok), int(not ok),
                   failures=[] if ok else [f"{unit}: exit {exit_code}: " + " / ".join(l.strip() for l in tail if l.strip())[-600:]])
+
+
+# The rows whose JUnit reports bun writes (ts.sh), each unit's log beside its report: `<row>-<unit>.log` and `.junit.xml`, a
+# retry's `.retryN.log` and `.retryN.xml`.
+BUN_ROWS = ("ts-small", "ts-ca")
+# bun's own line for each case it ran, its case's name after the result word: `(pass) <describe> > <name> [1.00ms]` (no time
+# where it rounds to none), `(pass) <name> (attempt 2) [1.00ms]` for a case that passed on a retry of its own (`{ retry:
+# N }`; a failed attempt writes no result line of its own, only its error), `(fail) <name> [1.00ms]`, and `(skip) <name>`
+# and `(todo) <name>` with no time and no attempt (bun 1.4.5). A name over several lines has the time after its last line.
+BUN_RESULT_LINE = re.compile(r"\((pass|fail|skip|todo)\) ")
+BUN_RESULT_TIME = re.compile(r" \[[0-9]+(?:\.[0-9]+)?m?s\]$")
+BUN_RESULT_ATTEMPT = re.compile(r" \(attempt [0-9]+\)$")
+# The kind of case (junit_cases' kind) each result word of bun's names.
+BUN_WORD_KIND = {"pass": "ok", "fail": "failed", "skip": "skipped", "todo": "skipped"}
+# bun's error for a failed attempt, written before the case's result: its source excerpt of the test's file (lines `N |
+# <source>`, `N |` for an empty one, then mostly a caret line under the failing column), its heading (`error: <message>`,
+# `<Name>Error: <message>`), the values it compared or their diff, then its stack, frames that end with their place
+# (bun_frame). An error made in native code has no excerpt (an AbortError of `c.abort()`: its heading, `DOMException {
+# ... }`, one stack line). A test's write with no newline joins bun's first excerpt line (`calling helper: 1 | export
+# function helper() {`, `... for case 71 | ...` after a write that ended in `7`): the excerpt starts where the digits of
+# its number do, at the first such place after the write unless a skip form sits between it and the last (BUN_EXCERPT_JOINED,
+# bun_joined_excerpt).
+BUN_EXCERPT_LINE = re.compile(r" *([0-9]+) \|(?: |$)")
+BUN_EXCERPT_JOINED = re.compile(r"(?<![0-9])([0-9]+) \|(?: |$)")
+BUN_EXCERPT_CARET = re.compile(r" *\^")
+BUN_FRAME_START = re.compile(r" +at \S")
+# The line and column that end a frame's place (bun_frame); its line is where bun's excerpt for that frame ends.
+BUN_FRAME_END = re.compile(r":([0-9]+)(?::([0-9]+))?$")
+# A place with no parentheses round it is a path from the root (`/`, a drive letter, `file:`, `node:`), or one with no
+# blank and a `/` or `\` (no `:` before it) or a file extension (`helper.ts`).
+BUN_FRAME_ROOT = re.compile(r"/|[A-Za-z]:\\|file:|node:")
+BUN_FRAME_EXT = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+BUN_FRAME_LINE_COL = re.compile(r"[0-9]+:[0-9]+(?::[0-9]+)?")
+
+
+def bun_frame_path(path):
+    """Whether PATH, a bare frame's place less its line and column, is a path (bun_frame); each test a scan of it."""
+    if BUN_FRAME_ROOT.match(path):
+        return True
+    if re.search(r"\s", path):
+        return False
+    slash = min((i for i in (path.find("/"), path.find("\\")) if i >= 0), default=-1)
+    if slash >= 0:
+        return ":" not in path[:slash]
+    base, dot, ext = path.rpartition(".")
+    return bool(dot and base and ":" not in base and BUN_FRAME_EXT.fullmatch(ext))
+
+
+def bun_frame(text):
+    """The place of TEXT when it is one of bun's stack frames, `      at <name> (<place>)` or `      at <place>`, else None.
+    Where a test's print and a frame look alike, the print wins: a frame is taken out with bun's error, a print is kept,
+    so no frame holds a skip form (bun_skip_line) in its name, or in a place in parentheses that holds a blank, or `: ` in
+    its place. A place in parentheses (the first ` (` after the name; it may hold spaces and parentheses, `work
+    (copy)/`) is a path (a `/` or `\\`, `node:`, `file:`, `native`, or one bun_frame_path reads: `t.test.ts`), a bare
+    `<line>:<col>`, or any text with no blank and no skip form that ends in `:<line>:<col>` (`bin:3:117`, a sourceURL;
+    `my-script:1:136`, a node:vm filename; `blob:<uuid>:1:31`), and ends with its line and column (BUN_FRAME_END) or is
+    `native`: `    at least 3 retries (limit:5)` and `    at device check (skipped, no /dev/gpu0 until 08:30)` are no
+    frames. A place with none round it ends so and is a path
+    (bun_frame_path), and one with a blank ends in `:<line>:<col>`: `    at /dev/gpu0 until 08:30` is no frame. Each test
+    is a scan of the line, so a long line reads in linear time."""
+    if not BUN_FRAME_START.match(text):
+        return None
+    s = text.rstrip("\r").lstrip(" ")[len("at "):]
+    if s.endswith(")") and " (" in s:
+        cut = s.index(" (")
+        place = s[cut + 2:-1]
+        blank = re.search(r"\s", place) is not None
+        if ": " in place or bun_skip_line(s[:cut]) or (blank and bun_skip_line(place)):
+            return None
+        if place in ("native", "[native code]"):
+            return place
+        end = BUN_FRAME_END.search(place)
+        if end is None:
+            return None
+        pathlike = ("/" in place or "\\" in place or place.startswith(("node:", "file:", "native:"))
+                    or BUN_FRAME_LINE_COL.fullmatch(place) or bun_frame_path(place[:end.start()])
+                    or (not blank and end.group(2) is not None and not bun_skip_line(place)))
+        return place if pathlike else None
+    end = BUN_FRAME_END.search(s)
+    if end is None or bun_skip_line(s):
+        return None
+    path = s[:end.start()]
+    if ": " in path or (re.search(r"\s", path) and end.group(2) is None):
+        return None
+    return s if bun_frame_path(path) else None
+
+
+def bun_number(digits):
+    """The line number DIGITS spell, or None where they are more than nine (int() refuses 4,301 digits, and no source
+    file has a billion lines): a number no reader can trust is no number."""
+    return int(digits) if len(digits) <= 9 else None
+
+
+def bun_source_line(frames):
+    """The line of the first of FRAMES (bun's stack frames, as text) whose place is a path of the tests' own, not
+    `node:`'s or native code's: the line bun's excerpt shows (bun prints the excerpt of the first frame with source of
+    its own); None where no frame has one."""
+    for text in frames:
+        place = bun_frame(text)
+        if place and ("/" in place or "\\" in place) and not place.startswith("node:"):
+            return bun_number(BUN_FRAME_END.search(place).group(1))
+    return None
+
+
+BUN_ERROR_HEADING = re.compile(r"(?:error|[A-Z][A-Za-z0-9_$]*(?:Error|Exception))(?::|$)")
+# bun's own lines that say skip, N the report's skipped cases less its todo cases (which bun counts apart, ` N todo`): the
+# list's head and the count. bun writes them after its last file's results; a line of this shape and count anywhere in the
+# log is read as bun's own.
+BUN_SKIP_COUNTS = (re.compile(r"([0-9]+) tests? skipped:"), re.compile(r" ([0-9]+) skip"))
+# A skip line in a bun log's console output (bun_skip_line), beside SKIP_MARKER. bun writes a test's console.log to stdout
+# and console.error to stderr, and ts.sh joins the two in one log: a test's write with no newline and its next write on the
+# other stream share a line (`checking filesystem... UNKNOWN: no sparse file here`), as a write and bun's result do
+# (bun_console). So a skip form SKIP_MARKER reads at a line's start (SKIP_FORM) is read where it starts in the line too,
+# but not where it is inside a word: a lowercase form after a letter (`unskipped`, `cannot run`), an uppercase one after an
+# uppercase letter (`NOSKIP`); after a lowercase letter an uppercase form starts a write (`probeUNKNOWN: no device`). And
+# not a count of 0 skipped (`(0 skipped)`, BUN_ZERO_SKIPPED), which says no skip. A form with a colon after it, in any
+# case (BUN_SKIP_COLON), is a skip line's shape whatever comes before it (`probeskipped: no device`, `CPUUNKNOWN: no
+# device`, `sKiPpEd: no device`; `unskipped: 3` too, read as a skip), a 0 too (`attempt 0 skipped: no device`): so a
+# count of 0 skipped is one with no colon after it, in both readers (skip-lines drops each part bun_skip_line reads before
+# it drops a count). And the Bun tests' own forms (grep packages/*/test and scripts for a print that says skip) that hold
+# no such form: `[skip] ...`, read after any text, and `Skipping ...`, an uppercase form (`, skipping`, `cases skipped:`,
+# `will be skipped` and `(3 skipped)` hold one). Only a bun log reads these: in every other row's output `, skipping` and
+# its kin are forms no rule reads.
+BUN_ZERO = r"(?<![0-9])0 "
+BUN_ZERO_SKIPPED = re.compile(BUN_ZERO + r"skipped\b")
+_SKIP_FORMS = SKIP_FORM[len("(?:"):-len(")")].split("|")
+BUN_SKIP_COLON = "(?i:" + "|".join(f.replace("\\b", "").rstrip(":") for f in _SKIP_FORMS) + r")[ \t]*:"
+BUN_SKIP_MARKER = re.compile(
+    r"(?<![A-Za-z])(?:" + "|".join(("(?<!" + BUN_ZERO + ")" if f.startswith("skipped") else "") + f
+                                   for f in _SKIP_FORMS if f[0].islower()) + ")"
+    r"|(?<![A-Z])(?:" + "|".join([f for f in _SKIP_FORMS if f[0].isupper()] + [r"Skipping\b"]) + r")|\[skip\]|" + BUN_SKIP_COLON)
+
+
+def bun_skip_line(line):
+    """Whether LINE, console output of a bun log (bun_console), says a test skipped itself: SKIP_MARKER or BUN_SKIP_MARKER
+    reads it, or its text after a CR."""
+    return any(SKIP_MARKER.search(p) or BUN_SKIP_MARKER.search(p) for p in line.split("\r"))
+
+
+def bun_log_text(path):
+    """A bun log's text: its bytes as UTF-8, each byte that is not UTF-8 read as U+FFFD, no line end translated; None when
+    it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def bun_report(junit):
+    """What bun's own lines of its log can be, from its JUnit report: ({(kind, its name's first line, (its other lines,
+    ...)) of each case}, {each file the report names}, how many cases it skipped that are not todo cases, `<skipped
+    message="TODO"/>`, which bun's skip lines do not count); None when the report cannot be read (parse_junit names
+    that). bun names a case on its result lines by the describe blocks it is in, outermost first, each with ` > ` after
+    it, then its name (the <testsuite> elements around the case, less the outermost, its file's, whose name and a colon
+    is the line bun writes before the file's results; bun writes a nested case's classname innermost first, so classname
+    is not that name)."""
+    try:
+        root = ET.parse(junit).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    parent = {c: p for p in root.iter() for c in p}
+    results, files, skipped = set(), set(), 0
+    for case in root.iter("testcase"):
+        blocks, p = [], parent.get(case)
+        while p is not None:
+            if p.tag == "testsuite":
+                blocks.append(p.get("name", ""))
+            p = parent.get(p)
+        if blocks:
+            files.add(blocks[-1])
+        skip = case.find("skipped")
+        kind = ("skipped" if skip is not None else
+                "failed" if any(e.tag in ("failure", "error") for e in case) else "ok")
+        skipped += kind == "skipped" and skip.get("message") != "TODO"
+        first, *rest = " > ".join(blocks[-2::-1] + [case.get("name", "")]).split("\n")
+        results.add((kind, first, tuple(rest)))
+    return results, files, skipped
+
+
+def bun_result_names(word, text):
+    """The names TEXT (a result line's last line, after its word) can end, as bun writes it, in the order they are tried,
+    each with whether it is the result of a case that failed an attempt: the text less its time, then also less its
+    attempt, then (where bun wrote no time: a skip or todo result never has one) its whole text."""
+    timed = BUN_RESULT_TIME.sub("", text, count=1)
+    names = [(timed, word == "fail")]
+    retried = BUN_RESULT_ATTEMPT.sub("", timed, count=1)
+    if retried != timed:
+        names.append((retried, True))
+    if timed != text:
+        names.append((text, word == "fail"))
+    return names
+
+
+def bun_result_at(lines, k, at, results, multi):
+    """How many lines from lines[k][at:] are bun's own result line for a case of its report (RESULTS: bun_report's; MULTI:
+    {(kind, first line): [other lines, ...]} of its names over several lines), and whether that case failed an attempt (a
+    `(fail)` result, or a result `(attempt N)`); (0, False) when they are none. The longest name of the report that the
+    lines hold is read: a name over the most lines first, a one-line name last (cases `validates` and `validates\\nskipped:
+    a valid enum label` start alike)."""
+    m = BUN_RESULT_LINE.match(lines[k], at)
+    if not m:
+        return 0, False
+    word, head = m.group(1), lines[k][m.end():]
+    kind = BUN_WORD_KIND[word]
+    for rest in sorted(multi.get((kind, head), ()), key=len, reverse=True):
+        got = lines[k + 1:k + 1 + len(rest)]
+        if len(got) == len(rest) and got[:-1] == list(rest[:-1]):
+            for name, failed in bun_result_names(word, got[-1]):
+                if name == rest[-1]:
+                    return 1 + len(rest), failed
+    for name, failed in bun_result_names(word, head):
+        if (kind, name, ()) in results:
+            return 1, failed
+    return 0, False
+
+
+def bun_errors(parts):
+    """PARTS ([(line number, text)], the console output since bun's last own line, before the result of a case that failed
+    an attempt) less each error bun wrote, each taken out on its own: a run of bun's stack frames (bun_frame) ends
+    one, and bun_error_start says where it starts. An error nothing bounds (no stack line, or no excerpt and no heading) is
+    not taken out. What the tests printed before, between and after the errors is kept: the file's and its hooks' output,
+    a failed attempt's prints, the attempt that passed, and a write that bun's first excerpt line joined. And no line that
+    holds a skip form (bun_skip_line) is ever taken out: where the span read as bun's error holds one, that line (or the
+    part of it after a joined write) is kept, and reads as a mark. No reader can tell for sure which lines of the span bun
+    wrote, so a skip line there is kept: fail-closed, also where bun's own error, excerpt or frame says skip."""
+    keep, prev, i = [], 0, 0
+    while i < len(parts):
+        if not bun_frame(parts[i][1]):
+            i += 1
+            continue
+        end = i
+        while end < len(parts) and bun_frame(parts[end][1]):
+            end += 1
+        got = bun_error_start(parts, prev, i)
+        if got is None:
+            keep += parts[prev:end]
+        else:
+            start, cut = got
+            keep += parts[prev:start] + ([(parts[start][0], parts[start][1][:cut])] if cut else [])
+            span = [(parts[start][0], parts[start][1][cut or 0:])] + parts[start + 1:end]
+            keep += [p for p in span if bun_skip_line(p[1])]
+        prev = i = end
+    return keep + parts[prev:]
+
+
+def bun_joined_excerpt(text, number, from_start=False):
+    """Where in TEXT bun's excerpt line NUMBER starts after a write that had no newline, or None: at the digits before
+    ` |` that spell NUMBER, after any digits the write ended in (`case 7` then line 1 reads `case 71 |`); where NUMBER is
+    None, at the whole run of digits. Of several such places, the first (bun's excerpt line follows the write, and its
+    source may hold `N |` too: `/* example 1 | value */`), unless the text between the first and the last holds a skip
+    form (bun_skip_line): no reader can tell the write's `N |` from bun's (`case 1 | skipped: device absent; case 7` then
+    line 1), so the text that may be the write's is kept, from the last. With FROM_START, the start of TEXT is a place too
+    (0: the line is bun's from its start): a line that starts `N |` may be a write that starts so, joined to bun's line
+    later (`1 | skipped: device absent; case 71 | export function ...`). Each digit run is tried once, from its start."""
+    cuts = []
+    for m in BUN_EXCERPT_JOINED.finditer(text):
+        if number is None:
+            k = m.start()
+        elif m.group(1).endswith(str(number)):
+            k = m.end(1) - len(str(number))
+        else:
+            continue
+        if k or from_start:
+            cuts.append(k)
+    if not cuts:
+        return None
+    return cuts[-1] if bun_skip_line(text[cuts[0]:cuts[-1]]) else cuts[0]
+
+
+def bun_error_start(parts, lo, hi):
+    """Where in PARTS[lo:hi] the error whose stack starts at HI starts (bun_errors): (its first line, and how much of that
+    line a test's write holds before bun's text, or None), or None where nothing bounds it. It starts at the first line of
+    the last source excerpt (BUN_EXCERPT_LINE) since the error before it, or at the line before that when bun's first
+    excerpt line joined a write there (BUN_EXCERPT_JOINED, its number one less), or inside that first line when it starts
+    `N |` but may be a write joined to bun's line further on (bun_joined_excerpt with FROM_START); at an excerpt of one
+    line joined to a write, the line before the caret line (its number the line of the first frame with source of the
+    tests' own, bun_source_line); else at its heading
+    (BUN_ERROR_HEADING), the last one before its stack."""
+    excerpt = [j for j in range(lo, hi) if BUN_EXCERPT_LINE.match(parts[j][1])]
+    if excerpt:
+        j = excerpt[-1]
+        while j > lo and BUN_EXCERPT_LINE.match(parts[j - 1][1]):
+            j -= 1
+        number = bun_number(BUN_EXCERPT_LINE.match(parts[j][1]).group(1))
+        cut = bun_joined_excerpt(parts[j - 1][1], number - 1) if j > lo and number is not None else None
+        if cut is not None:
+            return j - 1, cut
+        nxt = BUN_EXCERPT_LINE.match(parts[j + 1][1]) if j + 1 < hi else None
+        first = bun_number(nxt.group(1)) if nxt else number
+        first = first - 1 if nxt and first is not None else first
+        lead = bun_joined_excerpt(parts[j][1], first, from_start=True)
+        return (j, lead) if lead else (j, None)
+    caret = next((c for c in range(hi - 1, lo, -1) if BUN_EXCERPT_CARET.fullmatch(parts[c][1])), None)
+    stack, k = [], hi
+    while k < len(parts) and bun_frame(parts[k][1]):
+        stack.append(parts[k][1])
+        k += 1
+    number = bun_source_line(stack)
+    if caret is not None and (cut := bun_joined_excerpt(parts[caret - 1][1], number)) is not None:
+        return caret - 1, cut
+    heading = next((j for j in range(hi - 1, lo - 1, -1) if BUN_ERROR_HEADING.match(parts[j][1])), None)
+    return None if heading is None else (heading, None)
+
+
+def bun_console(text, report):
+    """The parts of a bun log (TEXT) that bun did not write: each test's console output, on stdout and stderr, which bun's
+    JUnit report does not hold, as [(the line's number from 1, the part)]. bun's own lines are bound to its report
+    (REPORT: bun_report): a case's result line (bun_result_at), the line naming each file of the report, and the two lines
+    that count the skipped cases (BUN_SKIP_COUNTS) when the count is the report's and not 0. A result line may end a line a
+    test's console output began (bun writes its results to stderr, a test's console.log to stdout, and the runner joins
+    the two, so a test's write without a newline is followed by bun's result on the same line): the result is read from
+    its own start, its leftmost start that is a result line of a case of the report, and the text before it is console
+    output. Before the result of a case that failed an attempt (a `(fail)` result, or a pass `(attempt N)`), bun wrote
+    each failed attempt's error (its excerpt, heading, values and stack): bun_errors takes each out. A failing test's own
+    output before its error stays (a skip line there keeps its unit from KNOWN). A start is tried only where the text after
+    it, whole or less the line's time and attempt, is as long as a name of the report (no other can bind), so each line is
+    read in time linear in its length for a given report."""
+    results, files, skipped = report
+    multi = {}
+    for kind, first, rest in results:
+        if rest:
+            multi.setdefault((kind, first), []).append(rest)
+    lengths = {len(first) for _, first, _ in results}
+    lines, out, k, since = text.split("\n"), [], 0, 0
+    while k < len(lines):
+        line, n = lines[k], 0
+        timed = BUN_RESULT_TIME.search(line)
+        tend = timed.start() if timed else len(line)
+        tried = BUN_RESULT_ATTEMPT.search(line, 0, tend)
+        ends = {len(line), tend, tried.start() if tried else tend}
+        for m in BUN_RESULT_LINE.finditer(line):
+            if not any(e - m.end() in lengths for e in ends):
+                continue
+            n, failed = bun_result_at(lines, k, m.start(), results, multi)
+            if n:
+                if failed:
+                    out[since:] = bun_errors(out[since:])
+                if m.start():
+                    out.append((k + 1, line[:m.start()]))
+                break
+        k += n or 1
+        if not n and not (line.endswith(":") and line[:-1] in files) and not any(
+                (c := rx.fullmatch(line)) and skipped and c.group(1) == str(skipped) for rx in BUN_SKIP_COUNTS):
+            out.append((k, line))
+            continue
+        since = len(out)
+    return out
+
+
+def bun_log_marks(log, junit):
+    """The skip lines of a bun unit's log in its console output (bun_console): each part bun_skip_line reads, as `<log>:
+    <the part>` (no line number: the order of a run's output moves, and the summary compares each finding with the
+    previous cut's). No reader can tie such a line to one test. None when the log or its report cannot be read: without
+    the report no line of the log can be told from bun's own (its `N tests skipped:` line is a skip marker)."""
+    text, report = bun_log_text(log), bun_report(junit)
+    if text is None or report is None:
+        return None
+    return [f"{os.path.basename(log)}: {part[:300] + '…' if len(part) > 300 else part!r}"
+            for _, part in bun_console(text, report) if bun_skip_line(part)]
+
+
+def bun_unit_marks(r):
+    """The skip lines of a bun unit's logs, its first attempt's (parse_bun's `log_marks`) and each whole-unit retry's
+    (record_retry's), each once: a mark names its log, and a retry's is kept for each flaky test it was read for."""
+    return list(dict.fromkeys(r.get("log_marks", []) + [m for ts in r.get("retries", {}).values() for t in ts
+                                                         for m in t.get("log_marks", [])]))
+
+
+# What passing_outputs names a bun log's console output by, in place of a test (bun_console: no reader can tie it to one).
+BUN_CONSOLE = "console output"
+
+
+def bun_log_report(f):
+    """The JUnit report beside a bun log F (BUN_ROWS), or None when F is no bun log: its name starts with a Bun row's, as
+    ts.sh names it."""
+    if not f.startswith(tuple(r + "-" for r in BUN_ROWS)) or not f.endswith(".log"):
+        return None
+    m = re.fullmatch(r"(.*\.retry[0-9]+)\.log", f)
+    return m.group(1) + ".xml" if m else f[:-len(".log")] + ".junit.xml"
 
 
 # The clippy row applies the cut's rule (Cut7's kit: a crate fails only on findings beyond what the
@@ -1643,8 +2039,10 @@ def cmd_skip_forms(tree, exceptions_path):
 
 def passing_outputs(results_dir, unreadable):
     """(report, test, output) of each test that passed in a results directory: the passing cases of
-    each JUnit report (nextest, bun) and the `ok` events of each libtest log (the pi-shell set).
-    A report that does not parse is added to `unreadable`."""
+    each JUnit report (nextest, bun) and the `ok` events of each libtest log (the pi-shell set); and
+    each bun log's console output as the test BUN_CONSOLE (what its tests and their files printed,
+    failing tests too, less bun's own lines and errors, bun_console, and less the parts the summary
+    reads as marks, bun_skip_line). A report that does not parse is added to `unreadable`."""
     for dp, dirs, files in os.walk(results_dir):
         dirs.sort()
         for f in sorted(files):
@@ -1658,6 +2056,17 @@ def passing_outputs(results_dir, unreadable):
                 for name, kind, _, out, _ in cases:
                     if kind == "ok":
                         yield p, name, out
+            # A bun log's console output (bun_console), which its report does not hold, as the test BUN_CONSOLE, read by
+            # bun_skip_line's rule: less each part it reads (the summary reads it as a mark, bun_log_marks), and less each
+            # count of 0 skipped (BUN_ZERO_SKIPPED), which it reads as no skip; a bun log that cannot be read or whose
+            # report is missing or does not parse (no line of it can then be told from bun's own) is added to `unreadable`.
+            elif (report := bun_log_report(f)) is not None:
+                text, read = bun_log_text(p), bun_report(os.path.join(dp, report))
+                if text is None or read is None:
+                    unreadable.append(f"{os.path.relpath(p, results_dir)} (it or its report {report} cannot be read)")
+                else:
+                    yield p, BUN_CONSOLE, "\n".join(BUN_ZERO_SKIPPED.sub("", part) for _, part in bun_console(text, read)
+                                                    if not bun_skip_line(part))
             elif f.endswith(".log"):
                 for line in open(p, encoding="utf-8", errors="replace"):
                     ev = libtest_event(line)
@@ -1666,7 +2075,8 @@ def passing_outputs(results_dir, unreadable):
 
 
 def skip_lines(results_dir, exceptions_path):
-    """The run-time half of skip-forms: each line a passing test printed that SKIP_WORD selects must be
+    """The run-time half of skip-forms: each line of passing_outputs (what a passing test printed, and
+    a bun log's console output less its marks) that SKIP_WORD selects must be
     read by SKIP_MARKER or match an entry of the exceptions file (its text from the line's start,
     each `x` any text). Returns ({unread line: [report and test, ...]}, tests read, unreadable reports)."""
     pats = [re.compile(r"[ \t]*" + ".*?".join(re.escape(p) for p in e[1].split("x")))
@@ -1689,7 +2099,7 @@ def cmd_skip_lines(results_dir, exceptions_path):
     elif not tests:
         status, note = "UNKNOWN", f"no passing test's output under {results_dir}: nothing was read"
     elif unreadable:
-        status, note = "UNKNOWN", f"{len(unreadable)} JUnit report(s) do not parse: " + ", ".join(unreadable[:5])
+        status, note = "UNKNOWN", f"{len(unreadable)} JUnit report(s) or bun log(s) not read: " + ", ".join(unreadable[:5])
     else:
         status, note = "PASS", f"every skip line of {tests} passing tests is read or named as not a marker"
     return result("skipforms", "runtime", "runner", status, 0, 0, int(status == "PASS"), len(fails), failures=fails, note=note)
@@ -1707,8 +2117,11 @@ def flaky_failed(result_path, known_path):
 def record_retry(result_path, test, report, shape, scope="whole-unit"):
     """Reads one retry and adds to the result's `retries` for `test`: the outcome, how many of the
     unit's tests the retry ran, `shape` (the script's words for how it ran) and `scope`. REPORT is a
-    libtest log or a JUnit report (nextest, bun). The outcome is `pass`, `partial`, `skip` (it passed
-    after a skip marker, or was skipped) or `fail` (it failed, did not end, or is not in the report).
+    libtest log or a JUnit report (nextest, bun; a bun retry's log is beside it, `<unit>.retryN.log`, and
+    is read as its first attempt's is: its skip lines, bun_log_marks, are kept with the retry as
+    `log_marks`, which no reader can tie to this test, so the summary reads each as an open self-skip).
+    The outcome is `pass`, `partial`, `skip` (it passed after a skip marker, or was skipped) or `fail`
+    (it failed, did not end, or is not in the report, or a bun retry's log cannot be read).
     With scope `whole-unit`, the retry is the unit's command again (the same binary or filter,
     threads and user), and a pass in it that did not run every test the unit ran is `partial`: a
     test alone or at another size is not the same race. With scope `own-process`, the runner gives
@@ -1738,13 +2151,21 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
                 if ev.get("name") == test:
                     outcome = "fail" if ev["event"] == "failed" else passed_attempt(ev.get("stdout"))
     r = json.load(open(result_path, encoding="utf-8"))
+    marks = []
+    if report.endswith(".xml") and r["row"] in BUN_ROWS:
+        # bun's report holds no test's output: a test of the retry that skipped itself is seen only in the retry's log.
+        m = re.fullmatch(r"(.*\.retry[0-9]+)\.xml", report)
+        marks = bun_log_marks(m.group(1) + ".log", report) if m else None
+        if marks is None:
+            outcome = "fail"
     unit = {n for n, _ in r["tests"]} | set(r["failures"])
     of = len(unit)
     n = len(ran & unit)
     if outcome == "pass" and n < of and scope == "whole-unit":
         outcome = "partial"
     r.setdefault("retries", {}).setdefault(test, []).append(
-        {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope})
+        {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope}
+        | ({"log_marks": marks} if marks else {"note": "its log cannot be read"} if marks is None else {}))
     json.dump(r, open(result_path, "w", encoding="utf-8"))
     return outcome
 
@@ -2338,7 +2759,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     why = known_skip(skips, key, r["who"], r["unit"], s, r.get("skip_lines", {}).get(s))
                     if why is not None:
                         listed[s] = why
-                unlisted = [s for s in open_ if s not in listed]
+                # A skip line of bun's log (parse_bun's log_marks, and a whole-unit retry's, record_retry's) is a
+                # self-skip no reader can tie to one test: no other user's pass and no `skips: ` entry covers it, so it
+                # stays open, and its unit UNKNOWN.
+                unlisted = [s for s in open_ if s not in listed] + [f"(a line of bun's log) {m}" for m in bun_unit_marks(r)]
                 r = dict(r, known_skips=listed)
                 if r.get("skip_only") and r["status"] == "UNKNOWN":
                     if unlisted:
@@ -2400,6 +2824,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                                + (f"; **first seen at this cut** ({seen_said[(r['unit'], r['who'], f)]})"
                                   if (r["unit"], r["who"], f) in seen_said else ""))
             more("FAILED", r["failures"])
+            for m in bun_unit_marks(r):
+                details.append(f"- **{title}** `{r['unit']}` ({r['who']}): SKIPPED ITSELF (a line of bun's log, which no reader "
+                               f"can tie to one test) {m}")
             for f in r.get("baseline_fell", []):
                 details.append(f"- **{title}** `{r['unit']}`: fewer here than in the clippy baseline (a change of the baseline, not a failure): {f}")
             not_linted = {}
@@ -4303,10 +4730,12 @@ def selftest():
           ("fail", "partial", "pass", [{"outcome": "fail", "ran": 3, "of": 3, "shape": "4 threads", "scope": "whole-unit"},
                                        {"outcome": "partial", "ran": 1, "of": 3, "shape": "alone", "scope": "whole-unit"},
                                        {"outcome": "pass", "ran": 3, "of": 3, "shape": "4 threads", "scope": "whole-unit"}]))
-    # nextest's and bun's retries are JUnit reports of the whole unit.
-    jb = os.path.join(d, "bun-retry.xml")
+    # nextest's and bun's retries are JUnit reports of the whole unit; a bun retry's log is beside its report (ts.sh).
+    jb = os.path.join(d, "bun-x.retry1.xml")
     open(jb, "w").write('<testsuites><testsuite name="test/x.test.ts"><testsuite name="PDF pages"><testcase '
                         'name="paints (each) page." classname="PDF pages" file="test/x.test.ts"/></testsuite></testsuite></testsuites>')
+    open(jb[:-len(".xml")] + ".log", "w").write("test/x.test.ts:\n(pass) PDF pages > paints (each) page. [1.00ms]\n\n 1 pass\n"
+                                                " 0 fail\nRan 1 test across 1 file.\n")
     rjb = os.path.join(d, "retry-bun.json")
     json.dump(result("ts-ca", "shard 1/10", "runner", "FAIL", 1, 1, failed=1, failures=["PDF pages::paints (each) page."],
                      tests=[("PDF pages::paints (each) page.", 1.0)]), open(rjb, "w"))
@@ -4377,6 +4806,509 @@ def selftest():
           ("`a`: ran without skipping itself (listed: skips `a: skipped`: stale)" in out, rc), (True, 1))
     json.dump(nx("runner", ["c"], ["a"]), open(os.path.join(res, "b-runner.json"), "w"))
     json.dump(nx("root", [], ["a", "c"]), open(os.path.join(res, "b-root.json"), "w"))
+    # The ts rows read bun's raw log (bun_console, bun_log_marks). bun's JUnit report holds no test's output (bun writes
+    # no <system-out>), so a test that skipped itself is seen only in its console output in the log. bun's own lines are
+    # bound to the report: each case's result line, the line naming each file, and its skip counts. Every other line is
+    # console output, and one in a skip form (bun_skip_line) is a self-skip that no reader can tie to one test: the unit
+    # reads UNKNOWN, never PASS, and never KNOWN by known failures. 9ae88b95 read no line of the log but bun's summary
+    # line and its counts: each row with a mark below read PASS (or KNOWN) there.
+    kept_known = open(known_file).read()
+    open(known_file, "w").write("# none\n")
+    ts_key = ("ts-small", TS_SMALL[2][0], "runner")
+    ts_row = f"| {dict((k, t) for t, k in ROWS)['ts-small']} |"
+    ts_kept = open(paths[ts_key]).read()
+    bj, bl = os.path.join(d, "bun.junit.xml"), os.path.join(d, "bun.log")
+
+    def bun_files(junit, log, extra="", a_failed=False):
+        # A nested describe's case: bun's classname names its blocks innermost first, its result line outermost first. A
+        # case name over two lines whose second says `skipped:`, and a test.each name run twice, are bun's own lines.
+        open(junit, "w").write(
+            '<testsuites name="bun test"><testsuite name="t.test.ts" file="t.test.ts"><testsuite name="d" file="t.test.ts">'
+            f'<testcase name="a" classname="d" time="0.1">{"<failure/>" if a_failed else ""}</testcase>'
+            '<testcase name="b when&#10;skipped: empty" classname="d" time="0.1"/>'
+            '<testcase name="each %s" classname="d" time="0.1"/><testcase name="each %s" classname="d" time="0.1"/>'
+            '<testsuite name="e" file="t.test.ts"><testcase name="c is skipped" classname="e &gt; d" time="0.1"/></testsuite>'
+            '</testsuite></testsuite></testsuites>')
+        open(log, "w").write(
+            f"bun test v1.4.5 (a7733435c)\n\nt.test.ts:\n{extra}({'fail' if a_failed else 'pass'}) d > a [0.10ms]\n"
+            "(pass) d > b when\nskipped: empty [0.10ms]\n(pass) d > each %s [0.10ms]\n(pass) d > each %s [0.10ms]\n"
+            "(pass) d > e > c is skipped [0.10ms]\n\n"
+            f" {4 if a_failed else 5} pass\n {1 if a_failed else 0} fail\nRan 5 tests across 1 file. [0.10s]\n")
+
+    def bun_read(code="0"):
+        """parse_bun of bj and bl as ts-small's unit, its result in res, and the summary: (result, summary text)."""
+        try:
+            r = parse_bun(bj, bl, code, 1, *ts_key[:2])
+        except Exception as e:  # noqa: BLE001 - the row names whatever escapes
+            return f"raised {type(e).__name__}", ""
+        json.dump(r, open(paths[ts_key], "w"))
+        return r, summary()[1]
+
+    def marks_of(r):
+        return r.get("log_marks") if isinstance(r, dict) else r
+
+    for label, extra, want, marks in (
+            ("bun's own lines alone (the control)", "", "**PASS**", None),
+            ("a test's raw skip line", "sql-session-x: skipped: no database URL\n", "**UNKNOWN**",
+             ["bun.log: 'sql-session-x: skipped: no database URL'"]),
+            ("a raw `UNKNOWN:` line", "UNKNOWN: no sparse file here\n", "**UNKNOWN**", ["bun.log: 'UNKNOWN: no sparse file here'"]),
+            # `d > e > z is skipped` is as long as the report's `d > e > c is skipped`, so it is tried and not bound.
+            ("a result line that names no case of the report", "(pass) d > e > z is skipped [0.10ms]\n", "**UNKNOWN**",
+             ["bun.log: '(pass) d > e > z is skipped [0.10ms]'"])):
+        bun_files(bj, bl, extra)
+        r, out = bun_read()
+        check(f"bun: {label}", (f"{ts_row} {want}" in out, marks_of(r)), (True, marks))
+    # A self-skip in the log is open beside known failures too: the unit is UNKNOWN, not KNOWN (the control: KNOWN).
+    open(known_file, "w").write(f"ts-small\trunner\t{ts_key[1]}\td::a\tthe host\n")
+    for label, extra, want in (("a known failure alone (the control)", "", "**KNOWN**"),
+                               ("a known failure and a raw skip line", "skipped: no database URL\n", "**UNKNOWN**")):
+        bun_files(bj, bl, extra, a_failed=True)
+        r, out = bun_read("1")
+        check(f"bun: {label}", (f"{ts_row} {want}" in out, want == "**KNOWN**" or "skipped: no database URL" in out), (True, True))
+    open(known_file, "w").write("# none\n")
+    sk = '<testcase name="c is skipped" classname="" time="0.1"/>'
+    phrase = '<testcase name="recognizes the phrase nothing to test" classname="" time="0.1"/>'
+
+    def bun_one(cases, body, tail=None, code="0"):
+        """bun_read of a report of CASES (XML) in one file, t.test.ts, and a log of bun's header, BODY and its counts (TAIL,
+        else ` N pass`, ` 0 fail` and the `Ran` line for the report's cases)."""
+        open(bj, "w").write(f'<testsuites name="bun test"><testsuite name="t.test.ts" file="t.test.ts">{cases}</testsuite></testsuites>')
+        n = cases.count("<testcase")
+        open(bl, "w").write(f"bun test v1.4.5 (a7733435c)\n\nt.test.ts:\n{body}\n"
+                            + (tail if tail is not None else f" {n} pass\n 0 fail\nRan {n} tests across 1 file. [0.10s]\n"))
+        return bun_read(code)
+
+    for label, cases, body, want in (
+            # A case that passed on a retry of its own (`{ retry: N }`) has one result line, `(pass) <name> (attempt N)
+            # [t]`, its case's.
+            ("a case whose name says skip, its result line on attempt 2", sk, "(pass) c is skipped (attempt 2) [0.10ms]", "**PASS**"),
+            # bun's error (its excerpt `N | <source>` lines, caret line, message and stack) is bun's own only before the
+            # result of a case that failed an attempt; before a case that passed at once it is console output (the control).
+            ("an error-shaped skip line before the result of a case that passed at once", sk,
+             '3 | test("c, skipping d", () => {\n          ^\nerror: boom\n      at <anonymous> (t.test.ts:3:5)\n'
+             "(pass) c is skipped [0.10ms]", "**UNKNOWN**"),
+            # An error whose stack line is missing is taken out nowhere: no line says where it ends and the attempt that
+            # passed began.
+            ("a failed attempt's error with no stack line, then a skip line, before a pass on attempt 2", sk,
+             '3 | test("c", () => {\n          ^\nerror: boom\nUNKNOWN: no server here\n(pass) c is skipped (attempt 2) [0.10ms]',
+             "**UNKNOWN**"),
+            # bun writes its result to stderr and a test's console.log to stdout, and ts.sh joins the two: a test's write
+            # without a newline is followed by bun's result on the same line. The result is read from its own start, and
+            # the text before it is console output.
+            ("`diagnostic: ` written before bun's result line", phrase,
+             "diagnostic: (pass) recognizes the phrase nothing to test [0.10ms]", "**PASS**"),
+            ("`skipped: here` written before bun's result line (the control)", phrase,
+             "skipped: here(pass) recognizes the phrase nothing to test [0.10ms]", "**UNKNOWN**")):
+        r, out = bun_one(cases, body)
+        check(f"bun: {label}", (f"{ts_row} {want}" in out, bool(marks_of(r))), (True, want != "**PASS**"))
+    # bun_errors takes each error out on its own: an error with no source excerpt (bun prints none for an error made in
+    # native code, an AbortError of `c.abort()`) from its own heading line (`AbortError: ...`) through its stack; what came
+    # before it stays. An error whose heading names no error is taken out nowhere: nothing bounds it. The heading is the
+    # last one before the stack: a test's own print in a heading's shape before it stays.
+    for label, body, marks in (
+            ("an error with no excerpt whose message says skipped, after a note, before a pass on attempt 2",
+             "error: the probe skipped: no URL\nAbortError: skipped: the upload\nDOMException {\n  code: 20,\n}\n"
+             "      at /t.test.ts:4\n(pass) c is skipped (attempt 2) [0.10ms]",
+             ["bun.log: 'error: the probe skipped: no URL'", "bun.log: 'AbortError: skipped: the upload'"]),
+            ("an error with no excerpt and no heading, after a skip line, before a pass on attempt 2",
+             "UNKNOWN: no server here\nthe socket went away\n      at /t.test.ts:4\n(pass) c is skipped (attempt 2) [0.10ms]",
+             ["bun.log: 'UNKNOWN: no server here'"]),
+            # A line before bun's excerpt is its joined first line only where its `N |` is the excerpt's number less one.
+            ("a print holding `N |` with no excerpt's number before an excerpt, before a pass on attempt 2",
+             'table 7 | rows skipped: none left\n3 | test("c", () => {\n          ^\nerror: boom\n'
+             "      at <anonymous> (/t.test.ts:3:5)\n(pass) c is skipped (attempt 2) [0.10ms]",
+             ["bun.log: 'table 7 | rows skipped: none left'"])):
+        r, out = bun_one(sk, body)
+        check(f"bun: {label}", (f"{ts_row} **UNKNOWN**" in out, marks_of(r)), (True, marks))
+    # A skipped case's result lines, and bun's list head and count of skips, are bun's own while the count is the
+    # report's skipped cases that are not todo cases; a count that is not the report's is console output.
+    skc = '<testcase name="a" classname="" time="0.1"/><testcase name="c is skipped" classname="" time="0.1"><skipped/></testcase>'
+    sk_tail = " 1 pass\n 1 skip\n 0 fail\nRan 2 tests across 1 file. [0.10s]\n"
+    for label, body, want in (
+            ("a skipped case's two result lines, the list's head and the count", "(pass) a [0.10ms]\n(skip) c is skipped\n\n"
+             "1 tests skipped:\n(skip) c is skipped\n", "**PASS**"),
+            ("a list head whose count is not the report's", "(pass) a [0.10ms]\n(skip) c is skipped\n\n2 tests skipped:\n"
+             "(skip) c is skipped\n", "**UNKNOWN**")):
+        r, out = bun_one(skc, body, sk_tail)
+        check(f"bun: {label}", f"{ts_row} {want}" in out, True)
+    # The Bun tests' own skip forms (grep packages/*/test and scripts for a print that says skip) are read in a bun log's
+    # console output (bun_skip_line), not by SKIP_MARKER, which every other row reads: there `, skipping` and its kin are
+    # forms no rule reads, and the platform rows' and the flaky nextest rows' controls plant them as such.
+    bun_forms = ("transaction_timeout cases skipped: the server has no transaction_timeout",
+                 "sql-session-mysql-long-path-streams: skipped: OMP_TEST_SQL_MYSQL_URL is not set",
+                 "sql-session-delete-staging-collation (nondeterministic): skipped: OMP_TEST_SQL_POSTGRES_URL is not set",
+                 "1 tests skipped:", "[skip] anthropic caching e2e: no gateway",
+                 "  z.ai returned error (possibly rate limited), skipping overflow detection",
+                 "Failed to pull gpt-oss:20b model, tests will be skipped", "[label → openai] Skipping same-model test",
+                 "Skipping image test - model m doesn't support images", "Anthropic success rate: 3/4 (1 skipped)")
+    check("SKIP_MARKER reads none of the Bun tests' own forms but the two it read before",
+          [f for f in bun_forms if SKIP_MARKER.search(f)], [bun_forms[1], bun_forms[2]])
+    check("a bun log's console output reads each skip form of the Bun tests",
+          [f for f in bun_forms
+           if marks_of(bun_one(phrase, f"{f}\n(pass) recognizes the phrase nothing to test [0.10ms]")[0]) != [f"bun.log: {f!r}"]],
+          [])
+    # A count of 0 skipped (no colon after it) and a form inside a longer word with no colon after it say no skip: no mark
+    # (`(1 skipped)` above is one). An uppercase form after an uppercase letter is inside a word (`NOSKIP`); after a
+    # lowercase letter or a digit it can start a write that followed one with no newline, and so can `[skip]` and a 0
+    # before a form that is no count. A skip form with a colon after it, in any case, is a skip line's shape after any
+    # text (`probeskipped: no device`, `CPUUNKNOWN: no device`, `attempt 0 skipped: no device`; `unskipped: 3` too).
+    check("a bun log's console output reads no count of 0 skipped and no form inside a word",
+          [f for f in ("checked 3 files (0 skipped)", "Anthropic success rate: 4/4 (0 skipped)", "0 skipped",
+                       "checked unskipped entries", "the run cannot run twice", "flag NOSKIP is set")
+           if marks_of(bun_one(phrase, f"{f}\n(pass) recognizes the phrase nothing to test [0.10ms]")[0])], [])
+    check("a bun log's console output reads a form after a letter or a 0 that is no count",
+          [f for f in ("probeUNKNOWN: no device", "probe[skip] no device", "probeSKIP: no device", "attempt 0 Skipping fixture",
+                       "probeNOT-RUN here", "attempt 0 UNKNOWN: no device", "attempt 0 skipped: no device",
+                       "shard 0 skipped: OMP_TEST_GPU is not set", "shard 0 skipped : x", "CPUUNKNOWN: no device",
+                       "probeskipped: no device", "sKiPpEd: no device", "PROBESKIP: no device", "probeNot checked: x",
+                       "unskipped: 3", "CPUuNkNoWn: no device", "probenOt rUn: x", "boardNOT-run: x")
+           if marks_of(bun_one(phrase, f"{f}\n(pass) recognizes the phrase nothing to test [0.10ms]")[0]) != [f"bun.log: {f!r}"]],
+          [])
+    # bun's stack frames end with their place: `(<place>)` after the frame's name, `<place>` ending `:<line>:<col>` or
+    # `:<line>` (a path may hold spaces and parentheses), `(native)`; a place with no parentheses is a path (it holds `/`
+    # or `\`, starts with `node:`, `file:` or a drive letter, or is a file name with an extension). A test's print
+    # `    at <words>` is no frame, also where it ends in a time or colon-numbers.
+    frames = ("      at <anonymous> (/w/case.test.ts:5:46)", "      at helper (/w/helper.ts:2:42)",
+              "      at async <anonymous> (/w/case.test.ts:9:21)", "      at anonymous (file:///w/case.test.ts:3:44)",
+              "      at /w/case.test.ts:4", "      at map (1:11)", "      at new Promise (1:11)", "      at new Foo (/w/a.ts:3:5)",
+              "      at get value (/w/a.ts:3:5)", "      at processTicksAndRejections (native:7:39)",
+              "      at <anonymous> (node:assert:12:3)", "      at emit (node:events:98:22)", "      at structuredClone (native)",
+              "      at x (C:\\a\\b.ts:3:5)", "      at C:\\a\\b.ts:3:5", "      at query (/w/work (copy)/case.test.ts:5:12)",
+              "      at async <anonymous> (/w/work (copy)/case.test.ts:9:21)", "      at C:\\Program Files\\w\\a.ts:3:5",
+              "      at eval (eval at <anonymous> (/w/a.ts:1:1), <anonymous>:1:1)", "      at node:internal/x:3:5",
+              "      at file:///w/a.ts:3:5", "      at helper.ts:3:5", "      at /w/a b.ts:3:5",
+              "      at <anonymous> (t.test.ts:3:5)", "      at work (bin:1:88)", "      at g (my-script:1:35)",
+              "      at f (blob:6d1c9c2e-6a1f-4c3e-9b8f-2f0c4a9b1e7d:1:31)")
+    # Where a print and a frame look alike, the print wins (a frame is taken out with the error, a print is kept): no frame
+    # holds a skip form in its name, or in a place in parentheses that holds a blank, or `: ` in its place; a place in
+    # parentheses is a path (`/`, `\`, `node:`, `file:`, `native`, a file name), a bare `<line>:<col>`, or any text with no
+    # blank and no skip form that ends in `:<line>:<col>` (`bin:1:88`, a sourceURL; `my-script:1:35`, a vm filename;
+    # `blob:<uuid>:1:31`); a bare place with a blank ends in `:<line>:<col>`. A real frame whose name holds a skip form
+    # (`at retryUnlessSkipping (/w/a.ts:4:34)`) reads as a print: fail-closed, named in the commit's limits.
+    check("bun's stack frames, and prints that are none",
+          ([f for f in frames if not bun_frame(f)],
+           [f for f in ("    at device check: skipped: no device", "    at the end of the list", "    at least 3 retries",
+                        "    at device check: skipped: no device until 08:30:00", "    at the meeting at 10:30:00",
+                        "  at offset 0x10:20:30", "    at localhost:8080", "    at 10:30:00", "    at least 3 retries (limit:5)",
+                        "    at noon 12:00", "    at /dev/gpu0: skipped: no device until 08:30", "    at /dev/gpu0 until 08:30",
+                        "    at /dev/gpu0: no device 08:30:00", "    at /dev/skipped 08:30:00", "    at stage 2 (retry at 10:30)",
+                        "    at skipped check (/w/a.ts:3:5)", "    at x (/w/a: b.ts:3:5)",
+                        "    at device check (skipped: no device until 08:30:00)", "    at stage 2 (skipped: retry at 10:30)",
+                        "    at least 3 retries skipped: no device (limit:5)", "    at C:\\ skipped: no drive until 08:30",
+                        "    at device check (skipped, no /dev/gpu0 until 08:30)", "    at x (skipped - see docs/gpu.md:12)",
+                        "    at work (skipped:1:2)", "    at work (bin:1:2)skipped:1:2)", "    at work (bin:1:2) skipped: x",
+                        "    at work (Skipping:1:2)", "    at retryUnlessSkipping (/w/a.ts:4:34)")
+            if bun_frame(f)]), ([], []))
+    # Each part of the reader is linear in its input: each workload below, read at a size and at four times that size,
+    # takes at most eight times the CPU time (four for a linear reader, sixteen for a quadratic one; CPU time, so the
+    # box's load does not decide it) and under a second at the larger size, which is round 7's size: a frame line of
+    # 100,000 characters in any shape, a run of 100,000 digits before an excerpt, 20,000 errors with no excerpt in one
+    # window, a console line of 180,000 characters of `(pass) y ` and of `(fail) x (attempt 1) ` (round 5's frame pattern
+    # took 6.4 s on 80,000 characters of ` (a:1`; round 6's path rule 17 s on `a/` * 50,000 then a blank; round 7's
+    # result scan 3.95 s on the console line).
+    import time
+    one_y = ({("ok", "y", ())}, set(), 0)
+    for label, work in (
+            ("a frame line", lambda s: [bun_frame(b) for b in ("    at" + " (a:1" * 5000 * s, "    at" + " (a:1" * 5000 * s + ")",
+                                                                "    at " + "a/" * 12500 * s, "    at " + "1:" * 12500 * s,
+                                                                "    at " + "a/" * 12500 * s + " x:1",
+                                                                "    at " + "a/" * 12500 * s + " x:1:1",
+                                                                "    at x (" + "a/" * 12500 * s + " x:1)")]),
+            ("a run of digits before an excerpt", lambda s: [bun_joined_excerpt("1" * 25000 * s + "x", n) for n in (1, None)]),
+            ("errors with no excerpt", lambda s: bun_errors([p for k in range(5000 * s) for p in
+                                                              ((2 * k, "Error: boom"), (2 * k + 1, "      at /w/a.ts:1:1"))])),
+            ("result lines in one console line", lambda s: bun_console(
+                "(pass) y " * 5000 * s + "\n" + "(fail) x (attempt 1) " * 2000 * s + "\n(pass) y [0.10ms]", one_y))):
+        times = []
+        for scale in (1, 4):
+            t0 = time.process_time()
+            work(scale)
+            times.append(time.process_time() - t0)
+        check(f"bun's reader in linear time: {label}", (times[1] < 1.0, times[1] <= 8 * max(times[0], 0.01)), (True, True))
+    # Which lines bun_errors takes out still decides what skip-lines reads (a line SKIP_WORD selects that no reader reads
+    # fails it), though no mark: the console output of a failed attempt's excerpt-less error after a heading-shaped print
+    # and a note, of an error with an excerpt of two lines, and of an error-shaped print before a case that passed at once.
+    one_c = ({("ok", "c", ())}, set(), 0)
+    window = ("error: setup said so\nsetup note\nAbortError: boom\nDOMException {\n  code: 20,\n}\n      at /t.test.ts:4\n"
+              "after note\n(pass) c (attempt 2) [0.10ms]")
+    excerpt = ('note\n1 | test("c", () => {\n2 |   throw new Error("e");\n        ^\nerror: e\n      at <anonymous> (/t.test.ts:2:9)\n'
+               "(pass) c (attempt 2) [0.10ms]")
+    at_once = '3 | test("c", () => {\n          ^\nerror: boom\n      at <anonymous> (/t.test.ts:3:5)\n(pass) c [0.10ms]'
+    check("bun_errors: the lines of bun's errors it takes out, and the prints it keeps",
+          [[part for _, part in bun_console(text, one_c)] for text in (window, excerpt, at_once)],
+          [["error: setup said so", "setup note", "after note"], ["note"],
+           ['3 | test("c", () => {', "          ^", "error: boom", "      at <anonymous> (/t.test.ts:3:5)"]])
+    # Real bun 1.4.5 runs, bun-1.4.5/<case>/u.log.txt (the tree's .gitignore takes `*.log`) and u.junit.xml, written as
+    # ts.sh's bunrun runs bun (env -i, a fresh HOME, stdin /dev/null, stdout and stderr in one log); source.txt is the test
+    # file of each one-file case. skip-30 is 30 files `f01.test.ts` ... `f30.test.ts`, each with one passing test, f01
+    # also with a test.skip; todo-30 is the same with a test.todo in f01 too. Each reads as bun wrote it:
+    # - todo-30: bun's `1 tests skipped:` and ` 1 skip` count no todo case (a todo has its own `1 tests todo:` and ` 1 todo`),
+    #   while the report marks a todo `<skipped message="TODO"/>`;
+    # - skip-bracket-name: bun writes no time on a skip result, so `(skip) never called, skipping optional path [15ms]` is
+    #   that case's whole name;
+    # - diagnostic: `mapping status skipped: means field not read` is the same bytes as `mapping status ` written with no
+    #   newline and a skip line after it: a mark; zero-skipped (`checked 3 files (0 skipped)`) and unskipped-word (`checked
+    #   unskipped entries`) say no skip; skips-word (`the cache skips stale entries`) says skip in no form a reader reads
+    #   (skip-lines names it below);
+    # - postgres-skip: sql-session-postgres-transaction.test.ts's shape, a note the file prints when it loads
+    #   (`transaction_timeout cases skipped: ...`) beside cases bun reports `(skip)` (it.skipIf): no reader can tie the
+    #   note to those cases, so it is a mark;
+    # - midline-unknown: a test wrote `checking filesystem... ` with no newline to stdout, then `UNKNOWN: ...` to stderr,
+    #   and the log holds one line: the skip form is read where it starts; midline-healthy is the same with `done: 3
+    #   files read` (the control);
+    # - longest-name: cases `validates` and `validates\nskipped: a valid enum label` in one describe: the second's result
+    #   line is read as its own name over two lines, not as the first's name and a console line;
+    # - retry-attempt-2, retry-error-skipping, retry-expected-skipping: a test with `{ retry: 2 }` that passed on attempt
+    #   2; before its result `(pass) <name> (attempt 2) [t]`, the failed attempt's error (its excerpt, message, values
+    #   and stack) is taken out, but each of its lines that says skip (`Skipping`, a test name with `skipping`, a frame
+    #   path under this fixture's `...-skipping` directory) stays, a mark; retry-then-skip printed `UNKNOWN: ...` on the
+    #   attempt that passed, after the failed attempt's error: a mark;
+    # - fail-excerpt, fail-skip-file (a stack line names test/steering-skip-render.test.ts), fail-skipped-diff (a toEqual
+    #   diff shows `"status": "skipped"`), fail-shapes (an excerpt with no caret line, a multi-line message, a custom
+    #   error name, a hook's error): each failed test's error is taken out but its lines that say skip, marks beside the
+    #   FAIL; fail-after-note printed a skip note when its file loaded, before its first test failed: the note is a mark;
+    # - retry-print-between-errors: attempt 2 printed `UNKNOWN: no device`, then `console.error(new Error(...))` (bun prints
+    #   it as an error, with its excerpt and stack), and passed: each error is taken out alone, the print between stays a
+    #   mark; retry-warning-between-errors: attempt 2 warned `skipped: no index yet` and threw, attempt 3 passed: a mark;
+    # - abort-retry: a note printed when the file loads, then an AbortError of `c.abort()` (no excerpt: its heading,
+    #   `DOMException { ... }`, one stack line) on attempt 1, a pass on attempt 2: the note is a mark; abort-fail: the note,
+    #   a `Skipping cleanup: ...` print and that AbortError, and the test fails: the two skip lines are marks, the error is
+    #   not; abort-no-stack: the same with `new DOMException("the upload was skipped", "AbortError")`, which bun prints with
+    #   no stack line: nothing bounds it, so nothing is taken out, and its message is a mark too;
+    # - midline-letter and midline-bracket: `probe` written with no newline, then `UNKNOWN: no device` or `[skip] no
+    #   device` on stderr: one line, a mark; zero-attempt: `attempt 0 Skipping fixture: no device`, a 0 that is no count: a
+    #   mark;
+    # - retry-at-prose: the attempt that passed printed `    at device check: skipped: no device` right after the failed
+    #   attempt's stack: no frame of bun's (`at <name> (<path>:<line>:<col>)`, `at <path>:<line>`), so a mark;
+    # - retry-joined-excerpt: attempt 1 wrote `calling helper: ` with no newline, then helper.ts (helper.txt) threw: bun's
+    #   first excerpt line joins that write (`calling helper: 1 | export function helper(skipped = false) {`); the excerpt
+    #   is taken out from where it starts in the line and the write before it stays, but bun's lines that say skip (the
+    #   helper's `skipped = false`, `the backup was skipped`) stay, marks; retry-joined-one-line: the
+    #   same with an excerpt of one line, which the caret line follows; retry-joined-skip-prefix: the write says `skipped:
+    #   no cache, calling helper: `, a mark;
+    # - zero-colon: `attempt 0 skipped: no device`, a skip line whose 0 is no count: a mark; midline-upper-joined
+    #   (`CPU` then `UNKNOWN: no device`, `CPUUNKNOWN: no device`) and midline-lower-joined (`probe` then `skipped: no
+    #   device`): a skip form before a colon after any text, a mark; mixed-case: `sKiPpEd: no device`, a mark;
+    # - retry-joined-digit: the write `calling helper for case 7` joined bun's excerpt line 1 (`... case 71 | export
+    #   function helper(skipped = false) {`): the excerpt starts at the digits that make its number, and the write keeps its
+    #   `7`; retry-joined-digit-one-line: the same with an excerpt of one line, whose number is the line of bun's first
+    #   frame, and the write `skipped: no cache for case 7`, a mark;
+    # - frames-paren-path: the test file is in a directory `work (copy)`: bun's frames `at query (.../work
+    #   (copy)/case.test.ts:5:12)` end the error, and its message `query skipped: no rows` is taken out;
+    # - retry-at-time, retry-at-meeting, retry-at-offset: the attempt that passed printed, right after the failed attempt's
+    #   stack, `    at device check: skipped: no device until 08:30:00`, `    at the meeting, skipped: no room at
+    #   10:30:00` or `  at offset 0x10 (skipped: no map) 0x10:20:30`: prose that ends in colon-numbers, no frame, so a mark;
+    # - retry-joined-two-runs: the write `calling helper for case 7` joined bun's excerpt line 1, whose source holds `1 |`
+    #   too (`... case 71 | export function helper(skipped = false) { /* example 1 | value */`); retry-joined-case-skip: the
+    #   write `case 1 | skipped: device absent; case 7` joined bun's line 1. No reader can tell which `1 |` is bun's: the
+    #   text between the two holds a skip form, so it is kept, and each reads as a mark;
+    # - midline-unknown-mixed: `CPU` then `uNkNoWn: no device`, a skip form before a colon in any case: a mark;
+    # - retry-joined-node-frame: the write `note case 7` joined a one-line excerpt whose first frame is `node:assert`'s;
+    #   its number is that of the first frame with a path of the test's own (`helper.ts:1:69`); bun's `skipped value`
+    #   lines stay, marks;
+    # - retry-at-root-clock, retry-at-paren-limit, retry-at-paren-prose: the attempt that passed printed, right after the
+    #   failed attempt's stack, `    at /dev/gpu0: skipped: no device until 08:30`, `    at least 3 retries skipped: no
+    #   device (limit:5)`, `    at device check (skipped: no device until 08:30:00)` and `    at stage 2 (skipped: retry at
+    #   10:30)`: prints that look like frames and hold a skip form, so marks; retry-at-paren-path-prose: `    at device check
+    #   (skipped, no /dev/gpu0 until 08:30)`, a place in parentheses with a `/`, a blank and a skip form: a mark;
+    # - retry-joined-col1-skip: the write `1 | skipped: device absent; case 7` joined bun's line 1, so the line starts with
+    #   `1 |` in column one (`1 | skipped: device absent; case 71 | export function throwFromHelper() {`): which `1 |` is
+    #   bun's no reader can tell, and the text between holds a skip form, so it is kept as a mark; retry-joined-col1: the
+    #   same write with no skip form (`1 | device present; case 7`), so the whole line is bun's excerpt: no mark;
+    # - retry-source-url, retry-vm-script: the test callback was compiled from a string, with `//# sourceURL=bin` or by
+    #   node:vm with the filename `my-script`, and threw `Skipping is a display label` once: bun's only frame is `at
+    #   anonymous (bin:3:117)` or `at work (my-script:1:136)`, a place with no blank and no skip form ending in
+    #   `:<line>:<col>`, so a frame: the error is taken out but its lines that say `Skipping` stay, marks;
+    # - the rule that no line holding a skip form is taken out with bun's error (bun_errors): retry-abort-then-time (a
+    #   stackless AbortError on attempt 1, then attempt 2 printed `skipped: device absent` and `    at expected time
+    #   (UTC+08:30:00)`, a print shaped as a frame), retry-joined-col1-other (the write `2 | skipped: no cache for case 7`
+    #   joined bun's one-line excerpt of line 1) and retry-print-before-excerpt (`7 | skipped: device absent` printed on
+    #   its own line right before bun's excerpt) each keep the skip line as a mark. The rows of fixtures whose bun error,
+    #   excerpt or frame says skip (retry-attempt-2, retry-error-skipping, retry-expected-skipping, retry-joined-excerpt,
+    #   ...) read those lines as marks too: no reader can tell for sure which lines of the span bun wrote.
+    real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bun-1.4.5")
+    for case, code, want, marks in (("todo-30", "0", "**PASS**", None), ("skip-30", "0", "**PASS**", None),
+                                    ("skip-bracket-name", "0", "**PASS**", None),
+                                    ("diagnostic", "0", "**UNKNOWN**", ["bun.log: 'mapping status skipped: means field not read'"]),
+                                    ("zero-skipped", "0", "**PASS**", None), ("unskipped-word", "0", "**PASS**", None),
+                                    ("postgres-skip", "0", "**UNKNOWN**",
+                                     ["bun.log: 'transaction_timeout cases skipped: the server has no transaction_timeout'"]),
+                                    ("midline-unknown", "0", "**UNKNOWN**",
+                                     ["bun.log: 'checking filesystem... UNKNOWN: no sparse file here'"]),
+                                    ("midline-healthy", "0", "**PASS**", None), ("longest-name", "0", "**PASS**", None),
+                                    ('retry-attempt-2', '0', '**UNKNOWN**', ['bun.log: \'3 | test("lists pages, skipping discarded ones", () => { n++; expect(n).toBe(2); }, { retry: 2 });\'']), ('retry-error-skipping', '0', '**UNKNOWN**', ['bun.log: \'5 | \\tif (n === 1) throw new Error("Skipping is a display label");\'', "bun.log: 'error: Skipping is a display label'", "bun.log: '      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/retry-error-skipping/case.test.ts:5:60)'"]),
+                                    ('retry-expected-skipping', '0', '**UNKNOWN**', ['bun.log: \'5 | \\texpect(n === 1 ? "other" : "Skipping x").toBe("Skipping x");\'', 'bun.log: \'Expected: "Skipping x"\'', "bun.log: '      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/retry-expected-skipping/case.test.ts:5:43)'"]),
+                                    ("retry-then-skip", "0", "**UNKNOWN**", ["bun.log: 'UNKNOWN: no server here'"]),
+                                    ('fail-excerpt', '1', '**FAIL**', ['bun.log: \'2 | test("fails, skipping nothing", () => {\'']), ("fail-skip-file", "1", "**FAIL**", None),
+                                    ('fail-skipped-diff', '1', '**FAIL**', ['bun.log: \'3 | \\texpect({status: "done", skip: false}).toEqual({status: "skipped", skip: true});\'', 'bun.log: \'-   "status": "skipped",\'', "bun.log: '      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-skipped-diff/case.test.ts:3:40)'"]), ('fail-shapes', '1', '**FAIL**', ["bun.log: 'RangeError: from eval, skipping'", 'bun.log: \'2 | test("new Function", () => { new Function("throw new RangeError(\\\'from eval, skipping\\\')")(); });\'', 'bun.log: \'3 | test("multi-line message", () => { throw new Error("line one\\\\nline two skipped: x"); });\'', "bun.log: 'line two skipped: x'", 'bun.log: \'2 | test("new Function", () => { new Function("throw new RangeError(\\\'from eval, skipping\\\')")(); });\'', 'bun.log: \'3 | test("multi-line message", () => { throw new Error("line one\\\\nline two skipped: x"); });\'', 'bun.log: \'4 | test("custom error", () => { class MyThing extends Error { name = "MyThing"; }; throw new MyThing("Skipping"); });\'', "bun.log: 'MyThing: Skipping'", 'bun.log: \'2 | test("new Function", () => { new Function("throw new RangeError(\\\'from eval, skipping\\\')")(); });\'', 'bun.log: \'3 | test("multi-line message", () => { throw new Error("line one\\\\nline two skipped: x"); });\'', 'bun.log: \'4 | test("custom error", () => { class MyThing extends Error { name = "MyThing"; }; throw new MyThing("Skipping"); });\'', 'bun.log: \'6 | describe("hooked", () => { beforeAll(() => { throw new Error("hook skipped: z"); }); test("inner", () => { expect(1).toBe(1); }); });\'', "bun.log: 'error: hook skipped: z'"]),
+                                    ('fail-after-note', '1', '**FAIL**', ["bun.log: 'sql-x: skipped: OMP_TEST_SQL_URL is not set'", 'bun.log: \'2 | console.warn("sql-x: skipped: OMP_TEST_SQL_URL is not set");\'']),
+                                    ('retry-print-between-errors', '0', '**UNKNOWN**', ["bun.log: 'UNKNOWN: no device'", 'bun.log: \'6 | \\tconsole.log("UNKNOWN: no device");\'']),
+                                    ('retry-warning-between-errors', '0', '**UNKNOWN**', ["bun.log: 'skipped: no index yet'", 'bun.log: \'7 | \\t\\tconsole.warn("skipped: no index yet");\'']),
+                                    ("abort-retry", "0", "**UNKNOWN**", ["bun.log: 'sql-x: skipped: OMP_TEST_SQL_URL is not set'"]),
+                                    ("abort-fail", "1", "**FAIL**", ["bun.log: 'sql-x: skipped: OMP_TEST_SQL_URL is not set'",
+                                                                     "bun.log: 'Skipping cleanup: no server'"]),
+                                    ("abort-no-stack", "1", "**FAIL**", ["bun.log: 'sql-x: skipped: OMP_TEST_SQL_URL is not set'",
+                                                                         "bun.log: 'Skipping cleanup: no server'",
+                                                                         "bun.log: 'AbortError: the upload was skipped'",
+                                                                         "bun.log: '  message: \"the upload was skipped\",'"]),
+                                    ("midline-letter", "0", "**UNKNOWN**", ["bun.log: 'probeUNKNOWN: no device'"]),
+                                    ("midline-bracket", "0", "**UNKNOWN**", ["bun.log: 'probe[skip] no device'"]),
+                                    ("zero-attempt", "0", "**UNKNOWN**", ["bun.log: 'attempt 0 Skipping fixture: no device'"]),
+                                    ("retry-at-prose", "0", "**UNKNOWN**", ["bun.log: '    at device check: skipped: no device'"]),
+                                    ('retry-joined-excerpt', '0', '**UNKNOWN**', ["bun.log: '1 | export function helper(skipped = false) {'", 'bun.log: \'2 | \\tthrow new Error("the backup was skipped");\'', "bun.log: 'error: the backup was skipped'"]), ('retry-joined-one-line', '0', '**UNKNOWN**', ['bun.log: \'1 | export function helper(skipped = false) { throw new Error("the backup was skipped"); }\'', "bun.log: 'error: the backup was skipped'"]),
+                                    ('retry-joined-skip-prefix', '0', '**UNKNOWN**', ["bun.log: 'skipped: no cache, calling helper: '", "bun.log: '1 | export function helper(skipped = false) {'", 'bun.log: \'2 | \\tthrow new Error("the backup was skipped");\'', "bun.log: 'error: the backup was skipped'"]),
+                                    ("zero-colon", "0", "**UNKNOWN**", ["bun.log: 'attempt 0 skipped: no device'"]),
+                                    ("midline-upper-joined", "0", "**UNKNOWN**", ["bun.log: 'CPUUNKNOWN: no device'"]),
+                                    ("midline-lower-joined", "0", "**UNKNOWN**", ["bun.log: 'probeskipped: no device'"]),
+                                    ("mixed-case", "0", "**UNKNOWN**", ["bun.log: 'sKiPpEd: no device'"]),
+                                    ('retry-joined-digit', '0', '**UNKNOWN**', ["bun.log: '1 | export function helper(skipped = false) {'", 'bun.log: \'2 | \\tthrow new Error("the backup was skipped");\'', "bun.log: 'error: the backup was skipped'"]),
+                                    ('retry-joined-digit-one-line', '0', '**UNKNOWN**', ["bun.log: 'skipped: no cache for case 7'", 'bun.log: \'1 | export function helper(skipped = false) { throw new Error("the backup was skipped"); }\'', "bun.log: 'error: the backup was skipped'"]),
+                                    ('frames-paren-path', '0', '**UNKNOWN**', ['bun.log: \'5 | \\tthrow new Error("query skipped: no rows");\'', "bun.log: 'error: query skipped: no rows'"]),
+                                    ("retry-at-time", "0", "**UNKNOWN**",
+                                     ["bun.log: '    at device check: skipped: no device until 08:30:00'"]),
+                                    ("retry-at-meeting", "0", "**UNKNOWN**",
+                                     ["bun.log: '    at the meeting, skipped: no room at 10:30:00'"]),
+                                    ("retry-at-offset", "0", "**UNKNOWN**",
+                                     ["bun.log: '  at offset 0x10 (skipped: no map) 0x10:20:30'"]),
+                                    ('retry-joined-two-runs', '0', '**UNKNOWN**', ["bun.log: 'calling helper for case 71 | export function helper(skipped = false) { /* example '", 'bun.log: \'2 | \\tthrow new Error("the backup was skipped");\'', "bun.log: 'error: the backup was skipped'"]),
+                                    ("retry-joined-case-skip", "0", "**UNKNOWN**",
+                                     ["bun.log: 'case 1 | skipped: device absent; case 7'"]),
+                                    ("retry-at-root-clock", "0", "**UNKNOWN**",
+                                     ["bun.log: '    at /dev/gpu0: skipped: no device until 08:30'"]),
+                                    ("retry-at-paren-limit", "0", "**UNKNOWN**",
+                                     ["bun.log: '    at least 3 retries skipped: no device (limit:5)'"]),
+                                    ("retry-at-paren-prose", "0", "**UNKNOWN**",
+                                     ["bun.log: '    at device check (skipped: no device until 08:30:00)'",
+                                      "bun.log: '    at stage 2 (skipped: retry at 10:30)'"]),
+                                    ("midline-unknown-mixed", "0", "**UNKNOWN**", ["bun.log: 'CPUuNkNoWn: no device'"]),
+                                    ('retry-joined-node-frame', '0', '**UNKNOWN**', ['bun.log: \'1 | import assert from "node:assert"; export function helper() { assert.strictEqual(1, 2, "skipped value"); }\'', "bun.log: 'AssertionError: skipped value'"]),
+                                    ("retry-at-paren-path-prose", "0", "**UNKNOWN**",
+                                     ["bun.log: '    at device check (skipped, no /dev/gpu0 until 08:30)'"]),
+                                    ("retry-joined-col1-skip", "0", "**UNKNOWN**",
+                                     ["bun.log: '1 | skipped: device absent; case 7'"]),
+                                    ("retry-joined-col1", "0", "**PASS**", None),
+                                    ('retry-source-url', '0', '**UNKNOWN**', ['bun.log: \'3 | globalThis.__n = (globalThis.__n ?? 0) + 1; if (globalThis.__n === 1) throw new Error("Skipping is a display label");\'', "bun.log: 'error: Skipping is a display label'"]), ('retry-vm-script', '0', '**UNKNOWN**', ['bun.log: \'1 | (function work() { globalThis.__m = (globalThis.__m ?? 0) + 1; if (globalThis.__m === 1) throw new Error("Skipping is a display label"); })\'', "bun.log: 'error: Skipping is a display label'"]),
+                                    ("retry-abort-then-time", "0", "**UNKNOWN**", ["bun.log: 'skipped: device absent'"]),
+                                    ("retry-joined-col1-other", "0", "**UNKNOWN**",
+                                     ["bun.log: '2 | skipped: no cache for case 71 | export function throwFromHelper() { throw "
+                                      "new Error(\"the helper failed\"); }'"]),
+                                    ("retry-print-before-excerpt", "0", "**UNKNOWN**", ["bun.log: '7 | skipped: device absent'"])):
+        shutil.copyfile(os.path.join(real, case, "u.junit.xml"), bj)
+        shutil.copyfile(os.path.join(real, case, "u.log.txt"), bl)
+        r, out = bun_read(code)
+        check(f"bun 1.4.5: {case}", (f"{ts_row} {want}" in out, marks_of(r)), (True, marks))
+    # A line number of more digits than Python reads as an int (4,301) is read as no number, not raised on: the joined
+    # write of retry-joined-col1-other with its `2` made 4,301 digits.
+    shutil.copyfile(os.path.join(real, "retry-joined-col1-other", "u.junit.xml"), bj)
+    open(bl, "w").write(open(os.path.join(real, "retry-joined-col1-other", "u.log.txt")).read().replace(
+        "\n2 | skipped:", "\n" + "2" * 4301 + " | skipped:"))
+    r, out = bun_read("0")
+    check("bun 1.4.5: retry-joined-col1-other with a line number of 4,301 digits",
+          (isinstance(r, dict), f"{ts_row} **UNKNOWN**" in out), (True, True))
+    # skip-lines reads each bun log's console output too (9ae88b95 read a bun log as a libtest log, which holds no record):
+    # a line SKIP_WORD selects that no reader reads fails it; bun's own lines (a file whose path says skip, the skipped
+    # list and count) are bound to the report; a bun log whose report is missing is not read.
+    rt3 = os.path.join(d, "rt3")
+    os.makedirs(os.path.join(rt3, "sc-res-ts-small", "logs"))
+    os.makedirs(os.path.join(rt3, "sc-res-w", "logs"))
+    open(os.path.join(rt3, "sc-res-w", "logs", "w.junit.xml"), "w").write(
+        '<testsuites><testsuite name="p"><testcase classname="p" name="t" time="1"/></testsuite></testsuites>')
+    t_log, t_rep = (os.path.join(rt3, "sc-res-ts-small", "logs", "ts-small-u" + x) for x in (".log", ".junit.xml"))
+    sk_rep = ('<testsuites name="bun test"><testsuite name="test/skip-paths.test.ts" file="test/skip-paths.test.ts">'
+              f'{skc}</testsuite></testsuites>')
+    own = "(pass) a [0.10ms]\n(skip) c is skipped\n\n1 tests skipped:\n(skip) c is skipped\n\n" + sk_tail
+    exf_bun = write("exc-bun.txt", "")
+    for label, report, console, want in (("bun's own lines alone (the control)", sk_rep, "", "PASS"),
+                                         ("a console line in a skip form no reader reads", sk_rep, "the clone skips it\n", "FAIL"),
+                                         ("a Bun test's own form", sk_rep, "[skip] anthropic caching e2e: no gateway\n", "PASS"),
+                                         ("its report missing", None, "", "UNKNOWN")):
+        open(t_log, "w").write(f"bun test v1.4.5 (a7733435c)\n\ntest/skip-paths.test.ts:\n{console}{own}")
+        if report:
+            open(t_rep, "w").write(report)
+        elif os.path.exists(t_rep):
+            os.remove(t_rep)
+        r = cmd_skip_lines(rt3, exf_bun)
+        check(f"skip-lines: a bun log, {label}", (r["status"], want != "FAIL" or "'the clone skips it'" in " ".join(r["failures"]),
+                                                  want != "UNKNOWN" or "ts-small-u.log" in r["note"]), (want, True, True))
+    # skip-lines names the real skips-word line, which SKIP_WORD selects and no reader reads, until an entry of
+    # skip-forms-not-markers.txt names it as no skip.
+    shutil.copyfile(os.path.join(real, "skips-word", "u.log.txt"), t_log)
+    shutil.copyfile(os.path.join(real, "skips-word", "u.junit.xml"), t_rep)
+    exf_diag = write("exc-diag.txt", "packages/x/test/x.test.ts\tthe cache skips x\ta cache's policy, no skip\n")
+    check("skip-lines: bun 1.4.5's skips-word log, named by no entry and by an entry",
+          [(r["status"], r["failures"][:1]) for r in (cmd_skip_lines(rt3, exf) for exf in (exf_bun, exf_diag))],
+          [("FAIL", ["a skip line the summary does not read: 'the cache skips stale entries', printed 1 time(s), "
+                     "first by sc-res-ts-small/logs/ts-small-u.log console output"]), ("PASS", [])])
+    # skip-lines reads no failed attempt's error: bun's stack line naming a file whose name says skip, a diff of values
+    # that say skipped, an exception's message (each SKIP_WORD selects, and no reader reads).
+    errs = []
+    for case in ("fail-skip-file", "fail-skipped-diff", "fail-shapes"):
+        shutil.copyfile(os.path.join(real, case, "u.log.txt"), t_log)
+        shutil.copyfile(os.path.join(real, case, "u.junit.xml"), t_rep)
+        r = cmd_skip_lines(rt3, exf_bun)
+        errs.append((case, r["status"], r["failures"]))
+    check("skip-lines: bun 1.4.5's failed tests' errors", errs,
+          [(case, "PASS", []) for case in ("fail-skip-file", "fail-skipped-diff", "fail-shapes")])
+    # skip-lines reads a bun log's console output by bun_skip_line's rule: a line it reads as no skip (a count of 0
+    # skipped, a form inside a word) is no unread skip line either, and a line it reads as a mark is read: skip-lines PASS
+    # beside parse_bun UNKNOWN means both say the summary reads the line.
+    both = []
+    for case in ("zero-skipped", "unskipped-word", "retry-joined-excerpt", "midline-letter", "retry-at-prose", "zero-colon",
+                 "midline-upper-joined", "midline-lower-joined", "mixed-case", "midline-unknown-mixed", "retry-at-time",
+                 "retry-joined-two-runs", "retry-joined-case-skip", "retry-at-root-clock", "retry-at-paren-limit",
+                 "retry-at-paren-path-prose", "retry-joined-col1-skip", "retry-joined-col1", "retry-source-url"):
+        shutil.copyfile(os.path.join(real, case, "u.log.txt"), t_log)
+        shutil.copyfile(os.path.join(real, case, "u.junit.xml"), t_rep)
+        shutil.copyfile(os.path.join(real, case, "u.junit.xml"), bj)
+        shutil.copyfile(os.path.join(real, case, "u.log.txt"), bl)
+        both.append((case, cmd_skip_lines(rt3, exf_bun)["status"], bun_read("0")[0]["status"]))
+    check("skip-lines and parse_bun read bun 1.4.5's lines alike", both,
+          [("zero-skipped", "PASS", "PASS"), ("unskipped-word", "PASS", "PASS"), ("retry-joined-excerpt", "PASS", "UNKNOWN"),
+           ("midline-letter", "PASS", "UNKNOWN"), ("retry-at-prose", "PASS", "UNKNOWN"), ("zero-colon", "PASS", "UNKNOWN"),
+           ("midline-upper-joined", "PASS", "UNKNOWN"), ("midline-lower-joined", "PASS", "UNKNOWN"),
+           ("mixed-case", "PASS", "UNKNOWN"), ("midline-unknown-mixed", "PASS", "UNKNOWN"), ("retry-at-time", "PASS", "UNKNOWN"),
+           ("retry-joined-two-runs", "PASS", "UNKNOWN"), ("retry-joined-case-skip", "PASS", "UNKNOWN"),
+           ("retry-at-root-clock", "PASS", "UNKNOWN"), ("retry-at-paren-limit", "PASS", "UNKNOWN"),
+           ("retry-at-paren-path-prose", "PASS", "UNKNOWN"), ("retry-joined-col1-skip", "PASS", "UNKNOWN"),
+           ("retry-joined-col1", "PASS", "PASS"), ("retry-source-url", "PASS", "UNKNOWN")])
+    # The same on zero-skipped's real log with its console line replaced: a count of 0 skipped and a form inside a word
+    # with no colon after it read as no skip by both; a skip form before a colon after any text, in any case, read by both.
+    zero_log = open(os.path.join(real, "zero-skipped", "u.log.txt")).read()
+    lines = {"attempt 0 skipped: no device": "UNKNOWN", "shard 0 skipped: OMP_TEST_GPU is not set": "UNKNOWN",
+             "shard 0 skipped : x": "UNKNOWN", "sKiPpEd: no device": "UNKNOWN", "Skipped: no device": "UNKNOWN",
+             "unskipped: 3": "UNKNOWN", "checked 3 files (0 skipped)": "PASS", "Anthropic success rate: 4/4 (0 skipped)": "PASS",
+             "0 skipped": "PASS", "checked unskipped entries": "PASS", "flag NOSKIP is set": "PASS"}
+    got_lines = {}
+    for line in lines:
+        open(t_log, "w").write(zero_log.replace("checked 3 files (0 skipped)", line))
+        shutil.copyfile(os.path.join(real, "zero-skipped", "u.junit.xml"), t_rep)
+        shutil.copyfile(t_log, bl)
+        shutil.copyfile(t_rep, bj)
+        got_lines[line] = (cmd_skip_lines(rt3, exf_bun)["status"], bun_read("0")[0]["status"])
+    check("skip-lines and parse_bun on a passing test's line: counts of 0 skipped, forms in a word, forms before a colon",
+          got_lines, {line: ("PASS", want) for line, want in lines.items()})
+    # A whole-unit retry of a bun unit is read with its log (ts.sh: `<unit>.retryN.xml` and `.retryN.log`), as its first
+    # attempt is: a console line in a skip form there means a test of the retry skipped itself, and no reader can say it
+    # was the retried one: the retried test's pass stays a pass, and the mark is an open self-skip, so the unit reads
+    # UNKNOWN, as a mark of the first attempt's log does. A retry whose log is missing is no pass.
+    open(known_file, "w").write(f"ts-small\trunner\t{ts_key[1]}\td::a\tflaky: a race\n")
+    bjr, blr = os.path.join(d, "bun.retry1.xml"), os.path.join(d, "bun.retry1.log")
+    for label, extra, outcome, want in (("its log clean (the control)", "", "pass", "**KNOWN**"),
+                                        ("its log with a raw skip line", "skipped: nothing here\n", "pass", "**UNKNOWN**"),
+                                        ("its log missing", None, "fail", "**FAIL**")):
+        bun_files(bj, bl, a_failed=True)
+        json.dump(parse_bun(bj, bl, "1", 1, *ts_key[:2]), open(paths[ts_key], "w"))
+        bun_files(bjr, blr, extra or "")
+        if extra is None:
+            os.remove(blr)
+        got_ = record_retry(paths[ts_key], "d::a", bjr, "the unit again: bun test")
+        rc, out = summary()
+        check(f"bun: a retry of a listed flaky test, {label}",
+              (got_, f"{ts_row} {want}" in out, not extra or "SKIPPED ITSELF (a line of bun's log, which no reader can tie to one "
+                                                              "test) bun.retry1.log: 'skipped: nothing here'" in out),
+              (outcome, True, True))
+    open(paths[ts_key], "w").write(ts_kept)
+    open(known_file, "w").write(kept_known)
     # nextest's own retries, in its JUnit report as nexte.st documents it (docs/machine-readable/junit,
     # the fixture-project example): a test that failed and then passed has <flakyFailure> children
     # and reads FLAKY, a failure with its retries for the `flaky: ` rule; a test that failed every

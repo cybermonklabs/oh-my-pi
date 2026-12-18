@@ -1,0 +1,17 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | import {test, expect} from "bun:test";
+2 | let n = 0;
+3 | test("reads the device", () => {
+4 | 	n++;
+5 | 	if (n === 1) throw new Error("first attempt");
+                                                 ^
+error: first attempt
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfx7.cmf4vp/retry-at-root-clock/case.test.ts:5:46)
+    at /dev/gpu0: skipped: no device until 08:30
+(pass) reads the device (attempt 2) [0.04ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [31.00ms]

@@ -1,0 +1,3 @@
+import {test, expect, describe, it} from "bun:test";
+test("warns about a sparse file", () => { process.stdout.write("checking filesystem... "); console.error("UNKNOWN: no sparse file here"); return; });
+test("passes plain", () => { expect(1).toBe(1); });

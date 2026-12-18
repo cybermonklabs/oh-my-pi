@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="32" assertions="30" failures="0" skipped="2" time="0.018299151">
+  <testsuite name="f01.test.ts" file="f01.test.ts" tests="3" assertions="1" failures="0" skipped="2" time="0.001389634" hostname="sami-devbox">
+    <testcase name="passes 01" classname="" time="0.000069" file="f01.test.ts" line="2" assertions="1" />
+    <testcase name="plain skip" classname="" time="0" file="f01.test.ts" line="3" assertions="0">
+      <skipped />
+    </testcase>
+    <testcase name="todo later" classname="" time="0" file="f01.test.ts" line="4" assertions="0">
+      <skipped message="TODO" />
+    </testcase>
+  </testsuite>
+  <testsuite name="f02.test.ts" file="f02.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000395335" hostname="sami-devbox">
+    <testcase name="passes 02" classname="" time="0.00002" file="f02.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f03.test.ts" file="f03.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000157076" hostname="sami-devbox">
+    <testcase name="passes 03" classname="" time="0.000012" file="f03.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f04.test.ts" file="f04.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000103244" hostname="sami-devbox">
+    <testcase name="passes 04" classname="" time="0.000008" file="f04.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f05.test.ts" file="f05.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000099379" hostname="sami-devbox">
+    <testcase name="passes 05" classname="" time="0.000015" file="f05.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f06.test.ts" file="f06.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000116678" hostname="sami-devbox">
+    <testcase name="passes 06" classname="" time="0.000014" file="f06.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f07.test.ts" file="f07.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000098746" hostname="sami-devbox">
+    <testcase name="passes 07" classname="" time="0.000008" file="f07.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f08.test.ts" file="f08.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000134704" hostname="sami-devbox">
+    <testcase name="passes 08" classname="" time="0.000009" file="f08.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f09.test.ts" file="f09.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000182201" hostname="sami-devbox">
+    <testcase name="passes 09" classname="" time="0.000023" file="f09.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f10.test.ts" file="f10.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000133682" hostname="sami-devbox">
+    <testcase name="passes 10" classname="" time="0.000011" file="f10.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f11.test.ts" file="f11.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000113054" hostname="sami-devbox">
+    <testcase name="passes 11" classname="" time="0.00001" file="f11.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f12.test.ts" file="f12.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000110385" hostname="sami-devbox">
+    <testcase name="passes 12" classname="" time="0.000009" file="f12.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f13.test.ts" file="f13.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000120886" hostname="sami-devbox">
+    <testcase name="passes 13" classname="" time="0.000009" file="f13.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f14.test.ts" file="f14.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000103712" hostname="sami-devbox">
+    <testcase name="passes 14" classname="" time="0.000008" file="f14.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f15.test.ts" file="f15.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000090973" hostname="sami-devbox">
+    <testcase name="passes 15" classname="" time="0.000007" file="f15.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f16.test.ts" file="f16.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000136275" hostname="sami-devbox">
+    <testcase name="passes 16" classname="" time="0.000017" file="f16.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f17.test.ts" file="f17.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000112092" hostname="sami-devbox">
+    <testcase name="passes 17" classname="" time="0.000009" file="f17.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f18.test.ts" file="f18.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000115937" hostname="sami-devbox">
+    <testcase name="passes 18" classname="" time="0.000014" file="f18.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f19.test.ts" file="f19.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000115289" hostname="sami-devbox">
+    <testcase name="passes 19" classname="" time="0.000009" file="f19.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f20.test.ts" file="f20.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000102843" hostname="sami-devbox">
+    <testcase name="passes 20" classname="" time="0.000008" file="f20.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f21.test.ts" file="f21.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000101961" hostname="sami-devbox">
+    <testcase name="passes 21" classname="" time="0.000008" file="f21.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f22.test.ts" file="f22.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000104183" hostname="sami-devbox">
+    <testcase name="passes 22" classname="" time="0.000009" file="f22.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f23.test.ts" file="f23.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000098738" hostname="sami-devbox">
+    <testcase name="passes 23" classname="" time="0.000008" file="f23.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f24.test.ts" file="f24.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000191833" hostname="sami-devbox">
+    <testcase name="passes 24" classname="" time="0.000097" file="f24.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f25.test.ts" file="f25.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000114702" hostname="sami-devbox">
+    <testcase name="passes 25" classname="" time="0.000009" file="f25.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f26.test.ts" file="f26.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000105795" hostname="sami-devbox">
+    <testcase name="passes 26" classname="" time="0.00001" file="f26.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f27.test.ts" file="f27.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000088411" hostname="sami-devbox">
+    <testcase name="passes 27" classname="" time="0.000007" file="f27.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f28.test.ts" file="f28.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000093023" hostname="sami-devbox">
+    <testcase name="passes 28" classname="" time="0.000009" file="f28.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f29.test.ts" file="f29.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000084188" hostname="sami-devbox">
+    <testcase name="passes 29" classname="" time="0.000009" file="f29.test.ts" line="2" assertions="1" />
+  </testsuite>
+  <testsuite name="f30.test.ts" file="f30.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.000066268" hostname="sami-devbox">
+    <testcase name="passes 30" classname="" time="0.000004" file="f30.test.ts" line="2" assertions="1" />
+  </testsuite>
+</testsuites>
