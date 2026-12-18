@@ -1859,6 +1859,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					 * it through main.ts' own `deferredPrewalk`.
 					 */
 					extension?: boolean;
+					/**
+					 * The armed target's thinking level and the selector the session asks for again before each prompt
+					 * (`fallbackOf.selector`), as `<level>, asks again for <selector>`: `typed` for `/prewalk`, `launch` for
+					 * the launch and the deferred launch, where it differs (else `typed` on every path, which must agree).
+					 */
+					detail?: { typed: string; launch?: string };
 				}
 				/** The two runtime failures a failover row runs, as a provider's error reads. */
 				const runtimeFailures = [
@@ -1993,12 +1999,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 									reloadPlugins: async () => {},
 								});
 							}
-							const target = session.getPrewalkState()?.target;
+							const state = session.getPrewalkState();
+							const target = state?.target;
 							const outcome = `${target ? `${target.provider}/${target.id}` : "none"}, ${kindOf(messages)}`;
+							const detail = `${state?.thinkingLevel ?? "no level"}, asks again for ${state?.fallbackOf?.selector ?? "nothing"}`;
 							const returned = prewalkCase.returnsTo
 								? await handOffThenCredentials(session, authStorage, prewalkCase.returnsTo.provider)
 								: undefined;
-							return { outcome, returned, deferredByMain: options.deferredPrewalk !== undefined };
+							return { outcome, detail, returned, deferredByMain: options.deferredPrewalk !== undefined };
 						} finally {
 							await session.dispose();
 							vi.restoreAllMocks();
@@ -2100,9 +2108,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						if (returnsTo && typed.returned !== returnsTo) {
 							unexpected.push(`${label} / typed, after credentials: ${typed.returned}`);
 						}
+						const { detail } = prewalkCase;
+						if (detail && typed.detail !== detail.typed) {
+							unexpected.push(`${label} / typed, detail: ${typed.detail}`);
+						}
 						for (const path of ["launch", "deferred"] as const) {
 							const launched = await decide(prewalkCase, path);
 							check(label, path, launched.outcome, typed.outcome, prewalkCase.expected);
+							if (detail) {
+								const sameAsTyped = detail.launch === undefined;
+								check(
+									label,
+									`${path}, detail`,
+									launched.detail,
+									sameAsTyped ? typed.detail : undefined,
+									detail.launch ?? detail.typed,
+								);
+							}
 							if (path === "launch" && prewalkCase.extension) {
 								check(
 									label,
@@ -2310,6 +2332,59 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							expected: `${runtimeModel}, none`,
 							extension: true,
 						}),
+						// A role alias with a thinking suffix arms its chain's entry at that level, and the session asks again
+						// for the alias as given, suffix included; also where the role names `@default`, which `--model`
+						// rewrote.
+						row({
+							name: "suffix: review a model without credentials",
+							target: "@review:high",
+							roles: { review: keyless },
+							chains: { review: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+							detail: { typed: "high, asks again for @review:high" },
+						}),
+						row({
+							name: "suffix: review names @default, a model without credentials",
+							target: "@review:high",
+							roles: { review: "@default", default: keyless },
+							chains: { review: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+							// A launch asks again for the role's patterns as it read them: the settings `--model` rewrote now
+							// expand `@review:high` to `openai/gpt-4:high`. `/prewalk` at a session whose settings nothing
+							// rewrote asks again for the alias, which expands to the same patterns there.
+							detail: {
+								typed: "high, asks again for @review:high",
+								launch: `high, asks again for ${keyless}:high`,
+							},
+						}),
+						// A list that holds a role name reads that entry as the role, as the launch read it: its model when it
+						// has credentials, else the next entry with credentials, before any chain.
+						row({
+							name: "list: a role name whose model is keyed, then keyed",
+							target: `default,${keyedOpenai}`,
+							roles: { default: keyed },
+							keys: ["anthropic"],
+							expected: `${keyed}, none`,
+						}),
+						row({
+							name: "list: a role name whose model has no credentials, then keyed",
+							target: `default,${keyedOpenai}`,
+							roles: { default: keyless },
+							chains: { default: [chainEntry] },
+							expected: `${keyedOpenai}, none`,
+						}),
+						// A captured list for a role other than `default`.
+						...["@review", "review"].map(target =>
+							row({
+								name: "a captured review list whose first model gains credentials later",
+								target,
+								roles: { review: capturedList },
+								chains: { review: [chainEntry] },
+								expected: `${chainEntry}, chain served`,
+								aliasPaths: target === "@review",
+								returnsTo: { provider: "anthropic", model: "anthropic/claude-sonnet-4-5" },
+							}),
+						),
 					]);
 				}, 1_800_000);
 			});
