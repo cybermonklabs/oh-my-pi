@@ -744,6 +744,16 @@ interface PersistedRosterLatch {
 	 */
 	suppressed: Map<string, string>;
 	/**
+	 * The entries of `owned` whose journal the scan met running in this
+	 * process, with the id of the ref that ran it. Once that ref is gone the
+	 * agent here has ended: its writer release also moves the writer
+	 * generation, and the re-scan that follows offers its transcript as
+	 * parked, so the entry changing makes the latch old, not stale. While the
+	 * ref still exists (a session that switched to another journal), the
+	 * change is stale as for any other entry.
+	 */
+	live: Map<string, string>;
+	/**
 	 * {@link sessionWriterClaimGeneration} when the scan behind this latch
 	 * started. A holder in this process that starts or stops writing a journal,
 	 * or moves its writer, changes what the scan would decide for it while the
@@ -773,19 +783,24 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
  *   session. The caller waits for a re-scan that restores this root's own
  *   transcripts. Refs the scan did not restore are not this root's to police.
  * - `"old"`: only a journal writer here started, stopped or moved since its
- *   scan started. The latch's roster is the one a latch that ignored writers
- *   would still answer, so the caller gets it at once while a re-scan runs.
+ *   scan started, or an agent the scan met running here ended. The latch's
+ *   roster is the one a latch that ignored those would still answer, so the
+ *   caller gets it at once while a re-scan runs.
  * - `"current"`: nothing changed.
  */
 function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "stale" | "old" | "current" {
+	let old = sessionWriterClaimGeneration() !== latch.claimGeneration;
 	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
-		if (!ref || ref.sessionFile !== sessionFile) return "stale";
+		if (ref && ref.sessionFile === sessionFile) continue;
+		const runner = latch.live.get(id);
+		if (runner === undefined || registry.get(runner) !== undefined) return "stale";
+		old = true;
 	}
 	for (const sessionFile of latch.suppressed.values()) {
 		if (sessionJournalLiveness(sessionFile) === "free") return "stale";
 	}
-	return sessionWriterClaimGeneration() === latch.claimGeneration ? "current" : "old";
+	return old ? "old" : "current";
 }
 
 async function resolveRootSessionFile(
@@ -981,12 +996,19 @@ function scanRoot(
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
+		live: new Map(),
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
 	};
 	const queued = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const tail = after ? Promise.all([queued, after]) : queued;
-	const scanOptions = { hydrateHistory: false, owned: latch.owned, suppressed: latch.suppressed, storage };
+	const scanOptions = {
+		hydrateHistory: false,
+		owned: latch.owned,
+		suppressed: latch.suppressed,
+		live: latch.live,
+		storage,
+	};
 	const scan = tail.then(async () => {
 		latch.claimGeneration = sessionWriterClaimGeneration();
 		await registerPersistedSubagents(registry, root, scanOptions);
@@ -998,6 +1020,7 @@ function scanRoot(
 		if (sessionWriterClaimGeneration() === latch.claimGeneration) return;
 		latch.owned.clear();
 		latch.suppressed.clear();
+		latch.live.clear();
 		latch.claimGeneration = sessionWriterClaimGeneration();
 		await registerPersistedSubagents(registry, root, scanOptions);
 	});
@@ -1087,6 +1110,12 @@ export async function registerPersistedSubagents(
 		 * settled latch re-probes these instead.
 		 */
 		suppressed?: Map<string, string>;
+		/**
+		 * The entries this scan records in `owned` for a journal it met running
+		 * in this process, with the id of the ref that ran it: once that ref is
+		 * gone, the entry changing makes a settled latch old rather than stale.
+		 */
+		live?: Map<string, string>;
 		/** Storage holding the transcripts; defaults to the configured one. */
 		storage?: SessionStorage;
 		/** Observe refs already registered from a different root whose transcript is also present in this root. */
@@ -1126,6 +1155,7 @@ export async function registerPersistedSubagents(
 		{ lastYield: performance.now() },
 		options.suppressed,
 		options.onCopiedRef,
+		options.live,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
@@ -1190,6 +1220,7 @@ async function registerPersistedSubagentsFromDir(
 	clock: ScanYieldClock,
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
+	liveOwned?: Map<string, string>,
 ): Promise<void> {
 	if (!shouldContinue()) return;
 	// Transcripts come from the storage that holds them, not from the local
@@ -1238,6 +1269,7 @@ async function registerPersistedSubagentsFromDir(
 			clock,
 			suppressed,
 			onCopiedRef,
+			liveOwned,
 		);
 	};
 	/**
@@ -1289,9 +1321,12 @@ async function registerPersistedSubagentsFromDir(
 				}
 				registry.bindLiveName(liveId, live.id, liveFile);
 			}
-			// This root's to keep: the entry goes stale exactly when that
-			// agent stops running this journal, which re-scans.
+			// This root's to keep: the entry changes exactly when that agent
+			// stops running this journal. If its ref is then gone, the agent
+			// ended and the latch is old (a re-scan runs in the background);
+			// if it runs another journal now, the latch is stale.
 			owned?.set(liveId, liveFile);
+			liveOwned?.set(liveId, live.id);
 		} else if (liveness === "here") {
 			// This process writes this very journal, and no live ref owns it
 			// yet: a revive that has claimed the file but not attached its

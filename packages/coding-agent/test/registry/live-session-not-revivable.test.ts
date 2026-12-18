@@ -1226,6 +1226,43 @@ describe("a session this process is running is not a revivable transcript", () =
 		}
 	}, 30_000);
 
+	it("makes no call wait for a re-scan when a subagent the scan met running here ends", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-live-end-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		// A new subagent starts: its journal is claimed and its ref is live, so
+		// the re-scan its claim starts meets it running here.
+		const freshFile = await writeTranscript(path.dirname(tree.laneFile), "Fresh", tree.dir);
+		const fresh = await SessionManager.open(freshFile, path.dirname(freshFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		fresh.claimForWriting();
+		registry.register({
+			id: "Fresh",
+			displayName: "Fresh",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: makeFakeSession().session,
+			sessionFile: freshFile,
+		});
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		await waitForPersistedRosterRefresh(registry);
+		// It ends: its journal is released and its ref unregistered. The next
+		// call answers while the re-scan that follows is held.
+		gated.hold();
+		await fresh.close();
+		expect(registry.unregister("Fresh")).toBe(true);
+		const call = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const answer = await Promise.race([call, Bun.sleep(5_000).then(() => "held")]);
+		gated.release();
+		await call;
+		await waitForPersistedRosterRefresh(registry);
+		expect(answer).toBe(tree.rootFile);
+		expect(registry.get("Fresh")).toMatchObject({ status: "parked", session: null, sessionFile: freshFile });
+	}, 30_000);
+
 	it("gives a held ref's name to a session that claims its journal during a roster rescan, in that roster call", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-mid-scan-");
 		const tree = await buildTree(tempDir);
