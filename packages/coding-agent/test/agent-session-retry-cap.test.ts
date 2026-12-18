@@ -4291,20 +4291,30 @@ describe("AgentSession retry delay cap", () => {
 
 		mockSchedulerWaitWithClock();
 		const retryStartEvents: AutoRetryStartEvent[] = [];
-		session.subscribe(event => {
+		// Whether the session was disposing when each model reply began: the turn under test must run on a
+		// disposing session, not be dropped.
+		const disposingAtReply: boolean[] = [];
+		const target = session;
+		target.subscribe(event => {
 			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "message_start" && event.message.role === "assistant") {
+				disposingAtReply.push(target.isDisposed);
+			}
 		});
 
-		// Enter the disposing window before the empty abort lands. Without the
+		// Enter the disposing window before the empty abort lands. The prompt is admitted first, as a prompt
+		// made after disposal began is dropped; its turn still runs on the disposing session. Without the
 		// #isDisposed guard this prompt would hang on an orphaned retry promise.
-		session.beginDispose();
-		await session.prompt("Trigger empty aborted turn while disposing");
-		await session.waitForIdle();
+		const prompting = target.prompt("Trigger empty aborted turn while disposing");
+		target.beginDispose();
+		await prompting;
+		await target.waitForIdle();
 
+		expect(disposingAtReply).toEqual([true]);
 		expect(retryStartEvents).toHaveLength(0);
 		// No retry continuation fired, so the second scripted response is untouched.
 		expect(mock.calls).toHaveLength(1);
-		const last = lastAssistant(session);
+		const last = lastAssistant(target);
 		expect(last.stopReason).toBe("aborted");
 	});
 

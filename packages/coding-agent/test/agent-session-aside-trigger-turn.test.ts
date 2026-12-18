@@ -9,7 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -2409,6 +2409,32 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_BEFORE_DISPOSE");
+		expect(agentEnds).toEqual([true]);
+	});
+
+	it("drops a prompt made after disposal began, with no turn", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		session.beginDispose();
+		const refused = await session.prompt("PROMPT_AFTER_DISPOSE", { throwOnDrop: true }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await session.dispose();
+
+		expect(mock.calls).toHaveLength(0);
+		expect(agentEnds).toEqual([]);
+		expect(refused).toBeInstanceOf(PromptDroppedError);
+	});
+
+	it("finishes a prompt admitted just before disposal began", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		const prompting = session.prompt("PROMPT_BEFORE_DISPOSE", { throwOnDrop: true });
+		session.beginDispose();
+		expect(await prompting).toBe(true);
+		await session.dispose();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("PROMPT_BEFORE_DISPOSE");
 		expect(agentEnds).toEqual([true]);
 	});
 

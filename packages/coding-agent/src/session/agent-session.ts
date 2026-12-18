@@ -12480,7 +12480,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * A prompt dropped before dispatch also resolves `true` unless `throwOnDrop`
 	 * is set. RPC sets it and reports the drop from the {@link PromptDroppedError}
-	 * rejection.
+	 * rejection. A prompt made after {@link beginDispose} is such a drop.
 	 *
 	 * A steer with {@link PromptOptions.idleSteer} that finds the session idle
 	 * starts no turn: it is held for the next run, as {@link steer} with
@@ -12500,6 +12500,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					callSteerSender(idleSteer.onHeld, "Held steer callback");
 				},
 			});
+			return true;
+		}
+		// Disposal rejects new work at once ({@link beginDispose}): a prompt made after it is dropped here, before any
+		// admission, as any dropped prompt is. A prompt admitted before disposal still runs to a settled turn
+		// ({@link #prepareAgentStart}).
+		if (this.#isDisposed) {
+			this.#reportDroppedPrompt(text, options, this.#createPromptFollowUps(options?.followUps));
+			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
