@@ -979,10 +979,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						}
 					});
 				/** Runs `command` at that session, and reports the model, the armed prewalk target and the output. */
-				const runTyped = (command: string, chain: string[], options: { openaiListsOthers?: boolean } = {}) =>
+				const runTyped = (
+					command: string,
+					chain: string[],
+					options: { openaiListsOthers?: boolean; settings?: Record<string, unknown> } = {},
+				) =>
 					withSession(
 						chain,
-						{},
+						options.settings ?? {},
 						async ({ session, settings }) => {
 							const output: string[] = [];
 							await executeAcpBuiltinSlashCommand(command, {
@@ -1080,6 +1084,46 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						const { model, output } = await runTyped(`/model ${flat.id}`, [], listsOthers);
 						expect(model).toBe(startSelector);
 						expect(output[0]).toContain(`Unknown model: ${flat.id}`);
+					});
+				});
+
+				// A role alias whose model is the refused copy, and whose own chain holds a keyed entry: startup serves
+				// the role's chain (`a role with its own chain still serves it, unchanged`), so the typed alias reads that
+				// chain too, by the role's key, not by the typed text's.
+				describe("as a role alias", () => {
+					const roleSettings = {
+						settings: {
+							modelRoles: { review: flat.id },
+							"retry.fallbackChains": { review: [chainEntry] },
+						},
+					};
+
+					test("`/model @review` serves the role's chain", async () => {
+						const { model, output } = await runTyped("/model @review", [], roleSettings);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain('Model "@review" not started');
+						expect(output[1]).toBe(`Model set to ${chainEntry}.`);
+					});
+
+					test("`/switch @review` serves the role's chain", async () => {
+						const { model, output } = await runTyped("/switch @review", [], roleSettings);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain('Model "@review" not started');
+						expect(output[1]).toBe(`Session-only model: ${chainEntry}.`);
+					});
+
+					test("`/prewalk @review` arms the role's chain entry", async () => {
+						const { prewalk, output } = await runTyped("/prewalk @review", [], roleSettings);
+						expect(prewalk).toBe(chainEntry);
+						expect(output[0]).toContain('Model "@review" not started');
+					});
+
+					test("`/model @review` still refuses where the role's chain is empty", async () => {
+						const { model, output } = await runTyped("/model @review", [], {
+							settings: { modelRoles: { review: flat.id }, "retry.fallbackChains": { review: [] } },
+						});
+						expect(model).toBe(startSelector);
+						expect(output[0]).toContain("Unknown model: @review");
 					});
 				});
 			});

@@ -261,6 +261,7 @@ import {
 import {
 	absentModelChainContext,
 	areCandidatesOf,
+	chainServedNotice,
 	configuredRetryFallbackChainKey,
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -268,11 +269,11 @@ import {
 	installRetryFallbackRole,
 	isRetryFallbackModelKey,
 	type ModelCandidates,
-	refusedSwapFallbackNotice,
 	refusedSwapMatch,
 	registrySwapCredentials,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
+	roleChainContext,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
@@ -3706,14 +3707,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
 							return primaryPatterns;
 						}
-						const fallbackContext: RetryFallbackResolutionContext = {
-							chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
-								...Object.keys(settings.getModelRoles()),
-								resolved.configuredRole,
-							]),
-							getModelRole: role => settings.getModelRole(role),
-							modelLookup: modelRegistry,
-						};
+						const fallbackContext = roleChainContext(settings, modelRegistry, resolved.configuredRole);
 						const originalSelector = resolved.configuredPatterns[0];
 						const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
 						const originalModel =
@@ -3869,7 +3863,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// A candidate of the chain of a model the session refused to start on: the user asked for that model,
 				// so the session says which one it served instead rather than switching in silence.
 				if (refusedOrigin) {
-					modelFallbackMessage = refusedSwapFallbackNotice(refusedOrigin.selector, { model: refusedOrigin.model });
+					modelFallbackMessage = chainServedNotice(refusedOrigin.selector, { model: refusedOrigin.model });
 				}
 				break;
 			}
