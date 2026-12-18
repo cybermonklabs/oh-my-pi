@@ -20,6 +20,7 @@ import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
+import { withEnv } from "./helpers";
 
 const request = {
 	state: "Decide the request.",
@@ -159,6 +160,52 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		}
 		expect(urls).toEqual([]);
 	});
+
+	it.each([
+		{
+			api: "openai-embeddings",
+			path: "/embeddings",
+			send: ((model, options) => embed(model, { input: ["probe"] } as never, options)) as Send,
+		},
+		{
+			api: "openai-transcriptions",
+			path: "/audio/transcriptions",
+			send: ((model, options) =>
+				transcribeAudio(
+					model,
+					{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", responseFormat: "json" } as never,
+					options,
+				)) as Send,
+		},
+	] as const)(
+		"an $api request of an openai model with an empty or whitespace root goes to OpenAI",
+		async ({ api, path, send }) => {
+			// A blank root is no root: an `openai` model then takes OpenAI's own address, whitespace as empty.
+			await withEnv({ OPENAI_BASE_URL: undefined }, async () => {
+				for (const baseUrl of ["", "   "]) {
+					const urls: string[] = [];
+					const fetch = (async (input: string | URL | Request) => {
+						urls.push(input instanceof Request ? input.url : String(input));
+						return new Response("{}", { status: 599 });
+					}) as typeof globalThis.fetch;
+					const model = { ...rootlessModel(api, "openai"), baseUrl };
+					const failure = await send(model, { apiKey: "probe-key", fetch }).then(
+						() => undefined,
+						(error: unknown) => error,
+					);
+					expect({
+						baseUrl,
+						urls: [...new Set(urls)],
+						configuration: failure instanceof ConfigurationError,
+					}).toEqual({
+						baseUrl,
+						urls: [`https://api.openai.com/v1${path}`],
+						configuration: false,
+					});
+				}
+			});
+		},
+	);
 
 	it.each(["openai-images", "openrouter-images"] as const)(
 		"an %s request with a whitespace root throws and sends nothing",

@@ -3,6 +3,7 @@ import { toFireworksPublicModelId } from "@oh-my-pi/pi-catalog/fireworks-model-i
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { ollamaCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import {
+	anthropicModelManagerOptions,
 	deepinfraModelManagerOptions,
 	fireworksModelManagerOptions,
 	sambanovaModelManagerOptions,
@@ -110,5 +111,37 @@ describe("a listing under the provider's own prefix", () => {
 		const bare = ((await create([id])) ?? []).filter(row => row.id !== id);
 		expect(bare.length).toBeGreaterThan(0);
 		expect(bare.filter(row => (row.requestModelId ?? row.id) === id).map(row => row.id)).toEqual([]);
+	});
+
+	test("a redirected Anthropic listing under the prefix with no display name takes its models.dev name", async () => {
+		// The mapper sees the bare id (`ListingRoster`); the listed id says the listing had the
+		// prefix. As in 9ae88b95, such a row is named from models.dev, and a bare one keeps its id.
+		const fetch: FetchImpl = async input => {
+			if (new URL(String(input)).host === "gateway.example") {
+				return Response.json({ data: [{ id: "anthropic/claude-prefixname-9" }, { id: "claude-barename-9" }] });
+			}
+			const model = (name: string) => ({ name, tool_call: true, limit: { context: 100_000, output: 8_000 } });
+			return Response.json({
+				anthropic: {
+					models: {
+						"claude-prefixname-9": model("Claude Prefix Name 9"),
+						"claude-barename-9": model("Claude Bare Name 9"),
+					},
+				},
+			});
+		};
+		const rows =
+			(await anthropicModelManagerOptions({
+				apiKey: "k",
+				baseUrl: GATEWAY,
+				fetch,
+				redirected: true,
+			}).fetchDynamicModels?.()) ?? [];
+		expect(
+			Object.fromEntries(rows.map(row => [row.id, { name: row.name, wire: row.requestModelId ?? row.id }])),
+		).toEqual({
+			"claude-prefixname-9": { name: "Claude Prefix Name 9", wire: "anthropic/claude-prefixname-9" },
+			"claude-barename-9": { name: "claude-barename-9", wire: "claude-barename-9" },
+		});
 	});
 });

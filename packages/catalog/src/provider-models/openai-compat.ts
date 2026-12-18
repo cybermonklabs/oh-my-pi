@@ -7125,10 +7125,12 @@ export function anthropicModelManagerOptions(
 						mapModel: (
 							entry: OpenAICompatibleModelRecord,
 							defaults: ModelSpec<"anthropic-messages">,
-							_context: OpenAICompatibleModelMapperContext<"anthropic-messages">,
+							context: OpenAICompatibleModelMapperContext<"anthropic-messages">,
 						): ModelSpec<"anthropic-messages"> => {
-							const prefixed = config?.redirected && defaults.id.startsWith("anthropic/");
-							const reference = references.get(prefixed ? defaults.id.slice("anthropic/".length) : defaults.id);
+							// A listing under the provider's prefix reaches the mapper under its bare id
+							// (`ListingRoster`); the listed id says it had the prefix.
+							const prefixed = config?.redirected === true && context.listedId !== defaults.id;
+							const reference = references.get(defaults.id);
 							const discoveredName =
 								typeof entry.display_name === "string"
 									? entry.display_name
