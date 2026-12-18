@@ -184,6 +184,13 @@ fn ps_end<U: Unit>(units: &[U], pos: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::utok::{
+		pretoken::Splitter,
+		tables::{DEEPSEEK_STAGE_CJK, DEEPSEEK_STAGE_DIGITS, DEEPSEEK_STAGE_MAIN},
+	};
+
+	/// The reference chain's stages, in order.
+	const STAGES: [&str; 3] = [DEEPSEEK_STAGE_DIGITS, DEEPSEEK_STAGE_CJK, DEEPSEEK_STAGE_MAIN];
 
 	/// Chain pieces as `String`s for cross-flavor comparison.
 	fn scan_pieces<U: Unit>(units: &[U]) -> Vec<String> {
@@ -202,20 +209,18 @@ mod tests {
 		out
 	}
 
-	fn regex_pieces(text: &str) -> Vec<String> {
-		crate::utok::pretoken::Splitter::new(&[
-			crate::utok::tables::DEEPSEEK_STAGE_DIGITS,
-			crate::utok::tables::DEEPSEEK_STAGE_CJK,
-			crate::utok::tables::DEEPSEEK_STAGE_MAIN,
-		])
-		.split(text)
-		.into_iter()
-		.map(str::to_owned)
-		.collect()
+	fn regex_pieces(reference: &Splitter, text: &str) -> Vec<String> {
+		reference
+			.split(text)
+			.into_iter()
+			.map(str::to_owned)
+			.collect()
 	}
 
-	fn check(text: &str) {
-		let want = regex_pieces(text);
+	/// Compares every code-unit flavor with the reference chain.
+	/// Each test compiles the reference once, outside its text loop.
+	fn check(reference: &Splitter, text: &str) {
+		let want = regex_pieces(reference, text);
 		assert_eq!(scan_pieces(text.as_bytes()), want, "u8 split drift on {text:?}");
 		let u16s: Vec<u16> = text.encode_utf16().collect();
 		assert_eq!(scan_pieces(u16s.as_slice()), want, "u16 split drift on {text:?}");
@@ -225,15 +230,17 @@ mod tests {
 
 	#[test]
 	fn deepseek_scanner_matches_regex_on_fixtures() {
+		let reference = Splitter::new(&STAGES);
 		let raw = include_str!("../../../fixtures/deepseek3.json");
 		let v: serde_json::Value = serde_json::from_str(raw).unwrap();
 		for case in v["cases"].as_array().unwrap() {
-			check(case["text"].as_str().unwrap());
+			check(&reference, case["text"].as_str().unwrap());
 		}
 	}
 
 	#[test]
 	fn deepseek_scanner_matches_regex_on_edges() {
+		let reference = Splitter::new(&STAGES);
 		for text in [
 			"",
 			".NET (foo) #include <stdio.h> C++ -O2",
@@ -258,7 +265,7 @@ mod tests {
 			// here; caught fleet-wide by QwenFamily).
 			"+\u{10953}上 a\u{10953}b \u{10953}\u{10953}",
 		] {
-			check(text);
+			check(&reference, text);
 		}
 	}
 
@@ -279,6 +286,7 @@ mod tests {
 		)
 		.chars()
 		.collect();
+		let reference = Splitter::new(&STAGES);
 		for seed in [
 			0xdee9_5eec_0000_0000u64,
 			0x9e37_79b9_7f4a_7c15,
@@ -297,7 +305,7 @@ mod tests {
 				let text: String = (0..len)
 					.map(|_| pool[(rand() as usize) % pool.len()])
 					.collect();
-				check(&text);
+				check(&reference, &text);
 			}
 		}
 	}
