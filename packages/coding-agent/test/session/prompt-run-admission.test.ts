@@ -18,6 +18,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { renderDateCwdReminder } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import {
 	type NormalizedCustomMessagePayload,
 	USER_INTERRUPT_LABEL,
@@ -29,6 +30,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgSessionMaxCost } from "@oh-my-pi/pi-coding-agent/session/settings";
+import * as localDate from "@oh-my-pi/pi-tui/chrome/local-date";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -2895,6 +2897,11 @@ describe("prompt and triggered custom message run admission", () => {
 		};
 		let sessionId = "";
 		let entries: RunView["entries"] = [];
+		// Each request's date-cwd reminder carries the local calendar date its clock reads when it goes out, and two
+		// runs a test compares one after the other can straddle midnight. Each run reads a fixed date of its own
+		// instead: different for the two runs, so a date one run carries into the other still shows.
+		const day = pickedBy === "handler" ? "2001-02-03" : "2004-05-06";
+		const clock = vi.spyOn(localDate, "formatLocalCalendarDate").mockReturnValue(day);
 		const { requests } = await runSession(
 			dir,
 			sessionFile,
@@ -2931,21 +2938,41 @@ describe("prompt and triggered custom message run admission", () => {
 				toolNames: testCase.toolNames,
 				planYoloTarget: testCase.planYoloTarget,
 			},
-		);
+		).finally(() => clock.mockRestore());
 		const normalize = (value: unknown) =>
 			withoutCacheControl(value).replaceAll(dir.path(), "<dir>").replaceAll(sessionId, "<session>");
-		return {
-			requests: requests.map(request => {
-				const sent = request as MessagesRequest & { model?: string };
-				return {
-					model: sent.model,
-					system: normalize(sent.system),
-					messages: normalize(sent.messages),
-					tools: ((sent.tools ?? []) as { name: string }[]).map(tool => tool.name),
-				};
-			}),
-			entries,
-		};
+		// The injector puts the reminder at the start of a user turn: the start of its text, or its first text block
+		// (session/date-cwd-reminder.ts, injectReminder). There, and only there, this run's date reads as `<date>`;
+		// the system prompt, a request without a reminder and any other text, a quoted reminder included, compare byte
+		// for byte.
+		const reminder = renderDateCwdReminder(day, "<dir>");
+		const placeholder = renderDateCwdReminder("<date>", "<dir>");
+		let injected = 0;
+		const views = requests.map(request => {
+			const sent = request as MessagesRequest & { model?: string };
+			const messages = JSON.parse(normalize(sent.messages)) as { role: string; content: unknown }[];
+			for (const message of messages) {
+				if (message.role !== "user") continue;
+				const first = Array.isArray(message.content)
+					? (message.content[0] as { type?: string; text?: unknown })
+					: undefined;
+				if (typeof message.content === "string" && message.content.startsWith(reminder)) {
+					message.content = placeholder + message.content.slice(reminder.length);
+					injected++;
+				} else if (first?.type === "text" && typeof first.text === "string" && first.text.startsWith(reminder)) {
+					first.text = placeholder + first.text.slice(reminder.length);
+					injected++;
+				}
+			}
+			return {
+				model: sent.model,
+				system: normalize(sent.system),
+				messages: JSON.stringify(messages),
+				tools: ((sent.tools ?? []) as { name: string }[]).map(tool => tool.name),
+			};
+		});
+		expect(injected).toBeGreaterThan(0);
+		return { requests: views, entries };
 	}
 
 	/** A prompt after a `length` turn that spent Opus's window; context promotion is on, to Haiku. */
