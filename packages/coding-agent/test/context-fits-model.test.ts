@@ -330,6 +330,8 @@ describe("SessionMaintenance.contextFitsModel", () => {
 				content: [...content, { type: "text", text: "The call sites are in a.ts." }],
 				usage: {
 					input: 10_000,
+					// The server-tool turn's 300 output tokens count only what the model wrote, not the ~2,500-token
+					// search result the server inserted, so the output cap leaves the result out.
 					output: kind === "thinking" ? 3_000 : 300,
 					cacheRead: 0,
 					cacheWrite: 0,

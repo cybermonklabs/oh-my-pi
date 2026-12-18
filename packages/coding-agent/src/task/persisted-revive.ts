@@ -250,7 +250,10 @@ export interface PersistedReviveSpec {
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
 	readonly storage?: SessionStorage;
-	/** The cwd its file's header holds, as the factory read it: where its tools run. */
+	/**
+	 * Where its tools run: the cwd its file's header holds, as the factory read it, or the launch directory when the
+	 * top-level session was resumed there and that cwd is the project it recorded ({@link resumedCwd}).
+	 */
 	readonly storedCwd: string;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;

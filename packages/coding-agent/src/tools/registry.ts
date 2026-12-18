@@ -474,7 +474,7 @@ export interface ToolSession {
 	advertisedPerCallModels?: () => PerCallModelAdvertisement | undefined;
 	/** Get resolved model string if explicitly set for this session */
 	getModelString?: () => string | undefined;
-	/** Get the current session model string, regardless of how it was chosen */
+	/** The route serving this session's run: the tools' formats (edit variant, file display) follow it. */
 	getActiveModelString?: () => string | undefined;
 	/** Requested model and the list candidates a child inheriting it must keep. */
 	getRequestedModelPatterns?: () => string[] | undefined;

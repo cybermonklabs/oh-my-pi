@@ -406,10 +406,9 @@ export class Tokenizer {
 	/**
 	 * Per-message estimate memo. Keyed by message identity, deliberately not a
 	 * symbol-tagged property: callers spread messages to derive throwaway
-	 * variants for counting (`estimateBranchSummaryTokens` does
-	 * `countMessage({ ...message, content: truncated })`), and a property-borne
-	 * cache would ride along the spread. Identity keying gives clones a fresh
-	 * count.
+	 * variants for counting (`countMessage({ ...message, content: kept })`),
+	 * and a property-borne cache would ride along the spread. Identity keying
+	 * gives clones a fresh count.
 	 */
 	#estimates = new WeakMap<AgentMessage, MessageEstimate>();
 

@@ -1608,7 +1608,10 @@ export class TurnRecovery {
 		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
 	}
 
-	/** Applies model fallback policy from live usage health before a turn starts. */
+	/**
+	 * Applies model fallback policy from live usage health before a model call: a spent route is cooled
+	 * (no switch), so the guard holds the call and the next run's route hook serves on the fallback.
+	 */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
 	}

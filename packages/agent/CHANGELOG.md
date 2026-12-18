@@ -52,7 +52,8 @@
 - With full message-content capture on, a request whose history holds a tool call or result nested more than about 40,000 levels deep no longer fails with `Maximum call stack size exceeded` while its input messages are recorded, nor spends 1.5 s or more on each request recording them, and a tool span records such a tool call's arguments and result as JSON instead of `[object Object]`
 - The context figure that the status line, compaction and the rate-limit fallback read now counts `$` Python output, `@file` mentions and a `!` command's terminal images, and no longer counts a `!!` or `$$` output that no request carries
 - Counting a stored custom message whose content is neither text nor blocks no longer throws
-- Branch summaries budget the rendered transcript, including turn labels, separators, image descriptions and app-message conversion.
+- Branch summaries budget the rendered transcript, including turn labels, separators, image descriptions and app-message conversion, and no longer leave out an answer whose unfinished reasoning the summary request drops.
+- A turn that takes no tool call on an Anthropic Messages model adds its hidden reminder only when its messages hold none after the last reply, so a retry of such a turn whose reply was dropped asks for no tool call once, as the first request did
 - Context counts add the latest answer as the next request replays it, cap generated output at reported usage, and charge native server-tool results only to readers that replay them.
 - Changing image policy invalidates provider-usage anchors that counted images differently, including changes made while a request was in flight.
 - Prune, shake, date reminders and compaction retained tails follow the latest `/clear` boundary and any later compaction's kept history.

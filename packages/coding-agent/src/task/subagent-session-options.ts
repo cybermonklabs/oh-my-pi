@@ -476,8 +476,11 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
-		// on bind instead of lost. A revived session reopens its own view, keeping the tools its earlier
-		// requests rendered. The explicitly supplied tools win over same-named MCP proxies on every rebind.
+		// on bind instead of lost. A revived session reopens its own view from the grants its record kept, so
+		// it renders the tools its earlier requests rendered; a record restored from its transcript has none,
+		// so that view opens from the owner's, as in a new process. The session's dispose closes the view and
+		// keeps its grants on the record. The explicitly supplied tools win over same-named MCP proxies on
+		// every rebind.
 		const follower = options.mcpManager
 			? followMCPTools(
 					options.mcpManager,

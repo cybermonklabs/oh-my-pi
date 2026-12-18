@@ -6156,7 +6156,7 @@ export class SessionTools {
 		};
 	}
 
-	/** Previews the context-derived command notice for pre-prompt maintenance. Ends an earlier deferral. */
+	/** Previews the context-derived command notice for pre-prompt maintenance. */
 	peekToolCommandMountNotice(): ToolCommandMountNoticePreview {
 		this.#toolCommandMountNoticeDeferred = false;
 		const history = this.#host.agent.state.messages;

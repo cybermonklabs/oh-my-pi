@@ -279,19 +279,27 @@ export function resetActiveSkillsForTests(): void {
 	activeSkills = [];
 }
 
-/**
- * The skill list of every subagent spawned from a session with no skills: one frozen list, since every writer of a
- * session's skills replaces the list rather than changing it in place.
- */
+/** The skill list of every subagent spawned from a session with no skills: one frozen list no holder can change. */
 const NO_SKILLS: readonly Skill[] = Object.freeze([]);
-/** Weak keys do not retain parents; siblings and their revivers share one immutable list snapshot. */
+
+/**
+ * The frozen copy of each parent's skill list that {@link spawnedSubagentSkills} made last, by the parent's list, until
+ * a spawn finds the list empty. The map does not keep the parent's list alive. A child or its reviver can still hold
+ * the copy.
+ */
 const spawnedSkillCopies = new WeakMap<readonly Skill[], readonly Skill[]>();
+/** The copy with the parent's session-hidden skills hidden that {@link spawnedSubagentSkills} made last, by copy. */
 const spawnedHiddenSkillCopies = new WeakMap<readonly Skill[], readonly Skill[]>();
 
 /**
- * A parent's current list, isolated from later list edits, with its session-hidden skills still hidden in children;
- * {@link NO_SKILLS} when there are none. A kept-alive subagent keeps the list for as long as it can be revived, so a
- * parent with no skills would otherwise leave an empty list of its own in every subagent it parks.
+ * The skills of a subagent spawned from a session with `skills`: a frozen shallow copy of the list, or
+ * {@link NO_SKILLS} when there are none. A kept-alive subagent keeps the list for as long as it can be revived, so
+ * subagents spawned on one thread from the same list share one copy, made again only when the list's length or the
+ * identity of one of its members changes. The copy shares the parent's skill records, so an in-place edit to one
+ * reaches every child that holds it. Only a skill `hidden` names that is not hidden already is a clone, marked hidden;
+ * the clones are made again when another set of the list's skills is to be hidden, or when, for an own field other
+ * than `hide`, the skill's value differs from the clone's or the clone holds the field and the skill no longer does.
+ * A subagent on a worker thread still receives its own copy: the worker link clones its spawn options.
  */
 export function spawnedSubagentSkills(
 	skills: readonly Skill[] | undefined,

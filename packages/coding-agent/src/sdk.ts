@@ -3643,6 +3643,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			inlineExtensions.push(...(options.extensions ?? []));
 			inlineExtensions.push(...(options.topLevelExtensions ?? []));
+			// Autoresearch is the only built-in extension that registers `before_agent_start`, and it is only pushed
+			// inside `if (!restrictToolNames)`: an ordinary subagent loads it, and a restricted session has no built-in
+			// handler, such as a plan-mode child or a child of a restricted parent, or the commit, compression and
+			// security-review sessions. Its handler returns at once unless autoresearch mode is on, and its only
+			// session call is `api.setActiveTools`; nothing in `src/autoresearch/` switches the model or the thinking
+			// level.
 			autoresearchInlineIndex = inlineExtensions.length;
 			inlineExtensions.push(createAutoresearchExtension);
 			// Discovered MCP tools register through their own extension; the file custom

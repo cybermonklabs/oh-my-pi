@@ -201,7 +201,8 @@ export class BtwHistoryStore {
 			if (isEnoent(error)) return store;
 			throw error;
 		}
-		// Only titled topics have a sidecar; skip the lookup for the rest.
+		// Only titled topics have a title file, and only topics whose turns sent a notice a notices file; skip the
+		// lookup for the rest.
 		const titleNames = new Set(names.filter(name => name.endsWith(".title")));
 		const noticesNames = new Set(names.filter(name => name.endsWith(".notices")));
 		for (const name of names.sort()) {

@@ -303,8 +303,9 @@ function isApiModel<TApi extends Api>(model: Model<Api>, api: TApi): model is Mo
  * ({@link bedrockSendsForcedToolChoice}); chat completions and Responses send no `tool_choice` to a host that takes
  * none, and `auto` for a forced choice a host does not take, chat completions under the compat it resolves for the
  * request, the `whenThinking` view with thinking on ({@link openAICompletionsSendsNonDefaultToolChoice},
- * {@link mapOpenAIResponsesToolChoiceForTools}); elsewhere a forced choice goes out as `auto` where the compat says
- * `supportsForcedToolChoice` is off. A forced choice Anthropic sends also drops thinking.
+ * {@link mapOpenAIResponsesToolChoiceForTools}); elsewhere a forced choice goes out as `auto`, or on Anthropic as no
+ * `tool_choice`, where the compat says `supportsForcedToolChoice` is off. A forced choice Anthropic sends also drops
+ * thinking.
  */
 export function sendsNonDefaultToolChoice(request: Pick<CacheWarmRequest, "model" | "context" | "options">): boolean {
 	const { context, options } = request;

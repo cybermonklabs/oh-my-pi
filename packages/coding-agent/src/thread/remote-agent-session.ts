@@ -1059,6 +1059,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
 		if (delta.kind === "replace") {
+			// The replaced messages go, so every message entry's object is unpaired again.
 			this.#messages.length = 0;
 			this.#unpairedMessages.clear();
 			this.#unpairedEntries.clear();
@@ -1100,6 +1101,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
 		if (delta.kind === "replace") {
+			// The replaced entries go, so every message's object is unpaired again.
 			this.#unpairedEntries.clear();
 			this.#unpairedMessages.clear();
 			for (const message of this.#messages) addUnpaired(this.#unpairedMessages, message);
@@ -1116,6 +1118,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			}
 			return;
 		}
+		// Provisional entries are custom entries: dropping them leaves no message unpaired.
 		const kept = delta.kind === "replace" ? [] : this.#entries.filter(entry => !this.#provisional.has(entry));
 		this.#provisional.clear();
 		this.#entries = [...kept, ...delta.entries];
@@ -1160,7 +1163,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/**
 	 * Bridge only: the home closed the session or died. The mirror keeps its
 	 * last data, reports idle to run-state subscribers that saw it running,
-	 * and drops every listener.
+	 * and drops every listener and what it kept to pair the deltas it no longer applies.
 	 */
 	close(reason: string): void {
 		if (this.#closed !== undefined) return;

@@ -569,12 +569,13 @@ whose sections the notices tell. Adding or removing a section, or changing its s
 For example, adding a skill to an existing skills list can keep it; adding the first skill also adds the template's
 skills heading and surrounding guidance and changes bash's skill hint, so it does not qualify.
 
-When a release or lapse rebuild replaces a base after `before_agent_start` prepared a turn override, exactly one
-contiguous copy of the old base's blocks in that override is replaced with the new base's blocks. Prepended and
-appended blocks stay in place. An override that rewrites, drops or duplicates the old base is ambiguous and goes out
-unchanged for that request; the next run prepares a new override. The handlers are not run again at release. Roster
-notices account for a restored base the override retains; command notices account for the committed catalog and
-route blocks it retains, including a partial catalog.
+When a release, a lapse rebuild, or a held settings change going out (at a lapse, a compaction included, or when due)
+replaces a base after `before_agent_start` prepared a turn override, exactly one contiguous copy of the old base's
+blocks in that override is replaced with the new base's blocks. Prepended and appended blocks stay in place. An
+override that rewrites, drops or duplicates the old base is ambiguous and goes out unchanged for that request; the
+next run prepares a new override. The handlers are not run again at release. Roster notices account for a restored
+base the override retains; command notices account for the committed catalog and route blocks it retains, including
+a partial catalog.
 
 Command notices are previewed before pre-prompt maintenance so their documentation is included in its estimate.
 After maintenance, an identical notice, or a removal-only notice whose removals are a subset of those previewed,
