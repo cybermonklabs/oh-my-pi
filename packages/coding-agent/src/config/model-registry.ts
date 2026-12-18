@@ -3784,16 +3784,15 @@ export class ModelRegistry {
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
 				manager.refresh(strategy),
 			);
-			// An extension's rows, fetched or restored from its cache, meet one root rule.
-			const rows = this.#runtimeManagerOptions.has(options)
-				? result.models.map(model => {
-						const baseUrl = this.#runtimeRowBaseUrl(options.providerId, model, model.api);
-						return baseUrl === model.baseUrl ? model : { ...model, baseUrl };
-					})
-				: result.models;
-			const models = await mapInSlices(rows, model =>
-				model.provider === options.providerId ? model : { ...model, provider: options.providerId },
-			);
+			// An extension's rows, fetched or restored from its cache, meet one root rule, row by
+			// row inside the sliced publication.
+			const runtimeRows = this.#runtimeManagerOptions.has(options);
+			const models = await mapInSlices(result.models, model => {
+				const baseUrl = runtimeRows ? this.#runtimeRowBaseUrl(options.providerId, model, model.api) : model.baseUrl;
+				return model.provider === options.providerId && baseUrl === model.baseUrl
+					? model
+					: { ...model, baseUrl, provider: options.providerId };
+			});
 			// Checked after the mapping, which may yield to the event loop.
 			if (superseded()) return nothing;
 			// An offline pass only reads the cache: a missing row means "not fetched
