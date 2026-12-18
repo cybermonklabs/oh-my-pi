@@ -1865,6 +1865,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					 * the launch and the deferred launch, where it differs (else `typed` on every path, which must agree).
 					 */
 					detail?: { typed: string; launch?: string };
+					/** Further settings for every path (`modelProviderOrder`, ...). */
+					settings?: Record<string, unknown>;
 				}
 				/** The two runtime failures a failover row runs, as a provider's error reads. */
 				const runtimeFailures = [
@@ -1886,6 +1888,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						...(prewalkCase.failover
 							? { "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 }
 							: {}),
+						...prewalkCase.settings,
 					});
 					return { authStorage, modelRegistry, settings };
 				};
@@ -2337,6 +2340,20 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								}),
 							),
 						),
+						// Several keyed providers serve the bare id the role names (openai, azure, github-copilot), and the
+						// provider order puts azure first: the session role is the model startup started, azure/gpt-4o, so a
+						// runtime failure of it walks the `default` chain, not another provider's gpt-4o first.
+						row({
+							name: "failover: review names a bare id several keyed providers serve",
+							target: "@review",
+							roles: { review: "gpt-4o" },
+							chains: { default: [defaultChainEntry] },
+							keys: ["anthropic", "azure", "github-copilot"],
+							settings: { modelProviderOrder: ["azure", "openai", "github-copilot"] },
+							expected: "azure/gpt-4o, none",
+							aliasPaths: true,
+							failover: { failing: ["azure/gpt-4o"], requests: ["azure/gpt-4o", defaultChainEntry] },
+						}),
 						// A target an extension's provider serves, through the real launch: main.ts defers it until extensions
 						// load and resolves it with its own `deferredPrewalk` (the deferred column builds that by hand). With
 						// `--model openai/gpt-4` rewriting `default`, a bare `default` and a role naming `@default` must still
@@ -2434,6 +2451,75 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						),
 					]);
 				}, 1_800_000);
+			});
+
+			// A model chosen apart from the session's role (`createAgentSession({ model })`, recorded under the implicit
+			// `default`) reads the `default` chain from the current model where `default` names another model by an alias:
+			// the chain's later entries stay after it. 43257e45 did so; cb49372f read the alias as the model it names
+			// (openai/gpt-4o), found the current model at the chain's end, and lost openai/gpt-4-turbo.
+			describe("a model chosen apart from its role", () => {
+				test("keeps the default chain's entries where default names another model by an alias", () =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						const sonnet = "anthropic/claude-sonnet-4-5";
+						const settings = Settings.isolated({
+							modelRoles: { default: "@seed", seed: "openai/gpt-4o" },
+							"retry.fallbackChains": { default: ["openai/gpt-4-turbo", sonnet] },
+							"retry.enabled": true,
+							"retry.baseDelayMs": 1,
+							"retry.maxRetries": 1,
+						});
+						const { session } = await createAgentSession({
+							cwd: tempDir,
+							agentDir: tempDir,
+							model: modelRegistry.find("anthropic", "claude-sonnet-4-5"),
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(tempDir),
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+						});
+						try {
+							if (!schedulerClockMocked) {
+								mockSchedulerWaitWithClock();
+								schedulerClockMocked = true;
+							}
+							const requests: string[] = [];
+							const mock = createMockModel();
+							session.agent.streamFn = (model, context, streamOptions) => {
+								const requested = `${model.provider}/${model.id}`;
+								requests.push(requested);
+								mock.push(
+									requested === sonnet
+										? { throw: "overloaded_error: provider returned error 503" }
+										: { content: ["ok"] },
+								);
+								return mock.stream(model, context, streamOptions);
+							};
+							await session.prompt("hi");
+							await session.waitForIdle();
+							expect({
+								role: session.sessionManager.getLastModelChangeRole({ skipEphemeral: true }),
+								requests,
+							}).toEqual({ role: "default", requests: [sonnet, "openai/gpt-4-turbo"] });
+						} finally {
+							await session.dispose();
+						}
+					}));
 			});
 
 			// `--model <role>` at launch (main.ts) and `omp auth-gateway stdio` (`selectorCandidates`) read a role through
