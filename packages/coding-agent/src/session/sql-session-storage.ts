@@ -15,6 +15,7 @@ import {
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
+import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	type SessionAcquireOptions,
@@ -73,6 +74,10 @@ export interface SqlSessionStorageTransaction {
  * `SET LOCAL`, the transaction and its locks hold only on that connection,
  * and a wrapper that sends each message on any free connection runs the
  * store's statements outside the transaction the store opened.
+ * MySQL titled chunked reads also reserve one connection when available:
+ * `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`, `START TRANSACTION`,
+ * the read statements, then `COMMIT` and `release()`. The isolation setting
+ * applies only to that transaction. An opening or commit failure closes it.
  */
 export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTransaction {
 	release(): void | Promise<void>;
@@ -87,11 +92,13 @@ export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTr
  * On PostgreSQL the store sends nothing through the client's own `unsafe()`
  * or `transaction()`: it runs every statement on a connection that
  * `reserve()` gives it (see {@link SqlSessionStorageReservedConnection}), so
- * a PostgreSQL client must provide `reserve()`. MySQL and SQLite never call it.
+ * a PostgreSQL client must provide `reserve()`. MySQL titled chunked reads
+ * use it when available and otherwise use `transaction()` at its default
+ * isolation level. SQLite never calls it.
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
-	/** One server connection for the store alone (PostgreSQL); `Bun.SQL` provides it. */
+	/** One server connection for the store alone (PostgreSQL and MySQL reads); `Bun.SQL` provides it. */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
 	 * `Bun.SQL` exposes the parsed connection options here. We only consult
@@ -314,6 +321,7 @@ interface DialectQueries {
 	 * `affectedRows`, which counts 0 for a matched row the update left as it was).
 	 */
 	updateTitle: Statement;
+	titleRow: Statement;
 	/**
 	 * The session row's content and title columns and every part, in one
 	 * statement so they come from one snapshot.
@@ -610,6 +618,10 @@ interface TitleColumns {
 	title_updated_at?: string | null;
 }
 
+interface TitleRow extends TitleColumns {
+	mtime_ms: number | bigint | string;
+}
+
 interface ColumnRow {
 	column_name: string;
 }
@@ -708,6 +720,9 @@ interface ChunksPass {
 	 * queue's turn of its first query, right before it.
 	 */
 	mark?: string;
+	/** MySQL: the transaction whose snapshot this pass reads, never its end check. */
+	snapshot?: SqlSessionStorageTransaction;
+	title?: SessionTitleUpdate;
 	/**
 	 * MySQL: the session's last part as the first query saw it, its start and
 	 * its {@link partDigest}, and whether the pass fetched it.
@@ -719,7 +734,7 @@ interface ChunksPass {
 	first: number;
 	/** The end of the last part the pass read. */
 	next: number;
-	/** The queries whose bytes the pass yielded: the first one's head, and each page. */
+	/** Title and bytes from different queries require the same end check as two byte pages. */
 	sources: number;
 }
 
@@ -1158,7 +1173,7 @@ const SQLITE_WRITE_SLOTS = 1024;
 interface SqliteWrites {
 	/** Writes that can change every path: directory deletes. */
 	every: number;
-	/** Writes of the paths of each slot: appends, full writes and the swaps of staged ones, deletes, both paths of a rename. */
+	/** Writes that change a path's bytes or title, including both paths of a rename. */
 	readonly slots: Uint32Array;
 }
 
@@ -1250,6 +1265,23 @@ function run(
 			return value;
 		}),
 	);
+}
+
+/**
+ * Without SESSION or GLOBAL this changes only the next transaction on the
+ * reserved connection. MySQL refuses it inside a client-opened transaction.
+ */
+const MYSQL_SNAPSHOT_LEVEL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+
+async function endReadSnapshot(connection: SqlSessionStorageReservedConnection): Promise<void> {
+	try {
+		await connection.unsafe("COMMIT");
+	} catch (err) {
+		// A failed COMMIT may leave the snapshot open, so this connection cannot re-enter the pool.
+		await connection.close();
+		throw err;
+	}
+	await connection.release();
 }
 
 /**
@@ -1806,6 +1838,7 @@ function buildQueries(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
 				`mtime_ms = @mtime WHERE path = @path${mysql ? "" : " RETURNING path"}`,
 		),
+		titleRow: sql(`SELECT ${TITLE_COLUMNS}, mtime_ms FROM ${table} WHERE path = @path`),
 		// The title columns are the session row's; a part's row has none.
 		readFull: sql(
 			`SELECT 0 AS kind, 0 AS start_offset, content, ${TITLE_COLUMNS} FROM ${table} WHERE path = @path ` +
@@ -4569,13 +4602,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session on the server (a probe of a 256 MiB session took 5,723 ms instead
 	 * of 49 ms on MySQL 8.4). PostgreSQL and SQLite see it by row identity.
 	 *
-	 * Both end checks run once the bytes the read yielded come from more than
-	 * one query (the first query's head and a page, or two pages): when the
-	 * read ends, and also when its consumer closes it before that (a `break`
-	 * out of its loop, which resumes the read at its `yield` to return). A
-	 * closed read rejects its `return()` with the conflict, so the consumer's
-	 * loop throws it. Bytes from one query alone come from one snapshot and
-	 * need no check.
+	 * Both end checks also run on early return: a consumer that leaves its
+	 * loop must not accept a mix just because it stopped before the read
+	 * finished. One query's bytes need no check because they share a snapshot.
+	 *
+	 * SQLite counts a titled first query as a source even when all bytes come
+	 * from one later page, and its check passes compare title, source and time
+	 * too. MySQL reads from inside the title slot use one REPEATABLE READ
+	 * snapshot when reserve() is available. The snapshot ends and returns its
+	 * connection before the end digest query, so two readers cannot each hold
+	 * one connection while waiting for another in a pool of two.
 	 */
 	async *readChunks(
 		path: string,
@@ -4594,12 +4630,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		let failed = false;
 		try {
-			yield* this.#readPass(path, fromByte, pass, undefined, onTitle);
+			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
+				yield* this.#inReadSnapshot(snapshot => this.#readSnapshotPass(path, fromByte, pass, snapshot, onTitle));
+			} else {
+				yield* this.#readPass(path, fromByte, pass, undefined, onTitle);
+			}
 		} catch (err) {
 			failed = true;
 			throw err;
 		} finally {
-			// At the read's end, or where its consumer closed it, unless it is failing already.
+			// Also on early return, after the snapshot connection is back in the pool, unless the read failed.
 			if (!failed && pass.sources > 1) {
 				if (digestQuery && pass.digest) {
 					await this.#confirmChunksDigest(
@@ -4621,6 +4661,87 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * Keep the pass's snapshot only while it reads; its completion checks use
+	 * the pool after the transaction has ended and released its connection.
+	 */
+	async *#readSnapshotPass(
+		path: string,
+		fromByte: number,
+		pass: ChunksPass,
+		snapshot: SqlSessionStorageTransaction,
+		onTitle?: (title: SessionStorageReadTitle) => void,
+	): AsyncGenerator<Uint8Array> {
+		pass.snapshot = snapshot;
+		try {
+			yield* this.#readPass(path, fromByte, pass, undefined, onTitle);
+		} finally {
+			pass.snapshot = undefined;
+		}
+	}
+
+	/**
+	 * MySQL titled reads share one snapshot. Set only the reserved connection's
+	 * next transaction to REPEATABLE READ, leaving its session default alone.
+	 * A client without reserve() owns its transaction and isolation setting.
+	 */
+	async *#inReadSnapshot(
+		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<Uint8Array>,
+	): AsyncGenerator<Uint8Array> {
+		const reserving = this.#client.reserve?.();
+		if (!reserving) {
+			yield* this.#inClientTransaction(read);
+			return;
+		}
+		const connection = await reserving;
+		try {
+			await connection.unsafe(MYSQL_SNAPSHOT_LEVEL);
+			await connection.unsafe("START TRANSACTION");
+		} catch (err) {
+			await connection.close();
+			throw err;
+		}
+		let failed = false;
+		try {
+			yield* read(connection);
+		} catch (err) {
+			failed = true;
+			// Preserve the read's error even when ending its transaction fails too.
+			await endReadSnapshot(connection).catch(() => undefined);
+			throw err;
+		} finally {
+			if (!failed) await endReadSnapshot(connection);
+		}
+	}
+
+	async *#inClientTransaction(
+		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<Uint8Array>,
+	): AsyncGenerator<Uint8Array> {
+		const opened = Promise.withResolvers<SqlSessionStorageTransaction>();
+		const ended = Promise.withResolvers<void>();
+		const transaction = this.#client.transaction(async snapshot => {
+			opened.resolve(snapshot);
+			await ended.promise;
+		});
+		transaction.catch((err: unknown) => opened.reject(err));
+		const snapshot = await opened.promise;
+		let failed = false;
+		try {
+			yield* read(snapshot);
+		} catch (err) {
+			failed = true;
+			throw err;
+		} finally {
+			ended.resolve();
+			if (failed) await transaction.catch(() => undefined);
+			else await transaction;
+		}
+	}
+
+	#readChunksOne(pass: ChunksPass, query: Statement, values: StatementValues): Promise<SqlSessionStorageResult> {
+		return pass.snapshot ? run(pass.snapshot, query, values) : this.#readOne("readChunks", query, values);
+	}
+
+	/**
 	 * One pass of {@link readChunks} over `path` from `fromByte`, with the
 	 * checks of every page, recording in `pass` what the checks at the read's
 	 * end compare. It ends at the size its first query saw; with `length` (the
@@ -4638,11 +4759,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const [row] = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
-			return this.#readOne("readChunks", this.#q.readChunksStart, { path, offset: fromByte, row_from: rowFrom });
+			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from: rowFrom });
 		})) as ChunksStartRow[];
 		if (!row) throw enoent(path);
 		if (row.byte_len === null) throw this.#unmeasured(path);
-		onTitle?.(rowTitle(row));
+		pass.title = rowTitle(row);
+		onTitle?.(pass.title);
 		const size = rowNumber(row.byte_len);
 		if (row.tail_digest && row.tail_part !== null && row.tail_part !== undefined) {
 			pass.tail = { start: rowNumber(row.tail_part), digest: Buffer.from(row.tail_digest, "hex"), fetched: false };
@@ -4655,9 +4777,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let skip = Math.max(0, fromByte - pass.next);
 		// SQLite: the last part fetched, which the next page's query finds unchanged; none yet.
 		let last = this.#adapter === "sqlite" ? { last: -1, last_content: "" } : undefined;
+		// A separate title query contributes to the returned view even when one page holds all its bytes.
+		if (row.head?.byteLength || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) {
+			pass.sources++;
+		}
 		if (row.head && row.head.byteLength > 0) {
 			if (pass.digest) addChunkDigest(pass.digest, partDigest(fromByte, row.head));
-			pass.sources++;
 			const head = row.head.subarray(0, Math.max(0, stop - fromByte));
 			pass.hash?.update(head);
 			pass.yielded += head.byteLength;
@@ -4668,7 +4793,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// The first page starts at the part `fromByte` lies in, but spans from `fromByte` itself.
 			const end = Math.max(pass.next, fromByte) + span;
 			const parts = (await this.#exclusive(() =>
-				this.#readOne("readChunks", this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),
+				this.#readChunksOne(pass, this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),
 			)) as PartRow[];
 			if (parts.length === 0) throw new SessionReadConflictError(path);
 			pass.sources++;
@@ -4740,17 +4865,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (before === read.mark) return;
 		const yieldedHash = read.hash?.digest("hex");
 		const check = async (): Promise<void> => {
+			const checked: ChunksPass = { yielded: 0, first: 0, next: 0, sources: 0 };
 			let stored: { hash: string; bytes: number };
 			try {
-				stored = await digestStream(
-					this.#readPass(path, fromByte, { yielded: 0, first: 0, next: 0, sources: 0 }, read.yielded),
-				);
+				stored = await digestStream(this.#readPass(path, fromByte, checked, read.yielded));
 			} catch (err) {
 				// The session is gone: what the read yielded is no longer all there.
 				if (isEnoent(err)) throw new SessionReadConflictError(path);
 				throw err;
 			}
 			if (stored.bytes !== read.yielded || stored.hash !== yieldedHash) throw new SessionReadConflictError(path);
+			if (
+				fromByte < SESSION_TITLE_SLOT_BYTES &&
+				(checked.title?.title !== read.title?.title ||
+					checked.title?.source !== read.title?.source ||
+					checked.title?.updatedAt !== read.title?.updatedAt)
+			) {
+				throw new SessionReadConflictError(path);
+			}
 		};
 		await check();
 		// A write that made this pass read the read's mix again would have to do it once more to pass a second one.
@@ -4965,27 +5097,36 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	/** Rejects with `ENOENT`, writing nothing, when the table holds no row at `path`. */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		const values = {
+			path,
+			title: title.title ?? null,
+			title_source: title.source ?? null,
+			title_updated_at: title.updatedAt,
+			mtime: mtimeMs,
+		};
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
-			const result = await run(transaction, this.#q.updateTitle, {
-				path,
-				title: title.title ?? null,
-				title_source: title.source ?? null,
-				title_updated_at: title.updatedAt,
-				mtime: mtimeMs,
-			});
-			// MySQL counts only changed rows, so a matched row the update left as it was counts 0: look for it.
-			// The fences read with locks, so this look is the transaction's first consistent read, taken after
-			// the update locked the row it matched.
-			const updated =
-				this.#adapter === "mysql"
-					? result.affectedRows === 1 || (await run(transaction, this.#q.exists, { path })).length > 0
-					: result.length === 1;
-			// The throw rolls the transaction back.
-			if (!updated) throw enoent(path);
+			this.#wrote(path);
+			const result = await run(transaction, this.#q.updateTitle, values);
+			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
+			// Zero means either unchanged or absent. At READ COMMITTED a peer may insert a replacement
+			// after an absent-row update: only all four exact values establish success, not existence.
+			// Locking fences do not fix the snapshot, so this first consistent read follows the update.
+			if (this.#adapter === "mysql") {
+				const [row] = (await run(transaction, this.#q.titleRow, { path })) as TitleRow[];
+				if (
+					row &&
+					row.title === values.title &&
+					row.title_source === values.title_source &&
+					row.title_updated_at === values.title_updated_at &&
+					rowNumber(row.mtime_ms) === mtimeMs
+				) {
+					return;
+				}
+			}
+			throw enoent(path);
 		});
 	}
 
