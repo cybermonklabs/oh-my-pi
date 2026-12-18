@@ -31,6 +31,8 @@ export interface ModelCallGuard {
 export class ModelCallRefusedError extends Error {
 	readonly provider: string;
 	readonly model: string;
+	/** Set by `markHeldModelCall`: this failure is a held call's, so no provider judged it. */
+	declare readonly heldByModelCallGuard: true;
 
 	constructor(model: Model<Api>, reason: string) {
 		super(reason);

@@ -648,6 +648,27 @@ describe("RpcPromptResults", () => {
 		]);
 	});
 
+	// A call a model-call guard held sent nothing: its reply is no refusal, even when the guard's reason carries the
+	// code, so the result names no `cyber_policy` code. The control is the same text from a provider.
+	test.each([
+		{ name: "a held call's reply names no refusal code", held: true },
+		{ name: "the same text from a provider is the refusal (control)", held: false },
+	])("$name", async ({ held }) => {
+		const { frames, session, results } = createHarness();
+		session.isStreaming = true;
+		results.settle(results.begin("req_held"));
+		const errorMessage = "held after an earlier failure (code=cyber_policy)";
+		results.observe(
+			agentEnd([assistant({ stopReason: "error", errorMessage, ...(held ? { heldByModelCallGuard: true } : {}) })]),
+		);
+		await flushFrames();
+
+		const frame = frames[0] as { error?: { code?: string; retryable?: boolean } };
+		expect({ code: frame.error?.code, retryable: frame.error?.retryable }).toEqual(
+			held ? { code: undefined, retryable: false } : { code: "cyber_policy", retryable: false },
+		);
+	});
+
 	test("reports an interrupted prompt's own aborted run, not the replacement run still streaming", async () => {
 		const { frames, session, results } = createHarness();
 		const interrupted = results.begin("req_old");

@@ -1603,6 +1603,14 @@ export interface AssistantMessage {
 	 */
 	credentialUnavailable?: true;
 	/**
+	 * The reply of a model call a model-call guard held (`addModelCallGuard`): no request went out, so no provider
+	 * judged it, and it is no refusal whatever its `errorMessage` says (a guard's reason can name a refusal code).
+	 * omp's own record: set through `markHeldModelCall` / `markReplyOfHeldModelCall` and read through
+	 * `isHeldModelCall`, it is kept by a copy of the reply and in the session file (a file written before it reads
+	 * as not held), and no request to a provider or response of the gateway carries it.
+	 */
+	heldByModelCallGuard?: true;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the

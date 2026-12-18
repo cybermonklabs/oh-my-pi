@@ -2379,6 +2379,8 @@ export class TurnRecovery {
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
 			errorRetryAfterMs: message.errorRetryAfterMs,
+			// A held call's reply is no provider refusal, against whichever API it is classified.
+			heldByModelCallGuard: message.heldByModelCallGuard,
 		});
 		message.errorId = id;
 		return id;

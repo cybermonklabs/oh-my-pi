@@ -29,7 +29,7 @@
 
 import type { AuthGatewayStreamControl } from "../auth-gateway/types";
 import * as AIError from "../error";
-import type { AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
+import type { AssistantMessageEvent, AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
 
 export interface PiNativeParsedRequest {
 	modelId: string;
@@ -179,6 +179,25 @@ const SSE_DONE = SSE_ENCODER.encode("data: [DONE]\n\n");
 const SSE_KEEPALIVE = SSE_ENCODER.encode(": keepalive\n\n");
 const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
 
+/** The reply slots of an event the stream frames carry. */
+const EVENT_REPLY_KEYS = ["partial", "message", "error"] as const;
+
+/**
+ * `event` as the wire carries it: a reply that carries the held field (`heldByModelCallGuard`, omp's own record of a
+ * call a guard held) goes out without it. The event itself is sent when no reply of it carries the field.
+ */
+function wireEvent(event: AssistantMessageEvent): AssistantMessageEvent {
+	const slots = event as unknown as Record<string, unknown>;
+	let copy: Record<string, unknown> | undefined;
+	for (const key of EVENT_REPLY_KEYS) {
+		const reply = slots[key];
+		if (typeof reply !== "object" || reply === null || !("heldByModelCallGuard" in reply)) continue;
+		copy ??= { ...slots };
+		copy[key] = AIError.withoutHeldModelCallMark(reply);
+	}
+	return (copy ?? event) as unknown as AssistantMessageEvent;
+}
+
 /**
  * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
  *
@@ -232,7 +251,7 @@ export function encodeStream(
 				}, STREAM_KEEPALIVE_INTERVAL_MS);
 				for await (const event of events) {
 					if (cancelled) return;
-					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
+					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(wireEvent(event))}\n\n`));
 					if (event.type === "done" || event.type === "error") break;
 				}
 				if (!cancelled) {

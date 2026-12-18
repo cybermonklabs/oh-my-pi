@@ -1045,10 +1045,18 @@ export function isAccountPolicyError(error: unknown, api?: Api): boolean {
 }
 
 /**
- * The failures of model calls a model-call guard held (`model-call-guard.ts`): each `ModelCallRefusedError`, and the
- * failed reply a held call ends with. Kept by identity, so a failure's own object carries the fact, never its text.
+ * The field that records a model call a model-call guard held (`model-call-guard.ts`) on its failure: each
+ * `ModelCallRefusedError`, and the failed reply a held call ends with (`AssistantMessage.heldByModelCallGuard`). A
+ * field, so every copy of the reply and the session file keep it; never its text.
  */
-const heldModelCalls = new WeakSet<object>();
+const HELD_FIELD = "heldByModelCallGuard";
+
+/** An object that can carry the held field. */
+type HeldCarrier = { heldByModelCallGuard?: true };
+
+function setHeld(failure: object): void {
+	(failure as HeldCarrier)[HELD_FIELD] = true;
+}
 
 /** One model call, across its awaits and timers: the model it calls, and whether a guard held it. */
 interface ModelCallState {
@@ -1071,7 +1079,7 @@ export function runModelCall<T>(model: { provider: string; id: string }, fn: () 
 
 /** Records `failure` as the failure of a model call a guard held: no request went out for it. */
 export function markHeldModelCall(failure: object): void {
-	heldModelCalls.add(failure);
+	setHeld(failure);
 	const call = modelCallScope.getStore();
 	if (!call) return;
 	const held = failure as { provider?: unknown; model?: unknown };
@@ -1084,16 +1092,17 @@ export function markHeldModelCall(failure: object): void {
  * event stream calls it for every failed reply.
  */
 export function markReplyOfHeldModelCall(reply: object): void {
-	if (modelCallScope.getStore()?.held) heldModelCalls.add(reply);
+	if (modelCallScope.getStore()?.held) setHeld(reply);
 }
 
 /**
- * Marks `copy` as held when `original` is a held call's failure (`isHeldModelCall`), for a caller that publishes its
- * own copy of a reply (the agent loop's snapshots). It records the copy only: no model call is marked.
+ * `message` without the held field, for a serializer that sends whole replies on (the pi-native wire): the field is
+ * omp's own record and never leaves the process. Returns `message` itself when it carries none.
  */
-export function copyHeldModelCallMark<T extends object>(original: object, copy: T): T {
-	if (heldModelCalls.has(original)) heldModelCalls.add(copy);
-	return copy;
+export function withoutHeldModelCallMark<T extends object>(message: T): T {
+	if (!(HELD_FIELD in message)) return message;
+	const { [HELD_FIELD]: _held, ...rest } = message as T & HeldCarrier;
+	return rest as T;
 }
 
 /**
@@ -1104,7 +1113,7 @@ export function isHeldModelCall(error: unknown): boolean {
 	const seen = new Set<object>();
 	let link: unknown = error;
 	while (link !== null && typeof link === "object" && !seen.has(link)) {
-		if (heldModelCalls.has(link)) return true;
+		if ((link as HeldCarrier)[HELD_FIELD] === true) return true;
 		seen.add(link);
 		link = "cause" in link ? link.cause : undefined;
 	}
@@ -1256,7 +1265,8 @@ export function isGitHubCopilotPolicyDenial(
 /**
  * Classify a failed turn from its stored fields. Reads `errorMessage`, the
  * failure's own text; omp's display text (`errorDisplayMessage`) never feeds
- * classification.
+ * classification. A held call's reply (`heldByModelCallGuard`) carries no
+ * blocked-content flag, whatever its text reads as.
  */
 export function classifyMessage(message: {
 	api?: Api;
@@ -1266,6 +1276,7 @@ export function classifyMessage(message: {
 	errorMessage?: string;
 	errorStatus?: number;
 	errorRetryAfterMs?: number;
+	heldByModelCallGuard?: true;
 }): number {
 	const existingId = message.errorId;
 	const currentStatus = message.errorStatus ?? statusFromId(existingId);

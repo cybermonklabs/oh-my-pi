@@ -492,8 +492,7 @@ function snapshotAssistantContentBlock(block: AssistantContentBlock): AssistantC
 }
 
 function snapshotAssistantMessage(message: AssistantMessage): AssistantMessage {
-	// A held call's reply stays one in every copy the loop publishes or returns: no provider judged it.
-	return AIError.copyHeldModelCallMark(message, {
+	return {
 		...message,
 		content: message.content.map(snapshotAssistantContentBlock),
 		usage: {
@@ -502,7 +501,7 @@ function snapshotAssistantMessage(message: AssistantMessage): AssistantMessage {
 		},
 		disabledFeatures: message.disabledFeatures ? [...message.disabledFeatures] : undefined,
 		toolCallAbortMessages: message.toolCallAbortMessages ? { ...message.toolCallAbortMessages } : undefined,
-	});
+	};
 }
 
 /**
@@ -551,7 +550,7 @@ function snapshotAssistantMessageIncremental(
 			content[openIndex] = snapshotAssistantContentBlock(liveContent[openIndex]!);
 		}
 	}
-	return AIError.copyHeldModelCallMark(live, {
+	return {
 		...live,
 		content,
 		usage: {
@@ -560,7 +559,7 @@ function snapshotAssistantMessageIncremental(
 		},
 		disabledFeatures: live.disabledFeatures ? [...live.disabledFeatures] : undefined,
 		toolCallAbortMessages: live.toolCallAbortMessages ? { ...live.toolCallAbortMessages } : undefined,
-	});
+	};
 }
 
 /**
