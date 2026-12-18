@@ -1239,10 +1239,11 @@ export function collectPromotableAddedItemLines(diffText: string): Set<number> {
 /**
  * The options of every git call but the network call (`ls-remote`, see {@link hardenedGitEnv}): no fsmonitor,
  * untracked cache or tag pruning, no commit-graph (an optional cache: git reads a broken one as `error:` lines and
- * then the commits themselves, and the fixer takes any `error:` line from describe as a failure, so the cache off
- * leaves only missing objects to print one), each pathspec a literal path (so that a package directory named with a
- * glob character names only itself), no replacement objects (`refs/replace` would show one commit's tree for
- * another's), and each repository setting that changes what status or a diff shows set to git's default: a submodule
+ * then the commits themselves, and the fixer takes any `error:` line from describe as a failure), no grafts advice
+ * (the environment points git at an empty graft file, {@link hardenedGitEnv}), each pathspec a literal path (so that a
+ * package directory named with a glob character names only itself), no replacement objects (`refs/replace` would
+ * show one commit's tree or parents for another's), and each repository setting that changes what status or a diff
+ * shows set to git's default: a submodule
  * never hidden, every untracked file listed, modes and case read as they are, no line-ending conversion, no rename
  * detection, paths from the top, symlinks as symlinks, and no attributes or ignore rules from a file the
  * configuration names. The diffs do not rest on these settings: each passes {@link DIFF_OPTIONS}. The environment
@@ -1252,6 +1253,8 @@ export function collectPromotableAddedItemLines(diffText: string): Set<number> {
 const GIT_OPTIONS = [
 	"-c",
 	"core.commitGraph=false",
+	"-c",
+	"advice.graftFileDeprecated=false",
 	"-c",
 	"core.fsmonitor=false",
 	"-c",
@@ -1339,11 +1342,13 @@ function gitArgs(args: readonly string[]): string[] {
 /**
  * `base` without configuration from the user (an empty global file), the system (GIT_CONFIG_NOSYSTEM) or the
  * environment (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and its keys), with no system attributes, no replacement
- * objects, git's own English messages (LC_ALL=C: the fixer reads `git describe`'s, and a translated git would hide
- * them) and, within a verify, no lazy fetch ({@link fetchless}), so that what git shows depends on the repository and
- * {@link GIT_OPTIONS} only. Every git call of the fixer runs with it (the plain run, `--check`, `--release`, the
- * backfill and `--verify-compose` alike) but one: the network call (`ls-remote` of `--tags-remote`), which keeps the
- * caller's configuration, since it may hold what reaching the remote needs.
+ * objects and no grafts (GIT_GRAFT_FILE=/dev/null: `info/grafts` rewrites a commit's parents, so that describe and
+ * every ancestry read would walk another history than the commits hold), git's own English messages (LC_ALL=C: the
+ * fixer reads `git describe`'s, and a translated git would hide them) and, within a verify, no lazy fetch
+ * ({@link fetchless}), so that what git shows depends on the repository's objects and {@link GIT_OPTIONS} only.
+ * Every git call of the fixer runs with it (the plain run, `--check`, `--release`, the backfill and `--verify-compose`
+ * alike) but one: the network call (`ls-remote` of `--tags-remote`), which keeps the caller's configuration, since
+ * it may hold what reaching the remote needs.
  */
 function hardenedGitEnv(base: GitEnv): GitEnv {
 	const env: GitEnv = {};
@@ -1357,6 +1362,7 @@ function hardenedGitEnv(base: GitEnv): GitEnv {
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ATTR_NOSYSTEM: "1",
 		GIT_NO_REPLACE_OBJECTS: "1",
+		GIT_GRAFT_FILE: "/dev/null",
 		LC_ALL: "C",
 		...(fetchless() ? { GIT_NO_LAZY_FETCH: "1" } : {}),
 	};
@@ -1411,7 +1417,9 @@ export async function resolveRepoRoot(repoRoot: string | undefined): Promise<str
  * describe", with no `error:` line). Any `error:` line throws, naming git's error, whatever describe's exit: describe
  * walks the history, and a commit it cannot read (a partial or damaged clone that lacks one) prints "error: Could not
  * read <commit>" and walks on, so it either finds no tag (exit 128) or an older tag by another parent (exit 0). Either
- * way the baseline would be another one than a full clone's.
+ * way the baseline would be another one than a full clone's. Other repository or environment read errors (an
+ * unreadable tag object, an object directory in GIT_ALTERNATE_OBJECT_DIRECTORIES that does not exist) throw too,
+ * even when describe still finds the right tag: the run fails closed.
  */
 async function latestTag(repoRoot: string, head: string): Promise<string> {
 	const run = await runGit(
@@ -1430,6 +1438,19 @@ async function changelogBaselineCommit(repoRoot: string): Promise<string | undef
 }
 
 /**
+ * Refuses a shallow repository: `git describe` stops at its boundary and finds no tag, or an older one, with no
+ * error, so a baseline read there is another one than a full clone's. scripts/release.ts runs it before its first
+ * write, so that a release never stops half-written.
+ */
+export async function refuseShallowHistory(repoRoot: string): Promise<void> {
+	if ((await git(["rev-parse", "--is-shallow-repository"], repoRoot)).trim() === "true") {
+		throw new Error(
+			`${repoRoot} is a shallow clone, so git describe cannot find the latest version tag, the CHANGELOG step's baseline: fetch the whole history first (git fetch --unshallow), or use a full clone`,
+		);
+	}
+}
+
+/**
  * The diff/scan floor for both operations. Prefer the `clog` baseline (the last
  * authoritative changelog rewrite) over the latest version tag whenever the
  * baseline is newer — i.e. a `--recover` landed after the last release. Once the
@@ -1444,13 +1465,7 @@ async function changelogBaselineCommit(repoRoot: string): Promise<string | undef
  */
 async function resolveSince(repoRoot: string, since: string | undefined, head: string): Promise<string> {
 	if (since) return since;
-	// describe stops at a shallow clone's boundary and finds no tag, or an older one, with no error: the baseline
-	// would be another one than a full clone's.
-	if ((await git(["rev-parse", "--is-shallow-repository"], repoRoot)).trim() === "true") {
-		throw new Error(
-			`${repoRoot} is a shallow clone, so git describe cannot find the latest version tag below ${head}: fetch the whole history first (git fetch --unshallow), or pass --since`,
-		);
-	}
+	await refuseShallowHistory(repoRoot);
 	const versionTag = await latestTag(repoRoot, head);
 	const baseline = await changelogBaselineCommit(repoRoot);
 	if (!baseline) return versionTag;

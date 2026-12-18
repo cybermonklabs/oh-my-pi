@@ -3853,6 +3853,95 @@ describe("--verify-compose fetches no object", () => {
 		}
 	});
 
+	it("reads the commits' own history in a clone whose info/grafts makes the head a root, on --check and on the verify (GPT's case)", async () => {
+		const { repoRoot, shallow } = await shallowRepo(true);
+		try {
+			const git = fixtureGit(repoRoot);
+			const head = (await git("rev-parse", "HEAD")).text().trim();
+			await Bun.write(path.join(repoRoot, ".git", "info", "grafts"), `${head}\n`);
+			// The control: git itself now walks no further than the head, and the clone is not shallow.
+			expect((await git("rev-parse", "--is-shallow-repository")).text().trim()).toBe("false");
+			const grafted = await git("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD").nothrow();
+			expect(grafted.stderr.toString()).toContain("No tags can describe");
+
+			const check = await runRelease(repoRoot, "--check");
+			const verify = await runVerifyAsIs(repoRoot, "HEAD", "--plain");
+
+			// As the full history without the graft: v1.0.0 is the baseline, and `- Late.` moves to [Unreleased].
+			expect(check.stdout).toContain("since v1.0.0");
+			expect(check.exitCode).toBe(1);
+			expect(verify.exitCode).toBe(1);
+			expect(verify.stderr).toContain("is not the fixer's output");
+		} finally {
+			for (const directory of [repoRoot, shallow]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("reads the commits' own history whatever a replace ref says, on --check and on the verify", async () => {
+		const { repoRoot, shallow } = await shallowRepo(true);
+		try {
+			const git = fixtureGit(repoRoot);
+			// A replacement that gives the head no parents, as the graft above does.
+			await git("replace", "--graft", "HEAD");
+			const replaced = await git("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD").nothrow();
+			expect(replaced.stderr.toString()).toContain("No tags can describe");
+
+			const check = await runRelease(repoRoot, "--check");
+			const verify = await runVerifyAsIs(repoRoot, "HEAD", "--plain");
+
+			expect(check.stdout).toContain("since v1.0.0");
+			expect(check.exitCode).toBe(1);
+			expect(verify.exitCode).toBe(1);
+			expect(verify.stderr).toContain("is not the fixer's output");
+		} finally {
+			for (const directory of [repoRoot, shallow]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("bun scripts/release.ts refuses a shallow checkout in its preflight, before it changes any file (GPT's case)", async () => {
+		const origin = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-origin-"));
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-shallow-"));
+		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
+		try {
+			const source = fixtureGit(origin);
+			await source("init", "-q", "-b", "main");
+			await Bun.write(path.join(origin, "packages/foo/package.json"), '{ "name": "foo", "version": "1.1.0" }\n');
+			await Bun.write(path.join(origin, FOO), fooChangelog(["Fixed", ["- A."]]));
+			await source("add", "-A");
+			await source("commit", "-qm", "1.0.0");
+			await source("tag", "v1.0.0");
+			await Bun.write(path.join(origin, "README.md"), "readme\n");
+			await source("add", "README.md");
+			await source("commit", "-qm", "1.1.0");
+			await source("tag", "v1.1.0");
+			// A tagged depth-one checkout: describe still answers v1.1.0, so the old preflight passed it.
+			await fixtureGit(clone)("clone", "--quiet", "--depth=1", `file://${origin}`, ".");
+			// The preflight needs bazel on PATH; the first write (step 2) runs `sd`, which here only records the call.
+			const steps = path.join(shims, "steps");
+			await Bun.write(path.join(shims, "bazelisk"), "#!/bin/sh\nexit 0\n");
+			await Bun.write(path.join(shims, "sd"), `#!/bin/sh\necho sd >> "${steps}"\nexit 1\n`);
+			for (const tool of ["bazelisk", "sd"]) await fs.chmod(path.join(shims, tool), 0o755);
+
+			const run = await $`${process.execPath} ${path.join(import.meta.dir, "release.ts")} patch`
+				.cwd(clone)
+				.env({
+					...process.env,
+					PATH: `${shims}:${process.env.PATH}`,
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_CONFIG_SYSTEM: "/dev/null",
+				})
+				.quiet()
+				.nothrow();
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr.toString()).toContain("is a shallow clone");
+			expect(await Bun.file(steps).exists()).toBe(false);
+			expect((await fixtureGit(clone)("status", "--porcelain")).text()).toBe("");
+		} finally {
+			for (const directory of [origin, clone, shims]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	it("passes a clone whose commit-graph is broken but whose commits are all there (GPT's case), beside the missing-commit rows that fail", async () => {
 		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
 		try {

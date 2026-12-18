@@ -14,7 +14,7 @@
  */
 import { $, Glob } from "bun";
 import { compareVersions } from "../packages/utils/src/version.ts";
-import { runChangelogFixer } from "./fix-changelogs";
+import { refuseShallowHistory, runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
 
 const changelogGlob = new Glob("packages/*/CHANGELOG.md");
@@ -300,6 +300,18 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	console.log("  Working directory clean");
 
 	await checkUpToDate();
+
+	// Step 5's CHANGELOG fixer reads its baseline with git describe, which a shallow clone answers wrongly, so the
+	// fixer refuses one. Refuse it here, before step 2 rewrites the first file.
+	if (versionOrBump !== "canary") {
+		try {
+			await refuseShallowHistory(process.cwd());
+		} catch (error) {
+			console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+			process.exit(1);
+		}
+		console.log("  Full history (the CHANGELOG step's baseline)");
+	}
 
 	const nixBunDepsGenerator = resolveNixBunDepsGenerator();
 	console.log(`  Nix dependency generator: ${nixBunDepsGenerator.kind}`);
