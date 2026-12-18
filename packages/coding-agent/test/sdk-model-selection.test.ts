@@ -47,7 +47,7 @@ import {
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { postmortem, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
@@ -1334,6 +1334,94 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					expect(await planYoloInto([])).toEqual({
 						error: expect.stringContaining(`Model "${flat.id}" not found`),
 					});
+				});
+			});
+
+			// `--model <refused selector>:<level>` (`omp -p` takes the same path): the generic not-found result carries no
+			// refused copy, and the colon used to stop the launch before the chain was read. A valid suffix keeps its
+			// level through the deferred selection; an invalid one still stops the launch.
+			describe("a refused selector with a thinking suffix at launch", () => {
+				const [chainModel] = getBundledModels("anthropic").filter(model => model.id.startsWith("claude-"));
+				if (!chainModel) throw new Error("Expected a bundled anthropic chat model");
+				const chainEntry = `anthropic/${chainModel.id}`;
+				/** The model and thinking level `--model <model>` starts on, or the launch's exit codes and error output. */
+				const cliStart = (model: string) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						const settings = Settings.isolated({ "retry.fallbackChains": { [flat.id]: [chainEntry] } });
+						const exits: number[] = [];
+						const errors: string[] = [];
+						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+							exits.push(code ?? 0);
+							throw new Error(`launch exited with ${code}`);
+						});
+						vi.spyOn(process.stderr, "write").mockImplementation(((text: string | Uint8Array) => {
+							errors.push(String(text));
+							return true;
+						}) as typeof process.stderr.write);
+						try {
+							const options = await buildCliSessionOptions(
+								parseArgs(["--model", model]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								settings,
+							);
+							vi.restoreAllMocks();
+							const { session } = await createAgentSession({
+								...options,
+								cwd: tempDir,
+								agentDir: tempDir,
+								authStorage,
+								modelRegistry,
+								settings,
+								sessionManager: SessionManager.inMemory(),
+								disableExtensionDiscovery: true,
+								extensions: [],
+								skills: [],
+								contextFiles: [],
+								promptTemplates: [],
+								slashCommands: [],
+								enableMCP: false,
+								enableLsp: false,
+								skipPythonPreflight: true,
+								rules: [],
+								preloadedCustomToolPaths: [],
+								toolNames: ["read"],
+							});
+							try {
+								return {
+									started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+									thinking: String(session.configuredThinkingLevel()),
+									isFallback: session.servingModel?.isFallback,
+								};
+							} finally {
+								await session.dispose();
+							}
+						} catch {
+							return { exits, error: errors.join("") };
+						} finally {
+							vi.restoreAllMocks();
+						}
+					});
+
+				for (const level of ["high", "auto"] as const) {
+					test(`\`--model <selector>:${level}\` starts on the chain's entry at that level`, async () => {
+						expect(await cliStart(`${flat.id}:${level}`)).toEqual({
+							started: chainEntry,
+							thinking: level,
+							isFallback: true,
+						});
+					});
+				}
+
+				test("`--model <selector>:<invalid level>` still stops the launch", async () => {
+					// The control: an invalid thinking suffix is no selector to defer.
+					const outcome = await cliStart(`${flat.id}:bogus`);
+					expect(outcome).toEqual({ exits: [1], error: expect.stringContaining("bogus") });
 				});
 			});
 

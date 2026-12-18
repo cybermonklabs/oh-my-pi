@@ -280,9 +280,11 @@ export function registrySwapCredentials(
 
 /**
  * The match a session refuses to start `selector` on: its match among `models` (the enabled catalog), where that is
- * another provider's copy without credentials ({@link swapsToUncredentialedProvider}). Startup (`sdk.ts`) and a
- * typed selector ({@link resolveTypedModelSelector}) both ask this one question, so a selector is refused, and its
- * chain read, the same way on both paths, whether or not the provider it names lists other models.
+ * another provider's copy without credentials ({@link swapsToUncredentialedProvider}). Startup (`sdk.ts`, `main.ts`)
+ * and a typed selector ({@link resolveTypedModelSelector}) all ask this one question, so a selector is refused, and its
+ * chain read, the same way on every path, whether or not the provider it names lists other models. A valid
+ * `:<level>` suffix matches as the selector it qualifies; an invalid one matches nothing, as for `--model`
+ * (`resolveCliModel`).
  */
 export function refusedSwapMatch(
 	selector: string,
@@ -290,7 +292,9 @@ export function refusedSwapMatch(
 	preferences: ModelMatchPreferences | undefined,
 	credentials: SwapCredentials,
 ): Model | undefined {
-	const match = parseModelPattern(selector, models, preferences).model;
+	const match = parseModelPattern(selector, models, preferences, {
+		allowInvalidThinkingSelectorFallback: false,
+	}).model;
 	return match && swapsToUncredentialedProvider(selector, match, credentials) ? match : undefined;
 }
 

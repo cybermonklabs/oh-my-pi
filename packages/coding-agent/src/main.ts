@@ -51,6 +51,7 @@ import { ModelRegistry } from "./config/model-registry";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
 	disabledProviderIds,
+	enabledProviderModels,
 	expandRoleAlias,
 	getModelMatchPreferences,
 	resolveCliModel,
@@ -110,7 +111,12 @@ import {
 	SessionModelRestoreError,
 } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
-import { resolveTypedModelSelector, type TypedModelSelectorResolution } from "./session/retry-fallback-chains";
+import {
+	refusedSwapMatch,
+	registrySwapCredentials,
+	resolveTypedModelSelector,
+	type TypedModelSelectorResolution,
+} from "./session/retry-fallback-chains";
 import { createAuthStorageSettingsSync, describeAuthBrokerStartupError } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
 import { turnTailReducer } from "./session/exit-diagnostics";
@@ -1833,11 +1839,26 @@ export async function buildSessionOptions(
 		if (matchedAfterMissingRolePattern) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = parsed.model;
-		} else if (resolved.refusedSwap) {
+		} else if (
+			resolved.refusedSwap ||
+			refusedSwapMatch(
+				parsed.provider ? `${parsed.provider}/${parsed.model}` : parsed.model,
+				enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(activeSettings)),
+				modelMatchPreferences,
+				registrySwapCredentials(modelRegistry),
+			)
+		) {
 			// The selector matched another provider's model that has no credentials yet;
 			// an extension may still supply them, and the post-extension resolution
-			// refuses the swap again if it does not.
-			options.modelPattern = parsed.model;
+			// refuses the swap again if it does not, or serves the selector's chain. The
+			// one refused-copy check startup and a typed selector share also sees a
+			// selector `resolveCliModel` reports as plain not-found (a provider that
+			// lists other models, a `:<level>` suffix); a valid suffix stays on the
+			// pattern for the deferred selection, and an invalid one matches nothing.
+			options.modelPattern =
+				parsed.provider && !parsed.model.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
+					? `${parsed.provider}/${parsed.model}`
+					: parsed.model;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
