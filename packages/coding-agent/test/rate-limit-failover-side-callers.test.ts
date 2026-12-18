@@ -1065,6 +1065,10 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		const registry = {
 			getAll: () => asEmbedding(modelRegistry.getAll()),
 			getAvailable: () => asEmbedding(modelRegistry.getAvailable()),
+			find: (provider: string, id: string) => modelRegistry.find(provider, id),
+			hasProvider: (provider: string) => modelRegistry.hasProvider(provider),
+			hasConfiguredAuth: (model: Model) => modelRegistry.hasConfiguredAuth(model),
+			hasConfiguredProviderNameAuth: (name: string) => modelRegistry.hasConfiguredProviderNameAuth(name),
 		};
 		const settings = Settings.isolated({
 			...RETRY_SETTINGS,
@@ -1103,6 +1107,10 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		const registry = {
 			getAll: () => asEmbedding(modelRegistry.getAll()),
 			getAvailable: () => asEmbedding(modelRegistry.getAvailable()),
+			find: (provider: string, id: string) => modelRegistry.find(provider, id),
+			hasProvider: (provider: string) => modelRegistry.hasProvider(provider),
+			hasConfiguredAuth: (model: Model) => modelRegistry.hasConfiguredAuth(model),
+			hasConfiguredProviderNameAuth: (name: string) => modelRegistry.hasConfiguredProviderNameAuth(name),
 		};
 		const settings = Settings.isolated({
 			...RETRY_SETTINGS,

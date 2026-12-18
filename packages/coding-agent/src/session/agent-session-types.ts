@@ -184,6 +184,8 @@ export interface Prewalk {
 export interface PlanYolo {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The selector `target` stands in for, whose chain served it; the handoff records it with the model. */
+	fallbackOf?: ModelFallbackOf;
 }
 
 /** Details shown when confirming a usage-reserve-triggered model fallback. */

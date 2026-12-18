@@ -20,10 +20,16 @@ import {
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
+import {
+	formatModelStringWithRouting,
+	getModelMatchPreferences,
+	normalizeModelPatternList,
+	resolveCliModel,
+} from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { resolveUnservedSelectorChain, type UnservedChainRegistry } from "../session/retry-fallback-chains";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
 /** Names the caller in the gateway's logs. */
@@ -33,26 +39,43 @@ const STDIO_PEER = "stdio";
  * The models a request naming `selector` may run on, in order: the model
  * `--model` would pick (the first entry of a comma list that resolves), then
  * that model's configured `retry.fallbackChains` (its role's chain when the
- * entry named a role; never the role's built-in priority list). Empty when no
- * entry resolves.
+ * entry named a role; never the role's built-in priority list). An entry that
+ * names no model this process may run on (another provider's copy without
+ * credentials, a role whose models cannot serve) runs on the entries of its
+ * own chain that can, as a session does ({@link resolveUnservedSelectorChain}).
+ * Empty when no entry resolves.
  */
 export function selectorCandidates(
 	selector: string,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable">,
+	registry: UnservedChainRegistry,
 ): Model<Api>[] {
 	const available = registry.getAvailable();
-	for (const pattern of normalizeModelPatternList(selector)) {
-		const { model, configuredRole } = resolveCliModel({ cliModel: pattern, modelRegistry: registry, settings });
-		if (!model) continue;
-		const chain = expandOnlineTinyModelFallbacks(model, settings, available, configuredRole);
+	const unique = (models: Model<Api>[]): Model<Api>[] => {
 		const seen = new Set<string>();
-		return [model, ...chain].filter(candidate => {
+		return models.filter(candidate => {
 			const key = formatModelStringWithRouting(candidate);
 			if (seen.has(key)) return false;
 			seen.add(key);
 			return true;
 		});
+	};
+	for (const pattern of normalizeModelPatternList(selector)) {
+		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: registry, settings });
+		const { model, configuredRole } = resolved;
+		if (model) return unique([model, ...expandOnlineTinyModelFallbacks(model, settings, available, configuredRole)]);
+		if (resolved.disabledProvider !== undefined) continue;
+		const chain = resolveUnservedSelectorChain({
+			selector: pattern.trim(),
+			role:
+				configuredRole !== undefined
+					? { name: configuredRole, patterns: resolved.configuredPatterns ?? [] }
+					: undefined,
+			settings,
+			modelRegistry: registry,
+			preferences: getModelMatchPreferences(settings),
+		});
+		if (chain && chain.entries.length > 0) return unique(chain.entries.map(entry => entry.model));
 	}
 	return [];
 }
@@ -66,7 +89,7 @@ export function selectorCandidates(
 export function createSelectorRouter(
 	storage: AuthStorage,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable">,
+	registry: UnservedChainRegistry,
 ): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.

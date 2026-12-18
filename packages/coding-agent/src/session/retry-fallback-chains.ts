@@ -251,6 +251,12 @@ export function chainServedNotice(selector: string, refused: RefusedMatch | unde
  */
 export type TypedModelSelectorResolution = ResolveCliModelResult & { fallbackOf?: ModelFallbackOf };
 
+/** What {@link resolveUnservedSelectorChain} reads of a model registry. */
+export type UnservedChainRegistry = Pick<
+	ModelRegistry,
+	"getAll" | "getAvailable" | "find" | "hasProvider" | "hasConfiguredAuth" | "hasConfiguredProviderNameAuth"
+>;
+
 /**
  * The credential questions a provider swap is judged by ({@link SwapCredentials}), asked of `modelRegistry`: the
  * matched model's own provider, and the provider name the selector typed, in any case.
@@ -332,7 +338,7 @@ export function resolveTypedModelSelector(args: {
  */
 export function absentModelChainContext(
 	settings: Settings,
-	modelRegistry: ModelRegistry,
+	modelRegistry: RetryFallbackModelLookup,
 ): RetryFallbackResolutionContext {
 	return {
 		chains: cfgRetryFallbackChains.get(settings),
@@ -348,7 +354,7 @@ export function absentModelChainContext(
  */
 export function roleChainContext(
 	settings: Settings,
-	modelRegistry: ModelRegistry,
+	modelRegistry: RetryFallbackModelLookup,
 	role: string,
 ): RetryFallbackResolutionContext {
 	return {
@@ -388,7 +394,7 @@ export function resolveUnservedSelectorChain(args: {
 	selector: string;
 	role: { name: string; patterns: readonly string[] } | undefined;
 	settings: Settings;
-	modelRegistry: ModelRegistry;
+	modelRegistry: UnservedChainRegistry;
 	preferences?: ModelMatchPreferences;
 }): UnservedSelectorChain | undefined {
 	const { selector, role, settings, modelRegistry, preferences } = args;

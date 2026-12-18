@@ -52,7 +52,7 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { cfgPrewalkEnabled, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 describe("createAgentSession deferred model pattern resolution", () => {
 	let tempDir: string;
@@ -1089,6 +1089,41 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					const { armed, warnings } = await launch([], deferred);
 					expect(armed).toBeUndefined();
 					expect(warnings).toEqual([expect.stringContaining(`prewalk disabled — Model "${flat.id}" not found`)]);
+				});
+
+				/** The plan-yolo hand-off `buildSessionOptions` gives `--plan-yolo --plan-yolo-into <refused selector>`. */
+				const planYoloInto = (chain: string[]) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						try {
+							const options = await buildCliSessionOptions(
+								parseArgs(["--model", startSelector, "--plan-yolo", "--plan-yolo-into", flat.id]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								Settings.isolated({ "retry.fallbackChains": { [flat.id]: chain } }),
+							);
+							const target = options.planYolo?.target;
+							return {
+								target: target ? `${target.provider}/${target.id}` : undefined,
+								fallbackOf: options.planYolo?.fallbackOf?.selector,
+							};
+						} catch (error) {
+							return { error: error instanceof Error ? error.message : String(error) };
+						}
+					});
+
+				test("`--plan-yolo-into` hands off to the chain's entry, as the selector's fallback", async () => {
+					expect(await planYoloInto([chainEntry])).toEqual({ target: chainEntry, fallbackOf: flat.id });
+				});
+
+				test("`--plan-yolo-into` still refuses where the chain is empty", async () => {
+					expect(await planYoloInto([])).toEqual({
+						error: expect.stringContaining(`Model "${flat.id}" not found`),
+					});
 				});
 			});
 

@@ -110,6 +110,7 @@ import {
 	SessionModelRestoreError,
 } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
+import { resolveTypedModelSelector, type TypedModelSelectorResolution } from "./session/retry-fallback-chains";
 import { createAuthStorageSettingsSync, describeAuthBrokerStartupError } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
 import { turnTailReducer } from "./session/exit-diagnostics";
@@ -1988,11 +1989,30 @@ export async function buildSessionOptions(
 		throw new Error("--plan-yolo-into requires --plan-yolo");
 	}
 	if (parsed.planYolo) {
-		const rolePattern = expandRoleAlias(parsed.planYoloInto ?? "@smol", activeSettings);
-		const resolved = resolveCliModel({ cliModel: rolePattern, modelRegistry, preferences: modelMatchPreferences });
+		const requested = parsed.planYoloInto ?? "@smol";
+		const rolePattern = expandRoleAlias(requested, activeSettings);
+		let resolved: TypedModelSelectorResolution = resolveCliModel({
+			cliModel: rolePattern,
+			modelRegistry,
+			preferences: modelMatchPreferences,
+		});
+		// A target that names no model the session may start on hands off to its chain's first entry with
+		// credentials, as a typed or prewalk target does; an empty or exhausted chain keeps the refusal below.
+		if (!resolved.model) {
+			const served = resolveTypedModelSelector({
+				selector: requested,
+				settings: activeSettings,
+				modelRegistry,
+				preferences: modelMatchPreferences,
+			});
+			if (served.fallbackOf) {
+				resolved = served;
+				warn(served.fallbackOf.notice);
+			}
+		}
 		if (resolved.warning) warn(resolved.warning);
 		if (resolved.error || !resolved.model) {
-			throw new Error(resolved.error ?? `Model "${parsed.planYoloInto ?? "@smol"}" not found`);
+			throw new Error(resolved.error ?? `Model "${requested}" not found`);
 		}
 		if (disabledProviders.has(resolved.model.provider)) {
 			throw new Error(
@@ -2002,7 +2022,11 @@ export async function buildSessionOptions(
 		if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
 			throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
 		}
-		options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
+		options.planYolo = {
+			target: resolved.model,
+			thinkingLevel: resolved.thinkingLevel,
+			...(resolved.fallbackOf ? { fallbackOf: resolved.fallbackOf } : {}),
+		};
 	}
 
 	// Thinking level
