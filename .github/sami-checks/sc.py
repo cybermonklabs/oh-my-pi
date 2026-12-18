@@ -115,6 +115,7 @@ TS_SMALL = (
     ("utils", "packages/utils", 900, ["test"]),
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
+    ("catalog-degraded-fetch", "packages/catalog", 300, ["./test/model-manager-degraded-fetch.test.ts"]),
 )
 PI_SHELL = "pi-shell"
 # The gVisor rows (sami-checks-gvisor.yml): the pi-shell set, one libtest process per binary, over

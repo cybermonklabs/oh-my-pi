@@ -439,6 +439,15 @@ function contextWindowKey(model: { provider: string; id: string }): string {
 	return `${model.provider}\u0000${model.id}`;
 }
 
+/**
+ * A stored discovery row's identity: the models it holds, or "" for no row. Two reads give the same identity only when
+ * the row still holds the same data; a write that restamps the same models (a failed refresh re-persisting them) keeps
+ * it.
+ */
+function cacheRowIdentity(entry: { models: readonly unknown[] } | null): string {
+	return entry === null ? "" : JSON.stringify(entry.models);
+}
+
 /** The context window a model runs with by default, and the larger one extended context opts it into. */
 export interface ContextWindowTiers {
 	standard: number;
@@ -631,6 +640,9 @@ export class ModelRegistry {
 	// A catalog row refitted to the other tier by `fitContextWindow`; a row has only one other tier.
 	#refittedRows = new WeakMap<Model<Api>, Model<Api>>();
 	#lastDiscoveryWarnings: Map<string, string> = new Map();
+	// Per provider, then per normalized probed endpoint, the metadata endpoints its last degraded discovery missed, so
+	// each change is warned once; a complete roster discovery clears the provider's entries.
+	#lastDegradedDiscoveryWarnings: Map<string, Map<string, string>> = new Map();
 	// Runtime extension model overlays — persist across refresh() cycles so that
 	// models registered by extensions survive the model selector's offline reload.
 	#runtimeModelOverlays: CustomModelOverlay[] = [];
@@ -1361,7 +1373,11 @@ export class ModelRegistry {
 			discoveryConfig.discovery.type === "lm-studio"
 				? await discoverLmStudioModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						{
+							...this.#nonResolvingDiscoveryContext(),
+							reportDegradedDiscovery: (endpoint, endpoints) =>
+								this.#warnProviderDiscoveryDegraded(discoveryConfig.provider, endpoint, endpoints),
+						},
 						discoveryConfig.discovery.timeoutMs,
 					)
 				: await discoverLlamaCppModelRuntimeMetadata(
@@ -3188,6 +3204,9 @@ export class ModelRegistry {
 		const cached = await runInSlices(
 			readModelCacheSteps<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath),
 		);
+		// What this discovery read: a degraded result carries data from it (the known models), so it is written only
+		// over the same row (see shouldWriteCache below).
+		const readRow = cacheRowIdentity(cached);
 		const cacheOlderThanConfig = cached !== null && this.#isDiscoveryCacheOlderThanModelsConfig(cached.updatedAt);
 		const bypassFreshCache = providerConfig.discovery.type === "llama.cpp" && strategy === "online-if-uncached";
 		const effectiveStrategy =
@@ -3219,13 +3238,28 @@ export class ModelRegistry {
 		const providerId = providerConfig.provider;
 		let discoveryError: string | undefined;
 		let discoveryAuthRejected = false;
+		// The last fetch's degraded-discovery reports (at most one per fetch).
+		const degradedReports: { endpoint: string; endpoints: readonly string[] }[] = [];
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				// The cache keeps the endpoint's own rows; user overrides apply to what is served.
-				const models = await discoverModelsByProviderType(requestConfig, this.#discoveryContext());
+				degradedReports.length = 0;
+				const models = await discoverModelsByProviderType(requestConfig, {
+					...this.#discoveryContext(),
+					knownModels: cached?.models,
+					reportDegradedDiscovery: (endpoint, endpoints) => {
+						degradedReports.push({ endpoint, endpoints });
+					},
+				});
 				this.#lastDiscoveryWarnings.delete(providerId);
+				const report = degradedReports.at(-1);
+				if (report) {
+					this.#warnProviderDiscoveryDegraded(providerId, report.endpoint, report.endpoints);
+				} else {
+					this.#lastDegradedDiscoveryWarnings.delete(providerId);
+				}
 				return models.map(toModelSpec);
 			} catch (error) {
 				discoveryError = error instanceof Error ? error.message : String(error);
@@ -3253,6 +3287,16 @@ export class ModelRegistry {
 			cacheProviderId,
 			cacheTtlMs,
 			fetchDynamicModels,
+			// A degraded roster is cached non-authoritatively: it serves until the short retry, not for the whole TTL,
+			// and a later complete discovery replaces it.
+			isDynamicFetchDegraded: () => degradedReports.length > 0,
+			// A complete result always writes. A degraded result carries known data from the row this discovery read, so
+			// it writes only while that row is still the stored one: a discovery that wrote since (a complete one that
+			// saved a model as chat, or another degraded one) holds newer data. The manager calls this in the write step's
+			// own synchronous turn, before its transaction.
+			shouldWriteCache: () =>
+				degradedReports.length === 0 ||
+				cacheRowIdentity(readModelCache<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath)) === readRow,
 		});
 		const result = await manager.refresh(effectiveStrategy);
 		const status = discoveryError
@@ -3306,6 +3350,31 @@ export class ModelRegistry {
 			fetch: this.#fetch,
 			getBearerApiKeyResolver: async () => undefined,
 		};
+	}
+
+	/**
+	 * Warns once per change that a provider's discovery at an endpoint got its answer, but some metadata endpoints
+	 * failed or missed their deadline. A failed discovery is {@link #warnProviderDiscoveryFailure}'s, not this. The
+	 * warning goes to the log only. `endpoint` is the normalized endpoint the discovery probed.
+	 */
+	#warnProviderDiscoveryDegraded(provider: string, endpoint: string, endpoints: readonly string[]): void {
+		let byEndpoint = this.#lastDegradedDiscoveryWarnings.get(provider);
+		const missing = endpoints.join(" ");
+		if (byEndpoint?.get(endpoint) === missing) {
+			return;
+		}
+		if (!byEndpoint) {
+			byEndpoint = new Map();
+			this.#lastDegradedDiscoveryWarnings.set(provider, byEndpoint);
+		}
+		byEndpoint.set(endpoint, missing);
+		logger.warn("model discovery answered, but some metadata endpoints failed or missed their deadline", {
+			provider,
+			url: redactUrlForLog(endpoint),
+			endpoints,
+			effect:
+				"models listed at this endpoint before keep what those endpoints gave them; others come without it until a complete discovery",
+		});
 	}
 
 	#warnProviderDiscoveryFailure(providerConfig: DiscoveryProviderConfig, error: string): void {

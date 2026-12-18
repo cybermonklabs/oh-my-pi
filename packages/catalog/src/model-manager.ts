@@ -124,6 +124,13 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: () => Promise<readonly ModelSpec<TApi>[] | null>;
+	/**
+	 * Read after a dynamic fetch succeeds: true when its result is degraded (some metadata endpoint failed while the
+	 * roster answered). Such a result serves this cycle, but is cached non-authoritatively, so an
+	 * `online-if-uncached` resolution retries after the short non-authoritative interval instead of serving it for
+	 * the whole TTL.
+	 */
+	isDynamicFetchDegraded?: () => boolean;
 	/** Whether this discovery still owns its cache row when its fetch completes. */
 	shouldWriteCache?: () => boolean;
 	/** Optional stencil.so fallback hook. */
@@ -466,9 +473,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	// is NOT pinned into the cache as authoritative — that would suppress the
 	// short retry that recovers a transient empty response (#6620). Shared
 	// models.dev snapshots may be empty for one provider and remain authoritative.
+	// A degraded dynamic result is likewise not pinned as authoritative, so it is retried soon.
 	const cacheAuthoritative = hasDynamicFetcher
 		? dynamicFetchSucceeded &&
 			dynamicModels.length > 0 &&
+			!(options.isDynamicFetchDegraded?.() ?? false) &&
 			(dynamicModelsAuthoritative || !hasModelsDevFetcher || modelsDevFetchSucceeded)
 		: modelsDevFetchSucceeded;
 	const mergedWithCache = await mergeCachedModels(staticModels, retainedRoster ? [] : cacheModels, {

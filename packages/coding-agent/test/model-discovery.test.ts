@@ -12,7 +12,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -34,7 +34,7 @@ import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { EVENT_LOOP_SLICE_MS, nextSlice, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
 
@@ -1909,6 +1909,408 @@ describe("ModelRegistry runtime discovery", () => {
 			vi.useRealTimers();
 			server.stop(true);
 		}
+	});
+
+	describe("an LM Studio native listing that fails or stalls past the deadline while the other answers", () => {
+		type Leg = "answer" | "stall" | "404" | "500";
+		/** What each endpoint of the fake LM Studio servers does; tests change it between refreshes. */
+		interface Servers {
+			port: number;
+			roster: unknown[];
+			v0: Leg;
+			v1: Leg;
+			v0Rows: unknown[];
+			v1Models: unknown[];
+			/** Hold the next /v1/models answers, one per request: each tells `entered`, then waits for `release`. */
+			gates: { entered: () => void; release: Promise<void> }[];
+			/** A status /v1/models answers with instead of the roster, read when the request arrives. */
+			rosterStatus?: number;
+			/** The legs /api/v1/models answered with, in order: checks which discovery saw which answer. */
+			v1Served: Leg[];
+		}
+		const judgeRow = { type: "decision", key: "kev-0.8b", max_context_length: 262144 };
+		const vlmRow = { id: "local-vlm", type: "vlm", capabilities: ["vision"] };
+		const servers = (overrides: Partial<Servers> = {}): Servers => ({
+			port: 9995,
+			roster: [{ id: "kev-0.8b" }, { id: "local-vlm" }],
+			v0: "answer",
+			v1: "answer",
+			v0Rows: [vlmRow],
+			v1Models: [judgeRow],
+			gates: [],
+			v1Served: [],
+			...overrides,
+		});
+		/** A gate for {@link Servers.gates}, with the handles a test drives it by. */
+		const holdRoster = () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			return {
+				gate: { entered: entered.resolve, release: release.promise },
+				entered: entered.promise,
+				release: release.resolve,
+			};
+		};
+		// A stalled listing: no answer, and no reaction to the abort, so only its deadline settles it.
+		const leg = (how: Leg, body: unknown): Promise<Response> =>
+			how === "stall"
+				? new Promise<Response>(() => {})
+				: Promise.resolve(
+						how === "answer"
+							? Response.json(body)
+							: new Response("unavailable", { status: how === "404" ? 404 : 500 }),
+					);
+		const fetchFrom =
+			(state: Servers): FetchImpl =>
+			async input => {
+				const url = String(input);
+				const origin = `http://127.0.0.1:${state.port}`;
+				if (url === `${origin}/v1/models`) {
+					// What this request is answered with is fixed when it arrives, not when a held answer is released.
+					const status = state.rosterStatus;
+					const roster = state.roster;
+					const gate = state.gates.shift();
+					if (gate) {
+						gate.entered();
+						await gate.release;
+					}
+					return status === undefined ? Response.json({ data: roster }) : new Response("unavailable", { status });
+				}
+				if (url === `${origin}/api/v0/models`) return leg(state.v0, { data: state.v0Rows });
+				if (url === `${origin}/api/v1/models`) {
+					state.v1Served.push(state.v1);
+					return leg(state.v1, { models: state.v1Models });
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+		// `timeoutMs` set: the probes' deadline, long enough that a test's held answer cannot run it out.
+		const writeConfig = (port: number, timeoutMs?: number) =>
+			writeRawModelsJson({
+				"lm-studio-test": {
+					baseUrl: `http://127.0.0.1:${port}`,
+					api: "openai-completions",
+					auth: "none",
+					discovery: timeoutMs === undefined ? { type: "lm-studio" } : { type: "lm-studio", timeoutMs },
+				},
+			});
+		/** Makes the stored discovery row stale, so an online-if-uncached discovery fetches again. */
+		const expireRow = () => {
+			const row = readModelCache("lm-studio-test", 2 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			writeModelCache("lm-studio-test", Date.now() - 3 * 60 * 60 * 1000, row!.models, true, "", cacheDbPath);
+		};
+		/** The routing a new registry reads from the stored row alone. */
+		const storedKev = async () => {
+			const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(servers()) });
+			await restarted.refresh("offline");
+			return kev(restarted);
+		};
+		/** The URL each degraded-discovery warning of the last {@link warningsDuring} named. */
+		let warnedUrls: unknown[] = [];
+		/**
+		 * Runs `step`, returning the endpoints each degraded-discovery warning named. A warning is matched by its
+		 * structured fields (this provider, a list of endpoints), not its wording.
+		 */
+		const warningsDuring = async (step: () => Promise<unknown>) => {
+			const warn = vi.spyOn(logger, "warn");
+			try {
+				await step();
+				const degraded = warn.mock.calls
+					.map(([, details]) => details)
+					.filter(
+						(details): details is { provider: unknown; endpoints: unknown; url?: unknown } =>
+							!!details &&
+							typeof details === "object" &&
+							"provider" in details &&
+							details.provider === "lm-studio-test" &&
+							"endpoints" in details &&
+							Array.isArray(details.endpoints),
+					);
+				warnedUrls = degraded.map(details => details.url);
+				return degraded.map(details => details.endpoints);
+			} finally {
+				warn.mockRestore();
+			}
+		};
+		const refresh = (registry: ModelRegistry) => warningsDuring(() => registry.refresh("online"));
+		const kev = (registry: ModelRegistry) => registry.find("lm-studio-test", "kev-0.8b");
+		const vlm = (registry: ModelRegistry) => registry.find("lm-studio-test", "local-vlm");
+		const judge = { api: "openai-decisions", kind: "judge", contextWindow: 262144 };
+
+		test("keeps the v1 listing's judge when v0 stalls, and warns about v0", async () => {
+			writeConfig(9995);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: fetchFrom(servers({ v0: "stall" })),
+			});
+			expect(await refresh(registry)).toEqual([["/api/v0/models"]]);
+			expect(kev(registry)).toMatchObject(judge);
+			expect(vlm(registry)?.input).toEqual(["text"]);
+		});
+
+		test("keeps the v0 listing's VLM input when v1 stalls on a cold start, where the judge cannot be known", async () => {
+			writeConfig(9995);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: fetchFrom(servers({ v1: "stall" })),
+			});
+			expect(await refresh(registry)).toEqual([["/api/v1/models"]]);
+			expect(vlm(registry)?.input).toEqual(["text", "image"]);
+			// Nothing says kev-0.8b is a judge: its /v1/models row has only its id, and no earlier discovery knew it.
+			expect(kev(registry)).toMatchObject({ api: "openai-completions" });
+		});
+
+		test("keeps a known judge's routing while v1 stalls, warns once per degradation, and again after a recovery", async () => {
+			writeConfig(9995);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			expect(await refresh(registry)).toEqual([]);
+			expect(kev(registry)).toMatchObject(judge);
+
+			state.v1 = "stall";
+			expect(await refresh(registry)).toEqual([["/api/v1/models"]]);
+			expect(kev(registry)).toMatchObject(judge);
+			// The same degradation again is not warned again; the cache still holds the judge.
+			expect(await refresh(registry)).toEqual([]);
+			expect(kev(registry)).toMatchObject(judge);
+
+			state.v1 = "answer";
+			expect(await refresh(registry)).toEqual([]);
+			state.v1 = "stall";
+			expect(await refresh(registry)).toEqual([["/api/v1/models"]]);
+			expect(kev(registry)).toMatchObject(judge);
+		});
+
+		test("keeps a known VLM's image input while v0 stalls, also after a restart", async () => {
+			writeConfig(9995);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+			expect(vlm(registry)?.input).toEqual(["text", "image"]);
+
+			state.v0 = "stall";
+			expect(await refresh(registry)).toEqual([["/api/v0/models"]]);
+			expect(vlm(registry)?.input).toEqual(["text", "image"]);
+			// A degraded roster is cached non-authoritatively: a startup within the retry interval serves the kept
+			// rows from the cache.
+			const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await restarted.refresh();
+			expect(vlm(restarted)?.input).toEqual(["text", "image"]);
+			expect(kev(restarted)).toMatchObject(judge);
+		});
+
+		test("does not carry a judge to another endpoint under the same provider name", async () => {
+			writeConfig(9995);
+			const first = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(servers()) });
+			await refresh(first);
+			expect(kev(first)).toMatchObject(judge);
+
+			writeConfig(9996);
+			const moved = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: fetchFrom(servers({ port: 9996, v1: "stall" })),
+			});
+			expect(await refresh(moved)).toEqual([["/api/v1/models"]]);
+			expect(kev(moved)).toMatchObject({ api: "openai-completions", baseUrl: "http://127.0.0.1:9996" });
+			expect(kev(moved)?.kind).toBeUndefined();
+		});
+
+		test("lets fresh v0 type data win over a known judge while v1 stalls", async () => {
+			writeConfig(9995);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+			expect(kev(registry)).toMatchObject(judge);
+
+			state.v1 = "stall";
+			state.v0Rows = [vlmRow, { id: "kev-0.8b", type: "llm" }];
+			await refresh(registry);
+			expect(kev(registry)).toMatchObject({ api: "openai-completions" });
+		});
+
+		test("reads a v1 that fails with 500 as missed, and one that answers 404 as absent", async () => {
+			writeConfig(9995);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+
+			state.v1 = "500";
+			expect(await refresh(registry)).toEqual([["/api/v1/models"]]);
+			expect(kev(registry)).toMatchObject(judge);
+
+			// A 404 is a build without the v1 listing: nothing marks kev-0.8b a judge, and nothing is degraded.
+			state.v1 = "404";
+			expect(await refresh(registry)).toEqual([]);
+			expect(kev(registry)).toMatchObject({ api: "openai-completions" });
+		});
+
+		test("does not warn when the roster that answered is empty", async () => {
+			writeConfig(9995);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: fetchFrom(servers({ roster: [], v1: "stall" })),
+			});
+			expect(await refresh(registry)).toEqual([]);
+		});
+
+		test("reads a fresh row that declares chat output as chat, over a known judge, while v1 stalls", async () => {
+			writeConfig(9995);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+			expect(kev(registry)).toMatchObject(judge);
+
+			state.v1 = "stall";
+			state.roster = [{ id: "kev-0.8b", output_modalities: ["text"] }, { id: "local-vlm" }];
+			await refresh(registry);
+			expect(kev(registry)).toMatchObject({ api: "openai-completions" });
+			expect(kev(registry)?.kind).toBeUndefined();
+		});
+
+		test("keeps a fresh row's context window over a known judge's while v1 stalls", async () => {
+			writeConfig(9995);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+
+			state.v1 = "stall";
+			state.roster = [{ id: "kev-0.8b", context_length: 8192 }, { id: "local-vlm" }];
+			await refresh(registry);
+			expect(kev(registry)).toMatchObject({ api: "openai-decisions", kind: "judge", contextWindow: 8192 });
+		});
+
+		test("warns once for one endpoint however its base URL is spelled", async () => {
+			writeConfig(9995);
+			const state = servers({ v1: "stall" });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			expect(await refresh(registry)).toEqual([["/api/v1/models"]]);
+			expect(warnedUrls).toEqual(["http://127.0.0.1:9995/v1"]);
+
+			writeRawModelsJson({
+				"lm-studio-test": {
+					baseUrl: "http://127.0.0.1:9995/v1/",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "lm-studio" },
+				},
+			});
+			expect(await refresh(registry)).toEqual([]);
+		});
+
+		// The ordering tests hold /v1/models answers under a handshake and give the probes a 30 s deadline, so no
+		// deadline can end a held discovery and send it down the failure path instead.
+		test("does not let a degraded discovery that finishes later write over a complete one that wrote since it read the row", async () => {
+			writeConfig(9995, 30_000);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+			expect(kev(registry)).toMatchObject(judge);
+			expireRow();
+
+			// The older discovery reads the judge row; v1 fails for it, and its roster answer is held back.
+			const olderRoster = holdRoster();
+			state.gates.push(olderRoster.gate);
+			state.v1 = "500";
+			const older = registry.refreshDiscoverableProviders(["lm-studio-test"], "online");
+			await olderRoster.entered;
+
+			// The newer discovery answers in full: v1 no longer marks kev-0.8b a judge. It writes the row first.
+			state.v1 = "answer";
+			state.v1Models = [];
+			await registry.refreshDiscoverableProviders(["lm-studio-test"], "online-if-uncached");
+			olderRoster.release();
+			await older;
+
+			expect(state.v1Served).toEqual(["answer", "500", "answer"]);
+			expect(await storedKev()).toMatchObject({ api: "openai-completions" });
+		});
+
+		test("does not let a degraded discovery that read the judge row write it back after an older complete one saved chat", async () => {
+			writeConfig(9995, 30_000);
+			const state = servers();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+			expect(kev(registry)).toMatchObject(judge);
+			expireRow();
+
+			// The older discovery is complete (v1 marks no judge) and held at its roster answer.
+			const olderRoster = holdRoster();
+			const newerRoster = holdRoster();
+			state.gates.push(olderRoster.gate, newerRoster.gate);
+			state.v1Models = [];
+			const older = registry.refreshDiscoverableProviders(["lm-studio-test"], "online");
+			await olderRoster.entered;
+
+			// The newer discovery reads the judge row before the older one writes; v1 fails for it. Held too.
+			state.v1 = "500";
+			const newer = registry.refreshDiscoverableProviders(["lm-studio-test"], "online-if-uncached");
+			await newerRoster.entered;
+
+			olderRoster.release();
+			await older;
+			expect(await storedKev()).toMatchObject({ api: "openai-completions" });
+			newerRoster.release();
+			await newer;
+
+			expect(state.v1Served).toEqual(["answer", "answer", "500"]);
+			expect(await storedKev()).toMatchObject({ api: "openai-completions" });
+		});
+
+		for (const start of ["a cold cache", "an expired judge row"] as const) {
+			test(`lets an older complete discovery write after a newer one failed, from ${start}`, async () => {
+				writeConfig(9995, 30_000);
+				const state = servers();
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+				if (start === "an expired judge row") {
+					await refresh(registry);
+					expect(kev(registry)).toMatchObject(judge);
+					expireRow();
+				}
+
+				// The older discovery is complete (v1 marks no judge) and held at its roster answer.
+				const olderRoster = holdRoster();
+				state.gates.push(olderRoster.gate);
+				state.v1Models = [];
+				const older = registry.refreshDiscoverableProviders(["lm-studio-test"], "online");
+				await olderRoster.entered;
+
+				// The newer discovery fails: its roster answers HTTP 500.
+				state.rosterStatus = 500;
+				await registry.refreshDiscoverableProviders(["lm-studio-test"], "online-if-uncached");
+				olderRoster.release();
+				await older;
+
+				expect(await storedKev()).toMatchObject({ api: "openai-completions" });
+			});
+		}
+
+		test("applies no runtime patch to a selected judge from v0 while v1 stalls, and warns once", async () => {
+			writeConfig(9995);
+			const state = servers({ v1Models: [{ ...judgeRow, has_vision_adapter: true }] });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+			const selected = kev(registry);
+			expect(selected).toMatchObject({ ...judge, input: ["text", "image"] });
+
+			state.v1 = "stall";
+			state.v0Rows = [vlmRow, { id: "kev-0.8b", type: "llm", state: "loaded", loaded_context_length: 4096 }];
+			const warned = await warningsDuring(async () => {
+				const refreshed = await registry.refreshSelectedModelMetadata(selected!);
+				expect(refreshed).toMatchObject({ ...judge, input: ["text", "image"] });
+			});
+			expect(warned).toEqual([["/api/v1/models"]]);
+			// The probe names the endpoint of the model it probed.
+			expect(warnedUrls).toEqual(["http://127.0.0.1:9995/v1"]);
+		});
+
+		test("still applies v0's loaded window to a selected chat model while v1 fails", async () => {
+			writeConfig(9995);
+			const state = servers({ roster: [{ id: "local-llm" }], v0Rows: [{ id: "local-llm", type: "llm" }] });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchFrom(state) });
+			await refresh(registry);
+			const selected = registry.find("lm-studio-test", "local-llm");
+			expect(selected).toBeDefined();
+
+			state.v1 = "500";
+			state.v0Rows = [{ id: "local-llm", type: "llm", state: "loaded", loaded_context_length: 4096 }];
+			const refreshed = await registry.refreshSelectedModelMetadata(selected!);
+			expect(refreshed.contextWindow).toBe(4096);
+		});
 	});
 
 	test("normalizes cached ollama completions rows to responses on load", () => {

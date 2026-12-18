@@ -24,13 +24,16 @@ import {
 import {
 	type AdvertisedOutputKind,
 	advertisedOutputKind,
+	advertisedOutputModalities,
 	collectModalities,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-task";
 import {
 	buildAnthropicDiscoveryHeaders,
 	fetchLiteLLMRichModels,
-	fetchLmStudioNativeModelBodies,
+	fetchLmStudioNativeModelBody,
 	isSelectableLiteLLMModelMode,
+	type LmStudioNativeListing,
+	type LmStudioNativeModelMetadata,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_TOKENS,
 	parseLmStudioNativeModelMetadata,
@@ -111,6 +114,43 @@ async function withTimeoutSignal<T>(timeoutMs: number, fn: (signal: AbortSignal)
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** LM Studio's native metadata, with the listings that failed or missed the discovery deadline. */
+interface LmStudioNativeMetadataRead {
+	metadata: Map<string, LmStudioNativeModelMetadata> | null;
+	missed: LmStudioNativeListing[];
+}
+
+/**
+ * Reads LM Studio's native listings and parses their metadata. Both listings run under the same deadline, but each
+ * settles on its own: one that fails or does not answer in time is reported in `missed` and read as absent, and the
+ * other's answer is kept. A listing the server answers 404 is absent, not missed (a build without it). The listings
+ * carry different facts (`/api/v1/models` marks decision models as judges with their windows; `/api/v0/models`
+ * carries VLM input and the loaded context window of other models, and a decision type where it gives one), so one
+ * stalled listing must not discard what the other returned.
+ */
+async function readLmStudioNativeMetadata(
+	baseUrl: string,
+	ctx: DiscoveryContext,
+	headers: Record<string, string>,
+	timeoutMs: number,
+): Promise<LmStudioNativeMetadataRead> {
+	const missed: LmStudioNativeListing[] = [];
+	const read = (listing: LmStudioNativeListing) =>
+		withTimeoutSignal(timeoutMs, signal =>
+			fetchLmStudioNativeModelBody(baseUrl, listing, ctx.fetch, { headers, signal }),
+		).catch(() => {
+			missed.push(listing);
+			return null;
+		});
+	const [v0, v1] = await Promise.all([read("v0"), read("v1")]);
+	return { metadata: await parseLmStudioNativeModelMetadata({ v0, v1 }), missed: missed.sort() };
+}
+
+/** The native listings' endpoints, as a degraded-discovery report names them. */
+function lmStudioNativeEndpoints(missed: readonly LmStudioNativeListing[]): string[] {
+	return missed.map(listing => `/api/${listing}/models`);
 }
 
 /** Generous discovery budget for a non-loopback (remote / LAN) inference host. */
@@ -245,6 +285,19 @@ export interface DiscoveryContext {
 	 * never persists header values and drops rows that had them.
 	 */
 	getBearerApiKeyResolver(provider: string): Promise<ApiKey | undefined>;
+	/**
+	 * The models this provider's last discovery returned (its cache row). Only rows at the discovery's own endpoint
+	 * count: when a metadata source fails or misses its deadline, a model still listed and given no fresh data by
+	 * any source keeps what its row says that source gave it (a judge's routing, a VLM's image input), instead of
+	 * guessing from the rest.
+	 */
+	knownModels?: readonly Model<Api>[];
+	/**
+	 * Told, once per discovery, when some of its metadata endpoints failed or missed their deadline while the rest
+	 * answered: the normalized endpoint it probed, and the metadata endpoints that failed. Roster discovery reports it
+	 * only with a non-empty roster; a discovery that fails reports nothing here, it throws.
+	 */
+	reportDegradedDiscovery?(endpoint: string, missingEndpoints: readonly string[]): void;
 }
 
 type OllamaDiscoveredModelMetadata = {
@@ -842,7 +895,7 @@ export async function discoverLlamaCppModelRuntimeMetadata(
  * of its own.
  */
 export async function discoverLmStudioModelRuntimeMetadata(
-	model: Pick<Model<Api>, "provider" | "id" | "baseUrl" | "headers" | "maxTokens">,
+	model: Pick<Model<Api>, "provider" | "id" | "baseUrl" | "headers" | "maxTokens" | "kind">,
 	ctx: DiscoveryContext,
 	customTimeoutMs?: number,
 ): Promise<DiscoveredModelRuntimeMetadata | undefined> {
@@ -852,9 +905,17 @@ export async function discoverLmStudioModelRuntimeMetadata(
 	const timeoutMs = discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs);
 	const baseHeaders: Record<string, string> = { ...model.headers };
 	const attempt = async (headers: Record<string, string>) => {
-		const metadata = await withTimeoutSignal(timeoutMs, signal =>
-			fetchLmStudioNativeModelBodies(baseUrl, ctx.fetch, { headers, signal }),
-		).then(parseLmStudioNativeModelMetadata);
+		const { metadata, missed } = await readLmStudioNativeMetadata(baseUrl, ctx, headers, timeoutMs);
+		// Both missing means the server is not answering, which roster discovery reports; one missing is degraded.
+		if (missed.length === 1) {
+			ctx.reportDegradedDiscovery?.(baseUrl, lmStudioNativeEndpoints(missed));
+		}
+		// With /api/v1/models missing, an entry for a judge comes from /api/v0/models alone, which describes it without
+		// its v1 window or vision adapter: patching the selected judge from it could override what the last complete
+		// discovery gave it. Other models take their loaded window from v0 as before.
+		if (missed.includes("v1") && model.kind === "judge") {
+			return undefined;
+		}
 		const entry = metadata?.get(model.id);
 		if (!entry) {
 			return undefined;
@@ -964,15 +1025,12 @@ export async function discoverOpenAIModelsList(
 			? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
 			: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
 	const attempt = async (h: Record<string, string>) => {
-		// The native listings only add metadata: one that fails or runs out its deadline leaves the roster without it
-		// (backport of upstream 82f9e778). A failure of the /v1/models list below still fails the attempt.
+		// The native listings only add metadata: one that fails or runs out its deadline leaves the roster without what
+		// it would have added (backport of upstream 82f9e778), and each listing that answered in time is kept. A failure
+		// of the /v1/models list below still fails the attempt.
 		const nativeMetadataPromise =
 			providerConfig.discovery.type === "lm-studio"
-				? withTimeoutSignal(timeoutMs, signal =>
-						fetchLmStudioNativeModelBodies(baseUrl, ctx.fetch, { headers: h, signal }),
-					)
-						.then(parseLmStudioNativeModelMetadata)
-						.catch(() => null)
+				? readLmStudioNativeMetadata(baseUrl, ctx, h, timeoutMs).catch(() => null)
 				: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
 			withTimeoutSignal(timeoutMs, async signal => {
@@ -1030,13 +1088,40 @@ export async function discoverOpenAIModelsList(
 		: await attempt(baseHeaders);
 	const models = payload.data ?? [];
 	const references = getBundledModelReferenceIndex();
+	const missedNative = nativeMetadata?.missed ?? [];
+	// When a native listing failed or missed its deadline, a model still listed that no source gave fresh data keeps
+	// what the last discovery at this same endpoint gave it: its judge routing when /api/v1/models (which marks
+	// judges; the model's /v1/models row carries only its id) is missing, its image input and window when
+	// /api/v0/models is. Rows from another endpoint never count, and any fresh classification (a native entry, a task
+	// the row advertises) wins. A model never seen at this endpoint cannot be recovered so.
+	const knownAtEndpoint =
+		missedNative.length > 0
+			? new Map(
+					(ctx.knownModels ?? [])
+						.filter(
+							model =>
+								model.baseUrl !== undefined &&
+								(injectV1
+									? normalizeOpenAIModelsListBaseUrl(model.baseUrl)
+									: normalizeBareDiscoveryBaseUrl(model.baseUrl)) === baseUrl,
+						)
+						.map(model => [model.id, model] as const),
+				)
+			: undefined;
 	const specs: ModelSpec<Api>[] = [];
 	for (const item of models) {
 		while (sliceExpired()) await nextSlice();
 		const id = item.id;
 		if (!id) continue;
 		if (providerConfig.discovery.type === "litellm" && !isSelectableLiteLLMModelMode(item.mode)) continue;
-		const nativeMetadataForModel = nativeMetadata?.get(id);
+		const nativeMetadataForModel = nativeMetadata?.metadata?.get(id);
+		const known = nativeMetadataForModel ? undefined : knownAtEndpoint?.get(id);
+		const knownCapabilities = missedNative.includes("v0") ? known : undefined;
+		const advertisedTask = extractOpenAIModelsListOutputTask(item);
+		// A row that declares any output modality classified the model itself: `["text"]` is explicit chat, not the
+		// absence of a classification an id-only row shows, so it never falls back to a cached judge.
+		const rowClassifies = advertisedTask !== undefined || advertisedOutputModalities(item).size > 0;
+		const knownJudge = missedNative.includes("v1") && !rowClassifies && known?.kind === "judge" ? known : undefined;
 		// Thin OpenAI-compatible proxies frequently omit `context_length`/
 		// `max_model_len` on `/v1/models`, leaving discovered models pinned at
 		// the 128K default even when the underlying model is e.g. a proxied
@@ -1052,8 +1137,10 @@ export async function discoverOpenAIModelsList(
 		// reasoning ladder: `display_name`, `context_window`, `input_modalities`.
 		const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 		const advertisedName = typeof metadata?.display_name === "string" ? metadata.display_name.trim() : "";
+		const rowInput = extractOpenAIModelsListInputCapabilities(item);
 		const input = nativeMetadataForModel?.input ??
-			extractOpenAIModelsListInputCapabilities(item) ??
+			rowInput ??
+			knownCapabilities?.input ??
 			reference?.input ?? ["text"];
 		const limits = isRecord(item.limits) ? item.limits : undefined;
 		const maxInputTokens = toTokenLimitOrUndefined(limits?.max_input_tokens);
@@ -1079,12 +1166,16 @@ export async function discoverOpenAIModelsList(
 			toTokenLimitOrUndefined(item.max_completion_tokens) ??
 			toTokenLimitOrUndefined(topProvider?.max_completion_tokens) ??
 			toTokenLimitOrUndefined(item.max_tokens);
-		const reportedContextWindow =
+		// The window the /v1/models row reports for itself: fresh, so it wins over any kept value.
+		const rowContextWindow =
 			toPositiveNumberOrUndefined(item.max_model_len) ??
 			toPositiveNumberOrUndefined(item.context_length) ??
 			toPositiveNumberOrUndefined(metadata?.context_window) ??
-			reportedLimitsContextWindow ??
+			reportedLimitsContextWindow;
+		const reportedContextWindow =
+			rowContextWindow ??
 			nativeMetadataForModel?.contextWindow ??
+			knownCapabilities?.contextWindow ??
 			reference?.contextWindow ??
 			null;
 		// A row that advertises a dedicated task answers through that task's
@@ -1093,9 +1184,8 @@ export async function discoverOpenAIModelsList(
 		// cannot serve (issue #13021). LM Studio lists decision models beside chat
 		// models on `/v1/models`; only its native listing says they answer on
 		// `/v1/decisions`, OpenAI's Decisions API.
-		const task: { kind: ModelKind; api: Api } | undefined = nativeMetadataForModel?.decision
-			? { kind: "judge", api: "openai-decisions" }
-			: extractOpenAIModelsListOutputTask(item);
+		const task: { kind: ModelKind; api: Api } | undefined =
+			nativeMetadataForModel?.decision || knownJudge ? { kind: "judge", api: "openai-decisions" } : advertisedTask;
 		if (task) {
 			specs.push({
 				id,
@@ -1105,12 +1195,14 @@ export async function discoverOpenAIModelsList(
 				provider: providerConfig.provider,
 				baseUrl,
 				reasoning: false,
-				input,
+				// A kept judge takes the row's own input over its kept one; a fresh one keeps the usual order (native first).
+				input: knownJudge ? (rowInput ?? knownJudge.input) : input,
 				supportsTools: false,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				// Embeddings and judges cap their input by context; image jobs
 				// carry no token window. None produces output tokens.
-				contextWindow: task.kind === "image" ? null : reportedContextWindow,
+				contextWindow:
+					task.kind === "image" ? null : (rowContextWindow ?? knownJudge?.contextWindow ?? reportedContextWindow),
 				maxTokens: null,
 				headers: baseHeaders,
 			} as ModelSpec<Api>);
@@ -1169,6 +1261,9 @@ export async function discoverOpenAIModelsList(
 		} as ModelSpec<Api>;
 		const advertised = withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages");
 		specs.push(providerConfig.vendorProtocol ? withEndpointDescription(item, advertised) : advertised);
+	}
+	if (missedNative.length > 0 && specs.length > 0) {
+		ctx.reportDegradedDiscovery?.(baseUrl, lmStudioNativeEndpoints(missedNative));
 	}
 	// `discovery.type: "litellm"` keeps LiteLLM provider policy under any alias.
 	return providerConfig.discovery.type === "litellm"

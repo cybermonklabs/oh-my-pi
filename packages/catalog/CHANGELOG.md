@@ -9,6 +9,9 @@
 - Added `collapseVariantsSteps`, `collapseBuiltVariantsSteps` and `applyCatalogMetricsSteps`: the work of `collapseVariants`, `collapseBuiltVariants` and `applyCatalogMetrics` as steps, one per provider collapsed, logical model rebuilt or model scored
 - Added `readModelCacheSteps`, which reads a provider's cache row in one step and parses it in the next; `readModelCache` runs it to completion
 - Added `fetchLmStudioNativeModelBodies`, which reads the bodies of LM Studio's native model listings under a caller's signal, and `parseLmStudioNativeModelMetadata`, which parses them after it; `fetchLmStudioNativeModelMetadata` composes the two
+- Added `fetchLmStudioNativeModelBody`, which reads the body of one LM Studio native listing (`LmStudioNativeListing`, `v0` or `v1`), so a caller can bound each listing on its own: it returns null when the server answers 404 (a build without that listing) and rejects on any other failure, so a caller can tell an absent listing from a failed one
+- Added `ModelManagerOptions.isDynamicFetchDegraded`: a dynamic result it marks degraded serves its cycle but is cached non-authoritatively, so the next `online-if-uncached` resolution retries after the short interval instead of serving it for the whole TTL
+- Added `advertisedOutputModalities`, the output modalities an OpenAI-compatible `/models` row declares, so a caller can tell a row that declares chat (`["text"]`) from one that declares nothing
 
 ### Fixed
 

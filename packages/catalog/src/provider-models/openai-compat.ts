@@ -4437,31 +4437,46 @@ function getLmStudioNativeContextWindow(entry: Record<string, unknown>): number 
 	);
 }
 
+/** LM Studio's native model listings: `v0` (`/api/v0/models`) and `v1` (`/api/v1/models`). */
+export type LmStudioNativeListing = keyof LmStudioNativeModelBodies;
+
 /**
- * Reads the bodies of LM Studio's native listings. A caller that bounds the probe with `signal` keeps only these reads
- * under its deadline and parses them after it ({@link parseLmStudioNativeModelMetadata}): the parse runs in event-loop
- * slices and may wait for later turns, which must not count against the endpoint's answer.
+ * Reads the body of one of LM Studio's native listings: its bytes, or null when the server answers 404 (a build
+ * without that listing). Any other failure (another non-2xx status, a network error, a failed read, an abort through
+ * `options.signal`) rejects, so a caller can tell a listing the server does not have from one that failed this time.
+ */
+export async function fetchLmStudioNativeModelBody(
+	baseUrl: string,
+	listing: LmStudioNativeListing,
+	fetchImpl: FetchImpl = fetch,
+	options?: LmStudioNativeModelMetadataOptions,
+): Promise<ArrayBuffer | null> {
+	const url = `${toLmStudioNativeBaseUrl(baseUrl)}/api/${listing}/models`;
+	const response = await fetchImpl(url, {
+		method: "GET",
+		headers: { Accept: "application/json", ...options?.headers },
+		signal: options?.signal,
+	});
+	if (response.status === 404) return null;
+	if (!response.ok) throw new Error(`LM Studio native listing ${url} answered HTTP ${response.status}`);
+	return response.arrayBuffer();
+}
+
+/**
+ * Reads the bodies of LM Studio's native listings, each null when it is absent or failed. A caller that bounds the
+ * probe with `signal` keeps only these reads under its deadline and parses them after it
+ * ({@link parseLmStudioNativeModelMetadata}): the parse runs in event-loop slices and may wait for later turns, which
+ * must not count against the endpoint's answer.
  */
 export async function fetchLmStudioNativeModelBodies(
 	baseUrl: string,
 	fetchImpl: FetchImpl = fetch,
 	options?: LmStudioNativeModelMetadataOptions,
 ): Promise<LmStudioNativeModelBodies> {
-	const nativeBaseUrl = toLmStudioNativeBaseUrl(baseUrl);
-	const fetchBody = async (path: string): Promise<ArrayBuffer | null> => {
-		try {
-			const response = await fetchImpl(`${nativeBaseUrl}${path}`, {
-				method: "GET",
-				headers: { Accept: "application/json", ...options?.headers },
-				signal: options?.signal,
-			});
-			return response.ok ? await response.arrayBuffer() : null;
-		} catch {
-			return null;
-		}
-	};
 	// Builds without the v1 listing answer 404 there and keep v0 metadata alone.
-	const [v0, v1] = await Promise.all([fetchBody("/api/v0/models"), fetchBody("/api/v1/models")]);
+	const read = (listing: LmStudioNativeListing) =>
+		fetchLmStudioNativeModelBody(baseUrl, listing, fetchImpl, options).catch(() => null);
+	const [v0, v1] = await Promise.all([read("v0"), read("v1")]);
 	return { v0, v1 };
 }
 
