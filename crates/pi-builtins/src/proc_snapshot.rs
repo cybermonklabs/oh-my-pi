@@ -2211,6 +2211,31 @@ mod tests {
 		assert!(parse_procargs2(&[1, 0]).is_empty(), "a truncated header has no arguments");
 	}
 
+	/// Set in [`sleeper`]'s environment when a test spawns it.
+	const SLEEPER: &str = "OMP_PROC_SYS_TEST_SLEEPER";
+	/// [`sleeper`]'s libtest name.
+	const SLEEPER_TEST: &str = "proc_snapshot::tests::sleeper";
+
+	/// The child process of the tests that need one: this test binary re-run
+	/// for this test alone.
+	#[test]
+	#[ignore = "a child process of another test; idles only when it spawns it"]
+	fn sleeper() {
+		if std::env::var_os(SLEEPER).is_some() {
+			std::thread::sleep(std::time::Duration::from_secs(60));
+		}
+	}
+
+	/// A spawned child, killed and reaped when dropped, so that a failed
+	/// assertion leaves no process behind.
+	struct Reap(std::process::Child);
+	impl Drop for Reap {
+		fn drop(&mut self) {
+			let _ = self.0.kill();
+			let _ = self.0.wait();
+		}
+	}
+
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn macos_snapshot_includes_other_users_processes() {
@@ -2608,17 +2633,30 @@ mod tests {
 	}
 
 	/// A pid outside our ancestry must stay signallable, or `kill` becomes useless.
-	/// Guards against over-broad protection (a whole session, say).
+	/// Guards against over-broad protection (a whole session, say). The test
+	/// spawns that process itself: in a small container or a fresh pid namespace
+	/// every other visible process may be an ancestor. A child is no ancestor,
+	/// yet on Unix it shares our session and process group.
 	#[test]
 	fn leaves_unrelated_processes_out_of_the_chain() {
-		let host = HostProcesses::resolve_in(&ProcInfo::all());
-		assert!(
-			ProcInfo::all()
-				.iter()
-				.map(ProcInfo::pid)
-				.any(|pid| !host.pids.contains(&pid)),
-			"every visible process is in the chain, which cannot be right"
+		use std::process::{Command, Stdio};
+
+		// This test binary as `sleeper`: one child program on every platform.
+		let child = Reap(
+			Command::new(std::env::current_exe().expect("test binary path"))
+				.args([SLEEPER_TEST, "--exact", "--ignored"])
+				.env(SLEEPER, "1")
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.spawn()
+				.expect("spawn sleeper"),
 		);
+		let pid = i32::try_from(child.0.id()).expect("pid fits in i32");
+		let all = ProcInfo::all();
+		assert!(all.iter().any(|process| process.pid() == pid), "child {pid} was never observed");
+		let host = HostProcesses::resolve_in(&all);
+		assert!(!host.pids.contains(&pid), "child {pid} is in the chain, which cannot be right");
 	}
 
 	/// Regression guard for the pid-recycling hazard: the chain comes from the
