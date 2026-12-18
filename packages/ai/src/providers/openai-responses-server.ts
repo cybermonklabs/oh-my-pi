@@ -34,6 +34,7 @@ import type {
 	Tool,
 	ToolCall,
 } from "../types";
+import { isToolCallIncomplete } from "../utils/block-symbols";
 import { decodeDataUri } from "./openai-data-uri";
 import {
 	type OpenAIResponsesComputerCallItem,
@@ -660,7 +661,7 @@ type FunctionCallOutputItem = {
 	name: string;
 	namespace?: string;
 	arguments: string;
-	status: "completed";
+	status: CallItemStatus;
 };
 
 type CustomToolCallOutputItem = {
@@ -670,7 +671,7 @@ type CustomToolCallOutputItem = {
 	name: string;
 	namespace?: string;
 	input: string;
-	status: "completed";
+	status: CallItemStatus;
 };
 
 type ComputerCallOutputItem = {
@@ -681,6 +682,25 @@ type ComputerCallOutputItem = {
 	pending_safety_checks: ComputerSafetyCheck[];
 	status: "completed" | "in_progress" | "incomplete";
 };
+
+/** A cut call keeps its `incomplete` status, so a client can tell it from a finished sibling. */
+type CallItemStatus = "completed" | "incomplete";
+
+function callItemStatus(part: ToolCall, everyCallCut: boolean): CallItemStatus {
+	return everyCallCut || isToolCallIncomplete(part) ? "incomplete" : "completed";
+}
+
+/**
+ * Whether every call of `message` goes out `incomplete`: it ended at `length` and no call carries the
+ * cut marker. Only the Responses decoder marks cut calls; other decoders (Chat Completions, for one)
+ * close each call at `length` unmarked, so any of them may be cut, also one whose JSON parses.
+ */
+function everyCallCut(message: AssistantMessage): boolean {
+	return (
+		message.stopReason === "length" &&
+		!message.content.some(part => part.type === "toolCall" && isToolCallIncomplete(part))
+	);
+}
 
 type OutputItem =
 	| ReasoningOutputItem
@@ -762,6 +782,7 @@ function wireCallId(id: string): string {
  */
 function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputItem[]): OutputItem[] {
 	const out: OutputItem[] = [];
+	const allCut = everyCallCut(message);
 	// Positions can drift when the final message holds parts that never streamed;
 	// reusing an ID only from an item of the same type keeps IDs unique.
 	const streamedId = (type: "message" | "reasoning"): string | undefined => {
@@ -822,7 +843,7 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 					call_id: wireCallId(part.id),
 					actions: part.providerMetadata.actions,
 					pending_safety_checks: part.providerMetadata.pendingSafetyChecks,
-					status: "completed",
+					status: callItemStatus(part, allCut),
 				});
 				continue;
 			}
@@ -836,7 +857,7 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 					name: part.customWireName,
 					...(part.namespace ? { namespace: part.namespace } : {}),
 					input: rawInput,
-					status: "completed",
+					status: callItemStatus(part, allCut),
 				});
 			} else {
 				out.push({
@@ -846,7 +867,7 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 					name: part.name,
 					...(part.namespace ? { namespace: part.namespace } : {}),
 					arguments: JSON.stringify(part.arguments ?? {}),
-					status: "completed",
+					status: callItemStatus(part, allCut),
 				});
 			}
 		}
@@ -938,6 +959,8 @@ interface OpenFunctionCall {
 	 * item and every argument delta stream under `itemId`; the signature takes over at the done events.
 	 */
 	signature?: string;
+	/** Set when the output bound cut the call; its item closes `incomplete`. */
+	incomplete?: boolean;
 }
 interface OpenComputerCall {
 	kind: "computer_call";
@@ -947,6 +970,8 @@ interface OpenComputerCall {
 	callId: string;
 	actions: ComputerAction[];
 	pendingSafetyChecks: ComputerSafetyCheck[];
+	/** Set when the output bound cut the call; its item closes `incomplete`. */
+	incomplete?: boolean;
 }
 type OpenItem = OpenMessage | OpenReasoning | OpenFunctionCall | OpenComputerCall;
 
@@ -1140,7 +1165,7 @@ export function encodeStream(
 					call_id: call.callId,
 					actions: call.actions,
 					pending_safety_checks: call.pendingSafetyChecks,
-					status: "completed",
+					status: call.incomplete ? "incomplete" : "completed",
 				};
 				emit("response.output_item.done", { output_index: call.outputIndex, item });
 				finishedItems[call.outputIndex] = item;
@@ -1154,7 +1179,7 @@ export function encodeStream(
 					id: call.signature ?? call.itemId,
 					call_id: call.callId ?? "",
 					...(call.namespace ? { namespace: call.namespace } : {}),
-					status: "completed" as const,
+					status: call.incomplete ? ("incomplete" as const) : ("completed" as const),
 				};
 				const text = call.argsText ?? "";
 				const item: OutputItem = call.customWireName
@@ -1196,10 +1221,23 @@ export function encodeStream(
 				}
 			};
 
-			const closeAllOpenItems = (): void => {
+			/**
+			 * Closes every open item; a call the final message marks cut, or every call of a `length`
+			 * message that marks none ({@link everyCallCut}), closes `incomplete`.
+			 */
+			const closeAllOpenItems = (message?: AssistantMessage | null): void => {
+				const allCut = message ? everyCallCut(message) : false;
 				const openItems = new Set(openItemsByContentIndex.values());
 				if (state.open) openItems.add(state.open);
-				for (const item of openItems) closeOpen(item);
+				for (const item of openItems) {
+					if (
+						(item.kind === "function_call" || item.kind === "computer_call") &&
+						(allCut || isToolCallIncomplete(message?.content[item.contentIndex]))
+					) {
+						item.incomplete = true;
+					}
+					closeOpen(item);
+				}
 			};
 
 			const toolCallForEvent = (contentIndex: number): OpenFunctionCall | OpenComputerCall | undefined => {
@@ -1361,6 +1399,7 @@ export function encodeStream(
 							const cur = toolCallForEvent(ev.contentIndex);
 							if (!cur) break;
 							const tc = ev.toolCall;
+							cur.incomplete = isToolCallIncomplete(tc);
 							if (cur.kind === "computer_call") {
 								cur.callId = wireCallId(tc.id);
 								if (tc.providerMetadata?.type === "computer") {
@@ -1368,7 +1407,9 @@ export function encodeStream(
 									cur.actions = tc.providerMetadata.actions;
 									cur.pendingSafetyChecks = tc.providerMetadata.pendingSafetyChecks;
 								}
-								closeComputerCall(cur);
+								// A call the decoder has not found cut stays open until the final message
+								// settles its status, so its item and the terminal `output` agree.
+								if (cur.incomplete) closeComputerCall(cur);
 								break;
 							}
 							// Promote possibly-late info from the canonical ToolCall.
@@ -1405,7 +1446,9 @@ export function encodeStream(
 									name: cur.name,
 								});
 							}
-							closeFunctionCall(cur);
+							// A call the decoder has not found cut stays open until the final message
+							// settles its status, so its item and the terminal `output` agree.
+							if (cur.incomplete) closeFunctionCall(cur);
 							break;
 						}
 						case "done": {
@@ -1438,8 +1481,8 @@ export function encodeStream(
 					return;
 				}
 
-				closeAllOpenItems();
 				const message = finalMessage ?? ((await events.result().catch(() => null)) as AssistantMessage | null);
+				closeAllOpenItems(message);
 
 				// Preserve final-only metadata without minting new IDs for streamed items.
 				const items = message ? buildOutputItems(message, finishedItems) : finishedItems;

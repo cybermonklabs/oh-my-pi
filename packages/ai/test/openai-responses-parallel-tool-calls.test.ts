@@ -166,6 +166,61 @@ describe("processResponsesStream: parallel function_call items", () => {
 		expectCalls(result, { call_a: { command: "printf a" }, call_b: { command: "printf b" } });
 	});
 
+	// A call with no arguments: its blank `.done` closes it, so it cannot take its sibling's arguments.
+	test.each([
+		{ name: "final arguments", sibling: [] as object[] },
+		{ name: "argument deltas", sibling: [delta('{"command":"printf b"}')] },
+	])("routes a sibling's identifierless $name past a call closed by a blank arguments done", async ({ sibling }) => {
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			argsDone(""),
+			...sibling,
+			argsDone('{"command":"printf b"}'),
+			done(call("a"), 0),
+			done(call("b"), 1),
+		]);
+		expectCalls(result, { call_a: {}, call_b: { command: "printf b" } });
+	});
+
+	test("routes a sibling's identifierless chunk past a call that took an empty chunk and then a blank arguments done", async () => {
+		// The empty chunk makes `a` the call later identifierless chunks continue; its blank `.done`
+		// closes it, so the next chunk starts the sibling.
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			delta(""),
+			argsDone(""),
+			delta('{"command":"printf b"}'),
+			argsDone('{"command":"printf b"}'),
+			done(call("a"), 0),
+			done(call("b"), 1),
+		]);
+		expectCalls(result, { call_a: {}, call_b: { command: "printf b" } });
+	});
+
+	test("keeps an identifierless chunk on the open call when the only later call was closed by a blank arguments done", async () => {
+		const hello = '{"command":"echo hello"}';
+		const goodbye = '{"command":"echo goodbye"}';
+		const result = await run([
+			added(call("a"), 0),
+			added(call("b"), 1),
+			argsDone("", { output_index: 1, item_id: "fc_b" }),
+			delta(hello),
+			// `a` cannot absorb a new object, but no later call is open to start it: it stays with `a`, as
+			// main routes it, and is not dropped.
+			delta(goodbye),
+			argsDone(hello),
+			done(call("a"), 0),
+			done(call("b"), 1),
+		]);
+		expectCalls(result, { call_a: { command: "echo hello" }, call_b: {} });
+		expect(result.deltas).toEqual([
+			{ delta: hello, contentIndex: 0 },
+			{ delta: goodbye, contentIndex: 0 },
+		]);
+	});
+
 	const hello = '{"command":"echo hello"}';
 	test.each([
 		{
