@@ -15524,7 +15524,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			const promptGeneration = this.#promptGeneration;
 			const modelBeforePreparation = this.model;
+			const disposingBeforePreparation = this.#isDisposed;
 			let preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
+			// Every caller's send was admitted before disposal (sendCustomMessage refuses one made after it). A preparation
+			// does not survive a dispose that begins during it, so prepare the send again on the disposing session, where it
+			// still runs. An Esc or a session change during the preparation still ends it, and a failed one throws.
+			if (
+				!disposingBeforePreparation &&
+				this.#isDisposed &&
+				!setupAbort.signal.aborted &&
+				this.#sessionGeneration === sessionGeneration &&
+				this.#promptGeneration === promptGeneration
+			) {
+				preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
+			}
 			const preparedModel = this.model;
 			const preparedBase = this.#tools.baseSystemPrompt;
 			const preparedDisposing = this.#isDisposed;
@@ -15762,6 +15775,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 		},
 	): Promise<boolean> {
+		// Disposal rejects new work at once ({@link beginDispose}). A send that could start a turn is new work: refuse
+		// it here, before any admission, so the direct dispatch below only ever runs a send admitted before disposal,
+		// which still gets its one turn.
+		if (this.#isDisposed && (options?.triggerTurn === true || options?.deliverAs === "aside")) return false;
 		// A `triggerTurn` aside is promised a turn from this point on, but its record only becomes
 		// visible to #flushPendingAgentEnd once the awaits ahead land it in a queue, a fold or a
 		// turn. Hold the promise open across that window so the run it was sent from does not
@@ -15853,8 +15870,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			// An abort supersedes only the turn. The message stays in this session's transcript, as it did when the
-			// aborted turn had already started, and is delivered like any message that triggers none.
-			if (this.#promptGeneration !== promptGeneration) {
+			// aborted turn had already started, and is delivered like any message that triggers none. An aside sent
+			// with `triggerTurn` keeps its request: the abort came before its own turn setup began, so, as with a
+			// queued wake that waited here (#wakeForIrc), it stopped nothing of this aside's.
+			if (
+				this.#promptGeneration !== promptGeneration &&
+				!(options?.deliverAs === "aside" && options.triggerTurn === true)
+			) {
 				options = { ...options, triggerTurn: false, deliverAs: undefined };
 			}
 		}

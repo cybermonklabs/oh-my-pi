@@ -2385,4 +2385,130 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect(agentEnds).toEqual([false, true]);
 	});
+
+	it("starts no turn for a triggerTurn aside sent after disposal began", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		session.beginDispose();
+		const sent = await session.sendCustomMessage(card("CARD_AFTER_DISPOSE"), {
+			deliverAs: "aside",
+			triggerTurn: true,
+		});
+		await session.dispose();
+
+		expect(sent).toBe(false);
+		expect(mock.calls).toHaveLength(0);
+		expect(agentEnds).toEqual([]);
+	});
+
+	it("gives a triggerTurn aside sent just before disposal began its one turn", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		const sending = session.sendCustomMessage(card("CARD_BEFORE_DISPOSE"), { deliverAs: "aside", triggerTurn: true });
+		session.beginDispose();
+		expect(await sending).toBe(true);
+		await session.dispose();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_BEFORE_DISPOSE");
+		expect(agentEnds).toEqual([true]);
+	});
+
+	/** Runs `onFirst` inside the first preparation's stored-prompt step of the next turn this session prepares. */
+	function interruptFirstPreparation(target: AgentSession, onFirst: () => void): () => void {
+		const applyPendingPrompt = target.applyPendingPrompt.bind(target);
+		let fired = false;
+		const spy = spyOn(target, "applyPendingPrompt").mockImplementation(async reason => {
+			if (!fired && reason === "stored prompt first request") {
+				fired = true;
+				onFirst();
+			}
+			await applyPendingPrompt(reason);
+		});
+		return () => spy.mockRestore();
+	}
+
+	it("gives a triggerTurn aside admitted before disposal its one turn when disposal begins in its first preparation", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		const restore = interruptFirstPreparation(session, () => session.beginDispose());
+		try {
+			const sent = await session.sendCustomMessage(card("CARD_DISPOSED_IN_PREPARATION"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			expect(sent).toBe(true);
+			await session.dispose();
+		} finally {
+			restore();
+		}
+
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_DISPOSED_IN_PREPARATION");
+		expect(agentEnds).toEqual([true]);
+	});
+
+	it("starts no turn for a triggerTurn aside whose first preparation an Esc stops while disposal begins in it", async () => {
+		const { session, mock } = await createHarness();
+		let aborting: Promise<unknown> | undefined;
+		const restore = interruptFirstPreparation(session, () => {
+			aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			session.beginDispose();
+		});
+		try {
+			const sent = await session.sendCustomMessage(card("CARD_ESC_AND_DISPOSE_IN_PREPARATION"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await aborting;
+			expect(sent).toBe(false);
+			await session.dispose();
+		} finally {
+			restore();
+		}
+
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("gives a triggerTurn aside that waits out a history replacement its turn", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		const compaction = holdIdleCompaction();
+		try {
+			compaction.arm();
+			const sending = session.sendCustomMessage(card("CARD_AT_BARRIER"), { deliverAs: "aside", triggerTurn: true });
+			await compaction.reached;
+			compaction.release();
+			expect(await sending).toBe(true);
+			await settle(session);
+		} finally {
+			compaction.release();
+			compaction.restore();
+		}
+
+		expect(mock.calls).toHaveLength(1);
+		expect(agentEnds).toEqual([true]);
+	});
+
+	it("keeps the turn of a triggerTurn aside an Esc meets while it waits out a history replacement", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		const compaction = holdIdleCompaction();
+		try {
+			compaction.arm();
+			const sending = session.sendCustomMessage(card("CARD_ESC_AT_BARRIER"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await compaction.reached;
+			// The Esc comes before the aside's own turn setup begins: it stops nothing of this aside's.
+			const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			compaction.release();
+			expect(await sending).toBe(true);
+			await aborting;
+			await settle(session);
+		} finally {
+			compaction.release();
+			compaction.restore();
+		}
+
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_ESC_AT_BARRIER");
+		expect(agentEnds).toEqual([true]);
+	});
 });
