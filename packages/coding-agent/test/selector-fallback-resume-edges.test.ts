@@ -10,6 +10,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SELECTOR_FALLBACK_SERVED_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -503,6 +504,26 @@ describe("a selector's fallback", () => {
 					await first.dispose();
 				}
 				if (!file) throw new Error("Expected a session file to resume");
+				// The session file's record of the selection: the model change that selected the fallback, and the
+				// change each `selector-fallback-served` entry names.
+				const entries = fs
+					.readFileSync(file, "utf8")
+					.split("\n")
+					.filter(line => line.trim().length > 0)
+					.map(
+						line =>
+							JSON.parse(line) as {
+								type?: string;
+								id?: string;
+								customType?: string;
+								fallbackOf?: unknown;
+								data?: { entryId?: string };
+							},
+					);
+				const selection = entries.filter(entry => entry.type === "model_change" && entry.fallbackOf !== undefined);
+				const servedFor = entries
+					.filter(entry => entry.type === "custom" && entry.customType === SELECTOR_FALLBACK_SERVED_ENTRY_TYPE)
+					.map(entry => entry.data?.entryId);
 				const reopened = await SessionManager.open(file, path.join(sessionDir, "resumed"), storage, {
 					throwIfMissing: true,
 					suppressBreadcrumb: true,
@@ -513,7 +534,15 @@ describe("a selector's fallback", () => {
 					countEvents(resumed, after);
 					options.modelRegistry.clearSuppressedSelectors();
 					const afterRequests = await prompt(resumed, "after the resume");
-					return { beforeRequests, before, afterRequests, after };
+					return {
+						beforeRequests,
+						before,
+						afterRequests,
+						after,
+						servedNamesTheSelection:
+							servedFor.length === 1 && selection.length === 1 && servedFor[0] === selection[0]?.id,
+						served: servedFor.length,
+					};
 				} finally {
 					await resumed.dispose();
 				}
@@ -525,10 +554,16 @@ describe("a selector's fallback", () => {
 		test("records the fallback's first answer on its return, and a resume announces nothing again", async () => {
 			const outcome = await resumedAfterReturn(true);
 			expect(outcome.beforeRequests).toEqual([chainEntry, secondEntry, chainEntry]);
-			expect(outcome.before.filter(event => event.startsWith("succeeded"))).toEqual([
+			expect(outcome.before).toEqual([
+				`applied ${chainEntry}`,
+				`applied ${secondEntry}`,
 				expect.stringMatching(new RegExp(`^succeeded ${secondEntry}`)),
 				expect.stringMatching(new RegExp(`^succeeded ${chainEntry}`)),
 			]);
+			expect({ served: outcome.served, servedNamesTheSelection: outcome.servedNamesTheSelection }).toEqual({
+				served: 1,
+				servedNamesTheSelection: true,
+			});
 			expect({ afterRequests: outcome.afterRequests, after: outcome.after }).toEqual({
 				afterRequests: [chainEntry],
 				after: [],
@@ -543,6 +578,10 @@ describe("a selector's fallback", () => {
 				`applied ${chainEntry}`,
 				expect.stringMatching(new RegExp(`^succeeded ${chainEntry}`)),
 			]);
+			expect({ served: outcome.served, servedNamesTheSelection: outcome.servedNamesTheSelection }).toEqual({
+				served: 1,
+				servedNamesTheSelection: true,
+			});
 			expect({ afterRequests: outcome.afterRequests, after: outcome.after }).toEqual({
 				afterRequests: [chainEntry],
 				after: [],

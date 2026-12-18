@@ -2373,6 +2373,17 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							chains: { default: [chainEntry] },
 							expected: `${keyedOpenai}, none`,
 						}),
+						// With cursor keyed, `cursor/default` is a model with credentials whose id is the bare word `default`:
+						// the list's `default` entry is still the role, so its model without credentials yields to the next
+						// entry, not to `cursor/default`.
+						row({
+							name: "list: a role name whose model has no credentials, then keyed, a model with that id keyed",
+							target: `default,${keyedOpenai}`,
+							roles: { default: keyless },
+							chains: { default: [chainEntry] },
+							keys: ["cursor"],
+							expected: `${keyedOpenai}, none`,
+						}),
 						// A captured list for a role other than `default`.
 						...["@review", "review"].map(target =>
 							row({
