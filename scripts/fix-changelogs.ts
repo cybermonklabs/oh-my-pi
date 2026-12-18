@@ -1438,16 +1438,34 @@ async function changelogBaselineCommit(repoRoot: string): Promise<string | undef
 }
 
 /**
- * Refuses a shallow repository: `git describe` stops at its boundary and finds no tag, or an older one, with no
- * error, so a baseline read there is another one than a full clone's. scripts/release.ts runs it before its first
- * write, so that a release never stops half-written.
+ * Refuses a shallow repository: `git describe` stops at its boundary, so it cannot reliably find the latest version
+ * tag (it finds it only when that tag is inside the shallow history), and a miss prints no error: a baseline read
+ * there can be another one than a full clone's. scripts/release.ts runs it, through {@link releaseBaseline}, before
+ * it changes the working tree, so that a release never stops half-written.
  */
-export async function refuseShallowHistory(repoRoot: string): Promise<void> {
+async function refuseShallowHistory(repoRoot: string): Promise<void> {
 	if ((await git(["rev-parse", "--is-shallow-repository"], repoRoot)).trim() === "true") {
 		throw new Error(
-			`${repoRoot} is a shallow clone, so git describe cannot find the latest version tag, the CHANGELOG step's baseline: fetch the whole history first (git fetch --unshallow), or use a full clone`,
+			`${repoRoot} is a shallow clone, so git describe cannot reliably find the latest version tag, the CHANGELOG step's baseline: fetch the whole history first (git fetch --unshallow), or use a full clone`,
 		);
 	}
+}
+
+/**
+ * What a release reads from the history, with the fixer's own git reads (grafts and replace refs ignored, any read
+ * error a failure): the latest `v*` tag below HEAD, from which the release bumps its version, and the CHANGELOG
+ * step's baseline ({@link resolveSince}). scripts/release.ts calls it before it changes the working tree, so that a
+ * history the fixer cannot read (a shallow clone, a graft over a missing commit) stops the release there, not in the
+ * CHANGELOG step after the version rewrite. `baseline` is undefined for a canary release, which writes no CHANGELOG.
+ */
+export async function releaseBaseline(
+	repoRoot: string,
+	options: { canary: boolean },
+): Promise<{ versionTag: string; baseline?: string }> {
+	const baseline = options.canary ? undefined : await resolveSince(repoRoot, undefined, "HEAD");
+	const versionTag = await latestTag(repoRoot, "HEAD");
+	if (!versionTag) throw new Error(`no v* tag below HEAD in ${repoRoot}: the release bumps its version from one`);
+	return { versionTag, baseline };
 }
 
 /**

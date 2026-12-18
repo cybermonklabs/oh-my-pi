@@ -14,7 +14,7 @@
  */
 import { $, Glob } from "bun";
 import { compareVersions } from "../packages/utils/src/version.ts";
-import { refuseShallowHistory, runChangelogFixer } from "./fix-changelogs";
+import { releaseBaseline, runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
 
 const changelogGlob = new Glob("packages/*/CHANGELOG.md");
@@ -301,16 +301,17 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 
 	await checkUpToDate();
 
-	// Step 5's CHANGELOG fixer reads its baseline with git describe, which a shallow clone answers wrongly, so the
-	// fixer refuses one. Refuse it here, before step 2 rewrites the first file.
-	if (versionOrBump !== "canary") {
-		try {
-			await refuseShallowHistory(process.cwd());
-		} catch (error) {
-			console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
-			process.exit(1);
-		}
-		console.log("  Full history (the CHANGELOG step's baseline)");
+	// The version tag the bump starts from, and step 5's CHANGELOG baseline, read now with the fixer's own git reads
+	// (grafts and replace refs ignored, a shallow clone refused, any read error a failure), before the release changes
+	// the working tree: a history the fixer cannot read stops the release here, not in step 5 after the rewrite.
+	let latestTag: string;
+	try {
+		const read = await releaseBaseline(process.cwd(), { canary: versionOrBump === "canary" });
+		latestTag = read.versionTag;
+		if (read.baseline) console.log(`  Full history; the CHANGELOG step's baseline: ${read.baseline}`);
+	} catch (error) {
+		console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
 	}
 
 	const nixBunDepsGenerator = resolveNixBunDepsGenerator();
@@ -325,7 +326,6 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	}
 	console.log(`  Bazel: ${bazel}`);
 
-	const latestTag = (await git(["describe", "--tags", "--abbrev=0", "--match", "v*"]).text()).trim();
 	let version = versionOrBump;
 	if (version === "major" || version === "minor" || version === "patch") {
 		version = bumpVersion(latestTag, version);
