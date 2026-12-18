@@ -115,9 +115,11 @@ TS_SMALL = (
     ("utils", "packages/utils", 900, ["test"]),
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
-    # The test preload in each of the 16 test roots: a child `bun test` per root, each bounded by
-    # its own --timeout of 60 s, so a hang in every root ends in about 16 x 61 s.
-    ("test-preload", ".", 1200, ["./scripts/test-preload.test.ts"]),
+    # The test preload in each of the 16 test roots: a child `bun test` per root. Bun's --timeout ends
+    # only a waiting test, so each case gives its child a deadline of 90 s, then kills the child's
+    # process group (2 s after SIGTERM, SIGKILL, 2 s for the pipes): a hang of any kind in every root
+    # ends in about 16 x 94 s = 1504 s, and 1800 s leaves room for the run's start and its report.
+    ("test-preload", ".", 1800, ["./scripts/test-preload.test.ts"]),
 )
 PI_SHELL = "pi-shell"
 # The gVisor rows (sami-checks-gvisor.yml): the pi-shell set, one libtest process per binary, over

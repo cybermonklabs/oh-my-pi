@@ -8,12 +8,43 @@ const fixture = path.join(import.meta.dir, "test-preload.fixture.ts");
 /**
  * The per-test timeout of the fixture's run, which also bounds each hook of that run, a preloaded
  * file's included. Bun's default, 5 s, is too short for a loaded runner: the test starts a Worker, a
- * shell and a terminal, and took 5.5 s to 12 s on a machine at a load of 2,400. A child that hangs
- * still ends at this timeout, and its case then shows the child's own report.
+ * shell and a terminal, and took 5.5 s to 12 s on a machine at a load of 2,400. It ends only a test
+ * or hook that waits: a child blocked in a synchronous call, or still loading its preload, runs on.
  */
 const FIXTURE_TIMEOUT_MS = 60_000;
-/** A case's bound: the fixture's timeout, and the time the child takes to start and to exit. */
-const CASE_TIMEOUT_MS = FIXTURE_TIMEOUT_MS + 60_000;
+/**
+ * Each case's own deadline for the fixture's run: its timeout, and time for the child to start and
+ * to exit. At the deadline the case ends the child's whole process group: Bun's own cleanup at a
+ * case's timeout sends the child one SIGTERM, which a child that ignores it outlives, and it does not
+ * reach a descendant that keeps the child's pipes open after the child exits.
+ */
+const FIXTURE_DEADLINE_MS = FIXTURE_TIMEOUT_MS + 30_000;
+/** How long the group has after SIGTERM before SIGKILL, and the pipes after SIGKILL. */
+const KILL_GRACE_MS = 2_000;
+/** A case's bound, which the deadline, the kill and the reads end well before. */
+const CASE_TIMEOUT_MS = FIXTURE_DEADLINE_MS + 30_000;
+
+/** Signals every process in the group `group` leads; a group with no process left is no error. */
+function signalGroup(group: number, signal: NodeJS.Signals): void {
+	try {
+		process.kill(-group, signal);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+	}
+}
+
+/** Reads `stream` to its end, or what arrived before `stop` settles. */
+async function readUntil(stream: ReadableStream<Uint8Array>, stop: Promise<void>): Promise<string> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	void stop.then(() => reader.cancel());
+	let text = "";
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return text + decoder.decode();
+		text += decoder.decode(value, { stream: true });
+	}
+}
 
 /** Every directory a `bun test` run starts in: the repository root and each workspace with tests. */
 async function testRoots(): Promise<string[]> {
@@ -44,25 +75,47 @@ describe("the test preload", () => {
 	it.each(roots)(
 		"marks every child a direct `bun test` in %s spawns",
 		async root => {
+			// A process group of its own, so that the deadline reaches every process the run started.
 			const proc = Bun.spawn([process.execPath, "test", "--timeout", String(FIXTURE_TIMEOUT_MS), fixture], {
 				cwd: path.join(repoRoot, root),
 				env: { ...process.env, PI_TEST_RUNTIME: undefined },
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "pipe",
+				detached: true,
 			});
-			const [stdout, stderr, exitCode] = await Promise.all([
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-				proc.exited,
-			]);
+			let deadline: string | undefined;
+			const reads = Promise.withResolvers<void>();
+			const timer = setTimeout(async () => {
+				deadline = `the fixture's run did not end within ${FIXTURE_DEADLINE_MS / 1000} s, so its process group was killed`;
+				signalGroup(proc.pid, "SIGTERM");
+				await Bun.sleep(KILL_GRACE_MS);
+				signalGroup(proc.pid, "SIGKILL");
+				await Bun.sleep(KILL_GRACE_MS);
+				reads.resolve();
+			}, FIXTURE_DEADLINE_MS);
+			let output: [string, string, number];
+			try {
+				output = await Promise.all([
+					readUntil(proc.stdout, reads.promise),
+					readUntil(proc.stderr, reads.promise),
+					proc.exited,
+				]);
+			} finally {
+				clearTimeout(timer);
+				// What the run left behind once the child exited, holding no pipe.
+				signalGroup(proc.pid, "SIGKILL");
+			}
+			const [stdout, stderr, exitCode] = output;
 			const line = `${stdout}\n${stderr}`.split("\n").find(entry => entry.startsWith("CHILD_MARKERS "));
 			expect({
+				deadline,
 				exitCode,
 				// Bun writes the run's report, with each failure, to stderr.
-				stderr: exitCode === 0 ? "" : stderr,
+				stderr: exitCode === 0 && deadline === undefined ? "" : stderr,
 				received: line && JSON.parse(line.slice("CHILD_MARKERS ".length)),
 			}).toEqual({
+				deadline: undefined,
 				exitCode: 0,
 				stderr: "",
 				received: {

@@ -680,9 +680,9 @@ jobs:
     needs: [plan, natives]
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-small') && needs.natives.result == 'success' }}
     runs-on: ubuntu-24.04
-    # The small suites' bounds (sc.py TS_SMALL, 4500 s) and the WebMCP probe's (2 x 600 s), with room
-    # for the setup, so a unit that runs to its bound still writes its result.
-    timeout-minutes: 110
+    # The small suites' bounds (sc.py TS_SMALL, 5100 s, and 10 s to kill each) and the WebMCP probe's
+    # (2 x 610 s), with room for the setup, so a unit that runs to its bound still writes its result.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
