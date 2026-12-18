@@ -13,10 +13,12 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSameJournalFile,
+	locallyWrittenJournals,
 	retryRacedRead,
 	type SessionJournalLiveness,
 	sessionJournalLiveness,
 	SessionReadConflictError,
+	sessionWriterClaimGeneration,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
@@ -740,6 +742,13 @@ interface PersistedRosterLatch {
 	 * for the rest of this process's life — long after that pane exited.
 	 */
 	suppressed: Map<string, string>;
+	/**
+	 * {@link sessionWriterClaimGeneration} when the scan started, or when this
+	 * latch last found no parked ref of its own on a journal written here. A
+	 * session in this process that starts writing a journal changes neither
+	 * the parked ref's id nor its path, so `owned` alone cannot see it.
+	 */
+	claimGeneration: number;
 }
 
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
@@ -749,17 +758,32 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 
 /**
  * A settled latch is reusable only while every parked ref its scan restored
- * still matches registry identity/session, and every transcript it refused is
- * still held by a live session. A missing ref (released) or one re-targeted at
- * a different session file (superseded by another root's scan) invalidates the
- * latch, as does a journal whose session has since exited, forcing a re-scan
- * that restores this root's own transcripts. Refs the scan did not restore are
- * not this root's to police.
+ * still matches registry identity/session, none of them sits on a journal a
+ * session in this process has started writing since, and every transcript it
+ * refused is still held by a live session. A missing ref (released), one
+ * re-targeted at a different session file (superseded by another root's
+ * scan), a parked ref on a journal now written here, or a refused journal
+ * whose session has since exited invalidates the latch, forcing a re-scan that
+ * restores this root's own transcripts and gives a running session its name.
+ * Refs the scan did not restore are not this root's to police.
  */
 function latchStillValid(registry: AgentRegistryApi, latch: PersistedRosterLatch): boolean {
 	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
 		if (!ref || ref.sessionFile !== sessionFile) return false;
+	}
+	const generation = sessionWriterClaimGeneration();
+	if (generation !== latch.claimGeneration) {
+		// Only when a writer claim happened here since: the journals written
+		// here are as many as the sessions this process runs.
+		const parkedByFile = new Map<string, string>();
+		for (const [id, sessionFile] of latch.owned) {
+			if (!registry.get(id)?.session) parkedByFile.set(path.resolve(sessionFile), id);
+		}
+		for (const written of locallyWrittenJournals()) {
+			if (parkedByFile.has(path.resolve(written))) return false;
+		}
+		latch.claimGeneration = generation;
 	}
 	for (const sessionFile of latch.suppressed.values()) {
 		if (sessionJournalLiveness(sessionFile) === "free") return false;
@@ -898,6 +922,8 @@ export async function ensurePersistedRoster(
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
+		// Read before the scan starts: a claim during the scan is checked by the next call.
+		claimGeneration: sessionWriterClaimGeneration(),
 	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scan = tail.then(() =>
@@ -1232,6 +1258,14 @@ async function registerPersistedSubagentsFromDir(
 				]);
 				clock.lastYield = performance.now();
 				if (!shouldContinue()) return;
+				// The metadata read yields, and a session can take this journal
+				// while it does: register on a free answer with nothing awaited
+				// in between, as for a subagent transcript below.
+				const advisorLiveness = sessionJournalLiveness(sessionFile);
+				if (advisorLiveness !== "free") {
+					await takeLiveJournal(name, sessionFile, advisorLiveness);
+					continue;
+				}
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
 				registry.register({
@@ -1310,11 +1344,11 @@ async function registerPersistedSubagentsFromDir(
 		let id =
 			scoped && existingBare && (!sameFamily || staleSameFamily) ? qualifyPersistedAgentId(ownerId, fsId) : fsId;
 		const existing = id === fsId ? existingBare : registry.get(id);
-		// The vibe lookup yields, and so does the work before it: a session can
-		// take the journal in either. Both branches below speak for this
-		// transcript from here on — one latches the ref it finds, the other
-		// goes on to register a new one — so ask again here, and decide on a
-		// free answer before anything else can run.
+		// The vibe lookup yields: a session can take the journal while it
+		// does. Both branches below speak for this transcript from here on —
+		// one latches the ref it finds, the other goes on to register a new
+		// one — so ask again here, and decide on a free answer before anything
+		// else can run.
 		const liveness = sessionJournalLiveness(sessionFile);
 		if (liveness !== "free") {
 			await takeLiveJournal(name, sessionFile, liveness);

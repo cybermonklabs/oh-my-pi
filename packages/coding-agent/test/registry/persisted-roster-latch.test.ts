@@ -601,24 +601,34 @@ describe("persisted roster latch semantics", () => {
 		}
 		// Each transcript the scan registers awaits reads, and in a busy process
 		// each awaited read lasts a whole event-loop turn: here 20 ms. An awaited
-		// read already gives the loop its turn, so a yield after it only costs
-		// another, as did a yield for every 16 transcripts.
+		// read already gives the loop its turn, so a yield soon after one only
+		// costs another, as a yield for every 16 transcripts did. Each yield must
+		// come at least 16 ms after the last awaited read returned. A count of
+		// yields would also depend on how often a loaded box deschedules the
+		// process, which this measures as time and so allows.
+		let lastAwaitReturn = performance.now();
 		const realAccess = fs.promises.access;
 		vi.spyOn(fs.promises, "access").mockImplementation(async (target: fs.PathLike, mode?: number) => {
-			await new Promise(resolve => setTimeout(resolve, 20));
-			return realAccess(target, mode);
+			try {
+				await new Promise(resolve => setTimeout(resolve, 20));
+				return await realAccess(target, mode);
+			} finally {
+				lastAwaitReturn = performance.now();
+			}
 		});
 		const realSleep = Bun.sleep;
-		let yields = 0;
+		const sinceAwait: number[] = [];
 		vi.spyOn(Bun, "sleep").mockImplementation((ms: number | Date) => {
-			if (ms === 0) yields++;
+			if (ms === 0) sinceAwait.push(performance.now() - lastAwaitReturn);
 			return realSleep(ms);
 		});
 		const registry = new AgentRegistry();
+		lastAwaitReturn = performance.now();
 		await ensurePersistedRoster(registry, rootFile);
 		expect(registry.get("Worker63.Child")?.status).toBe("parked");
-		expect(yields).toBeLessThanOrEqual(2);
-	}, 30_000);
+		// 1 ms below the bound for timer rounding.
+		expect(sinceAwait.filter(gap => gap < 15)).toEqual([]);
+	}, 60_000);
 
 	it("lets a timer run during a rescan of many small registered directories", async () => {
 		using tempDir = TempDir.createSync("@omp-roster-yield-nested-");

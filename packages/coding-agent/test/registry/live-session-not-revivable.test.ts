@@ -628,6 +628,45 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(revived).toEqual([]);
 	});
 
+	it("does not list an advisor transcript whose journal a session takes while the scan reads it", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-advisor-claim-");
+		const tree = await buildTree(tempDir);
+		const advisorFile = await writeTranscript(path.dirname(tree.laneFile), "__advisor", tree.dir);
+		const manager = await SessionManager.open(advisorFile, path.dirname(advisorFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		// The scan asks who holds the advisor journal, then reads its metadata.
+		// A session that claims the journal in the microtask after that first
+		// ask is writing it before the scan registers anything: the scan must
+		// ask again after the read and list no parked advisor.
+		let armed = true;
+		let claiming = false;
+		const realOpenSync = fs.openSync;
+		const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+			if (armed && !claiming && String(target) === advisorFile) {
+				armed = false;
+				queueMicrotask(() => {
+					claiming = true;
+					try {
+						manager.claimForWriting();
+					} finally {
+						claiming = false;
+					}
+				});
+			}
+			return Reflect.apply(realOpenSync, fs, [target, ...rest]);
+		}) as typeof fs.openSync);
+		try {
+			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
+		} finally {
+			open.mockRestore();
+		}
+		expect(armed).toBe(false);
+		expect(registry.list().filter(ref => ref.sessionFile === advisorFile)).toEqual([]);
+	}, 30_000);
+
 	/**
 	 * Run a scan of `tree` and report, for each time it latched `Lane`, whether
 	 * it did so on the liveness answer it had just read, with no task in
@@ -703,6 +742,84 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
 	});
+
+	it("gives a held ref's name to a session that claims its journal at the next roster call", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		// A session in this process claims `Lane`'s journal after the roster's
+		// last scan. The parked ref keeps its id and path, so nothing the latch
+		// compared changes; the next roster call must still give the name to
+		// the session running the journal, not offer the transcript as parked.
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		manager.claimForWriting();
+		registry.register({
+			id: MAIN_AGENT_ID,
+			displayName: "Main",
+			kind: "main",
+			session: makeFakeSession().session,
+			sessionFile: tree.laneFile,
+		});
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		expect(revived).toEqual([]);
+	}, 30_000);
+
+	it("gives a held ref's name to a session that claims its journal during a roster rescan, at the next roster call", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-mid-scan-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		// Releasing the sibling makes the next roster call rescan. During that
+		// rescan a session here claims `Lane`'s journal in the microtask after
+		// the scan first reads it, so the scan decides on a free journal and
+		// latches the parked ref; the roster call after it must give the name
+		// to the session.
+		expect(registry.unregister("Parked")).toBe(true);
+		let armed = true;
+		let claiming = false;
+		const realOpenSync = fs.openSync;
+		const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+			if (armed && !claiming && String(target) === tree.laneFile) {
+				armed = false;
+				queueMicrotask(() => {
+					claiming = true;
+					try {
+						manager.claimForWriting();
+					} finally {
+						claiming = false;
+					}
+					registry.register({
+						id: MAIN_AGENT_ID,
+						displayName: "Main",
+						kind: "main",
+						session: makeFakeSession().session,
+						sessionFile: tree.laneFile,
+					});
+				});
+			}
+			return Reflect.apply(realOpenSync, fs, [target, ...rest]);
+		}) as typeof fs.openSync);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile);
+		} finally {
+			open.mockRestore();
+		}
+		expect(armed).toBe(false);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		expect(revived).toEqual([]);
+	}, 30_000);
 
 	it("latches a parked ref it holds only on the liveness answer it has just read", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-answer-");
