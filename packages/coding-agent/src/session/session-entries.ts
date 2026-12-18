@@ -44,6 +44,13 @@ export const PREWALK_MODEL_CHANGE_ROLE = "prewalk";
 /** `custom` type of the entry with the candidates a list gave the session's requested model (`ModelCandidates`). */
 export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
 
+/**
+ * `custom` type of the entry recording the first answer a selector's fallback gave (`retry_fallback_succeeded`), with
+ * `{ entryId }`, the model change that recorded the fallback: a resumed session reads it back, so it neither announces
+ * that fallback again nor takes a reply another route gave after the change for its answer.
+ */
+export const SELECTOR_FALLBACK_SERVED_ENTRY_TYPE = "selector-fallback-served";
+
 export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this

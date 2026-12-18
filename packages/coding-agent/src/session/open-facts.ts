@@ -12,18 +12,14 @@ import {
 } from "./checkpoint-entries";
 import { setOwnField } from "./cold-entries";
 import { approvedPlanFileOf, isEvalActivityEntry } from "./cold-message";
-import {
-	assistantTurnProducedOutput,
-	GOAL_MODE_CONTEXT_MESSAGE_TYPE,
-	MODEL_FALLBACK_NOTICE_TYPE,
-	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
-} from "./messages";
+import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, MODEL_FALLBACK_NOTICE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
 import { type ModelCandidates, readModelCandidatesEntry } from "./retry-fallback-chains";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	MODEL_CANDIDATES_ENTRY_TYPE,
 	type ModelChangeEntry,
 	PREWALK_MODEL_CHANGE_ROLE,
+	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
 	type SessionEntry,
 	type SessionInitEntry,
 } from "./session-entries";
@@ -169,7 +165,10 @@ export type RestoredCheckpoint =
 
 /** What the branch records after its newest model change. */
 export interface AfterModelChange {
-	/** A reply after the change produced output (`assistantTurnProducedOutput`: not an error, not an abort). */
+	/**
+	 * The selector's fallback the change recorded gave its first answer: a `selector-fallback-served` entry names the
+	 * change. A reply after the change from a run that started before it is the earlier route's, and records nothing.
+	 */
 	served: boolean;
 	/** A `model-fallback-notice` follows the change: a notice the session delivered to the model. */
 	noticed: boolean;
@@ -225,13 +224,13 @@ export interface BranchFactsAnswer {
 /** The readers at open of facts over the branch, as one fold. */
 export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAnswer> = {
 	id: "core.branch-facts",
-	version: 2,
+	version: 3,
 	scope: "path",
 	retains:
-		"per provider the newest credential pin, the newest model change and assigned role, whether a reply that " +
-		"produced output and a model fallback notice follow that change, the newest model candidates, plan approval " +
-		"and checkpoint, the message count, and whether the branch holds eval activity, a thinking level change and a " +
-		"service tier change",
+		"per provider the newest credential pin, the newest model change and assigned role, whether that change's " +
+		"selector fallback recorded its first answer and a model fallback notice follows the change, the newest model " +
+		"candidates, plan approval and checkpoint, the message count, and whether the branch holds eval activity, a " +
+		"thinking level change and a service tier change",
 	init: () => ({
 		pins: {},
 		afterModelChange: { served: false, noticed: false },
@@ -258,17 +257,18 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 					const pin = state.pins[message.provider]!;
 					pin.lastUsedAt = Math.max(pin.lastUsedAt, message.timestamp);
 				}
-				// Only the replies after the newest model change up to the first that produced output are read.
+				break;
+			}
+			case "custom":
 				if (
-					message.role === "assistant" &&
+					entry.customType === SELECTOR_FALLBACK_SERVED_ENTRY_TYPE &&
 					state.modelChange &&
-					!state.afterModelChange.served &&
-					assistantTurnProducedOutput(message)
+					isRecord(entry.data) &&
+					entry.data.entryId === state.modelChange.id
 				) {
 					state.afterModelChange.served = true;
 				}
 				break;
-			}
 			case "custom_message":
 				if (state.modelChange && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
 					state.afterModelChange.noticed = true;

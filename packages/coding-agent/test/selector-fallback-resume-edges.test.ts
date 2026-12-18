@@ -345,4 +345,97 @@ describe("a selector's fallback", () => {
 			expect(await selectedAroundEarlierRequest(false)).toEqual(announcedOnce());
 		});
 	});
+
+	describe("selected while an earlier request runs, then resumed before the next request", () => {
+		/**
+		 * A file-backed session on the start model, one request that model answers, `/model <selector>` typed while
+		 * that request runs (`during`) or after its reply, and then the session process ends; a resume of the session
+		 * (`SessionManager.open`, `createAgentSession`) and two prompts. Reports the fallback events after each prompt
+		 * and the models those prompts asked.
+		 */
+		const resumedAfterSelection = (during: boolean) =>
+			withoutAmbientCredentials(async () => {
+				const { settings, options } = sessionBase();
+				const storage = new FileSessionStorage();
+				const sessionDir = path.join(tempDir, "sessions");
+				const manager = SessionManager.create(tempDir, sessionDir, storage, { suppressBreadcrumb: true });
+				const first = (
+					await createAgentSession({ ...options, sessionManager: manager, modelPattern: startSelector })
+				).session;
+				let file: string | undefined;
+				try {
+					const started = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					first.agent.streamFn = createMockModel({
+						provider: startModel.provider,
+						id: startModel.id,
+						handler: async () => {
+							started.resolve();
+							await release.promise;
+							return { content: ["the earlier request's answer"] };
+						},
+					}).stream;
+					const earlier = first.prompt("earlier request");
+					if (during) {
+						try {
+							await started.promise;
+							await selectFallback(first, settings);
+						} finally {
+							release.resolve();
+						}
+						await earlier;
+						await first.waitForIdle();
+					} else {
+						release.resolve();
+						await earlier;
+						await first.waitForIdle();
+						await selectFallback(first, settings);
+					}
+					await manager.flush();
+					file = manager.getSessionFile();
+				} finally {
+					await first.dispose();
+				}
+				if (!file) throw new Error("Expected a session file to resume");
+				const reopened = await SessionManager.open(file, path.join(sessionDir, "resumed"), storage, {
+					throwIfMissing: true,
+					suppressBreadcrumb: true,
+				});
+				const resumed = (await createAgentSession({ ...options, sessionManager: reopened })).session;
+				try {
+					const events: string[] = [];
+					resumed.subscribe(event => {
+						if (event.type === "retry_fallback_applied" || event.type === "retry_fallback_succeeded") {
+							events.push(event.type);
+						}
+					});
+					const requests = await prompt(resumed, "next request");
+					const afterNext = [...events];
+					requests.push(...(await prompt(resumed, "later request")));
+					return { requests, afterNext, afterLater: [...events], isFallback: resumed.servingModel?.isFallback };
+				} finally {
+					await resumed.dispose();
+				}
+			});
+
+		/** What both selections give: the resumed session announces the fallback once, on its first request. */
+		const announcedOnceAfterResume = () => ({
+			requests: [chainEntry, chainEntry],
+			afterNext: ["retry_fallback_applied", "retry_fallback_succeeded"],
+			afterLater: ["retry_fallback_applied", "retry_fallback_succeeded"],
+			isFallback: true,
+		});
+
+		// If this regresses, the resumed session's first request on the fallback sends neither
+		// `retry_fallback_applied` nor `retry_fallback_succeeded`: the earlier request's reply, stored after the
+		// selection's model change, reads back as the fallback's first answer.
+		test("announces the fallback once after the resume when the selection was made during the earlier request", async () => {
+			expect(await resumedAfterSelection(true)).toEqual(announcedOnceAfterResume());
+		});
+
+		test("announces the fallback once after the resume when the selection was made after the earlier request", async () => {
+			// The control: the same requests and resume, the selection made between the requests.
+			expect(await resumedAfterSelection(false)).toEqual(announcedOnceAfterResume());
+		});
+	});
 });

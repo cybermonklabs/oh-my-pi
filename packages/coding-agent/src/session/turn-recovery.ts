@@ -115,7 +115,7 @@ import {
 } from "./retry-fallback-chains";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
-import type { ModelFallbackOf, SessionEntry } from "./session-entries";
+import { type ModelFallbackOf, SELECTOR_FALLBACK_SERVED_ENTRY_TYPE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import {
@@ -638,10 +638,13 @@ export interface RetryFallbackStateSnapshot {
 	/**
 	 * The fallback route the session served on and the run's kept fallback, as the same objects: a turn the fallback
 	 * served meanwhile stays served, so its one `retry_fallback_succeeded` does not go out again. `selectorOf` is set,
-	 * to the session id, where the route is the requested model serving a selector's fallback.
+	 * to the session id, where the route is the requested model serving a selector's fallback, and `changeId` to the
+	 * model change that recorded that fallback.
 	 */
-	routedFallback: { role: string; served: boolean; selectorOf?: string } | undefined;
-	runFallback: { routed: { role: string; served: boolean; selectorOf?: string }; sessionId: string } | undefined;
+	routedFallback: { role: string; served: boolean; selectorOf?: string; changeId?: string } | undefined;
+	runFallback:
+		| { routed: { role: string; served: boolean; selectorOf?: string; changeId?: string }; sessionId: string }
+		| undefined;
 	servingChange:
 		| { fromSelector: string; fromIdentity: string; reason: string | undefined; sessionId: string }
 		| undefined;
@@ -878,10 +881,11 @@ export class TurnRecovery {
 	#retryResolve: (() => void) | undefined;
 	/**
 	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`), or on a requested
-	 * model that serves a selector's fallback (`selectorOf`, the session id): the chain key that names it, and whether
-	 * a turn on it has settled (gates the one-shot `retry_fallback_succeeded`).
+	 * model that serves a selector's fallback (`selectorOf`, the session id; `changeId`, the model change that recorded
+	 * the fallback): the chain key that names it, and whether a turn on it has settled (gates the one-shot
+	 * `retry_fallback_succeeded`).
 	 */
-	#routedFallback: { role: string; served: boolean; selectorOf?: string } | undefined;
+	#routedFallback: { role: string; served: boolean; selectorOf?: string; changeId?: string } | undefined;
 	/**
 	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from (the requested
 	 * model only until the next walk, which may go back to it once its cooldown ends), and each route it held
@@ -976,7 +980,9 @@ export class TurnRecovery {
 	 * state already follows the new requested model. The next run's route ({@link onRouteInstalled},
 	 * {@link onRouteKept}) and a change between runs end it. Anchored like {@link #lastServed}.
 	 */
-	#runFallback: { routed: { role: string; served: boolean; selectorOf?: string }; sessionId: string } | undefined;
+	#runFallback:
+		| { routed: { role: string; served: boolean; selectorOf?: string; changeId?: string }; sessionId: string }
+		| undefined;
 	/**
 	 * The model change whose selector fallback ({@link requestedSelectorFallback}) the session announced as
 	 * `retry_fallback_applied`, by session id and entry id: it is announced once per change and transcript, as a
@@ -1253,6 +1259,13 @@ export class TurnRecovery {
 		const routedFallback = runFallback ?? this.#routedFallback;
 		if (routedFallback && !routedFallback.served && model) {
 			routedFallback.served = true;
+			// A selector's fallback records its first answer, so a resumed session reads it back
+			// ({@link #announceSelectorFallback}) and takes no reply another route gave after the change for it.
+			if (routedFallback.changeId !== undefined) {
+				this.#host.sessionManager.appendCustomEntry(SELECTOR_FALLBACK_SERVED_ENTRY_TYPE, {
+					entryId: routedFallback.changeId,
+				});
+			}
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
 				model:
@@ -3336,8 +3349,9 @@ export class TurnRecovery {
 	 * first run of a change in this session process reads what an earlier process already did from the transcript,
 	 * each item from its own record after the change (`afterLastModelChange` of `branchFactsReducer`; the change is the
 	 * branch's newest, {@link requestedSelectorFallback}): the `retry.fallbackNotice` notice is skipped only where a
-	 * delivered notice follows the change, and the event and the first answer's success only where a reply after it
-	 * produced output (not an error, not an abort). A notice still queued in memory, or a reply that failed, is not in
+	 * delivered notice follows the change, and the event and the first answer's success only where the fallback
+	 * recorded its first answer (`SELECTOR_FALLBACK_SERVED_ENTRY_TYPE`, naming the change). A notice still queued in
+	 * memory, or an answer that never came, is not in
 	 * the transcript. The branch facts fold that record, so a session read from its newest compaction's cut on reads it
 	 * from the compaction's resume record: the change can lie before the cut, whose entries are not read. A change made
 	 * while a run was in flight is read from no record ({@link #changedDuringRun}): the replies after its entry are that
@@ -3353,7 +3367,12 @@ export class TurnRecovery {
 			// A later run of the same fallback keeps the route its first run made, with its `served`; one whose route
 			// state a move cleared takes it again, already announced.
 			if (this.#routedFallback?.selectorOf !== sessionId) {
-				this.#routedFallback = { role: fallbackOf.chainKey, served: true, selectorOf: sessionId };
+				this.#routedFallback = {
+					role: fallbackOf.chainKey,
+					served: true,
+					selectorOf: sessionId,
+					changeId: entryId,
+				};
 			}
 			return;
 		}
@@ -3363,7 +3382,12 @@ export class TurnRecovery {
 		const record = changedDuringRun
 			? { served: false, noticed: false }
 			: this.#host.sessionManager.readReducer(branchFactsReducer).afterLastModelChange;
-		this.#routedFallback = { role: fallbackOf.chainKey, served: record.served, selectorOf: sessionId };
+		this.#routedFallback = {
+			role: fallbackOf.chainKey,
+			served: record.served,
+			selectorOf: sessionId,
+			changeId: entryId,
+		};
 		// With `retry.fallbackNotice` on, the model is told it answers for the selector, as for a runtime move.
 		if (!record.noticed) this.#noteServingChange(fallbackOf.selector, undefined, fallbackOf.notice);
 		if (record.served) return;

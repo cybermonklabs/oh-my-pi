@@ -82,9 +82,10 @@ import {
 	entriesAfterLatestReset,
 	PREWALK_MODEL_CHANGE_ROLE,
 	type ResumeRecord,
+	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
 	type SessionEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { assistantTurnProducedOutput, MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import {
 	conversationTip,
@@ -430,7 +431,8 @@ const CASES: readonly ReducerCase[] = [
 		reference: ({ path }) => {
 			let lastModelChange: SessionEntry | undefined;
 			let sessionLocalModelChange: SessionEntry | undefined;
-			const afterLastModelChange = { served: false, noticed: false };
+			const servedChanges = new Set<unknown>();
+			let noticed = false;
 			for (let index = path.length - 1; index >= 0; index--) {
 				const entry = path[index]!;
 				if (entry.type === "model_change") {
@@ -439,10 +441,10 @@ const CASES: readonly ReducerCase[] = [
 						entry.role === "temporary" || entry.role === PREWALK_MODEL_CHANGE_ROLE ? entry : undefined;
 					break;
 				}
-				if (entry.type === "message" && entry.message.role === "assistant") {
-					afterLastModelChange.served ||= assistantTurnProducedOutput(entry.message);
+				if (entry.type === "custom" && entry.customType === SELECTOR_FALLBACK_SERVED_ENTRY_TYPE) {
+					servedChanges.add((entry.data as { entryId?: unknown } | undefined)?.entryId);
 				} else if (entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
-					afterLastModelChange.noticed = true;
+					noticed = true;
 				}
 			}
 			return {
@@ -450,7 +452,9 @@ const CASES: readonly ReducerCase[] = [
 				lastModelChangeRole: lastModelChangeRole(path),
 				lastModelChange,
 				// Both false while the branch holds no model change.
-				afterLastModelChange: lastModelChange ? afterLastModelChange : { served: false, noticed: false },
+				afterLastModelChange: lastModelChange
+					? { served: servedChanges.has(lastModelChange.id), noticed }
+					: { served: false, noticed: false },
 				assignedRole: lastModelChangeRole(path, { skipEphemeral: true }),
 				sessionLocalModelChange,
 				evalHistory: path.some(entry => entry.type === "message" && isEvalActivity(entry.message)),
