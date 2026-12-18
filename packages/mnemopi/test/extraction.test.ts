@@ -214,7 +214,9 @@ describe("structured extraction", () => {
 		// said; as a bare `Instruction:` fact, recalled without its source, it reads as an order.
 		expect(heuristicExtractFacts("I never use semicolons and you always wrap lines at 100.")).toEqual([]);
 		expect(
-			heuristicExtractFacts("Sami wrote: 'I never made a rule against contacting colleagues, stop manufacturing rules.'"),
+			heuristicExtractFacts(
+				"Sami wrote: 'I never made a rule against contacting colleagues, stop manufacturing rules.'",
+			),
 		).toEqual([]);
 	});
 

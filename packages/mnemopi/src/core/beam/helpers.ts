@@ -1,10 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { registerExpiryFunctions } from "../../db";
 import { generateId as generateTimedId, sha256Hex16, stableMemoryId } from "../../util/ids";
 import { cjkFtsTerms, containsSpacelessCjk, ftsQueryTerms, hasCjk, isCjkChar, recallTokens } from "../../util/regex";
 import { currentEmbeddingModel, embed } from "../embeddings";
 import { getMnemopiRuntimeOptions, mnemopiDebugEnabled, withMnemopiRuntimeOptions } from "../runtime-options";
 import { buildExactVectorIndex, searchExactVectorIndex } from "../vector-index";
+import { unexpiredSql } from "./source-lifecycle";
 import type { BeamMemoryState, JsonValue, Metadata } from "./types";
 
 export type Vector = number[];
@@ -195,9 +197,10 @@ export function cjkLikeSearch(
 	const table = working ? "working_memory" : "episodic_memory";
 	const idColumn = working ? "id" : "rowid";
 	const conditions = cjkChars.map(() => "content LIKE ? ESCAPE '\\'").join(" OR ");
+	registerExpiryFunctions(db);
 	try {
 		const rows = db
-			.query(`SELECT ${idColumn}, content FROM ${table} WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?)
+			.query(`SELECT ${idColumn}, content FROM ${table} WHERE superseded_by IS NULL AND ${unexpiredSql("valid_until")}
 				   AND (${conditions}) LIMIT ?`)
 			.all(new Date().toISOString(), ...cjkChars.map(ch => `%${ch}%`), k * 5) as Record<string, unknown>[];
 		const scored: Array<{ id: string | number; score: number }> = [];
@@ -222,12 +225,13 @@ export function cjkLikeSearch(
 export function ftsSearch(db: Database, query: string, k = 20): FtsRankResult[] {
 	const ftsQuery = buildFtsQuery(query);
 	if (!ftsQuery) return hasCjk(query) ? (cjkLikeSearch(db, query, k, false) as FtsRankResult[]) : [];
+	registerExpiryFunctions(db);
 	try {
 		const rows = db
 			.query(`SELECT f.rowid, f.rank FROM fts_episodes f
 				 WHERE f.fts_episodes MATCH ?
 				   AND EXISTS (SELECT 1 FROM episodic_memory e WHERE e.rowid = f.rowid AND e.superseded_by IS NULL
-			       AND (e.valid_until IS NULL OR e.valid_until > ?))
+			       AND ${unexpiredSql("e.valid_until")})
 				 ORDER BY f.rank, f.rowid LIMIT ?`)
 			.all(ftsQuery, new Date().toISOString(), k) as Record<string, unknown>[];
 		if (rows.length === 0 && hasCjk(query)) return cjkLikeSearch(db, query, k, false) as FtsRankResult[];
@@ -240,12 +244,13 @@ export function ftsSearch(db: Database, query: string, k = 20): FtsRankResult[] 
 export function ftsSearchWorking(db: Database, query: string, k = 20): WorkingFtsRankResult[] {
 	const ftsQuery = buildFtsQuery(query);
 	if (!ftsQuery) return hasCjk(query) ? (cjkLikeSearch(db, query, k, true) as WorkingFtsRankResult[]) : [];
+	registerExpiryFunctions(db);
 	try {
 		const rows = db
 			.query(`SELECT f.id, f.rank FROM fts_working f
 				 WHERE f.fts_working MATCH ?
 				   AND EXISTS (SELECT 1 FROM working_memory w WHERE w.id = f.id AND w.superseded_by IS NULL
-				       AND (w.valid_until IS NULL OR w.valid_until > ?))
+				       AND ${unexpiredSql("w.valid_until")})
 				 ORDER BY f.rank, f.id LIMIT ?`)
 			.all(ftsQuery, new Date().toISOString(), k) as Record<string, unknown>[];
 		if (rows.length === 0 && hasCjk(query)) return cjkLikeSearch(db, query, k, true) as WorkingFtsRankResult[];
@@ -375,6 +380,7 @@ export function workingMemoryVecSearch(
 	now: Date = new Date(),
 ): WorkingVectorResult[] {
 	if (queryEmbedding.length === 0) return [];
+	registerExpiryFunctions(db);
 	try {
 		const limit = process.env.MNEMOPI_BEAM_MODE ? 500_000 : 50_000;
 		const rows = db
@@ -383,7 +389,7 @@ export function workingMemoryVecSearch(
 				FROM memory_embeddings me
 				JOIN working_memory wm ON me.memory_id = wm.id
 				WHERE wm.superseded_by IS NULL
-				  AND (wm.valid_until IS NULL OR wm.valid_until > ?)
+				  AND ${unexpiredSql("wm.valid_until")}
 				LIMIT ?
 			`)
 			.all(now.toISOString(), limit) as Record<string, unknown>[];

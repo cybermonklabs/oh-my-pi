@@ -448,13 +448,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			if (!raw) continue;
 			const store: MnemopiMemoryStore =
 				raw.memory_store === "episodic" || raw.memory_store === "fact" ? raw.memory_store : "working";
-			// A fact is retired with its source by the rule recall applies (Mnemopi's
-			// source-lifecycle predicate); a memory row by its own superseded_by and valid_until.
+			// Retired by the rule recall applies (Mnemopi's source-lifecycle predicates): a fact
+			// with its source, a memory row by its own superseded_by and valid_until, with the
+			// same expiry parser, so an unparseable expiry counts as expired here too.
 			const invalidated =
-				store === "fact"
-					? typeof raw.id === "string" && target.memory.beam.factSourceRetired(raw.id)
-					: (typeof raw.superseded_by === "string" && raw.superseded_by.length > 0) ||
-						(typeof raw.valid_until === "string" && Date.parse(raw.valid_until) <= Date.now());
+				typeof raw.id === "string" &&
+				(store === "fact"
+					? target.memory.beam.factSourceRetired(raw.id)
+					: target.memory.beam.memoryRowRetired(store, raw.id));
 			return {
 				bank: target.bank,
 				store,

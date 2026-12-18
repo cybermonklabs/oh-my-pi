@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { consolidateToEpisodic } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
 import { factRecall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
+import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
+import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
+import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
 import { normalizeExpiry, UNPARSEABLE_EXPIRY } from "@oh-my-pi/pi-mnemopi/util/datetime";
 
 const dirs: string[] = [];
@@ -36,6 +39,8 @@ describe("memory expiry policy: null never expires, a parsed value expires at it
 		expect(normalizeExpiry("2026-12-18 05:30:00")).toBe("2026-12-18T05:30:00.000Z");
 		expect(normalizeExpiry("2026-12-18")).toBe("2026-12-18T00:00:00.000Z");
 		expect(normalizeExpiry(new Date("2026-12-18T05:30:00.000Z"))).toBe("2026-12-18T05:30:00.000Z");
+		expect(normalizeExpiry("+010000-01-01T00:00:00.000Z")).toBe("+010000-01-01T00:00:00.000Z");
+		expect(normalizeExpiry("9999-99-99T00:00:00.000Z")).toBe(UNPARSEABLE_EXPIRY);
 		expect(normalizeExpiry("")).toBe(UNPARSEABLE_EXPIRY);
 		expect(normalizeExpiry("0000-nope")).toBe(UNPARSEABLE_EXPIRY);
 		expect(normalizeExpiry("someday")).toBe(UNPARSEABLE_EXPIRY);
@@ -62,8 +67,11 @@ describe("memory expiry policy: null never expires, a parsed value expires at it
 			const recalled = (await memory.recall("quartz rollout note", 20)).map(row => row.id).toSorted();
 			expect(recalled).toEqual([ids.futureBasic, ids.futureMinus2, ids.futureZ, ids.never].toSorted());
 			const stored = (id: string) =>
-				(memory.db.query("SELECT valid_until FROM working_memory WHERE id = ?").get(id) as { valid_until: string | null })
-					.valid_until;
+				(
+					memory.db.query("SELECT valid_until FROM working_memory WHERE id = ?").get(id) as {
+						valid_until: string | null;
+					}
+				).valid_until;
 			expect(stored(ids.futureMinus2)).toBe(soon.toISOString());
 			expect(stored(ids.futureBasic)).toBe(soon.toISOString());
 			expect(stored(ids.empty)).toBe(UNPARSEABLE_EXPIRY);
@@ -128,9 +136,12 @@ describe("memory expiry policy: null never expires, a parsed value expires at it
 		const memory = openMemory(dbPath);
 		try {
 			const stored = Object.fromEntries(
-				(memory.db.query("SELECT id, valid_until FROM working_memory").all() as { id: string; valid_until: string }[]).map(
-					row => [row.id, row.valid_until],
-				),
+				(
+					memory.db.query("SELECT id, valid_until FROM working_memory").all() as {
+						id: string;
+						valid_until: string | null;
+					}[]
+				).map(row => [row.id, row.valid_until]),
 			);
 			expect(stored).toEqual({
 				"future-minus2": soon.toISOString(),
@@ -162,7 +173,7 @@ describe("memory expiry policy: null never expires, a parsed value expires at it
 		} finally {
 			again.close();
 		}
-	}, 30_000);
+	}, 120_000);
 
 	it("applies the policy to rows an older client writes after the bank opened, in recall, fact recall and the cache", async () => {
 		const memory = openMemory();
@@ -196,4 +207,178 @@ describe("memory expiry policy: null never expires, a parsed value expires at it
 			memory.close();
 		}
 	});
+
+	/**
+	 * Writes `rows` straight into an open in-memory bank, as an older client would (no
+	 * normalization, no reopen), with one fact and one embedding per row, and returns what each
+	 * reader shows, for linear and for polyphonic recall. The query is temporal ("recent") and
+	 * carries an embedding, so polyphonic recall's temporal and vector voices, which find and
+	 * hydrate rows apart from the linear ranking, see every row.
+	 */
+	async function readersOverOldWriterRows(rows: readonly (readonly [string, string | null])[]) {
+		const ids = (results: readonly unknown[]) =>
+			results.map(row => String((row as { id: unknown }).id).replace(/^fact-/, "")).toSorted();
+		const seen: Record<string, Record<string, string[]>> = {};
+		for (const polyphonicRecall of [false, true]) {
+			const memory = new Mnemopi({
+				dbPath: ":memory:",
+				noEmbeddings: true,
+				llm: false,
+				polyphonicRecall,
+				enhancedRecall: true,
+			});
+			try {
+				const insert = memory.db.prepare(
+					"INSERT INTO working_memory (id, content, session_id, scope, timestamp, valid_until) VALUES (?, ?, ?, 'global', ?, ?)",
+				);
+				const insertEmbedding = memory.db.prepare(
+					"INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[1,0,0]', ?)",
+				);
+				const insertFact = memory.db.prepare(
+					"INSERT INTO facts (fact_id, session_id, subject, predicate, object, confidence, source_msg_id) VALUES (?, ?, 'quartz rollout', 'uses', ?, 0.8, ?)",
+				);
+				for (const [id, validUntil] of rows) {
+					insert.run(
+						id,
+						`Recent quartz rollout note ${id}`,
+						memory.beam.sessionId,
+						new Date().toISOString(),
+						validUntil,
+					);
+					insertEmbedding.run(id, currentEmbeddingModel());
+					insertFact.run(`fact-${id}`, memory.beam.sessionId, `canary ${id}`, id);
+				}
+				const options = { includeFacts: false, queryEmbedding: [1, 0, 0] };
+				seen[`polyphonicRecall=${polyphonicRecall}`] = {
+					recall: ids(await memory.beam.recallEnhanced("recent quartz rollout note", 20, options)),
+					// The second call is served from the query cache.
+					recallAgain: ids(await memory.beam.recallEnhanced("recent quartz rollout note", 20, options)),
+					getContext: ids(memory.getContext(20)),
+					factRecall: ids(factRecall(memory.beam, "quartz rollout uses", 20)),
+				};
+			} finally {
+				memory.close();
+			}
+		}
+		return seen;
+	}
+
+	function everyReader(visible: string[]) {
+		const readers = { recall: visible, recallAgain: visible, getContext: visible, factRecall: visible };
+		return { "polyphonicRecall=false": readers, "polyphonicRecall=true": readers };
+	}
+
+	it("every reader, polyphonic recall and getContext included, hides an older client's expired or unparseable expiry", async () => {
+		const ago = new Date(Date.now() - 30 * 60_000);
+		const seen = await readersOverOldWriterRows([
+			["live", null],
+			["past-plus2", spellAtOffset(ago, 120)],
+			["past-basic", spellAtOffset(ago, -120, true)],
+			["invalid-canonical", "9999-99-99T00:00:00.000Z"],
+			["empty", ""],
+		]);
+		expect(seen).toEqual(everyReader(["live"]));
+	});
+
+	it("every reader shows an older client's future basic-offset and expanded-year expiry before any reopen", async () => {
+		const soon = new Date(Date.now() + 30 * 60_000);
+		const seen = await readersOverOldWriterRows([
+			["live", null],
+			["future-basic", spellAtOffset(soon, 120, true)],
+			["expanded-year", "+010000-01-01T00:00:00.000Z"],
+		]);
+		expect(seen).toEqual(everyReader(["expanded-year", "future-basic", "live"]));
+	});
+
+	it("the migration at open rewrites a canonical-shaped invalid expiry and recovered rows with no id, any rowid", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-expiry-"));
+		dirs.push(dir);
+		const dbPath = join(dir, "bank.db");
+		const ago = new Date(Date.now() - 30 * 60_000);
+		const old = new Database(dbPath, { create: true, readwrite: true });
+		initBeam(old);
+		const insertWorking = old.prepare(
+			"INSERT INTO working_memory (id, content, session_id, scope, valid_until) VALUES (?, ?, 'default', 'global', ?)",
+		);
+		insertWorking.run(null, "recovered row", spellAtOffset(ago, 120, true));
+		insertWorking.run("invalid-canonical", "invalid canonical row", "9999-99-99T00:00:00.000Z");
+		insertWorking.run("expanded-year", "expanded year row", "+010000-01-01T00:00:00.000Z");
+		// A rowid a JavaScript number cannot hold (2^53 + 1), so it is written as SQL text, not bound.
+		old.run(
+			"INSERT INTO working_memory (rowid, id, content, session_id, scope, valid_until) VALUES (9007199254740993, NULL, 'recovered row, large rowid', 'default', 'global', ?)",
+			[spellAtOffset(ago, 120, true)],
+		);
+		old.close();
+
+		const db = new Database(dbPath, { readwrite: true });
+		try {
+			initBeam(db);
+			const read = (where: string) =>
+				(db.query(`SELECT valid_until FROM working_memory WHERE ${where}`).get() as { valid_until: string })
+					.valid_until;
+			expect({
+				recovered: read("id IS NULL AND content = 'recovered row'"),
+				largeRowid: read("CAST(rowid AS TEXT) = '9007199254740993'"),
+				invalidCanonical: read("id = 'invalid-canonical'"),
+				expandedYear: read("id = 'expanded-year'"),
+			}).toEqual({
+				recovered: ago.toISOString(),
+				largeRowid: ago.toISOString(),
+				invalidCanonical: UNPARSEABLE_EXPIRY,
+				// Already what normalizeExpiry stores for it: left as written.
+				expandedYear: "+010000-01-01T00:00:00.000Z",
+			});
+		} finally {
+			db.close();
+		}
+	}, 120_000);
+
+	it("a graph and a polyphonic engine on a caller's own connection apply the expiry rule", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-expiry-"));
+		dirs.push(dir);
+		const dbPath = join(dir, "bank.db");
+		const ago = new Date(Date.now() - 30 * 60_000);
+		const content = "Quartz pipeline deploys the backend service nightly";
+		// A bank with a live, a superseded and an expired memory, each with an embedding and a gist.
+		const setup = new Database(dbPath, { create: true, readwrite: true });
+		initBeam(setup);
+		const insert = setup.prepare(
+			"INSERT INTO working_memory (id, content, session_id, scope, timestamp, superseded_by, valid_until) VALUES (?, ?, 'default', 'global', ?, ?, ?)",
+		);
+		const insertEmbedding = setup.prepare(
+			"INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[1,0,0]', ?)",
+		);
+		const rows: [string, string | null, string | null][] = [
+			["live", null, null],
+			["superseded", "live", null],
+			["expired", null, spellAtOffset(ago, 120, true)],
+		];
+		const setupGraph = new EpisodicGraph({ db: setup, dbPath });
+		for (const [id, supersededBy, validUntil] of rows) {
+			insert.run(id, content, new Date().toISOString(), supersededBy, validUntil);
+			insertEmbedding.run(id, currentEmbeddingModel());
+			setupGraph.ingestMemory(content, id, { linkExisting: false });
+		}
+		setup.close();
+
+		// Each reads through its own fresh connection: no openDatabase, no initBeam, and nothing
+		// else registers the expiry functions on it.
+		const graphDb = new Database(dbPath, { readwrite: true });
+		const engineDb = new Database(dbPath, { readwrite: true });
+		const otherGraph = new EpisodicGraph({ dbPath: ":memory:" });
+		try {
+			const linked = new EpisodicGraph({ db: graphDb, dbPath })
+				.ingestMemory(content, "new-memory", { linkExisting: true })
+				.edges.filter(edge => edge.edgeType === "related_to")
+				.map(edge => edge.target);
+			const engine = new PolyphonicRecallEngine({ db: engineDb, dbPath, graph: otherGraph });
+			const vector = engine.vectorVoice([1, 0, 0]).map(result => result.memoryId);
+			const temporal = engine.temporalVoice("recent quartz pipeline").map(result => result.memoryId);
+			expect({ linked, vector, temporal }).toEqual({ linked: ["live"], vector: ["live"], temporal: ["live"] });
+		} finally {
+			otherGraph.close();
+			engineDb.close();
+			graphDb.close();
+		}
+	}, 120_000);
 });

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { closeQuietly, type DatabasePath, openDatabase, transaction } from "../db";
+import { closeQuietly, type DatabasePath, openDatabase, registerExpiryFunctions, transaction } from "../db";
+import { unexpiredSql } from "./beam/source-lifecycle";
 
 export interface Gist {
 	readonly id: string;
@@ -106,7 +107,7 @@ interface MemoryLivenessRow {
 const EXTRACT_FACTS_MAX_CONTENT_LEN = 4096;
 const MAX_FACTS_PER_MEMORY = 5;
 const DEFAULT_LINK_THRESHOLD = 0.35;
-const LIVE_MEMORY_SQL = "superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?)";
+const LIVE_MEMORY_SQL = `superseded_by IS NULL AND ${unexpiredSql("valid_until")}`;
 
 /** Clause connector that ends a fact object, so the next clause is never swallowed into it. */
 const CLAUSE_BREAK = String.raw`(?:and|but|or|nor|yet|then|because|so|while|which|that|who|whom|whose|when|where|if|since|although|though|unless|until|whereas)\b`;
@@ -313,6 +314,7 @@ export class EpisodicGraph {
 		this.dbPath = options.dbPath ?? ":memory:";
 		this.db = options.db ?? openDatabase(this.dbPath);
 		this.ownsConnection = options.db === undefined;
+		registerExpiryFunctions(this.db);
 		this.initTables();
 	}
 

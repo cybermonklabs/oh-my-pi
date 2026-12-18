@@ -2,6 +2,43 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { dbPath } from "./config";
+import { expiryMs, normalizeExpiry } from "./util/datetime";
+
+/**
+ * `Database.prototype.function(name, options, fn)` of bun:sqlite, which registers a SQL
+ * function on one connection. Bun 1.4.4 (this package's `engines.bun`) ships it; @types/bun
+ * 1.4.2 does not declare it yet.
+ */
+type DatabaseWithFunctions = Database & {
+	function(name: string, options: { deterministic?: boolean }, fn: (value: unknown) => string | number | null): void;
+};
+
+/** Connections the expiry functions are registered on. */
+const expiryFunctionConnections = new WeakSet<Database>();
+
+/**
+ * SQL functions over a stored memory expiry, by `normalizeExpiry`'s policy and its parser:
+ * - `mnemopi_expiry_ms(value)`: the instant in ms; NULL for NULL; 0 (long past) for a value
+ *   that does not parse, so it counts as expired;
+ * - `mnemopi_normalize_expiry(value)`: the stored form `normalizeExpiry` writes.
+ * Every expiry comparison in SQL goes through `mnemopi_expiry_ms` (beam/source-lifecycle.ts).
+ * Registers once per connection. `openDatabase` and `initBeam` call it; so does each exported
+ * function or class that runs an expiry predicate on a connection it was given, so a caller's
+ * own connection works too.
+ */
+export function registerExpiryFunctions(db: Database): void {
+	if (expiryFunctionConnections.has(db)) return;
+	const withFunctions = db as DatabaseWithFunctions;
+	withFunctions.function("mnemopi_expiry_ms", { deterministic: true }, value => {
+		if (value === null || value === undefined) return null;
+		const ms = expiryMs(String(value));
+		return Number.isNaN(ms) ? 0 : ms;
+	});
+	withFunctions.function("mnemopi_normalize_expiry", { deterministic: true }, value =>
+		value === null || value === undefined ? null : normalizeExpiry(String(value)),
+	);
+	expiryFunctionConnections.add(db);
+}
 
 export type SqlitePageSize = number | "os";
 
@@ -86,6 +123,7 @@ export function openDatabase(path: DatabasePath = dbPath(), options: OpenDatabas
 	if (options.pragmas !== false) enablePragmas(db, path, options.pageSize);
 	else if (options.readwrite !== false) applyPageSize(db, path, options.pageSize);
 	if (options.loadExtension !== undefined) loadExtensions(db, options.loadExtension);
+	registerExpiryFunctions(db);
 	return db;
 }
 

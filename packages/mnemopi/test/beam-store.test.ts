@@ -255,21 +255,31 @@ describe("beam store free functions", () => {
 
 		for (const force of [false, true]) {
 			// Episodes with the ids of a live and a retired working row in the bank.
-			expect(refused({ episodic_memory: [episode(live, "elsewhere"), episode(retired, null)], scratchpad: scratch }, force)).toEqual([
+			expect(
+				refused(
+					{ episodic_memory: [episode(live, "elsewhere"), episode(retired, null)], scratchpad: scratch },
+					force,
+				),
+			).toEqual([
 				`${live}: episodic_memory in the import, working_memory in the bank`,
 				`${retired}: episodic_memory in the import, working_memory in the bank`,
 			]);
 			// A legacy export that holds one id in both tiers.
 			expect(
-				refused({ working_memory: [{ id: "both", content: "w" }], episodic_memory: [episode("both", null)] }, force),
+				refused(
+					{ working_memory: [{ id: "both", content: "w" }], episodic_memory: [episode("both", null)] },
+					force,
+				),
 			).toEqual(["both: working_memory and episodic_memory in the import"]);
 		}
 		expect(counts()).toEqual(before);
 
 		// The reverse: a working row whose id an existing episode holds.
-		expect(importFromDict(dest, { episodic_memory: [episode("episode-first", null)] }).episodic_memory).toMatchObject({
-			inserted: 1,
-		});
+		expect(importFromDict(dest, { episodic_memory: [episode("episode-first", null)] }).episodic_memory).toMatchObject(
+			{
+				inserted: 1,
+			},
+		);
 		for (const force of [false, true]) {
 			expect(refused({ working_memory: [{ id: "episode-first", content: "w" }] }, force)).toEqual([
 				"episode-first: working_memory in the import, episodic_memory in the bank",

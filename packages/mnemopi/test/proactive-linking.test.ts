@@ -277,7 +277,12 @@ describe("proactive memory linking", () => {
 				["related-live-working", unrelated, expired, null],
 				["related-live-episodic", "Alice reviewed the CI/CD pipeline for backend deployment", null, null],
 				["related-retired-working", unrelated, null, null],
-				["related-retired-episodic", "Alice verified the CI/CD pipeline for backend deployment", null, "replacement-episodic"],
+				[
+					"related-retired-episodic",
+					"Alice verified the CI/CD pipeline for backend deployment",
+					null,
+					"replacement-episodic",
+				],
 				["retired-in-both-tiers", "Alice checked the CI/CD pipeline for backend deployment", null, "replacement"],
 			] as const) {
 				insertEpisodic.run(id, content, validUntil, supersededBy);

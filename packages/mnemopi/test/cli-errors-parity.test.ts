@@ -139,7 +139,12 @@ describe("CLI usage and operation failure parity", () => {
 			exportPath,
 			JSON.stringify({
 				working_memory: [
-					{ id: "shared", content: "retired working row", superseded_by: "elsewhere", valid_until: "2000-01-01T00:00:00.000Z" },
+					{
+						id: "shared",
+						content: "retired working row",
+						superseded_by: "elsewhere",
+						valid_until: "2000-01-01T00:00:00.000Z",
+					},
 				],
 				episodic_memory: [{ id: "shared", content: "live episode", summary_of: "" }],
 			}),

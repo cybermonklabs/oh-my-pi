@@ -577,7 +577,6 @@ describe("retain.execute (Mnemopi backend)", () => {
 			makeMnemopiConfig({ proactiveLinking: true, providerOptions: { ...base.providerOptions, llm } }),
 		);
 		const session = makeSession(Settings.isolated({ "memory.backend": "mnemopi", "autolearn.enabled": true }));
-		setMnemopiSessionState(session, state);
 		const memory = state.getScopedRetainTarget().memory;
 		// Each record names a subject the graph's entity extractor reads ("X uses Y").
 		const records = [
@@ -588,7 +587,10 @@ describe("retain.execute (Mnemopi backend)", () => {
 
 		await MemoryRetainTool.createIf(session)!.execute("call-record", { items: [{ content: records[0]! }] });
 		await LearnTool.createIf(session)!.execute("learn-record", { memory: records[1]! });
-		await mnemopiBackend.save!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, { content: records[2]! });
+		await mnemopiBackend.save!(
+			{ agentDir: "/tmp/agent", cwd: "/tmp", session: state.session },
+			{ content: records[2]! },
+		);
 		await memory.flushExtractions();
 
 		const stored = memory.beam.db.query("SELECT id, content FROM working_memory ORDER BY rowid").all() as {

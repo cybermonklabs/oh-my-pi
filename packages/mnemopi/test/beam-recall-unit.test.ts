@@ -733,7 +733,16 @@ describe("fact recall respects source lifecycle", () => {
 		insertEpisodic(beam, "ep-summary", "release process uses canary");
 		beam.db.run(
 			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			["fact-from-summary", beam.sessionId, "release process", "uses", "canary", "2026-05-30T00:00:00.000Z", 0.8, "ep-summary"],
+			[
+				"fact-from-summary",
+				beam.sessionId,
+				"release process",
+				"uses",
+				"canary",
+				"2026-05-30T00:00:00.000Z",
+				0.8,
+				"ep-summary",
+			],
 		);
 
 		expect(factRecall(beam, "release process uses", 10).map(row => row.fact_id)).toContain("fact-from-summary");
@@ -752,11 +761,22 @@ describe("fact recall respects source lifecycle", () => {
 		]);
 		beam.db.run(
 			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			["fact-soon", beam.sessionId, "release process", "uses", "canary", "2026-05-30T00:00:00.000Z", 0.8, "src-soon"],
+			[
+				"fact-soon",
+				beam.sessionId,
+				"release process",
+				"uses",
+				"canary",
+				"2026-05-30T00:00:00.000Z",
+				0.8,
+				"src-soon",
+			],
 		);
 		const options = { includeFacts: true, queryEmbedding: null };
 
-		expect((await recallEnhanced(beam, "release process uses", 10, options)).map(row => row.id)).toContain("fact-soon");
+		expect((await recallEnhanced(beam, "release process uses", 10, options)).map(row => row.id)).toContain(
+			"fact-soon",
+		);
 		// No write happens between the two reads: only the clock retires the source.
 		setSystemTime(new Date(now + 61_000));
 		try {
@@ -776,7 +796,16 @@ describe("fact recall respects source lifecycle", () => {
 		// The fact's id equals the ranked memory's id; facts are not ranked here.
 		beam.db.run(
 			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			["wm-live", beam.sessionId, "release process", "uses", "canary", "2026-05-30T00:00:00.000Z", 0.8, "src-retired"],
+			[
+				"wm-live",
+				beam.sessionId,
+				"release process",
+				"uses",
+				"canary",
+				"2026-05-30T00:00:00.000Z",
+				0.8,
+				"src-retired",
+			],
 		);
 		const options = { includeFacts: false, queryEmbedding: null };
 

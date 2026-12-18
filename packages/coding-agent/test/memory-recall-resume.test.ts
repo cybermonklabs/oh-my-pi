@@ -376,6 +376,29 @@ describe("Mnemopi recall across a resume", () => {
 		expect(live.getScopedMemory("fact-shared")?.invalidated).toBe(true);
 	});
 
+	it("judges a memory row's expiry by the rule recall uses, an unparseable one included", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const ids = {
+			invalid: live.rememberScoped("Zirconium ops note one."),
+			empty: live.rememberScoped("Zirconium ops note two."),
+			none: live.rememberScoped("Zirconium ops note three."),
+		};
+		// Written straight into the open bank, as an older client would.
+		const beam = live.memory.beam;
+		beam.db.run("UPDATE working_memory SET valid_until = 'invalid-expiry' WHERE id = ?", [ids.invalid]);
+		beam.db.run("UPDATE working_memory SET valid_until = '' WHERE id = ?", [ids.empty]);
+
+		// Recall hides both; the resume check must agree.
+		const recalled = (await live.memory.recall("zirconium ops note", 10)).map(row => row.id);
+		expect(recalled).toEqual([ids.none]);
+		expect({
+			invalid: live.getScopedMemory(ids.invalid)?.invalidated,
+			empty: live.getScopedMemory(ids.empty)?.invalidated,
+			none: live.getScopedMemory(ids.none)?.invalidated,
+		}).toEqual({ invalid: true, empty: true, none: false });
+	});
+
 	it("reports a recalled fact whose value changed in place", async () => {
 		const dir = tempDir();
 		const live = startProcess(dir, newSession(dir));

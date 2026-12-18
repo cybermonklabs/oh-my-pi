@@ -16,6 +16,7 @@ import {
 	vecAvailable,
 	vecInsert,
 } from "./helpers";
+import { unexpiredSql } from "./source-lifecycle";
 import type {
 	BeamEvent,
 	BeamMemoryState,
@@ -688,7 +689,7 @@ export function getContext(beam: BeamMemoryState, limit = 10): Row[] {
 		SELECT id, content, source, timestamp, importance, scope
 		FROM working_memory
 		WHERE (session_id = ? OR scope = 'global')
-		  AND (valid_until IS NULL OR valid_until > ?)
+		  AND ${unexpiredSql("valid_until")}
 		  AND superseded_by IS NULL
 		ORDER BY
 			CASE WHEN scope = 'global' THEN 0 ELSE 1 END,
@@ -968,9 +969,7 @@ export class ImportIdConflictError extends Error {
 function importIdConflicts(beam: BeamMemoryState, data: Record<string, unknown>): string[] {
 	const ids = (rows: unknown) =>
 		new Set(
-			(Array.isArray(rows) ? rows : [])
-				.map(raw => String(jsonObject(raw).id ?? ""))
-				.filter(id => id.length > 0),
+			(Array.isArray(rows) ? rows : []).map(raw => String(jsonObject(raw).id ?? "")).filter(id => id.length > 0),
 		);
 	const working = ids(data.working_memory);
 	const episodic = ids(data.episodic_memory);
@@ -980,7 +979,8 @@ function importIdConflicts(beam: BeamMemoryState, data: Record<string, unknown>)
 	const conflicts: string[] = [];
 	for (const id of working) {
 		if (episodic.has(id)) conflicts.push(`${id}: working_memory and episodic_memory in the import`);
-		else if (bankEpisodic.get(id) !== null) conflicts.push(`${id}: working_memory in the import, episodic_memory in the bank`);
+		else if (bankEpisodic.get(id) !== null)
+			conflicts.push(`${id}: working_memory in the import, episodic_memory in the bank`);
 	}
 	for (const id of episodic) {
 		if (!working.has(id) && bankWorking.get(id) !== null)
