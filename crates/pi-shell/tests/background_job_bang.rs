@@ -4,6 +4,16 @@
 //! waits for the shell, or runs without end, is there at once; a job that
 //! `exec`s its program after work that waited for nothing is known by the
 //! program's pid.
+//!
+//! A row whose job opens a FIFO that the row opens next, after `$!`, opens
+//! it read-write (`exec 5<>`), which never waits and still lets the job's
+//! waiting open go; the job's open, which `$!` must not wait for, waits for
+//! the row as before. A line the row reads back ends in a newline, so its
+//! `read` never waits for an end of file, which the row's own write end
+//! would hold off. On macOS a read-only open of the FIFO after the job can
+//! sleep on once the job has gone (bash 5.3.20 did in 1,559 of 10,377 runs
+//! of `{ ...; } < fifo` after such a job, platform checks run 50208592884),
+//! and a reader waiting for an end of file can miss it (XNU's `soreceive`).
 #![cfg(unix)]
 
 mod obash_support;
@@ -377,12 +387,13 @@ async fn bang_of_a_job_does_not_wait_for_its_debug_trap() {
 /// reader yet through a compound command's redirection (a group's, the
 /// body's own, a loop's) before it `exec`s a program: `$!` does not wait
 /// for that open, whose reader the row opens next. These rows pass before
-/// and after the loop change; they pin it.
+/// and after the loop change; they pin it. The row's own open is read-write
+/// (module docs).
 #[tokio::test(flavor = "multi_thread")]
 async fn bang_of_a_function_job_does_not_wait_for_a_compound_redirection() {
 	let opened = |def: &str| {
 		format!(
-			r#"d=$(mktemp -d); mkfifo "$d/q"; {def}; f & p=$!; exec 5<"$d/q"; wait "$p"; echo "st=$?"; rm -r "$d""#
+			r#"d=$(mktemp -d); mkfifo "$d/q"; {def}; f & p=$!; exec 5<>"$d/q"; wait "$p"; echo "st=$?"; rm -r "$d""#
 		)
 	};
 	let rows = [
@@ -401,12 +412,13 @@ async fn bang_of_a_function_job_does_not_wait_for_a_compound_redirection() {
 /// which the row opens only after `$!`: `$!` does not wait for that open.
 /// The job's lone program opens it itself, so `$!` is its pid; a builtin's
 /// job keeps its own pid. Bash rows that pass before and after this change;
-/// [`bang_of_a_zsh_job_does_not_wait_for_its_fifo_open`] is zsh's.
+/// [`bang_of_a_zsh_job_does_not_wait_for_its_fifo_open`] is zsh's. The row's
+/// own open is read-write (module docs).
 #[tokio::test(flavor = "multi_thread")]
 async fn bang_of_a_job_does_not_wait_for_its_fifo_open() {
 	let opened = |job: &str| {
 		format!(
-			r#"d=$(mktemp -d); mkfifo "$d/q"; {job} > "$d/q" & p=$!; exec 5<"$d/q"; wait "$p"; echo "st=$?"; rm -r "$d""#
+			r#"d=$(mktemp -d); mkfifo "$d/q"; {job} > "$d/q" & p=$!; exec 5<>"$d/q"; wait "$p"; echo "st=$?"; rm -r "$d""#
 		)
 	};
 	let rows = [(opened("printf x"), "st=0\n"), (opened("/bin/echo x"), "st=0\n")];
@@ -667,19 +679,20 @@ fn bang_of_a_zsh_job_that_reenters_eval_or_source_is_there_at_once() {
 /// row: the shell was killed at the obash tests' bound. The same rows
 /// without `$!` passed. A lone program's job keeps its own pid here, where
 /// zsh names its child: [`bang_of_a_job_does_not_wait_for_its_fifo_open`]'s
-/// bash leaves the open to the program.
+/// bash leaves the open to the program. The row's own open is read-write
+/// (module docs).
 #[test]
 fn bang_of_a_zsh_job_does_not_wait_for_its_fifo_open() {
 	let opened = |job: &str, then: &str| {
 		format!(
-			r#"d=$(mktemp -d); mkfifo "$d/q"; {job} & p=$!; exec 5<"$d/q"; {then}wait "$p"; echo "st=$?"; rm -r "$d""#
+			r#"d=$(mktemp -d); mkfifo "$d/q"; {job} & p=$!; exec 5<>"$d/q"; {then}wait "$p"; echo "st=$?"; rm -r "$d""#
 		)
 	};
 	let rows = [
 		opened(r#"printf x > "$d/q""#, ""),
 		opened(r#"/bin/echo x > "$d/q""#, ""),
 		opened(r#"f() { printf x > "$d/q" }; f"#, ""),
-		opened(r#"printf x > "$d/q""#, r#"read -r -u 5 l; echo "l=$l"; "#),
+		opened(r#"printf 'x\n' > "$d/q""#, r#"read -r -u 5 l; echo "l=$l"; "#),
 	];
 	assert_zsh_outputs(&[
 		(&rows[0], "st=0\n"),

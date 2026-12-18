@@ -535,11 +535,15 @@ fn a_redirection_the_child_fails_after_its_fifo_open_lets_the_reader_end() {
 /// 5's, `$0: line N: ` and the reason, checked whole and for obash alone:
 /// [`FAILS`] drops a leading `$0: ` for bash 3.2 (macOS's `/bin/bash` names
 /// no line), so there a message without its line passes, and its `sed` takes
-/// away whatever comes before `line N: `, a wrong line number too.
+/// away whatever comes before `line N: `, a wrong line number too. Only the
+/// message counts here, so the script holds the FIFO open (`exec 7<>`)
+/// rather than reading it: no open of it waits, and no `cat` waits for an
+/// end of file that macOS can lose (XNU's `soreceive`; the same shape hung
+/// obash once in 8,432 runs in platform checks run 50256924172).
 #[test]
 fn obash_names_the_shell_and_the_line_of_a_failed_deferred_redirection() {
 	let obash = pty_support::obash().to_owned();
-	let tail = r#" & cat "$D/fifo"; wait $!; sed -e "s#$D/##" "$D/err""#;
+	let tail = r#" & wait $!; sed -e "s#$D/##" "$D/err""#;
 	let mut wrong = Vec::new();
 	for (row, redirection, message) in [
 		("3<&900", "3<&900", "900: Bad file descriptor"),
@@ -547,8 +551,9 @@ fn obash_names_the_shell_and_the_line_of_a_failed_deferred_redirection() {
 		("a target of two words", "3> $two", "$two: ambiguous redirect"),
 		("a missing file", r#"3< "$D/missing""#, "missing: No such file or directory"),
 	] {
-		let script =
-			format!(r#"two='a b'; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" {redirection}{tail}"#);
+		let script = format!(
+			r#"exec 7<> "$D/fifo"; two='a b'; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" {redirection}{tail}"#
+		);
 		let want = format!("{obash}: line 1: {message}\n");
 		match run(&obash, &script) {
 			Ok(out) if String::from_utf8_lossy(&out.stdout) == want => {},

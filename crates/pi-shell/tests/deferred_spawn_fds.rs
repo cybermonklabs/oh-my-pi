@@ -128,26 +128,38 @@ fn a_deferred_spawn_holds_no_fd_its_redirections_close_or_replace() {
 }
 
 /// An fd the child reads, or keeps, is still handed over. Each redirection
-/// that reads fd 4 or 5 comes after the waiting `> fifo`, so the child
-/// applies it itself: fd 4 kept as it is; `3<&5 5<&-`, where fd 5 is read
-/// before it is closed; and `&>/dev/fd/4 4>&-`, an open of two fds whose
-/// path names fd 4, read before fd 4 is closed.
+/// that reads fd 4 or 5 comes after a `> fifo` the engine leaves to the
+/// child (it decides by the file's type), so the child applies it itself:
+/// fd 4 kept as it is; `3<&5 5<&-`, where fd 5 is read before it is closed;
+/// and `&>/dev/fd/4 4>&-`, an open of two fds whose path names fd 4, read
+/// before fd 4 is closed.
+///
+/// The script keeps a reader of the FIFO open (fd 7), so no open of it
+/// waits: with `cat fifo` beside the job and `exec 6> fifo` after it, bash
+/// 5.3.20 on macOS slept on in that `exec 6>` open once the job had gone (1
+/// of 8,434 runs, platform checks run 50256924172), the restarted FIFO open
+/// of `forked_child_fds`. fd 7 is opened read-only while a read-write fd 8
+/// stands in for a writer, which then closes, so fd 7 has no writer but a
+/// job's. Each job's output is read only once the job has ended (`cat
+/// <&7`): with no writer left, a FIFO read returns what the FIFO holds and
+/// then end of file at once, never sleeping (XNU's `fifo_read` returns 0
+/// before it would sleep in `soreceive`), and nothing the job wrote, a line
+/// it ends with or bytes past it, ends the read early.
 #[test]
 fn a_deferred_spawn_still_gets_the_fds_it_keeps() {
 	let script = r#"
+exec 8<> "$D/fifo"; exec 7< "$D/fifo"; exec 8>&-
 exec 4< <(echo x)
 /bin/sh -c 'cat <&4' > "$D/fifo" &
-cat "$D/fifo"
-wait
+wait; cat <&7
 exec 5< <(echo y)
 /bin/sh -c 'cat <&3' > "$D/fifo" 3<&5 5<&- &
-cat "$D/fifo"
-wait
+wait; cat <&7
 exec 4> "$D/out"
 /bin/sh -c 'echo z' < "$D/fifo" &>/dev/fd/4 4>&- &
 exec 6> "$D/fifo"
 wait
-exec 6>&- 4>&-
+exec 6>&- 4>&- 7<&-
 cat "$D/out"
 "#;
 	for (name, shell) in shells() {
