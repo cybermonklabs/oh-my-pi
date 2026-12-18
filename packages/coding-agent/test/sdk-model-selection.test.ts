@@ -2455,8 +2455,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 			/**
 			 * A session started on `model` through `createAgentSession({ model })`, recorded under `modelRole` where given,
-			 * else under the implicit `default`; only `keys` have credentials. `model` answers 503 and every other model
-			 * answers: the role the session records and every request of one prompt.
+			 * else under the implicit `default`; with `launch`, started instead by the real `--model <launch>` launch
+			 * (main.ts), which must start on `model`. Only `keys` have credentials. `model` answers 503 and every other
+			 * model answers: the role the session records and every request of one prompt.
 			 */
 			const walkAfter503 = (setup: {
 				keys: string[];
@@ -2464,6 +2465,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				chains: Record<string, string[]>;
 				model: string;
 				modelRole?: string;
+				launch?: string;
 			}) =>
 				withoutAmbientCredentials(async () => {
 					const authStorage = createInMemoryAuthStorage();
@@ -2477,16 +2479,28 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						"retry.baseDelayMs": 1,
 						"retry.maxRetries": 1,
 					});
+					const sessionManager = SessionManager.inMemory(tempDir);
 					const slash = setup.model.indexOf("/");
+					const start = setup.launch
+						? await buildCliSessionOptions(
+								parseArgs(["--model", setup.launch]),
+								[],
+								sessionManager,
+								modelRegistry,
+								settings,
+							)
+						: {
+								model: modelRegistry.find(setup.model.slice(0, slash), setup.model.slice(slash + 1)),
+								modelRole: setup.modelRole,
+							};
 					const { session } = await createAgentSession({
+						...start,
 						cwd: tempDir,
 						agentDir: tempDir,
-						model: modelRegistry.find(setup.model.slice(0, slash), setup.model.slice(slash + 1)),
-						modelRole: setup.modelRole,
 						authStorage,
 						modelRegistry,
 						settings,
-						sessionManager: SessionManager.inMemory(tempDir),
+						sessionManager,
 						disableExtensionDiscovery: true,
 						extensions: [],
 						skills: [],
@@ -2571,6 +2585,44 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							model,
 						}),
 					).toEqual({ role: "default", requests: [model, gemini] });
+				});
+			});
+
+			// A role whose value is a list reads as the model it supplied, whatever the list's first entry: a first entry
+			// that names a provider (`openai/gpt-4.1`) is not the whole role. The literal role (`review = <that model>`) is
+			// the control, and the list must walk as it does. dbdf70ba parsed `openai/gpt-4.1,claude-sonnet-4-5` as one
+			// model, `openai` with the id `gpt-4.1,claude-sonnet-4-5`, put it first in the role's chain, found the
+			// session's Sonnet at the chain's end, and skipped Gemini.
+			describe("a role list whose first entry names a provider", () => {
+				test.each([
+					{ name: "the literal role (control)", review: sonnet },
+					{ name: "a list whose first entry has no credentials", review: "openai/gpt-4.1,claude-sonnet-4-5" },
+				])("walks the role's chain from the model it supplied: $name", async ({ review }) => {
+					expect(
+						await walkAfter503({
+							keys: ["anthropic", "google"],
+							roles: { default: sonnet, review },
+							chains: { review: [gemini, sonnet] },
+							model: sonnet,
+							modelRole: "review",
+						}),
+					).toEqual({ role: "review", requests: [sonnet, gemini] });
+				});
+
+				// The same through `--model @review`, where the list's first entry has credentials and starts the session.
+				test.each([
+					{ name: "the literal role (control)", review: sonnet },
+					{ name: "a list whose first entry starts the session", review: `${sonnet},gpt-4o` },
+				])("walks the role's chain at launch: $name", async ({ review }) => {
+					expect(
+						await walkAfter503({
+							keys: ["openai", "anthropic", "google"],
+							roles: { default: "openai/gpt-4o", review },
+							chains: { review: [gemini, sonnet] },
+							model: sonnet,
+							launch: "@review",
+						}),
+					).toEqual({ role: "review", requests: [sonnet, gemini] });
 				});
 			});
 

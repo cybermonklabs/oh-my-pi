@@ -42,6 +42,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
+	normalizeModelPatternList,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelOverride,
@@ -2919,19 +2920,24 @@ export class TurnRecovery {
 
 	/**
 	 * What the session's own role (the role its last model change records, as `--model @review` records `review`)
-	 * names, as one model however `modelRoles` spells it: a `provider/id` as written; an alias (`@default`), a bare id
-	 * (`gpt-4o`) or, for a role left unset, the value it inherits (`smol` reads `default`), read as the session's
-	 * requested model where the role's patterns resolve to that model as startup resolves them
-	 * (`resolveModelOverride`), that is, where the role supplied it. The role's chain key and its chain's first model
-	 * are then read the same way for every spelling: its own `retry.fallbackChains` key where it has one, an empty
-	 * list stopping there, else the `default` chain. A role whose patterns resolve to another model, or to none (a
-	 * model chosen apart from the role, recorded under the implicit `default`), stays as written, so an unparsed
-	 * `default` value leaves the chain's first model to the current one, as before. A pattern that only matches the
-	 * requested model loosely (`gpt-4` for openai/gpt-4o, a bare id another provider serves first) does not count.
+	 * names, as one model however `modelRoles` spells it: a single `provider/id` as written; an alias (`@default`), a
+	 * bare id (`gpt-4o`), a list (`openai/gpt-4.1,claude-sonnet-4-5`, whatever its first entry) or, for a role left
+	 * unset, the value it inherits (`smol` reads `default`), read as the session's requested model where the role's
+	 * patterns resolve to that model as startup resolves them (`resolveModelOverride`), that is, where the role
+	 * supplied it. The role's chain key and its chain's first model are then read the same way for every spelling: its
+	 * own `retry.fallbackChains` key where it has one, an empty list stopping there, else the `default` chain. A role
+	 * whose patterns resolve to another model, or to none (a model chosen apart from the role, recorded under the
+	 * implicit `default`), stays as written, so an unparsed `default` value leaves the chain's first model to the
+	 * current one, as before. A pattern that only matches the requested model loosely (`gpt-4` for openai/gpt-4o, a
+	 * bare id another provider serves first) does not count.
 	 */
 	#ownRoleSelector(role: string): string | undefined {
 		const configured = this.#roleSelector(role);
-		if (configured !== undefined && parseRetryFallbackSelector(configured, this.#host.modelRegistry)) {
+		if (
+			configured !== undefined &&
+			normalizeModelPatternList(configured).length === 1 &&
+			parseRetryFallbackSelector(configured, this.#host.modelRegistry)
+		) {
 			return configured;
 		}
 		const requested = this.#host.requestedModel();
