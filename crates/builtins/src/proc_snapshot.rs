@@ -1434,7 +1434,6 @@ mod proc_snapshot {
 pub mod sys {
 	use std::{
 		ffi::c_void,
-		io,
 		os::windows::io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle, RawHandle},
 		sync::Arc,
 	};
@@ -1609,45 +1608,6 @@ pub mod sys {
 				return None;
 			}
 			Some(self.entry)
-		}
-	}
-
-	/// `GetLastError` of a `Process32NextW` past the snapshot's last entry.
-	const ERROR_NO_MORE_FILES: i32 = 18;
-	/// `GetLastError` of an `OpenProcess` for a pid no process holds.
-	const ERROR_INVALID_PARAMETER: i32 = 87;
-
-	/// Every process, from one Toolhelp snapshot taken now, for a walk that
-	/// must not miss one: an error when the snapshot could not be taken, or
-	/// not read to its end (`processes` ends silently on either).
-	pub fn process_table() -> io::Result<Vec<ProcessEntry>> {
-		let snapshot = toolhelp_snapshot(TH32CS_SNAPPROCESS).ok_or_else(io::Error::last_os_error)?;
-		// SAFETY: the all-zero record is valid; its ABI size is set below.
-		let mut entry = unsafe { std::mem::zeroed::<ProcessEntry>() };
-		entry.size = size_of::<ProcessEntry>() as u32;
-		let mut table = Vec::new();
-		// SAFETY: the snapshot is open and the entry carries its ABI size.
-		let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) };
-		while found != 0 {
-			table.push(entry);
-			// SAFETY: as above.
-			found = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
-		}
-		let error = io::Error::last_os_error();
-		if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) { Ok(table) } else { Err(error) }
-	}
-
-	/// Opens `pid` with `access`, as [`open_process`] does: `Ok(None)` when
-	/// no process holds `pid` (`ERROR_INVALID_PARAMETER`), `Err` when it could
-	/// not be opened for another reason (`ERROR_ACCESS_DENIED`, no memory or
-	/// handle left).
-	pub fn try_open_process(pid: u32, access: u32) -> io::Result<Option<OwnedHandle>> {
-		match open_process(pid, access) {
-			Some(handle) => Ok(Some(handle)),
-			None => {
-				let error = io::Error::last_os_error();
-				if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) { Ok(None) } else { Err(error) }
-			},
 		}
 	}
 
