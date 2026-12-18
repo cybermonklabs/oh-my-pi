@@ -964,11 +964,15 @@ export async function discoverOpenAIModelsList(
 			? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
 			: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
 	const attempt = async (h: Record<string, string>) => {
+		// The native listings only add metadata: one that fails or runs out its deadline leaves the roster without it
+		// (backport of upstream 82f9e778). A failure of the /v1/models list below still fails the attempt.
 		const nativeMetadataPromise =
 			providerConfig.discovery.type === "lm-studio"
 				? withTimeoutSignal(timeoutMs, signal =>
 						fetchLmStudioNativeModelBodies(baseUrl, ctx.fetch, { headers: h, signal }),
-					).then(parseLmStudioNativeModelMetadata)
+					)
+						.then(parseLmStudioNativeModelMetadata)
+						.catch(() => null)
 				: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
 			withTimeoutSignal(timeoutMs, async signal => {

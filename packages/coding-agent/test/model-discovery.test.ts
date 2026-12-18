@@ -1867,6 +1867,50 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
+	test("keeps a loopback LM Studio's roster when its optional native listing starts but never finishes", async () => {
+		// The required /v1/models roster answers in memory; the native listings come from a real loopback server that
+		// sends part of a body and stays open. The deadline is a fake timer, advanced only once both native requests
+		// have reached the server, so neither leg races it however slow the socket is.
+		const nativeRequests: string[] = [];
+		const bothArrived = Promise.withResolvers<void>();
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: request => {
+				nativeRequests.push(new URL(request.url).pathname);
+				if (nativeRequests.length === 2) bothArrived.resolve();
+				return new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode('{"data":['));
+						},
+					}),
+					{ headers: { "Content-Type": "application/json" } },
+				);
+			},
+		});
+		vi.useFakeTimers();
+		try {
+			const baseUrl = `http://127.0.0.1:${server.port}`;
+			const fetchImpl: FetchImpl = (input, init) =>
+				String(input) === `${baseUrl}/v1/models`
+					? Promise.resolve(Response.json({ data: [{ id: "local-llm", input: ["text"] }] }))
+					: fetch(input, init);
+			const discovered = discoverOpenAIModelsList(
+				{ provider: "lm-studio-test", baseUrl, api: "openai-completions", discovery: { type: "lm-studio" } },
+				{ fetch: fetchImpl, getBearerApiKeyResolver: async () => undefined },
+			);
+			await bothArrived.promise;
+			vi.advanceTimersByTime(250);
+			const models = await discovered;
+			expect(models.map(model => [model.id, model.input])).toEqual([["local-llm", ["text"]]]);
+			expect(nativeRequests.sort()).toEqual(["/api/v0/models", "/api/v1/models"]);
+		} finally {
+			vi.useRealTimers();
+			server.stop(true);
+		}
+	});
+
 	test("normalizes cached ollama completions rows to responses on load", () => {
 		writeRawModelsJson({
 			ollama: {

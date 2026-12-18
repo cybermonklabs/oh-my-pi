@@ -125,6 +125,7 @@
 ### Fixed
 
 - A local ollama, llama.cpp or LM Studio server that answers within its discovery deadline (on a loopback address: 250 ms for the model lists and LM Studio's native listings, 150 ms for ollama's and llama.cpp's metadata probes) is no longer read as unavailable because omp's own event loop was busy when the answer came in. The deadline bounds the answer and its body, and the JSON is decoded after it; the OpenAI-compatible and proxy list probes (10 s by default) decode the same way
+- LM Studio discovery keeps its model list when the optional native metadata listings (`/api/v0/models`, `/api/v1/models`) fail or run out their deadline; the models then come without that metadata (backport of the fallback in upstream 82f9e778)
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.
