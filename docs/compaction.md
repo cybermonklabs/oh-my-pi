@@ -498,6 +498,8 @@ Can:
 - cancel compaction (`{ cancel: true }`)
 - provide full custom compaction payload (`{ compaction: CompactionResult }`)
 
+A manual `/compact` asks the hook once for each method it tries. When a method fails and the command falls back to the next method of `compaction.methodOrder`, the hook is asked again with that method's own preparation: `preparation.settings.strategy` and `preparation.settings.remoteEnabled` name the method (`snapcompact`, or `context-full` with `remoteEnabled` true for remote and false for soft). An answer covers only the method it was asked about: `{ cancel: true }` at any attempt ends the command before that method sends anything, and `{ compaction }` ends the fallback.
+
 The hook's `customInstructions` carries only the public user focus. Internal summarizer guidance — currently the plan-mode "Approve and compact context" distillation prompt — travels a separate `internalGuidance` channel on `CompactOptions` that reaches only native summarization, never this hook or `session.compacting`; when both are set the summarizer uses `internalGuidance` while hooks still see the public `customInstructions` (issue #4359).
 
 ### `session.compacting`
