@@ -113,6 +113,8 @@
 
 ### Fixed
 
+- In a session tree of many subagent transcripts, `agent://` and `history://` reads, a message to a parked agent and a subagent start no longer wait many minutes for the roster rescan that follows each subagent that ends. The rescan awaits filesystem calls only for transcripts it registers and yields to the event loop every 16 ms across the whole walk; an `agent://` lookup or completion lists the agents' output directories in place, in 16 ms slices, instead of awaiting each one in turn. In a busy process with 2,341 transcripts these calls had waited 15 minutes to 2 hours; a rescan of 2,400 transcripts with the event loop blocked 20 ms a turn now takes about 1.2 s instead of 113 s.
+- The first roster scan of a session tree asks whether a live session holds each transcript without taking or creating its lease (on Windows it still takes and releases it), so it no longer adds a lock file per transcript to the shared session-owners directory, and a tree of 2,400 transcripts scans in about 2.7 s instead of 90 s.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

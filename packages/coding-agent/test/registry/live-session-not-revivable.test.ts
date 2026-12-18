@@ -561,12 +561,16 @@ describe("a session this process is running is not a revivable transcript", () =
 
 	/**
 	 * Run a roster scan that meets a session taking the lane journal in the
-	 * middle of its read of that transcript. The tombstone probe runs after
-	 * the scan asked who holds the journal and before the scan derives
-	 * anything from the answer, so landing the claim there is deterministic.
-	 * The real race is a resume starting while a peer's send re-scans a tree.
+	 * middle of its read of that transcript. For a transcript the scan
+	 * registers, the tombstone probe runs after the scan asked who holds the
+	 * journal and before the scan derives anything from the answer, so landing
+	 * the claim there is deterministic. The real race is a resume starting
+	 * while a peer's send re-scans a tree.
 	 */
-	async function scanWithAClaimLandingInTheRead(tree: Tree): Promise<void> {
+	async function scanWithAClaimLandingInTheRead(
+		tree: Tree,
+		scan: () => Promise<unknown> = () => ensurePersistedRoster(registry, tree.rootFile),
+	): Promise<void> {
 		let taken = false;
 		const access = fs.promises.access;
 		const spy = spyOn(fs.promises, "access").mockImplementation(async (target, mode) => {
@@ -577,7 +581,7 @@ describe("a session this process is running is not a revivable transcript", () =
 			return access(target, mode);
 		});
 		try {
-			await ensurePersistedRoster(registry, tree.rootFile);
+			await scan();
 		} finally {
 			spy.mockRestore();
 		}
@@ -606,23 +610,65 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(revived).toEqual([]);
 	});
 
-	it("drops a parked ref it already holds when a session takes that journal mid-scan", async () => {
+	it("drops a parked ref it already holds once a session takes that journal", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-race-");
 		const tree = await buildTree(tempDir);
 		// A scan with nothing running leaves `Lane` as a parked transcript, so
-		// the next scan meets a ref it registered itself.
+		// the next full scan of the tree meets a ref it registered itself. A
+		// claim that landed before that scan reached `Lane` gives the name to
+		// the session running it.
 		await ensurePersistedRoster(registry, tree.rootFile);
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
-		// A released sibling invalidates the latch, which is what makes the
-		// next call scan again instead of reusing the settled answer.
-		registry.unregister("Parked");
 
-		await scanWithAClaimLandingInTheRead(tree);
+		await runLaneHere(tree.laneFile);
+		await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
 
 		// The scan must not latch the parked ref onto the journal that went
-		// live under it: the name belongs to the session running it.
+		// live: the name belongs to the session running it.
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		expect(revived).toEqual([]);
+	});
+
+	it("gives a held ref's name to a session that takes the journal just after the scan asked", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-latch-microtask-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		// The scan asks who holds `Lane` (reading its header), then awaits. A
+		// session that takes the journal in the very next microtask is running
+		// it before the scan decides anything about `Lane`, so the scan must ask
+		// again after its last await and give the name to that session.
+		let armed = true;
+		const realOpenSync = fs.openSync;
+		const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+			if (armed && String(target) === tree.laneFile) {
+				armed = false;
+				queueMicrotask(() => {
+					manager.claimForWriting();
+					registry.register({
+						id: MAIN_AGENT_ID,
+						displayName: "Main",
+						kind: "main",
+						session: makeFakeSession().session,
+						sessionFile: tree.laneFile,
+					});
+				});
+			}
+			return Reflect.apply(realOpenSync, fs, [target, ...rest]);
+		}) as typeof fs.openSync);
+		try {
+			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
+		} finally {
+			open.mockRestore();
+		}
+		expect(armed).toBe(false);
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
 	});
@@ -847,5 +893,24 @@ describe("a session another omp process is running is not a revivable transcript
 		const receipt = await bus.send({ from: MAIN_AGENT_ID, to: "Lane", body: "resume" });
 		expect(receipt.outcome).toBe("revived");
 		expect(revived).toEqual(["Lane"]);
+	}, 30_000);
+
+	it("restores the subagents a pane started while it ran once that pane exits", async () => {
+		using tempDir = TempDir.createSync("@omp-cross-process-exited-children-");
+		const tree = await buildTree(tempDir);
+		const holder = await HoldingProcess.run(tempDir, tree.laneFile);
+		await runSiblingPaneHere(tree.parkedFile);
+		await ensurePersistedRoster(registry, tree.parkedFile);
+		expect(registry.get("Lane")).toBeUndefined();
+		// While it runs, the pane starts a subagent of its own, in Lane's
+		// directory, which no scan has met. When the pane exits, the roster
+		// checks Lane again and must walk what is below it too.
+		const subFile = await writeTranscript(path.join(tree.dir, "root", "Lane"), "Lane.Sub", tree.dir);
+
+		await holder.close();
+		await ensurePersistedRoster(registry, tree.parkedFile);
+
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", sessionFile: tree.laneFile });
+		expect(registry.get("Lane.Sub")).toMatchObject({ status: "parked", sessionFile: subFile, parentId: "Lane" });
 	}, 30_000);
 });
