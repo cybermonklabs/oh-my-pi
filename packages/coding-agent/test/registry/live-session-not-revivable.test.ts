@@ -658,14 +658,15 @@ describe("a session this process is running is not a revivable transcript", () =
 		}, 30_000);
 	}
 
-	it("gives a held ref's name to a session that attaches after a roster call saw its writer claim", async () => {
+	it("gives a held ref's name to a session that attaches after a roster call, at the call after the next writer change here", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-attach-");
 		const tree = await buildTree(tempDir);
 		await ensurePersistedRoster(registry, tree.rootFile);
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
 		// A session start or a revive claims the journal before its session
-		// attaches. A roster call in between sees the claim with no live ref to
-		// bind; once the session attaches, the next call must give it the name.
+		// attaches, and a roster call in between has no live ref to bind. The
+		// attach changes no journal writer; the next writer that starts, stops
+		// or moves here makes the call after it scan, and that scan binds.
 		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
@@ -680,10 +681,137 @@ describe("a session this process is running is not a revivable transcript", () =
 			session: makeFakeSession().session,
 			sessionFile: tree.laneFile,
 		});
+		const otherFile = await writeTranscript(tempDir.join("elsewhere"), "Other", tree.dir);
+		const other = await SessionManager.open(otherFile, path.dirname(otherFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(other);
+		other.claimForWriting();
 		await ensurePersistedRoster(registry, tree.rootFile);
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
 	}, 30_000);
+
+	it("gives a held ref's name to a session that claims, through a symlink, a journal atomically replaced since a roster call", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-replaced-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		// An unrelated writer here makes a roster call while Lane's journal has
+		// its first inode.
+		const otherFile = await writeTranscript(tempDir.join("elsewhere"), "Other", tree.dir);
+		const other = await SessionManager.open(otherFile, path.dirname(otherFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(other);
+		other.claimForWriting();
+		await ensurePersistedRoster(registry, tree.rootFile);
+		// The journal is replaced at its path (same session, new inode), and a
+		// session claims it through a symlink.
+		const replacement = `${tree.laneFile}.tmp`;
+		fs.copyFileSync(tree.laneFile, replacement);
+		fs.renameSync(replacement, tree.laneFile);
+		const aliasFile = tempDir.join("alias.jsonl");
+		fs.symlinkSync(tree.laneFile, aliasFile);
+		const manager = await SessionManager.open(aliasFile, path.dirname(aliasFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		manager.claimForWriting();
+		expect(sessionJournalLiveness(tree.laneFile)).toBe("here");
+		registry.register({
+			id: MAIN_AGENT_ID,
+			displayName: "Main",
+			kind: "main",
+			session: makeFakeSession().session,
+			sessionFile: aliasFile,
+		});
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		expect(revived).toEqual([]);
+	}, 30_000);
+
+	it("gives a held ref's name to the session that claims the root journal when the ref's transcript is a hard link of it", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-latch-root-link-");
+		const tree = await buildTree(tempDir);
+		fs.rmSync(tree.laneFile);
+		fs.linkSync(tree.rootFile, tree.laneFile);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		const manager = await SessionManager.open(tree.rootFile, path.dirname(tree.rootFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		manager.claimForWriting();
+		expect(sessionJournalLiveness(tree.laneFile)).toBe("here");
+		registry.register({
+			id: MAIN_AGENT_ID,
+			displayName: "Main",
+			kind: "main",
+			session: makeFakeSession().session,
+			sessionFile: tree.rootFile,
+		});
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		expect(revived).toEqual([]);
+	}, 30_000);
+
+	for (const after of ["ends", "is followed by another session on its journal"] as const) {
+		it(`restores a transcript the scan skipped once the session that attached under its own name ${after}`, async () => {
+			using tempDir = TempDir.createSync("@omp-live-session-same-id-attach-");
+			const tree = await buildTree(tempDir);
+			// A revive claims Lane's journal before the first scan, so the scan
+			// skips it; its session then attaches under Lane's own name.
+			const manager = await SessionManager.open(
+				tree.laneFile,
+				path.dirname(tree.laneFile),
+				new FileSessionStorage(),
+				{
+					suppressBreadcrumb: true,
+					throwIfMissing: true,
+				},
+			);
+			manager.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile);
+			expect(registry.get("Lane")).toBeUndefined();
+			registry.register({
+				id: "Lane",
+				displayName: "Lane",
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: makeFakeSession().session,
+				sessionFile: tree.laneFile,
+			});
+			await ensurePersistedRoster(registry, tree.rootFile);
+			await manager.close();
+			registry.unregister("Lane");
+			if (after === "ends") {
+				await ensurePersistedRoster(registry, tree.rootFile);
+				expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null, sessionFile: tree.laneFile });
+				return;
+			}
+			const again = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			openManagers.push(again);
+			again.claimForWriting();
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "Main",
+				kind: "main",
+				session: makeFakeSession().session,
+				sessionFile: tree.laneFile,
+			});
+			await ensurePersistedRoster(registry, tree.rootFile);
+			expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+			expect(revived).toEqual([]);
+		}, 30_000);
+	}
 
 	it("does not list an advisor transcript whose journal a session takes while the scan reads it", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-advisor-claim-");

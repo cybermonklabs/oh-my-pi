@@ -1226,26 +1226,17 @@ interface SessionLease {
 
 const sessionLeases = new Map<string, SessionLease>();
 
-/** Bumped each time a holder here starts writing a journal or moves its writer to another file. */
+/** Bumped each time a holder here starts or stops writing a journal, or moves its writer to another file. */
 let writerClaimGeneration = 0;
 
 /**
- * A count that changes whenever this process starts writing a session journal
- * (a writer claim) or moves a writer to another file. A cache derived from
- * which journals are free can compare it to the value it was built at, and
- * look at {@link locallyWrittenJournals} only when it moved.
+ * A count that changes whenever a holder in this process starts or stops
+ * writing a session journal, or moves its writer to another file: every
+ * change here to what {@link sessionJournalLiveness} answers. A cache built
+ * from those answers is stale once the count has moved since it was built.
  */
 export function sessionWriterClaimGeneration(): number {
 	return writerClaimGeneration;
-}
-
-/** The journal files a holder in this process writes now. */
-export function locallyWrittenJournals(): string[] {
-	const files: string[] = [];
-	for (const held of sessionLeases.values()) {
-		if (held.writers > 0 && held.writerPath !== undefined) files.push(held.writerPath);
-	}
-	return files;
 }
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
@@ -2592,6 +2583,7 @@ export class FileSessionStorage implements SessionStorage {
 			if (writer) {
 				claim.writers--;
 				if (claim.writers === 0) claim.writerPath = undefined;
+				writerClaimGeneration++;
 			}
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);

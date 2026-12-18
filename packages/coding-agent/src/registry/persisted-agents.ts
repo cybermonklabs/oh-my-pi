@@ -13,7 +13,6 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSameJournalFile,
-	locallyWrittenJournals,
 	retryRacedRead,
 	type SessionJournalLiveness,
 	sessionJournalLiveness,
@@ -743,29 +742,14 @@ interface PersistedRosterLatch {
 	 */
 	suppressed: Map<string, string>;
 	/**
-	 * {@link sessionWriterClaimGeneration} when the scan started, or when this
-	 * latch last found no parked ref of its own on a journal written here. A
-	 * session in this process that starts writing a journal changes neither
-	 * the parked ref's id nor its path, so `owned` alone cannot see it.
+	 * {@link sessionWriterClaimGeneration} when the scan behind this latch
+	 * started. A holder in this process that starts or stops writing a journal,
+	 * or moves its writer, changes what the scan would decide for it while the
+	 * parked ref's id and path stay the same, so `owned` alone cannot see it:
+	 * any such change since makes the latch stale, and the next call runs the
+	 * full scan, which decides from the journals themselves.
 	 */
 	claimGeneration: number;
-	/**
-	 * The restored transcripts (`owned`) by resolved path and by device and
-	 * inode, built the first time a writer claim here makes the latch look,
-	 * so a journal written through a symlink, a hard link or a moved path
-	 * still meets its parked ref. A settled latch's `owned` no longer changes.
-	 */
-	ownedByJournal?: { byPath: Map<string, string>; byIdentity: Map<string, string> };
-	/**
-	 * Journals in this root's tree that a holder here writes while no live ref
-	 * runs them yet, read when the scan settles: a revive or a session start
-	 * claims its file before its session attaches, and the scan skips such a
-	 * journal. The latch is stale once a live ref attaches to one (the next
-	 * scan gives the name to that session) or once this process stops writing
-	 * it. The writer claim alone already moved the generation, and a scan
-	 * that ran before the attach must not use that up.
-	 */
-	awaitingAttach: string[];
 }
 
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
@@ -775,111 +759,23 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 
 /**
  * A settled latch is reusable only while every parked ref its scan restored
- * still matches registry identity/session, none of them sits on a journal a
- * session in this process has started writing since, no journal the scan
- * skipped as awaiting its session has since got one or been released, and
+ * still matches registry identity/session, no holder in this process has
+ * started, stopped or moved a journal writer since the scan started, and
  * every transcript it refused is still held by a live session. Any of those
  * changes invalidates the latch, forcing a re-scan that restores this root's
  * own transcripts and gives a running session its name. Refs the scan did
  * not restore are not this root's to police.
  */
 function latchStillValid(registry: AgentRegistryApi, latch: PersistedRosterLatch): boolean {
+	if (sessionWriterClaimGeneration() !== latch.claimGeneration) return false;
 	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
 		if (!ref || ref.sessionFile !== sessionFile) return false;
-	}
-	if (writerClaimInvalidates(registry, latch)) return false;
-	for (const journal of latch.awaitingAttach) {
-		if (hasLiveRefOn(registry, journal) || !isWrittenHere(journal)) return false;
 	}
 	for (const sessionFile of latch.suppressed.values()) {
 		if (sessionJournalLiveness(sessionFile) === "free") return false;
 	}
 	return true;
-}
-
-/**
- * Whether a writer claim taken here since the latch's
- * {@link PersistedRosterLatch.claimGeneration} puts a session on a journal
- * the latch offers as a parked ref. Compares only when a claim happened here
- * since: the journals written here are as many as the sessions this process
- * runs. A claim that touches none of the latch's parked refs moves the
- * latch's generation forward.
- */
-function writerClaimInvalidates(registry: AgentRegistryApi, latch: PersistedRosterLatch): boolean {
-	const generation = sessionWriterClaimGeneration();
-	if (generation === latch.claimGeneration) return false;
-	for (const written of locallyWrittenJournals()) {
-		const id = ownedJournalOf(latch, written);
-		if (id !== undefined && !registry.get(id)?.session) return true;
-	}
-	latch.claimGeneration = generation;
-	return false;
-}
-
-/** Whether a ref with a live session runs the journal at `journal`: by path first, then by file identity. */
-function hasLiveRefOn(registry: AgentRegistryApi, journal: string): boolean {
-	const resolved = path.resolve(journal);
-	const live: string[] = [];
-	for (const ref of registry.list()) {
-		if (!ref.session || !ref.sessionFile) continue;
-		if (path.resolve(ref.sessionFile) === resolved) return true;
-		live.push(ref.sessionFile);
-	}
-	return live.some(sessionFile => isSameJournalFile(sessionFile, journal));
-}
-
-/** Whether a holder in this process writes the journal at `journal`: by path first, then by file identity. */
-function isWrittenHere(journal: string): boolean {
-	const written = locallyWrittenJournals();
-	const resolved = path.resolve(journal);
-	if (written.some(file => path.resolve(file) === resolved)) return true;
-	return written.some(file => isSameJournalFile(file, journal));
-}
-
-/**
- * The journals in `root`'s tree (by path) that this process writes and no
- * live ref runs yet. Only journals mid-transition qualify, so the identity
- * comparisons behind {@link hasLiveRefOn} run for a few at most.
- */
-function journalsAwaitingAttach(registry: AgentRegistryApi, root: string): string[] {
-	return locallyWrittenJournals().filter(
-		journal => sessionFileBelongsToRoot(journal, root) && !hasLiveRefOn(registry, journal),
-	);
-}
-
-/** Device and inode of `file`, or `undefined` when it cannot be read. */
-function journalIdentity(file: string): string | undefined {
-	try {
-		const stat = fs.statSync(file);
-		return `${stat.dev}:${stat.ino}`;
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * The id of the latch's restored ref whose transcript is the journal at
- * `written`: the same path, or the same file reached another way (a
- * symlink, a hard link, a moved path). Indexes the latch's transcripts once
- * per latch, and reads the identity of `written` only when its path matches
- * none.
- */
-function ownedJournalOf(latch: PersistedRosterLatch, written: string): string | undefined {
-	if (!latch.ownedByJournal) {
-		const byPath = new Map<string, string>();
-		const byIdentity = new Map<string, string>();
-		for (const [id, sessionFile] of latch.owned) {
-			byPath.set(path.resolve(sessionFile), id);
-			const identity = journalIdentity(sessionFile);
-			if (identity !== undefined) byIdentity.set(identity, id);
-		}
-		latch.ownedByJournal = { byPath, byIdentity };
-	}
-	const byPath = latch.ownedByJournal.byPath.get(path.resolve(written));
-	if (byPath !== undefined) return byPath;
-	const identity = journalIdentity(written);
-	return identity === undefined ? undefined : latch.ownedByJournal.byIdentity.get(identity);
 }
 
 async function resolveRootSessionFile(
@@ -940,7 +836,9 @@ export function isCurrentSessionRosterRef(
  * registry identity/session: a shared id another root's scan replaced (or a
  * released ref) invalidates the latch, so returning to this root re-scans
  * through the tail and restores its own transcripts instead of leaving the
- * other root's refs in this roster. The latch
+ * other root's refs in this roster. A holder here that starts, stops or moves
+ * a journal writer also invalidates it: the next call scans in full rather
+ * than reason about which ref that writer touched. The latch
  * cache is bounded by forgetting settled roots oldest-first, so a switch back
  * to an old root re-scans only once its latch was pruned. IO failure degrades
  * roster counts, never task startup, and remains retryable.
@@ -972,14 +870,15 @@ export async function ensurePersistedRoster(
 		await existing.pending;
 		if (existing.settled) {
 			// A settled latch is reusable only while every parked ref its scan
-			// restored still matches registry identity/session, and every
-			// transcript it refused is still held by a live session. Another
-			// root's scan can replace a shared id globally while this root's
-			// latch sits settled; reusing the latch then would leave this root's
-			// roster pointing at the other root's transcripts, or keep offering
-			// nothing for a pane that has since exited. On any such change, drop
-			// the latch and refresh this root through the same serialized scan
-			// tail so its own transcripts win again.
+			// restored still matches registry identity/session, no journal writer
+			// here started, stopped or moved, and every transcript it refused is
+			// still held by a live session. Another root's scan can replace a
+			// shared id globally while this root's latch sits settled; reusing the
+			// latch then would leave this root's roster pointing at the other
+			// root's transcripts, or keep offering nothing for a pane that has
+			// since exited. On any such change, drop the latch and refresh this
+			// root through the same serialized scan tail so its own transcripts
+			// win again.
 			if (latchStillValid(registry, existing)) return root;
 			if (latches.get(root) === existing) latches.delete(root);
 			// A concurrent superseded waiter may already have inserted the fresh
@@ -1013,23 +912,20 @@ export async function ensurePersistedRoster(
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
-		// Read before the scan starts: a claim during the scan is checked by the next call.
 		claimGeneration: sessionWriterClaimGeneration(),
-		awaitingAttach: [],
 	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scanOptions = { hydrateHistory: false, owned: latch.owned, suppressed: latch.suppressed, storage };
 	const scan = tail.then(async () => {
+		latch.claimGeneration = sessionWriterClaimGeneration();
 		await registerPersistedSubagents(registry, root, scanOptions);
 		// The scan decides on a free journal before anything else can run, so a
-		// writer claim here can land after it offered that journal as parked.
-		// Look once, as the next call would, and scan again now, so this call
-		// already gives the name to the session; a claim during that second
-		// scan is for the next call.
-		if (!writerClaimInvalidates(registry, latch)) return;
+		// writer here can start, stop or move after it decided on that journal.
+		// When one did, scan once more now, so this call already gives the name
+		// to that session; a change during the second scan is for the next call.
+		if (sessionWriterClaimGeneration() === latch.claimGeneration) return;
 		latch.owned.clear();
 		latch.suppressed.clear();
-		latch.ownedByJournal = undefined;
 		latch.claimGeneration = sessionWriterClaimGeneration();
 		await registerPersistedSubagents(registry, root, scanOptions);
 	});
@@ -1039,7 +935,6 @@ export async function ensurePersistedRoster(
 	);
 	latch.pending = scan.then(
 		() => {
-			latch.awaitingAttach = journalsAwaitingAttach(registry, root);
 			const current = latches.get(root);
 			if (current) current.settled = true;
 		},
