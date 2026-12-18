@@ -1,6 +1,9 @@
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { logger, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { piNativeTunnelUrl } from "../providers/pi-native-client";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
@@ -8,6 +11,20 @@ let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefine
 import type { Api, FetchImpl, Model, StreamOptions } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
+import type * as TunnelFetchModule from "./tunnel-fetch";
+
+// Lazy loader: the delta tunnel brings node:zlib and the WebSocket channel, which only an
+// opted-in request needs.
+let tunnelFetchPromise: Promise<typeof TunnelFetchModule.tunnelFetch> | undefined;
+
+/**
+ * The delta tunnel `model`'s inference POSTs may ride: the `omp auth-gateway` a pi-native provider
+ * streams through, or Stencil Cloud for a provider whose catalog rule marks one; else none.
+ */
+function deltaTunnelUrl(model: Model<Api>): string | undefined {
+	if (model.transport === "pi-native") return piNativeTunnelUrl(model);
+	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
+}
 
 /** Stamped on a fetch already built by {@link transportFetch} ({@link TransportStamp}): rebuilds that transport. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -283,7 +300,9 @@ export function admittedFetch(
 	onRefusal?: (error: unknown) => void,
 ): FetchImpl {
 	if (!beforeDispatch && !onRefusal) return fetchImpl;
-	if (model && isTransportFetch(fetchImpl)) return transportFetch(model, fetchImpl, beforeDispatch, onRefusal);
+	if (model && isTransportFetch(fetchImpl)) {
+		return transportFetch(model, fetchImpl, beforeDispatch, undefined, onRefusal);
+	}
 	const admitted: FetchImpl = (input, init) => {
 		if (beforeDispatch) admitDispatch(beforeDispatch, onRefusal);
 		return fetchImpl(input, init);
@@ -311,13 +330,18 @@ export function withoutDispatchAdmission(fetchImpl: FetchImpl): FetchImpl {
  * as `fetch` refuses it, before `beforeDispatch` and without calling
  * `fetchImpl`. `beforeDispatch` runs once for every other POST attempt (a
  * model payload send), including retries and resends, immediately before the
- * send: after the awaited `PI_REQ_DEBUG` recording and the first-use load of
- * the default Anthropic transport, and before dispatch bookkeeping; nothing
- * awaits between it and the send. A thrown refusal prevents that attempt.
- * Other methods (result polls, generation lookups) carry no payload and are
- * not admitted. `onDispatchRefusal` observes only that refusal, before it is
- * rethrown; a caller with a retrying transport can stop its request without
- * wrapping the admission callback or changing its identity.
+ * send: after the awaited `PI_REQ_DEBUG` recording and the first-use loads of
+ * the default Anthropic transport and the delta tunnel, and before dispatch
+ * bookkeeping; nothing awaits between it and the send. A thrown refusal
+ * prevents that attempt. Other methods (result polls, generation lookups)
+ * carry no payload and are not admitted. `onDispatchRefusal` observes only
+ * that refusal, before it is rethrown; a caller with a retrying transport can
+ * stop its request without wrapping the admission callback or changing its
+ * identity.
+ *
+ * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
+ * the provider's inference POSTs through its WebSocket delta tunnel when it has
+ * one ({@link deltaTunnelUrl}); without it no socket is ever opened.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes
  * that supply no callback or its own. `streamSimple` re-enters `stream`, and
@@ -340,6 +364,7 @@ export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
 	beforeDispatch?: () => void,
+	deltaTunnel?: { sessionId?: string },
 	onDispatchRefusal?: (error: unknown) => void,
 ): FetchImpl {
 	const stamp = transportStamp(fetchImpl);
@@ -352,6 +377,10 @@ export function transportFetch(
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = cowork ? "standard" : undefined;
+	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
+	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
+	const tunnelTarget = deltaTunnel && tunnelUrl ? { url: tunnelUrl, sessionId: deltaTunnel.sessionId } : undefined;
+	let tunneled: FetchImpl | undefined;
 	// The same transport without admissions, built once on first use for traffic that is not a model payload.
 	let unheld: TransportFetch | undefined;
 
@@ -378,6 +407,14 @@ export function transportFetch(
 				coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
 				send = await coworkFetchPromise;
 				signal?.throwIfAborted();
+			}
+			if (tunnelTarget) {
+				if (!tunneled) {
+					tunnelFetchPromise ??= import("./tunnel-fetch").then(m => m.tunnelFetch);
+					tunneled = (await tunnelFetchPromise)(send, tunnelTarget);
+					signal?.throwIfAborted();
+				}
+				send = tunneled;
 			}
 			if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 				for (const admit of admissions) admitThrough(root, admit, onRefusal);
@@ -455,7 +492,15 @@ export function resetDispatchOriginsForTesting(): void {
 }
 
 /** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl }>(model: Model<Api>, options: T): T {
-	const fetch = transportFetch(model, options.fetch);
+export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
+	model: Model<Api>,
+	options: T,
+): T {
+	const fetch = transportFetch(
+		model,
+		options.fetch,
+		undefined,
+		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
+	);
 	return fetch === options.fetch ? options : { ...options, fetch };
 }

@@ -26,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
+import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -1657,6 +1658,36 @@ describe("Agent", () => {
 		expect(beforeModelCalls).toBe(2);
 	});
 
+	// Failure mode: a refusal accepted while the request is set up, after the before-model-call checks, still lets the
+	// host commit the request as dispatched (`setOnModelCallDispatch`) although nothing goes out.
+	it("commits no dispatch for a request refused after its before-model-call checks", async () => {
+		const refusal = new RangeError("refused while the request was set up");
+		let refuse: ((error: unknown) => void) | undefined;
+		const { agent, mock } = mockAgent(
+			[{ content: ["never sent"] }],
+			{},
+			{
+				getApiKey: async () => {
+					refuse?.(refusal);
+					return "key";
+				},
+			},
+		);
+		const dispatched = vi.fn();
+		agent.setOnModelCallDispatch(dispatched);
+		agent.addBeforeModelCallHook((_signal, _context, onRefusal) => {
+			refuse = onRefusal;
+		});
+		const events = record(agent);
+
+		await agent.prompt("refused request");
+
+		expect(dispatched).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(0);
+		const terminal = events.findLast(event => event.type === "message_end" && event.message.role === "assistant");
+		expect(terminal).toMatchObject({ message: { stopReason: "error", errorDispatchRefused: true } });
+	});
+
 	it("drops queued forced toolChoice when the queued tool is not active", async () => {
 		const { agent, mock } = mockAgent(
 			[{ content: ["done"] }],
@@ -1844,5 +1875,38 @@ describe("Agent — F3 in-place state mutation", () => {
 		agent.replaceMessages(messages);
 		messages.push({ role: "user", content: "leaked", timestamp: 3 });
 		expect(agent.state.messages.length).toBe(1);
+	});
+});
+
+describe("Agent late tool results", () => {
+	it("keeps a request sent without a call's result a prefix when the result arrives later", async () => {
+		const contexts: Context[] = [];
+		const agent = scriptedAgent((stream, _options, context) => {
+			contexts.push(structuredClone(context));
+			finish(stream, createAssistantMessage([{ type: "text", text: "ok" }]));
+		});
+		agent.replaceMessages([
+			createUserMessage("run it"),
+			createAssistantMessage([toolCall("call-late", "bash", {})], "toolUse"),
+		]);
+		await agent.prompt("steer while it runs");
+
+		const real: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-late",
+			toolName: "bash",
+			content: [{ type: "text", text: "real output" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		agent.emitExternalEvent({ type: "message_start", message: real });
+		agent.emitExternalEvent({ type: "message_end", message: real });
+		await agent.prompt("next");
+
+		const encode = (context: Context) =>
+			transformMessages(context.messages, baseModel).map(message => JSON.stringify(message));
+		const [first, second] = contexts.map(encode);
+		expect(second.slice(0, first.length)).toEqual(first);
+		expect(second.slice(first.length).join("\n")).toContain("real output");
 	});
 });

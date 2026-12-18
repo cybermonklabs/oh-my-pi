@@ -2,7 +2,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { describe, expect, it, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
 import { refusalRows, refusingAdmission } from "./helpers/refusing-admission";
@@ -279,7 +279,7 @@ describe("unknown-model thinking negotiation", () => {
 		const gate = Promise.withResolvers<void>();
 		let seen = 0;
 		const test = probe(temp, async (body, signal) => {
-			if (++seen === THINKING_EFFORTS.length + 1) gate.resolve();
+			if (++seen === STANDARD_EFFORTS.length + 1) gate.resolve();
 			await untilAborted(signal, () => gate.promise);
 			const effort = body.reasoning_effort;
 			return effort === undefined || effort === "low" || effort === "high" || effort === "max"
@@ -292,7 +292,7 @@ describe("unknown-model thinking negotiation", () => {
 			.slice(0, 7)
 			.map(body => body.reasoning_effort)
 			.filter(Boolean);
-		expect(efforts.sort()).toEqual([...THINKING_EFFORTS].sort());
+		expect(efforts.sort()).toEqual([...STANDARD_EFFORTS].sort());
 		expect(test.requests).toHaveLength(8);
 		expect(test.sent().reasoning_effort).toBe("high");
 		const saved = test.saved();
@@ -404,7 +404,7 @@ describe("unknown-model thinking negotiation", () => {
 		gate.resolve();
 		expect((await second).stopReason).toBe("stop");
 		expect(calls).toBe(8);
-		expect(test.saved()?.efforts).toEqual(THINKING_EFFORTS);
+		expect(test.saved()?.efforts).toEqual(STANDARD_EFFORTS);
 	});
 
 	it("saves a finished alternate format when another format in the batch fails transiently", async () => {
@@ -660,7 +660,7 @@ describe("thinking negotiation under the request's admission", () => {
 		await expect(first).rejects.toThrow("first caller cancelled");
 		gate.resolve();
 		expect((await second).stopReason).toBe("stop");
-		expect(test.saved()?.efforts).toEqual(THINKING_EFFORTS);
+		expect(test.saved()?.efforts).toEqual(STANDARD_EFFORTS);
 		expect(isCapabilityProbe(test.sent())).toBe(false);
 	});
 
@@ -690,7 +690,7 @@ describe("thinking negotiation under the request's admission", () => {
 		const test = probe(temp, body => {
 			if (!isCapabilityProbe(body)) return chatSuccess();
 			// openai's tiers and the plain control make the first batch; the starter is cancelled as its last is answered.
-			if (++probesAnswered === THINKING_EFFORTS.length + 1) {
+			if (++probesAnswered === STANDARD_EFFORTS.length + 1) {
 				requestsAtCancel = test.requests.length;
 				starter.cancel();
 			}
@@ -712,7 +712,7 @@ describe("thinking negotiation under the request's admission", () => {
 		// Nothing is sent under the cancelled starter's admission; every send after it is the waiting turn's own.
 		expect(starter.callsAfterCancel()).toBe(0);
 		expect(waitingAdmissions).toBe(test.requests.length - requestsAtCancel);
-		expect(test.saved()).toMatchObject({ format: "openrouter", efforts: THINKING_EFFORTS });
+		expect(test.saved()).toMatchObject({ format: "openrouter", efforts: STANDARD_EFFORTS });
 		expect(test.saved()?.partial).toBeUndefined();
 		expect(isCapabilityProbe(test.sent())).toBe(false);
 		expect(test.sent().reasoning).toEqual({ effort: "high" });
@@ -769,7 +769,7 @@ describe("thinking negotiation under the request's admission", () => {
 		let probes = 0;
 		const test = probe(temp, async (body, signal) => {
 			if (!isCapabilityProbe(body)) return chatSuccess();
-			if (++probes === THINKING_EFFORTS.length + 1) ready.resolve();
+			if (++probes === STANDARD_EFFORTS.length + 1) ready.resolve();
 			await untilAborted(signal, () => gate.promise);
 			return chatSuccess();
 		});
@@ -781,8 +781,8 @@ describe("thinking negotiation under the request's admission", () => {
 		expect(test.saved()).toBeUndefined();
 		gate.resolve();
 		expect((await test.run(Effort.High)).stopReason).toBe("stop");
-		expect(test.probes()).toHaveLength(2 * (THINKING_EFFORTS.length + 1));
-		expect(test.saved()?.efforts).toEqual(THINKING_EFFORTS);
+		expect(test.probes()).toHaveLength(2 * (STANDARD_EFFORTS.length + 1));
+		expect(test.saved()?.efforts).toEqual(STANDARD_EFFORTS);
 	});
 
 	// Failure mode: an admission that throws once the caller cancelled is read as a refusal of the request.

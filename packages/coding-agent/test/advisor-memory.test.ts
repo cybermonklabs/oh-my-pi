@@ -505,7 +505,7 @@ describe("advisor memory context", () => {
 		expect(rebuiltAdvisorPrompt(advised)).toContain(adopted);
 
 		// A later rebuild, for anything else, renders the memory the session's builds read from then on.
-		await advised.refreshBaseSystemPrompt();
+		await advised.proposeHeadRefresh();
 		expect(rebuiltAdvisorPrompt(advised)).toContain(adopted);
 		expect(
 			await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised),
@@ -539,7 +539,7 @@ describe("advisor memory context", () => {
 		// Precondition: the refused rebuild rendered the summary.
 		expect(active).toBe(false);
 
-		await advised.refreshBaseSystemPrompt();
+		await advised.proposeHeadRefresh();
 		expect(rebuiltAdvisorPrompt(advised)).not.toContain(refused);
 		expect(
 			await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised),
@@ -646,7 +646,7 @@ describe("advisor memory context", () => {
 			expect(requests).toHaveLength(2);
 			expect(requests[1]).not.toContain(own);
 			expect(requests[1]).not.toContain(target);
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			const view = await backend.buildDeveloperInstructions(
 				tempDir.path(),
 				tempDir.path(),
@@ -884,7 +884,7 @@ describe("advisor memory context", () => {
 			await expect(advised.switchSession(target)).rejects.toThrow("no-clear switch failure");
 			expect(advised.systemPrompt).toEqual(before);
 			expect(rebuiltAdvisorPrompt(advised)).toBe(beforeAdvisor);
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			expect(advised.systemPrompt).toEqual(before);
 			const view = await buildMemoryToolDeveloperInstructions(
 				tempDir.path(),
@@ -1866,7 +1866,7 @@ describe("advisor memory context", () => {
 			await advised.prompt("Where is the deploy host?");
 			expect(requests[0]).toContain(recalled);
 			if (backendName === "hindsight") expect(requests[0]).toContain(mentalModel);
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			const previousPrompt = [...advised.systemPrompt];
 			const target = await targetSessionFile();
 			let clearing: Promise<void> | undefined;
@@ -1881,7 +1881,7 @@ describe("advisor memory context", () => {
 			await clearing;
 			requests.length = 0;
 			await advised.runEphemeralTurn({ promptText: "Continue after the clear.", tools: false });
-			await advised.refreshBaseSystemPrompt();
+			await advised.proposeHeadRefresh();
 			const view = await backend.buildDeveloperInstructions(
 				tempDir.path(),
 				tempDir.path(),
@@ -1939,7 +1939,7 @@ describe("advisor memory context", () => {
 		const id = advised.sessionManager.getSessionId();
 		if (!file) throw new Error("Expected a persisted session");
 		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-		await advised.refreshBaseSystemPrompt();
+		await advised.proposeHeadRefresh();
 		await advised.prompt("After the clear.");
 		expect(advised.systemPrompt.join("\n")).not.toContain("SELECTED-BRANCH-SNAPSHOT");
 		await advised.navigateTree(firstReply.id, { summarize: false });
@@ -1964,6 +1964,53 @@ describe("advisor memory context", () => {
 		} finally {
 			await reopened.close();
 		}
+	});
+
+	// Failure mode: switching back to a model whose head was folded before a clear restores that head's prompt, cleared
+	// memory included, while the session still counts its memory as current, so the request sends the cleared memory.
+	it("refreshes a kept model head folded before a clear when the session switches back to that model", async () => {
+		tempDir = TempDir.createSync("pi-memory-kept-head-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "KEPT-HEAD-MEMORY");
+		const { session: advised } = await startAdvised("local");
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("On the first model.");
+		expect(requests.at(-1)).toContain("KEPT-HEAD-MEMORY");
+		await advised.setModel(getBundledModel("anthropic", "claude-haiku-4-5"));
+		await advised.prompt("On the second model.");
+		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		await advised.prompt("After the clear.");
+		expect(requests.at(-1)).not.toContain("KEPT-HEAD-MEMORY");
+		await advised.setModel(model);
+		await advised.prompt("Back on the first model.");
+		expect(requests.at(-1)).toContain("Back on the first model.");
+		expect(requests.at(-1)).not.toContain("KEPT-HEAD-MEMORY");
+	});
+
+	// Failure mode: a reopened transcript sends its persisted head, whose prompt carries memory that a clear removed after
+	// the head was persisted and before any later request re-rendered it.
+	it("refreshes a persisted head that predates the branch's latest memory record when its transcript reopens", async () => {
+		tempDir = TempDir.createSync("pi-memory-persisted-head-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "PERSISTED-HEAD-MEMORY");
+		const { session: advised } = await startAdvised("local");
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("Before the clear.");
+		expect(requests.at(-1)).toContain("PERSISTED-HEAD-MEMORY");
+		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		const file = advised.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		await advised.sessionManager.flush();
+		await advised.dispose();
+		const manager = await SessionManager.open(file, tempDir.path());
+		const { session: reopened } = await startAdvised("local", { manager });
+		reopened.setAdvisorEnabled(false);
+		requests.length = 0;
+		await reopened.prompt("After reopening.");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).not.toContain("PERSISTED-HEAD-MEMORY");
 	});
 
 	it.each(["native", "remote"] as const)(
@@ -2391,10 +2438,17 @@ describe("advisor memory context", () => {
 			await Bun.write(summaryFile(), "OPTIONAL-SUMMARY-MEMORY");
 			let summarizing = false;
 			let initialTurns = 0;
+			let summaryRequests = 0;
 			captureMemoryRequests({
 				respond: async () => {
 					if (!summarizing)
 						return { content: [++initialTurns === 1 ? "old answer ".repeat(4_000) : "retained answer"] };
+					if (++summaryRequests === 1) {
+						// The full primary was admitted and sent. Clear before its response returns, so only the
+						// subsequent display-only request is refused by the captured send fence.
+						await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+						return { content: ["inflated summary ".repeat(20_000)] };
+					}
 					if (lane === "failed handoff then remote") return { throw: "handoff primary failed for itself" };
 					return undefined;
 				},
@@ -2421,22 +2475,16 @@ describe("advisor memory context", () => {
 			const remoteBudgets: number[] = [];
 			const fetch = asGlobalFetch(async (input, init) => {
 				requests.push(String(input));
-				if (String(input) === "https://memory-compaction.invalid/summary") {
-					const body = JSON.parse(requestBodyText(init) ?? "{}") as { maxTokens: number };
-					remoteBudgets.push(body.maxTokens);
-					return Response.json({ summary: "A compact remote summary." });
-				}
-				if (!String(input).startsWith("https://api.anthropic.com/")) {
+				if (String(input) !== "https://memory-compaction.invalid/summary") {
 					throw new Error(`Unexpected compaction provider: ${String(input)}`);
 				}
-				// The full primary was admitted and sent. Clear before its response returns, so only the
-				// subsequent display-only request is refused by the captured send fence.
-				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-				return anthropicAnswer("inflated summary ".repeat(20_000));
+				const body = JSON.parse(requestBodyText(init) ?? "{}") as { maxTokens: number };
+				remoteBudgets.push(body.maxTokens);
+				return Response.json({ summary: "A compact remote summary." });
 			});
 			const compact = compactionModule.compact;
-			// The Anthropic cowork transport is not global fetch. Inject the existing fetch option into
-			// the real engine so the real provider, all admissions and the optional request still run.
+			// Remote compaction sends through the fetch option, else the process's own fetch. Inject the stub into the
+			// real engine so the real remote request, all admissions and the optional request still run.
 			vi.spyOn(compactionModule, "compact").mockImplementation(
 				(preparation, candidate, apiKey, instructions, signal, options) =>
 					compact(preparation, candidate, apiKey, instructions, signal, { ...options, fetch }),
@@ -2470,7 +2518,7 @@ describe("advisor memory context", () => {
 				expect(remoteBudgets[0]).toBeGreaterThan(512);
 				expect(remoteBudgets[1]).toBe(512);
 			} else {
-				expect(requests).toHaveLength(1);
+				expect(requests).toHaveLength(0);
 			}
 			expect(advised.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
 		},
@@ -2902,6 +2950,34 @@ describe("advisor memory context", () => {
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).not.toContain("PRE-CLEAR-SNAPSHOT");
 		expect(requests[0]).not.toContain("RACING-REPAIR-SNAPSHOT");
+	});
+
+	// Failure mode: a tool-roster fold commits a render whose memory a clear removed while it rendered, so advisors and
+	// the next request carry the cleared memory.
+	it("publishes no tool-roster render whose memory a clear removed while it rendered", async () => {
+		tempDir = TempDir.createSync("pi-memory-clear-during-roster-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "ROSTER-RACE-SNAPSHOT");
+		const { session: advised } = await startAdvised("local", { inMemory: true });
+		const build = localBackend.buildDeveloperInstructions;
+		let rendered: string | undefined;
+		const render = vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			const result = await build.apply(localBackend, args);
+			if (rendered === undefined) {
+				rendered = result ?? "";
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			}
+			return result;
+		});
+		const names = advised.getActiveToolNames();
+		await advised.setActiveToolsByName(names.slice(0, -1));
+		render.mockRestore();
+		expect(rendered).toContain("ROSTER-RACE-SNAPSHOT");
+		expect(rebuiltAdvisorPrompt(advised)).not.toContain("ROSTER-RACE-SNAPSHOT");
+		await advised.runEphemeralTurn({ promptText: "After the racing roster change.", tools: false });
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).not.toContain("ROSTER-RACE-SNAPSHOT");
 	});
 });
 

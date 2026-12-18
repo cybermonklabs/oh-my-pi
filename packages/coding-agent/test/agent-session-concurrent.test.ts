@@ -3384,7 +3384,7 @@ describe("AgentSession automatic continuations after an accepted refusal", () =>
 			const checking = Promise.withResolvers<void>();
 			const refuse = Promise.withResolvers<void>();
 			vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
-				async (_signal, _prompt, onRefusal) => {
+				async (_signal, onRefusal) => {
 					checking.resolve();
 					await refuse.promise;
 					onRefusal?.(REFUSAL);
