@@ -29,10 +29,22 @@ function matchesList(match: CompiledMatchList, model: string, modelLower: string
  */
 export function isLikelyOpenAIResponsesId(model: string): boolean {
 	const rule = behavior.openaiResponsesHeuristic;
-	if (!rule) return false;
-	if (rule.excludePrefixes.some(prefix => model.startsWith(prefix))) return false;
-	if (rule.excludeSubstrings.some(sub => model.includes(sub))) return false;
+	if (!rule || isOtherOpenAIProductId(model)) return false;
 	return rule.includePrefixes.some(prefix => model.startsWith(prefix));
+}
+
+/**
+ * Whether a discovered model id names an OpenAI product other than its
+ * text/reasoning models (embeddings, speech, moderation, images, realtime): the
+ * exclusions of {@link isLikelyOpenAIResponsesId}, without its OpenAI-id test.
+ */
+export function isOtherOpenAIProductId(model: string): boolean {
+	const rule = behavior.openaiResponsesHeuristic;
+	if (!rule) return false;
+	return (
+		rule.excludePrefixes.some(prefix => model.startsWith(prefix)) ||
+		rule.excludeSubstrings.some(sub => model.includes(sub))
+	);
 }
 
 /** Fixed Cursor `requestedModel` parameters declared for an exact wire model. */

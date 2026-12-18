@@ -74,6 +74,8 @@
 
 ### Changed
 
+- A built-in provider whose `baseUrl` points at a gateway, proxy or mirror now offers the models that endpoint's model list names and omp can run, of every kind, with the endpoint's context window, output cap, input types and reasoning levels where it gives them, instead of the vendor's whole catalog; it keeps the last list through a failed refresh, refreshes it every 30 minutes in a running session, and unlisted catalog models still resolve by exact selector. The vendor's own endpoint is unchanged ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A models.yml entry that sets a vendor protocol (`anthropic-messages`, `openai-responses`, `openai-completions` or `google-generative-ai`) and a `baseUrl`, but no `models` or `discovery`, now lists the models that endpoint's own model list API names and omp can run, as the built-in provider of that protocol does, and refreshes that list every 30 minutes in a running session ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
 - A subagent parked while its worker still runs another no longer keeps a reviver closure on the main thread and on the worker: main keeps its adoption as plain data, and the worker keeps its revive state in one table, so it still revives warm on a follow-up.
 - A skill rediscovery that finds the same skills keeps the list subagents share, rather than leaving each later spawn and parked child with another copy.
 - Resuming or switching to a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with `--model` and migration-key remedies instead of silently using the default model
