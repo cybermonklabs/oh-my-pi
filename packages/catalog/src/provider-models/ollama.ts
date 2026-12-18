@@ -3,7 +3,7 @@ import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
-import { ListingRoster } from "../discovery/own-prefix";
+import { ListingRoster, listingName } from "../discovery/own-prefix";
 import { lentReferenceThinking } from "../identity/reference";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
 
@@ -181,8 +181,11 @@ export function ollamaCloudModelManagerOptions(
 							? (["text", "image"] as Array<"text" | "image">)
 							: (["text"] as Array<"text">)
 						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
+					const listedName = listingName(entry.name);
 					const resolvedName =
-						entry.name && entry.name !== listedId ? entry.name : (reference?.name ?? unnamedName ?? id);
+						listedName !== undefined && listedName !== listedId
+							? listedName
+							: (reference?.name ?? unnamedName ?? id);
 					return {
 						id,
 						name: resolvedName,

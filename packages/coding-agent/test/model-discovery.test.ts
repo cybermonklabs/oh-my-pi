@@ -423,6 +423,58 @@ describe("ModelRegistry runtime discovery", () => {
 		expect({ name: model?.name, wire: model?.requestModelId }).toEqual({ name: expected, wire: listed.id });
 	});
 
+	const blankNameCases = [
+		{ provider: "anthropic", bareId: "claude-nodev-9", field: "display_name", devName: "MDev Claude" },
+		{ provider: "github-copilot", bareId: "claude-fable-5-pz3", field: "name", devName: "MDev PZ3" },
+	].flatMap(({ provider, bareId, field, devName }) =>
+		[
+			{ shape: "a missing", value: undefined },
+			{ shape: "an empty", value: "" },
+			{ shape: "a whitespace", value: "   " },
+		].flatMap(({ shape, value }) =>
+			[true, false].map(dev => ({
+				label: `${provider}: ${shape} name, ${dev ? "with" : "without"} a models.dev entry`,
+				provider,
+				listing: { id: `${provider}/${bareId}`, ...(value === undefined ? {} : { [field]: value }) },
+				catalog: dev ? { [provider]: { models: { [bareId]: { name: devName, tool_call: true } } } } : {},
+				expected: dev ? devName : `${provider}/${bareId}`,
+			})),
+		),
+	);
+
+	test.each(blankNameCases)("$label is no name", async ({ provider, listing, catalog, expected }) => {
+		// An empty or whitespace listing name is no name, in every mapper that reads one: the row is
+		// named as an unnamed one is, and a Copilot 1M sibling takes the unnamed base's listed id.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ [provider]: { baseUrl: "https://gateway.example/v1", ...credentials } });
+		const bareId = listing.id.slice(provider.length + 1);
+		const billing = {
+			token_prices: {
+				default: { context_max: 200_000, input_price: 500, output_price: 2500, cache_price: 50 },
+				long_context: { context_max: 936_000, input_price: 500, output_price: 2500, cache_price: 50 },
+			},
+		};
+		const capabilities = {
+			type: "chat",
+			limits: { max_context_window_tokens: 1_000_000, max_output_tokens: 64_000 },
+		};
+		const row = provider === "github-copilot" ? { ...listing, capabilities, billing } : listing;
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json(catalog);
+				if (url.host !== "gateway.example") return new Response("", { status: 404 });
+				return Response.json({ object: "list", data: [{ ...row, object: "model" }] });
+			},
+		});
+		await registry.refreshProvider(provider, "online");
+		const sibling = registry.find(provider, `${bareId}-1m`)?.name;
+		expect({ name: registry.find(provider, bareId)?.name, sibling }).toEqual({
+			name: expected,
+			sibling: provider === "github-copilot" ? `${listing.id} (1M)` : undefined,
+		});
+	});
+
 	test.each([
 		{ name: "with a models.dev entry", catalog: { "MDev PZ3": true }, expected: "MDev PZ3" },
 		{ name: "without one", catalog: {}, expected: "github-copilot/claude-fable-5-pz3" },
