@@ -2232,4 +2232,41 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect(agentEnds).toEqual([false, true]);
 	});
+
+	it("starts no turn for a wake whose turn observer disposes the session", async () => {
+		let sent = false;
+		const harness = await createHarness(async () => {
+			if (sent) return;
+			sent = true;
+			await harness.session.sendCustomMessage(card("CARD_OBSERVED_DISPOSE"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+		});
+		const { session, mock, agentEnds } = harness;
+		// The observer runs just before the wake claims its turn, and can end the session from there.
+		session.setIrcWakeTurnObserver(() => {
+			session.beginDispose();
+			return () => {};
+		});
+		const yieldWait = holdWorkPoolYieldWait(session);
+		let context = "";
+		try {
+			const extensionTurn = session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			await yieldWait.reached;
+			yieldWait.release();
+			await extensionTurn;
+			await settle(session);
+			// Read before dispose() completes, which clears the agent's state.
+			context = JSON.stringify(session.agent.state.messages);
+			await session.dispose();
+		} finally {
+			yieldWait.release();
+			yieldWait.restore();
+		}
+
+		expect(mock.calls).toHaveLength(1);
+		expect(context).toContain("CARD_OBSERVED_DISPOSE");
+		expect(agentEnds).toEqual([false, true]);
+	});
 });

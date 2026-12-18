@@ -2022,6 +2022,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// recovery wait, and the observation that finishes after it, follow this turn.
 			generation = this.#promptGeneration;
 			observation = this.#startTurnObservation(records);
+			// The observer is an outside callback and can end the session: the turn is still
+			// unclaimed here, so disposal cancels it as the check above does.
+			if (this.#isDisposed) {
+				this.#recordWithoutTurn(records);
+				return;
+			}
 			// The turn owns the records from here, and its own `agent_end` is what a subscriber
 			// waits for. Hand the custody over before the prompt rather than holding it across the
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
@@ -10976,7 +10982,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
-			// Disposal cancels a turn not claimed yet; the callers keep the message without one.
+			// Disposal cancels a turn not claimed yet. An aside caller keeps the message without
+			// one; an idle send of another kind is dropped with the closed session.
 			if (this.#isDisposed) return false;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
