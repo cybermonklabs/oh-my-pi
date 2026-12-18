@@ -138,7 +138,8 @@ CODING_AGENT_SHARDS = 10
 # a multiple of 300 s, about 10 times the unit's measured run or more. From omptype on they are
 # the rest of upstream's ci.yml test_workspace, each run as that job runs it: a package as its
 # scripts/ci-test-ts.ts runs one, `bun test` in its directory at the width it asks for (TS_NATIVE
-# says why), and the one file the job's own step runs from the root.
+# says why), and the one file the job's own step runs from the root, here with the fork's own two tests
+# of the preload.
 TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
@@ -153,7 +154,8 @@ TS_SMALL = (
     ("snapcompact", "packages/snapcompact", 300, ["--parallel=8"]),
     ("stats", "packages/stats", 300, ["--parallel=8"]),
     ("metaharness", "packages/metaharness", 300, ["--parallel=8"]),
-    ("test-preload", ".", 300, ["scripts/test-preload.test.ts"]),
+    ("test-preload", ".", 300, ["scripts/test-preload.test.ts", "scripts/test-preload-cleanup.test.ts",
+                                "scripts/test-preload-isolation.test.ts"]),
 )
 # The native and integration TypeScript suites, upstream's ci.yml test_ts_native, in the same form
 # and run as its scripts/ci-test-ts.ts runs them (ts.sh native reads this); the project tool's test
@@ -13259,6 +13261,7 @@ TS_OURS_FILES = frozenset((
     "scripts/gvisor-fifo-rendezvous/test_make_job.py", "scripts/gvisor-fifo-rendezvous/test_probe.py",
     "scripts/native-seed-key.sh", "scripts/ruff.ts", "scripts/session-stats/audit.test.ts", "scripts/session-stats/test_sync.py",
     "scripts/test-env-census.ts", "scripts/test-env-names.json", "scripts/test-env.test.ts", "scripts/test-env.ts",
+    "scripts/test-preload-cleanup.test.ts", "scripts/test-preload-isolation.fixture.ts", "scripts/test-preload-isolation.test.ts",
     "scripts/test-preload.fixture.ts", "scripts/test-preload.test.ts", "scripts/test-preload.ts", "scripts/test-preload.worker.ts",
     "scripts/test_tool_io.py",
 ))

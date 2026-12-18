@@ -120,8 +120,8 @@ export const TEST_ENV_NAMES = [
  * `GIT_CONFIG_GLOBAL` or `JJ_CONFIG` from that child.
  */
 export function createTestEnv(): Record<(typeof TEST_ENV_NAMES)[number], string> {
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-root-"));
-	removeWhenScopeEnds(root);
+	sweepDeadOwnersTempDirs();
+	const root = makeOwnedTempDir("root");
 	const agentDir = path.join(root, "agent");
 	fs.mkdirSync(agentDir);
 	// Git reads backslashes in a value as escapes; forward slashes name the same Windows path.
@@ -177,8 +177,7 @@ export function createTestPath(searchPath: string, tools: readonly string[] = WR
 	let links: string | undefined;
 	const linksDirectory = (): string => {
 		if (links === undefined) {
-			links = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-bin-"));
-			removeWhenScopeEnds(links);
+			links = makeOwnedTempDir("bin");
 			first.unshift(links);
 		}
 		return links;
@@ -405,8 +404,7 @@ export function createProductionChildEnv(
 	for (const [name, value] of Object.entries(base)) {
 		if (value !== undefined && name !== "PI_TEST_RUNTIME" && !isMachineEnvName(name)) env[name] = value;
 	}
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-home-"));
-	removeWhenScopeEnds(home);
+	const home = makeOwnedTempDir("home");
 	env.HOME = home;
 	if (process.platform === "win32") env.USERPROFILE = home;
 	const name = pathKey(env);
@@ -415,21 +413,155 @@ export function createProductionChildEnv(
 }
 
 /**
+ * The kernel and pid namespace this process runs in, as 12 hex digits: a pid names one process only
+ * within them. The kernel is its boot id, which it draws at random as it boots, so the digits differ
+ * between machines that share a temp dir and between a machine's boots. Undefined where either
+ * cannot be read, as on macOS and Windows. Short, because tests bind Unix sockets below these
+ * directories, and the path of one holds 107 bytes.
+ */
+const OWNER_KERNEL = (() => {
+	if (process.platform !== "linux") return undefined;
+	try {
+		const namespace = fs.readlinkSync("/proc/self/ns/pid");
+		const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8");
+		return new Bun.CryptoHasher("sha256").update(`${namespace} ${bootId}`).digest("hex").slice(0, 12);
+	} catch {
+		return undefined;
+	}
+})();
+
+/** A name {@link makeOwnedTempDir} gives where {@link OWNER_KERNEL} is known: its pid, then its kernel. */
+const OWNED_TEMP_DIR = /^omp-test-(?:root|bin|home)-(\d+)-([0-9a-f]{12})-[A-Za-z0-9]{6}$/;
+
+/**
+ * A new directory `omp-test-<kind>-<pid>-<kernel>-XXXXXX` in the temp dir (`omp-test-<kind>-XXXXXX`
+ * without an {@link OWNER_KERNEL}), removed when the scope that made it ends
+ * ({@link removeWhenScopeEnds}). Its name holds its owner from the moment it exists, so a later run
+ * can tell what a dead process left from what a live one uses ({@link sweepDeadOwnersTempDirs}).
+ */
+function makeOwnedTempDir(kind: "root" | "bin" | "home"): string {
+	const owner = OWNER_KERNEL === undefined ? "" : `${process.pid}-${OWNER_KERNEL}-`;
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), `omp-test-${kind}-${owner}`));
+	removeWhenScopeEnds(dir);
+	return dir;
+}
+
+/** Whether process `pid` exists. Only "no such process" counts as gone; any other answer, as alive. */
+function isProcessAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+/**
+ * Those of the temp dir's entries `names` that a live process still uses: the environment or the
+ * arguments it started with name the entry, or its working directory is in it. A child has them in
+ * its environment, as HOME, the config root or the first entry of PATH, and can outlive the owner:
+ * when `scripts/ci-test-ts.ts` is killed, the `bun test` it started runs on. A person's shell shows
+ * in its working directory, and their pager or editor in its arguments. A process whose files under
+ * /proc this account may not read, another account's, is passed over: `mkdtemp` opens the directory
+ * to this account alone, so only root's could use it.
+ */
+function namesInUse(names: readonly string[]): Set<string> {
+	const used = new Set<string>();
+	for (const pid of fs.readdirSync("/proc")) {
+		if (!/^\d+$/.test(pid)) continue;
+		let uses: string[];
+		try {
+			uses = [
+				fs.readlinkSync(`/proc/${pid}/cwd`),
+				fs.readFileSync(`/proc/${pid}/environ`, "utf8"),
+				fs.readFileSync(`/proc/${pid}/cmdline`, "utf8"),
+			];
+		} catch {
+			continue;
+		}
+		for (const name of names) if (uses.some(use => use.includes(name))) used.add(name);
+	}
+	return used;
+}
+
+/**
+ * Removes the directories {@link makeOwnedTempDir} made for processes that ended before they could
+ * remove them (SIGKILL, a crash, SIGTERM, Ctrl-C). One goes only when all of this holds: its name is
+ * exactly such a name, of this kernel and pid namespace; its pid names no process now (one that a
+ * new process has taken since keeps it until that one ends); no live process uses it
+ * ({@link namesInUse}); and it is a directory, not a link, of this account. What cannot be read or
+ * removed stays, and never stops the run that is starting.
+ *
+ * The preload listens to no signal, which would remove the directories at once: a listener runs only
+ * when the test yields, so a test in an endless loop would no longer end on SIGTERM or Ctrl-C.
+ */
+function sweepDeadOwnersTempDirs(): void {
+	if (OWNER_KERNEL === undefined) return;
+	try {
+		const tmp = os.tmpdir();
+		const dead = fs.readdirSync(tmp).filter(name => {
+			const owner = OWNED_TEMP_DIR.exec(name);
+			return owner !== null && owner[2] === OWNER_KERNEL && !isProcessAlive(Number(owner[1]));
+		});
+		if (dead.length === 0) return;
+		const used = namesInUse(dead);
+		for (const name of dead) {
+			if (used.has(name)) continue;
+			const dir = path.join(tmp, name);
+			try {
+				const stat = fs.lstatSync(dir);
+				if (stat.isDirectory() && stat.uid === process.getuid?.()) fs.rmSync(dir, { recursive: true, force: true });
+			} catch {
+				// Another run removed it first, or something in it cannot be removed.
+			}
+		}
+	} catch {
+		// The temp dir or /proc cannot be listed, so nothing shows what is unused.
+	}
+}
+
+/** The directories made in this module whose scope has not ended yet. */
+const pendingDirs = new Set<string>();
+
+function removePendingDirs(): void {
+	for (const dir of pendingDirs) removeTempDir(dir);
+}
+
+/**
+ * Removes `dir`. One that cannot be removed (a test left a directory in it that nobody may write)
+ * stays, named on stderr: a run's result is its tests' alone.
+ */
+function removeTempDir(dir: string): void {
+	try {
+		fs.rmSync(dir, { recursive: true, force: true });
+	} catch (error) {
+		process.stderr.write(`scripts/test-env.ts: could not remove ${dir}: ${error}\n`);
+	}
+}
+
+/**
  * Removes `dir` when the scope that calls this ends. In the test runner that is the scope of the
  * `afterAll` it registers (Bun 1.4.4, measured): from inside a test, that test, so the directory
  * is gone at the next test; from a `describe` body, that block; from a preload or a test file's
- * top level, the whole run, whatever the file is named or `NODE_ENV` says; from a `beforeAll`
- * hook, the hook itself, so the directory is gone before the first test. The runner emits no
- * `exit` event. Outside it, as in a `bun --preload … -e` child, `afterAll` refuses with "outside
- * of the test runner" and the process's `exit` event removes the directory instead; any other
- * error is thrown.
+ * top level, the whole run (with `--parallel`, the test file), whatever the file is named or
+ * `NODE_ENV` says; from a `beforeAll` hook, the hook itself, so the directory is gone before the
+ * first test. The hook has no time limit (0): a removal slower than Bun's 5 s would fail the run.
+ *
+ * The process's `exit` event removes what is left when the process ends first: `process.exit` in a
+ * test emits it, and so does the end of a process outside the runner, as a `bun --preload … -e`
+ * child, where `afterAll` refuses with "outside of the test runner" (any other error is thrown). A
+ * run that ends normally emits none.
  */
 function removeWhenScopeEnds(dir: string): void {
-	const remove = () => fs.rmSync(dir, { recursive: true, force: true });
+	pendingDirs.add(dir);
+	if (!process.listeners("exit").includes(removePendingDirs)) process.on("exit", removePendingDirs);
 	try {
-		afterAll(remove);
+		afterAll(() => {
+			pendingDirs.delete(dir);
+			if (pendingDirs.size === 0) process.off("exit", removePendingDirs);
+			removeTempDir(dir);
+		}, 0);
 	} catch (error) {
 		if (!(error instanceof Error && error.message.includes("outside of the test runner"))) throw error;
-		process.on("exit", remove);
 	}
 }
