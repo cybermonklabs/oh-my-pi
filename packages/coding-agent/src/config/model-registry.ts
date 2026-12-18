@@ -51,6 +51,7 @@ import {
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { listedOnlySeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { applyCatalogMetricsSteps, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import {
 	getModelCacheWriteStats,
@@ -61,8 +62,10 @@ import {
 import {
 	createModelManager,
 	fingerprintStaticModelsSteps,
+	incompatibleSeedIds,
 	type ModelManagerOptions,
 	type ModelRefreshStrategy,
+	withoutListedModelCacheTag,
 } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
@@ -189,6 +192,7 @@ import {
 	validateProviderConfiguration,
 } from "./models-config";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
+import { withTrimmedBaseUrl } from "./models-config-schema-bundle";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -653,6 +657,9 @@ export class ModelRegistry {
 	// Runtime model managers registered by extensions via fetchDynamicModels.
 	// Keyed by provider name; use the same SQLite cache path as builtins.
 	#runtimeModelManagers: Map<string, { options: ModelManagerOptions<Api>; sourceId: string }> = new Map();
+	// The options of every extension manager: its rows, fetched or restored from its cache, take
+	// their root from `#runtimeRowBaseUrl`.
+	readonly #runtimeManagerOptions = new WeakSet<ModelManagerOptions<Api>>();
 	#ignoreLocalModelConfig: boolean;
 	#fetch: FetchImpl;
 	#settings: Settings | undefined;
@@ -1859,8 +1866,14 @@ export class ModelRegistry {
 		const out: Model<Api>[] = [];
 		for (const provider of getBundledProviders()) {
 			if (providerFilter && !providerFilter.has(provider)) continue;
-			const models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
+			let models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
 			const providerOverride = overrides.get(provider);
+			const listedOnly = listedOnlySeedIds(
+				provider,
+				this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? providerOverride?.baseUrl,
+				this.#endpointApis(provider, providerOverride),
+			);
+			if (listedOnly) models = models.filter(model => !listedOnly.has(model.id));
 			if (!providerOverride) {
 				out.push(...models);
 				continue;
@@ -1955,6 +1968,16 @@ export class ModelRegistry {
 			this.#providerOverrides.get(providerId)?.baseUrl ??
 			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined)
 		);
+	}
+
+	/**
+	 * The APIs whose requests `provider`'s configured URL moves, as `resolveProviderBaseUrl`
+	 * applies it; undefined when it moves every API. A runtime registration's URL and the
+	 * `pi-native` transport move every API; a models.yml `api` scope moves only its own.
+	 */
+	#endpointApis(provider: string, override: ProviderOverride | undefined): readonly Api[] | undefined {
+		if (this.#runtimeProviderOverrides.get(provider)?.baseUrl !== undefined) return undefined;
+		return override?.transport === "pi-native" ? undefined : override?.baseUrlApis;
 	}
 
 	/**
@@ -2074,23 +2097,31 @@ export class ModelRegistry {
 	/**
 	 * Keeps the rows of `kind` that are offered, dropping rows of any kind that
 	 * an endpoint roster does not hold: the endpoint's list is the authority for
-	 * every kind it serves. Undefined when it would keep every row. Build it after
-	 * the composition it filters, which loads the cached rosters it reads.
+	 * every kind it serves. A row of an API that an override scoped to other APIs
+	 * (`baseUrlApis`) leaves at its own root is not sent there, so that list does
+	 * not decide it. Undefined when it would keep every row. Build it after the
+	 * composition it filters, which loads the cached rosters it reads.
 	 */
 	#createAvailabilityFilter(kind: ModelKind | "all"): ((model: Model<Api>) => boolean) | undefined {
-		let found: Map<string, ReadonlySet<string>> | undefined;
+		let found: Map<string, { roster: ReadonlySet<string>; apis: readonly Api[] | undefined }> | undefined;
 		for (const overrides of [this.#providerOverrides, this.#runtimeProviderOverrides]) {
 			for (const providerId of overrides.keys()) {
 				const roster = this.#endpointRoster(providerId);
-				if (roster) (found ??= new Map()).set(providerId, roster);
+				if (!roster) continue;
+				const apis = this.#endpointApis(providerId, this.#providerOverrides.get(providerId));
+				(found ??= new Map()).set(providerId, { roster, apis });
 			}
 		}
 		if (!found) return kind === "all" ? undefined : model => modelKind(model) === kind;
-		const rosters = found;
+		const endpoints = found;
 		return model => {
 			if (kind !== "all" && modelKind(model) !== kind) return false;
-			const roster = rosters.get(model.provider);
-			return roster === undefined || roster.has(model.id);
+			const endpoint = endpoints.get(model.provider);
+			return (
+				endpoint === undefined ||
+				endpoint.roster.has(model.id) ||
+				(endpoint.apis !== undefined && !endpoint.apis.includes(model.api))
+			);
 		};
 	}
 
@@ -2206,6 +2237,12 @@ export class ModelRegistry {
 			omittedHeaderIds.size > 0 || sharedCatalogProvider
 				? (getBundledModels(providerId as Parameters<typeof getBundledModels>[0]) as Model<Api>[])
 				: undefined;
+		const listedOnly = listedOnlySeedIds(
+			providerId,
+			this.#descriptorBaseUrl(providerId),
+			this.#endpointApis(providerId, this.#providerOverrides.get(providerId)),
+		);
+		const incompatibleSeeds = incompatibleSeedIds(providerId, listedOnly, cache.staticFingerprint);
 		// Every shared-catalog manager layers the catalog additively
 		// (`#collectBuiltInModelManagerOptions`), authoritative or not.
 		const bundledFingerprint = bundledModels
@@ -2217,17 +2254,21 @@ export class ModelRegistry {
 		// A matching cache may contain provider-endpoint overrides. Strip
 		// same-id rows only across a bundled-catalog upgrade, where the
 		// additive shared catalog must not replace the new bundled metadata.
-		const additiveCacheStaticMismatch =
-			additiveSharedCatalogProvider &&
+		// The listing tag records where seeds were sent, not the bundled catalog.
+		const cacheStaticFingerprint = withoutListedModelCacheTag(cache.staticFingerprint);
+		const cacheMatchesBundledFingerprint =
 			bundledFingerprint !== undefined &&
-			cache.staticFingerprint !== bundledFingerprint &&
-			!cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`);
+			(cacheStaticFingerprint === bundledFingerprint ||
+				cacheStaticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
+		const additiveCacheStaticMismatch =
+			additiveSharedCatalogProvider && bundledFingerprint !== undefined && !cacheMatchesBundledFingerprint;
 		const bundledById = bundledModels
 			? new Map(bundledModels.map(bundledModel => [bundledModel.id, bundledModel]))
 			: undefined;
 		const models: Model<Api>[] = [];
 		for (const cachedModel of cache.models) {
 			yield;
+			if (incompatibleSeeds?.has(cachedModel.id)) continue;
 			// Shared catalog rows can be projected under another provider id.
 			// That changes policy inputs, so only this projection is rebuilt;
 			// same-provider materialized cache rows stay on the zero-build path.
@@ -2270,10 +2311,6 @@ export class ModelRegistry {
 		let discoveryState: ProviderDiscoveryState | undefined;
 		if (sharedCatalogProvider) {
 			yield;
-			const cacheMatchesBundledFingerprint =
-				bundledFingerprint !== undefined &&
-				(cache.staticFingerprint === bundledFingerprint ||
-					cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
 			let cachedSnapshotMatchesBundled = false;
 			if (bundledModels !== undefined) {
 				const cachedSnapshotFingerprint = yield* fingerprintStaticModelsSteps(cache.models);
@@ -3597,6 +3634,10 @@ export class ModelRegistry {
 				const discoveryConfig = {
 					apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 					baseUrl: providerBaseUrl,
+					baseUrlApis: this.#endpointApis(
+						descriptor.providerId,
+						this.#providerOverrides.get(descriptor.providerId),
+					),
 					fetch: this.#fetch,
 					region: identity?.region,
 					inferenceRegion: identity?.inferenceRegion,
@@ -3609,15 +3650,16 @@ export class ModelRegistry {
 				let managerOptions = descriptor.createModelManagerOptions(preparedConfig);
 				const fetchVendorModels = managerOptions.fetchDynamicModels;
 				// A built-in generated provider redirected away from its own catalog
-				// endpoint (a vendor pointed at a proxy) filters its discovered roster
-				// to the families it owns and caches under an endpoint-scoped id, so a
-				// proxy's aggregate list cannot pollute the vendor namespace. Only a
-				// manager that sets no cacheProviderId of its own is rescoped here:
-				// a provider that pins its own namespace (an aggregator, a local
-				// server) keeps its full roster and its own cache id.
+				// endpoint (a vendor pointed at a proxy) caches under the endpoint-scoped
+				// id the startup read names (`#resolveStartupModelCacheProviderId`),
+				// whether its rows come from a dynamic fetch or only from the shared
+				// catalog, and filters its discovered roster to the families it owns, so
+				// a proxy's aggregate list cannot pollute the vendor namespace. Only a
+				// manager that sets no cacheProviderId of its own is rescoped here: a
+				// provider that pins its own namespace (an aggregator, a local server)
+				// keeps its full roster and its own cache id.
 				const isRedirectedBuiltIn =
 					providerBaseUrl !== undefined &&
-					fetchVendorModels !== undefined &&
 					managerOptions.cacheProviderId === undefined &&
 					isGeneratedProvider(descriptor.providerId) &&
 					!isProviderCatalogEndpointUrl(descriptor.providerId, providerBaseUrl);
@@ -3625,41 +3667,26 @@ export class ModelRegistry {
 					managerOptions = {
 						...managerOptions,
 						cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { baseUrl: providerBaseUrl }),
-						fetchDynamicModels: async () => {
-							const models = await fetchVendorModels();
-							if (!models) return null;
-							// A proxy may list a model under the provider's own prefix
-							// (`anthropic/claude-opus-5-5`) as well as bare, so a redirected
-							// entry must not offer a doubled `anthropic/anthropic/...`
-							// selector. Drop a prefixed row when the endpoint also lists the bare id.
-							// Otherwise, an authoritative endpoint roster must keep the row even if
-							// the bundled catalog has that id: normalize its selector and retain its
-							// listed wire id. For other providers keep the published bundled-row rule.
-							const ownPrefix = `${descriptor.providerId}/`;
-							const bundledIds = new Set(getBundledModels(descriptor.providerId).map(bundled => bundled.id));
-							const bareIds = new Set(
-								models.filter(model => !model.id.startsWith(ownPrefix)).map(model => model.id),
-							);
-							const seen = new Set<string>();
-							return models.flatMap(model => {
-								const prefixed = model.id.startsWith(ownPrefix);
-								const id = prefixed ? model.id.slice(ownPrefix.length) : model.id;
-								// A provider that takes its roster from its endpoint (`redirected`) offers
-								// every id the endpoint lists, also one in no known family (an embedding
-								// model, a new id), but never one of another vendor's family.
-								const offered =
-									providerOwnsModelId(descriptor.providerId, id) ||
-									(redirected &&
-										classifyModel(descriptor.providerId, id, { lenient: true }).class === "unknown");
-								if (!offered) return [];
-								if (prefixed && (bareIds.has(id) || (!redirected && bundledIds.has(id)))) return [];
-								if (seen.has(id)) return [];
-								seen.add(id);
-								return prefixed && redirected
-									? [{ ...model, id, requestModelId: model.id }]
-									: [id === model.id ? model : { ...model, id }];
-							});
-						},
+						...(fetchVendorModels && {
+							fetchDynamicModels: async () => {
+								const models = await fetchVendorModels();
+								// Discovery already maps a listing under the provider's own prefix to its
+								// bare id (`ListingRoster`). A provider that takes its roster from its
+								// endpoint (`redirected`) offers every id the endpoint lists, also one in no
+								// known family (an embedding model, a new id), but never one of another
+								// vendor's family.
+								return (
+									models &&
+									models.filter(
+										model =>
+											providerOwnsModelId(descriptor.providerId, model.id) ||
+											(redirected &&
+												classifyModel(descriptor.providerId, model.id, { lenient: true }).class ===
+													"unknown"),
+									)
+								);
+							},
+						}),
 					};
 				}
 				const modelsDev = managerOptions.modelsDev
@@ -3752,7 +3779,14 @@ export class ModelRegistry {
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
 				manager.refresh(strategy),
 			);
-			const models = await mapInSlices(result.models, model =>
+			// An extension's rows, fetched or restored from its cache, meet one root rule.
+			const rows = this.#runtimeManagerOptions.has(options)
+				? result.models.map(model => {
+						const baseUrl = this.#runtimeRowBaseUrl(options.providerId, model, model.api);
+						return baseUrl === model.baseUrl ? model : { ...model, baseUrl };
+					})
+				: result.models;
+			const models = await mapInSlices(rows, model =>
 				model.provider === options.providerId ? model : { ...model, provider: options.providerId },
 			);
 			// Checked after the mapping, which may yield to the event loop.
@@ -3766,7 +3800,7 @@ export class ModelRegistry {
 						? "unavailable"
 						: result.source === "bundled"
 							? "idle"
-							: result.models.length > 0
+							: models.length > 0
 								? "ok"
 								: "empty";
 			// A throwing fetcher still resolves (cache or bundled), but the failure must reach the state and the log.
@@ -3864,6 +3898,24 @@ export class ModelRegistry {
 			remoteCompaction: mergeRemoteCompactionConfig(baseOverride?.remoteCompaction, override.remoteCompaction),
 			transport: override.transport ?? baseOverride?.transport,
 		};
+	}
+
+	/**
+	 * The root an extension's row is offered with, fetched or restored from its cache: its own
+	 * trimmed `baseUrl`, else the provider's effective URL for the row's API now, as
+	 * `resolveProviderBaseUrl` applies it: a runtime registration's URL (with what earlier
+	 * registrations of the same provider set, `#mergeProviderOverride`), then models.yml's, which
+	 * moves only the APIs its `api` scopes. A row with neither stays unset: whether its request has
+	 * a root is known only at request time, where the transport resolves one from the environment,
+	 * a credential or its own endpoint, and refuses when it cannot.
+	 */
+	#runtimeRowBaseUrl(provider: string, row: { baseUrl?: string }, api: Api): string {
+		return (
+			withTrimmedBaseUrl(row).baseUrl ??
+			resolveProviderBaseUrl(api, undefined, this.#runtimeProviderOverrides.get(provider)) ??
+			resolveProviderBaseUrl(api, undefined, this.#providerOverrides.get(provider)) ??
+			""
+		);
 	}
 	#applyProviderTransportOverride<
 		T extends {
@@ -4992,7 +5044,9 @@ export class ModelRegistry {
 		return true;
 	}
 
-	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
+	#registerProvider(providerName: string, input: ProviderConfigInput, sourceId: string | undefined): void {
+		// A baseUrl loses surrounding space, and a blank one means unset, as in models.yml.
+		const config = withTrimmedBaseUrl({ ...input, models: input.models?.map(withTrimmedBaseUrl) });
 		const endpoint = this.#endpointRosterIdentity(providerName);
 		const owner = this.#discoveryOwner(providerName);
 		const extensionSupplied = this.#runtimeModelManagers.has(providerName);
@@ -5216,6 +5270,7 @@ export class ModelRegistry {
 
 		if (config.fetchDynamicModels) {
 			const fetcher = config.fetchDynamicModels;
+			// The registration's own address, part of the cache's identity; rows take their root at each read.
 			const providerBaseUrl = config.baseUrl ?? "";
 			const providerApi = config.api;
 			const providerCompat = config.compat;
@@ -5242,9 +5297,16 @@ export class ModelRegistry {
 					// registerProvider() config; track them so F5 / 401 can evict the cache.
 					this.#recordRuntimeModelHeaderCommands(providerName, modelDefs);
 					const results: Model<Api>[] = [];
-					for (const modelDef of modelDefs) {
+					for (const row of modelDefs) {
 						// One overlay per row, through the rule cascade: an endpoint can list thousands.
 						while (sliceExpired()) await nextSlice();
+						// A row with no API of its own or the registration's builds no model.
+						const api = row.api ?? providerApi;
+						if (!api) continue;
+						// Only the row's own root is cached. The provider's effective URL is applied to
+						// every fetched and restored row as it is published (`#discoverWithModelManager`),
+						// so a models.yml URL since scoped away or removed cannot survive in the cache.
+						const modelDef = { ...row, baseUrl: withTrimmedBaseUrl(row).baseUrl ?? "" };
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
@@ -5252,8 +5314,8 @@ export class ModelRegistry {
 						// restorable rows and empty the catalog (#18227).
 						const overlay = buildCustomModelOverlay(
 							providerName,
-							modelDef.baseUrl ?? providerBaseUrl,
-							modelDef.api ?? providerApi,
+							modelDef.baseUrl,
+							api,
 							undefined,
 							undefined,
 							undefined,
@@ -5278,6 +5340,7 @@ export class ModelRegistry {
 					return results.map(toModelSpec);
 				},
 			};
+			this.#runtimeManagerOptions.add(managerOptions);
 			this.#runtimeModelManagers.set(providerName, { options: managerOptions, sourceId: sourceId ?? "" });
 			// Discovery is driven by refreshRuntimeProviders() after the drain — not
 			// here, so registration has no network side effect and callers can await.

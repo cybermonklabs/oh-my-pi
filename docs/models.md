@@ -331,6 +331,22 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 
 ## Validation rules (current)
 
+Every `baseUrl`, on a provider or a custom model, loses its surrounding whitespace first, in
+`models.yml`, in a runtime provider registration and in the rows its `fetchDynamicModels` returns.
+A blank one (empty or only whitespace) then counts as unset. In a runtime registration and in its
+rows a value that is not a string at all, such as `null` from a JavaScript extension, counts as
+unset too; in `models.yml` the schema still requires a string. A custom model with a blank
+`baseUrl` uses its provider's, and a provider-level blank value meets none of the rules below that
+ask for `baseUrl`: they fail with the same message as an omitted one. A row from
+`fetchDynamicModels`, fetched or restored from its cache, with no `baseUrl` of its own takes the
+provider's effective one for the row's API (the registration's API when the row names none): a
+`models.yml` URL scoped by `api` moves only that API's rows. A cache this release writes keeps a
+row's own root alone, so the URL in force at each read applies; a cache written by an earlier
+build keeps the root it stored until that cache is refreshed. A row with neither is offered with
+no root: whether its request has one is known only when it is sent, where the transport resolves a
+root from its own endpoint, an environment variable or a credential. A transport that resolves
+none then refuses the request instead of sending it to a relative URL.
+
 ### Full custom provider (`models` is non-empty)
 
 Required:
@@ -381,7 +397,7 @@ its own [setup](./models.md#claude-on-bedrocks-anthropic-messages-api-anthropic)
 
 ### Model value checks
 
-- `id` is required and non-empty; optional `name`, model `baseUrl`, `contextPromotionTarget`, and `compactionModel` must also be non-empty
+- `id` is required and non-empty; optional `name`, `contextPromotionTarget`, and `compactionModel` must also be non-empty, and a blank model `baseUrl` counts as unset
 - custom `models` entries require positive `contextWindow` and `maxTokens` when provided; the current auxiliary positivity check does not cover `modelOverrides`
 - on both custom models and overrides, `maxContextWindow` must be a positive safe integer no smaller than `contextWindow` when both are set
 
@@ -442,6 +458,10 @@ listed model over the catalog's:
   needs a catalog row or a runner before it is offered.
 - An unlisted catalog model still resolves by its exact selector, so a person can still name it
   and a saved session still resumes on it; the endpoint answers the request.
+- When the provider's `api` scopes the `baseUrl` to one API, only models of that API go to the
+  endpoint, and the roster covers only them. A catalog model of another API, such as the Decisions
+  judge under `api: openai-completions`, keeps its vendor root and stays offered whether the
+  endpoint lists it or not.
 - For a listed model, each field below that the endpoint gives wins over the catalog; a field it
   omits keeps the catalog's value:
 
@@ -503,6 +523,10 @@ and must be restored from trusted local metadata or configuration.
 array's current contents, not stored on the array. When a fresh authoritative cache matches and no
 headers remain unresolved, `resolveProviderModels` can skip the full merge. Additive shared-catalog
 caches still reapply static rows, and returned models pass through variant collapsing.
+At an endpoint redirected away from the provider's own, the fingerprint ends with a listing tag
+that records which seed models the endpoint's listing gated. The static match ignores that tag. A
+seed whose recorded endpoint differs from its current one loses its cached row, and the full merge
+runs.
 The model-manager default cache TTL is two hours (individual providers can override it);
 non-authoritative snapshots use a five-minute retry interval.
 
@@ -514,6 +538,10 @@ Remote rows can supply current limits, pricing, modalities, and capability flags
 
 Fresh cached snapshots avoid a network request. If refresh fails, OMP keeps the last usable cached snapshot and marks it stale; without a cache, it falls back to the bundled catalog. Provider discovery state records `source` (`bundled`, `models.dev`, `provider`, or `cache`) and `fetchedAt` so callers can distinguish current remote data from an offline fallback.
 
+For every built-in provider, an empty or whitespace-only `baseUrl` means no URL override. Its
+models keep their bundled request URLs, and discovery, where the provider has it, uses the same
+endpoint, cache and seed models as when the field is omitted.
+
 When a built-in provider uses a `baseUrl` outside its own catalog endpoints, discovery calls that
 configured endpoint and stores the result under an endpoint-scoped cache key. Its dynamic rows are
 limited to model families the built-in provider owns: an Anthropic entry cannot add a Gemini or GPT
@@ -521,6 +549,27 @@ row, for example. When that list is the provider's roster ([A built-in provider 
 endpoint](#a-built-in-provider-at-another-endpoint)), a listed id in no known family (an embedding
 model, a new id) is kept as well. Configure a custom provider with `discovery.type: proxy` or
 `openai-models-list` when an aggregate proxy roster is intentional.
+
+Each discovered model is sent only under ids its endpoint lists. A model listed under the provider's
+own prefix (`openai/gpt-6.3-astra`) appears under its bare id and is sent under the listed id. An
+effort variant or an alias's target goes out as the endpoint lists it; an effort whose variant the
+endpoint does not list is not offered, and an alias whose target it does not list is not offered.
+When that list is the provider's roster ([A built-in provider at another
+endpoint](#a-built-in-provider-at-another-endpoint)), an alias it lists without its target is the
+endpoint's own model: it is offered and sent under the id it was listed by (`gpt-5.6-sol-pro`),
+never under the unlisted target.
+A proxy can serve an authored seed such as the Decisions judge by listing its request target
+(`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
+If the URL override applies only to a particular API, only seeds using that API need a proxy
+listing. A judge that still calls the vendor keeps its vendor URL and target, regardless of
+the proxy's listing. A provider-wide `pi-native` override still redirects all APIs. When the
+scope changes, a seed still sent to the same endpoint keeps its cached listing. A seed moved to
+the proxy waits for a proxy listing, and a seed moved to the vendor uses its bundled row.
+
+If discovery removes all routed efforts, the base model offers no reasoning by default. A
+`modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this
+when the listed base model itself accepts reasoning requests. A configured
+`compat.trustExplicitThinkingOnly` still applies: enabling `reasoning` alone does not add effort levels.
 
 ## Provider and model identity
 

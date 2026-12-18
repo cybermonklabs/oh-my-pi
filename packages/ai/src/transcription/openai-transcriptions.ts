@@ -5,6 +5,7 @@ import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url"
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
 
 export interface TranscriptionOptions {
@@ -90,7 +91,7 @@ export async function transcribeOpenAI(
 	const form = new FormData();
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
-	form.append("model", model.id);
+	form.append("model", model.requestModelId ?? model.id);
 	form.append("response_format", request.responseFormat);
 	if (request.language !== undefined) form.append("language", request.language);
 	if (request.prompt !== undefined) form.append("prompt", request.prompt);
@@ -100,10 +101,11 @@ export async function transcribeOpenAI(
 	}
 
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
+	const url = `${requestBaseUrl(model)}/audio/transcriptions`;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
 				body: form,

@@ -1554,33 +1554,80 @@ describe("model cache materialized round trip", () => {
 	it("keeps a DeepInfra image runner when the chat roster repeats its id", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-deepinfra-runner-collision-"));
 		try {
-			const resolved = await resolveProviderModels(
-				{
-					...deepinfraModelManagerOptions({
-						fetch: async () =>
-							Response.json({
-								data: [
-									{
-										id: "black-forest-labs/FLUX-2-pro",
-										metadata: {
-											tags: ["chat"],
-											context_length: 32_000,
-											pricing: { input_tokens: 1, output_tokens: 2 },
-										},
+			const options = {
+				...deepinfraModelManagerOptions({
+					fetch: async () =>
+						Response.json({
+							data: [
+								{
+									id: "deepinfra/black-forest-labs/FLUX-2-pro",
+									metadata: {
+										tags: ["chat"],
+										context_length: 32_000,
+										pricing: { input_tokens: 1, output_tokens: 2 },
 									},
-								],
-							}),
-					}),
-					cacheDbPath: path.join(tempDir, "models.db"),
-				},
-				"online",
-			);
+								},
+							],
+						}),
+				}),
+				cacheDbPath: path.join(tempDir, "models.db"),
+			};
+			const resolved = await resolveProviderModels(options, "online");
 
 			expect(resolved.models.find(model => model.id === "black-forest-labs/FLUX-2-pro")).toMatchObject({
 				api: "openai-images",
 				kind: "image",
 				supportsTools: false,
+				requestModelId: "deepinfra/black-forest-labs/FLUX-2-pro",
 			});
+
+			// The bundle changes while the endpoint is offline. Its new runner metadata
+			// wins, but the last successful listing still determines the wire id.
+			const runner = getBundledModel("deepinfra", "black-forest-labs/FLUX-2-pro")!;
+			const offline = await resolveProviderModels(
+				{
+					...options,
+					staticModels: [{ ...toModelSpec(runner), name: "Updated image runner" }],
+				},
+				"offline",
+			);
+			expect(offline.models.find(model => model.id === runner.id)).toMatchObject({
+				name: "Updated image runner",
+				kind: "image",
+				requestModelId: "deepinfra/black-forest-labs/FLUX-2-pro",
+			});
+		} finally {
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a cached bare runner wire id when its bundled row changes target", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-deepinfra-runner-bare-"));
+		try {
+			const id = "black-forest-labs/FLUX-2-pro";
+			const options = {
+				...deepinfraModelManagerOptions({
+					fetch: async () => Response.json({ data: [{ id, metadata: { tags: ["chat"] } }] }),
+				}),
+				cacheDbPath: path.join(tempDir, "models.db"),
+			};
+			const live = await resolveProviderModels(options, "online");
+			const listed = live.models.find(model => model.id === id);
+			expect(listed?.requestModelId ?? listed?.id).toBe(id);
+
+			const runner = getBundledModel("deepinfra", id)!;
+			const offline = await resolveProviderModels(
+				{
+					...options,
+					staticModels: [
+						{ ...toModelSpec(runner), name: "Updated runner", requestModelId: "bundled-unlisted-new-target" },
+					],
+				},
+				"offline",
+			);
+			const row = offline.models.find(model => model.id === id);
+			expect(row).toMatchObject({ name: "Updated runner", kind: "image" });
+			expect(row?.requestModelId ?? row?.id).toBe(id);
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
