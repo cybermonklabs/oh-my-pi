@@ -984,6 +984,14 @@ export class TurnRecovery {
 	 */
 	#selectorFallbackAnnounced: string | undefined;
 	/**
+	 * The session, by id, whose requested model changed while a run was in flight, until a selector fallback's first
+	 * announcement reads it ({@link #announceSelectorFallback}) or the session's next choice between runs. The run in
+	 * flight keeps the route its hook chose ({@link onRequestedModelChanged}), so the replies it gives after the
+	 * change's entry are the earlier route's, not the fallback's the change names; and no earlier session process acted
+	 * on a change this one made. That announcement reads no record from the transcript.
+	 */
+	#changedDuringRun: string | undefined;
+	/**
 	 * Memoized {@link #servingSelectorFallback} answer, keyed by the transcript's leaf and the serving and requested
 	 * models: `servingModel` is polled per streaming event and per render, and the transcript changes only by an
 	 * appended entry, which moves the leaf.
@@ -1166,6 +1174,9 @@ export class TurnRecovery {
 		}
 		if (this.#contextServing?.sessionId === previousSessionId) {
 			this.#contextServing = { ...this.#contextServing, sessionId };
+		}
+		if (this.#changedDuringRun === previousSessionId) {
+			this.#changedDuringRun = sessionId;
 		}
 	}
 
@@ -3328,7 +3339,9 @@ export class TurnRecovery {
 	 * delivered notice follows the change, and the event and the first answer's success only where a reply after it
 	 * produced output (not an error, not an abort). A notice still queued in memory, or a reply that failed, is not in
 	 * the transcript. The branch facts fold that record, so a session read from its newest compaction's cut on reads it
-	 * from the compaction's resume record: the change can lie before the cut, whose entries are not read.
+	 * from the compaction's resume record: the change can lie before the cut, whose entries are not read. A change made
+	 * while a run was in flight is read from no record ({@link #changedDuringRun}): the replies after its entry are that
+	 * run's, and no earlier process acted on a change this one made.
 	 */
 	async #announceSelectorFallback(
 		{ fallbackOf, entryId }: { fallbackOf: ModelFallbackOf; entryId: string },
@@ -3345,7 +3358,11 @@ export class TurnRecovery {
 			return;
 		}
 		this.#selectorFallbackAnnounced = key;
-		const record = this.#host.sessionManager.readReducer(branchFactsReducer).afterLastModelChange;
+		const changedDuringRun = this.#changedDuringRun === sessionId;
+		if (changedDuringRun) this.#changedDuringRun = undefined;
+		const record = changedDuringRun
+			? { served: false, noticed: false }
+			: this.#host.sessionManager.readReducer(branchFactsReducer).afterLastModelChange;
 		this.#routedFallback = { role: fallbackOf.chainKey, served: record.served, selectorOf: sessionId };
 		// With `retry.fallbackNotice` on, the model is told it answers for the selector, as for a runtime move.
 		if (!record.noticed) this.#noteServingChange(fallbackOf.selector, undefined, fallbackOf.notice);
@@ -3363,16 +3380,19 @@ export class TurnRecovery {
 	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
 	 * serves on a fallback of the model before, and a move no turn was served on owes no notice. A run in flight
 	 * (`runInFlight`) keeps the route its hook chose: the fallback it serves on stays its own ({@link #runFallback}),
-	 * so the turns it still serves are that fallback's, until the next run's route.
+	 * so the turns it still serves are that fallback's, until the next run's route. The replies it gives after the
+	 * change's entry are therefore the earlier route's, not a fallback's the change names ({@link #changedDuringRun}).
 	 */
 	onRequestedModelChanged(runInFlight: boolean): void {
+		const sessionId = this.#host.sessionManager.getSessionId();
 		if (!runInFlight) {
 			this.#runFallback = undefined;
-		} else if (
-			this.#routedFallback &&
-			(this.#fallbackRouted || this.#routedFallback.selectorOf === this.#host.sessionManager.getSessionId())
-		) {
-			this.#runFallback = { routed: this.#routedFallback, sessionId: this.#host.sessionManager.getSessionId() };
+			if (this.#changedDuringRun === sessionId) this.#changedDuringRun = undefined;
+		} else {
+			this.#changedDuringRun = sessionId;
+			if (this.#routedFallback && (this.#fallbackRouted || this.#routedFallback.selectorOf === sessionId)) {
+				this.#runFallback = { routed: this.#routedFallback, sessionId };
+			}
 		}
 		this.#fallbackRoutedFor = undefined;
 		this.#routedFallback = undefined;

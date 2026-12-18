@@ -248,4 +248,101 @@ describe("a selector's fallback", () => {
 			});
 		}
 	});
+
+	describe("selected while an earlier request runs", () => {
+		/**
+		 * A session on the start model, one request that model answers, and `/model <selector>` typed while that
+		 * request runs (`during`) or after its reply; then two prompts. Reports how the earlier reply is attributed once
+		 * its run ended and the fallback events by then, the events after each later prompt, the models those prompts
+		 * asked, and the models the branch's replies name.
+		 */
+		const selectedAroundEarlierRequest = (during: boolean) =>
+			withoutAmbientCredentials(async () => {
+				const { settings, options } = sessionBase();
+				const { session } = await createAgentSession({
+					...options,
+					sessionManager: SessionManager.inMemory(),
+					modelPattern: startSelector,
+				});
+				try {
+					const events: string[] = [];
+					session.subscribe(event => {
+						if (event.type === "retry_fallback_applied" || event.type === "retry_fallback_succeeded") {
+							events.push(event.type);
+						}
+					});
+					const started = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					session.agent.streamFn = createMockModel({
+						provider: startModel.provider,
+						id: startModel.id,
+						handler: async () => {
+							started.resolve();
+							await release.promise;
+							return { content: ["the earlier request's answer"] };
+						},
+					}).stream;
+					const earlier = session.prompt("earlier request");
+					if (during) {
+						try {
+							await started.promise;
+							await selectFallback(session, settings);
+						} finally {
+							release.resolve();
+						}
+						await earlier;
+						await session.waitForIdle();
+					} else {
+						release.resolve();
+						await earlier;
+						await session.waitForIdle();
+						await selectFallback(session, settings);
+					}
+					const earlierReply = {
+						servedOn: session.servingModel?.modelIdentity,
+						isFallback: session.servingModel?.isFallback,
+						events: [...events],
+					};
+					const requests = await prompt(session, "next request");
+					const afterNext = [...events];
+					requests.push(...(await prompt(session, "later request")));
+					return {
+						earlierReply,
+						requests,
+						afterNext,
+						afterLater: [...events],
+						replies: session.sessionManager
+							.getBranch()
+							.flatMap(entry =>
+								entry.type === "message" && entry.message.role === "assistant"
+									? [`${entry.message.provider}/${entry.message.model}`]
+									: [],
+							),
+					};
+				} finally {
+					await session.dispose();
+				}
+			});
+
+		/** What both selections give: the earlier reply stays the start model's, and the fallback is announced once. */
+		const announcedOnce = () => ({
+			earlierReply: { servedOn: startSelector, isFallback: false, events: [] },
+			requests: [chainEntry, chainEntry],
+			afterNext: ["retry_fallback_applied", "retry_fallback_succeeded"],
+			afterLater: ["retry_fallback_applied", "retry_fallback_succeeded"],
+			replies: [startSelector, chainEntry, chainEntry],
+		});
+
+		// If this regresses, the fallback's first request sends neither `retry_fallback_applied` nor
+		// `retry_fallback_succeeded`: the earlier request's reply, written after the selection's model change, reads as
+		// the fallback's served answer.
+		test("announces the fallback once on its first request when the selection was made during the earlier one", async () => {
+			expect(await selectedAroundEarlierRequest(true)).toEqual(announcedOnce());
+		});
+
+		test("announces the fallback once on its first request when the selection was made after the earlier one", async () => {
+			// The control: the same requests, the selection made between them.
+			expect(await selectedAroundEarlierRequest(false)).toEqual(announcedOnce());
+		});
+	});
 });
