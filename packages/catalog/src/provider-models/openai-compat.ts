@@ -30,7 +30,13 @@ import {
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
 import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
-import { ListingRoster, listedOnlySeedIds, seedsServedAt, vendorSeedIds } from "../discovery/own-prefix";
+import {
+	ListingRoster,
+	listedOnlySeedIds,
+	listingRowName,
+	seedsServedAt,
+	vendorSeedIds,
+} from "../discovery/own-prefix";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
@@ -6824,10 +6830,11 @@ function copilotTierCost(
  * the upstream model id on the wire via `requestModelId` — the tier is purely
  * a client-side context budget with its own pricing, not a served model id.
  * The base entry stays on the default tier so nobody silently pays
- * long-context rates.
+ * long-context rates. `baseName` is the name the base row is offered under.
  */
 function createCopilotLongContextVariant(
 	base: ModelSpec<Api>,
+	baseName: string,
 	fullContextWindow: number | null,
 	maxTokens: number | null,
 	longContext: CopilotTokenPriceTier | undefined,
@@ -6845,7 +6852,7 @@ function createCopilotLongContextVariant(
 		...base,
 		id: `${base.id}${COPILOT_LONG_CONTEXT_ID_SUFFIX}`,
 		requestModelId: base.id,
-		name: `${base.name}${COPILOT_LONG_CONTEXT_NAME_SUFFIX}`,
+		name: `${baseName}${COPILOT_LONG_CONTEXT_NAME_SUFFIX}`,
 		contextWindow: variantWindow,
 		// Long-context tier has its own token prices (Gemini/GPT bill ~2x above
 		// the default boundary). cacheWrite is not reported per tier; inherit.
@@ -7052,8 +7059,11 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 							// Cache writes are not reported per tier; retain the bundled provider rate.
 							base.cost = { ...defaultCost, cacheWrite: base.cost.cacheWrite };
 						}
+						// The 1M sibling is not a roster row: it takes the name the roster gives
+						// the base row when nothing names it.
 						const variant = createCopilotLongContextVariant(
 							base,
+							listingRowName(base.name, context.listedId),
 							contextWindow,
 							maxTokens,
 							tokenPrices.longContext,

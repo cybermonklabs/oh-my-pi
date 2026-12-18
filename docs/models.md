@@ -552,11 +552,17 @@ model, a new id) is kept as well. Configure a custom provider with `discovery.ty
 
 Each discovered model is sent only under ids its endpoint lists. A model listed under the provider's
 own prefix (`openai/gpt-6.3-astra`) appears under its bare id and is sent under the listed id. A
-model in the provider's catalog keeps its catalog name. Any other takes the name the listing gives.
-When the listing gives none, a built-in provider at another endpoint ([A built-in provider at
-another endpoint](#a-built-in-provider-at-another-endpoint)) names it by the listed id (Anthropic
-first takes models.dev's name); another provider, such as GitHub Copilot, takes models.dev's name;
-with neither, it is the listed id. An
+name the listing gives replaces the catalog's name where the provider's discovery reads names
+(OpenAI, CoralBricks, DeepInfra, Ollama Cloud, Vercel AI Gateway and xAI OAuth keep the catalog's),
+except a name that is only the model's bare id, which yields to the catalog's or models.dev's name.
+So a catalog model keeps its catalog name when its listing gives no name or only its bare id.
+CoreWeave and GitHub Copilot apply this to catalog models too: CoreWeave offers the catalog models
+its endpoint lists from that listing, and GitHub Copilot merges a model's prefixed listing into its
+catalog row. A model outside the catalog that its listing leaves unnamed takes its listed id at a
+built-in provider at another endpoint ([A built-in provider at another
+endpoint](#a-built-in-provider-at-another-endpoint)), where Anthropic first
+takes models.dev's name; another provider, such as GitHub Copilot, takes models.dev's name, and
+with no models.dev entry it is the listed id. An
 effort variant or an alias's target goes out as the endpoint lists it; an effort whose variant the
 endpoint does not list is not offered, and an alias whose target it does not list is not offered.
 When that list is the provider's roster ([A built-in provider at another
