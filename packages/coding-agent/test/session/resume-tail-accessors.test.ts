@@ -77,6 +77,7 @@ const REDUCED: Record<string, Read> = {
 	getInjectedTtsrRules: manager => manager.getInjectedTtsrRules(),
 	getCredentialPins: manager => [...manager.getCredentialPins()],
 	getLastModelChangeRole: manager => manager.getLastModelChangeRole(),
+	getLastModelChange: manager => manager.getLastModelChange(),
 	getSessionLocalModelChange: manager => manager.getSessionLocalModelChange(),
 	getConversationTip: manager => manager.getConversationTip(),
 	getLeafEntry: manager => manager.getLeafEntry(),

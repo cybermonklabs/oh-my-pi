@@ -526,6 +526,7 @@ import {
 	titleContextWordCount,
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
+	MODEL_FALLBACK_NOTICE_TYPE,
 	isUserInvokedSkillPrompt,
 	logProviderTurnError,
 	normalizeCustomMessagePayload,
@@ -675,13 +676,7 @@ import {
 	sessionMessagePersistenceKey,
 	turnPersistenceReducer,
 } from "./turn-persistence";
-import {
-	MODEL_FALLBACK_NOTICE_TYPE,
-	type RetryFallbackStateSnapshot,
-	type RouteHolds,
-	TurnRecovery,
-	type TurnRecoveryHost,
-} from "./turn-recovery";
+import { type RetryFallbackStateSnapshot, type RouteHolds, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";

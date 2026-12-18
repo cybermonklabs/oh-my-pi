@@ -84,6 +84,7 @@ import {
 	type ResumeRecord,
 	type SessionEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { assistantTurnProducedOutput, MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import {
 	conversationTip,
@@ -427,17 +428,29 @@ const CASES: readonly ReducerCase[] = [
 		reducer: branchFactsReducer as unknown as AnySessionReducer,
 		queries: one,
 		reference: ({ path }) => {
+			let lastModelChange: SessionEntry | undefined;
 			let sessionLocalModelChange: SessionEntry | undefined;
+			const afterLastModelChange = { served: false, noticed: false };
 			for (let index = path.length - 1; index >= 0; index--) {
 				const entry = path[index]!;
-				if (entry.type !== "model_change") continue;
-				sessionLocalModelChange =
-					entry.role === "temporary" || entry.role === PREWALK_MODEL_CHANGE_ROLE ? entry : undefined;
-				break;
+				if (entry.type === "model_change") {
+					lastModelChange = entry;
+					sessionLocalModelChange =
+						entry.role === "temporary" || entry.role === PREWALK_MODEL_CHANGE_ROLE ? entry : undefined;
+					break;
+				}
+				if (entry.type === "message" && entry.message.role === "assistant") {
+					afterLastModelChange.served ||= assistantTurnProducedOutput(entry.message);
+				} else if (entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
+					afterLastModelChange.noticed = true;
+				}
 			}
 			return {
 				credentialPins: credentialPins(path),
 				lastModelChangeRole: lastModelChangeRole(path),
+				lastModelChange,
+				// Both false while the branch holds no model change.
+				afterLastModelChange: lastModelChange ? afterLastModelChange : { served: false, noticed: false },
 				assignedRole: lastModelChangeRole(path, { skipEphemeral: true }),
 				sessionLocalModelChange,
 				evalHistory: path.some(entry => entry.type === "message" && isEvalActivity(entry.message)),

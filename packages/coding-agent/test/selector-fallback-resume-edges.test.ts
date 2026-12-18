@@ -1,0 +1,251 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
+
+/**
+ * A selector's fallback, `/model <selector>` serving the selector's `retry.fallbackChains` entry because the selector
+ * names another provider's copy that the keyed provider lacks, at edges the "typed at a live session" cases of
+ * sdk-model-selection.test.ts leave out. `openai` has a key but lists nothing, so the kilo row named `openai/<id>` is
+ * refused and its chain's anthropic entry serves; the session starts on another anthropic model.
+ */
+describe("a selector's fallback", () => {
+	const flat = getBundledModels("kilo").find(
+		model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+	);
+	if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+	const [startModel, chainModel] = getBundledModels("anthropic").filter(model => model.id.startsWith("claude-"));
+	if (!startModel || !chainModel) throw new Error("Expected two bundled anthropic chat models");
+	const startSelector = `anthropic/${startModel.id}`;
+	const chainEntry = `anthropic/${chainModel.id}`;
+
+	let tempDir: string;
+	const authStoragesToClose: AuthStorage[] = [];
+
+	beforeEach(() => {
+		tempDir = path.join(os.tmpdir(), `pi-selector-fallback-resume-edges-${Snowflake.next()}`);
+		fs.mkdirSync(tempDir, { recursive: true });
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		for (const authStorage of authStoragesToClose) authStorage.close();
+		authStoragesToClose.length = 0;
+		resetSettingsForTest();
+		AgentStorage.close();
+		removeSyncWithRetries(tempDir);
+	});
+
+	/**
+	 * The settings, and the session options without a session manager: a real registry (its endpoint fetches answer
+	 * 404) with `anthropic` and `openai` keyed and `openai` listing nothing, the chain configured for the selector, and
+	 * `retry.fallbackNotice` on.
+	 */
+	const sessionBase = () => {
+		const authStorage = createInMemoryAuthStorage();
+		authStoragesToClose.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "anthropic-key");
+		authStorage.keys.setRuntime("openai", "openai-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+			fetch: async () => new Response("", { status: 404 }),
+		});
+		const listed = modelRegistry.getAvailable.bind(modelRegistry);
+		const all = modelRegistry.getAll.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
+			listed(kind).filter(model => model.provider !== "openai"),
+		);
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(kind =>
+			all(kind).filter(model => model.provider !== "openai"),
+		);
+		const settings = Settings.isolated({
+			"retry.fallbackChains": { [flat.id]: [chainEntry] },
+			"retry.fallbackNotice": true,
+		});
+		return {
+			settings,
+			options: {
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				settings,
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+			},
+		};
+	};
+
+	/** `/model <selector>` at `session`: the chain's entry serves as the selector's fallback. */
+	const selectFallback = (session: AgentSession, settings: Settings) =>
+		executeAcpBuiltinSlashCommand(`/model ${flat.id}`, {
+			session,
+			sessionManager: session.sessionManager,
+			settings,
+			cwd: tempDir,
+			output: () => {},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		});
+
+	/** The session's `retry_fallback_applied` and `retry_fallback_succeeded` events from now on, counted. */
+	const countFallbackEvents = (session: AgentSession) => {
+		const events = { applied: 0, succeeded: 0 };
+		session.subscribe(event => {
+			if (event.type === "retry_fallback_applied") events.applied++;
+			if (event.type === "retry_fallback_succeeded") events.succeeded++;
+		});
+		return events;
+	};
+
+	/**
+	 * One prompt; each request is answered as the model it goes to, or fails with a 400 (`fail`). Returns the models
+	 * asked. Only a failing prompt's rejection is swallowed.
+	 */
+	const prompt = async (session: AgentSession, text: string, outcome: "answer" | "fail" = "answer") => {
+		const requests: string[] = [];
+		session.agent.streamFn = (model, context, streamOptions) => {
+			requests.push(`${model.provider}/${model.id}`);
+			const mock = createMockModel({
+				provider: model.provider,
+				id: model.id,
+				handler: () =>
+					outcome === "fail"
+						? { throw: "400 invalid_request_error: the request was malformed" }
+						: { content: [`answer to ${text}`] },
+			});
+			return mock.stream(model, context, streamOptions);
+		};
+		try {
+			await session.prompt(text);
+			await session.waitForIdle();
+		} catch (error) {
+			if (outcome !== "fail") throw error;
+		}
+		return requests;
+	};
+
+	describe("resumed from its newest compaction's cut", () => {
+		/**
+		 * A file-backed session switched to the selector's fallback, with the prompts `before` (answered, or failed
+		 * with a 400), grown past twice the first window a resume reads back from the end and then compacted, so that a
+		 * resume reads it from the compaction's cut on, with the model change before that cut. Then a resume of it
+		 * (`SessionManager.open`, `createAgentSession`), the entries before the cut read first where `loadHistory`,
+		 * and one prompt: what the resumed session asked, how its reply ended, its fallback events, and whether it read
+		 * the entries before the cut.
+		 */
+		const resumeAfterCompaction = (before: readonly ("answer" | "fail")[], loadHistory: boolean) =>
+			withoutAmbientCredentials(async () => {
+				const { settings, options } = sessionBase();
+				const storage = new FileSessionStorage();
+				const sessionDir = path.join(tempDir, "sessions");
+				const manager = SessionManager.create(tempDir, sessionDir, storage, { suppressBreadcrumb: true });
+				const first = (
+					await createAgentSession({ ...options, sessionManager: manager, modelPattern: startSelector })
+				).session;
+				let file: string | undefined;
+				try {
+					await selectFallback(first, settings);
+					for (const [index, outcome] of before.entries()) await prompt(first, `before ${index}`, outcome);
+					// Eight requests of half the first window each: the session holds four windows.
+					const padding = "padding ".repeat(SESSION_TAIL_FIRST_WINDOW_BYTES / 16);
+					for (let index = 0; index < 8; index++) {
+						manager.appendMessage({ role: "user", content: `${index} ${padding}`, timestamp: Date.now() });
+					}
+					const kept = manager.appendMessage({
+						role: "user",
+						content: "kept at the compaction's cut",
+						timestamp: Date.now(),
+					});
+					manager.appendCompaction("Earlier requests.", undefined, kept, 1000);
+					await manager.flush();
+					file = manager.getSessionFile();
+				} finally {
+					await first.dispose();
+				}
+				if (!file) throw new Error("Expected a session file to resume");
+				const reopened = await SessionManager.open(file, path.join(sessionDir, "resumed"), storage, {
+					throwIfMissing: true,
+					suppressBreadcrumb: true,
+				});
+				const readFromCut = !reopened.isHistoryLoaded();
+				if (loadHistory) await reopened.loadHistory();
+				const resumed = (await createAgentSession({ ...options, sessionManager: reopened })).session;
+				try {
+					const events = countFallbackEvents(resumed);
+					const requests = await prompt(resumed, "after the resume");
+					const last = resumed.messages.at(-1);
+					return {
+						readFromCut,
+						requests,
+						ended: last?.role === "assistant" ? (last.errorMessage ?? last.stopReason) : last?.role,
+						events,
+						historyRead: reopened.isHistoryLoaded(),
+					};
+				} finally {
+					await resumed.dispose();
+				}
+			});
+
+		for (const { record, before, events } of [
+			{
+				record: "a reply before the cut served the fallback",
+				before: ["answer", "answer"],
+				events: { applied: 0, succeeded: 0 },
+			},
+			{
+				record: "the fallback's only reply before the cut failed",
+				before: ["fail"],
+				events: { applied: 1, succeeded: 1 },
+			},
+		] as const) {
+			// If this regresses, the resumed session's first prompt makes no request: the selector's fallback reads
+			// what follows its model change on the whole branch, the change lies before the cut, and the walk meets the
+			// history fence, which ends the turn on "Cannot walk a branch past the newest compaction's cut".
+			test(`answers without reading the entries before the cut where ${record}`, async () => {
+				expect(await resumeAfterCompaction(before, false)).toEqual({
+					readFromCut: true,
+					requests: [chainEntry],
+					ended: "stop",
+					events,
+					historyRead: false,
+				});
+			});
+
+			test(`decides the same with the entries before the cut read first where ${record}`, async () => {
+				// The control: the whole branch in memory, as every resume held it before a resume read from the cut.
+				expect(await resumeAfterCompaction(before, true)).toEqual({
+					readFromCut: true,
+					requests: [chainEntry],
+					ended: "stop",
+					events,
+					historyRead: true,
+				});
+			});
+		}
+	});
+});

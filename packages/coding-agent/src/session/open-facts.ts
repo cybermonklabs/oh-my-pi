@@ -12,7 +12,12 @@ import {
 } from "./checkpoint-entries";
 import { setOwnField } from "./cold-entries";
 import { approvedPlanFileOf, isEvalActivityEntry } from "./cold-message";
-import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
+import {
+	assistantTurnProducedOutput,
+	GOAL_MODE_CONTEXT_MESSAGE_TYPE,
+	MODEL_FALLBACK_NOTICE_TYPE,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+} from "./messages";
 import { type ModelCandidates, readModelCandidatesEntry } from "./retry-fallback-chains";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
@@ -162,6 +167,14 @@ export type RestoredCheckpoint =
 	| { pending: { entryId: string; startedAt: string; messageCount: number } }
 	| { completed: CompletedRewindState | undefined };
 
+/** What the branch records after its newest model change. */
+export interface AfterModelChange {
+	/** A reply after the change produced output (`assistantTurnProducedOutput`: not an error, not an abort). */
+	served: boolean;
+	/** A `model-fallback-notice` follows the change: a notice the session delivered to the model. */
+	noticed: boolean;
+}
+
 /** State of {@link branchFactsReducer}. */
 export interface BranchFactsState {
 	/** By provider, the newest credential pin and the last use of its account. */
@@ -169,6 +182,8 @@ export interface BranchFactsState {
 	/** The newest model change, and the role of the newest that is no temporary switch. */
 	modelChange?: ModelChangeEntry;
 	assignedRole?: string;
+	/** What follows `modelChange` on the branch; both false while the branch holds no model change. */
+	afterModelChange: AfterModelChange;
 	evalHistory: boolean;
 	/** Whether the branch holds a thinking level change, and a service tier change. */
 	thinkingChange: boolean;
@@ -187,6 +202,8 @@ export interface BranchFactsAnswer {
 	lastModelChangeRole: string | undefined;
 	/** `SessionManager.getLastModelChange`. */
 	lastModelChange: ModelChangeEntry | undefined;
+	/** What follows `lastModelChange` on the branch (`TurnRecovery`'s announcement of a selector's fallback). */
+	afterLastModelChange: AfterModelChange;
 	/** `lastModelChangeRole` with `skipEphemeral`. */
 	assignedRole: string | undefined;
 	/** `SessionManager.getSessionLocalModelChange`. */
@@ -208,14 +225,16 @@ export interface BranchFactsAnswer {
 /** The readers at open of facts over the branch, as one fold. */
 export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAnswer> = {
 	id: "core.branch-facts",
-	version: 1,
+	version: 2,
 	scope: "path",
 	retains:
-		"per provider the newest credential pin, the newest model change and assigned role, the newest model candidates, " +
-		"plan approval and checkpoint, the message count, and whether the branch holds eval activity, a thinking level " +
-		"change and a service tier change",
+		"per provider the newest credential pin, the newest model change and assigned role, whether a reply that " +
+		"produced output and a model fallback notice follow that change, the newest model candidates, plan approval " +
+		"and checkpoint, the message count, and whether the branch holds eval activity, a thinking level change and a " +
+		"service tier change",
 	init: () => ({
 		pins: {},
+		afterModelChange: { served: false, noticed: false },
 		evalHistory: false,
 		thinkingChange: false,
 		serviceTierChange: false,
@@ -239,8 +258,22 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 					const pin = state.pins[message.provider]!;
 					pin.lastUsedAt = Math.max(pin.lastUsedAt, message.timestamp);
 				}
+				// Only the replies after the newest model change up to the first that produced output are read.
+				if (
+					message.role === "assistant" &&
+					state.modelChange &&
+					!state.afterModelChange.served &&
+					assistantTurnProducedOutput(message)
+				) {
+					state.afterModelChange.served = true;
+				}
 				break;
 			}
+			case "custom_message":
+				if (state.modelChange && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
+					state.afterModelChange.noticed = true;
+				}
+				break;
 			case "thinking_level_change":
 				state.thinkingChange = true;
 				break;
@@ -249,6 +282,7 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 				break;
 			case "model_change": {
 				state.modelChange = entry;
+				state.afterModelChange = { served: false, noticed: false };
 				const role = entry.role ?? "default";
 				if (role !== EPHEMERAL_MODEL_CHANGE_ROLE && role !== PREWALK_MODEL_CHANGE_ROLE) state.assignedRole = role;
 				break;
@@ -281,6 +315,7 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 		credentialPins: new Map(Object.entries(state.pins).map(([provider, pin]) => [provider, { ...pin }])),
 		lastModelChangeRole: state.modelChange && (state.modelChange.role ?? "default"),
 		lastModelChange: state.modelChange,
+		afterLastModelChange: { ...state.afterModelChange },
 		assignedRole: state.assignedRole,
 		sessionLocalModelChange:
 			state.modelChange?.role === "temporary" || state.modelChange?.role === PREWALK_MODEL_CHANGE_ROLE
@@ -296,6 +331,9 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 	validate: (state): state is BranchFactsState =>
 		isRecord(state) &&
 		isRecord(state.pins) &&
+		isRecord(state.afterModelChange) &&
+		typeof state.afterModelChange.served === "boolean" &&
+		typeof state.afterModelChange.noticed === "boolean" &&
 		typeof state.evalHistory === "boolean" &&
 		typeof state.thinkingChange === "boolean" &&
 		typeof state.serviceTierChange === "boolean" &&

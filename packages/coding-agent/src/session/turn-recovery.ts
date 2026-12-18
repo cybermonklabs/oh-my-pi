@@ -88,10 +88,12 @@ import {
 	isEmptyAssistantStop,
 	isExcludedFromContext,
 	isUserAuthoredMessage,
+	MODEL_FALLBACK_NOTICE_TYPE,
 	operatorTitleText,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	withoutLeftOutTurns,
 } from "./messages";
+import { branchFactsReducer } from "./open-facts";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import {
 	calculateFullJitterRetryDelayMs,
@@ -140,8 +142,6 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 
-/** Custom message type of the hidden notice naming the model that now serves the session. */
-export const MODEL_FALLBACK_NOTICE_TYPE = "model-fallback-notice";
 const MODEL_FALLBACK_REASON_MAX_CHARS = 400;
 
 const THINKING_LOOP_REDIRECT_TYPE = "thinking-loop-redirect";
@@ -1068,28 +1068,6 @@ export class TurnRecovery {
 			return undefined;
 		}
 		return { fallbackOf: change.fallbackOf, role: change.role, entryId: change.id };
-	}
-
-	/**
-	 * What the current branch records after the model change `entryId`, read from its end back to that entry: a reply
-	 * that produced output (`served`: not an error, not an abort, `assistantTurnProducedOutput`), and a delivered
-	 * `model-fallback-notice` (`noticed`). A resumed session reads them back ({@link #announceSelectorFallback}); a
-	 * notice still queued in memory, or a reply that failed, is not in it.
-	 */
-	#selectorFallbackRecord(entryId: string): { served: boolean; noticed: boolean } {
-		const branch = this.#host.sessionManager.getBranchView?.() ?? [];
-		let served = false;
-		let noticed = false;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.id === entryId) break;
-			if (entry.type === "message" && entry.message.role === "assistant") {
-				served ||= assistantTurnProducedOutput(entry.message);
-			} else if (entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
-				noticed = true;
-			}
-		}
-		return { served, noticed };
 	}
 
 	/**
@@ -3344,10 +3322,13 @@ export class TurnRecovery {
 	 * session showed as the reason, and the fallback's first answer reports `retry_fallback_succeeded`, as a runtime
 	 * fallback's does. Each run on it owns the route as a runtime fallback's run does (`selectorOf`): a change of the
 	 * requested model while the run is in flight keeps that run's attribution ({@link onRequestedModelChanged}). The
-	 * first run of a change in this session process reads what an earlier process already did from the transcript
-	 * ({@link #selectorFallbackRecord}), each item from its own record: the `retry.fallbackNotice` notice is skipped
-	 * only where a delivered notice follows the change, and the event and the first answer's success only where a reply
-	 * after it produced output.
+	 * first run of a change in this session process reads what an earlier process already did from the transcript,
+	 * each item from its own record after the change (`afterLastModelChange` of `branchFactsReducer`; the change is the
+	 * branch's newest, {@link requestedSelectorFallback}): the `retry.fallbackNotice` notice is skipped only where a
+	 * delivered notice follows the change, and the event and the first answer's success only where a reply after it
+	 * produced output (not an error, not an abort). A notice still queued in memory, or a reply that failed, is not in
+	 * the transcript. The branch facts fold that record, so a session read from its newest compaction's cut on reads it
+	 * from the compaction's resume record: the change can lie before the cut, whose entries are not read.
 	 */
 	async #announceSelectorFallback(
 		{ fallbackOf, entryId }: { fallbackOf: ModelFallbackOf; entryId: string },
@@ -3364,7 +3345,7 @@ export class TurnRecovery {
 			return;
 		}
 		this.#selectorFallbackAnnounced = key;
-		const record = this.#selectorFallbackRecord(entryId);
+		const record = this.#host.sessionManager.readReducer(branchFactsReducer).afterLastModelChange;
 		this.#routedFallback = { role: fallbackOf.chainKey, served: record.served, selectorOf: sessionId };
 		// With `retry.fallbackNotice` on, the model is told it answers for the selector, as for a runtime move.
 		if (!record.noticed) this.#noteServingChange(fallbackOf.selector, undefined, fallbackOf.notice);
