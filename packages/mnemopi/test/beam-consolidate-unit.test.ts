@@ -350,6 +350,33 @@ describe("beam consolidation free functions", () => {
 		expect(facts.count).toBeGreaterThanOrEqual(4);
 	});
 
+	it("memoriaRetrieve leaves out fact projections whose source is retired", () => {
+		const beam = trackedState();
+		const past = new Date(Date.now() - 60_000).toISOString();
+		insertWorking(beam.db, "wm-live", "s1", "deploy host notes");
+		insertWorking(beam.db, "wm-expired", "s1", "deploy host notes");
+		insertWorking(beam.db, "wm-superseded", "s1", "deploy host notes");
+		beam.db.run("UPDATE working_memory SET valid_until = ? WHERE id = ?", [past, "wm-expired"]);
+		beam.db.run("UPDATE working_memory SET superseded_by = ? WHERE id = ?", ["wm-live", "wm-superseded"]);
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			["ep-retired", "deploy host summary", "sleep_consolidation", oldIso(), "s1", 0.6, "wm-live"],
+		);
+		const insertProjection = beam.db.prepare(
+			"INSERT INTO memoria_facts (session_id, fact_type, key, value, importance, source_memory_id) VALUES ('s1', 'entity', 'deploy host', ?, 0.7, ?)",
+		);
+		insertProjection.run("deploy host is live-1", "wm-live");
+		insertProjection.run("deploy host is expired-2", "wm-expired");
+		insertProjection.run("deploy host is superseded-3", "wm-superseded");
+		insertProjection.run("deploy host is episodic-4", "ep-retired");
+		insertProjection.run("deploy host is sourceless-5", null);
+
+		const values = memoriaRetrieve(beam, "what is the deploy host", "IE", 10).results.map(row =>
+			String((row as Record<string, unknown>).value),
+		);
+		expect(values.toSorted()).toEqual(["deploy host is live-1", "deploy host is sourceless-5"]);
+	});
+
 	it("skips pattern fact extraction for oversized raw transcripts", () => {
 		const beam = trackedState();
 		const line = "progress boot done 615014ms downloading gapps its@66% priv-app files done 221MB version 1.2.3\n";

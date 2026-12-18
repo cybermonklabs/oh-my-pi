@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { factRecall, formatContext, recall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
@@ -739,5 +739,31 @@ describe("fact recall respects source lifecycle", () => {
 		expect(factRecall(beam, "release process uses", 10).map(row => row.fact_id)).toContain("fact-from-summary");
 		expect(invalidate(beam, "ep-summary", "wm-rewritten")).toBe(true);
 		expect(factRecall(beam, "release process uses", 10).map(row => row.fact_id)).not.toContain("fact-from-summary");
+	});
+
+	it("does not serve a cached fact once its source has expired", async () => {
+		const beam = makeBeam();
+		beam.config.enhancedRecall = true;
+		const now = Date.now();
+		insertWorking(beam, "src-soon", "release process notes", { importance: 0.6 });
+		beam.db.run("UPDATE working_memory SET valid_until = ? WHERE id = ?", [
+			new Date(now + 60_000).toISOString(),
+			"src-soon",
+		]);
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			["fact-soon", beam.sessionId, "release process", "uses", "canary", "2026-05-30T00:00:00.000Z", 0.8, "src-soon"],
+		);
+		const options = { includeFacts: true, queryEmbedding: null };
+
+		expect((await recallEnhanced(beam, "release process uses", 10, options)).map(row => row.id)).toContain("fact-soon");
+		// No write happens between the two reads: only the clock retires the source.
+		setSystemTime(new Date(now + 61_000));
+		try {
+			const later = await recallEnhanced(beam, "release process uses", 10, options);
+			expect(later.map(row => row.id)).not.toContain("fact-soon");
+		} finally {
+			setSystemTime();
+		}
 	});
 });

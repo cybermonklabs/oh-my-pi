@@ -323,32 +323,35 @@ describe("Mnemopi recall across a resume", () => {
 		expect(await recallCutInRunbook(0)).not.toContain(runbook.slice(0, 10));
 	});
 
-	it("reports a recalled fact retired the way recall retires it", async () => {
-		/** Recalls a fact extracted from `source`, retires the source, and returns the resumed turn's note. */
-		const retireFactSource = async (source: (live: MnemopiSessionState) => string) => {
-			const dir = tempDir();
-			const live = startProcess(dir, newSession(dir));
-			const sourceId = source(live);
-			live.memory.beam.db
-				.prepare(
-					"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
-				)
-				.run("fact-deploy-host", live.memory.beam.sessionId, "deploy host", "is", "zeta-5", sourceId);
-			const { block } = await firstTurn(live);
-			expect(block).toContain("zeta-5");
-			expect(live.editScopedMemory("invalidate", sourceId).status).toBe("invalidated");
-			const sessionFile = await writeTranscript(live.session.sessionManager);
-			const turn = await firstTurn(await resume(dir, sessionFile, dir));
-			expect(turn.block).toBe(block);
-			return turn.notice?.content;
-		};
+	it("reports recalled facts whose working or episodic source was retired, and not a live one", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const workingSource = live.rememberScoped("Ops notes for the week.");
+		const episodicSource = live.memory.beam.consolidateToEpisodic("Ops summary for the week.", [
+			live.rememberScoped("Ops notes."),
+		]);
+		const liveSource = live.rememberScoped("Release notes for the week.");
+		const insertFact = live.memory.beam.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+		);
+		insertFact.run("fact-working", live.memory.beam.sessionId, "deploy host", "is", "zeta-5", workingSource);
+		insertFact.run("fact-episodic", live.memory.beam.sessionId, "deploy host", "was", "kappa-2", episodicSource);
+		insertFact.run("fact-live", live.memory.beam.sessionId, "deploy host", "uses", "sigma-8", liveSource);
+		const { block } = await firstTurn(live);
+		for (const value of ["zeta-5", "kappa-2", "sigma-8"]) expect(block).toContain(value);
 
-		// Recall hides a fact once its working-memory source is retired.
-		expect(await retireFactSource(live => live.rememberScoped("Ops notes for the week."))).toContain("zeta-5");
-		// Recall keeps showing a fact whose source is an episodic memory, so no change to report.
-		const episodic = (live: MnemopiSessionState) =>
-			live.memory.beam.consolidateToEpisodic("Ops summary for the week.", [live.rememberScoped("Ops notes.")]);
-		expect(await retireFactSource(episodic)).toBeUndefined();
+		// Recall hides a fact once its source is retired, in either tier.
+		expect(live.editScopedMemory("invalidate", workingSource).status).toBe("invalidated");
+		expect(live.editScopedMemory("invalidate", episodicSource).status).toBe("invalidated");
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		const turn = await firstTurn(await resume(dir, sessionFile, dir));
+		// The delivered block is resent unchanged; the note reports what changed since.
+		expect(turn.block).toBe(block);
+		expect(turn.notice?.content).toContain("No longer in memory");
+		expect(turn.notice?.content).toContain("zeta-5");
+		expect(turn.notice?.content).toContain("kappa-2");
+		expect(turn.notice?.content).not.toContain("sigma-8");
 	});
 
 	it("reports a recalled fact whose value changed in place", async () => {

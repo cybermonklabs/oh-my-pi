@@ -448,10 +448,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			if (!raw) continue;
 			const store: MnemopiMemoryStore =
 				raw.memory_store === "episodic" || raw.memory_store === "fact" ? raw.memory_store : "working";
-			// A fact is retired with its source the way recall decides it: only a retired
-			// working-memory source hides the fact.
-			const factSource = store === "fact" ? factSourceRow(target.memory, raw) : null;
-			const source = store !== "fact" ? raw : factSource?.memory_store === "working" ? factSource : null;
+			// A fact is retired with its source the way recall decides it: a superseded or
+			// expired source in either tier, working or episodic, hides the fact.
+			const source = store === "fact" ? factSourceRow(target.memory, raw) : raw;
 			return {
 				bank: target.bank,
 				store,

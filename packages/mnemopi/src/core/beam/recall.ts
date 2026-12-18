@@ -1094,7 +1094,8 @@ export async function recallEnhanced(
 			}
 			scope = enhancedRecallCacheScope(beam, topK, options, polyphonic);
 			const cached = cache.get(query, queryEmbedding, scope);
-			if (cached !== null) {
+			// A ranking that shows a row expired since it was ranked is recomputed, not served.
+			if (cached !== null && !rankingHasExpired(beam, cached)) {
 				const results = structuredClone(cached) as RecallResult[];
 				if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, token);
 				return results;
@@ -1218,6 +1219,31 @@ function databaseWriteToken(beam: BeamMemoryState): string {
 	const version = beam.db.query("PRAGMA data_version").get() as { data_version: number };
 	const changes = beam.db.query("SELECT total_changes() AS changes").get() as { changes: number };
 	return `${version.data_version}:${changes.changes}`;
+}
+
+/**
+ * Whether a cached ranking shows a row that has expired since it was ranked: a memory
+ * past its `valid_until`, or a fact whose working or episodic source is. Retiring a row
+ * by hand is a write, which already drops the cache; only the clock expires a row
+ * without one. One statement covers the whole ranking.
+ */
+function rankingHasExpired(beam: BeamMemoryState, results: readonly RecallResult[]): boolean {
+	const ids = results.map(result => result.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+	if (ids.length === 0) return false;
+	const now = nowIso();
+	const list = placeholders(ids.length);
+	const expired = (alias: string) => `${alias}.valid_until IS NOT NULL AND ${alias}.valid_until <= ?`;
+	const hit = queryGet(
+		beam,
+		`SELECT 1 FROM working_memory w WHERE w.id IN (${list}) AND ${expired("w")}
+		 UNION ALL SELECT 1 FROM episodic_memory e WHERE e.id IN (${list}) AND ${expired("e")}
+		 UNION ALL SELECT 1 FROM facts f WHERE f.fact_id IN (${list}) AND (
+			EXISTS (SELECT 1 FROM working_memory w WHERE w.id = f.source_msg_id AND ${expired("w")})
+			OR EXISTS (SELECT 1 FROM episodic_memory e WHERE e.id = f.source_msg_id AND ${expired("e")}))
+		 LIMIT 1`,
+		[...ids, now, ...ids, now, ...ids, now, now],
+	);
+	return hit !== null;
 }
 
 /**

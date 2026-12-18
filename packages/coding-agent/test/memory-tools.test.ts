@@ -564,23 +564,52 @@ describe("retain.execute (Mnemopi backend)", () => {
 		expect(text).toContain("user prefers tabs");
 	});
 
-	it("stores deliberate saves as written, without LLM fact extraction", async () => {
+	it("stores deliberate saves as written with their graph entities, and sends only conversation turns to the extraction model", async () => {
 		// Extracted facts are recalled without their source, so a record of what someone said
 		// came back as a bare order ("Instruction: …", "<name>'s rule: …").
-		const settings = Settings.isolated({ "memory.backend": "mnemopi", "autolearn.enabled": true });
-		const state = registerMnemopiState();
-		const session = makeSession(settings);
+		const modelCalls: string[] = [];
+		const llm = async (_prompt: string, options?: { task?: { kind?: string } }) => {
+			modelCalls.push(options?.task?.kind ?? "other");
+			return "NO_FACTS";
+		};
+		const base = makeMnemopiConfig();
+		const state = registerMnemopiState(
+			makeMnemopiConfig({ proactiveLinking: true, providerOptions: { ...base.providerOptions, llm } }),
+		);
+		const session = makeSession(Settings.isolated({ "memory.backend": "mnemopi", "autolearn.enabled": true }));
 		setMnemopiSessionState(session, state);
-		const rememberSpy = vi.spyOn(state, "rememberScoped").mockReturnValue("memory-id");
+		const memory = state.getScopedRetainTarget().memory;
+		// Each record names a subject the graph's entity extractor reads ("X uses Y").
+		const records = [
+			"Dispatch uses the Inbox for asks, Sami Jawhar wrote on 2026-11-27.",
+			"Mnemopi uses SQLite banks for Theorem records.",
+			"Legion uses the GitHub merge queue for pull requests.",
+		];
 
-		await MemoryRetainTool.createIf(session)!.execute("call-record", {
-			items: [{ content: "Sami wrote on 2026-11-27 that he did not want inline asks" }],
-		});
-		await LearnTool.createIf(session)!.execute("learn-record", { memory: "Dispatch asks reach Sami's Inbox" });
-		await mnemopiBackend.save!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, { content: "a saved record" });
+		await MemoryRetainTool.createIf(session)!.execute("call-record", { items: [{ content: records[0]! }] });
+		await LearnTool.createIf(session)!.execute("learn-record", { memory: records[1]! });
+		await mnemopiBackend.save!({ agentDir: "/tmp/agent", cwd: "/tmp", session }, { content: records[2]! });
+		await memory.flushExtractions();
 
-		expect(rememberSpy).toHaveBeenCalledTimes(3);
-		for (const [, options] of rememberSpy.mock.calls) expect(options?.extract).toBe(false);
+		const stored = memory.beam.db.query("SELECT id, content FROM working_memory ORDER BY rowid").all() as {
+			id: string;
+			content: string;
+		}[];
+		expect(stored.map(row => row.content)).toEqual(records);
+		const entities = memory.beam.db.query("SELECT COUNT(*) AS count FROM facts WHERE source_msg_id = ?");
+		for (const row of stored) expect((entities.get(row.id) as { count: number }).count).toBeGreaterThan(0);
+		expect(modelCalls).toEqual([]);
+
+		// Control: a retained conversation turn still goes to the extraction model.
+		await state.retainMessages(
+			[
+				{ role: "user", content: "I deploy with Bun on Fridays." },
+				{ role: "assistant", content: "Noted." },
+			],
+			"turn-control",
+		);
+		await memory.flushExtractions();
+		expect(modelCalls).toEqual(["memory-extraction"]);
 	});
 
 	it("stores multiple memories and returns correct count", async () => {
