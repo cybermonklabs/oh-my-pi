@@ -1238,9 +1238,11 @@ export function collectPromotableAddedItemLines(diffText: string): Set<number> {
 
 /**
  * The options of every git call but the network call (`ls-remote`, see {@link hardenedGitEnv}): no fsmonitor,
- * untracked cache or tag pruning, each pathspec a literal path (so that a package directory named with a glob
- * character names only itself), no replacement objects (`refs/replace` would show one commit's tree for another's),
- * and each repository setting that changes what status or a diff shows set to git's default: a submodule
+ * untracked cache or tag pruning, no commit-graph (an optional cache: git reads a broken one as `error:` lines and
+ * then the commits themselves, and the fixer takes any `error:` line from describe as a failure, so the cache off
+ * leaves only missing objects to print one), each pathspec a literal path (so that a package directory named with a
+ * glob character names only itself), no replacement objects (`refs/replace` would show one commit's tree for
+ * another's), and each repository setting that changes what status or a diff shows set to git's default: a submodule
  * never hidden, every untracked file listed, modes and case read as they are, no line-ending conversion, no rename
  * detection, paths from the top, symlinks as symlinks, and no attributes or ignore rules from a file the
  * configuration names. The diffs do not rest on these settings: each passes {@link DIFF_OPTIONS}. The environment
@@ -1248,6 +1250,8 @@ export function collectPromotableAddedItemLines(diffText: string): Set<number> {
  * these and the repository's own are all a call reads.
  */
 const GIT_OPTIONS = [
+	"-c",
+	"core.commitGraph=false",
 	"-c",
 	"core.fsmonitor=false",
 	"-c",
@@ -1440,6 +1444,13 @@ async function changelogBaselineCommit(repoRoot: string): Promise<string | undef
  */
 async function resolveSince(repoRoot: string, since: string | undefined, head: string): Promise<string> {
 	if (since) return since;
+	// describe stops at a shallow clone's boundary and finds no tag, or an older one, with no error: the baseline
+	// would be another one than a full clone's.
+	if ((await git(["rev-parse", "--is-shallow-repository"], repoRoot)).trim() === "true") {
+		throw new Error(
+			`${repoRoot} is a shallow clone, so git describe cannot find the latest version tag below ${head}: fetch the whole history first (git fetch --unshallow), or pass --since`,
+		);
+	}
 	const versionTag = await latestTag(repoRoot, head);
 	const baseline = await changelogBaselineCommit(repoRoot);
 	if (!baseline) return versionTag;
@@ -2798,11 +2809,16 @@ async function composeVerification(options: Parameters<typeof verifyCompose>[0])
 						`the archive footer links ${target.slice(0, 12)}, not ${expected?.slice(0, 12) ?? "(no commit)"} (the last commit to change the file before the collapse)`,
 					);
 				}
-				// The footer names a full commit id; one this clone lacks is a problem of the footer, named as such.
-				const targetHere = (await gitMaybe(["cat-file", "-t", target], repoRoot))?.trim() === "commit";
-				const targetRaw = targetHere ? await blobAt(repoRoot, target, changelogPath) : undefined;
-				if (targetRaw === undefined) problem(`the archive footer's commit ${target.slice(0, 12)} is not here`);
-				else {
+				// The footer names a full object id; one this clone lacks, or that is no commit, is a problem of the
+				// footer, named as such.
+				const targetType = (await gitMaybe(["cat-file", "-t", target], repoRoot))?.trim();
+				const targetRaw = targetType === "commit" ? await blobAt(repoRoot, target, changelogPath) : undefined;
+				if (targetType === undefined) problem(`the archive footer's commit ${target.slice(0, 12)} is not here`);
+				else if (targetType !== "commit") {
+					problem(`the archive footer links ${target.slice(0, 12)}, a ${targetType}, not a commit`);
+				} else if (targetRaw === undefined) {
+					problem(`the archive footer's commit ${target.slice(0, 12)} holds no ${changelogPath}`);
+				} else {
 					const targetFile = splitArchiveFooter(targetRaw);
 					// The backfill's collapse links the backfill's commit for a file the backfill changed, and the guard
 					// commits that on the merge. A footer that history simplification walked past a merge to a backfill

@@ -3250,6 +3250,30 @@ describe("--verify-compose names a footer whose commit this clone lacks", () => 
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("names a footer that links an object that is no commit as such, not as missing (Claude's case)", async () => {
+		const repoRoot = await changelogRepo(FOO, seventyKilobyteReleases(4));
+		const git = fixtureGit(repoRoot);
+		try {
+			const merge = (await git("rev-parse", "HEAD")).text().trim();
+			expect((await runFixer(repoRoot, { OMP_REPO: FORK_REPO }, [])).exitCode).toBe(0);
+			const collapsed = await Bun.file(path.join(repoRoot, FOO)).text();
+			// The merge's tree: present, 40 hex, and no commit.
+			const tree = (await git("rev-parse", `${merge}^{tree}`)).text().trim();
+			await Bun.write(
+				path.join(repoRoot, FOO),
+				collapsed.replaceAll(merge, tree).replaceAll(merge.slice(0, 12), tree.slice(0, 12)),
+			);
+			await git("commit", "-qam", "the collapse, its footer pointing at a tree");
+
+			const run = await runVerifyAsIs(repoRoot, merge, "--plain");
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain(`${FOO}: the archive footer links ${tree.slice(0, 12)}, a tree, not a commit`);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("--verify-compose checks only a commit that descends from the merge", () => {
@@ -3440,6 +3464,38 @@ describe("--verify-compose fetches no object", () => {
 		}
 	});
 
+	/**
+	 * Writes `shims/git`: each git call in `held` (a real path) waits until `shims/release` exists, polling `ticks`
+	 * times 0.05 s apart; every other call runs at once. A wait that runs out writes `shims/expired` and fails the call
+	 * (exit 97), so no call runs out of the order a test proves.
+	 */
+	async function gateShim(shims: string, held: string, ticks: number): Promise<void> {
+		const release = path.join(shims, "release");
+		await Bun.write(
+			path.join(shims, "git"),
+			`#!/bin/sh\nif [ "$(pwd -P)" = "${held}" ]; then\n\tn=0\n\twhile [ ! -e "${release}" ] && [ "$n" -lt ${ticks} ]; do sleep 0.05; n=$((n + 1)); done\n\tif [ ! -e "${release}" ]; then : > "${path.join(shims, "expired")}"; exit 97; fi\nfi\nexec "${Bun.which("git")}" "$@"\n`,
+		);
+		await fs.chmod(path.join(shims, "git"), 0o755);
+	}
+
+	it("the overlap test's gate fails a call whose wait runs out, rather than letting it run out of order (the control)", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
+		const savedPath = process.env.PATH;
+		try {
+			// One 0.05 s tick and no release: the gate runs out at the verify's first git call.
+			await gateShim(shims, await fs.realpath(repoRoot), 1);
+			process.env.PATH = `${shims}:${savedPath}`;
+			const run = verifyCompose({ repoRoot, merge: "HEAD", step: { kind: "plain", layoutOnly: false } });
+
+			await expect(run).rejects.toThrow("exited 97");
+			expect(await Bun.file(path.join(shims, "expired")).exists()).toBe(true);
+		} finally {
+			process.env.PATH = savedPath;
+			for (const directory of [repoRoot, shims]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps its own no-fetch policy while another verify runs to its end in the same process (GPT's overlapping calls)", async () => {
 		const fixture = await baselineClone();
 		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
@@ -3448,16 +3504,9 @@ describe("--verify-compose fetches no object", () => {
 		const expired = path.join(shims, "expired");
 		let first: Promise<ComposeVerification> | undefined;
 		try {
-			const realGit = Bun.which("git");
-			const held = await fs.realpath(fixture.clone);
-			// Each git call in the partial clone waits until the release file exists, for at most 60 s; every other
-			// call runs at once. A wait that runs out records it and fails the call, so the test fails: no call runs
-			// out of the order the test proves. The finally block releases the gate before cleanup, whatever happened.
-			await Bun.write(
-				path.join(shims, "git"),
-				`#!/bin/sh\nif [ "$(pwd -P)" = "${held}" ]; then\n\tn=0\n\twhile [ ! -e "${release}" ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\n\tif [ ! -e "${release}" ]; then : > "${expired}"; exit 97; fi\nfi\nexec "${realGit}" "$@"\n`,
-			);
-			await fs.chmod(path.join(shims, "git"), 0o755);
+			// Each git call in the partial clone waits for the release, for at most 60 s ({@link gateShim}). The
+			// finally block releases the gate before cleanup, whatever happened.
+			await gateShim(shims, await fs.realpath(fixture.clone), 1200);
 			process.env.PATH = `${shims}:${savedPath}`;
 			const step = { kind: "plain", layoutOnly: false } as const;
 			first = verifyCompose({ repoRoot: fixture.clone, merge: fixture.merge, step });
@@ -3731,6 +3780,102 @@ describe("--verify-compose fetches no object", () => {
 			expect(run.exitCode).toBe(0);
 		} finally {
 			for (const directory of [repoRoot, shims]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	/**
+	 * A linear history, each commit a day after the one before: v0.9.0 with `- Late.` in its released section, a filler
+	 * commit, v1.0.0 without it, and a head that puts it back; the pin at v0.9.0. From v1.0.0 the plain run moves
+	 * `- Late.` to [Unreleased]; from the pin nothing changes. Then a clone of depth 1 with the tags and the pin.
+	 */
+	async function shallowRepo(pin: boolean) {
+		const plain = fooChangelog(["Fixed", ["- A."]]);
+		const withLate = plain.replace("- Old.", "- Old.\n- Late.");
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shallow-src-"));
+		const shallow = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shallow-"));
+		let day = 0;
+		const source = (...args: string[]) => {
+			const date = `2025-03-${String(++day).padStart(2, "0")}T00:00:00Z`;
+			return fixtureGit(repoRoot, { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date })(...args);
+		};
+		await source("init", "-q", "-b", "main");
+		await Bun.write(path.join(repoRoot, FOO), withLate);
+		await source("add", "-A");
+		await source("commit", "-qm", "0.9.0");
+		await source("tag", "v0.9.0");
+		await Bun.write(path.join(repoRoot, "README.md"), "readme\n");
+		await source("add", "README.md");
+		await source("commit", "-qm", "a filler commit");
+		await Bun.write(path.join(repoRoot, FOO), plain);
+		await source("commit", "-qam", "1.0.0");
+		await source("tag", "v1.0.0");
+		await Bun.write(path.join(repoRoot, FOO), withLate);
+		await source("commit", "-qam", "a late bullet in the released section");
+		if (pin) await source("update-ref", "refs/clog", "v0.9.0");
+		const git = fixtureGit(shallow);
+		await git("clone", "--quiet", "--depth=1", `file://${repoRoot}`, ".");
+		await git("fetch", "--quiet", "--tags", "origin");
+		if (pin) await git("update-ref", "refs/clog", (await source("rev-parse", "v0.9.0")).text().trim());
+		expect((await git("rev-parse", "--is-shallow-repository")).text().trim()).toBe("true");
+		return { repoRoot, shallow };
+	}
+
+	it("refuses a shallow clone with the tags and the pin, on --check and on the verify: git describe stops at its boundary (both reviewers' case)", async () => {
+		const { repoRoot, shallow } = await shallowRepo(true);
+		try {
+			// The control: the full clone's baseline is v1.0.0, so --check and the verify fail on the head.
+			expect((await runCheck(repoRoot)).exitCode).toBe(1);
+			expect((await runVerifyAsIs(repoRoot, "HEAD", "--plain")).exitCode).toBe(1);
+
+			const check = await runRelease(shallow, "--check");
+			const verify = await runVerifyAsIs(shallow, "HEAD", "--plain");
+
+			for (const run of [check, verify]) {
+				expect(run.exitCode).toBe(1);
+				expect(run.stderr).toContain("is a shallow clone");
+				expect(run.stderr).toContain("git fetch --unshallow");
+			}
+			expect(check.stdout).not.toContain("already clean");
+		} finally {
+			for (const directory of [repoRoot, shallow]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("names a shallow clone with no pin too, rather than a bare `bad revision ''`", async () => {
+		const { repoRoot, shallow } = await shallowRepo(false);
+		try {
+			const check = await runRelease(shallow, "--check");
+
+			expect(check.exitCode).toBe(1);
+			expect(check.stderr).toContain("is a shallow clone");
+		} finally {
+			for (const directory of [repoRoot, shallow]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("passes a clone whose commit-graph is broken but whose commits are all there (GPT's case), beside the missing-commit rows that fail", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		try {
+			const git = fixtureGit(repoRoot);
+			await Bun.write(path.join(repoRoot, "README.md"), "readme\n");
+			await git("add", "README.md");
+			await git("commit", "-qm", "a later commit");
+			expect((await runCheck(repoRoot)).exitCode).toBe(0);
+			await git("commit-graph", "write", "--reachable");
+			const graph = path.join(repoRoot, ".git", "objects", "info", "commit-graph");
+			await fs.chmod(graph, 0o644);
+			await Bun.write(graph, "CGPH");
+			// The control: git reads the broken cache, says so on an `error:` line, and still finds the tag.
+			const describe = await git("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD").nothrow();
+			expect(describe.stderr.toString()).toContain("error: commit-graph file is too small");
+			expect(describe.stdout.toString().trim()).toBe("v1.0.0");
+
+			const check = await runCheck(repoRoot);
+
+			expect(check.stdout).toContain("already clean since v1.0.0");
+			expect(check.exitCode).toBe(0);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
 	});
 });
