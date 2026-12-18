@@ -23,7 +23,7 @@ import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, waitForPersistedRosterRefresh } from "../registry/persisted-agents";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import {
 	bashExecutionToText,
@@ -397,6 +397,17 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * skipping advisor transcripts.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
+		const found = await this.#find(agentId, context);
+		// An agent here that just ended is absent until the re-scan its end
+		// started offers it as parked: on a miss, wait for that re-scan and look
+		// once more.
+		if (found.ref || found.onlyPreferred || !(await waitForPersistedRosterRefresh(AgentRegistry.global()))) {
+			return found;
+		}
+		return this.#find(agentId, context);
+	}
+
+	async #find(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
 		const { visible, preferredArtifactDir, onlyPreferred, storage } = await this.#roster(context);
 		let ref = onlyPreferred ? undefined : AgentRegistry.global().get(agentId);
 		if (ref?.kind === "advisor") ref = undefined;

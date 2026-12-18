@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
@@ -33,6 +34,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 
 /**
  * A session that only records what was delivered to it: these tests are about
@@ -1263,7 +1265,7 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(registry.get("Fresh")).toMatchObject({ status: "parked", session: null, sessionFile: freshFile });
 	}, 30_000);
 
-	it("offers a revived worker that just ended as parked, and delivers to it, while the re-scan its end started is held", async () => {
+	it("delivers a message to a revived worker that just ended, sent while the re-scan its end started runs", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-refresh-revived-end-");
 		const tree = await buildTree(tempDir);
 		const gated = gatedStorage();
@@ -1279,21 +1281,158 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(registry.attachSession("Lane", makeFakeSession().session, tree.laneFile)).toBe(true);
 		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
 		await waitForPersistedRosterRefresh(registry);
-		// It ends, and a message comes for it before the re-scan its end starts
-		// can settle.
+		// It ends, and a message comes for it while the re-scan its end starts
+		// is held: the send waits for that re-scan and finds the worker parked.
 		gated.hold();
 		await manager.close();
 		expect(registry.unregister("Lane")).toBe(true);
+		const sending = executeSend(
+			{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+			{ to: "Lane", message: "ping" },
+		);
+		await Bun.sleep(20);
+		gated.release();
+		const result = await sending;
+		expect(result.isError).toBeFalsy();
+		expect(revived).toEqual(["Lane"]);
+	}, 30_000);
+
+	/**
+	 * Revive `Lane` in `tree` (claim its journal, attach a session under its
+	 * own id), let the re-scan that follows meet it running here, then end it:
+	 * close its journal and unregister it.
+	 */
+	async function reviveThenEndLane(tree: Tree): Promise<void> {
+		await ensurePersistedRoster(registry, tree.rootFile);
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		expect(registry.attachSession("Lane", makeFakeSession().session, tree.laneFile)).toBe(true);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		await waitForPersistedRosterRefresh(registry);
+		await manager.close();
+		expect(registry.unregister("Lane")).toBe(true);
+	}
+
+	/** Lane after a roster call, then after the re-scans it started ended and one more call. */
+	async function laneAfterTwoCalls(tree: Tree): Promise<[AgentRef | undefined, AgentRef | undefined]> {
+		await ensurePersistedRoster(registry, tree.rootFile);
+		const first = registry.get("Lane");
+		await waitForPersistedRosterRefresh(registry);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		return [first, registry.get("Lane")];
+	}
+
+	it("offers no parked ref for a transcript another process took after its run here ended", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-ended-other-process-");
+		const tree = await buildTree(tempDir);
+		await reviveThenEndLane(tree);
+		const holder = await HoldingProcess.run(tempDir, tree.laneFile);
 		try {
-			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
-			expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null, sessionFile: tree.laneFile });
-			const receipt = await bus.send({ from: "Worker", to: "Lane", body: "ping" });
-			expect(receipt.outcome).toBe("revived");
-			expect(revived).toEqual(["Lane"]);
+			expect(await laneAfterTwoCalls(tree)).toEqual([undefined, undefined]);
 		} finally {
-			gated.release();
-			await waitForPersistedRosterRefresh(registry);
+			await holder.close();
 		}
+	}, 30_000);
+
+	it("offers no parked ref for a transcript whose copy this process writes after its run here ended", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-ended-copy-");
+		const tree = await buildTree(tempDir);
+		await reviveThenEndLane(tree);
+		const copyFile = tempDir.join("copy.jsonl");
+		fs.copyFileSync(tree.laneFile, copyFile);
+		const copy = await SessionManager.open(copyFile, path.dirname(copyFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(copy);
+		copy.claimForWriting();
+		expect(sessionJournalLiveness(tree.laneFile)).toBe("copy");
+		expect(await laneAfterTwoCalls(tree)).toEqual([undefined, undefined]);
+	}, 30_000);
+
+	it("offers no parked ref for a transcript this process claims again, unattached, after its run here ended", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-ended-reclaimed-");
+		const tree = await buildTree(tempDir);
+		await reviveThenEndLane(tree);
+		const again = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(again);
+		again.claimForWriting();
+		expect(await laneAfterTwoCalls(tree)).toEqual([undefined, undefined]);
+	}, 30_000);
+
+	it("offers no parked ref for a transcript deleted after its run here ended", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-ended-deleted-");
+		const tree = await buildTree(tempDir);
+		await reviveThenEndLane(tree);
+		fs.rmSync(tree.laneFile);
+		expect(await laneAfterTwoCalls(tree)).toEqual([undefined, undefined]);
+	}, 30_000);
+
+	it("keeps a transcript whose run ended during a re-scan in the roster that re-scan settles", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-ended-mid-rescan-");
+		const dir = tempDir.path();
+		// Two roots that share only the name `Lane`.
+		const rootA = await writeTranscript(path.join(dir, "a"), "root", dir);
+		const laneA = await writeTranscript(path.join(dir, "a", "root"), "Lane", dir);
+		const rootB = await writeTranscript(path.join(dir, "b"), "root", dir);
+		const laneB = await writeTranscript(path.join(dir, "b", "root"), "Lane", dir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, rootA, gated.storage);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", sessionFile: laneA });
+		// Lane is revived, and the re-scan its claim starts meets it running.
+		const manager = await SessionManager.open(laneA, path.dirname(laneA), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		expect(registry.attachSession("Lane", makeFakeSession().session, laneA)).toBe(true);
+		await ensurePersistedRoster(registry, rootA, gated.storage);
+		await waitForPersistedRosterRefresh(registry);
+		// Its writer stops: the re-scan the next call starts is held before it
+		// lists anything, and the run ends while it is held.
+		gated.hold();
+		await manager.close();
+		await ensurePersistedRoster(registry, rootA, gated.storage);
+		expect(registry.unregister("Lane")).toBe(true);
+		// The re-scan then reaches Lane's transcript and waits at its tombstone
+		// probe; a roster call comes meanwhile.
+		const probed = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		const tombstone = getAgentTombstonePath(laneA);
+		const realAccess = fs.promises.access;
+		const access = spyOn(fs.promises, "access").mockImplementation((async (
+			target: fs.PathLike,
+			...rest: unknown[]
+		) => {
+			if (String(target) === tombstone) {
+				probed.resolve();
+				await held.promise;
+			}
+			return Reflect.apply(realAccess, fs.promises, [target, ...rest]);
+		}) as typeof fs.promises.access);
+		try {
+			gated.release();
+			await probed.promise;
+			await ensurePersistedRoster(registry, rootA, gated.storage);
+			held.resolve();
+			await waitForPersistedRosterRefresh(registry);
+		} finally {
+			held.resolve();
+			access.mockRestore();
+		}
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null, sessionFile: laneA });
+		// Root B's scan takes the name; root A's next call gives it back.
+		await ensurePersistedRoster(registry, rootB);
+		await waitForPersistedRosterRefresh(registry);
+		expect(registry.get("Lane")?.sessionFile).toBe(laneB);
+		await ensurePersistedRoster(registry, rootA, gated.storage);
+		expect(registry.get("Lane")?.sessionFile).toBe(laneA);
 	}, 30_000);
 
 	it("gives a name whose run here ended back to this root's transcript at once, not another root's", async () => {

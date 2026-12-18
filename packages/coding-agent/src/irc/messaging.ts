@@ -4,7 +4,7 @@ import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
 import type { AgentRegistryApi } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, waitForPersistedRosterRefresh } from "../registry/persisted-agents";
 import type { SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
 
@@ -75,7 +75,13 @@ export async function executeSend(
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
 	if (!isBroadcast && sessionFileHint) {
 		const recipient = registry.get(to);
-		if (!recipient || recipient.status === "parked") await ensurePersistedRoster(registry, sessionFileHint, storage);
+		if (!recipient || recipient.status === "parked") {
+			await ensurePersistedRoster(registry, sessionFileHint, storage);
+			// An agent here that just ended is absent until the re-scan its end
+			// started offers it as parked: on a miss, wait for that re-scan and
+			// look once more.
+			if (!registry.get(to)) await waitForPersistedRosterRefresh(registry);
+		}
 	}
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];

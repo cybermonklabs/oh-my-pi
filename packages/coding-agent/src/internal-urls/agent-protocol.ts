@@ -25,7 +25,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, waitForPersistedRosterRefresh } from "../registry/persisted-agents";
 import { executeSend, isIrcEnabled } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
@@ -167,9 +167,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
-		const dirs = await this.#outputDirs(context);
-		if (dirs.length === 0) return null;
-		return (await this.#findOutput(dirs, outputId)).foundPath ?? null;
+		return (await this.#scanFor(context, outputId))?.foundPath ?? null;
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
@@ -218,8 +216,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 
 		const extraction = hasPathExtraction(url);
 
-		const dirs = await this.#outputDirs(context);
-		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
+		const scan = await this.#scanFor(context, outputId);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
@@ -379,6 +376,25 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile, context.storage)
 			: undefined;
 		return artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
+	}
+
+	/**
+	 * Scan the caller's output dirs for `<id>.md` ({@link #findOutput}), or
+	 * `undefined` with no dir to scan. An agent here that just ended is absent
+	 * until the re-scan its end started registers it, and its dir with it: when
+	 * the output is missing and no ref holds the id, wait for that re-scan and
+	 * look once more. A registered agent with no output yet answers with its
+	 * progress, so its read never waits.
+	 */
+	async #scanFor(context: ResolveContext | undefined, id: string): Promise<OutputScan | undefined> {
+		const dirs = await this.#outputDirs(context);
+		const scan = dirs.length > 0 ? await this.#findOutput(dirs, id) : undefined;
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		if (scan?.foundPath || registry.get(id) || !(await waitForPersistedRosterRefresh(AgentRegistry.global()))) {
+			return scan;
+		}
+		const retried = await this.#outputDirs(context);
+		return retried.length > 0 ? await this.#findOutput(retried, id) : undefined;
 	}
 
 	/**
