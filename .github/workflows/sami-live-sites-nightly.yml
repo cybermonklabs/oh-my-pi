@@ -1,0 +1,91 @@
+# The live-site tests of the sami release, every night: the coding-agent test files that skip
+# themselves unless WEB_FETCH_INTEGRATION is set, which fetch third-party sites (sc.py web_files).
+# They are no row of the release gate: a site that changes is no regression of the tree, and the
+# gate would be hostage to it. This workflow dispatches sami-checks.yml's nightly row `web` at the
+# head of sami, read from sami's own sami-checks.yml: the ts-ca job with its services, bun and
+# launch, running exactly those files with the variable set. Then it waits for that run and fails
+# when it fails. Its step summary holds that run's summary, which lists each failing test with what
+# bun printed for it.
+# Each failing test is a red row with an owner: that run's summary job keeps one issue per failing
+# test in this repository, labelled sami-checks-live-sites. Each issue names its owner in its body,
+# because GitHub assigns issues to accounts only. The job comments on the issue each later run the
+# test fails in, and closes it when the test passes again. The open rows:
+#   gh issue list --repo cybermonklabs/oh-my-pi --label sami-checks-live-sites
+# It lives on main because GitHub reads a scheduled workflow from the default branch only.
+# A dispatch by hand tests another commit or another branch's sami-checks.yml:
+#   gh workflow run sami-live-sites-nightly.yml --repo cybermonklabs/oh-my-pi --ref main \
+#     [-f ref=<branch whose sami-checks.yml runs>] [-f commit=<full commit id>]
+name: sami live sites nightly
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The branch whose sami-checks.yml runs the row (it must know the row `web`)"
+        required: false
+        default: "sami"
+        type: string
+      commit:
+        description: "The full commit id whose tests run; empty for the head of sami"
+        required: false
+        default: ""
+        type: string
+
+# actions: write dispatches sami-checks.yml and reads its run and its sc-report artifact.
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: sami-live-sites-nightly
+  cancel-in-progress: false
+
+jobs:
+  live-sites:
+    runs-on: ubuntu-24.04
+    # The dispatched run builds the natives addon and then runs the row: 90 minutes at most each.
+    timeout-minutes: 240
+    steps:
+      - name: Run the live-site row at the head of sami and wait for it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || 'sami' }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          repo=$GITHUB_REPOSITORY
+          fail() { echo "::error title=sami live sites nightly::$*"; exit 1; }
+          commit=$COMMIT
+          [ -n "$commit" ] || commit=$(gh api "repos/$repo/commits/sami" --jq .sha)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "no full commit id to test: '$commit'"
+          # sami-checks.yml's title ends with its request_id, by which this step finds the run.
+          req="nightly-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh workflow run sami-checks.yml --repo "$repo" --ref "$REF" -f commit="$commit" -f rows=web -f request_id="$req"
+          id=
+          for _ in $(seq 1 30); do
+            id=$(gh run list --repo "$repo" --workflow sami-checks.yml --event workflow_dispatch --limit 50 \
+              --json databaseId,displayTitle --jq ".[] | select(.displayTitle | endswith(\" · $req\")) | .databaseId" | head -n 1)
+            [ -n "$id" ] && break
+            sleep 10
+          done
+          [ -n "$id" ] || fail "the dispatched sami-checks run ($req) did not appear within 5 minutes"
+          url="$GITHUB_SERVER_URL/$repo/actions/runs/$id"
+          echo "RUN $url: sami-checks.yml at $REF, rows=web, commit $commit"
+          gh run watch "$id" --repo "$repo" --interval 60 > /dev/null || true
+          conclusion=$(gh run view "$id" --repo "$repo" --json conclusion --jq .conclusion)
+          {
+            echo "## The live-site row at \`$commit\`: $conclusion"
+            echo
+            echo "Run: $url. Open rows: $GITHUB_SERVER_URL/$repo/issues?q=is%3Aissue+is%3Aopen+label%3Asami-checks-live-sites"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          report=$(mktemp -d)
+          if gh run download "$id" --repo "$repo" --name sc-report --dir "$report"; then
+            cat "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The run left no sc-report artifact: read $url." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "CONCLUSION $conclusion"
+          [ "$conclusion" = success ] || fail "the live-site row reads $conclusion: $url"
