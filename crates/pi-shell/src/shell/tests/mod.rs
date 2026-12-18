@@ -12,6 +12,7 @@ use crate::proctree;
 
 mod builtins;
 mod env_cwd;
+mod late_consumer;
 mod output_drain;
 mod process_control;
 mod redirections;

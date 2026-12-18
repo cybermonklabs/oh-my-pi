@@ -312,6 +312,19 @@ impl Shell {
 		)
 	}
 
+	/// Runs `options.command` on the session, streaming its output to
+	/// `on_chunk`.
+	///
+	/// On a paused tokio clock (`tokio::time::pause`, which only tokio's
+	/// `test-util` feature has) a run on Windows can wait for ever: there each
+	/// output reader's read is a blocking `ReadFile` on tokio's blocking pool,
+	/// and tokio does not move a paused clock while such a read is in flight.
+	/// So a run whose reader waits for output that only a timer leads to
+	/// (`on_chunk`'s consumer has taken everything and the command then runs
+	/// `sleep 1; echo two`) never ends. A real clock is not affected. A test
+	/// that pauses the clock keeps the reader waiting on its consumer, not on
+	/// the pipe, while the command needs a timer
+	/// (`shell::tests::late_consumer`).
 	pub async fn run(
 		&self,
 		options: ShellRunOptions,
@@ -378,6 +391,9 @@ impl Shell {
 	}
 }
 
+/// One-shot execution of `options.command`, streaming its merged output to
+/// `on_chunk`. On a paused tokio clock on Windows it can wait for ever, as
+/// [`Shell::run`] says.
 pub async fn execute_shell(
 	options: ShellExecuteOptions,
 	on_chunk: Option<Sender<String>>,
@@ -423,6 +439,12 @@ pub struct StreamSinks {
 /// Bytes are delivered on separate channels with no UTF-8 decoding and no
 /// merging. The minimizer is intentionally disabled — its
 /// `MinimizerResult.text` contract presumes a single merged transcript.
+///
+/// On a paused tokio clock on Windows it can wait for ever, as
+/// [`Shell::run`] says, and sooner: a stream whose pipe stays empty (a
+/// command that writes nothing to stderr) keeps a read in flight on tokio's
+/// blocking pool the whole run, so any timer the command needs (`sleep 1`)
+/// never fires.
 pub async fn execute_shell_streams(
 	options: ShellExecuteOptions,
 	streams: StreamSinks,
@@ -1739,6 +1761,7 @@ async fn run_shell_command_once(
 
 	if !reader_finished {
 		reader_cancel.cancel();
+		post_exit_ended();
 		match drain_readers(&mut reader_handle, &activity_rx, &scope.deadline).await {
 			Some(Ok(Ok(output))) => reader_output = Some(output),
 			Some(_) => {},
@@ -1893,6 +1916,7 @@ async fn run_shell_command_streams_in_filesystem(
 
 	if !stdout_finished || !stderr_finished {
 		reader_cancel.cancel();
+		post_exit_ended();
 		// Each cancelled reader takes what its pipe holds, then ends.
 		let readers = async {
 			if !stdout_finished {
@@ -1942,6 +1966,41 @@ thread_local! {
 	/// The most bytes one read of an output pipe takes on this thread
 	/// ([`read_len`]).
 	static READ_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Where a run's post-exit wait for more output has ended and its readers
+/// are cancelled; only a test build watches it.
+#[cfg(not(test))]
+const fn post_exit_ended() {}
+
+/// Where a run's post-exit wait for more output has ended and its readers
+/// are cancelled: a test's [`PostExitEnd`] on this thread is told.
+#[cfg(test)]
+fn post_exit_ended() {
+	POST_EXIT_END.with_borrow(|end| {
+		if let Some(end) = end {
+			end.ended.store(true, Ordering::SeqCst);
+			end.notify.notify_one();
+		}
+	});
+}
+
+/// Test only: what a test learns of the end of a run's post-exit wait
+/// ([`post_exit_ended`]).
+#[cfg(test)]
+#[derive(Default)]
+struct PostExitEnd {
+	/// The wait has ended.
+	ended:  AtomicBool,
+	/// Woken once it has (a permit if nobody waits yet).
+	notify: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+thread_local! {
+	/// The [`PostExitEnd`] a test on this thread watches.
+	static POST_EXIT_END: std::cell::RefCell<Option<Arc<PostExitEnd>>> =
+		const { std::cell::RefCell::new(None) };
 }
 
 async fn read_output_bytes(
