@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -31,12 +31,47 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
-import puppeteer, { type Browser, type Page } from "puppeteer-core";
-import { chromiumAvailable } from "./chromium-probe";
+import { getPuppeteerDir, removeWithRetries } from "@oh-my-pi/pi-utils";
+import type { Browser, LaunchOptions, Page } from "puppeteer-core";
+import {
+	CANCEL_GRACE_MS,
+	chromiumAvailable,
+	cleanUpAll,
+	closeWithTest,
+	ExtensionNotReadyError,
+	launchWithExtensionReady,
+	failSetup,
+	makeTestProfileDir,
+	releaseOnce,
+	settleUnlessClosed,
+} from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const ASSETS = path.resolve(import.meta.dir, "../../src/tools/browser/relay/extension-assets");
+/**
+ * A fixture browser's one readiness deadline, from the launch call to the relay extension's options page loading:
+ * Chromium's start, the extension install and the page load. The base gave the launch no limit and the page load
+ * Puppeteer's 30 s navigation default; a 10 s draft of this deadline failed twice in the page load on a box at a
+ * load of about 1,000.
+ */
+const RELAY_READY_MS = 20_000;
+/** How long the options page may keep failing with ERR_BLOCKED_BY_CLIENT after the launch, inside the deadline. */
+const REGISTRATION_RETRY_MS = 10_000;
+/**
+ * The timeout of the rows that launch a second browser, which those two rows write as the literal `60_000` (a name
+ * there would make the formatter rewrap both rows); a later launch gets what is left of it.
+ */
+const RELAY_TEST_TIMEOUT_MS = 60_000;
+/** What a row keeps after a failed later launch and its shutdown, for its `finally` (tab and relay release). */
+const ROW_FINALLY_MS = 5_000;
+/** How long a fixture's cleanup (in-flight launches, browser closes, each with its grace, removals) may take. */
+const FIXTURE_CLOSE_MS = 30_000;
+
+/** When the running test started, as a `performance.now()` time: the start of every deadline a fixture derives. */
+let rowStartedAt = performance.now();
+beforeEach(() => {
+	rowStartedAt = performance.now();
+});
 
 interface TestWorker {
 	outcome: Promise<Extract<WorkerOutbound, { type: "ready" | "init-failed" }>>;
@@ -88,6 +123,16 @@ interface RelayFixture extends RelayBrowser {
 	heldDownload(index: number): Promise<PromiseWithResolvers<void>>;
 	/** Another Chromium with its own profile and the same extension, as a second browser on the relay. */
 	launchBrowser(): Promise<RelayBrowser>;
+	/**
+	 * Has the fixture's cleanup also run `release` (the row's named tabs, its relay handle), before it closes the
+	 * browsers, and returns it made safe to call twice: the row's `finally` calls it too, and whichever runs first
+	 * releases. A row whose body Bun timed out never reaches its `finally`; the cleanup still releases.
+	 */
+	ownRelease(release: () => Promise<unknown>): () => Promise<void>;
+	/**
+	 * Runs the cleanup once and never throws; the test that made the fixture fails with its errors after its own,
+	 * also when it timed out (chromium-probe.ts `closeWithTest`).
+	 */
 	close(): Promise<void>;
 }
 
@@ -115,15 +160,56 @@ async function launchRelayFixture(
 	extensions: string[] = [],
 	holdStartupSettings = false,
 ): Promise<RelayFixture> {
-	const port = await findFreeCdpPort();
-	const server = startRelayServer({ port, group: false, log });
-	const extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-"));
-	// Every fixture browser saves downloads here, as the user's Chrome would its own folder (real names, " (1)" on a clash).
-	const downloads = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-downloads-")));
+	// Every deadline below derives from this one monotonic time: the row's own start.
+	const rowDeadline = rowStartedAt + RELAY_TEST_TIMEOUT_MS;
+	// What the setup below has made so far, for a cleanup that can run before it finishes.
+	const made: { server?: RelayServer; extensionDir?: string; downloads?: string; pages?: Bun.Server<undefined> } = {};
 	const profiles: string[] = [];
+	const browsers: Browser[] = [];
+	// Launches still running; closing aborts them (`closing`) and waits for each to settle before it cleans up.
+	const launching = new Set<Promise<unknown>>();
+	const closing = new AbortController();
 	const held: Array<PromiseWithResolvers<void>> = [];
 	let heldArrived = Promise.withResolvers<void>();
-	const pages = Bun.serve({
+	// What rows hand the cleanup to release first (`ownRelease`), in the order they handed it.
+	const rowReleases: Array<() => Promise<void>> = [];
+	async function closeAll() {
+		// A failed test may leave a held download open; end it so the browser and server can stop.
+		for (const release of held) release.resolve();
+		// A launch still running fails at once and closes its own browser; what it made is listed when it settles.
+		closing.abort();
+		await Promise.allSettled(launching);
+		// Each step runs whatever failed before it, so no failure leaves a profile behind.
+		await cleanUpAll([
+			...rowReleases,
+			// Concurrently: each close can spend its grace before it force-kills.
+			async () => {
+				const closes = await Promise.allSettled(browsers.map(browser => closeLaunchedBrowser(browser)));
+				const failed = closes.flatMap(close => (close.status === "rejected" ? [close.reason] : []));
+				if (failed.length > 0) throw new AggregateError(failed, "closing the fixture's browsers failed");
+			},
+			() => made.server?.stop(),
+			() => made.pages?.stop(true),
+			() => made.extensionDir && removeWithRetries(made.extensionDir),
+			() => made.downloads && removeWithRetries(made.downloads),
+			...profiles.map(profile => () => removeWithRetries(profile)),
+		]);
+	}
+	function ownRelease(release: () => Promise<unknown>): () => Promise<void> {
+		const once = releaseOnce(release);
+		rowReleases.push(once);
+		return once;
+	}
+	// Owned by the test before anything here can wait: a test that times out in setup still cleans up.
+	const close = closeWithTest(closeAll, FIXTURE_CLOSE_MS);
+	const port = await findFreeCdpPort();
+	const relay = (made.server = startRelayServer({ port, group: false, log }));
+	const extensionFolder = (made.extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-")));
+	// Every fixture browser saves downloads here, as the user's Chrome would its own folder (real names, " (1)" on a clash).
+	const downloadFolder = (made.downloads = await fs.realpath(
+		await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-downloads-")),
+	));
+	const pageServer = (made.pages = Bun.serve({
 		port: 0,
 		fetch(request) {
 			const url = new URL(request.url);
@@ -163,65 +249,93 @@ async function launchRelayFixture(
 									: "<title>Human sentinel</title><h1>Keep me</h1>";
 			return new Response(html, { headers: { "Content-Type": "text/html" } });
 		},
-	});
-	const browsers: Browser[] = [];
-	async function close() {
-		// A failed test may leave a held download open; end it so the browser and server can stop.
-		for (const release of held) release.resolve();
-		try {
-			await Promise.all(browsers.map(browser => closeLaunchedBrowser(browser)));
-		} finally {
-			server.stop();
-			pages.stop(true);
-			await fs.rm(extensionDir, { recursive: true, force: true });
-			await fs.rm(downloads, { recursive: true, force: true });
-			for (const profile of profiles) await fs.rm(profile, { recursive: true, force: true });
-		}
+	}));
+	let launches = 0;
+	/** Lists `work` in `launching` until it settles, for the cleanup to wait on. */
+	function track<T>(work: Promise<T>): Promise<T> {
+		launching.add(work);
+		void work.finally(() => launching.delete(work)).catch(() => undefined);
+		return work;
 	}
-	async function launchBrowser(): Promise<RelayBrowser> {
-		const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-profile-"));
-		profiles.push(userDataDir);
-		await Bun.write(
-			path.join(userDataDir, "Default", "Preferences"),
-			JSON.stringify({ download: { default_directory: downloads, prompt_for_download: false } }),
-		);
-		const browser = await puppeteer.launch({
-			executablePath: await ensureChromiumExecutable(),
-			headless: true,
-			// No launch limit of its own: Chromium's start or exit decides, and the test's timeout bounds a hang.
-			timeout: 0,
-			pipe: true,
-			userDataDir,
-			enableExtensions: [extensionDir, ...extensions],
-			// The product's own argv, sandbox flags included: on a host that forbids unprivileged
-			// user namespaces Chrome aborts at startup without them, though `chromiumAvailable`
-			// (which launches with `--no-sandbox`) reported it usable.
-			args: [
-				...buildHeadlessLaunchArgs(DEFAULT_VIEWPORT),
-				"--no-first-run",
-				"--no-default-browser-check",
-				"--use-mock-keychain",
-			],
-		});
-		browsers.push(browser);
-		const extensionId = await unpackedExtensionId(extensionDir);
-		if (!extensionId) throw new Error("Missing relay extension directory");
-		// A service worker is transient: it may start and stop before Puppeteer observes its target.
-		// An extension page can wake it via runtime messaging and remains available for tab queries.
-		const page = await browser.newPage();
-		// Chrome registers an unpacked extension asynchronously after `Extensions.loadUnpacked`
-		// returns; until then its pages fail with ERR_BLOCKED_BY_CLIENT. No CDP event marks
-		// registration (the service worker target is transient), so poll the real browser.
-		const deadline = Date.now() + 10_000;
-		for (;;) {
-			try {
-				await page.goto(`chrome-extension://${extensionId}/options.html`);
-				break;
-			} catch (error) {
-				if (!String(error).includes("ERR_BLOCKED_BY_CLIENT") || Date.now() > deadline) throw error;
-				await Bun.sleep(50);
-			}
+	function launchBrowser(): Promise<RelayBrowser> {
+		if (closing.signal.aborted) return Promise.reject(new Error("the relay fixture is closed"));
+		// A launch the cleanup cancelled (Bun timed the test out) rejects into an abandoned body: keep it there.
+		return settleUnlessClosed(track(startBrowser(launches++ === 0)), closing.signal);
+	}
+	async function startBrowser(first: boolean): Promise<RelayBrowser> {
+		// One absolute deadline, set before the preparation, which spends from it too. The first browser's deadlines
+		// start at its own launch: RELAY_READY_MS. A later one also ends where the row's timeout, less its shutdown
+		// grace and the row's `finally`, leaves off, so a stalled later launch fails named before the test times out.
+		const launchStartedAt = performance.now();
+		const shutdownBy = first ? launchStartedAt + RELAY_READY_MS + CANCEL_GRACE_MS : rowDeadline - ROW_FINALLY_MS;
+		const readyBy = Math.min(launchStartedAt + RELAY_READY_MS, shutdownBy - CANCEL_GRACE_MS);
+		if (readyBy <= launchStartedAt) {
+			throw new ExtensionNotReadyError(
+				`no time left for another relay browser: ${Math.round(launchStartedAt - rowStartedAt)} ms of the row's ${RELAY_TEST_TIMEOUT_MS} ms are spent`,
+			);
 		}
+		let extensionId: string | null = null;
+		// Under the launch's deadline. The cleanup waits for it too (`track`), so a profile it makes after the
+		// deadline is still in `profiles` when the cleanup removes them.
+		const prepare = async (): Promise<LaunchOptions> => {
+			const userDataDir = await makeTestProfileDir("omp-relay-profile-");
+			profiles.push(userDataDir);
+			await Bun.write(
+				path.join(userDataDir, "Default", "Preferences"),
+				JSON.stringify({ download: { default_directory: downloadFolder, prompt_for_download: false } }),
+			);
+			extensionId = await unpackedExtensionId(extensionFolder);
+			if (!extensionId) throw new Error("Missing relay extension directory");
+			return {
+				executablePath: await ensureChromiumExecutable(),
+				headless: true,
+				// The readiness deadline bounds the start, not Puppeteer's own launch limit.
+				timeout: 0,
+				pipe: true,
+				userDataDir,
+				enableExtensions: [extensionFolder, ...extensions],
+				// The product's own argv, sandbox flags included: on a host that forbids unprivileged
+				// user namespaces Chrome aborts at startup without them, though `chromiumAvailable`
+				// (which launches with `--no-sandbox`) reported it usable.
+				args: [
+					...buildHeadlessLaunchArgs(DEFAULT_VIEWPORT),
+					"--no-first-run",
+					"--no-default-browser-check",
+					"--use-mock-keychain",
+				],
+			};
+		};
+		const { browser, ready: page } = await launchWithExtensionReady(
+			() => track(prepare()),
+			{ readyBy, shutdownBy, cancel: closing.signal },
+			async (launched, remainingMs) => {
+				// A service worker is transient: it may start and stop before Puppeteer observes its target.
+				// An extension page can wake it via runtime messaging and remains available for tab queries.
+				const extensionPage = await launched.newPage();
+				// Until Chrome has registered the extension its pages fail with ERR_BLOCKED_BY_CLIENT. No CDP
+				// event marks registration (the service worker target is transient), so poll the real browser.
+				const retryUntil = performance.now() + REGISTRATION_RETRY_MS;
+				for (;;) {
+					try {
+						await extensionPage.goto(`chrome-extension://${extensionId}/options.html`, {
+							timeout: remainingMs(),
+						});
+						return extensionPage;
+					} catch (error) {
+						if (!String(error).includes("ERR_BLOCKED_BY_CLIENT")) throw error;
+						if (performance.now() > retryUntil) {
+							throw new ExtensionNotReadyError(
+								`relay extension pages still blocked ${REGISTRATION_RETRY_MS} ms after launch`,
+								{ cause: error },
+							);
+						}
+						await Bun.sleep(50);
+					}
+				}
+			},
+		);
+		// A launch that closing aborted has rejected above; one that finished first is closed with the rest.
+		browsers.push(browser);
 		// Puppeteer's `page.evaluate` lands in a context without the extension APIs; the page's
 		// default context, which `Runtime.evaluate` targets, has them.
 		const cdp = await page.createCDPSession();
@@ -238,14 +352,14 @@ async function launchRelayFixture(
 	}
 	try {
 		for (const file of ["manifest.json", "options.html", "options.js"]) {
-			await fs.copyFile(path.join(ASSETS, `${file}.txt`), path.join(extensionDir, file));
+			await fs.copyFile(path.join(ASSETS, `${file}.txt`), path.join(extensionFolder, file));
 		}
 		const background = await fs.readFile(path.join(ASSETS, "background.js.txt"), "utf8");
 		const defaultPort = "var DEFAULT_PORT = 9224;";
 		if (!background.includes(defaultPort)) throw new Error("Relay extension default port not found");
 		// Point the disposable extension at this relay without deferring listener registration.
 		await fs.writeFile(
-			path.join(extensionDir, "background.js"),
+			path.join(extensionFolder, "background.js"),
 			`const testRegisterDetach = chrome.debugger.onDetach.addListener.bind(chrome.debugger.onDetach);
 chrome.debugger.onDetach.addListener = listener => {
 	globalThis.testDebuggerDetach = listener;
@@ -449,20 +563,22 @@ ${background.replace(defaultPort, `var DEFAULT_PORT = ${port};`)}`,
 		return {
 			browser,
 			inExtension,
-			server,
+			server: relay,
 			cdpUrl,
-			origin: `http://127.0.0.1:${pages.port}`,
-			downloads,
+			origin: `http://127.0.0.1:${pageServer.port}`,
+			downloads: downloadFolder,
 			async heldDownload(index) {
 				while (held.length <= index) await heldArrived.promise;
 				return held[index]!;
 			},
 			launchBrowser,
+			ownRelease,
 			close,
 		};
 	} catch (error) {
-		await close();
-		throw error;
+		// The setup's own error leads; a cleanup failure fails this test after it (`closeWithTest`). An error after
+		// Bun timed the test out and its cleanup closed the fixture stays in the abandoned body (`failSetup`).
+		return await failSetup(error, closing.signal, close);
 	}
 }
 
@@ -680,6 +796,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			`relay-near-other-${process.pid}`,
 			`relay-near-own-${process.pid}`,
 		];
+		// The fixture's cleanup, which Bun's timeout runs, releases these too: a body that waits on a launch the
+		// cleanup cancelled never reaches its finally.
+		const releaseTabs = fixture.ownRelease(async () => {
+			for (const name of names) await releaseTab(name).catch(() => undefined);
+		});
+		const releaseRelay = fixture.ownRelease(() => releaseBrowser(relay, { kill: false }));
 		/** The browser a relay target id belongs to (`PAGE<browser>.<tab>`). */
 		const browserOf = (targetId: string) => targetId.slice(4, targetId.lastIndexOf("."));
 		try {
@@ -694,8 +816,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const owned = await acquireTab(names[2]!, relay, { url: `${fixture.origin}/second`, timeoutMs: 15_000 });
 			expect(browserOf(owned.tab.targetId)).toBe(browserOf(inSecond.tab.targetId));
 		} finally {
-			for (const name of names) await releaseTab(name).catch(() => undefined);
-			await releaseBrowser(relay, { kill: false });
+			await releaseTabs();
+			await releaseRelay();
 			await fixture.close();
 		}
 	}, 60_000);
@@ -715,6 +837,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			`relay-forced-near-other-${process.pid}`,
 			`relay-forced-near-own-${process.pid}`,
 		];
+		// The fixture's cleanup, which Bun's timeout runs, releases these too: a body that waits on a launch the
+		// cleanup cancelled never reaches its finally.
+		const releaseTabs = fixture.ownRelease(async () => {
+			for (const name of names) await releaseTab(name).catch(() => undefined);
+		});
+		let releaseRelay: (() => Promise<void>) | undefined;
 		const browserOf = (targetId: string) => targetId.slice(4, targetId.lastIndexOf("."));
 		const abort = new AbortController();
 		let relay: BrowserHandle | undefined;
@@ -754,7 +882,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			await controller.forwardOffline();
 			await Promise.race([controller.configured, acquisitionFailed.promise]);
 			controller.assertConfigured();
-			relay = await acquiring;
+			const acquired = await acquiring;
+			relay = acquired;
+			releaseRelay = fixture.ownRelease(() => releaseBrowser(acquired, { kill: false }));
 			expect(fixture.server.bridge.ready).toBeFalse();
 			await workerOp(fixture, { op: "release", gate: "hello" });
 			helloReleased = true;
@@ -806,8 +936,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 							relay = await acquiring.catch(() => undefined);
 						}
 					}
-					for (const name of names) await releaseTab(name).catch(() => undefined);
-					if (relay) await releaseBrowser(relay, { kill: false });
+					await releaseTabs();
+					// Acquired after the fixture closed (above): nobody handed it to the cleanup, so release it here.
+					if (releaseRelay) await releaseRelay();
+					else if (relay) await releaseBrowser(relay, { kill: false });
 				} finally {
 					if (!fixtureClosed) await fixture.close();
 				}

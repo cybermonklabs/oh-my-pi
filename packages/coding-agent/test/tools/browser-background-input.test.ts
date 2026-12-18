@@ -20,8 +20,15 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page, type WebWorker } from "puppeteer-core";
-import { chromiumAvailable, TEST_CHROMIUM_ARGS } from "./chromium-probe";
+import {
+	chromiumAvailable,
+	cleanUpAll,
+	launchWithExtensionReady,
+	makeTestProfileDir,
+	TEST_CHROMIUM_ARGS,
+} from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const ASSETS = path.resolve(import.meta.dir, "../../src/tools/browser/relay/extension-assets");
@@ -94,13 +101,24 @@ interface RelayFixture {
 	target: Page;
 }
 
+/**
+ * The relay fixture's one readiness deadline, from the launch call to the extension's service worker: Chromium's
+ * start, the extension install and the worker's registration. 600 launches of this fixture under a 4-CPU load
+ * (build Jobs infra-tsca-rx-diag-bgfile-*) took at most 6.2 s for all three, with the profile on disk.
+ */
+const RELAY_READY_MS = 15_000;
+
 /** Headless Chromium running the real relay extension against a relay on a free port, with the tabs of {@link openTabs}. */
 async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise<void> {
 	const port = await findFreeCdpPort();
 	const server = startRelayServer({ port, group: false });
-	const extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-background-"));
+	let extensionDir: string | undefined;
+	let profileDir: string | undefined;
 	let browser: Browser | undefined;
+	let failure: { error: unknown } | undefined;
 	try {
+		extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-background-"));
+		profileDir = await makeTestProfileDir("omp-relay-background-profile-");
 		for (const file of ["manifest.json", "options.html", "options.js"]) {
 			await fs.copyFile(path.join(ASSETS, `${file}.txt`), path.join(extensionDir, file));
 		}
@@ -110,18 +128,31 @@ async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise
 			path.join(extensionDir, "background.js"),
 			`chrome.storage.local.set({ port: ${port} }).then(() => {\n${background}\n});`,
 		);
-		browser = await puppeteer.launch({
-			executablePath: await ensureChromiumExecutable(),
-			headless: true,
-			// No launch limit of its own: Chromium's start or exit decides, and the test's timeout bounds a hang.
-			timeout: 0,
-			pipe: true,
-			enableExtensions: [extensionDir],
-			args: [...TEST_CHROMIUM_ARGS, "--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
-		});
-		const extension = await (
-			await browser.waitForTarget(target => target.type() === "service_worker", { timeout: 15_000 })
-		).worker();
+		// Set once, before resolving the executable, which spends from it too.
+		const readyBy = performance.now() + RELAY_READY_MS;
+		const launchProfile = profileDir;
+		const launchExtension = extensionDir;
+		const launched = await launchWithExtensionReady(
+			async () => ({
+				executablePath: await ensureChromiumExecutable(),
+				headless: true,
+				// The readiness deadline bounds the start, not Puppeteer's own launch limit.
+				timeout: 0,
+				pipe: true,
+				userDataDir: launchProfile,
+				enableExtensions: [launchExtension],
+				args: [...TEST_CHROMIUM_ARGS, "--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
+			}),
+			{ readyBy },
+			async (launchedBrowser, remainingMs) =>
+				await (
+					await launchedBrowser.waitForTarget(target => target.type() === "service_worker", {
+						timeout: remainingMs(),
+					})
+				).worker(),
+		);
+		browser = launched.browser;
+		const extension = launched.ready;
 		if (!extension) throw new Error("Missing relay extension worker");
 		const cdpUrl = `http://127.0.0.1:${port}`;
 		expect(await waitForRelayExtension(cdpUrl)).toBe("ready");
@@ -129,10 +160,20 @@ async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise
 			extension.evaluate(`chrome.tabs.create({ url: ${JSON.stringify(url)}, active: false })`),
 		);
 		await run({ cdpUrl, extension, target });
+	} catch (error) {
+		failure = { error };
+		throw error;
 	} finally {
-		await browser?.close();
-		server.stop();
-		await fs.rm(extensionDir, { recursive: true, force: true });
+		// Each removal runs whatever failed before it: the profile is ours, not Puppeteer's.
+		await cleanUpAll(
+			[
+				() => browser?.close(),
+				() => server.stop(),
+				() => extensionDir && removeWithRetries(extensionDir),
+				() => profileDir && removeWithRetries(profileDir),
+			],
+			failure,
+		);
 	}
 }
 
