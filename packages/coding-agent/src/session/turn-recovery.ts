@@ -2920,8 +2920,9 @@ export class TurnRecovery {
 
 	/**
 	 * What the session's own role (the role its last model change records, as `--model @review` records `review`)
-	 * names, as one model however `modelRoles` spells it: a single `provider/id` as written; an alias (`@default`), a
-	 * bare id (`gpt-4o`), a list (`openai/gpt-4.1,claude-sonnet-4-5`, whatever its first entry) or, for a role left
+	 * names, as one model however `modelRoles` spells it: a single `provider/id` as that one pattern (a stray comma
+	 * dropped: `anthropic/claude-sonnet-4-5,` is anthropic/claude-sonnet-4-5); an alias (`@default`), a bare id
+	 * (`gpt-4o`), a list (`openai/gpt-4.1,claude-sonnet-4-5`, whatever its first entry) or, for a role left
 	 * unset, the value it inherits (`smol` reads `default`), read as the session's requested model where the role's
 	 * patterns resolve to that model as startup resolves them (`resolveModelOverride`), that is, where the role
 	 * supplied it. The role's chain key and its chain's first model are then read the same way for every spelling: its
@@ -2933,12 +2934,9 @@ export class TurnRecovery {
 	 */
 	#ownRoleSelector(role: string): string | undefined {
 		const configured = this.#roleSelector(role);
-		if (
-			configured !== undefined &&
-			normalizeModelPatternList(configured).length === 1 &&
-			parseRetryFallbackSelector(configured, this.#host.modelRegistry)
-		) {
-			return configured;
+		const [only, ...more] = normalizeModelPatternList(configured);
+		if (only !== undefined && more.length === 0 && parseRetryFallbackSelector(only, this.#host.modelRegistry)) {
+			return only;
 		}
 		const requested = this.#host.requestedModel();
 		if (!requested) return configured;

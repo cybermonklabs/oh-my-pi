@@ -2609,20 +2609,43 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					).toEqual({ role: "review", requests: [sonnet, gemini] });
 				});
 
-				// The same through `--model @review`, where the list's first entry has credentials and starts the session.
+				// The same through `--model @review`, where the list's first entry has credentials and starts the session,
+				// and for one model with a stray trailing comma (`anthropic/claude-sonnet-4-5,`), which startup reads as that
+				// model: the role's own chain, and with no key of its own the `default` chain under its name. 70784305 still
+				// returned the raw value for the comma, read as the id `claude-sonnet-4-5,`, and asked Sonnet again.
+				const ownChain: Record<string, string[]> = { review: [gemini, sonnet] };
+				const defaultChain: Record<string, string[]> = { default: ["openai/gpt-4-turbo", sonnet] };
 				test.each([
-					{ name: "the literal role (control)", review: sonnet },
-					{ name: "a list whose first entry starts the session", review: `${sonnet},gpt-4o` },
-				])("walks the role's chain at launch: $name", async ({ review }) => {
+					{ name: "the literal role (control)", review: sonnet, chains: ownChain, next: gemini },
+					{
+						name: "a list whose first entry starts the session",
+						review: `${sonnet},gpt-4o`,
+						chains: ownChain,
+						next: gemini,
+					},
+					{ name: "one model and a trailing comma", review: `${sonnet},`, chains: ownChain, next: gemini },
+					{
+						name: "the literal role with no key of its own (control)",
+						review: sonnet,
+						chains: defaultChain,
+						next: "openai/gpt-4-turbo",
+					},
+					{
+						name: "one model and a trailing comma, with no key of its own",
+						review: `${sonnet},`,
+						chains: defaultChain,
+						next: "openai/gpt-4-turbo",
+					},
+				])("walks the role's chain at launch: $name", async ({ review, chains, next }) => {
 					expect(
 						await walkAfter503({
 							keys: ["openai", "anthropic", "google"],
 							roles: { default: "openai/gpt-4o", review },
-							chains: { review: [gemini, sonnet] },
+							chains,
 							model: sonnet,
 							launch: "@review",
 						}),
-					).toEqual({ role: "review", requests: [sonnet, gemini] });
+					).toEqual({ role: "review", requests: [sonnet, next] });
 				});
 			});
 
