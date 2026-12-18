@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1313,21 +1314,28 @@ const DIFF_OPTIONS = [
 type GitEnv = Record<string, string | undefined>;
 
 /**
- * Set while `--verify-compose` runs ({@link verifyCompose}): every git call then fetches no object, also in a partial
- * clone (`git --no-lazy-fetch`, and GIT_NO_LAZY_FETCH): the verify writes nothing, and an older git that lacks the
- * option fails instead of fetching. The other modes write the changelogs anyway, and fetch as git does.
+ * The fetch policy of the call in progress, held in that call's own async context: inside a `--verify-compose` call
+ * ({@link verifyCompose}) every git call fetches no object, also in a partial clone (`git --no-lazy-fetch`, and
+ * GIT_NO_LAZY_FETCH): the verify writes nothing, and an older git that lacks the option fails instead of fetching.
+ * Every other call, and another call running at the same time, keeps git's default: the other modes write the
+ * changelogs anyway, and fetch as git does.
  */
-let fetchless = false;
+const noLazyFetch = new AsyncLocalStorage<true>();
 
-/** The arguments of a git call: `--no-lazy-fetch` while the verify runs ({@link fetchless}), {@link GIT_OPTIONS}, `args`. */
+/** Whether the call in progress fetches no object: a `--verify-compose` call, and only it ({@link noLazyFetch}). */
+function fetchless(): boolean {
+	return noLazyFetch.getStore() === true;
+}
+
+/** The arguments of a git call: `--no-lazy-fetch` within a verify ({@link fetchless}), {@link GIT_OPTIONS}, `args`. */
 function gitArgs(args: readonly string[]): string[] {
-	return [...(fetchless ? ["--no-lazy-fetch"] : []), ...GIT_OPTIONS, ...args];
+	return [...(fetchless() ? ["--no-lazy-fetch"] : []), ...GIT_OPTIONS, ...args];
 }
 
 /**
  * `base` without configuration from the user (an empty global file), the system (GIT_CONFIG_NOSYSTEM) or the
  * environment (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and its keys), with no system attributes, no replacement
- * objects and, while the verify runs, no lazy fetch ({@link fetchless}), so that what git shows depends on the
+ * objects and, within a verify, no lazy fetch ({@link fetchless}), so that what git shows depends on the
  * repository and {@link GIT_OPTIONS} only. Every git call of the fixer runs with it (the plain run, `--check`,
  * `--release`, the backfill and `--verify-compose` alike) but one: the network call (`ls-remote` of `--tags-remote`),
  * which keeps the caller's configuration, since it may hold what reaching the remote needs.
@@ -1344,7 +1352,7 @@ function hardenedGitEnv(base: GitEnv): GitEnv {
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_ATTR_NOSYSTEM: "1",
 		GIT_NO_REPLACE_OBJECTS: "1",
-		...(fetchless ? { GIT_NO_LAZY_FETCH: "1" } : {}),
+		...(fetchless() ? { GIT_NO_LAZY_FETCH: "1" } : {}),
 	};
 }
 
@@ -1419,8 +1427,7 @@ async function resolveSince(repoRoot: string, since: string | undefined, head: s
 	const baseline = await changelogBaselineCommit(repoRoot);
 	if (!baseline) return versionTag;
 	if (!versionTag) return CHANGELOG_BASELINE_REF;
-	const versionTagIsNewer =
-		(await gitMaybe(["merge-base", "--is-ancestor", baseline, versionTag], repoRoot)) !== undefined;
+	const versionTagIsNewer = await descendsFrom(repoRoot, baseline, versionTag);
 	return versionTagIsNewer ? versionTag : CHANGELOG_BASELINE_REF;
 }
 
@@ -1454,17 +1461,29 @@ async function gitMaybe(args: readonly string[], cwd: string): Promise<string | 
 }
 
 /**
- * The text of `changelogPath` at `revision`, or undefined when there is no such revision or its tree has no such
- * path. A path whose blob this clone lacks throws, naming it ({@link readBlobs}): absent and missing are different
- * answers, and an object read must not turn the second into the first.
+ * The tree entry of `changelogPath` at `revision`, or undefined when there is no such commit or its tree has no such
+ * path. A tree this clone lacks throws (a partial clone with `--filter=tree:0`; git fetches nothing within a verify):
+ * absent and missing are different answers, and a read must not turn the second into the first. A commit is always
+ * here, since no partial-clone filter leaves commits out.
+ */
+async function entryAt(repoRoot: string, revision: string, changelogPath: string): Promise<TreeEntry | undefined> {
+	const commit = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
+	if (!commit) return undefined;
+	const entry = (await git(["ls-tree", "-z", commit, "--", changelogPath], repoRoot)).split("\0")[0] ?? "";
+	const tab = entry.indexOf("\t");
+	if (tab === -1) return undefined;
+	const [mode = "", type = "", object = ""] = entry.slice(0, tab).split(" ");
+	return { mode, type, object };
+}
+
+/**
+ * The text of `changelogPath` at `revision`, or undefined when there is no such commit or its tree has no such
+ * path ({@link entryAt}). A tree or blob this clone lacks throws, naming it ({@link readBlobs}).
  */
 async function blobAt(repoRoot: string, revision: string, changelogPath: string): Promise<string | undefined> {
-	const tree = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{tree}`], repoRoot))?.trim();
-	if (!tree) return undefined;
-	const blob = (await git(["ls-tree", "-z", tree, "--", changelogPath], repoRoot)).match(
-		/^\d+ blob ([0-9a-f]+)\t/,
-	)?.[1];
-	return blob === undefined ? undefined : (await readBlobs(repoRoot, [blob])).get(blob);
+	const entry = await entryAt(repoRoot, revision, changelogPath);
+	if (entry?.type !== "blob") return undefined;
+	return (await readBlobs(repoRoot, [entry.object])).get(entry.object);
 }
 
 async function collectHistoricalReleaseRecovery(
@@ -1632,10 +1651,10 @@ async function changelogSource(repoRoot: string, commit: string | undefined): Pr
 		],
 		// Two blobs have no plumbing diff: porcelain `git diff <blob> <blob>`, with every option that changes its output named.
 		movedDiff: async (releasedCommit, released, treePath) =>
-			(await gitMaybe(
+			git(
 				["diff", "--unified=0", ...DIFF_OPTIONS, `${releasedCommit}:${released.path}`, `${commit}:${treePath}`],
 				repoRoot,
-			)) ?? "",
+			),
 		writes: false,
 	};
 }
@@ -1780,7 +1799,7 @@ async function releasedFileDiff(
 	const short = commit.slice(0, 12);
 	if (released.path === treePath) {
 		return {
-			text: (await gitMaybe(source.diffArgs(commit, treePath), repoRoot)) ?? "",
+			text: await git(source.diffArgs(commit, treePath), repoRoot),
 			name: `git diff ${short} -- ${treePath}`,
 		};
 	}
@@ -1912,7 +1931,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		if (projectedBytes > maxBytes) {
 			// The last commit touching this file must hold every section being collapsed
 			// (plus any earlier footer, chaining further back); it is checked below.
-			const archiveCommit = (await gitMaybe(["rev-list", "-1", source.head, "--", changelogPath], repoRoot))?.trim();
+			const archiveCommit = (await git(["rev-list", "-1", source.head, "--", changelogPath], repoRoot)).trim();
 			if (archiveCommit) {
 				const candidateLink = archiveLinkLine(changelogPath, archiveCommit, archiveRepo);
 				const newSectionIndex =
@@ -2287,6 +2306,7 @@ async function reproductionProblems(
 	commit: string,
 	step: ComposeStep,
 	treePaths: readonly string[],
+	backfill: Map<string, string> | Error | undefined,
 	options: { maxBytes?: number; archiveRepo?: string },
 ): Promise<string[]> {
 	const where = `${stepLabel(step)}, on the merge`;
@@ -2295,8 +2315,8 @@ async function reproductionProblems(
 	try {
 		let from = merge;
 		if (step.kind === "backfill") {
-			const backfill = await runSamiSectionBackfill({ repoRoot, commit: merge, tagsRemote: step.tagsRemote });
-			const committed = await commitOfOutput(repoRoot, merge, commit, backfill.output);
+			if (backfill === undefined || backfill instanceof Error) throw backfill ?? new Error("no backfill output");
+			const committed = await commitOfOutput(repoRoot, merge, commit, backfill);
 			if (committed === undefined) {
 				return [
 					`the backfill's output on the merge is in no commit on the ancestry path from the merge to ${commit.slice(0, 12)}: commit exactly the backfill's output, and nothing else, on the merge, then collapse`,
@@ -2401,7 +2421,7 @@ async function newSectionProblems(
 			problems.push(`${name}: not a <version>-sami.<YYYYMMDD-HHMMSS> title, so no sami tag placed it`);
 			continue;
 		}
-		if (!(await gitMaybe(["ls-tree", `refs/tags/v${title}`, "--", changelogPath], repoRoot))?.trim()) {
+		if (!(await entryAt(repoRoot, `refs/tags/v${title}`, changelogPath))) {
 			problems.push(`${name}: no tag v${title} here (with ${changelogPath}), so the backfill did not place it`);
 			continue;
 		}
@@ -2553,17 +2573,22 @@ export async function verifyCompose(options: {
 	/** The `owner/repo` the step's collapse links; defaults as the fixer's (`OMP_REPO`, `GITHUB_REPOSITORY`). */
 	archiveRepo?: string;
 }): Promise<ComposeVerification> {
-	fetchless = true;
-	try {
-		return await composeVerification(options);
-	} finally {
-		fetchless = false;
-	}
+	// The policy rides with this call's own async context, not module state: a call running at the same time in this
+	// process keeps its own policy.
+	return noLazyFetch.run(true, () => composeVerification(options));
 }
 
 /** {@link verifyCompose}'s checks, run with no object fetched ({@link fetchless}). */
 async function composeVerification(options: Parameters<typeof verifyCompose>[0]): Promise<ComposeVerification> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
+	// git before 2.45 has no --no-lazy-fetch: stop before the first read, naming the option.
+	try {
+		await git(["version"], repoRoot);
+	} catch (error) {
+		throw new Error(
+			`--verify-compose runs every git call as git --no-lazy-fetch, which needs git 2.45 or later: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
 	const commitOf = async (revision: string, option: string) => {
 		const commit = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
 		if (!commit) throw new Error(`${option} ${revision}: not a commit in ${repoRoot}`);
@@ -2627,7 +2652,17 @@ async function composeVerification(options: Parameters<typeof verifyCompose>[0])
 	for (const changelogPath of treePaths.filter(candidate => !mergePaths.includes(candidate))) {
 		problems.push(`${changelogPath}: in the tree, not in the merge`);
 	}
-	problems.push(...(await reproductionProblems(repoRoot, merge, commit, step, treePaths, options)));
+	// The backfill's output on the merge, once: the reproduction starts from it, and the footer rule reads which
+	// files it changes.
+	let backfill: Map<string, string> | Error | undefined;
+	if (step.kind === "backfill") {
+		try {
+			backfill = (await runSamiSectionBackfill({ repoRoot, commit: merge, tagsRemote: step.tagsRemote })).output;
+		} catch (error) {
+			backfill = error instanceof Error ? error : new Error(String(error));
+		}
+	}
+	problems.push(...(await reproductionProblems(repoRoot, merge, commit, step, treePaths, backfill, options)));
 	for (const edit of release?.edits ?? []) {
 		if (!treePaths.includes(edit.path)) problems.push(`${editArguments(edit)}: not a changelog of the tree`);
 	}
@@ -2673,7 +2708,13 @@ async function composeVerification(options: Parameters<typeof verifyCompose>[0])
 			problem(`${bytes} bytes, over the ${MAX_CHANGELOG_BYTES}-byte ceiling`);
 		}
 		if (treeRaw.includes("\r")) problem("holds a CR byte; no changelog the fixer writes has one");
-		else if (
+		else if (mergeRaw.startsWith(BYTE_ORDER_MARK) !== treeRaw.startsWith(BYTE_ORDER_MARK)) {
+			problem(
+				mergeRaw.startsWith(BYTE_ORDER_MARK)
+					? "starts with no byte-order mark, but the merge's file does: the fixer keeps one"
+					: "starts with a byte-order mark the merge's file does not have: the fixer adds none",
+			);
+		} else if (
 			treeRaw !== mergeRaw &&
 			(!treeDocument.canonical ||
 				treeRaw !==
@@ -2729,10 +2770,12 @@ async function composeVerification(options: Parameters<typeof verifyCompose>[0])
 				if (targetRaw === undefined) problem(`the archive footer's commit ${target.slice(0, 12)} is not here`);
 				else {
 					const targetFile = splitArchiveFooter(targetRaw);
-					// The backfill's collapse links the backfill's commit, which the guard commits on the merge. A footer
-					// that history simplification walked past a merge to a backfill made off the merge names a commit
-					// that does not descend from it.
-					if (step.kind === "backfill" && !(await descendsFrom(repoRoot, merge, target))) {
+					// The backfill's collapse links the backfill's commit for a file the backfill changed, and the guard
+					// commits that on the merge. A footer that history simplification walked past a merge to a backfill
+					// made off the merge names a commit that does not descend from it. A file the backfill left as it was
+					// links its own last commit, which can rightly be older than the merge.
+					const backfillChanged = backfill instanceof Map ? backfill.get(changelogPath) !== mergeRaw : true;
+					if (step.kind === "backfill" && backfillChanged && !(await descendsFrom(repoRoot, merge, target))) {
 						problem(
 							`the archive footer links ${target.slice(0, 12)}, which does not descend from the merge ${merge.slice(0, 12)}: commit the backfill's output on the merge, then collapse`,
 						);
@@ -3469,8 +3512,8 @@ function usage(): string {
 		"not read) and not $TMPDIR; it writes nothing and fetches no object (git --no-lazy-fetch: git 2.45",
 		"or later; an older git refuses the option and the verify exits 1). Each blob it reads, the baseline",
 		"blob a diff needs included, is read on its own first: in a partial clone the first blob it lacks",
-		"stops it, named (exit 1). <commit> must descend from <merge>; with the backfill, so must the commit",
-		"the new archive footer links.",
+		"stops it, named (exit 1); so does a tree it lacks. <commit> must descend from <merge>; with the",
+		"backfill, so must the commit a new archive footer links in a file the backfill changes.",
 		"It replays only the release owner's documented steps, as the release owner ran them, with the",
 		"same OMP_REPO and --max-bytes: --plain (the plain run: a collapse alone), --plain --layout-only",
 		"(the layout commit before a compose), --backfill-sami-sections [--tags-remote <remote>] (then",
