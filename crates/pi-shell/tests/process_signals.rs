@@ -4977,34 +4977,79 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 /// does not trap ends it wherever it is.
 const SENT: &str = "until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done";
 
-/// A command that must die of the signal: it blocks `INT` (Perl's
-/// `sigprocmask`) until `$F.sent` exists, which [`Run::go_signalled`]
-/// makes once its one signal has been sent, then unblocks it, so the
-/// pending `INT`, at its default, ends it there; where no `INT` is pending
-/// (ignored, or sent to the shell alone) it reads the FIFO the run holds
-/// open until then, and ends at its end. It forks nothing (it polls by
-/// `select`), so no child of its own whose end its shell could read as the
-/// signal's answer ([`SENT`]), and no time bound to outlast the run. The
-/// `/bin/sh` before its `exec`, if the signal finds it there, dies of it
-/// at once.
+/// A command that must die of the signal, which makes `mark` (a shell word,
+/// such as `"$F"`) once it is ready: it blocks `INT` (Perl's
+/// `sigprocmask`), opens the FIFO the run holds open (`$F.fifo`, which
+/// opens at once while the run holds it), and only then makes `mark`, so a
+/// run that waits for `mark` signals a command whose mask is set. It polls
+/// for `$F.sent`, which [`Run::go_signalled`] makes once its one signal has
+/// been sent, then unblocks `INT`, so a pending `INT`, at its default, ends
+/// it there: natively 0 to 10 ms after the send (its poll's period), not at
+/// the send. Where no `INT` is pending (ignored, or sent to the shell alone)
+/// it reads the FIFO it opened to its end, which comes once the run drops
+/// its end after the send, and ends with status 0. It forks nothing (it
+/// polls by `select`), so no child of its own whose end its shell could
+/// read as the signal's answer ([`SENT`]), and no time bound to outlast the
+/// run.
 ///
 /// So the command dies of the run's signal only once the signal has been
-/// sent to every process of the run, its shell among them. With `cat`
-/// alone (`/bin/cat "$F.fifo"`, which the signal killed wherever it found
-/// it) the real bash 5.2.21 under gVisor printed `moresub` for `sub` in
-/// `( trap 'echo sub' EXIT; … ; echo more ); echo after`, once in about
-/// 1,250 runs (Job `infra-psigint-r5-gvisor-rf2zk`, as uid 1000): its
-/// subshell acted on its `INT` only after it had reaped `cat` and left its
-/// wait, a late signal (an `INT` before its `wait_for` is acted on at
-/// `CHECK_TERMSIG` and prints `sub`, never `more`: bash's trap.c:800-801,
-/// sig.c:546, jobs.c:3795). The same row printed `moresub` 20 of 20 times
-/// with `cat` signalled first, and `sub`, dead of `INT`, 100 of 100 with it
-/// signalled first but holding `INT` as here (gVisor Job
-/// `infra-psigint-wait-review-7xsqj`).
-const BLOCKS: &str = "/usr/bin/perl -MPOSIX -e \"sigprocmask(SIG_BLOCK, \
-                      POSIX::SigSet->new(SIGINT)); select(undef, undef, undef, 0.01) until -e \
-                      \\$ARGV[0]; sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new(SIGINT)); exec \
-                      q(/bin/cat), \\$ARGV[1]\" \"$F.sent\" \"$F.fifo\"";
+/// sent to every process of the run, its shell among them. gVisor sends a
+/// group signal one member at a time with no lock across its loop
+/// (`pkg/sentry/syscalls/linux/sys_signal.go:126-144`, `Kill`,
+/// release-20261116.0, where Linux holds `tasklist_lock` across
+/// `__kill_pgrp_info`), so a
+/// command killed at the send can die, and be reaped, before its shell has
+/// its own copy: with `cat` alone (`/bin/cat "$F.fifo"`) the real bash
+/// 5.2.21 under gVisor printed `moresub` for `sub` in `( trap 'echo sub'
+/// EXIT; … ; echo more ); echo after`, once in about 1,250 runs (Job
+/// `infra-psigint-r5-gvisor-rf2zk`, as uid 1000): its subshell acted on its
+/// `INT` only after it had reaped `cat` and left its wait (an `INT` before
+/// its `wait_for` is acted on at `CHECK_TERMSIG` and prints `sub`, never
+/// `more`: bash's trap.c:800-801, sig.c:546, jobs.c:3795). The same row
+/// printed `moresub` 20 of 20 times with `cat` signalled first, and `sub`,
+/// dead of `INT`, 100 of 100 with it signalled first but holding `INT` as
+/// here (gVisor Job `infra-psigint-wait-review-7xsqj`).
+fn blocks(mark: &str) -> String {
+	format!(
+		"/usr/bin/perl -MPOSIX -e \"sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGINT)); open(my \
+		 \\$f, q(<), \\$ARGV[2]) or die; open(my \\$m, q(>), \\$ARGV[0]) or die; close(\\$m); \
+		 select(undef, undef, undef, 0.01) until -e \\$ARGV[1]; sigprocmask(SIG_UNBLOCK, \
+		 POSIX::SigSet->new(SIGINT)); 1 while <\\$f>\" {mark} \"$F.sent\" \"$F.fifo\""
+	)
+}
+
+/// The command [`blocks`] makes holds `INT` from the moment it makes its
+/// mark: an `INT` sent to it the moment `$F` exists leaves it running until
+/// `$F.sent` exists, then it dies of that `INT`. So a run that waits for
+/// `$F` signals a command whose mask is set, whatever else it observed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_command_that_must_die_holds_int_from_its_mark_on() {
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let started = dir.path().join("started");
+	let fifo = started.with_extension("fifo");
+	let held = held_fifo(&fifo);
+	let mut command = std::process::Command::new("/bin/sh")
+		.args(["-c", &format!("exec {}", blocks("\"$F\""))])
+		.env("F", &started)
+		.spawn()
+		.expect("start the command");
+	let pid = libc::pid_t::try_from(command.id()).expect("a pid");
+	let deadline = Instant::now() + TIMEOUT;
+	while !started.exists() {
+		assert!(Instant::now() < deadline, "the command never made its mark");
+		std::thread::yield_now();
+	}
+	// SAFETY: kill takes integer ids; the child is not reaped yet.
+	assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0, "signal the command");
+	std::thread::sleep(Duration::from_millis(200));
+	let lived = pty_support::live(pid);
+	fs::File::create(started.with_extension("sent")).expect("mark the signal sent");
+	drop(held);
+	let status = command.wait().expect("reap the command");
+	assert!(lived, "the command died of an INT sent once it had made its mark: {status:?}");
+	assert_eq!(status.signal(), Some(libc::SIGINT), "the command ended by {status:?}");
+}
 
 /// A signal case: `shell` runs `script` with `-c` and gets `sig` from
 /// outside (`group`: sent to its process group, else to the shell alone)
@@ -5197,20 +5242,13 @@ fn a_run_ends_no_process_outside_its_session_even_one_holding_its_entry() {
 	assert!(sibling_end.success(), "the sibling ended by {sibling_end:?}");
 }
 
-/// A signal the cleanup fails to send fails it, naming the process and the
-/// failure, rather than reading as a clean end: a `/bin/cat` in a session
-/// of its own, reading the held FIFO, whose every signal fails (`EPERM`, a
-/// sender the test gives), is named and still runs; a cleanup that sends
-/// the signal ends it ([`pty_support::end_session_sending`]).
+/// A `/bin/cat` reading `hold`, in a session of its own, with its pid and
+/// start time.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_failed_signal_fails_the_cleanup_naming_it() {
+fn cat_leading_a_session(hold: &Path) -> (std::process::Child, pty_support::Id) {
 	use std::os::unix::process::CommandExt as _;
-	let dir = tempfile::tempdir().expect("a directory for the FIFO");
-	let hold = dir.path().join("hold");
-	let held = held_fifo(&hold);
 	let mut cat = std::process::Command::new("/bin/cat");
-	cat.arg(&hold).stdout(std::process::Stdio::null());
+	cat.arg(hold).stdout(std::process::Stdio::null());
 	// SAFETY: setsid is async-signal-safe and changes only the child.
 	unsafe {
 		cat.pre_exec(|| {
@@ -5220,26 +5258,101 @@ fn a_failed_signal_fails_the_cleanup_naming_it() {
 			Ok(())
 		});
 	}
-	let mut cat = cat.spawn().expect("start cat");
+	let cat = cat.spawn().expect("start cat");
 	let pid = libc::pid_t::try_from(cat.id()).expect("a pid");
-	let refused = pty_support::end_session_sending(
-		pid,
+	let id = pty_support::process_id(pid).expect("cat's start time");
+	(cat, id)
+}
+
+/// A signal the cleanup fails to send fails it, naming the process and the
+/// failure, rather than reading as a clean end: a `/bin/cat` leading a
+/// session of its own, reading the held FIFO, whose every signal fails
+/// (`EPERM`, a sender the test gives), is named and still runs; a cleanup
+/// that sends the signal ends it ([`pty_support::end_session_with`]). The
+/// first look runs whole whatever its deadline, so a short one still names
+/// the process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_failed_signal_fails_the_cleanup_naming_it() {
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	let refused = pty_support::end_session_with(
+		leader,
 		Instant::now() + Duration::from_millis(300),
+		&mut pty_support::list_processes,
 		&mut |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
 	);
-	let lived = pty_support::live(pid);
-	let ended = pty_support::end_session(pid, Instant::now() + TIMEOUT);
+	let lived = pty_support::live(leader.0);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
 	let status = cat.wait().expect("reap cat");
 	drop(held);
 	let refusal = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
 	let failure = refused.expect_err("a cleanup whose every signal failed ended clean");
 	assert!(
-		failure.contains(&pid.to_string()) && failure.contains(&refusal),
-		"the cleanup's failure names not process {pid} and its refusal: {failure}"
+		failure.contains(&leader.0.to_string()) && failure.contains(&refusal),
+		"the cleanup's failure names not process {} and its refusal: {failure}",
+		leader.0
 	);
-	assert!(lived, "process {pid} ended though no signal reached it");
+	assert!(lived, "process {} ended though no signal reached it", leader.0);
 	assert!(ended.is_ok(), "the cleanup that sent the signal failed: {ended:?}");
 	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// A cleanup that cannot list the processes fails, naming the failure,
+/// rather than reading as a clean end: with the list failing (`EMFILE`, a
+/// lister the test gives) a `/bin/cat` leading a session of its own runs on
+/// and the cleanup names the error; a cleanup that lists ends it
+/// ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_list_the_processes_fails() {
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	let blind = pty_support::end_session_with(
+		leader,
+		Instant::now() + Duration::from_millis(300),
+		&mut || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+		&mut |_| Ok(()),
+	);
+	let lived = pty_support::live(leader.0);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	let status = cat.wait().expect("reap cat");
+	drop(held);
+	let error = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+	let failure = blind.expect_err("a cleanup that could not list the processes ended clean");
+	assert!(failure.contains(&error), "the cleanup's failure names not the list's error: {failure}");
+	assert!(lived, "process {} ended though the cleanup listed nothing", leader.0);
+	assert!(ended.is_ok(), "the cleanup that listed failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// A session's id names it only while its leader is unreaped: once the
+/// leader is reaped and its members are gone, the id can be another
+/// session's, so the cleanup refuses a session whose leader, named by pid
+/// and start time, is gone, and signals nothing. A `/bin/cat` leading a
+/// session of its own is killed and reaped; the cleanup of its session then
+/// fails, saying so ([`pty_support::end_session`]). A run keeps its shell
+/// unreaped until its cleanup has ended ([`Run::go_signalled`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_refuses_a_session_whose_leader_is_reaped() {
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	cat.kill().expect("kill cat");
+	cat.wait().expect("reap cat");
+	drop(held);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	let failure = ended.expect_err("the cleanup of a session whose leader was reaped ended clean");
+	assert!(
+		failure.contains("gone"),
+		"the cleanup's failure says not its leader is gone: {failure}"
+	);
 }
 
 /// Run each case under obash and, where it exists, the real shell: both
@@ -5493,7 +5606,7 @@ fn an_execd_program_leaves_no_exit_trap_to_run() {
 /// shell's group. The command makes `$F` once it has started, and each
 /// shell is signalled only once it and all it runs have blocked
 /// ([`Run::when_blocked`]); a command that must die of the `INT` blocks
-/// on the run's FIFO and can end by nothing else ([`BLOCKS`]), and one
+/// once the run has sent it and can end by nothing else ([`blocks`]), and one
 /// that catches or ignores it waits for the run to send it ([`SENT`]).
 #[test]
 fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
@@ -5506,10 +5619,10 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	let hold = &child;
 	let quiet =
 		format!("/bin/sh -c 'trap : INT; : > \"$F\"; {SENT}; /bin/sleep 1; echo child-done'");
-	// One that dies of `INT` (`cat` takes it at its default), with no shell
-	// of its own between it and the signal and no end but the signal
-	// ([`BLOCKS`]).
-	let dies = BLOCKS;
+	// One that dies of `INT` once the run has sent it, which makes `$F` once
+	// its mask is set, with no shell of its own between it and the signal
+	// and no end but the signal or the run's end ([`blocks`]).
+	let dies = blocks("\"$F\"");
 	let script = format!("trap 'echo x' EXIT; {child}; echo after");
 	let case = |script, group, stdout, end| SentCase {
 		shell: "bash",
@@ -5536,27 +5649,22 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	// last stage reading its input itself and the first waiting on a FIFO.
 	// bash's timing, not the run's; obash prints the golden.
 	let pipeline =
-		format!("trap 'echo x' EXIT; /bin/sh -c ': > \"$F.a\"; exec {BLOCKS}' | {last}; echo after");
+		format!("trap 'echo x' EXIT; /bin/sh -c 'exec {}' | {last}; echo after", blocks("\"$F.a\""));
 	let raced = [(pipeline.clone(), &b"after\nx\n"[..], Exit(0))];
 	let cases = vec![
 		case(script.clone(), false, b"child-done\nafter\nx\n", Exit(0)),
 		case(script, true, b"child-int\nchild-done\nafter\nx\n", Exit(0)),
+		case(format!("trap 'echo x' EXIT; /bin/sh -c 'exec {dies}'; echo after"), true, b"x\n", died),
 		case(
-			format!("trap 'echo x' EXIT; /bin/sh -c ': > \"$F\"; exec {BLOCKS}'; echo after"),
-			true,
-			b"x\n",
-			died,
-		),
-		case(
-			format!("trap 'echo x' EXIT; ( : > \"$F\"; {dies}; echo after-sleep ); echo after"),
+			format!("trap 'echo x' EXIT; ( {dies}; echo after-sleep ); echo after"),
 			true,
 			b"x\n",
 			died,
 		),
 		case(
 			format!(
-				"trap 'echo x' EXIT; printf 'a\\nb\\n' | while read -r l; do : > \"$F\"; {dies}; echo \
-				 $l; done; echo after"
+				"trap 'echo x' EXIT; printf 'a\\nb\\n' | while read -r l; do {dies}; echo $l; done; \
+				 echo after"
 			),
 			true,
 			b"x\n",
@@ -5651,7 +5759,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 			b"child-int\nchild-done\nmore\nafter\n",
 			Exit(0),
 		),
-		case(format!("/bin/sh -c ': > \"$F\"; exec {BLOCKS}'; echo after"), true, b"", died),
+		case(format!("/bin/sh -c 'exec {dies}'; echo after"), true, b"", died),
 		case(
 			format!("exec 3>&1; v=$({hold} >&3); echo after $v"),
 			true,
@@ -5692,10 +5800,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		// A subshell that dies of it through its own EXIT trap: its parent
 		// reads a death by `SIGINT`, also where the trap runs a program.
 		case(
-			format!(
-				"( trap 'echo sub' EXIT; /bin/sh -c ': > \"$F\"; exec {BLOCKS}'; echo more ); echo \
-				 after"
-			),
+			format!("( trap 'echo sub' EXIT; /bin/sh -c 'exec {dies}'; echo more ); echo after"),
 			true,
 			b"sub\n",
 			died,
@@ -5834,13 +5939,33 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	run_sent_raced(cases, &raced);
 }
 
+/// A command that must die of an `INT` it never gets ends all the same, and
+/// its shell goes on: the `INT` goes to the shell alone, and the command
+/// ([`blocks`]), with no `INT` pending once the run has sent it, reads the
+/// run's FIFO to the end the run gives it and ends with status 0, so bash,
+/// whose foreground command did not die of `INT`, prints `after`. A
+/// command that opened the FIFO only once the run had let it go would wait
+/// for a writer for ever.
+#[test]
+fn a_command_that_never_gets_the_int_ends_with_the_run() {
+	run_sent(vec![SentCase {
+		shell:  "bash",
+		script: format!("/bin/sh -c 'exec {}'; echo after", blocks("\"$F\"")),
+		sig:    libc::SIGINT,
+		group:  false,
+		stdout: b"after\n",
+		end:    Exit(0),
+		waits:  true,
+	}]);
+}
+
 /// A command that must die of the group's `INT` only after shell work of its
 /// own: its `/bin/sh` traps the `INT`, and its trap forks and waits for a
 /// `/bin/sleep 0.2`, resets `INT` and sends it to itself, so it dies of the
 /// signal 200 ms after it came, still running, with a child of its own, when
 /// the shell that waits for it takes the signal. A trap runs whatever the
 /// polled sleep did, so no `/bin/sh` swallows the signal (the reason
-/// [`BLOCKS`] replaced [`SENT`] for a command that must die of it). `mark`
+/// [`blocks`] replaced [`SENT`] for a command that must die of it). `mark`
 /// is the file it makes once it has started, if any.
 fn dies_later(mark: Option<&str>) -> String {
 	let make = mark.map_or_else(String::new, |m| format!(": > \"{m}\"; "));
@@ -5854,10 +5979,10 @@ fn dies_later(mark: Option<&str>) -> String {
 /// whose foreground command dies of the `INT`, with a command that dies of it
 /// only after work of its own ([`dies_later`]): the shell acts on the `INT`
 /// it held once the command it waited for died of it, however long after the
-/// signal, and not when the signal came. In those rows the command is `cat`
-/// on the run's FIFO ([`BLOCKS`]), which the `kill` that sends the signal
-/// also kills, so a shell that decides from whether its command still runs
-/// when it takes the `INT` passes them; this command still runs then. Each
+/// signal, and not when the signal came. In those rows the command
+/// ([`blocks`]) dies within 10 ms of the send, so a shell that decides from
+/// whether its command still runs when it takes the `INT` can pass them;
+/// this command runs on for its own work then. Each
 /// row runs alone, and the test names every row that fails.
 #[test]
 fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
@@ -5875,7 +6000,7 @@ fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
 	};
 	let died = Signal(libc::SIGINT);
 	let pipeline = format!("trap 'echo x' EXIT; {} | {last}; echo after", dies_later(Some("$F.a")));
-	// bash's own timing, as for the row of `BLOCKS` it stands beside.
+	// bash's own timing, as for the row of `blocks` it stands beside.
 	let raced = [(pipeline.clone(), &b"after\nx\n"[..], Exit(0))];
 	let rows = [
 		(

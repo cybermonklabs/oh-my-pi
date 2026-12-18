@@ -70,7 +70,9 @@ pub use self::vt::Screen;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports, reason = "each test crate uses a subset")]
 pub use self::{
-	ownership::{Id, Sender, end_session, end_session_sending, live, process_id},
+	ownership::{
+		Id, Lister, Sender, end_session, end_session_with, list_processes, live, process_id,
+	},
 	still::{now, switches_absent},
 };
 

@@ -441,12 +441,12 @@ fn wait_parked_waits_for_the_poll_not_a_futex_before_it() {
 	if let Some(file) = std::env::var_os(GATE) {
 		let file = std::path::PathBuf::from(file);
 		// SAFETY: fork; the child makes threads and files and ends with
-		// `_exit`, never returning into `libtest`.
+		// `_exit`, never returning into `libtest`, a panic included.
 		match unsafe { libc::fork() } {
 			0 => {
-				gated(&file);
+				let fine = std::panic::catch_unwind(|| gated(&file)).is_ok();
 				// SAFETY: ends the forked process at once.
-				unsafe { libc::_exit(0) }
+				unsafe { libc::_exit(i32::from(!fine)) }
 			},
 			-1 => panic!("fork: {}", io::Error::last_os_error()),
 			forked => {
@@ -454,7 +454,12 @@ fn wait_parked_waits_for_the_poll_not_a_futex_before_it() {
 				io::Write::flush(&mut io::stdout()).expect("flush the pid");
 				let mut status = 0;
 				// SAFETY: waits for the child forked above.
-				unsafe { libc::waitpid(forked, &raw mut status, 0) };
+				let waited = unsafe { libc::waitpid(forked, &raw mut status, 0) };
+				assert_eq!(waited, forked, "wait for the stand-in: {}", io::Error::last_os_error());
+				assert!(
+					libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+					"the stand-in {forked} ended with wait status {status:#x}"
+				);
 			},
 		}
 		return;

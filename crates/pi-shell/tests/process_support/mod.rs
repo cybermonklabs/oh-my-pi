@@ -17,7 +17,8 @@ use std::{
 
 use crate::{
 	pty_support::{
-		TIMEOUT, end_session, every_signal_at_its_default, wait_blocked, wait_until_it_waits,
+		Id, TIMEOUT, end_session, every_signal_at_its_default, process_id, wait_blocked,
+		wait_until_it_waits,
 	},
 	zsh_oracle,
 };
@@ -298,14 +299,20 @@ impl Run {
 	/// at once rather than at a timeout.
 	///
 	/// The shell starts a session of its own (`setsid`), whose processes are
-	/// the run's and no other's; once the shell has ended, or the run fails,
-	/// each of them still running is ended ([`Leftovers`]): a command the
-	/// shell left in the background, or the shell itself after a failure.
-	/// One it cannot end fails the test, named
+	/// the run's and no other's, and leads it (a session leader: obash takes
+	/// a `HUP` differently there, `process::signals`; the callers send only
+	/// `INT` and `TERM`). Once the shell has ended and its output has (a
+	/// command that outlives the shell, writing to the same output, is read
+	/// to its end, as before), or the run fails, each process of the session
+	/// still running is ended ([`Leftovers`]): a command the shell left in
+	/// the background with its output elsewhere, or the shell itself after a
+	/// failure. The shell is reaped only after that, so its pid, the
+	/// session's id, names no other session meanwhile. One process it cannot
+	/// end, or cannot read, fails the test, named
 	/// ([`Self::go_signalled_ending`]).
 	///
 	/// A command that must die of the signal blocks it until `$F.sent`
-	/// exists (`process_signals`' `BLOCKS`): it dies of the run's one signal
+	/// exists (`process_signals`' `blocks`): it dies of the run's one signal
 	/// only once that signal has been sent to every process of the run.
 	pub fn go_signalled(&self, started: &Path, sig: libc::c_int, group: bool) -> Outcome {
 		let (out, ended) = self.go_signalled_ending(started, sig, group);
@@ -332,11 +339,20 @@ impl Run {
 			.spawn()
 			.expect("start the shell");
 		let pid = libc::pid_t::try_from(child.id()).expect("a pid");
-		let mut leftovers = Leftovers { session: pid, ended: false };
+		// Named before it can end: a zombie keeps its pid and start time.
+		let leader = process_id(pid).expect("the shell's start time");
+		let mut leftovers = Leftovers { leader, ended: false };
+		let readers = [child.stdout.take().map(drain), child.stderr.take().map(drain)];
 		while !started.exists() {
-			if let Some(status) = child.try_wait().expect("look at the shell") {
-				let out = child.wait_with_output().expect("read the shell's output");
-				panic!("the shell ended ({status}) before {} existed: {out:?}", started.display());
+			if ended_unreaped(pid, false) {
+				let ended = leftovers.end();
+				let status = child.wait().expect("reap the shell");
+				let [out, err] = readers.map(joined);
+				panic!(
+					"the shell ended ({status}) before {} existed: {:?}; its cleanup: {ended:?}",
+					started.display(),
+					(String::from_utf8_lossy(&out), String::from_utf8_lossy(&err))
+				);
 			}
 			std::thread::sleep(Duration::from_millis(5));
 		}
@@ -352,9 +368,13 @@ impl Run {
 		assert_eq!(sent, 0, "signal the shell: {}", std::io::Error::last_os_error());
 		std::fs::File::create(started.with_extension("sent")).expect("mark the signal sent");
 		drop(fifo);
-		let out = outcome(child.wait_with_output().expect("wait for the shell"));
+		// The output first: a command that outlives the shell (the shell died
+		// of a signal its foreground command caught) writes on to it.
+		let [stdout, stderr] = readers.map(joined);
+		ended_unreaped(pid, true);
 		let ended = leftovers.end();
-		(out, ended)
+		let status = child.wait().expect("reap the shell");
+		(outcome(std::process::Output { status, stdout, stderr }), ended)
 	}
 
 	/// Start it with its standard output and error piped, for a caller that
@@ -371,33 +391,81 @@ impl Run {
 }
 
 /// The processes of a run of [`Run::go_signalled`], ended at
-/// [`Self::end`], or when this drops: the run's shell started session
-/// `session` (its pid), and each live process of it is killed until none
-/// is left, for at most [`TIMEOUT`] (`pty_support::end_session`). So none
-/// outlives its test: a command the shell left running in the background,
-/// with its output elsewhere and nothing waiting for it, would otherwise
-/// wait for `$F.sent` once the run's directory is gone, for ever (the real
-/// bash's `& wait` rows of `process_signals`' INT test left thousands over
-/// repeated runs).
+/// [`Self::end`], or when this drops: the run's shell `leader` started a
+/// session, whose id is its pid, and each live process of it is killed
+/// until none is left, for at most [`TIMEOUT`] (`pty_support::end_session`).
+/// So none outlives its test: a command the shell left running in the
+/// background, with its output elsewhere and nothing waiting for it, would
+/// otherwise wait for `$F.sent` once the run's directory is gone, for ever
+/// (the real bash's `& wait` rows of `process_signals`' INT test left
+/// thousands over repeated runs).
 ///
 /// The session is the run's alone: a session can only be started, not
 /// joined, so its processes are those the shell started that stayed in it,
 /// and no process of the test's session, nor of another run's, is one of
-/// them. A process of the run that starts a session of its own is missed:
-/// a leak, never a kill of another's process.
+/// them. Its id names it while the leader is unreaped, which the run sees
+/// to (`end_session` refuses a session whose leader is gone). A process of
+/// the run that starts a session of its own is missed: a leak, never a kill
+/// of another's process.
 struct Leftovers {
-	session: libc::pid_t,
+	leader: Id,
 	/// [`Self::end`] ran.
-	ended:   bool,
+	ended:  bool,
 }
 
 impl Leftovers {
 	/// End the run's processes: `Ok` once none is left; `Err` naming each
-	/// still there at [`TIMEOUT`], with its failed signal where one failed.
+	/// still there at [`TIMEOUT`], with its failed signal where one failed,
+	/// and each read that failed.
 	fn end(&mut self) -> Result<(), String> {
 		self.ended = true;
-		end_session(self.session, Instant::now() + TIMEOUT)
+		end_session(self.leader, Instant::now() + TIMEOUT)
 	}
+}
+
+/// Whether child `pid` has ended, waiting for it with `block`, without
+/// reaping it (`waitid` with `WNOWAIT`): a zombie keeps its pid.
+fn ended_unreaped(pid: libc::pid_t, block: bool) -> bool {
+	let id = libc::id_t::try_from(pid).expect("a pid");
+	let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
+	loop {
+		// SAFETY: an all-zero siginfo_t is valid for waitid to fill.
+		let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+		// SAFETY: `info` is a valid siginfo_t; `pid` is this process's
+		// child.
+		if unsafe { libc::waitid(libc::P_PID, id, &raw mut info, flags) } == 0 {
+			return signalled_pid(&info) != 0;
+		}
+		let e = std::io::Error::last_os_error();
+		assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "wait for the shell: {e}");
+	}
+}
+
+/// The pid `waitid` filled in (`si_pid`): 0 where no child was ready.
+#[cfg(target_os = "linux")]
+const fn signalled_pid(info: &libc::siginfo_t) -> libc::pid_t {
+	// SAFETY: waitid filled the fields of a child's state change.
+	unsafe { info.si_pid() }
+}
+
+/// The pid `waitid` filled in (`si_pid`): 0 where no child was ready.
+#[cfg(not(target_os = "linux"))]
+const fn signalled_pid(info: &libc::siginfo_t) -> libc::pid_t {
+	info.si_pid
+}
+
+/// Read `pipe` to its end on a thread of its own.
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+	std::thread::spawn(move || {
+		let mut all = Vec::new();
+		pipe.read_to_end(&mut all).expect("read the shell's output");
+		all
+	})
+}
+
+/// What [`drain`] read, or nothing where there was no pipe.
+fn joined(reader: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+	reader.map_or_else(Vec::new, |r| r.join().expect("the output's reader"))
 }
 
 impl Drop for Leftovers {
