@@ -45,7 +45,7 @@ import {
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
-import type { Shell, TranscriptBlock } from "../../ui/shell";
+import { BlockIndex, type Shell, type TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { normalizeBlobExtension } from "../../utils/image-format";
@@ -1009,7 +1009,7 @@ export class UiHelpers {
 			if (generation !== this.#replayGeneration) return;
 
 			transcript.stage();
-			ctx.transcriptBlocks = new WeakMap();
+			ctx.transcriptBlocks = new BlockIndex();
 			ctx.pendingTools = new Map();
 			// Drops deferred `!`/`$` runs with the old transcript, then repaints the queued-message
 			// bar from the live session queue: a mid-turn rebuild (rewind, /tree) keeps the queue,
@@ -1050,7 +1050,7 @@ export class UiHelpers {
 				if (generation !== this.#replayGeneration) return;
 				transcript.abort();
 				transcript.stage();
-				ctx.transcriptBlocks = new WeakMap();
+				ctx.transcriptBlocks = new BlockIndex();
 				ctx.pendingTools.clear();
 			}
 

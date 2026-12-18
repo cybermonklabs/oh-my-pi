@@ -18,7 +18,7 @@ import {
 	type TranscriptEntryLike,
 	transcriptEntryMessage,
 } from "../../session/transcript/transcript-entry";
-import { type Shell, showsAnything, Transcript, type TranscriptBlock, ViewList } from "../../ui/shell";
+import { BlockIndex, type Shell, showsAnything, Transcript, type TranscriptBlock, ViewList } from "../../ui/shell";
 import type { ReplayContext, ReplayTarget } from "../utils/ui-helpers";
 import type { MessageFaceEnv } from "./messages";
 import { type DisplayFlags, TranscriptPresenter } from "./transcript";
@@ -104,7 +104,7 @@ export class TranscriptReplica {
 			get toolActivity() {
 				return mode.toolActivity;
 			},
-			transcriptBlocks: new WeakMap<AgentMessage, TranscriptBlock>(),
+			transcriptBlocks: new BlockIndex<AgentMessage>(),
 			present: (factory, options) => {
 				const block = options?.before
 					? transcript.insertBefore(options.before, factory, options)

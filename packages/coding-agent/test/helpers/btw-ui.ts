@@ -8,7 +8,7 @@ import type { BtwNoteAction } from "@oh-my-pi/pi-coding-agent/modes/view-model/o
 import type { InteractiveModeContext, PresentOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { printRows } from "@oh-my-pi/pi-coding-agent/ui/print-rows";
 import type { BtwHistoryModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/btw-history-panel-model";
-import type { Shell, TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { BlockIndex, type Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import { propsOf, termOf } from "@oh-my-pi/pi-coding-agent/ui/styles/panels/common";
 import type { TspMenuEntry } from "@oh-my-pi/pi-wire";
 
@@ -16,7 +16,7 @@ import type { TspMenuEntry } from "@oh-my-pi/pi-wire";
 export function btwShellMembers(shell: Shell): Pick<InteractiveModeContext, "shell" | "present" | "transcriptBlocks"> {
 	return {
 		shell,
-		transcriptBlocks: new WeakMap(),
+		transcriptBlocks: new BlockIndex(),
 		present(factory, options?: PresentOptions): TranscriptBlock {
 			const block = options?.before
 				? shell.transcript.insertBefore(options.before, factory)

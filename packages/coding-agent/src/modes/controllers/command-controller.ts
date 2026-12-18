@@ -116,7 +116,7 @@ import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
-import { cfgTerminalShowImages } from "../settings";
+import { cfgTerminalShowImages, cfgTuiScrollbackRows } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
@@ -541,9 +541,15 @@ export class CommandController {
 				this.ctx.showError("No messages to dump yet.");
 				return;
 			}
+			// The terminal renderer drops the oldest blocks past its scrollback cap: say the dump lacks them.
+			const released = this.ctx.shell.transcript.releasedCount;
+			const note =
+				released > 0
+					? `The ${released} oldest blocks are not in this dump: they left memory past tui.scrollbackRows (${cfgTuiScrollbackRows.get(this.ctx.settings)} rows).`
+					: undefined;
 			const tmpPath = path.join(os.tmpdir(), `${Snowflake.next()}-tmp.txt`);
-			await Bun.write(tmpPath, `${rendered}\n`);
-			this.ctx.showStatus(`Debug transcript written to:\n${tmpPath}`);
+			await Bun.write(tmpPath, note ? `${note}\n\n${rendered}\n` : `${rendered}\n`);
+			this.ctx.showStatus(`Debug transcript written to:\n${tmpPath}${note ? `\n${note}` : ""}`);
 		} catch (error: unknown) {
 			this.ctx.showError(
 				`Failed to write debug transcript: ${error instanceof Error ? error.message : "Unknown error"}`,

@@ -425,6 +425,14 @@ export const cfgTuiResizeScrollback = register({
 	},
 });
 
+export const cfgTuiScrollbackRows = register({
+	id: "tui.scrollbackRows",
+	type: "number",
+	default: 10_000,
+	description:
+		"Rows of scrollback the terminal keeps above its screen (default 10000). A settled inline transcript block whose every row lies more than this many rows plus the screen's height above the newest one leaves memory and is not redrawn on a resize or theme change; its rows stay in scrollback until the terminal drops them. Set to 0 to keep every block.",
+});
+
 export const cfgTuiScreen = register({
 	id: "tui.screen",
 	prepaint: true,

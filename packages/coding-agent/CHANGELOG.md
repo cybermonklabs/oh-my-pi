@@ -29,6 +29,7 @@
 
 ### Added
 
+- Added `tui.scrollbackRows` (default 10000), the rows of scrollback your terminal keeps: a long inline session drops from memory the transcript blocks whose every row is past that much scrollback above the screen, and a resize or theme redraw writes only the rest; older rows stay in the terminal's scrollback until it drops them. `/debug` transcript dumps say how many blocks left. `0` keeps every block, as before.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.

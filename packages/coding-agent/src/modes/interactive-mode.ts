@@ -364,6 +364,7 @@ import {
 	cfgTuiRenderEmbeds,
 	cfgTuiRenderSvg,
 	cfgTuiResizeScrollback,
+	cfgTuiScrollbackRows,
 	cfgTuiScreen,
 	cfgTuiCopyOnSelect,
 	cfgTuiWheelLines,
@@ -473,6 +474,7 @@ import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
 import { showSheet } from "../ui/overlays/sheet";
 import {
+	BlockIndex,
 	type BlockOptions,
 	type InputInterceptor,
 	mountNode,
@@ -558,6 +560,7 @@ const cfgLiveUiSettings = combine({
 	"tui.wheelLines": cfgTuiWheelLines,
 	"tui.scrollbar": cfgTuiScrollbar,
 	"tui.exitTranscript": cfgTuiExitTranscript,
+	"tui.scrollbackRows": cfgTuiScrollbackRows,
 	"tui.fullscreenMouse": cfgTuiFullscreenMouse,
 	"tui.titleState": cfgTuiTitleState,
 	"tui.titleSpinner": cfgTuiTitleSpinner,
@@ -918,7 +921,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	yieldCompaction: YieldCompaction | undefined = undefined;
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, PendingTool>();
-	transcriptBlocks = new WeakMap<AgentMessage, TranscriptBlock>();
+	transcriptBlocks = new BlockIndex<AgentMessage>();
 	bashRun: ExecRun | undefined = undefined;
 	pythonRun: ExecRun | undefined = undefined;
 	isPythonMode = false;
@@ -2059,6 +2062,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.scrollbar.set(cfgTuiScrollbar.get(this.settings));
 		this.#frame.exitTranscript.set(cfgTuiExitTranscript.get(this.settings));
 		this.#frame.fullscreenMouse.set(cfgTuiFullscreenMouse.get(this.settings));
+		const scrollbackRows = cfgTuiScrollbackRows.get(this.settings);
+		this.#frame.historyRows.set(scrollbackRows > 0 ? scrollbackRows : Infinity);
 		const hyperlinks = cfgTuiHyperlinks.get(this.settings);
 		this.#frame.hyperlinks.set(hyperlinks === "off" ? false : hyperlinks === "always" ? true : undefined);
 		this.#frame.textSizing.set(cfgTuiTextSizing.get(this.settings));
@@ -3668,6 +3673,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"tui.scrollbar",
 				"tui.exitTranscript",
 				"tui.fullscreenMouse",
+				"tui.scrollbackRows",
 			)
 		)
 			this.#syncFrameSettings();
@@ -4010,7 +4016,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			live.delete(resolved.block);
 		}
-		this.transcriptBlocks = new WeakMap();
+		this.transcriptBlocks = new BlockIndex();
 		this.#frame.welcomeBlock = undefined;
 		// One update for the whole replay: in Tern each update walks the whole transcript.
 		batch(() => {
@@ -6937,7 +6943,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	resetTranscript(): void {
-		this.transcriptBlocks = new WeakMap();
+		this.transcriptBlocks = new BlockIndex();
 		this.#frame.welcomeBlock = undefined;
 		this.#headerBlocks = [];
 		this.shell.transcript.clear();

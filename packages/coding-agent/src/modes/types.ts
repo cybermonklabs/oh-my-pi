@@ -73,6 +73,7 @@ import type {
 import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
+	BlockIndex,
 	BlockOptions,
 	InputInterceptor,
 	OverlayHandle,
@@ -708,8 +709,8 @@ export interface InteractiveModeContext {
 	/** While a queued compaction runs, the conversation the input it held in `compactionQueuedMessages`
 	 *  belongs to; checked when that input is flushed. */
 	compactionQueueOrigin: ConversationPosition | undefined;
-	/** The block showing each rendered message (user, assistant, custom, summaries). Replaces `transcriptMessageComponents`. */
-	transcriptBlocks: WeakMap<AgentMessage, TranscriptBlock>;
+	/** The block showing each rendered message (user, assistant, custom, summaries), while it is mounted. */
+	transcriptBlocks: BlockIndex<AgentMessage>;
 	/** Live tool calls by tool call id (several read ids share one group handle). */
 	pendingTools: Map<string, PendingTool>;
 	/** The user `!` run in progress, if any (its block draws it). */

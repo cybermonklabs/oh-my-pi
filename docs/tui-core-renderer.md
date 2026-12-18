@@ -43,8 +43,9 @@ interface FramePlan {
 `viewport` is the complete mutable screen image for this frame. An `append`
 history batch holds the rows of settled blocks retiring whole, or rows of a
 streaming block's stable head. A `replay` batch holds the complete ledger at
-the current width: every committed block, then whatever retires in the same
-frame (a streaming head's stable rows under pressure among it).
+the current width: every committed block (under a history cap, the newest
+within it: section 6), then whatever retires in the same frame (a streaming
+head's stable rows under pressure among it).
 
 A history batch has a monotonic id. `present()` returns the id once the writer
 wrote it (the acknowledgement); the backend keeps offering the same batch until
@@ -67,7 +68,8 @@ Block states, per `main` node:
   a prefix of `main` (the commit frontier), in commit order. A block inserted
   above committed blocks (or above the block partly in history), a removal of
   that block, or committed blocks changing places replays history, so every
-  block is written once, in order.
+  block is written once, in order. The oldest blocks a history cap releases
+  leave `main` without a replay (section 6).
 
 Streaming heads: a painter may report `Block.stable`, leading rows that later
 input can no longer change (`md` with `stream`, the coding agent's assistant
@@ -484,6 +486,24 @@ the graceful transcript flush recreates eligible images on the normal screen.
 Never retransmit full base64 image data on every frame. Kitty Unicode
 placeholders remain capability-gated and can be overridden with the existing
 image environment settings.
+
+Committed blocks stay in `main` so a replay can write them again, which keeps
+every block of a long session in memory. A program bounds that with
+`TermBackendOptions.historyCap` (the coding agent's `tui.scrollbackRows`), the
+rows of scrollback the terminal keeps above its screen. The backend counts the
+rows each committed block wrote to history, its separator and the rows of a
+head it wrote in earlier batches included, at the width they were written. A
+committed block whose every row lies more than the cap plus the screen's rows
+above the newest committed row goes to `historyCap.release`, which removes it
+from `main` before it returns; every frame checks this, so a lowered cap or a
+shorter screen releases blocks with no history written. Their rows stay in
+terminal history, which the terminal drops past its own depth anyway, and no
+replay writes them again: a replay writes the committed blocks with a row
+within that reach at the current width (always the newest one with rows) and
+releases the rest once it is written. The last block with rows in history is
+never released, so the separator above the live tail is unchanged; removing
+released blocks from `main` leaves the committed rest its prefix, so it
+replays nothing.
 
 ## 7. Core invariants
 

@@ -5,7 +5,13 @@ import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@
 import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import {
+	BlockIndex,
+	Overlays,
+	Shell,
+	Transcript,
+	type TranscriptBlock,
+} from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
@@ -280,5 +286,36 @@ describe("Shell", () => {
 		expect(settled).toEqual(["stop", "start"]);
 
 		await shell.stop();
+	});
+
+	it("drops the oldest transcript blocks past the scrollback cap and lets go of them", async () => {
+		const term = memoryTerminal({ columns: 80, rows: 24 });
+		const shell = new Shell();
+		await shell.start({ theme: currentTheme, native: false, driver: term.options, historyRows: () => 16 });
+		try {
+			// Messages outlive their blocks: the index of the blocks drawing them must not keep a dropped one.
+			const byMessage = new BlockIndex<object>();
+			const messages = Array.from({ length: 400 }, () => ({}));
+			const blocks = messages.map((message, i) => {
+				const block = shell.transcript.append(() => <text text={`block ${i}`} />);
+				shell.transcript.settle(block);
+				byMessage.set(message, block);
+				return block;
+			});
+			await shell.nextFrame();
+			await shell.nextFrame();
+			const kept = shell.transcript.blocks();
+			// 16 rows of scrollback above the 24-row screen hold 20 one-row blocks with their separators; the
+			// screen shows a dozen more.
+			expect(kept.length).toBeLessThan(40);
+			expect(kept).toEqual(blocks.slice(blocks.length - kept.length));
+			expect(blocks[0]!.node.disposed).toBe(true);
+			expect(byMessage.get(messages[0]!)).toBeUndefined();
+			expect(byMessage.get(messages.at(-1)!)).toBe(blocks.at(-1));
+			// Nothing replaces or redraws a dropped block in place: its rows are in scrollback.
+			expect(shell.transcript.retired(blocks[0]!)).toBe(true);
+		} finally {
+			await shell.stop();
+		}
 	});
 });

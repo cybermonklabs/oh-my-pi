@@ -7,7 +7,9 @@
  * into scrollback, where they can no longer change; Tern drops its retained
  * description. Changing or removing a block whose rows already reached
  * scrollback needs a history replay, which {@link Transcript.redraw} and
- * {@link Transcript.truncate} run once per batch.
+ * {@link Transcript.truncate} run once per batch. Blocks past the terminal
+ * renderer's history cap leave without a replay ({@link Transcript.release}):
+ * their rows stay in scrollback, which drops them in turn.
  *
  * A settled block whose content still has work in flight that changes its
  * rows ({@link holdSettle}: a figure whose raster has not landed) stays
@@ -149,6 +151,13 @@ export class Transcript {
 	readonly #target = signal(this.#shown);
 	readonly #byNode = new WeakMap<UiNode, TranscriptBlock>();
 	readonly #holds = new WeakMap<UiNode, BlockHolds>();
+	/**
+	 * Nodes of blocks dropped by {@link release}: off the shown list and disposed, their rows only in
+	 * the terminal's scrollback (a handle elsewhere may still reach the disposed block).
+	 */
+	readonly #released = new WeakSet<UiNode>();
+	/** How many blocks of the shown transcript {@link release} dropped since it was last replaced. */
+	#releasedCount = 0;
 	/** Native wrappers of compact runs, keyed by the run's first member. */
 	#wrappers = new Map<UiNode, CompactRun>();
 	#host: TranscriptHost | undefined;
@@ -201,7 +210,10 @@ export class Transcript {
 		const previous = shown.filter(block => !block.head);
 		const retired = !options?.preserve && previous.some(block => this.#host?.retired(block.node) ?? false);
 		this.#shown.push(...head, ...built, ...(options?.preserve ? previous : []));
-		if (!options?.preserve) for (const block of previous) block.dispose();
+		if (!options?.preserve) {
+			for (const block of previous) block.dispose();
+			this.#releasedCount = 0;
+		}
 		if (options?.renew) this.#host?.renew();
 		if (options?.history || retired) this.#host?.replayHistory();
 	}
@@ -247,6 +259,7 @@ export class Transcript {
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
+		if (!this.staged) this.#releasedCount = 0;
 		this.#blocks.retain(block => keep.has(block));
 		if (retired) this.#host?.replayHistory({ preserveDock: true });
 	}
@@ -284,12 +297,29 @@ export class Transcript {
 
 	/** Whether `block` has rows in terminal scrollback. */
 	retired(block: TranscriptBlock): boolean {
-		return this.#host?.retired(block.node) ?? false;
+		return this.#released.has(block.node) || (this.#host?.retired(block.node) ?? false);
 	}
 
 	/** Whether the terminal acknowledged rows of `block`'s own content in scrollback, not only its separator. */
 	contentInHistory(block: TranscriptBlock): boolean {
-		return this.#host?.contentInHistory(block.node) ?? false;
+		return this.#released.has(block.node) || (this.#host?.contentInHistory(block.node) ?? false);
+	}
+
+	/**
+	 * Drop the blocks of `nodes`, the oldest shown, which the terminal renderer no longer replays
+	 * (past its history cap): they are disposed, with no replay, and still count as retired, so
+	 * nothing redraws or replaces them in place.
+	 */
+	release(nodes: readonly UiNode[]): void {
+		for (const node of nodes) this.#released.add(node);
+		const shown = this.#shown.length;
+		this.#shown.retain(block => !this.#released.has(block.node));
+		this.#releasedCount += shown - this.#shown.length;
+	}
+
+	/** How many of the oldest blocks {@link release} dropped from the shown transcript (a rebuild starts over). */
+	get releasedCount(): number {
+		return this.#releasedCount;
 	}
 
 	/** Remove `block`; scrollback is rebuilt when it had rows there. */
@@ -333,6 +363,7 @@ export class Transcript {
 	clear(options?: { history?: boolean }): void {
 		this.abort();
 		this.#blocks.clear();
+		this.#releasedCount = 0;
 		for (const run of this.#wrappers.values()) run.dispose();
 		this.#wrappers.clear();
 		if (options?.history) this.#host?.replayHistory();
@@ -437,6 +468,26 @@ export class Transcript {
 		};
 		this.#byNode.set(entry.node, block);
 		return block;
+	}
+}
+
+/**
+ * Transcript blocks by key (the message a block draws). A block leaves once it is disposed (removed,
+ * released past the history cap, or replaced by a rebuild): a key that outlives its block, as a
+ * session's messages do, never keeps the block alive.
+ */
+export class BlockIndex<K extends object> {
+	readonly #blocks = new WeakMap<K, TranscriptBlock>();
+
+	get(key: K): TranscriptBlock | undefined {
+		return this.#blocks.get(key);
+	}
+
+	set(key: K, block: TranscriptBlock): void {
+		this.#blocks.set(key, block);
+		block.node.onDispose(() => {
+			if (this.#blocks.get(key) === block) this.#blocks.delete(key);
+		});
 	}
 }
 
