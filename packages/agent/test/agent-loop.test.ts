@@ -7107,6 +7107,83 @@ describe("agentLoop passive additionalContext", () => {
 		expect(mock.calls).toHaveLength(8);
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
 	});
+	it("does not restart the cut-call continuation count on a call the hook blocks", async () => {
+		const blocked = (n: number): MockResponse => ({
+			content: [{ type: "toolCall", id: `blocked-${n}`, name: "reply", arguments: { text: "The sea." } }],
+		});
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				blocked(1),
+				cut(2),
+				blocked(2),
+				cut(3),
+				blocked(3),
+				cut(4),
+				blocked(4),
+				cut(5),
+				blocked(5),
+				cut(6),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// A blocked call never runs, so it is no progress: the run ends on the fourth cut.
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+	it("restarts the cut-call continuation count after a tool call runs", async () => {
+		const executed: string[] = [];
+		const echoSchema = type({ value: "string" });
+		const echoTool: AgentTool<typeof echoSchema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: echoSchema,
+			async execute(_id, params) {
+				executed.push(params.value);
+				return { content: [{ type: "text", text: params.value }] };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				cut(2),
+				cut(3),
+				{ content: [{ type: "toolCall", id: "echo-1", name: "echo", arguments: { value: "real" } }] },
+				cut(4),
+				cut(5),
+				cut(6),
+				cut(7),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool, echoTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// The call that runs is progress, so the cuts after it get their own three continuations.
+		expect(executed).toEqual(["real"]);
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {
