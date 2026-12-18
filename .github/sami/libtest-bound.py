@@ -17,20 +17,67 @@ answers that option with "warning: `--logfile` is deprecated" before anything el
 drops that warning, which its own option caused (a --logfile the caller gives keeps its warning).
 When libtest has started tests it has not reported, and has reported nothing for the longest bound
 among them, the binary has stopped making progress: every test it is running has run past its bound,
-or libtest itself is stuck. The runner then stops the binary (below), waits for it, and ends the
-record: a `failed` event for each test libtest started and did not report, saying why, and one
-suite end whose counts add up. A result libtest wrote to the --logfile but whose event on stdout
-was cut (a child of the binary writes to the same pipe) first gets its event in the record, so the
-suite end counts it once. It runs nothing again: the tests that had not started have no result, and
-the suite end gives their number as `not_run`. The exit code is then 101, libtest's code for failed
-tests.
+or libtest itself is stuck. The runner then decides to stop the binary, and takes a cutoff: it reads
+exactly the bytes the pipe holds at that moment (FIONREAD), as it reads all output, then libtest's
+--logfile to its end. There a line counts only as `ok NAME`, `failed NAME`, `ignored NAME` or
+`ignored: <message> NAME`, with NAME a test that --list names; libtest writes a result there before
+its event on stdout, so the result of each event in those bytes is there too. A failed result with
+a message (`failed: <message> NAME`, as a should_panic test's) is read only from its own event on
+stdout: libtest's messages can span lines, and the first line of its text for a wrong panic message
+ends with the word "string", which can name a test. libtest writes an entry's status and name, its
+time and its newline in separate writes, so at the cutoff the last line, its newline not written
+yet, also counts where it is a whole entry: its time has begun, or no other selected test's name
+begins with its name, or the byte that comes within one wait of TAIL_WAIT s ends the name (a name
+already reported that another name begins with is a longer name being written, with no wait). The
+event on the line of stdout not yet ended counts too where it is whole (pipe backpressure or a short
+write can split an event before its newline), and a started event counts once. Where those reads
+hold a test started or finished, the silence is over and the run goes on. Else, in a silence
+decision, a --logfile line still being written that does not count yet is progress, once until
+libtest next reports a test started or finished: libtest is writing it, so the run goes on for one
+more bound at most. Else the tests started and not finished (by an event on stdout or a line of the
+--logfile) are held; the runner closes the record, stops the binary (below) and waits for it, and
+counts and drops every byte the binary's processes write after the cutoff. (A binary that ends by
+itself has every byte it wrote before it exited taken, whatever the runner's clock reads then.) The
+record then ends: a newline where its last line had none, a line giving the number of bytes dropped
+(where there were any), a `failed` event for each held test, saying why (in a silence stop, how
+long libtest had reported nothing, a grace included),
+written as libtest writes its events, and one suite end. The runner writes no result that libtest
+reported: a finished test whose event on stdout is not in the record (a child's write cut it, or it
+came after the cutoff) has no event there and is not named, and the suite end's counts then fall
+short of its tests. It runs nothing again: the tests that had not started have no result, and the
+suite end gives their number as `not_run`. The exit code is then 101, libtest's code for failed
+tests. A binary that lives on after libtest's own suite end is not stopped for a silence: libtest
+has reported every test.
+
+What the cutoff cannot see, by design:
+- A result event longer than PIPE_BUF (4,096 bytes on Linux; --show-output makes one possible) that
+  a child's write to the same pipe cuts. Its test has finished, so it is not named, but no reader
+  takes its result from the cut event: the record lacks that result.
+- In a run budget or SIGTERM stop, a test that finishes in the microseconds between FIONREAD and the
+  --logfile read: it gets no result and is not named. One that starts there reads not_run. In a
+  silence stop such a result or start ends the silence and the run goes on.
+- A test that failed with a message whose own event on stdout is not in the record (a child's write
+  cut it, or it came after the cutoff, in any stop): its --logfile entry is not read, so the runner
+  names it failed, its result, with the reason of a test that did not end; in a silence stop the
+  binary is then stopped instead of the run going on, so the tests not yet started read not_run.
+- A --logfile entry still being written at the cutoff whose name begins another selected test's
+  name, and whose next byte does not come within TAIL_WAIT s: it counts as not finished. In a run
+  budget or SIGTERM stop the runner names that test failed; in a silence stop the run goes on for
+  one more bound (one for each silence, however the entry grows, until libtest reports a test
+  started or finished), and the test is named failed if no report has come by the next decision.
+- A child's text in libtest's own form is read as libtest's: a started event adds a name to the
+  failures, an ok hides a hung test, a suite end turns the silence bound off. So is an #[ignore]
+  reason with a newline in it whose first line ends with a selected test's name.
 
 SIGTERM (the caller's bound for the whole run, such as Bazel's test timeout or coreutils timeout,
 or a cancel) ends the record the same way, unless libtest had already ended it, but each `failed`
 event says that the runner was stopped from outside, not by a bound per test, and the exit code is
-143. Under Bazel (TEST_TIMEOUT set), a selected test whose bound is not below the target's timeout
-could never be failed at its bound: the runner then refuses to run, naming the test, before the
-binary starts.
+143. The caller kills the runner soon after SIGTERM (Bazel after --local_termination_grace_seconds,
+15 s by default), so a stop runs no test binary: it reads the process table (at most 4 times),
+kills, reads what is left and writes the record. On Linux it starts no process at all; where /proc
+cannot be listed (macOS) each read of the table runs `ps`, a process start of up to 30 s. Under
+Bazel (TEST_TIMEOUT set), a selected test whose bound is not below the target's timeout could never
+be failed at its bound: the runner then refuses to run, naming the test, before the binary starts.
 
 A target may also give the whole run a budget: LIBTEST_BOUND_RUN_BUDGET, a whole number of seconds,
 which a Bazel target sets in its BUILD.bazel `env`. The per-test bound above sees only a silence, so
@@ -60,19 +107,29 @@ and the runner adds nothing to its record. A command that does not ask for JSON 
 with nothing added. One that asks for JSON but whose `--list` fails is no libtest binary: it runs
 as it is, after one line on stderr saying it has no bound per test.
 """
+import fcntl
 import json
 import os
 import re
 import select
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 VALUED = {"--logfile", "--test-threads", "--skip", "--color", "--format", "--shuffle-seed", "-Z"}
 SELECTING = {"--exact", "--ignored", "--include-ignored", "--exclude-should-panic"}
 EVENT_START = re.compile(r'\{ ?"type": ?"(test|suite|bench)"')
+# A line of libtest's --logfile that counts (console.rs, write_log_result): the status, with a message
+# after ignored (failed with a message is not read: its message can span lines); the test's name; with
+# --report-time its time, as TestExecTime prints it.
+LOG_ENTRY = re.compile(r"(ok|failed|ignored(?:: .*)?) (\S+)(?: <\d+\.\d+s>)?")
+# The same on the last line, its newline not written yet: its time may be begun, not ended.
+LOG_TAIL = re.compile(r"(ok|failed|ignored(?:: .*)?) (\S+)( <[\d.]*s?>?)?")
+TAIL_WAIT = 0.05
 NOTE = "libtest-bound:"
 GRACE = 2.0
 LOGFILE_WARNING = b"warning: `--logfile` is deprecated"
@@ -366,9 +423,9 @@ def release(w):
 
 
 class Binary:
-    """The binary's one run: its output goes to stdout as it comes; its events are read."""
+    """The binary's one run: its output goes to stdout as it comes, until the cutoff; its events are read."""
 
-    def __init__(self, cmd, logfile, drop_warning, group):
+    def __init__(self, cmd, logfile, drop_warning, group, names):
         # The guard's process group (or, with no guard, one of its own), which stop() kills whole: a
         # descendant whose parent ended is still in it. (preexec_fn, not process_group: macOS's
         # Python 3.9 has no process_group.)
@@ -381,32 +438,48 @@ class Binary:
         self.fd = self.proc.stdout.fileno()
         os.set_blocking(self.fd, False)
         self.logfile, self.logpos, self.logbuf = logfile, 0, b""
+        self.names = set(names)  # the tests the arguments select: a --logfile line names one of them
+        # The selected tests whose name begins another's: a --logfile line that ends with one may be
+        # part of the other's entry. (Names that begin with a name follow it in sorted order.)
+        ordered = sorted(self.names)
+        self.prefixes = {a for a, b in zip(ordered, ordered[1:]) if b.startswith(a)}
         # The first bytes, held until they show whether they are libtest's warning about the
         # --logfile the runner added (libtest writes it before anything else, without a newline).
         self.head = b"" if drop_warning else None
-        self.buf = b""
+        self.buf = bytearray()  # the line not yet ended
         self.last_byte = b"\n"
         self.started = {}  # name -> monotonic time libtest started it
         self.reported = {}  # name -> "ok" | "failed" | "ignored", from stdout's events or the logfile
         self.in_record = {}  # the results stdout's record holds, which the suite end must add up to
-        self.last = time.monotonic()
+        self.last = time.monotonic()  # when the silence began: libtest's last report, or a grace (close())
+        self.heard = self.last  # libtest's last report: a test started or finished
         self.eof = False
         self.suite_ended = False  # libtest's own suite end is in the record
+        self.closed = False  # past the cutoff (close()): the binary's bytes are counted and dropped
+        self.dropped = 0
+        self.held = {}  # the tests started and not finished at the cutoff: name -> when it started
+        # Where the --logfile ended when read_tail() last left an entry still being written uncounted;
+        # and whether a silence decision has taken such an entry for progress since libtest's last
+        # report (close(): one grace for each silence).
+        self.tail_open, self.graced = None, False
 
-    def read(self):
+    def read(self, limit=65536):
+        """Takes what the pipe holds now, up to limit bytes. Returns how many: 0 at its end, or when
+        nothing is there."""
         try:
-            data = os.read(self.fd, 65536)
+            data = os.read(self.fd, limit)
         except BlockingIOError:
-            return
+            return 0
         if not data:
             self.eof = True
             self.take_head(final=True)
-            return
+            return 0
         if self.head is not None:
             self.head += data
             self.take_head()
-            return
-        self.take(data)
+        else:
+            self.take(data)
+        return len(data)
 
     def take_head(self, final=False):
         if self.head is None:
@@ -423,13 +496,23 @@ class Binary:
             self.take(head)
 
     def take(self, data):
+        """The binary's output: on stdout as it comes, each ended line read for an event; past the
+        cutoff, counted and dropped. Only the new bytes are searched for a newline, so a long line
+        costs its length once."""
+        if self.closed:
+            self.dropped += len(data)
+            return
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
         self.last_byte = data[-1:]
+        old = len(self.buf)
         self.buf += data
-        *lines, self.buf = self.buf.split(b"\n")
-        for line in lines:
-            self.event(line.decode("utf-8", "replace"))
+        end = self.buf.rfind(b"\n", old)
+        if end >= 0:
+            lines = bytes(self.buf[:end]).split(b"\n")
+            del self.buf[:end + 1]
+            for line in lines:
+                self.event(line.decode("utf-8", "replace"))
 
     def event(self, text):
         m = EVENT_START.search(text)
@@ -444,9 +527,10 @@ class Binary:
         if not isinstance(ev, dict) or ev.get("type") != "test":
             return
         name, e = ev.get("name"), ev.get("event")
-        if e == "started" and name not in self.reported:
+        if e == "started" and name not in self.reported and name not in self.started:
             self.started[name] = time.monotonic()
-            self.last = time.monotonic()
+            self.heard = self.last = time.monotonic()
+            self.graced = False
         elif e in ("ok", "failed", "ignored"):
             self.in_record.setdefault(name, e)
             self.result(name, e)
@@ -454,10 +538,16 @@ class Binary:
     def result(self, name, e):
         if name not in self.reported:
             self.reported[name] = e
-            self.last = time.monotonic()
+            self.heard = self.last = time.monotonic()
+            self.graced = False
 
-    def read_log(self):
-        """libtest's --logfile: one line per result, `<ok|failed[: message]|ignored[: message]> <name> [<time>]`."""
+    def read_log(self, tail=False):
+        """libtest's --logfile, to its end, up to the cutoff: each whole line that is an entry as
+        LOG_ENTRY reads one, its name a selected test, is that test's result; every other line (a
+        message's other lines) is skipped. With tail, at the cutoff, so is the last line, its newline
+        not written yet, where it is a whole entry (read_tail())."""
+        if self.closed:
+            return
         try:
             with open(self.logfile, "rb") as f:
                 f.seek(self.logpos)
@@ -468,46 +558,112 @@ class Binary:
         self.logbuf += data
         *lines, self.logbuf = self.logbuf.split(b"\n")
         for raw in lines:
-            words = raw.decode("utf-8", "replace").split()
-            if words and words[-1].startswith("<") and words[-1].endswith(">"):
-                words = words[:-1]
-            if len(words) >= 2:
-                kind = words[0].rstrip(":")
-                if kind in ("ok", "failed", "ignored"):
-                    self.result(words[-1], kind)
+            m = LOG_ENTRY.fullmatch(raw.decode("utf-8", "replace"))
+            if m and m.group(2) in self.names:
+                self.result(m.group(2), m.group(1).split(":")[0])
+        if tail:
+            self.read_tail()
+
+    def read_tail(self):
+        """The --logfile's last line, its newline not written yet (libtest writes an entry's status
+        and name, its time and its newline in separate writes): its test's result where it is a whole
+        entry. Its name has ended where its time has begun, or where no other selected test's name
+        begins with it; else the next byte of the file, after one wait (wait_tail()), must end it. A
+        line that ends with the name of a test whose result is read already, a name another begins
+        with, is a longer name being written (libtest writes a test's entry once): it does not count,
+        with no wait. One that does not count sets tail_open to where the file ended."""
+        self.tail_open = None
+        m = LOG_TAIL.fullmatch(self.logbuf.decode("utf-8", "replace"))
+        if not m or m.group(2) not in self.names:
+            return
+        if m.group(3) is None and m.group(2) in self.prefixes:
+            if m.group(2) in self.reported:
+                self.tail_open = self.logpos
+                return
+            self.wait_tail()
+            try:
+                with open(self.logfile, "rb") as f:
+                    f.seek(self.logpos)
+                    after = f.read(1)
+            except OSError:
+                return
+            if after not in (b"\n", b" "):
+                self.tail_open = self.logpos
+                return
+        self.result(m.group(2), m.group(1).split(":")[0])
+
+    def wait_tail(self):
+        time.sleep(TAIL_WAIT)
+
+    def drain(self):
+        """Takes exactly the bytes the pipe holds now (FIONREAD), as read() takes all output: no
+        more, so a writer that never lets the pipe empty cannot hold the runner here."""
+        try:
+            waiting = struct.unpack("i", fcntl.ioctl(self.fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+        except OSError:
+            waiting = 0
+        while waiting > 0:
+            got = self.read(min(waiting, 65536))
+            if not got:
+                break
+            waiting -= got
+
+    def close(self, still=None):
+        """The runner has decided to stop the binary: the cutoff. Reads the bytes the pipe holds now
+        (drain()), then the --logfile to its end, its last line too (read_tail()), then the event on
+        the line not yet ended, where it is whole. When still() is then false, what was read ended
+        the reason to stop; else, when an entry of the --logfile is still being written and this
+        silence has had no grace, the grace ends it (the silence starts again). Either way the record
+        stays open, and this returns None. Else the record closes, and later bytes are dropped
+        (take()); returns the tests started and not finished ({name: when it started})."""
+        self.drain()
+        self.take_head(final=True)
+        self.read_log(tail=True)
+        if self.buf:
+            # Read again at each decision and when its newline comes, if the record stays open:
+            # result(), in_record and started (a test starts once) keep the first reading.
+            self.event(self.buf.decode("utf-8", "replace"))
+        if still is not None:
+            if not still():
+                return None
+            if self.tail_open is not None and not self.graced:
+                # libtest is writing an entry whose end has not come: progress, once for each silence.
+                self.graced = True
+                self.last = time.monotonic()
+                return None
+        self.closed = True
+        self.held = self.unreported()
+        return self.held
 
     def unreported(self):
         return {n: t for n, t in self.started.items() if n not in self.reported}
 
-    def add_cut_results(self):
-        """An event in the record for each result only the --logfile holds (its event on stdout was
-        cut), so that the record holds each result libtest reported, once. Its stdout does not start
-        with the runner's note, which marks the tests the runner failed."""
-        for name in sorted(n for n in self.reported if n not in self.in_record):
-            e = self.in_record[name] = self.reported[name]
-            emit({"type": "test", "name": name, "event": e,
-                  "stdout": f"This result comes from libtest's --logfile ({NOTE[:-1]}.py): its event on stdout was cut.\n"})
-
     def finish(self):
-        """Waits for the process, then reads what is left, for at most GRACE s: a child may hold the pipe."""
+        """Waits for the process, then reads what is left: the bytes the pipe holds whenever it looks,
+        and more for at most GRACE s while a child holds the pipe open."""
         code = self.proc.wait()
         end = time.monotonic() + GRACE
-        while not self.eof and time.monotonic() < end:
+        while not self.eof:
+            self.drain()
+            if time.monotonic() >= end:
+                break
             r, _, _ = select.select([self.fd], [], [], max(0.0, end - time.monotonic()))
             if r:
                 self.read()
         self.take_head(final=True)
-        if self.buf:
+        if self.buf and not self.closed:
             self.event(self.buf.decode("utf-8", "replace"))
-            self.buf = b""
+        self.buf = bytearray()
         self.read_log()
         self.proc.stdout.close()
         return code
 
-
-def emit(ev):
-    sys.stdout.write(json.dumps(ev) + "\n")
-    sys.stdout.flush()
+    def record(self, ev):
+        """An event of the runner's in the record, as libtest writes one (`{ "type": "test", `), so that
+        rust-test.sh's untangle(), which may hold a child's text, leaves its line as it is."""
+        rest = {k: v for k, v in ev.items() if k != "type"}
+        sys.stdout.write(f'{{ "type": {json.dumps(ev["type"])}, {json.dumps(rest)[1:-1]} }}\n')
+        sys.stdout.flush()
 
 
 def main(argv):
@@ -534,6 +690,18 @@ def main(argv):
         sys.stderr.write(f"{NOTE} {binary} runs without a bound per test{without}: its --list failed.\n")
         sys.stderr.flush()
         os.execvp(binary, cmd)
+    # The binary's whole list, for the suite end's filtered_out (the tests the arguments leave out),
+    # is taken now, before the binary starts, so that a stop runs no test binary: after SIGTERM the
+    # caller kills the runner soon (Bazel after --local_termination_grace_seconds, 15 s by default),
+    # and a process start on a loaded machine can take longer. The suite end's filtered_out is right
+    # only where the binary's tests do not change between this list and the run (libtest lists and
+    # runs with the same filters). This list runs whenever an argument may narrow the tests: under
+    # Bazel rust-test.sh passes --skip to every binary, so then on every run; a bare --exact or
+    # --include-ignored also takes it though it narrows nothing. It runs before the SIGTERM handler
+    # is installed, when no test has started. Arguments that select nothing give the list just
+    # taken.
+    narrowed = filters or any(k in SELECTING or k == "--skip" for k, _ in opts)
+    total = listed(binary, [x for x in opts if x[0] == "-Z"], []) if narrowed else names
     outer = os.environ.get("TEST_TIMEOUT", "")
     if outer.isdigit() and int(outer) > 0:
         # libtest's --list names the #[ignore]d tests too; without --ignored or --include-ignored
@@ -574,9 +742,20 @@ def main(argv):
         tmp = tempfile.mkdtemp(prefix="libtest-bound.")
         logfile = os.path.join(tmp, "results.log")
         cmd = [*cmd, "--logfile", logfile]
-    run = Binary(cmd, logfile, drop_warning=tmp is not None, group=group)
+    run = Binary(cmd, logfile, drop_warning=tmp is not None, group=group, names=names)
     t0 = time.monotonic()
     stalled = outside = spent = None
+
+    def silence():
+        """How long libtest has reported nothing, when that is past the longest bound among the tests
+        it has started and not finished; else None. None once libtest's own suite end is read: it has
+        reported every test, also one whose event the runner could not read."""
+        waiting = run.unreported()
+        if not waiting or run.suite_ended:
+            return None
+        quiet = time.monotonic() - run.last
+        return quiet if quiet >= max(per_test.get(n, default) for n in waiting) else None
+
     try:
         while True:
             r, _, _ = select.select([] if run.eof else [run.fd], [], [], 1.0)
@@ -587,19 +766,18 @@ def main(argv):
                 break
             if term:
                 outside = True
+                run.close()
                 stop(run.pgid, run.proc.pid)
                 break
             if budget is not None and time.monotonic() - t0 >= budget:
                 spent = time.monotonic() - t0
+                run.close()
                 stop(run.pgid, run.proc.pid)
                 break
-            waiting = run.unreported()
-            if waiting:
-                quiet = time.monotonic() - run.last
-                if quiet >= max(per_test.get(n, default) for n in waiting):
-                    stalled = quiet
-                    stop(run.pgid, run.proc.pid)
-                    break
+            if silence() is not None and run.close(still=lambda: silence() is not None) is not None:
+                stalled = time.monotonic() - run.heard
+                stop(run.pgid, run.proc.pid)
+                break
         code = run.finish()
         release(guarded)
     finally:
@@ -614,15 +792,19 @@ def main(argv):
         sys.stderr.flush()
     if not failed_by_runner and outside is None:
         return code if code >= 0 else 128 - code
+    now = time.monotonic()
+    # The record's lines end before anything else is written to the log (Bazel's test.log holds stderr too).
+    if run.last_byte != b"\n":
+        sys.stdout.write("\n")
+    if run.dropped:
+        sys.stdout.write(f"{NOTE} left out {run.dropped} bytes that the binary's processes wrote after the runner "
+                         f"decided to stop the binary.\n")
+    sys.stdout.flush()
     if run.suite_ended:
         # libtest ended its record before the stop (SIGTERM, or the budget, came as the binary was
         # exiting): the record holds every result, and a second suite end would count them twice.
         return 101 if failed_by_runner else 128 + signal.SIGTERM
-    now = time.monotonic()
-    if run.last_byte != b"\n":
-        sys.stdout.write("\n")
-    run.add_cut_results()
-    waiting = run.unreported()
+    waiting = run.held
     for name in sorted(waiting):
         ran, bound = now - waiting[name], per_test.get(name, default)
         if spent is not None:
@@ -637,16 +819,15 @@ def main(argv):
             why = (f"{NOTE} libtest started {name} {ran:.0f} s before the runner stopped the binary, and "
                    f"had reported no test for {stalled:.0f} s, past the bound of each test it had not "
                    f"reported (this one's is {bound} s, .config/nextest.toml).\n")
-        emit({"type": "test", "name": name, "event": "failed", "exec_time": round(ran, 3), "stdout": why})
+        run.record({"type": "test", "name": name, "event": "failed", "exec_time": round(ran, 3), "stdout": why})
     counts = {"ok": 0, "failed": 0, "ignored": 0}
     for e in run.in_record.values():
         counts[e] += 1
     counts["failed"] += len(waiting)
-    total = listed(binary, [x for x in opts if x[0] == "-Z"], [])
-    emit({"type": "suite", "event": "failed", "passed": counts["ok"], "failed": counts["failed"],
-          "ignored": counts["ignored"], "measured": 0,
-          "filtered_out": max(0, len(total) - len(names)) if total is not None else 0,
-          "exec_time": round(now - t0, 3), "not_run": len(names) - len(run.reported) - len(waiting)})
+    run.record({"type": "suite", "event": "failed", "passed": counts["ok"], "failed": counts["failed"],
+                "ignored": counts["ignored"], "measured": 0,
+                "filtered_out": max(0, len(total) - len(names)) if total is not None else 0,
+                "exec_time": round(now - t0, 3), "not_run": len(names) - len(run.reported) - len(waiting)})
     return 101 if failed_by_runner else 128 + signal.SIGTERM
 
 
