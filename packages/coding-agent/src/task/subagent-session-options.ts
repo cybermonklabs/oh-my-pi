@@ -241,7 +241,8 @@ type SubagentLiveOptionKeys =
 	| "telemetry"
 	| "customTools"
 	| "secretsProjectDirs"
-	| "rootSessionId";
+	| "rootSessionId"
+	| "agentRootOwner";
 
 /**
  * The live inputs of a subagent build: the spawner's objects at the spawn and at a warm revive, the
@@ -795,6 +796,7 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 		asyncJobManager: live.asyncJobManager,
 		parentAgentId: identity.parentAgentId,
 		rootSessionId: live.rootSessionId,
+		agentRootOwner: live.agentRootOwner,
 		agentId: identity.agentId,
 		agentDisplayName: identity.agentDisplayName,
 		agentName: identity.agentName,

@@ -285,6 +285,12 @@ export interface AgentLifecycleDisposeOptions {
 	 * when the process goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
 	 */
 	ownedJobsEnd?: OwnedJobsEnd;
+	/**
+	 * For {@link AgentLifecycleApi.releaseUnder}: the {@link AgentRef.rootOwner} of the top-level session that ends.
+	 * Only agents of its tree, and agents that record no root owner, are released: another top-level session under
+	 * the same id, in another registry or generation, keeps its agents.
+	 */
+	rootOwner?: string;
 }
 
 /** Public surface of the process-global agent lifecycle, implemented locally on main and by a proxy in workers. */
@@ -1103,7 +1109,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * fails. Every other agent, this manager and its revivers go on.
 	 */
 	async releaseUnder(ancestorId: string, options: AgentLifecycleDisposeOptions = {}): Promise<void> {
-		const under = this.#registry.list().filter(ref => agentHasAncestor(this.#registry, ref, ancestorId));
+		const { rootOwner } = options;
+		const under = this.#registry
+			.list()
+			.filter(
+				ref =>
+					agentHasAncestor(this.#registry, ref, ancestorId) &&
+					(rootOwner === undefined || ref.rootOwner === undefined || ref.rootOwner === rootOwner),
+			);
 		await this.#releaseAll(
 			under.map(ref => ref.id),
 			options,

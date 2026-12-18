@@ -1050,6 +1050,11 @@ export interface CreateAgentSessionOptions {
 	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
 	 */
 	rootSessionId?: string;
+	/**
+	 * Root owner (`AgentRef.rootOwner`) of the agent tree this subagent joins, which its own spawns join too
+	 * (`ToolSession.getAgentRootOwner`). Absent: its registered parent's. A top-level session mints its own.
+	 */
+	agentRootOwner?: string;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -1648,6 +1653,12 @@ const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_no
  * session's ({@link ModelCandidates}); only a spawn's own role goes into its own settings too.
  */
 const SESSION_LIST_ROLE = "session:list";
+
+/**
+ * The sessions in this process that bind its process state (`bindProcessState`) and have not begun to dispose. The
+ * dispose of the last of them is the process exit; an SDK embedder closing one of several top-level sessions is not.
+ */
+const processBoundSessions = new Set<object>();
 
 let sshCleanupRegistered = false;
 
@@ -3024,6 +3035,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session ? session.trackEvalExecution(execution, abortController) : execution,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 			getRootSessionId: () => options.rootSessionId,
+			getAgentRootOwner: () => registeredAgentRef?.rootOwner,
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
@@ -5058,6 +5070,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			displayName: resolvedAgentDisplayName,
 			kind: agentKind,
 			parentId: options.parentAgentId,
+			// A top-level session starts an agent tree of its own, which its close releases; another top-level session
+			// under the same id keeps its own.
+			rootOwner: agentKind === MAIN_AGENT_RULE_NAME ? crypto.randomUUID() : options.agentRootOwner,
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,
@@ -6240,12 +6255,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		{
 			const originalDispose = session.dispose.bind(session);
 			let processClientsReleased = false;
+			// This session holds the process-wide state until its dispose starts.
+			const processBinding = {};
+			if (bindsProcessState) processBoundSessions.add(processBinding);
+			let processExitDecided: boolean | undefined;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
-				// The process exit is the dispose of a session that binds process state and does not say it
-				// stops ({@link AgentSessionDisposeOptions.ownedJobsEnd}); only it tears process-wide state down.
-				// Every other end (a helper session's, an ACP session's close, a failed start) leaves that
-				// state to the sessions the process goes on serving.
-				const processExit = bindsProcessState && disposeOptions?.ownedJobsEnd !== "stop";
+				// The process exit is the dispose of the last session that binds process state, when it does not say it
+				// stops ({@link AgentSessionDisposeOptions.ownedJobsEnd}); only it tears process-wide state down. Every
+				// other end (a helper session's, an ACP session's close, a failed start, an SDK session closed while
+				// another top-level session goes on) leaves that state to the sessions the process goes on serving.
+				// Decided once: a repeat dispose ends the way the first did.
+				processBoundSessions.delete(processBinding);
+				processExitDecided ??=
+					bindsProcessState && disposeOptions?.ownedJobsEnd !== "stop" && processBoundSessions.size === 0;
+				const processExit = processExitDecided;
+				const rootOwner = registeredAgentRef?.rootOwner;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -6291,11 +6315,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					} finally {
 						if (agentKind === "main" && !processExit) {
 							// The process goes on. Once the session's turn and its own jobs have stopped (and a
-							// subagent whose run they ended has finalized), release every agent under it, one
-							// still running too; the lifecycle and every other session's agents go on.
+							// subagent whose run they ended has finalized), release every agent of its own tree, one
+							// still running too; the lifecycle and every other session's agents go on, another
+							// top-level session's under the same id too. A session that binds process state ends its
+							// agents as its dispose ends them at the process exit, unless it says otherwise.
 							try {
 								await AgentLifecycleManager.global().releaseUnder(resolvedAgentId, {
-									ownedJobsEnd: disposeOptions?.ownedJobsEnd ?? "stop",
+									ownedJobsEnd: disposeOptions?.ownedJobsEnd ?? (bindsProcessState ? "shutdown" : "stop"),
+									rootOwner,
 								});
 							} catch (error) {
 								logger.warn("Session dispose: releasing the session's agents failed", {

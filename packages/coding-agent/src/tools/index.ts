@@ -392,6 +392,8 @@ export interface ToolSession {
 	getSessionId?: () => string | null;
 	/** Id of the main session a session's spawns join when it holds one other than its own (see `spawnRootSessionId`). */
 	getRootSessionId?: () => string | undefined;
+	/** The root owner (`AgentRef.rootOwner`) of the agent tree this session's spawns join: its top-level session's. */
+	getAgentRootOwner?: () => string | undefined;
 	/** Get Hindsight runtime state for this agent session. */
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Get Mnemopi runtime state for this agent session. */

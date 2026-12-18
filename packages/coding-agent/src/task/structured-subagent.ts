@@ -985,6 +985,7 @@ function buildExecutorOptions(
 		parentArtifactManager: preparedSession ? undefined : live.parentArtifactManager,
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
 		rootSessionId: spawnRootSessionId(session),
+		agentRootOwner: session.getAgentRootOwner?.(),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};

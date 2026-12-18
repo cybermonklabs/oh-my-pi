@@ -341,6 +341,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	parentAgentId: "S",
 	// At a revive, the main session the agent's registry record names (a cold revive's default: the live root's).
 	rootSessionId: "L",
+	// At a revive, the root owner the agent's registry record names.
+	agentRootOwner: "L",
 	sessionManager: "L",
 	localProtocolOptions: "L",
 	settings: "S over L",

@@ -19,6 +19,10 @@ import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stre
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	createAgentSession as legacyCreateAgentSession,
+	DefaultResourceLoader,
+} from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
 import { localSession } from "../helpers/local-session";
 
 describe("task sibling prompt-cache routing", () => {
@@ -618,7 +622,12 @@ describe("task sibling prompt-cache routing", () => {
 				slowMode,
 			),
 		);
-		async function createParent(lineage: string, model: Model, explicitKey?: string) {
+		async function createParent(
+			lineage: string,
+			model: Model,
+			explicitKey?: string,
+			extra: Partial<sdk.CreateAgentSessionOptions> = {},
+		) {
 			const { session } = await sdk.createAgentSession({
 				cwd: directory.path(),
 				agentDir: directory.path(),
@@ -638,6 +647,7 @@ describe("task sibling prompt-cache routing", () => {
 				rules: [],
 				enableMCP: false,
 				enableLsp: false,
+				...extra,
 			});
 			return session;
 		}
@@ -1118,6 +1128,106 @@ describe("task sibling prompt-cache routing", () => {
 			authStorage.close();
 		}
 	});
+
+	// Root ownership: closing one top-level session ends only the agents of its own tree. Another top-level session's
+	// Task child stays live and still sends its next request, whatever registry each session uses and however the
+	// closed one was made.
+	const rootOwnershipCases: ReadonlyArray<{
+		name: string;
+		parent: Partial<sdk.CreateAgentSessionOptions>;
+		alternate: "sdk" | "legacy";
+		alternateOptions: Partial<sdk.CreateAgentSessionOptions>;
+		dispose?: { ownedJobsEnd: "stop" };
+	}> = [
+		{
+			name: "both sessions have private registries and the other one is disposed by default",
+			parent: { agentRegistry: new AgentRegistry() },
+			alternate: "sdk",
+			alternateOptions: { agentRegistry: new AgentRegistry() },
+		},
+		{
+			name: "both sessions have private registries and the other one is disposed with a stop",
+			parent: { agentRegistry: new AgentRegistry() },
+			alternate: "sdk",
+			alternateOptions: { agentRegistry: new AgentRegistry() },
+			dispose: { ownedJobsEnd: "stop" },
+		},
+		{
+			name: "the other session, Main, is made through the legacy extension shim beside the ReviewHost session",
+			parent: { agentId: "ReviewHost" },
+			alternate: "legacy",
+			alternateOptions: { agentId: "Main" },
+		},
+	];
+	for (const testCase of rootOwnershipCases) {
+		it(`keeps a Task child live when another top-level session closes: ${testCase.name}`, async () => {
+			using directory = TempDir.createSync("@omp-task-root-ownership-");
+			const {
+				authStorage,
+				modelRegistry,
+				settings,
+				initialModel,
+				optedModel,
+				requests,
+				createParent,
+				runTask,
+				childFor,
+			} = await createUnoptedTaskFixture(directory);
+			try {
+				const parent = await createParent("parent-lineage", initialModel, undefined, testCase.parent);
+				await runTask(parent.getToolByName("task") as TaskTool, "SiblingA");
+				const child = childFor(requests[0]?.sessionId);
+
+				const altCwd = directory.join("alt");
+				fs.mkdirSync(altCwd, { recursive: true });
+				const altOptions: sdk.CreateAgentSessionOptions = {
+					cwd: altCwd,
+					agentDir: directory.path(),
+					authStorage,
+					modelRegistry,
+					model: optedModel,
+					sessionManager: SessionManager.create(altCwd, altCwd),
+					settings,
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					rules: [],
+					enableMCP: false,
+					enableLsp: false,
+					...testCase.alternateOptions,
+				};
+				const { session: alt } =
+					testCase.alternate === "sdk"
+						? await sdk.createAgentSession(altOptions)
+						: await legacyCreateAgentSession({
+								...altOptions,
+								resourceLoader: new DefaultResourceLoader({
+									cwd: altCwd,
+									agentDir: directory.path(),
+									settingsManager: settings,
+									noExtensions: true,
+									noSkills: true,
+									noPromptTemplates: true,
+									noThemes: true,
+									noContextFiles: true,
+								}),
+							});
+				await alt.dispose(testCase.dispose);
+
+				expect(child.isDisposed).toBe(false);
+				const before = requests.length;
+				await child.prompt("Continue after the other session closed.");
+				expect(requests).toHaveLength(before + 1);
+				// Control: the child's own top-level session, the last that binds process state, still ends it.
+				await parent.dispose();
+				expect(child.isDisposed).toBe(true);
+			} finally {
+				await Promise.all(sessions.splice(0).map(session => session.dispose()));
+				authStorage.close();
+			}
+		});
+	}
 
 	// Thread F: the stash is scoped to the conversation that minted it, and a
 	// successful moveTo relocates that conversation to a new workspace and

@@ -1149,6 +1149,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		// A revived agent joins the root session's tree its record names (a restored agent's, or one spawned before
 		// a `/new`), else the live root's, and so do its spawns.
 		rootSessionId: expectedRef.history?.rootSessionId ?? spec.root.sessionManager.getSessionId(),
+		// It stays in the agent tree its record names.
+		agentRootOwner: expectedRef.rootOwner,
 		seance: restoredSeance ? {} : undefined,
 	};
 	const model = await coldReviveModel(spec, init, { spec: spawnSpec, live, sessionManager: reopened });

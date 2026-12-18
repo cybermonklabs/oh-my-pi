@@ -98,7 +98,11 @@ function createAgentSession(options?: CreateAgentSessionOptions): Promise<Create
 
 For multiple concurrent top-level sessions in one process, pass a private
 `AgentRegistry` to each session. The default process-global registry admits
-only one `"Main"` identity per generation.
+only one `"Main"` identity per generation. Disposing one of them releases only
+the agents of its own tree (its Task children and theirs); the others keep
+theirs. The dispose of the last session that binds process state
+(`bindProcessState`, default `true`) is the process exit: it tears down the
+global agent lifecycle and the process-wide model clients.
 
 ## Session manager behavior (persistent vs in-memory)
 

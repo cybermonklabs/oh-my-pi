@@ -670,6 +670,12 @@ export interface ExecutorOptions {
 	 * recorded, and the agent's transcript places it.
 	 */
 	rootSessionId?: string;
+	/**
+	 * Root owner (`AgentRef.rootOwner`) of the agent tree this spawn joins: the spawning session's
+	 * (`ToolSession.getAgentRootOwner`). Recorded on the agent's registry record, so the close of its top-level
+	 * session releases it and the close of another one under the same id does not.
+	 */
+	agentRootOwner?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/**
@@ -4936,6 +4942,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				customTools: options.customTools,
 				// The main session whose subagent tree the spawn joins, recorded on its registry record below.
 				rootSessionId: options.rootSessionId,
+				agentRootOwner: options.agentRootOwner,
 				settingsParent: settings,
 				eventBus: options.eventBus,
 				storeMaskCwd,

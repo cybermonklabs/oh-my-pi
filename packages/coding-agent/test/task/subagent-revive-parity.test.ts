@@ -119,6 +119,8 @@ const OPTION_COMPARES = {
 	// Stored in the agent's registry record, which both revives read; a cold revive of a record that names none takes
 	// the live root's session id.
 	rootSessionId: "data",
+	// Stored in the agent's registry record (`AgentRef.rootOwner`), which a cold revive reads back.
+	agentRootOwner: "data",
 	agentId: "data",
 	agentDisplayName: "data",
 	agentName: "data",

@@ -529,6 +529,42 @@ describe("AgentLifecycleManager", () => {
 		expect(AgentLifecycleManager.global()).toBe(lifecycle);
 	});
 
+	it("releases only the agents of the closing top-level session's tree when two share its id", async () => {
+		// If this regresses, an SDK embedder closing one of two top-level sessions under one id (each with a private
+		// registry, their Task children here) ends the other session's agents too.
+		const closingChild = makeSessionStub();
+		const closingGrandchild = makeSessionStub();
+		const otherChild = makeSessionStub();
+		const unrooted = makeSessionStub();
+		for (const [id, parentId, rootOwner, stub] of [
+			["Closing-Child", MAIN_AGENT_ID, "root-closing", closingChild],
+			["Closing-Grandchild", "Closing-Child", undefined, closingGrandchild],
+			["Other-Child", MAIN_AGENT_ID, "root-other", otherChild],
+			["Unrooted-Child", MAIN_AGENT_ID, undefined, unrooted],
+		] as const) {
+			registry.register({
+				id,
+				displayName: "task",
+				kind: "sub",
+				parentId,
+				rootOwner,
+				session: stub.session,
+				status: "idle",
+			});
+			lifecycle.adopt(id, { idleTtlMs: 0 });
+		}
+		// A child records its registered parent's root owner when it is handed none.
+		expect(registry.get("Closing-Grandchild")?.rootOwner).toBe("root-closing");
+
+		await lifecycle.releaseUnder(MAIN_AGENT_ID, { ownedJobsEnd: "stop", rootOwner: "root-closing" });
+
+		expect([closingChild, closingGrandchild, otherChild, unrooted].map(stub => stub.disposeCalls())).toEqual([
+			1, 1, 0, 1,
+		]);
+		expect(lifecycle.has("Other-Child")).toBe(true);
+		expect(registry.get("Other-Child")?.rootOwner).toBe("root-other");
+	});
+
 	for (const { start, name } of [
 		{ start: "during", name: "a revive that starts while the agent's release waits in its release hook" },
 		{ start: "before", name: "a revive whose factory returns while the agent's release waits in its release hook" },
