@@ -5,7 +5,7 @@
 ### Fixed
 
 - OpenAI Responses turns that `max_output_tokens` cuts inside a function call now end with `length` instead of running the unfinished call.
-- OpenAI Responses turns that `max_output_tokens` cuts also end with `length` when a custom tool call or a computer call arrives `incomplete`, when only the final response marks a call `incomplete`, or when a function call's only completion signal is an empty `arguments.done`. The Responses gateway now sends a cut call with status `incomplete`, so its clients do not run it.
+- OpenAI Responses turns that `max_output_tokens` cuts also end with `length` when a custom tool call or a computer call arrives `incomplete`, when only the final response marks a call `incomplete`, or when a function call's only completion signal is an empty `arguments.done`. The Responses gateway now sends a cut call with status `incomplete`, so its clients do not run it. At a `length` stop from an upstream that does not mark cut calls, such as Chat Completions, it sends every call `incomplete`.
 
 ## [18.18.4] - 2026-11-09
 

@@ -164,7 +164,8 @@ const MAX_DSML_LEAK_NUDGES = 2;
  * Cap on consecutive re-samples after a `length` turn whose tool calls were cut. Each one pairs
  * the calls with `length` results and asks again; a model that keeps overrunning its output bound
  * would otherwise spin the loop. Past the cap the run ends on that `length` turn, so the caller's
- * own length recovery sees it. Resets whenever a turn's tool calls run.
+ * own length recovery sees it. Resets on any reply that is not a `length` turn with tool calls, and
+ * when the cap ends a run of cuts, so new input in the same run gets its own continuations.
  */
 const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
 
@@ -1751,7 +1752,6 @@ async function runLoopBody(
 						[...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
-					cutToolCallContinuations = 0;
 
 					for (const result of toolResults) {
 						currentContext.messages.push(result);
@@ -1793,6 +1793,9 @@ async function runLoopBody(
 					) {
 						cutToolCallContinuations++;
 						hasMoreToolCalls = true;
+					} else {
+						// The run of cuts ends here; new input in the same run starts a fresh count.
+						cutToolCallContinuations = 0;
 					}
 				}
 
@@ -1802,6 +1805,8 @@ async function runLoopBody(
 					hasMoreToolCalls = false;
 				}
 
+				// Only cut-call `length` turns in a row count toward the cap.
+				if (message.stopReason !== "length" || toolCalls.length === 0) cutToolCallContinuations = 0;
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
 					dsmlLeakNudges = 0;

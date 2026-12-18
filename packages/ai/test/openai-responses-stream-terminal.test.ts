@@ -8,6 +8,7 @@
 //    input on the stored content block and drop the transient `partialJson`
 //    accumulation buffer, mirroring the function_call branch.
 import { describe, expect, test } from "bun:test";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -55,6 +56,20 @@ async function* makeStream(events: unknown[]): AsyncIterable<ResponseStreamEvent
 	for (const e of events) yield e as ResponseStreamEvent;
 }
 
+/** Parses the Responses gateway's SSE body and decodes its frames as a client of the gateway does. */
+async function decodeAsGatewayClient(
+	sse: string,
+): Promise<{ client: AssistantMessage; frames: Record<string, unknown>[] }> {
+	const frames: Record<string, unknown>[] = [];
+	for (const chunk of sse.split("\n\n")) {
+		const data = chunk.split("\n").find(line => line.startsWith("data: "));
+		if (data && data !== "data: [DONE]") frames.push(JSON.parse(data.slice("data: ".length)));
+	}
+	const client = makeOutput();
+	await processResponsesStream(makeStream(frames), client, { push: () => {}, end: () => {} } as never, makeModel());
+	return { client, frames };
+}
+
 /**
  * Decodes `events`, encodes the result as the Responses gateway does, and decodes those frames
  * again: what a client of the gateway sees.
@@ -68,14 +83,7 @@ async function throughGateway(
 	relay.push({ type: "start", partial: upstream });
 	await processResponsesStream(makeStream(events), upstream, relay, makeModel());
 	relay.push({ type: "done", reason: "length", message: upstream });
-	const frames: Record<string, unknown>[] = [];
-	for (const chunk of (await sse).split("\n\n")) {
-		const data = chunk.split("\n").find(line => line.startsWith("data: "));
-		if (data && data !== "data: [DONE]") frames.push(JSON.parse(data.slice("data: ".length)));
-	}
-	const client = makeOutput();
-	await processResponsesStream(makeStream(frames), client, { push: () => {}, end: () => {} } as never, makeModel());
-	return { upstream, client, frames };
+	return { upstream, ...(await decodeAsGatewayClient(await sse)) };
 }
 
 const maxOutputIncomplete = (output?: unknown[]) => ({
@@ -500,7 +508,11 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.stopReason).toBe(stopReason);
 	});
 
-	test("promotes a call whose blank arguments.done is followed by a completed item with valid arguments", async () => {
+	// A zero-argument call can end with a blank `.done` and a completed item whose arguments are blank too.
+	test.each([
+		{ name: "valid arguments", args: "{}" },
+		{ name: "blank arguments", args: "" },
+	])("promotes a call whose blank arguments.done is followed by a completed item with $name", async ({ args }) => {
 		const item = { type: "function_call", id: "fc_blank", call_id: "call_blank", name: "reply", arguments: "" };
 		const output = makeOutput();
 
@@ -511,7 +523,7 @@ describe("processResponsesStream: terminal events", () => {
 				{
 					type: "response.output_item.done",
 					output_index: 0,
-					item: { ...item, arguments: "{}", status: "completed" },
+					item: { ...item, arguments: args, status: "completed" },
 				},
 				maxOutputIncomplete(),
 			]),
@@ -632,6 +644,76 @@ describe("processResponsesStream: terminal events", () => {
 			},
 		});
 		expect(client.stopReason).toBe("length");
+	});
+
+	// Chat Completions closes each call at `length` without marking it cut, so the gateway cannot
+	// tell a finished call from a cut one: whole JSON arguments may still be cut short.
+	test("keeps every call of a Chat Completions length turn incomplete through the Responses gateway encoder", async () => {
+		const chunk = (delta: Record<string, unknown>, finishReason: string | null) => ({
+			id: "chatcmpl-cut",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "gpt-test",
+			choices: [{ index: 0, delta, finish_reason: finishReason }],
+		});
+		const toolCall = (index: number, id: string, args: string) => ({
+			index,
+			id,
+			type: "function",
+			function: { name: "reply", arguments: args },
+		});
+		const body = [
+			chunk({ role: "assistant", tool_calls: [toolCall(0, "call_a", '{"text":"The sea."}')] }, null),
+			chunk({ tool_calls: [toolCall(1, "call_b", '{"text":"The sky."}')] }, null),
+			chunk({}, "length"),
+			"[DONE]",
+		]
+			.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\n\n`)
+			.join("");
+		const fetchImpl = Object.assign(
+			async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+			{ preconnect: fetch.preconnect },
+		);
+		const model = buildModel({
+			api: "openai-completions",
+			name: "GPT Test",
+			id: "gpt-test",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			contextWindow: 8192,
+			maxTokens: 2048,
+			input: ["text"],
+			reasoning: false,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const upstream = streamOpenAICompletions(
+			model,
+			{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+			{ apiKey: "test-key", fetch: fetchImpl },
+		);
+
+		const { client, frames } = await decodeAsGatewayClient(
+			await new Response(encodeStream(upstream, "gpt-test")).text(),
+		);
+
+		expect((await upstream.result()).stopReason).toBe("length");
+		expect(client.stopReason).toBe("length");
+		const itemStatuses = frames
+			.filter(frame => frame.type === "response.output_item.done")
+			.map(frame => frame.item as Record<string, unknown>)
+			.map(item => [item.call_id, item.status]);
+		expect(itemStatuses).toEqual([
+			["call_a", "incomplete"],
+			["call_b", "incomplete"],
+		]);
+		expect(frames.find(frame => frame.type === "response.incomplete")).toMatchObject({
+			response: {
+				output: [
+					{ call_id: "call_a", status: "incomplete" },
+					{ call_id: "call_b", status: "incomplete" },
+				],
+			},
+		});
 	});
 
 	test("keeps max-output incomplete custom tools at length when only output_item.done closes input", async () => {

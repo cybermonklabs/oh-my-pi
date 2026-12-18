@@ -6965,6 +6965,110 @@ describe("agentLoop passive additionalContext", () => {
 		expect(messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
 	});
+	it("restarts the cut-call continuation count after a reply that is not a cut-call length turn", async () => {
+		const schema = type({ text: "string" });
+		const tool: AgentTool<typeof schema> = {
+			name: "reply",
+			label: "Reply",
+			description: "Reply tool",
+			parameters: schema,
+			async execute() {
+				throw new Error("cut calls must not execute");
+			},
+		};
+		const cut = (n: number): MockResponse => ({
+			content: [{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } }],
+			stopReason: "length",
+		});
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				cut(2),
+				cut(3),
+				{ content: ["first task done"] },
+				cut(4),
+				cut(5),
+				cut(6),
+				cut(7),
+				{ content: ["done"] },
+			],
+		});
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [tool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getFollowUpMessages: async () => queuedFollowUps.splice(0),
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// The text reply ends the first run of cuts, so the follow-up task gets its own three
+		// continuations: three cuts, the text, then four cuts before the run ends.
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+		]);
+		expect(messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+	it("restarts the cut-call continuation count for new input after the cap ends a run of cuts", async () => {
+		const schema = type({ text: "string" });
+		const tool: AgentTool<typeof schema> = {
+			name: "reply",
+			label: "Reply",
+			description: "Reply tool",
+			parameters: schema,
+			async execute() {
+				throw new Error("cut calls must not execute");
+			},
+		};
+		const cut = (n: number): MockResponse => ({
+			content: [{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } }],
+			stopReason: "length",
+		});
+		const mock = createMockModel({
+			responses: [cut(1), cut(2), cut(3), cut(4), cut(5), cut(6), cut(7), cut(8), { content: ["done"] }],
+		});
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [tool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getFollowUpMessages: async () => queuedFollowUps.splice(0),
+			},
+			undefined,
+			mock.stream,
+		).result();
+
+		// The cap ends the first task on its fourth cut; the follow-up task taken in the same run
+		// gets its own three continuations before the cap ends it too.
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+			"cut-8",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-8" });
+	});
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {

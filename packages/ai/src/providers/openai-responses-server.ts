@@ -695,8 +695,20 @@ type ComputerCallOutputItem = {
 /** A cut call keeps its `incomplete` status, so a client can tell it from a finished sibling. */
 type CallItemStatus = "completed" | "incomplete";
 
-function callItemStatus(part: ToolCall): CallItemStatus {
-	return isToolCallIncomplete(part) ? "incomplete" : "completed";
+function callItemStatus(part: ToolCall, everyCallCut: boolean): CallItemStatus {
+	return everyCallCut || isToolCallIncomplete(part) ? "incomplete" : "completed";
+}
+
+/**
+ * Whether every call of `message` goes out `incomplete`: it ended at `length` and no call carries the
+ * cut marker. Only the Responses decoder marks cut calls; other decoders (Chat Completions, for one)
+ * close each call at `length` unmarked, so any of them may be cut, also one whose JSON parses.
+ */
+function everyCallCut(message: AssistantMessage): boolean {
+	return (
+		message.stopReason === "length" &&
+		!message.content.some(part => part.type === "toolCall" && isToolCallIncomplete(part))
+	);
 }
 
 type OutputItem =
@@ -778,6 +790,7 @@ function wireCallId(id: string): string {
  */
 function buildOutputItems(message: AssistantMessage): OutputItem[] {
 	const out: OutputItem[] = [];
+	const allCut = everyCallCut(message);
 	let pendingMessage: MessageOutputItem | null = null;
 	let pendingMessageSignature: { id: string; phase?: AssistantItemPhase } | undefined;
 	const flushMessage = () => {
@@ -819,7 +832,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					call_id: wireCallId(part.id),
 					actions: part.providerMetadata.actions,
 					pending_safety_checks: part.providerMetadata.pendingSafetyChecks,
-					status: callItemStatus(part),
+					status: callItemStatus(part, allCut),
 				});
 				continue;
 			}
@@ -833,7 +846,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					name: part.customWireName,
 					...(part.namespace ? { namespace: part.namespace } : {}),
 					input: rawInput,
-					status: callItemStatus(part),
+					status: callItemStatus(part, allCut),
 				});
 			} else {
 				out.push({
@@ -843,7 +856,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					name: part.name,
 					...(part.namespace ? { namespace: part.namespace } : {}),
 					arguments: JSON.stringify(part.arguments ?? {}),
-					status: callItemStatus(part),
+					status: callItemStatus(part, allCut),
 				});
 			}
 		}
@@ -1220,14 +1233,18 @@ export function encodeStream(
 				}
 			};
 
-			/** Closes every open item; a call the final message marks cut closes `incomplete`. */
+			/**
+			 * Closes every open item; a call the final message marks cut, or every call of a `length`
+			 * message that marks none ({@link everyCallCut}), closes `incomplete`.
+			 */
 			const closeAllOpenItems = (message?: AssistantMessage | null): void => {
+				const allCut = message ? everyCallCut(message) : false;
 				const openItems = new Set(openItemsByContentIndex.values());
 				if (state.open) openItems.add(state.open);
 				for (const item of openItems) {
 					if (
 						(item.kind === "function_call" || item.kind === "computer_call") &&
-						isToolCallIncomplete(message?.content[item.contentIndex])
+						(allCut || isToolCallIncomplete(message?.content[item.contentIndex]))
 					) {
 						item.incomplete = true;
 					}
