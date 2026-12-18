@@ -214,11 +214,11 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 	const roster = new ListingRoster<TApi>(options.provider, "last", options.roster === true);
 	for (const listed of entries) {
 		while (sliceExpired()) await nextSlice();
-		roster.add(listed.id, (id, listedId) => {
+		roster.add(listed.id, (id, listedId, unnamedName) => {
 			const entry = id === listed.id ? listed : { ...listed, id };
 			const defaults: ModelSpec<TApi> = {
 				id: entry.id,
-				name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : entry.id,
+				name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : (unnamedName ?? entry.id),
 				api: options.api,
 				provider: options.provider,
 				baseUrl,

@@ -1088,9 +1088,13 @@ function mergeDynamicModel<TApi extends Api>(
 	return buildModel({
 		...existingModel,
 		...dynamicModel,
+		// A row its listing left unnamed (`unnamedListing`) carries its listed id only until a
+		// catalog or models.dev row names it.
 		name:
 			authority.staticNames?.get(dynamicModel.id) ??
-			preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id),
+			(dynamicModel.unnamedListing === true
+				? existingModel.name
+				: preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id)),
 		reasoning,
 		...(trustsOwnThinking ? { thinking: dynamicModel.thinking } : {}),
 		input: supportsImage ? ["text", "image"] : ["text"],

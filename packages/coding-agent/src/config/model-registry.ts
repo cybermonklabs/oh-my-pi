@@ -3670,21 +3670,33 @@ export class ModelRegistry {
 						...(fetchVendorModels && {
 							fetchDynamicModels: async () => {
 								const models = await fetchVendorModels();
+								if (!models) return models;
 								// Discovery already maps a listing under the provider's own prefix to its
 								// bare id (`ListingRoster`). A provider that takes its roster from its
 								// endpoint (`redirected`) offers every id the endpoint lists, also one in no
 								// known family (an embedding model, a new id), but never one of another
-								// vendor's family.
-								return (
-									models &&
-									models.filter(
-										model =>
-											providerOwnsModelId(descriptor.providerId, model.id) ||
-											(redirected &&
-												classifyModel(descriptor.providerId, model.id, { lenient: true }).class ===
-													"unknown"),
-									)
-								);
+								// vendor's family. As in 9ae88b95, which renamed these rows here, an
+								// unnamed prefixed listing keeps its listed id as its name, even where
+								// models.dev names the bare id: its `unnamedListing` mark is dropped.
+								const offered: ModelSpec<Api>[] = [];
+								for (const model of models) {
+									if (
+										!providerOwnsModelId(descriptor.providerId, model.id) &&
+										!(
+											redirected &&
+											classifyModel(descriptor.providerId, model.id, { lenient: true }).class === "unknown"
+										)
+									) {
+										continue;
+									}
+									if (model.unnamedListing !== true) {
+										offered.push(model);
+										continue;
+									}
+									const { unnamedListing: _named, ...listed } = model;
+									offered.push(listed);
+								}
+								return offered;
 							},
 						}),
 					};
