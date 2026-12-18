@@ -2483,8 +2483,6 @@ fn another_threads_refused_clone3_does_not_choose_this_threads_call() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_utility_and_its_child_get_the_tool_oom_score() {
-	use std::os::unix::fs::PermissionsExt as _;
-
 	let score = "/proc/self/oom_score_adj";
 	let Some(before) =
 		crate::host::below_tool_score(module_path!(), "the_utility_and_its_child_get_the_tool_oom_score")
@@ -2493,13 +2491,11 @@ fn the_utility_and_its_child_get_the_tool_oom_score() {
 	};
 	let dir = tempfile::tempdir().unwrap();
 	let program = dir.path().join("score-locale");
-	fs::write(
+	crate::testprog::write(
 		&program,
 		"#!/bin/sh\nread -r score < /proc/self/oom_score_adj\nprintf '%s-%s\\n' \"$score\" \"$(/bin/cat \
 		 /proc/self/oom_score_adj)\"\n",
-	)
-	.unwrap();
-	fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+	);
 	let answer = ask(&program);
 	assert_eq!(fs::read_to_string(score).unwrap(), before);
 	assert!(
