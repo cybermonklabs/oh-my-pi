@@ -53,9 +53,9 @@
 #   - pi-builtins under nextest's default profile, with the tree's own .config/nextest.toml, as
 #     the runner's user and as root;
 #   - the rest of the root workspace under nextest, in 2 partitions, as both users;
-#   - TypeScript: natives, utils, scripts/ci-release-publish.test.ts and mnemopi --isolate in one
-#     job; coding-agent --isolate over 10 shards by file; check:ts. The host addon they load is
-#     built once, in the natives job.
+#   - TypeScript: natives, utils, scripts/ci-release-publish.test.ts, mnemopi --isolate and
+#     scripts/test-preload.test.ts in one job; coding-agent --isolate over 10 shards by file;
+#     check:ts. The host addon they load is built once, in the natives job.
 #   - the Rust tests under Bazel (`bazel test //crates/...` with the known-failure gate, the other
 #     cargo workspaces, sdk/rust/omp-rpc among them, and the tests only macOS can run): the
 #     rust-test and rust-test-macos jobs call .github/workflows/sami-rust-test.yml, one for each of
@@ -680,7 +680,9 @@ jobs:
     needs: [plan, natives]
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-small') && needs.natives.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # The small suites' bounds (sc.py TS_SMALL, 4500 s) and the WebMCP probe's (2 x 600 s), with room
+    # for the setup, so a unit that runs to its bound still writes its result.
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
