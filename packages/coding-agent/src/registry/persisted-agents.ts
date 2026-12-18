@@ -29,6 +29,7 @@ import {
 	type AgentMetricsSummary,
 	type AgentRef,
 	type AgentRegistryApi,
+	type RegisterInput,
 	collectAgentFamily,
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
@@ -745,14 +746,15 @@ interface PersistedRosterLatch {
 	suppressed: Map<string, string>;
 	/**
 	 * The entries of `owned` whose journal the scan met running in this
-	 * process, with the id of the ref that ran it. Once that ref is gone the
+	 * process ({@link LiveOwnedEntry}). Once the ref that ran one is gone the
 	 * agent here has ended: its writer release also moves the writer
-	 * generation, and the re-scan that follows offers its transcript as
-	 * parked, so the entry changing makes the latch old, not stale. While the
-	 * ref still exists (a session that switched to another journal), the
-	 * change is stale as for any other entry.
+	 * generation, the latch answers with the transcript's parked ref until a
+	 * re-scan settles, and the entry changing makes the latch old, not
+	 * stale. While that ref still exists (a session that switched to another
+	 * journal), or another ref holds the name, the change is stale as for
+	 * any other entry.
 	 */
-	live: Map<string, string>;
+	live: Map<string, LiveOwnedEntry>;
 	/**
 	 * {@link sessionWriterClaimGeneration} when the scan behind this latch
 	 * started. A holder in this process that starts or stops writing a journal,
@@ -770,6 +772,23 @@ interface PersistedRosterLatch {
 	refresh?: Promise<void>;
 }
 
+/** An `owned` entry whose journal a roster scan met running in this process. */
+interface LiveOwnedEntry {
+	/** The id of the ref that ran the journal: the entry's own id, or the one it was bound to. */
+	runner: string;
+	/**
+	 * The parked ref the latch answers with once that run has ended and until
+	 * a re-scan settles: the last settled roster had this transcript, and a
+	 * call between the end and that re-scan must not find its name gone.
+	 */
+	parked: RegisterInput & { sessionFile: string };
+}
+
+/** Whether `ref` is the parked ref `entry` answers with: no session, on the same transcript. */
+function isLatchParkedRef(ref: AgentRef, entry: LiveOwnedEntry): boolean {
+	return ref.session === null && ref.sessionFile === entry.parked.sessionFile;
+}
+
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterLatches]?: Map<string, PersistedRosterLatch>;
 	[kPersistedRosterScanTail]?: Promise<void>;
@@ -783,9 +802,11 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
  *   session. The caller waits for a re-scan that restores this root's own
  *   transcripts. Refs the scan did not restore are not this root's to police.
  * - `"old"`: only a journal writer here started, stopped or moved since its
- *   scan started, or an agent the scan met running here ended. The latch's
- *   roster is the one a latch that ignored those would still answer, so the
- *   caller gets it at once while a re-scan runs.
+ *   scan started, or an agent the scan met running here ended and nothing
+ *   else took its name. The latch's roster is the one a latch that ignored
+ *   those would still answer (an ended run answers with its parked ref, see
+ *   {@link restoreEndedRuns}), so the caller gets it at once while a re-scan
+ *   runs.
  * - `"current"`: nothing changed.
  */
 function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "stale" | "old" | "current" {
@@ -793,8 +814,15 @@ function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "s
 	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
 		if (ref && ref.sessionFile === sessionFile) continue;
-		const runner = latch.live.get(id);
-		if (runner === undefined || registry.get(runner) !== undefined) return "stale";
+		const live = latch.live.get(id);
+		if (live === undefined) return "stale";
+		// The run is over only once its runner is gone; for a run under the
+		// entry's own id, the runner is the parked ref this latch put back.
+		const runner = registry.get(live.runner);
+		if (runner !== undefined && !(live.runner === id && isLatchParkedRef(runner, live))) return "stale";
+		// Any ref under the name but the latch's own parked one (another
+		// root's transcript) is stale.
+		if (ref !== undefined && !isLatchParkedRef(ref, live)) return "stale";
 		old = true;
 	}
 	for (const sessionFile of latch.suppressed.values()) {
@@ -917,6 +945,7 @@ export async function ensurePersistedRoster(
 		const state = latchState(registry, existing);
 		if (state === "current") return root;
 		if (state === "old") {
+			restoreEndedRuns(registry, existing);
 			refreshInBackground(registry, latches, root, existing, storage);
 			return root;
 		}
@@ -976,6 +1005,22 @@ export async function ensurePersistedRoster(
 export async function waitForPersistedRosterRefresh(registry: AgentRegistryApi): Promise<void> {
 	const running = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterRefreshes];
 	if (running) await Promise.all(running);
+}
+
+/**
+ * Put back the parked refs of the runs a settled latch met in this process
+ * that have ended since: an entry whose name and runner are both gone. The
+ * latch's last settled roster had that transcript, so a call between the end
+ * and the re-scan finds it parked (or aborted, when a kill left its
+ * tombstone beside the transcript), as a scan would register it, instead of
+ * not at all.
+ */
+function restoreEndedRuns(registry: AgentRegistryApi, latch: PersistedRosterLatch): void {
+	for (const [id, entry] of latch.live) {
+		if (registry.get(id) !== undefined || registry.get(entry.runner) !== undefined) continue;
+		const tombstoned = fs.existsSync(getAgentTombstonePath(entry.parked.sessionFile));
+		registry.registerIfAvailable({ ...entry.parked, status: tombstoned ? "aborted" : "parked" }, null);
+	}
 }
 
 /**
@@ -1112,10 +1157,10 @@ export async function registerPersistedSubagents(
 		suppressed?: Map<string, string>;
 		/**
 		 * The entries this scan records in `owned` for a journal it met running
-		 * in this process, with the id of the ref that ran it: once that ref is
-		 * gone, the entry changing makes a settled latch old rather than stale.
+		 * in this process, with the ref that ran it and the parked ref a
+		 * settled latch answers with once that run ends.
 		 */
-		live?: Map<string, string>;
+		live?: Map<string, LiveOwnedEntry>;
 		/** Storage holding the transcripts; defaults to the configured one. */
 		storage?: SessionStorage;
 		/** Observe refs already registered from a different root whose transcript is also present in this root. */
@@ -1220,7 +1265,7 @@ async function registerPersistedSubagentsFromDir(
 	clock: ScanYieldClock,
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
-	liveOwned?: Map<string, string>,
+	liveOwned?: Map<string, LiveOwnedEntry>,
 ): Promise<void> {
 	if (!shouldContinue()) return;
 	// Transcripts come from the storage that holds them, not from the local
@@ -1314,19 +1359,41 @@ async function registerPersistedSubagentsFromDir(
 			// peer's `agent://<name>`, Hub focus and a `task` resume reach the
 			// running agent, and drop the phantom an earlier scan left on the
 			// journal before the session went live.
+			// The ref whose identity the transcript's parked ref takes once this
+			// run ends: the running agent under its own id, or the phantom an
+			// earlier scan left for the name.
+			let shape: AgentRef | undefined = live.id === liveId ? live : undefined;
 			if (live.id !== liveId) {
 				const phantom = registry.get(liveId);
 				if (phantom && !phantom.session && phantom.sessionFile === sessionFile) {
+					shape = phantom;
 					registry.unregister(liveId, phantom);
 				}
 				registry.bindLiveName(liveId, live.id, liveFile);
 			}
 			// This root's to keep: the entry changes exactly when that agent
-			// stops running this journal. If its ref is then gone, the agent
-			// ended and the latch is old (a re-scan runs in the background);
-			// if it runs another journal now, the latch is stale.
+			// stops running this journal. If its ref is then gone and nothing
+			// else holds the name, the agent ended: the latch is old and answers
+			// with the parked ref below until a re-scan settles. If it runs
+			// another journal now, the latch is stale.
 			owned?.set(liveId, liveFile);
-			liveOwned?.set(liveId, live.id);
+			liveOwned?.set(liveId, {
+				runner: live.id,
+				parked: {
+					id: liveId,
+					displayName: shape?.displayName ?? liveId,
+					kind: shape?.kind ?? "sub",
+					parentId: shape ? shape.parentId : (parentId ?? MAIN_AGENT_ID),
+					session: null,
+					sessionFile,
+					status: "parked",
+					activity: shape?.activity,
+					createdAt: shape?.createdAt,
+					lastActivity: shape?.lastActivity,
+					history: shape?.history,
+					storage,
+				},
+			});
 		} else if (liveness === "here") {
 			// This process writes this very journal, and no live ref owns it
 			// yet: a revive that has claimed the file but not attached its

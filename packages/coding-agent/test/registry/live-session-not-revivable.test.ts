@@ -1263,6 +1263,75 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(registry.get("Fresh")).toMatchObject({ status: "parked", session: null, sessionFile: freshFile });
 	}, 30_000);
 
+	it("offers a revived worker that just ended as parked, and delivers to it, while the re-scan its end started is held", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-revived-end-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		// Lane is revived: its journal is claimed and a session attaches under
+		// its own id, and the re-scan that follows meets it running here.
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		expect(registry.attachSession("Lane", makeFakeSession().session, tree.laneFile)).toBe(true);
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		await waitForPersistedRosterRefresh(registry);
+		// It ends, and a message comes for it before the re-scan its end starts
+		// can settle.
+		gated.hold();
+		await manager.close();
+		expect(registry.unregister("Lane")).toBe(true);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null, sessionFile: tree.laneFile });
+			const receipt = await bus.send({ from: "Worker", to: "Lane", body: "ping" });
+			expect(receipt.outcome).toBe("revived");
+			expect(revived).toEqual(["Lane"]);
+		} finally {
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("gives a name whose run here ended back to this root's transcript at once, not another root's", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-alias-end-two-roots-");
+		const dir = tempDir.path();
+		// Two roots that share only the name `Lane`.
+		const rootA = await writeTranscript(path.join(dir, "a"), "root", dir);
+		const laneA = await writeTranscript(path.join(dir, "a", "root"), "Lane", dir);
+		const rootB = await writeTranscript(path.join(dir, "b"), "root", dir);
+		const laneB = await writeTranscript(path.join(dir, "b", "root"), "Lane", dir);
+		// A pane resumed on root A's Lane transcript runs it as Main.
+		const manager = await SessionManager.open(laneA, path.dirname(laneA), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		registry.register({
+			id: MAIN_AGENT_ID,
+			displayName: "Main",
+			kind: "main",
+			session: makeFakeSession().session,
+			sessionFile: laneA,
+		});
+		await ensurePersistedRoster(registry, rootA);
+		await waitForPersistedRosterRefresh(registry);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		// The pane ends, and root B's scan puts its own Lane under the name.
+		await manager.close();
+		expect(registry.unregister(MAIN_AGENT_ID)).toBe(true);
+		await ensurePersistedRoster(registry, rootB);
+		await waitForPersistedRosterRefresh(registry);
+		expect(registry.get("Lane")?.sessionFile).toBe(laneB);
+		// Back on root A, the name means root A's transcript in that call.
+		await ensurePersistedRoster(registry, rootA);
+		expect(registry.get("Lane")?.sessionFile).toBe(laneA);
+		await waitForPersistedRosterRefresh(registry);
+	}, 30_000);
+
 	it("gives a held ref's name to a session that claims its journal during a roster rescan, in that roster call", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-mid-scan-");
 		const tree = await buildTree(tempDir);
