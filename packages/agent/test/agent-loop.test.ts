@@ -20,13 +20,22 @@ import type {
 	ToolCallContext,
 } from "@oh-my-pi/pi-agent-core/types";
 import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, SPECULATIVE_STREAM_SESSION } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, AssistantMessageEvent, Context, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Message,
+	Model,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage } from "./helpers";
 
@@ -354,6 +363,34 @@ describe("agentLoop with AgentMessage", () => {
 		expect(messages.at(-1)?.role).toBe("assistant");
 		// Even the turn past the nudge cap is committed without the markup.
 		expect(JSON.stringify(messages)).not.toContain("moon check");
+	});
+
+	it("ends DSML nudges that follow blocked calls on the shared no-progress budget", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: ["You are helpful."],
+			messages: [],
+			tools: [makeEchoTool(executions)],
+		};
+		function* blockedThenLeaks(): Generator<MockResponse> {
+			for (let n = 1; n <= 7; n++) {
+				yield { content: [{ type: "toolCall", id: `blocked-${n}`, name: "echo", arguments: { value: "x" } }] };
+			}
+			while (true) yield { content: [strayDsml] };
+		}
+		const mock = createMockModel({ id: deepseekId, responses: blockedThenLeaks() });
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+		};
+
+		await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
+
+		// Seven blocked calls spend seven of the eight continuations; the first nudge spends the last, so
+		// the second leak ends the run below the DSML cap of two.
+		expect(executions).toEqual([]);
+		expect(mock.calls).toHaveLength(9);
 	});
 
 	it("does not treat DSML quoted in a code fence as a leaked tool call", async () => {
@@ -7287,8 +7324,9 @@ describe("agentLoop passive additionalContext", () => {
 			followUps: [] as AgentMessage[],
 		},
 		{
+			// The ninth pause is refused, which ends the first task; the follow-up starts the next one.
 			name: "a follow-up",
-			between: [{ content: ["first task done"] }] as MockResponse[],
+			between: [silentPause],
 			followUps: [createUserMessage("next task")],
 		},
 	])("restores the pause count and the shared no-progress budget after $name", async ({ between, followUps }) => {
@@ -7441,6 +7479,182 @@ describe("agentLoop passive additionalContext", () => {
 		expect(mock.calls).toHaveLength(5);
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
 	});
+	/**
+	 * Runs the loop on the real Responses provider against a loopback server that answers request `n`
+	 * with the scripted stream `turns[n]`, and with a final answer once they run out.
+	 */
+	const runResponsesLoopback = async (turns: readonly (readonly object[])[], tools: AgentTool<any>[]) => {
+		const answer = [
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "message",
+					id: "msg_done",
+					role: "assistant",
+					status: "completed",
+					content: [{ type: "output_text", text: "done", annotations: [] }],
+				},
+			},
+			{ type: "response.completed", response: { id: "resp_done", status: "completed" } },
+		];
+		let requests = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				const events = turns[requests++] ?? answer;
+				return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+		});
+		try {
+			const model = buildModel({
+				api: "openai-responses",
+				provider: "openai",
+				id: "gpt-test",
+				name: "GPT Test",
+				baseUrl: `http://127.0.0.1:${server.port}/v1`,
+				contextWindow: 8192,
+				maxTokens: 2048,
+				input: ["text", "image"],
+				reasoning: false,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			const messages = await agentLoop(
+				[createUserMessage("reply")],
+				{ systemPrompt: [""], messages: [], tools },
+				{ model, convertToLlm: identityConverter },
+				undefined,
+				(streamModel, context, options) =>
+					streamOpenAIResponses(streamModel as Model<"openai-responses">, context, {
+						...options,
+						apiKey: "test-key",
+					}),
+			).result();
+			return { requests, messages };
+		} finally {
+			server.stop(true);
+		}
+	};
+	const maxOutputCut = (output?: object[]) => ({
+		type: "response.incomplete",
+		response: { id: "resp_cut", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output },
+	});
+	/** A `reply` call that the output bound cuts inside its arguments. */
+	const cutTurn = (n: number): object[] => [
+		{
+			type: "response.output_item.added",
+			output_index: 0,
+			item: { type: "function_call", id: `fc_cut_${n}`, call_id: `call_cut_${n}`, name: "reply", arguments: "" },
+		},
+		{
+			type: "response.function_call_arguments.delta",
+			output_index: 0,
+			item_id: `fc_cut_${n}`,
+			delta: '{"text":"The se',
+		},
+		maxOutputCut(),
+	];
+	it.each([
+		{
+			name: "an image-only pause restarts it",
+			pause: [
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: {
+						type: "image_generation_call",
+						id: "ig_1",
+						status: "completed",
+						result:
+							"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+					},
+				},
+				{ type: "response.completed", response: { id: "resp_image", status: "completed", end_turn: false } },
+			],
+			// Three cuts, the pause, then four cuts.
+			requests: 8,
+		},
+		{
+			name: "a hosted web search pause with no answer does not restart it",
+			pause: [
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: {
+						type: "web_search_call",
+						id: "ws_1",
+						status: "completed",
+						action: { type: "search", query: "sea" },
+					},
+				},
+				{ type: "response.completed", response: { id: "resp_search", status: "completed" } },
+			],
+			// Three cuts, the pause, then the fourth cut ends the run.
+			requests: 5,
+		},
+	])("decides the cut-call continuation count over Responses: $name", async ({ pause, requests }) => {
+		const turns = [cutTurn(1), cutTurn(2), cutTurn(3), pause, cutTurn(4), cutTurn(5), cutTurn(6), cutTurn(7)];
+
+		const result = await runResponsesLoopback(turns, [cutReplyTool]);
+
+		// The decoder pauses the turn (an image with `end_turn: false`, a search with no answer).
+		const pauses = result.messages.filter(m => m.role === "assistant" && m.stopDetails?.type === "pause_turn");
+		expect(pauses).toHaveLength(1);
+		expect(result.requests).toBe(requests);
+		expect(result.messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+	});
+	it.each([
+		{ name: "the same call id, the cut item listed first", wholeCallId: "call_shared", order: ["cut", "whole"] },
+		{ name: "the same call id, the cut item listed last", wholeCallId: "call_shared", order: ["whole", "cut"] },
+		{ name: "distinct call ids", wholeCallId: "call_whole", order: ["cut", "whole"] },
+	])(
+		"runs no call of a cut turn over Responses beside a completed sibling with $name",
+		async ({ wholeCallId, order }) => {
+			const executed: string[] = [];
+			const cut = { type: "function_call", id: "fc_cut", call_id: "call_shared", name: "echo", arguments: "" };
+			const whole = { type: "function_call", id: "fc_whole", call_id: wholeCallId, name: "echo", arguments: "" };
+			const cutArguments = '{"value":"fir';
+			const wholeArguments = '{"value":"second"}';
+			const listed: Record<string, object> = {
+				cut: { ...cut, arguments: cutArguments, status: "incomplete" },
+				whole: { ...whole, arguments: wholeArguments, status: "completed" },
+			};
+			const turn = [
+				{ type: "response.output_item.added", output_index: 0, item: cut },
+				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_cut", delta: cutArguments },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_cut", arguments: "" },
+				{ type: "response.output_item.added", output_index: 1, item: whole },
+				{
+					type: "response.function_call_arguments.delta",
+					output_index: 1,
+					item_id: "fc_whole",
+					delta: wholeArguments,
+				},
+				{
+					type: "response.function_call_arguments.done",
+					output_index: 1,
+					item_id: "fc_whole",
+					arguments: wholeArguments,
+				},
+				{
+					type: "response.output_item.done",
+					output_index: 1,
+					item: { ...whole, arguments: wholeArguments, status: "completed" },
+				},
+				maxOutputCut(order.map(key => listed[key])),
+			];
+
+			const result = await runResponsesLoopback([turn], [makeEchoTool(executed)]);
+
+			// The cut call keeps the turn at `length`, so neither call runs; the loop samples once more.
+			expect(executed).toEqual([]);
+			expect(result.requests).toBe(2);
+			expect(result.messages.find(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+		},
+	);
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {

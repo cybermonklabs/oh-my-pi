@@ -549,6 +549,126 @@ describe("processResponsesStream: terminal events", () => {
 			expect(output.content).toEqual([expect.objectContaining({ arguments: { text: "The sea." } })]);
 	});
 
+	// Two items can share a call id. The terminal `output` speaks for a call through its own item, and
+	// through the call id alone only when one listed item and one streamed call carry it.
+	const cutItem = { type: "function_call", id: "fc_cut", call_id: "call_shared", name: "reply", arguments: "" };
+	const listedCut = { ...cutItem, arguments: cutSea, status: "incomplete" };
+	const listedWhole = (callId: string, id?: string) => ({
+		...cutItem,
+		id,
+		call_id: callId,
+		arguments: sea,
+		status: "completed",
+	});
+	test.each([
+		{
+			name: "a completed sibling of the same call id listed after it",
+			sibling: "call_shared",
+			listing: [listedCut, listedWhole("call_shared", "fc_whole")],
+		},
+		{
+			name: "a completed sibling of the same call id listed before it",
+			sibling: "call_shared",
+			listing: [listedWhole("call_shared", "fc_whole"), listedCut],
+		},
+		{
+			name: "a completed sibling of another call id",
+			sibling: "call_whole",
+			listing: [listedCut, listedWhole("call_whole", "fc_whole")],
+		},
+		{
+			name: "a sibling of the same call id and one completed listing with no item id",
+			sibling: "call_shared",
+			listing: [listedWhole("call_shared")],
+		},
+		{
+			name: "no sibling, a completed listing with no item id and one with another item id",
+			sibling: undefined,
+			listing: [listedWhole("call_shared"), listedWhole("call_shared", "fc_other")],
+		},
+	])("keeps a cut call at length with $name", async ({ sibling, listing }) => {
+		const whole = { ...cutItem, id: "fc_whole", call_id: sibling ?? "" };
+		const output = makeOutput();
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...cutItem, status: "in_progress" } },
+				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_cut", delta: cutSea },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_cut", arguments: "" },
+				...(sibling
+					? [
+							{ type: "response.output_item.added", output_index: 1, item: { ...whole, status: "in_progress" } },
+							{
+								type: "response.function_call_arguments.delta",
+								output_index: 1,
+								item_id: "fc_whole",
+								delta: sea,
+							},
+							{
+								type: "response.function_call_arguments.done",
+								output_index: 1,
+								item_id: "fc_whole",
+								arguments: sea,
+							},
+							{
+								type: "response.output_item.done",
+								output_index: 1,
+								item: { ...whole, arguments: sea, status: "completed" },
+							},
+						]
+					: []),
+				maxOutputIncomplete([...listing]),
+			]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+
+		// The cut call keeps its own arguments, and only it is reported cut.
+		expect(output.stopReason).toBe("length");
+		expect(output.content).toEqual([
+			expect.objectContaining({ arguments: expect.objectContaining({ __parseError: expect.anything() }) }),
+			...(sibling ? [expect.objectContaining({ arguments: { text: "The sea." } })] : []),
+		]);
+		const statuses = (encodeResponse(output, "gpt-test").output as Array<{ status?: string }>).map(
+			item => item.status,
+		);
+		expect(statuses).toEqual(sibling ? ["incomplete", "completed"] : ["incomplete"]);
+	});
+	test("promotes a call closed by a blank arguments.done through its own completed listing beside a sibling of its call id", async () => {
+		const blank = { ...cutItem, id: "fc_blank" };
+		const whole = { ...cutItem, id: "fc_whole" };
+		const output = makeOutput();
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...blank, status: "in_progress" } },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_blank", arguments: "" },
+				{ type: "response.output_item.added", output_index: 1, item: { ...whole, status: "in_progress" } },
+				{ type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_whole", arguments: sea },
+				{
+					type: "response.output_item.done",
+					output_index: 1,
+					item: { ...whole, arguments: sea, status: "completed" },
+				},
+				maxOutputIncomplete([
+					{ ...listedWhole("call_shared", "fc_blank"), arguments: '{"text":"The bay."}' },
+					listedWhole("call_shared", "fc_whole"),
+				]),
+			]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+
+		// Each call takes the arguments of its own listed item.
+		expect(output.stopReason).toBe("toolUse");
+		expect(output.content).toEqual([
+			expect.objectContaining({ arguments: { text: "The bay." } }),
+			expect.objectContaining({ arguments: { text: "The sea." } }),
+		]);
+	});
+
 	// The terminal status and the calls decide the stop reason; only a max-output cut can be promoted.
 	const screenshot = { type: "computer_call", id: "cu_1", call_id: "call_cu_1", pending_safety_checks: [] };
 	const wholeCall = { type: "function_call", id: "fc_1", call_id: "call_fc_1", name: "reply", arguments: sea };

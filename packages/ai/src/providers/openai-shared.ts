@@ -1516,9 +1516,23 @@ export function parseTextSignature(
 	return { id: signature };
 }
 
+/** The item id {@link encodeResponsesToolCallId} stores for a call whose wire item carried none. */
+function syntheticResponsesItemId(callId: string): string {
+	return `fc_${Bun.hash(callId).toString(36)}`;
+}
+
 export function encodeResponsesToolCallId(callId: string, itemId: string | null | undefined): string {
-	const stableItemId = itemId && itemId.length > 0 ? itemId : `fc_${Bun.hash(callId).toString(36)}`;
+	const stableItemId = itemId && itemId.length > 0 ? itemId : syntheticResponsesItemId(callId);
 	return `${callId}|${stableItemId}`;
+}
+
+/** Splits an id {@link encodeResponsesToolCallId} built; `itemId` is `undefined` when the wire item carried none. */
+function decodeResponsesToolCallId(id: string): { callId: string; itemId: string | undefined } {
+	const separator = id.indexOf("|");
+	if (separator < 0) return { callId: id, itemId: undefined };
+	const callId = id.slice(0, separator);
+	const itemId = id.slice(separator + 1);
+	return { callId, itemId: itemId === syntheticResponsesItemId(callId) ? undefined : itemId };
 }
 
 export function normalizeResponsesToolCallIdForTransform(
@@ -4160,44 +4174,56 @@ function markIncompleteResponsesCall(item: object, toolCall: ToolCall, block: To
 }
 
 /**
- * Reads each call's status from the terminal response's `output`, matched by call id. A call listed
- * `incomplete` is marked cut, so a host that skipped the call's `output_item.done` cannot promote it.
- * A function call listed `completed` after a blank `.done` is finished when its arguments parse, as a
- * `completed` `output_item.done` would finish it: its item's arguments if the item closed, else the
- * listed ones. A blank `.done` alone stays unproven, and a call already marked cut stays cut.
+ * Reads each call's status from the terminal response's `output`. A listed item with the call's call id
+ * speaks for the call unless both carry item ids and they differ. Any such item listed `incomplete`
+ * marks the call cut, so a host that skipped the call's `output_item.done` cannot promote it, and no
+ * completion evidence outweighs it. Completion comes only from the call's own item: the one with its
+ * item id, or by call id alone when the listing and the stream each hold exactly one item with that call
+ * id. A function call so listed `completed` after a blank `.done` takes the listed arguments if its item
+ * never closed, and is then finished when its arguments parse ({@link isFinishedResponsesToolCall}), as
+ * a `completed` `output_item.done` would finish it. A blank `.done` alone stays unproven.
  */
 function applyTerminalResponsesCallStatuses(output: AssistantMessage, items: unknown): void {
 	if (!Array.isArray(items)) return;
-	const listed = new Map<string, Record<string, unknown>>();
+	const listedByCallId = new Map<string, Record<string, unknown>[]>();
 	for (const item of items) {
 		if (!isRecord(item) || typeof item.call_id !== "string") continue;
-		if (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "computer_call") {
-			listed.set(item.call_id, item);
-		}
+		if (item.type !== "function_call" && item.type !== "custom_tool_call" && item.type !== "computer_call") continue;
+		const listed = listedByCallId.get(item.call_id);
+		if (listed) listed.push(item);
+		else listedByCallId.set(item.call_id, [item]);
 	}
-	if (listed.size === 0) return;
+	if (listedByCallId.size === 0) return;
+	const streamedByCallId = new Map<string, number>();
 	for (const block of output.content) {
 		if (block.type !== "toolCall") continue;
-		const separator = block.id.indexOf("|");
-		const item = listed.get(separator >= 0 ? block.id.slice(0, separator) : block.id);
-		if (item?.status === "incomplete") {
+		const { callId } = decodeResponsesToolCallId(block.id);
+		streamedByCallId.set(callId, (streamedByCallId.get(callId) ?? 0) + 1);
+	}
+	for (const block of output.content) {
+		if (block.type !== "toolCall") continue;
+		const { callId, itemId } = decodeResponsesToolCallId(block.id);
+		const listed = listedByCallId.get(callId);
+		if (!listed) continue;
+		// Both item ids present and different: the listed item is another item with the same call id.
+		const candidates = listed.filter(
+			item => itemId === undefined || typeof item.id !== "string" || !item.id || item.id === itemId,
+		);
+		if (candidates.some(item => item.status === "incomplete")) {
 			markToolCallIncomplete(block);
 			continue;
 		}
+		const own = itemId === undefined ? undefined : candidates.find(item => item.id === itemId);
+		const byCallId = listed.length === 1 && candidates.length === 1 && streamedByCallId.get(callId) === 1;
+		const item = own ?? (byCallId ? candidates[0] : undefined);
 		const pending = block as ResponsesToolCallBlock & { [kStreamingArgumentsDone]?: boolean };
-		if (
-			item?.type !== "function_call" ||
-			item.status !== "completed" ||
-			pending[kStreamingArgumentsDone] !== false ||
-			isToolCallIncomplete(pending)
-		) {
+		if (item?.type !== "function_call" || item.status !== "completed" || pending[kStreamingArgumentsDone] !== false) {
 			continue;
 		}
 		// An item that never closed leaves the listed arguments as the only ones the response states.
 		if (pending[kStreamingPartialJson] !== undefined && typeof item.arguments === "string" && item.arguments.trim()) {
 			pending.arguments = parseToolCallArguments(item.arguments);
 		}
-		if (isRecord(pending.arguments) && "__parseError" in pending.arguments) continue;
 		clearStreamingPartialJson(pending);
 		pending[kStreamingArgumentsDone] = true;
 	}
