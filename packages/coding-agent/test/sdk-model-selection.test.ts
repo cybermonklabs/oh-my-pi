@@ -1982,11 +1982,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 
 				/**
-				 * `/model <command target>`, two prompts, a resume of the transcript, two more prompts, `retry.fallbackNotice`
-				 * on: the model-facing notices on the branch, and the `retry_fallback_applied` events before and after the
-				 * resume.
+				 * `/model <command target>`, the prompts `before` (each answered, or failed with a 400), a resume of the
+				 * transcript, `/model <afterResume>` where given, two more prompts, `retry.fallbackNotice` on: the
+				 * model-facing notices on the branch, and the `retry_fallback_applied` and `retry_fallback_succeeded`
+				 * events before and after the resume.
 				 */
-				const acrossResume = (commandTarget: string) =>
+				const acrossResume = (
+					commandTarget: string,
+					options: { before?: Array<"ok" | "fail">; afterResume?: string } = {},
+				) =>
 					withoutAmbientCredentials(async () => {
 						const authStorage = createInMemoryAuthStorage();
 						authStoragesToClose.push(authStorage);
@@ -2018,31 +2022,47 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							preloadedCustomToolPaths: [],
 							toolNames: ["read"],
 						};
-						const appliedIn = (session: AgentSession) => {
-							const applied: string[] = [];
+						const eventsIn = (session: AgentSession) => {
+							const events = { applied: 0, succeeded: 0 };
 							session.subscribe(event => {
-								if (event.type === "retry_fallback_applied") applied.push(`${event.from} -> ${event.to}`);
+								if (event.type === "retry_fallback_applied") events.applied++;
+								if (event.type === "retry_fallback_succeeded") events.succeeded++;
 							});
-							return applied;
+							return events;
 						};
-						const manager = SessionManager.create(tempDir, sessionDir, storage, { suppressBreadcrumb: true });
-						const first = (
-							await createAgentSession({ ...base, sessionManager: manager, modelPattern: startSelector })
-						).session;
-						let file: string | undefined;
-						const appliedBefore = appliedIn(first);
-						try {
-							await executeAcpBuiltinSlashCommand(`/model ${commandTarget}`, {
-								session: first,
-								sessionManager: first.sessionManager,
+						const runCommand = (session: AgentSession, target: string) =>
+							executeAcpBuiltinSlashCommand(`/model ${target}`, {
+								session,
+								sessionManager: session.sessionManager,
 								settings,
 								cwd: tempDir,
 								output: () => {},
 								refreshCommands: () => {},
 								reloadPlugins: async () => {},
 							});
-							await promptModels(first, "first");
-							await promptModels(first, "second");
+						/** One prompt whose every request fails with a 400. */
+						const failedPrompt = async (session: AgentSession) => {
+							const mock = createMockModel({
+								handler: () => ({ throw: "400 invalid_request_error: the request was malformed" }),
+							});
+							session.agent.streamFn = mock.stream;
+							try {
+								await session.prompt("fails");
+								await session.waitForIdle();
+							} catch {}
+						};
+						const manager = SessionManager.create(tempDir, sessionDir, storage, { suppressBreadcrumb: true });
+						const first = (
+							await createAgentSession({ ...base, sessionManager: manager, modelPattern: startSelector })
+						).session;
+						let file: string | undefined;
+						const before = eventsIn(first);
+						try {
+							await runCommand(first, commandTarget);
+							for (const [index, outcome] of (options.before ?? ["ok", "ok"]).entries()) {
+								if (outcome === "fail") await failedPrompt(first);
+								else await promptModels(first, `before ${index}`);
+							}
 							await manager.flush();
 							file = manager.getSessionFile();
 						} finally {
@@ -2054,8 +2074,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							suppressBreadcrumb: true,
 						});
 						const resumed = (await createAgentSession({ ...base, sessionManager: reopened })).session;
-						const appliedAfter = appliedIn(resumed);
+						const after = eventsIn(resumed);
 						try {
+							if (options.afterResume) await runCommand(resumed, options.afterResume);
 							const requests = [
 								...(await promptModels(resumed, "third")),
 								...(await promptModels(resumed, "fourth")),
@@ -2067,8 +2088,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 										entry =>
 											entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE,
 									).length,
-								appliedBefore: appliedBefore.length,
-								appliedAfter: appliedAfter.length,
+								before,
+								after,
 								requests,
 								isFallback: resumed.servingModel?.isFallback,
 							};
@@ -2079,10 +2100,44 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					});
 
 				test("a resumed session announces a selector's fallback no second time", async () => {
+					// Two answered prompts delivered the notice and the success before the resume.
 					expect(await acrossResume(flat.id)).toEqual({
 						notices: 1,
-						appliedBefore: 1,
-						appliedAfter: 0,
+						before: { applied: 1, succeeded: 1 },
+						after: { applied: 0, succeeded: 0 },
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session after a failed first fallback request announces and reports success then", async () => {
+					// The 400 left only an error reply: nothing was served, and no notice reached the transcript.
+					expect(await acrossResume(flat.id, { before: ["fail"] })).toEqual({
+						notices: 1,
+						before: { applied: 1, succeeded: 0 },
+						after: { applied: 1, succeeded: 1 },
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session delivers a notice the session had only queued", async () => {
+					// One answered prompt served the fallback, but its notice waited for a next request that never came.
+					expect(await acrossResume(flat.id, { before: ["ok"] })).toEqual({
+						notices: 1,
+						before: { applied: 1, succeeded: 1 },
+						after: { applied: 0, succeeded: 0 },
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session announces a new fallback the person chose after the resume", async () => {
+					// The control: `/model <selector>` again records a new change, which is announced in full.
+					expect(await acrossResume(flat.id, { afterResume: flat.id })).toEqual({
+						notices: 2,
+						before: { applied: 1, succeeded: 1 },
+						after: { applied: 1, succeeded: 1 },
 						requests: [chainEntry, chainEntry],
 						isFallback: true,
 					});
@@ -2092,8 +2147,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					// The control: no selector fallback, so no notice and no event on either side of the resume.
 					expect(await acrossResume(chainEntry)).toEqual({
 						notices: 0,
-						appliedBefore: 0,
-						appliedAfter: 0,
+						before: { applied: 0, succeeded: 0 },
+						after: { applied: 0, succeeded: 0 },
 						requests: [chainEntry, chainEntry],
 						isFallback: false,
 					});

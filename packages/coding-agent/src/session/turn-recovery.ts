@@ -1071,18 +1071,25 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Whether a reply follows the entry `entryId` on the current branch: a run served after that model change, so its
-	 * first run's announcement is in the transcript's past (a resume reads it back, {@link #announceSelectorFallback}).
-	 * Reads the branch from its end back to the entry.
+	 * What the current branch records after the model change `entryId`, read from its end back to that entry: a reply
+	 * that produced output (`served`: not an error, not an abort, `assistantTurnProducedOutput`), and a delivered
+	 * `model-fallback-notice` (`noticed`). A resumed session reads them back ({@link #announceSelectorFallback}); a
+	 * notice still queued in memory, or a reply that failed, is not in it.
 	 */
-	#answeredSince(entryId: string): boolean {
+	#selectorFallbackRecord(entryId: string): { served: boolean; noticed: boolean } {
 		const branch = this.#host.sessionManager.getBranchView?.() ?? [];
+		let served = false;
+		let noticed = false;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
-			if (entry.id === entryId) return false;
-			if (entry.type === "message" && entry.message.role === "assistant") return true;
+			if (entry.id === entryId) break;
+			if (entry.type === "message" && entry.message.role === "assistant") {
+				served ||= assistantTurnProducedOutput(entry.message);
+			} else if (entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
+				noticed = true;
+			}
 		}
-		return false;
+		return { served, noticed };
 	}
 
 	/**
@@ -3337,9 +3344,10 @@ export class TurnRecovery {
 	 * session showed as the reason, and the fallback's first answer reports `retry_fallback_succeeded`, as a runtime
 	 * fallback's does. Each run on it owns the route as a runtime fallback's run does (`selectorOf`): a change of the
 	 * requested model while the run is in flight keeps that run's attribution ({@link onRequestedModelChanged}). The
-	 * transcript tells a resumed session it already announced the change: a reply follows the change entry
-	 * ({@link #answeredSince}), so the event, the `retry.fallbackNotice` notice and the first answer's success do not
-	 * repeat.
+	 * first run of a change in this session process reads what an earlier process already did from the transcript
+	 * ({@link #selectorFallbackRecord}), each item from its own record: the `retry.fallbackNotice` notice is skipped
+	 * only where a delivered notice follows the change, and the event and the first answer's success only where a reply
+	 * after it produced output.
 	 */
 	async #announceSelectorFallback(
 		{ fallbackOf, entryId }: { fallbackOf: ModelFallbackOf; entryId: string },
@@ -3347,18 +3355,20 @@ export class TurnRecovery {
 	): Promise<void> {
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const key = `${sessionId}\0${entryId}`;
-		if (this.#selectorFallbackAnnounced !== key && this.#answeredSince(entryId))
-			this.#selectorFallbackAnnounced = key;
-		const announced = this.#selectorFallbackAnnounced === key;
-		// A later run of the same fallback keeps the route its first run made, with its `served`; one whose route state
-		// a move cleared, or a resume, takes it again, already served once announced.
-		if (!announced || this.#routedFallback?.selectorOf !== sessionId) {
-			this.#routedFallback = { role: fallbackOf.chainKey, served: announced, selectorOf: sessionId };
+		if (this.#selectorFallbackAnnounced === key) {
+			// A later run of the same fallback keeps the route its first run made, with its `served`; one whose route
+			// state a move cleared takes it again, already announced.
+			if (this.#routedFallback?.selectorOf !== sessionId) {
+				this.#routedFallback = { role: fallbackOf.chainKey, served: true, selectorOf: sessionId };
+			}
+			return;
 		}
-		if (announced) return;
 		this.#selectorFallbackAnnounced = key;
+		const record = this.#selectorFallbackRecord(entryId);
+		this.#routedFallback = { role: fallbackOf.chainKey, served: record.served, selectorOf: sessionId };
 		// With `retry.fallbackNotice` on, the model is told it answers for the selector, as for a runtime move.
-		this.#noteServingChange(fallbackOf.selector, undefined, fallbackOf.notice);
+		if (!record.noticed) this.#noteServingChange(fallbackOf.selector, undefined, fallbackOf.notice);
+		if (record.served) return;
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: fallbackOf.selector,
