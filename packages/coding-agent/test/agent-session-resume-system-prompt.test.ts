@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,6 +20,7 @@ import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { ObservedPromptCacheEntry } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-status";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { reloadOverlay } from "./helpers/agent-session-setup";
@@ -197,6 +199,55 @@ function weakStoredBlocks(branch: readonly SessionEntry[]): WeakRef<object> {
 	return new WeakRef(blocks);
 }
 
+/** A weak reference to the manager's current branch view, taken here so that no local of the caller keeps it. */
+function weakBranchView(sessionManager: SessionManager): WeakRef<object> {
+	return new WeakRef(sessionManager.getBranchView());
+}
+
+/** A session tool surface over `sessionManager` alone, with no model, extensions or UI. */
+function standaloneSessionTools(sessionManager: SessionManager): SessionTools {
+	const host: SessionToolsHost = {
+		agent: new Agent({ initialState: { tools: [], messages: [], systemPrompt: [] } }),
+		sessionManager,
+		settings: Settings.isolated(),
+		effectiveExtensionRoots: () => ({}) as never,
+		modelRegistry: { getAll: () => [], getAvailable: () => [] } as never,
+		extensionRunner: () => undefined,
+		clientBridge: () => undefined,
+		agentKind: () => "main",
+		isDisposed: () => false,
+		isStreaming: () => false,
+		steeringArrivalSignal: () => new AbortController().signal,
+		steeringArrivalSeq: () => 0,
+		steeringArrivalAdmitted: () => undefined,
+		steeringArrivalRelease: () => {},
+		queuedMessageCount: () => 0,
+		planModeEnabled: () => false,
+		sessionSpawns: () => "*",
+		model: () => undefined,
+		memoryBackendSession: () => ({}) as never,
+		clearInheritedProviderPromptCacheKey: () => {},
+		transcriptPromptCacheLive: () => false,
+		toolDefinitionsDigest: tools => host.agent.declaredToolsFingerprint(host.model(), tools),
+		clearMemoryPromotionSnapshot: () => {},
+		captureMemoryPromotionSnapshot: () => {},
+		adoptMemoryRecall: () => {},
+		memoryRecall: () => undefined,
+		memoryRecallScope: () => undefined,
+		emitNotice: () => {},
+		mcpStartupMount: () => false,
+		notifyCommandMetadataChanged: () => {},
+		localProtocolOptions: () => ({}),
+		evalPreludes: () => [],
+		sessionAgents: () => [],
+		waitForUser: dialog => dialog(),
+	};
+	return new SessionTools(host, {
+		baseSystemPrompt: [],
+		rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
+	});
+}
+
 /**
  * Compacts the session from its newest prompt on, as a `/compact` that keeps only the newest turn does, and rebuilds
  * its context from the compaction, as after any compaction: what the earlier turns recorded lies before the cut.
@@ -331,6 +382,34 @@ describe("system prompt of a resumed session", () => {
 		expect(blocksCollected).toBe(true);
 		// The lookup still finds the record: the request after the compaction stores its prompt no second time.
 		expect(live.storedPrompts).toHaveLength(1);
+	}, 45_000);
+
+	// A `/tree` move, `/new` or a switch hands out another branch view. If this regresses, the lookup that finds a
+	// stored prompt by its digest keeps the last view it scanned, with every entry on it, until another lookup or the
+	// session's disposal; a session on a model that binds no prefix never looks a stored prompt up again.
+	it("lets a branch view the stored-prompt lookup scanned leave memory once the leaf moved off it", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const first = sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		const requestSwitches = { pruneToolDescriptions: false, intentTracing: true };
+		sessionManager.appendCustomEntry("system-prompt", {
+			digest: "stored-digest",
+			blocks: ["Stored base prompt."],
+			toolNames: [],
+			toolCommandNames: [],
+			skills: [],
+			operatorDigest: "operator-digest",
+			requestSwitches,
+		});
+		sessionManager.appendCustomEntry("system-prompt-digest", "stored-digest");
+		const tools = standaloneSessionTools(sessionManager);
+		expect(tools.promptRequestSwitchesForReply(undefined)).toEqual(requestSwitches);
+		const view = weakBranchView(sessionManager);
+		sessionManager.branch(first);
+		const viewCollected = await collected(view, COLLECT_DEADLINE_MS);
+		// Read after the collection, so the surface and its manager stay alive through it. The new view records no
+		// digest, so this reads no stored prompt.
+		expect(tools.promptRequestSwitchesForReply(undefined)).toBeUndefined();
+		expect(viewCollected).toBe(true);
 	}, 45_000);
 
 	// A prompt is stored once per digest and exact request-switch pair, so after a compaction that keeps only the

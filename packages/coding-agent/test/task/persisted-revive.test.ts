@@ -232,12 +232,22 @@ interface ReviveOwnerOptions {
 	model?: Model;
 	rootAgentId?: string;
 	mcpManager?: () => MCPManager | undefined;
+	/** The project the root session recorded, when the root was resumed in its launch directory (`--resume-in-cwd`). */
+	resumedFromProject?: string;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
+	const sessionFile = path.join(cwd, "parent.jsonl");
 	const parentSession = {
-		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
-		sessionFile: path.join(cwd, "parent.jsonl"),
+		sessionManager: {
+			getCwd: () => cwd,
+			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
+			...(owner.resumedFromProject !== undefined
+				? { getSessionFile: () => sessionFile, getRecordedCwd: () => owner.resumedFromProject }
+				: undefined),
+		},
+		sessionFile,
 		get effectiveExtensionRoots() {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;
 		},
@@ -264,6 +274,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		enableLsp: true,
 		eventBus: owner.eventBus,
 		...(owner.mcpManager ? { mcpManager: owner.mcpManager } : undefined),
+		...(owner.resumedFromProject !== undefined ? { resumeInCwd: true } : undefined),
 	});
 }
 
@@ -2255,6 +2266,55 @@ describe("fail-closed revival", () => {
 		await expect(revive()).rejects.toThrow(error);
 		expect(await Bun.file(sessionFile).text()).toBe(kept);
 	});
+
+	// If this regresses, a child of a root resumed in its launch directory whose header names another directory by the
+	// time it is reopened is built there, on the MCP manager, custom-tool paths, extensions and skills the main thread
+	// prepared for the directory its earlier header selected.
+	it.each([
+		{ header: "unchanged", refused: false },
+		{ header: "moved", refused: true },
+	] as const)(
+		"under --resume-in-cwd, with the child's header $header since the peek, refuses the revive: $refused",
+		async ({ header, refused }) => {
+			const launch = makeTempDir("@pi-revive-launch-");
+			const project = makeTempDir("@pi-revive-project-");
+			const moved = makeTempDir("@pi-revive-moved-");
+			const sessionFile = await createPersistedSession(project);
+			const ref = createRef(sessionFile);
+			const reviver = await reviverFor(launch, ref, { resumedFromProject: project });
+			if (header === "moved") {
+				const lines = (await Bun.file(sessionFile).text()).split("\n");
+				const rewritten = lines.map(line =>
+					line.startsWith(`{"type":"session"`) ? JSON.stringify({ ...JSON.parse(line), cwd: moved }) : line,
+				);
+				await Bun.write(sessionFile, rewritten.join("\n"));
+			}
+			const created = stubCreate();
+			cleanups.unshift(() => created.options?.sessionManager?.close());
+			const open = SessionManager.open.bind(SessionManager);
+			let closed = false;
+			vi.spyOn(SessionManager, "open").mockImplementation(async (...args) => {
+				const opened = await open(...args);
+				if (args[0] === sessionFile) {
+					const close = opened.close.bind(opened);
+					vi.spyOn(opened, "close").mockImplementation(async () => {
+						await close();
+						closed = true;
+					});
+				}
+				return opened;
+			});
+
+			if (refused) {
+				await expect(reviver(ref)).rejects.toThrow("its recorded directory changed during revival");
+				expect({ closed, built: created.spy.mock.calls.length }).toEqual({ closed: true, built: 0 });
+			} else {
+				await reviver(ref);
+				// Control: the child shared the recorded project, so it runs in the launch directory.
+				expect(created.options?.sessionManager?.getCwd()).toBe(path.resolve(launch));
+			}
+		},
+	);
 
 	it("stops the depth walk at the owning ACP root as it does at MAIN_AGENT_ID", async () => {
 		AgentRegistry.resetGlobalForTests();

@@ -2071,6 +2071,59 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
+	// If this regresses, the outgoing session's rollback snapshot outlives a committed switch: a withdrawal in the
+	// session that replaced it reports the outgoing session's discarded aside as queued and discards its receipt again.
+	it("W18: a committed switch leaves no tagged aside of the outgoing session for a withdrawal in the session that replaced it", async () => {
+		const targetStarted = Promise.withResolvers<void>();
+		const harness = await createParkedSession(
+			[
+				() => {
+					targetStarted.resolve();
+					return { content: ["working in the target"], delayMs: 60_000 };
+				},
+			],
+			undefined,
+			true,
+		);
+		const { session, manager, temp, streamStarted } = harness;
+		const targetManager = SessionManager.create(temp.path(), temp.join("sessions"));
+		targetManager.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+		await targetManager.ensureOnDisk();
+		const targetFile = targetManager.getSessionFile();
+		if (!targetFile) throw new Error("Expected a target session file");
+		await targetManager.close();
+		const running = session.prompt("first task");
+		let targetRunning: Promise<boolean> | undefined;
+		try {
+			await streamStarted;
+			const outgoing = await queueTarget(session, "aside", { companion: true });
+			const receipted = [...outgoing.companions, outgoing.message];
+			const discarded: AgentMessage[] = [];
+			for (const record of receipted) {
+				Object.defineProperty(record, ASIDE_MESSAGE_DISCARD, { value: () => discarded.push(record) });
+			}
+			expect(await session.switchSession(targetFile)).toBe(true);
+			expect(manager.getSessionFile()).toBe(targetFile);
+			expect(discarded).toEqual(receipted);
+			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
+			expect(discarded).toEqual(receipted);
+
+			// The same tag on the target session's own aside withdraws that aside alone.
+			targetRunning = session.prompt("second task");
+			await targetStarted.promise;
+			const own = await queueTarget(session, "aside", { companion: true });
+			expect(withdraw(session, [TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "aside", state: "queued", ...own }],
+				taken: [],
+			});
+			assertTagGone(session, own.companions);
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+			await targetRunning;
+		}
+	});
+
 	it("does not report a drained aside after a session switch joins its disconnected run", async () => {
 		const firstStarted = Promise.withResolvers<void>();
 		const finishFirst = Promise.withResolvers<void>();

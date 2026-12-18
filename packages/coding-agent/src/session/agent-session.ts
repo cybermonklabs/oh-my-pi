@@ -3267,6 +3267,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.warn("IRC wake turn recovery failed", { error: String(error) });
 				}
 				if (prepared) this.#tools.clearTurnSystemPromptOverride();
+				// A usage check this run made that no request consumed belongs to this run: the next run, which may run
+				// no check of its own before its first request, must not skip that request's check on it.
+				this.#usagePreflightReadyForNextModelCall = false;
+				this.#usagePreflightReadyModel = undefined;
 				if (parkedFollowUps.length > 0) {
 					const generationChanged = await this.#sessionGenerationChanged(sessionGeneration);
 					const restored = this.#releaseHeldQueuedMessages(parkedFollowUps);
@@ -21875,7 +21879,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
-			// No rollback remains after the claim commits; outgoing records can no longer be restored.
+			// No rollback remains after the claim commits; outgoing records can no longer be restored, and a withdrawal
+			// must not find them in the rollback snapshot as input still queued.
+			this.#ircRollbackSnapshots.delete(previousIrcPending);
 			this.#settleDiscardedIrcRecords(previousIrcPending);
 			return true;
 		} catch (error) {

@@ -1163,6 +1163,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 	// A child of a session resumed in the launch directory that shared its recorded project runs there too.
 	const launchCwd = resumedCwd(reopened.getCwd(), spec.resumeCwd);
+	// The main thread prepared the live inputs (MCP manager, custom-tool paths, extensions, skills) for the directory
+	// the header it read selected; a header that changed since then selects another one.
+	if (
+		spec.resumeCwd !== undefined &&
+		normalizePathForComparison(launchCwd) !== normalizePathForComparison(spec.storedCwd)
+	) {
+		await reopened.close();
+		throw new Error(`Cannot revive subagent "${spec.id}": its recorded directory changed during revival.`);
+	}
 	if (launchCwd !== reopened.getCwd()) reopened.setCwdWithoutRelocation(launchCwd);
 	// Where the subagent's tools run, as the reopened manager reads it: the build and the tools share one directory.
 	const cwd = reopened.getCwd();

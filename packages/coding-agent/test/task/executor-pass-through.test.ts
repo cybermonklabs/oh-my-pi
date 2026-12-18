@@ -749,6 +749,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				},
 			});
 			// A cold revive restores the selector saved in the child's transcript, so the registry must know that model.
+			// It lists it among all its models too: once the registry holds the model, park drops the warm cache's copy
+			// and a warm revive resolves the spawn's model there.
 			const catalogFind = modelRegistry.find.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
 				provider === mock.provider && id === mock.id ? mock : catalogFind(provider, id),
@@ -757,6 +759,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			vi.spyOn(modelRegistry, "hasProvider").mockImplementation(
 				provider => provider === mock.provider || catalogHasProvider(provider),
 			);
+			const catalogAll = modelRegistry.getAll.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAll").mockImplementation(kind => [mock, ...catalogAll(kind)]);
 			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 			const settings = Settings.isolated({
@@ -855,6 +859,28 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				await run.wake(revived);
 
 				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
+			} finally {
+				await revived?.dispose();
+				run.close();
+			}
+		}, 60_000);
+
+		it("hands a warm-revived child the root its record names at the revive, so its grandchild joins that tree", async () => {
+			// Regression: a warm revive hands the child the root its spawn stored, so once a roster scan records another
+			// root on the child's record, a subagent the child spawns joins another tree than the one the child counts in.
+			const run = await spawnAndPark(ROOT_SESSION_ID);
+			let revived: AgentSession | undefined;
+			try {
+				const sessionFile = AgentRegistry.global().get("Child")?.sessionFile;
+				if (!sessionFile) throw new Error("Child is not registered with its transcript");
+				// The write a roster scan makes for a transcript it places under another main session.
+				expect(AgentRegistry.global().setHistory("Child", { rootSessionId: "rescanned-root" }, sessionFile)).toBe(
+					true,
+				);
+				revived = localSession(await AgentLifecycleManager.global().ensureLive("Child"));
+				await run.wake(revived);
+
+				expect(grandchild()?.history?.rootSessionId).toBe("rescanned-root");
 			} finally {
 				await revived?.dispose();
 				run.close();

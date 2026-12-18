@@ -1978,12 +1978,11 @@ export class SessionTools {
 	#baseStandIn: BaseStandIn | undefined;
 	/**
 	 * Newest valid prompt record a branch view stores for each digest, and how much of it was scanned (as
-	 * {@link #recordedDigestScan}). Holds entries, not their prompts: cold records keep their blocks in the store.
-	 * A branch change replaces this scan; terminal session disposal drops it.
+	 * {@link #recordedDigestScans}). Holds entries, not their prompts: cold records keep their blocks in the store.
+	 * Keyed weakly on the view, so a view the session manager replaced (a leaf move, `/new`, a switch) is not kept
+	 * alive by its scan.
 	 */
-	#storedPromptScan:
-		| { branch: readonly SessionEntry[]; scanned: number; entries: Map<string, SessionEntry> }
-		| undefined;
+	#storedPromptScans = new WeakMap<readonly SessionEntry[], { scanned: number; entries: Map<string, SessionEntry> }>();
 	#storedToolDefinitionsScans = new WeakMap<readonly SessionEntry[], { scanned: number; tools: Map<string, Tool> }>();
 	/**
 	 * What the session's startup prompt listed: the top-level tools and mounted commands it was constructed with. A
@@ -4663,10 +4662,10 @@ export class SessionTools {
 	 */
 	#storedPromptEntry(digest: string): SessionEntry | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
-		let scan = this.#storedPromptScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, entries: new Map() };
-			this.#storedPromptScan = scan;
+		let scan = this.#storedPromptScans.get(branch);
+		if (!scan) {
+			scan = { scanned: 0, entries: new Map() };
+			this.#storedPromptScans.set(branch, scan);
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
 			const entry = branch[scan.scanned];
@@ -5372,7 +5371,7 @@ export class SessionTools {
 		this.#restoredTranscript = undefined;
 		this.#recordedDigestScans = new WeakMap();
 		this.#recordedToolsDigestScans = new WeakMap();
-		this.#storedPromptScan = undefined;
+		this.#storedPromptScans = new WeakMap();
 		this.#storedToolDefinitionsScans = new WeakMap();
 		this.appendOnlyPrompt.clear();
 	}

@@ -2050,7 +2050,9 @@ export class FileSessionStorage implements SessionStorage {
 			const bytes = await inflateArchivedBytes(path);
 			const head = utf8Decoder.decode(bytes.subarray(0, prefixBytes));
 			const tail =
-				suffixBytes > 0 ? utf8Decoder.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes))) : "";
+				suffixBytes > 0
+					? utf8DecoderKeepingBom.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes)))
+					: "";
 			return [head, tail];
 		}
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [

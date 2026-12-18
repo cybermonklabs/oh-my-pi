@@ -405,6 +405,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	jobCaptionWriter: "N",
 	parentAgentId: "S",
 	parentSessionKey: "S",
+	// At a revive, the main session the agent's registry record names (a cold revive's default: the live root's).
 	rootSessionId: "S",
 	sessionManager: "L",
 	localProtocolOptions: "L",

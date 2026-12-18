@@ -1,6 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	AgentBusyError,
+	type AgentMessage,
+	type AgentOptions,
+	type AgentRouteStop,
+	type AgentTool,
+} from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { createAssistantMessage, createUserMessage, createUserMessage as user } from "./helpers";
 
@@ -1146,5 +1153,127 @@ describe("queued continuation contracts", () => {
 		expect(agent.peekFollowUpQueue()).toEqual([first, companion, later]);
 		expect(gateCalls).toBe(0);
 		expect(released).toEqual([]);
+	});
+});
+
+describe("blocked route input", () => {
+	const stop: AgentRouteStop = {
+		code: "no_route",
+		reason: "No route can serve the run",
+		retryable: false,
+		route: "mock/mock-model",
+	};
+
+	/** A run its route hook blocks, observing record-only settlement and emission of its input. */
+	function blockedRun(claimed: AgentMessage) {
+		const { mock, agent } = setup({ steeringMode: "all" });
+		const note = user("settled note");
+		const settled: string[][] = [];
+		const emitted: string[][] = [];
+		agent.setRouteHook(() => ({ blocked: stop }));
+		// Settlement adds a companion to the claimed input, as an attachment notice does.
+		agent.settleInputMessages = messages => {
+			settled.push(userTexts(messages));
+			return messages.includes(claimed) ? new Map([[claimed, [claimed, note]]]) : undefined;
+		};
+		agent.onInputMessagesEmitted = messages => {
+			emitted.push(userTexts(messages));
+		};
+		return { mock, agent, settled, emitted };
+	}
+
+	/** Prepares each queued batch with a preview that adds `companion`; counts the preview's commits. */
+	function companionPreparation(agent: Agent, companion: AgentMessage) {
+		const state = { commits: 0 };
+		const preview = {
+			systemPrompt: ["Prepared"],
+			baseSystemPrompt: ["Prepared"],
+			claimsRecall: false,
+			messages: [companion],
+			isCurrent: () => true,
+			commit: () => {
+				state.commits++;
+				return true;
+			},
+		};
+		agent.prepareQueuedMessages = owners => ({
+			commit: () => [],
+			inputContext: { owners, initial: preview, isOwned: () => true, prepare: () => preview },
+		});
+		return state;
+	}
+
+	it("records claimed input and drained steering once, with the prepared companion and settled edits", async () => {
+		const claimed = user("claimed input");
+		const queued = user("queued input");
+		const { mock, agent, settled, emitted } = blockedRun(claimed);
+		const preparation = companionPreparation(agent, user("prepared companion"));
+		agent.steer(queued);
+
+		await agent.prompt(claimed);
+
+		expect(mock.calls).toHaveLength(0);
+		expect(agent.lastRunStop).toEqual(stop);
+		expect(userTexts(agent.state.messages)).toEqual([
+			"claimed input",
+			"settled note",
+			"queued input",
+			"prepared companion",
+		]);
+		expect(preparation.commits).toBe(1);
+		expect(settled).toEqual([["claimed input", "queued input", "prepared companion"]]);
+		expect(emitted).toEqual([["claimed input", "queued input", "prepared companion"]]);
+		expect(occurrences(agent, queued)).toBe(1);
+		expect(agent.peekSteeringQueue()).toEqual([]);
+		expect(agent.hasUndeliveredQueuedMessages()).toBe(false);
+	});
+
+	it("settles claimed input before a throwing follow-up poll fails the run, and returns drained input", async () => {
+		const claimed = user("claimed input");
+		const steer = user("drained steer");
+		const late = user("late follow-up");
+		const { mock, agent, settled, emitted } = blockedRun(claimed);
+		agent.prepareQueuedMessages = (_messages, _signal, queue) => {
+			if (queue === "followUp") throw new Error("follow-up preparation failed");
+			return undefined;
+		};
+		agent.steer(steer);
+		agent.followUp(late);
+
+		await agent.prompt(claimed);
+
+		expect(mock.calls).toHaveLength(0);
+		expect(agent.state.error).toBe("follow-up preparation failed");
+		expect(userTexts(agent.state.messages)).toEqual(["claimed input", "settled note"]);
+		expect(settled).toEqual([["claimed input"]]);
+		expect(emitted).toEqual([["claimed input"]]);
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+		expect(agent.peekFollowUpQueue()).toEqual([late]);
+	});
+
+	it("returns drained steering to its host when the run aborts during the follow-up poll", async () => {
+		const claimed = user("claimed input");
+		const queued = user("queued input");
+		const late = user("late follow-up");
+		const { mock, agent, settled, emitted } = blockedRun(claimed);
+		const preparation = companionPreparation(agent, user("prepared companion"));
+		let dequeues = 0;
+		agent.addBeforeQueuedMessageDequeueHook(() => {
+			// The steering batch is taken first; the abort lands at the follow-up poll.
+			if (++dequeues === 2) agent.abort();
+		});
+		agent.steer(queued);
+		agent.followUp(late);
+
+		await agent.prompt(claimed);
+
+		expect(dequeues).toBe(2);
+		expect(mock.calls).toHaveLength(0);
+		expect(userTexts(agent.state.messages)).toEqual(["claimed input", "settled note"]);
+		expect(preparation.commits).toBe(0);
+		expect(settled).toEqual([["claimed input"]]);
+		expect(emitted).toEqual([["claimed input"]]);
+		expect(agent.peekSteeringQueue()).toEqual([queued]);
+		expect(agent.peekFollowUpQueue()).toEqual([late]);
 	});
 });

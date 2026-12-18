@@ -1763,6 +1763,8 @@ async function runLoopBody(
 				currentContext.messages = [...route.history, ...newMessages];
 				resumeTail = unpairedToolCallTail(currentContext.messages);
 				modelCallOwed = owesModelCall();
+				// The installed route's request options replaced the run's (its cache key among them).
+				promptCacheKey = config.promptCacheKey;
 			}
 		}
 		// Check for steering messages at start (user may have typed while waiting).
@@ -1885,12 +1887,12 @@ async function runLoopBody(
 				}
 			} catch (error) {
 				if (!signal?.aborted) {
-					emitInputMessages(stream, messagesToEmit);
+					await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
 					throw error;
 				}
 			}
 			newMessages.push(...queued);
-			emitInputMessages(stream, recordedInput([...messagesToEmit, ...queued]));
+			await emitRecordOnly([...messagesToEmit, ...queued]);
 			preserveSoftRequirementState = !signal?.aborted;
 			stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: routeStop });
 			stream.end(newMessages);

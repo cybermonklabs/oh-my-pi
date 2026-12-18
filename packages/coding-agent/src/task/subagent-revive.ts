@@ -435,8 +435,11 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 		await reopened.close();
 		throw error;
 	}
+	// The revived agent's spawns join the main session's tree its registry record names, as a cold revive's do: a
+	// roster scan can record a root on the ref after the spawn stored its own.
+	const rootSessionId = expectedAgentRef.history?.rootSessionId;
 	return buildSubagentSession({
-		spec,
+		spec: { ...spec, identity: { ...spec.identity, rootSessionId } },
 		live: buildLive,
 		sessionManager: reopened,
 		storage,

@@ -926,14 +926,17 @@ describe("IndexedSessionStorage.readTextFrom", () => {
 	});
 });
 
-it("FileSessionStorage keeps a U+FEFF at the start of an offset read and a suffix", async () => {
+it("FileSessionStorage keeps a U+FEFF at the start of an offset read and of a live or archived suffix", async () => {
 	const body = `${header("s", tempDir)}${JSON.stringify({ type: "custom", data: "\uFEFFp" })}\n`;
 	const rest = body.slice(body.indexOf("\uFEFF"));
+	const archivePath = path.join(tempDir, "archived.jsonl.gz");
 	await Bun.write(sessionPath, body);
+	await Bun.write(archivePath, Bun.gzipSync(body));
 	expect({
 		from: await storage.readTextFrom(sessionPath, Buffer.byteLength(body) - Buffer.byteLength(rest)),
 		tail: (await storage.readTextSlices(sessionPath, 0, Buffer.byteLength(rest)))[1],
-	}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, tail: rest });
+		archivedTail: (await storage.readTextSlices(archivePath, 0, Buffer.byteLength(rest)))[1],
+	}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, tail: rest, archivedTail: rest });
 });
 
 describe("IndexedSessionStorage.writeTextAtomic commitGuard", () => {

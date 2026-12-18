@@ -3148,6 +3148,76 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalError).toContain("reserve policy is fail-closed");
 	}, 60_000);
 
+	it("O1: step 4 of the next IRC-wake run does not reuse a ready flag from an IRC-wake run that ended before the request it checked", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-failed-wake-ready-flag-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const health = { armed: false };
+		let firstWake: { failedAdmission: boolean; requests: number; steers: number } | undefined;
+		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async (session, _nextRequest, sent) => {
+				const manager = session.sessionManager;
+				const admit = manager.waitForAppendAdmission.bind(manager);
+				let failNext = true;
+				vi.spyOn(manager, "waitForAppendAdmission").mockImplementation(signal => {
+					if (!failNext) return admit(signal);
+					failNext = false;
+					return Promise.reject(new Error("append admission failed"));
+				});
+				// The wake's run checks the steer's batch before it takes it, and the request that check was for
+				// never goes out: the storage's append admission fails first.
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "a steer the failing wake takes" }],
+					timestamp: Date.now(),
+				});
+				await session.deliverIrcMessage({
+					id: "irc-ends-before-request",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				firstWake = {
+					failedAdmission: !failNext,
+					requests: sent.length,
+					steers: session.agent.peekSteeringQueue().length,
+				};
+				// The next wake's route choice finds the model healthy and its step 4 in reserve: that step must check
+				// afresh, not reuse the check of the run that ended.
+				health.armed = true;
+				await session.deliverIrcMessage({
+					id: "irc-after-ended-wake",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping again",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
+			},
+			{
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => healthReserveAfterNextRouteChoice(authStorage, health),
+			},
+		);
+
+		expect(firstWake).toEqual({ failedAdmission: true, requests: 0, steers: 0 });
+		expect(requests).toHaveLength(0);
+		expect(routeStop).toBeUndefined();
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
 	it("O1: step 4 of the next IRC-wake run does not reuse a ready flag from a steer cleared while the dequeue hooks awaited, in a stream-guard run", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-stream-guard-next-wake-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
