@@ -98,21 +98,29 @@ pub trait Os {
 	}
 
 	/// Send `sig` to process group `pgid` (`kill(-pgid, sig)`): `Ok` too
-	/// where the group has no live member (`ESRCH`).
+	/// where the group has no live member (Linux `ESRCH`). XNU answers a
+	/// group kill that signalled nobody with `EPERM`, which covers a group
+	/// whose members are all zombies (it skips them) as well as one whose
+	/// live members this process may not signal (`killpg1`,
+	/// `bsd/kern/kern_sig.c:1703-1712`, xnu-11417.140.69), so on macOS
+	/// `EPERM` is no failure here either: a live member the group signal
+	/// could not reach is in the look's list, and its own pinned signal
+	/// fails ([`end_session_with`]).
 	///
 	/// # Errors
 	///
-	/// As `kill`, but `ESRCH`.
+	/// As `kill`, but `ESRCH` (and `EPERM` on macOS).
 	fn signal_group(&mut self, pgid: i32, sig: libc::c_int) -> io::Result<()> {
 		// SAFETY: kill takes integer ids.
 		if unsafe { libc::kill(-pgid, sig) } == 0 {
 			return Ok(());
 		}
 		let e = io::Error::last_os_error();
-		if e.raw_os_error() == Some(libc::ESRCH) {
-			Ok(())
-		} else {
-			Err(e)
+		match e.raw_os_error() {
+			Some(libc::ESRCH) => Ok(()),
+			#[cfg(target_os = "macos")]
+			Some(libc::EPERM) => Ok(()),
+			_ => Err(e),
 		}
 	}
 }
@@ -162,11 +170,16 @@ pub fn end_session(leader: Id, deadline: Instant) -> Result<(), String> {
 /// 7). A stopped process forks nothing, and Linux gives a child forked
 /// while its group is signalled the group's signal too (`copy_process`'s
 /// "Process group and session signals" rule), so the list holds every
-/// member of that group. Group `sid` is the run's alone: the leader made it
-/// with the session, and its unreaped zombie keeps the id from reuse, as
-/// it keeps the session's. A stopped member dies of its `SIGKILL` all the
-/// same; an error exit sends the group `SIGCONT`, so a member left by a
-/// failed cleanup runs on as before.
+/// member of that group. XNU has no such rule: it signals a snapshot of
+/// the group (`pgrp_iterate`, `bsd/kern/kern_proc.c:4050-4096`), so a child
+/// forked while the stop is sent can run on unstopped; it is alive when the
+/// look lists, so the look finds it, and only a child it forks and loses within
+/// that look escapes the look (the second clean look below covers one such
+/// generation). Group `sid` is the run's alone: the leader made it with the
+/// session, and its unreaped zombie keeps the id from reuse, as it keeps the
+/// session's. A stopped member dies of its `SIGKILL` all the same; an error
+/// exit sends the group `SIGCONT`, so a member left by a failed cleanup runs on
+/// as before.
 ///
 /// The cleanup ends clean only after two whole looks in a row found no
 /// process of the session and no failed read. That covers the members a
