@@ -156,13 +156,20 @@ export class ListingRoster<TApi extends Api> {
 		readonly roster = false,
 	) {}
 
-	/** Maps one listing by its bare id (`id`); `listedId` is the id the endpoint listed, for its wire. */
+	/**
+	 * Maps one listing by its bare id (`id`); `listedId` is the id the endpoint listed, for its wire.
+	 * A listing under the prefix whose row has no name but that bare id, and which the provider's
+	 * catalog does not bundle, is named by the listed id, as before the mapper saw the bare id. A
+	 * bundled one keeps the bare id here, so the model manager names it from its catalog row.
+	 */
 	add(listedId: string, map: (id: string, listedId: string) => ModelSpec<TApi> | null | undefined): void {
 		const bareId = bareListingId(this.provider, listedId);
 		if (bareId === undefined || !this.#listed.has(bareId)) this.#listed.set(bareId ?? listedId, listedId);
-		const row = map(bareId ?? listedId, listedId);
-		if (!row || typeof row.id !== "string" || row.id.length === 0) return;
+		const mapped = map(bareId ?? listedId, listedId);
+		if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) return;
 		const prefixed = bareId !== undefined;
+		const unnamed = prefixed && mapped.id === bareId && mapped.name === bareId;
+		const row = unnamed && !getBundledModel(this.provider, bareId) ? { ...mapped, name: listedId } : mapped;
 		if (this.#rows.has(row.id)) {
 			const heldPrefixed = this.#prefixed.has(row.id);
 			if (prefixed && !heldPrefixed) return;
