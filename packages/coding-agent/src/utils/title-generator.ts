@@ -3,7 +3,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
-import { RefusalWalk } from "../session/refusal-walk";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";

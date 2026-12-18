@@ -18,7 +18,7 @@ import type { CustomTool, CustomToolContext } from "../../extensibility/custom-t
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
 import { resolveConfiguredModelTarget } from "../../session/role-models";
-import { RefusalWalk } from "../../session/refusal-walk";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { discoverAuthStorage } from "../../sdk";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";

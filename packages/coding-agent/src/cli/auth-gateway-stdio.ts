@@ -24,7 +24,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
-import { RefusalWalk } from "../session/refusal-walk";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 

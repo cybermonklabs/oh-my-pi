@@ -74,7 +74,7 @@ import {
 	type RouteFailure,
 	type RouteRequest,
 } from "./model-router";
-import { RefusalWalk } from "./refusal-walk";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	getLeftOutTurns,
 	kReplyLeftOut,

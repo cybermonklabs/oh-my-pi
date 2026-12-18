@@ -1,6 +1,8 @@
 import { type ApiKey, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 
+import { configuredModel } from "../guard-model";
 import { getDiagnostics } from "./diagnostics";
 import { EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_TEMPLATE } from "./prompts";
 
@@ -54,6 +56,8 @@ export class ExtractionClient {
 	model: string;
 	apiKey: ApiKey;
 	baseUrl: string;
+	/** The models tried after {@link model} fails, in order. */
+	fallbackModels: readonly string[] = FALLBACK_MODELS;
 	callCount = 0;
 	private readonly fetchImpl: FetchImpl;
 
@@ -67,10 +71,14 @@ export class ExtractionClient {
 	async chat(messages: readonly ChatMessage[], temperature = 0, maxTokens = 4096): Promise<string> {
 		const diag = getDiagnostics();
 		diag.recordAttempt("cloud");
-		const models = [this.model, ...FALLBACK_MODELS.filter(m => m !== this.model)];
+		const models = [this.model, ...this.fallbackModels.filter(m => m !== this.model)];
 		let lastError: unknown = null;
-
-		for (const model of models) {
+		// After OpenAI refuses the request with `cyber_policy`, this request's walk skips its other OpenAI and
+		// unknown-family models (`refusal-walk.ts`, families read from each configured name); a model of another
+		// family still gets it, and with none left the refusal is the request's error.
+		const walk = new RefusalWalk();
+		let refusal: unknown;
+		for (const model of walk.candidates(models, name => configuredModel(name, this.baseUrl))) {
 			try {
 				// withAuth re-resolves the key on 401/usage-limit (force-refresh,
 				// then sibling rotation) when `apiKey` is a resolver; the 429
@@ -82,6 +90,8 @@ export class ExtractionClient {
 						try {
 							return await this.callApi(model, messages, temperature, maxTokens, key);
 						} catch (exc) {
+							// OpenAI's refusal judges the content: no wait, model or credential cures it.
+							if (AIError.isCyberPolicyRefusal(exc)) throw exc;
 							const flags = AIError.classify(exc);
 							if (AIError.is(flags, AIError.Flag.UsageLimit) || AIError.is(flags, AIError.Flag.Transient)) {
 								rateLimitError = exc;
@@ -99,11 +109,12 @@ export class ExtractionClient {
 				return result;
 			} catch (exc) {
 				lastError = exc;
+				if (walk.note(configuredModel(model, this.baseUrl), exc)) refusal ??= exc;
 			}
 			await sleep(FALLBACK_MODEL_DELAY_MS);
 		}
 
-		diag.recordFailure("cloud", lastError, "all_models_failed");
+		diag.recordFailure("cloud", refusal ?? lastError, "all_models_failed");
 		return "";
 	}
 
@@ -121,7 +132,16 @@ export class ExtractionClient {
 			signal: AbortSignal.timeout(60000),
 		});
 		if (!response.ok) {
-			throw new Error(`${response.status} ${response.statusText}`.trim());
+			// The body's reason and code, through pi-ai's shared reader, so a refusal's code reaches the classifier.
+			const { detail, code } = AIError.responseErrorDetail(await response.text());
+			throw new AIError.ProviderHttpError(
+				`${response.status} ${detail || response.statusText}`.trim(),
+				response.status,
+				{
+					code,
+					headers: response.headers,
+				},
+			);
 		}
 		const data = (await response.json()) as {
 			choices?: Array<{ message?: { content?: unknown } }>;

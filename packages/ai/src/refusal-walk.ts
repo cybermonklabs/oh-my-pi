@@ -1,6 +1,6 @@
-import type { Model } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import * as AIError from "./error";
+import type { Model } from "./types";
 
 /** The model fields the refusal skip reads; a hand-built model (a test's, a host's) may carry no identity. */
 type RouteFamily = Partial<Pick<Model, "identity" | "api">> & Pick<Model, "kind">;

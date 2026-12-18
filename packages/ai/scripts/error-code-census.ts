@@ -23,6 +23,11 @@
  *   (`src/providers/devin.ts:944`), whose code is a Connect protocol code (`invalid_argument`, `unavailable`), not
  *   a provider refusal code.
  *
+ * A gap of another kind: a failure built without reading the body at all leaves no member read to see. Real site:
+ * Mnemopi's extraction client (`packages/mnemopi/src/core/extraction/client.ts`, `callApi`), which threw
+ * `"<status> <statusText>"` for a failed response, so a refusal's code never reached the classifier; it now reads
+ * the body through `responseErrorDetail`.
+ *
  * Usage: `bun packages/ai/scripts/error-code-census.ts` prints every site it sees and whether it calls the reader.
  */
 import * as path from "node:path";

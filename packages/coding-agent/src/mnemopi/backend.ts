@@ -1,7 +1,7 @@
 import { rm } from "node:fs/promises";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
-import { RefusalWalk } from "../session/refusal-walk";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";

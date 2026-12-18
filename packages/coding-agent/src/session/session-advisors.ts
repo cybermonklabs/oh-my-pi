@@ -122,7 +122,7 @@ import {
 	type RouteFailure,
 	type RouteRequest,
 } from "./model-router";
-import { RefusalWalk } from "./refusal-walk";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";

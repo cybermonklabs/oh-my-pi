@@ -5,7 +5,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { RefusalWalk, refusalSkipsRoute } from "@oh-my-pi/pi-coding-agent/session/refusal-walk";
+import { RefusalWalk, refusalSkipsRoute } from "@oh-my-pi/pi-ai/refusal-walk";
 
 /**
  * A `cyber_policy` refusal ends the one request it was sent for, and that request's own candidate walk skips the

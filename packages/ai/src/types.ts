@@ -1607,7 +1607,8 @@ export interface AssistantMessage {
 	 * judged it, and it is no refusal whatever its `errorMessage` says (a guard's reason can name a refusal code).
 	 * omp's own record: set through `markHeldModelCall` / `markReplyOfHeldModelCall` and read through
 	 * `isHeldModelCall`, it is kept by a copy of the reply and in the session file (a file written before it reads
-	 * as not held), and no request to a provider or response of the gateway carries it.
+	 * as not held). No request to a provider carries it (`stream` and `streamSimple` hand an api replies without it);
+	 * the gateway's pi-native stream, omp's own wire, carries it to the client, so a held reply stays held there.
 	 */
 	heldByModelCallGuard?: true;
 	/**

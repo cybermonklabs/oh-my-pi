@@ -1096,8 +1096,8 @@ export function markReplyOfHeldModelCall(reply: object): void {
 }
 
 /**
- * `message` without the held field, for a serializer that sends whole replies on (the pi-native wire): the field is
- * omp's own record and never leaves the process. Returns `message` itself when it carries none.
+ * `message` without the held field, for the context an api receives (`stream` and `streamSimple`): the field is
+ * omp's own record and never reaches a provider request. Returns `message` itself when it carries none.
  */
 export function withoutHeldModelCallMark<T extends object>(message: T): T {
 	if (!(HELD_FIELD in message)) return message;

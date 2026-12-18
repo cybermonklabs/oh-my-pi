@@ -17,7 +17,7 @@ import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
 import { DEFAULT_TTS_VOICE, KOKORO_VOICES } from "../tts/models";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
-import { RefusalWalk } from "../session/refusal-walk";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 import { pauseHeldFetch } from "./pause-held-fetch";

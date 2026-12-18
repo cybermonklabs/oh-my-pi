@@ -6,8 +6,9 @@ import { complete, completeSimple, stream, streamSimple } from "@oh-my-pi/pi-ai"
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Api, AssistantMessage, Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -24,10 +25,10 @@ import {
 } from "./helpers/factory-droid";
 
 /**
- * A held call's reply carries `heldByModelCallGuard`, omp's own record that no request went out for it. The field is
- * local: no serializer that sends an earlier reply back to a provider puts it in the request, and the gateway does not
- * put it in its response. Each row checks the body names the earlier reply (its text, or the guard's reason), so the
- * row can see the reply, and does not name the field.
+ * A held call's reply carries `heldByModelCallGuard`, omp's own record that no request went out for it. No request to a
+ * provider carries it: each request row checks the body names the earlier reply (its text, or the guard's reason), so
+ * the row can see the reply, and does not name the field. The gateway carries it only on its pi-native stream, omp's own
+ * wire, so the client's reply stays held; its compatible routes answer a held call as an ordinary upstream failure.
  */
 const FIELD = "heldByModelCallGuard";
 const EARLIER_TEXT = "EARLIER_REPLY_MARKER";
@@ -219,9 +220,14 @@ describe("the context an api receives from pi-ai's entry points", () => {
 	});
 });
 
+// A call the gateway's guard holds sends nothing upstream. On the pi-native wire (omp's own protocol: the client is
+// omp) the reply goes out with its held field, so the client's reply is still held and no refusal, even when the guard's
+// reason names the refusal code. The compatible routes answer a held call as an ordinary upstream failure, and no
+// response body names the field outside the native stream.
 describe("the gateway's response to a call a guard held", () => {
-	const REASON = "held: the route cools";
+	const REASON = "held after an earlier failure (code=cyber_policy)";
 	const MOCK_API_SOURCE = "test/held-reply-serializers";
+	const TOKEN = "test-token";
 	let dir: string;
 	let storage: AuthStorage;
 
@@ -238,39 +244,94 @@ describe("the gateway's response to a call a guard held", () => {
 		await fs.rm(dir, { recursive: true, force: true });
 	});
 
-	it.each([
-		{ route: "/v1/pi/stream", stream: true },
-		{ route: "/v1/pi/stream", stream: false },
-	])("leaves the field out of $route (stream: $stream)", async ({ route, stream }) => {
-		const mock = createMockModel({ provider: "openrouter", id: "held-at-gateway", handler: { content: ["hi"] } });
+	/** A gateway over one mock model; with `held`, a guard holds it, else it fails with `REASON` itself. */
+	async function withGateway<T>(held: boolean, run: (url: string, mock: MockModel) => Promise<T>): Promise<T> {
+		const mock = createMockModel({
+			provider: "openrouter",
+			id: "held-at-gateway",
+			handler: held ? { content: ["hi"] } : { stopReason: "error", errorMessage: REASON },
+		});
 		const handle = startAuthGateway({
 			bind: "127.0.0.1:0",
-			bearerTokens: ["test-token"],
+			bearerTokens: [TOKEN],
 			storage,
 			resolveModel: () => mock,
 			version: "test",
 		});
-		const removeGuard = addModelCallGuard({ refuse: model => (model.id === mock.id ? REASON : undefined) });
+		const removeGuard = addModelCallGuard({
+			refuse: model => (held && model.id === mock.id ? REASON : undefined),
+		});
 		try {
-			const response = await fetch(`${handle.url}${route}`, {
+			return await run(handle.url, mock);
+		} finally {
+			removeGuard();
+			await handle.close();
+		}
+	}
+
+	it.each([
+		{ name: "a call the gateway held is held on the client, not a refusal", held: true },
+		{ name: "a provider's own failure with the same text is the refusal (control)", held: false },
+	])("pi-native round trip: $name", async ({ held }) => {
+		const reply = await withGateway(held, async (url, mock) => {
+			const client = { ...piNativeModel, baseUrl: url } as Model<Api>;
+			const result = await streamSimple(
+				client,
+				{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+				{
+					apiKey: TOKEN,
+				},
+			).result();
+			expect(mock.calls).toHaveLength(held ? 0 : 1);
+			return result;
+		});
+
+		expect(reply.errorMessage).toBe(REASON);
+		expect({ held: AIError.isHeldModelCall(reply), refusal: AIError.isCyberPolicyRefusal(reply) }).toEqual({
+			held,
+			refusal: !held,
+		});
+	});
+
+	it.each([
+		{ route: "/v1/pi/stream", stream: true, namesField: true },
+		{ route: "/v1/pi/stream", stream: false, namesField: false },
+	])("$route (stream: $stream) names the held field: $namesField", async ({ route, stream, namesField }) => {
+		const body = await withGateway(true, async (url, mock) => {
+			const response = await fetch(`${url}${route}`, {
 				method: "POST",
-				headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+				headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
 				body: JSON.stringify({
 					modelId: mock.id,
 					context: { messages: [{ role: "user", content: "hi", timestamp: 0 }] },
 					stream,
 				}),
 			});
-			const body = await response.text();
-
 			expect(mock.calls).toHaveLength(0);
-			expect({ namesReply: body.includes(REASON), namesField: body.includes(FIELD) }).toEqual({
-				namesReply: true,
-				namesField: false,
+			return response.text();
+		});
+
+		expect({ namesReply: body.includes(REASON), namesField: body.includes(FIELD) }).toEqual({
+			namesReply: true,
+			namesField,
+		});
+	});
+
+	it("answers a held call on a compatible route as an ordinary upstream failure", async () => {
+		const { status, body } = await withGateway(true, async (url, mock) => {
+			const response = await fetch(`${url}/v1/chat/completions`, {
+				method: "POST",
+				headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+				body: JSON.stringify({ model: mock.id, messages: [{ role: "user", content: "hi" }], stream: false }),
 			});
-		} finally {
-			removeGuard();
-			await handle.close();
-		}
+			expect(mock.calls).toHaveLength(0);
+			return { status: response.status, body: await response.text() };
+		});
+
+		expect({ status, namesField: body.includes(FIELD), upstream: body.includes("upstream_error") }).toEqual({
+			status: 502,
+			namesField: false,
+			upstream: true,
+		});
 	});
 });
