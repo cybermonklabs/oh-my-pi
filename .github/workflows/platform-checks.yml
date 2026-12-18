@@ -28,10 +28,12 @@
 # each test that did not pass every repeat with its count n/N, head-only failures, and whether
 # the plant was caught. The run passes when head (and base) pass everywhere and, with a plant,
 # some test fails at the plant and passes at head on every platform. Artifacts: pc-report
-# (summary.md, verdicts.tsv, tests.tsv), pc-results-<platform>-<tree>-<user>-<leg> (nextest's
-# list, JUnit report and log) and pc-build-<platform>-<tree> (build log and record). Each is
-# uploaded only after the scan step finds no private key, token shape or value of this run's
-# own token in it. pc-archive-* holds the built tests for the test legs and expires after a day.
+# (summary.md, verdicts.tsv, tests.tsv, passes.json: one entry per test with the kept output of each
+# passing attempt tests.tsv counts, each "" unless keep_success_output),
+# pc-results-<platform>-<tree>-<user>-<leg> (nextest's list, JUnit report and log) and
+# pc-build-<platform>-<tree> (build log and record). Each is uploaded only after the scan step
+# finds no private key, token shape or value of this run's own token in it. pc-archive-* holds the
+# built tests for the test legs and expires after a day.
 #
 # How it is fast. Each tree (head, base, head plus the plant) is built once per platform by
 # `cargo nextest archive`; the test legs (user, root, repeats) run that archive and build
