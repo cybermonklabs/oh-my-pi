@@ -33,6 +33,7 @@ import type {
 	Tool,
 	ToolCall,
 } from "../types";
+import { isToolCallIncomplete } from "../utils/block-symbols";
 import { decodeDataUri } from "./openai-data-uri";
 import {
 	type OpenAIResponsesComputerCallItem,
@@ -669,7 +670,7 @@ type FunctionCallOutputItem = {
 	name: string;
 	namespace?: string;
 	arguments: string;
-	status: "completed";
+	status: CallItemStatus;
 };
 
 type CustomToolCallOutputItem = {
@@ -679,7 +680,7 @@ type CustomToolCallOutputItem = {
 	name: string;
 	namespace?: string;
 	input: string;
-	status: "completed";
+	status: CallItemStatus;
 };
 
 type ComputerCallOutputItem = {
@@ -690,6 +691,13 @@ type ComputerCallOutputItem = {
 	pending_safety_checks: ComputerSafetyCheck[];
 	status: "completed" | "in_progress" | "incomplete";
 };
+
+/** A cut call keeps its `incomplete` status, so a client can tell it from a finished sibling. */
+type CallItemStatus = "completed" | "incomplete";
+
+function callItemStatus(part: ToolCall): CallItemStatus {
+	return isToolCallIncomplete(part) ? "incomplete" : "completed";
+}
 
 type OutputItem =
 	| ReasoningOutputItem
@@ -811,7 +819,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					call_id: wireCallId(part.id),
 					actions: part.providerMetadata.actions,
 					pending_safety_checks: part.providerMetadata.pendingSafetyChecks,
-					status: "completed",
+					status: callItemStatus(part),
 				});
 				continue;
 			}
@@ -825,7 +833,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					name: part.customWireName,
 					...(part.namespace ? { namespace: part.namespace } : {}),
 					input: rawInput,
-					status: "completed",
+					status: callItemStatus(part),
 				});
 			} else {
 				out.push({
@@ -835,7 +843,7 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 					name: part.name,
 					...(part.namespace ? { namespace: part.namespace } : {}),
 					arguments: JSON.stringify(part.arguments ?? {}),
-					status: "completed",
+					status: callItemStatus(part),
 				});
 			}
 		}
@@ -920,6 +928,8 @@ interface OpenFunctionCall {
 	/** Set when the underlying ToolCall is a custom-tool emission. */
 	customWireName?: string;
 	namespace?: string;
+	/** Set when the output bound cut the call; its item closes `incomplete`. */
+	incomplete?: boolean;
 }
 interface OpenComputerCall {
 	kind: "computer_call";
@@ -929,6 +939,8 @@ interface OpenComputerCall {
 	callId: string;
 	actions: ComputerAction[];
 	pendingSafetyChecks: ComputerSafetyCheck[];
+	/** Set when the output bound cut the call; its item closes `incomplete`. */
+	incomplete?: boolean;
 }
 type OpenItem = OpenMessage | OpenReasoning | OpenFunctionCall | OpenComputerCall;
 
@@ -1121,7 +1133,7 @@ export function encodeStream(
 					call_id: call.callId,
 					actions: call.actions,
 					pending_safety_checks: call.pendingSafetyChecks,
-					status: "completed",
+					status: call.incomplete ? "incomplete" : "completed",
 				};
 				emit("response.output_item.done", { output_index: call.outputIndex, item });
 				finishedItems.push(item);
@@ -1132,6 +1144,7 @@ export function encodeStream(
 
 			const closeFunctionCall = (call: OpenFunctionCall): void => {
 				const text = call.argsText ?? "";
+				const status: CallItemStatus = call.incomplete ? "incomplete" : "completed";
 				if (call.customWireName) {
 					const item = {
 						type: "custom_tool_call",
@@ -1140,7 +1153,7 @@ export function encodeStream(
 						name: call.customWireName,
 						...(call.namespace ? { namespace: call.namespace } : {}),
 						input: text,
-						status: "completed",
+						status,
 					};
 					emit("response.output_item.done", { output_index: call.outputIndex, item });
 					finishedItems.push({
@@ -1150,7 +1163,7 @@ export function encodeStream(
 						name: call.customWireName,
 						...(call.namespace ? { namespace: call.namespace } : {}),
 						input: text,
-						status: "completed",
+						status,
 					});
 				} else {
 					const item = {
@@ -1160,7 +1173,7 @@ export function encodeStream(
 						name: call.name ?? "",
 						...(call.namespace ? { namespace: call.namespace } : {}),
 						arguments: text,
-						status: "completed",
+						status,
 					};
 					emit("response.output_item.done", { output_index: call.outputIndex, item });
 					finishedItems.push({
@@ -1170,7 +1183,7 @@ export function encodeStream(
 						name: call.name ?? "",
 						...(call.namespace ? { namespace: call.namespace } : {}),
 						arguments: text,
-						status: "completed",
+						status,
 					});
 				}
 				openToolCalls.delete(call.contentIndex);
@@ -1207,10 +1220,19 @@ export function encodeStream(
 				}
 			};
 
-			const closeAllOpenItems = (): void => {
+			/** Closes every open item; a call the final message marks cut closes `incomplete`. */
+			const closeAllOpenItems = (message?: AssistantMessage | null): void => {
 				const openItems = new Set(openItemsByContentIndex.values());
 				if (state.open) openItems.add(state.open);
-				for (const item of openItems) closeOpen(item);
+				for (const item of openItems) {
+					if (
+						(item.kind === "function_call" || item.kind === "computer_call") &&
+						isToolCallIncomplete(message?.content[item.contentIndex])
+					) {
+						item.incomplete = true;
+					}
+					closeOpen(item);
+				}
 			};
 
 			const toolCallForEvent = (contentIndex: number): OpenFunctionCall | OpenComputerCall | undefined => {
@@ -1372,6 +1394,7 @@ export function encodeStream(
 							const cur = toolCallForEvent(ev.contentIndex);
 							if (!cur) break;
 							const tc = ev.toolCall;
+							cur.incomplete = isToolCallIncomplete(tc);
 							if (cur.kind === "computer_call") {
 								cur.callId = wireCallId(tc.id);
 								if (tc.providerMetadata?.type === "computer") {
@@ -1447,8 +1470,8 @@ export function encodeStream(
 					return;
 				}
 
-				closeAllOpenItems();
 				const message = finalMessage ?? ((await events.result().catch(() => null)) as AssistantMessage | null);
+				closeAllOpenItems(message);
 
 				// Build the canonical output from the final message so non-streaming
 				// readers see the exact same shape they'd get from encodeResponse().

@@ -161,6 +161,14 @@ const MAX_PAUSED_TURN_CONTINUATIONS = 8;
 const MAX_DSML_LEAK_NUDGES = 2;
 
 /**
+ * Cap on consecutive re-samples after a `length` turn whose tool calls were cut. Each one pairs
+ * the calls with `length` results and asks again; a model that keeps overrunning its output bound
+ * would otherwise spin the loop. Past the cap the run ends on that `length` turn, so the caller's
+ * own length recovery sees it. Resets whenever a turn's tool calls run.
+ */
+const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
+
+/**
  * Cap on consecutive forced escalations for a single soft tool requirement.
  * A forced `toolChoice` guarantees the call, so this is purely defensive: if a
  * model somehow never satisfies the requirement, give up forcing rather than
@@ -1305,6 +1313,7 @@ async function runLoopBody(
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
 		let pausedTurnContinuations = 0;
+		let cutToolCallContinuations = 0;
 		let dsmlLeakNudges = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
@@ -1742,6 +1751,7 @@ async function runLoopBody(
 						[...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
+					cutToolCallContinuations = 0;
 
 					for (const result of toolResults) {
 						currentContext.messages.push(result);
@@ -1775,7 +1785,13 @@ async function runLoopBody(
 							status: deadlinePassed ? "aborted" : "skipped",
 						});
 					}
-					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
+					if (
+						message.stopReason === "length" &&
+						toolResults.length > 0 &&
+						!deadlinePassed &&
+						cutToolCallContinuations < MAX_CUT_TOOL_CALL_CONTINUATIONS
+					) {
+						cutToolCallContinuations++;
 						hasMoreToolCalls = true;
 					}
 				}
