@@ -40,6 +40,14 @@ import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-pr
 const MAX_METADATA_LINES = 64;
 /** Longest a roster scan runs between two yields to the event loop: one frame. */
 const SCAN_YIELD_MS = 16;
+/**
+ * A background re-scan starts once no roster call has come for this long
+ * ({@link refreshHold}): a burst of subagent starts and ends then shares one
+ * re-scan, and its calls do not share the event loop with one.
+ */
+const REFRESH_QUIET_MS = 100;
+/** A background re-scan never waits longer than this after the call that started it. */
+const REFRESH_HOLD_MAX_MS = 1_000;
 
 /**
  * When a roster walk last let the event loop run: at a yield, or once an
@@ -718,6 +726,10 @@ const kPersistedRosterLatches = Symbol("persistedRosterLatches");
 const kPersistedRosterScanTail = Symbol("persistedRosterScanTail");
 /** Background roster re-scans still running, whether or not their latch is still cached. */
 const kPersistedRosterRefreshes = Symbol("persistedRosterRefreshes");
+/** When the last roster call came (`performance.now()`), for {@link refreshHold}. */
+const kPersistedRosterLastCall = Symbol("persistedRosterLastCall");
+/** Releases for the background re-scans still held before they start. */
+const kPersistedRosterHolds = Symbol("persistedRosterHolds");
 
 interface PersistedRosterLatch {
 	/** Settles when the root's roster scan finishes (success or logged failure). */
@@ -766,10 +778,13 @@ interface PersistedRosterLatch {
 	claimGeneration: number;
 	/**
 	 * The background re-scan a writer change started while this latch keeps
-	 * answering; the latch it fills replaces this one when it ends. One at a
-	 * time per latch: a writer change while it runs starts no other.
+	 * answering, from its hold to its end; the latch it fills replaces this
+	 * one when it ends. One at a time per latch: a writer change while it is
+	 * held or runs starts no other.
 	 */
 	refresh?: Promise<void>;
+	/** Starts {@link refresh} now if it is still held ({@link refreshHold}). */
+	releaseRefresh?: () => void;
 }
 
 /** An `owned` entry whose journal a roster scan met running in this process. */
@@ -789,6 +804,8 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterLatches]?: Map<string, PersistedRosterLatch>;
 	[kPersistedRosterScanTail]?: Promise<void>;
 	[kPersistedRosterRefreshes]?: Set<Promise<void>>;
+	[kPersistedRosterLastCall]?: number;
+	[kPersistedRosterHolds]?: Set<() => void>;
 }
 
 /**
@@ -898,6 +915,7 @@ export async function ensurePersistedRoster(
 	sessionFileHint?: string | null,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | undefined> {
+	(registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLastCall] = performance.now();
 	let root: string | undefined;
 	try {
 		root = await resolveRootSessionFile(registry, storage, sessionFileHint);
@@ -943,10 +961,12 @@ export async function ensurePersistedRoster(
 			refreshInBackground(registry, latches, root, existing, storage);
 			return root;
 		}
-		// A re-scan of this root already runs, and a scan queued now would
-		// only start after it: wait for it and judge the latch it leaves,
-		// which already answers for what changed before that re-scan read it.
+		// A re-scan of this root already runs or is held, and a scan queued now
+		// would only start after it: start it now, wait for it, and judge the
+		// latch it leaves, which already answers for what changed before that
+		// re-scan read it.
 		if (existing.refresh) {
+			existing.releaseRefresh?.();
 			await existing.refresh;
 			continue;
 		}
@@ -997,8 +1017,12 @@ export async function ensurePersistedRoster(
  * {@link lookOnceMore}, for its own root only.
  */
 export async function waitForPersistedRosterRefresh(registry: AgentRegistryApi): Promise<boolean> {
-	const running = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterRefreshes];
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const running = taggedRegistry[kPersistedRosterRefreshes];
 	if (!running || running.size === 0) return false;
+	// A caller waits: a held re-scan starts now, so the wait is one re-scan.
+	// Each release deletes itself from the set, which iteration allows.
+	for (const release of taggedRegistry[kPersistedRosterHolds] ?? []) release();
 	await Promise.all(running);
 	return true;
 }
@@ -1032,8 +1056,10 @@ export interface RosterLookupScope {
  * through a ref, so a miss before such a re-scan settles is not an honest
  * one. A re-scan already running may have read that state before the end: the
  * wait is that re-scan and, when it does not cover the lookup, at most one
- * more, which a roster call starts. A re-scan that never settles is waited
- * for at most {@link LOOKUP_WAIT_DEFAULT_MS}.
+ * more, which a roster call starts; a held re-scan ({@link refreshHold})
+ * starts at once. Nothing tells a name that never existed from an agent that
+ * just ended, so a miss for one also pays that wait after a writer change. A
+ * re-scan that never settles is waited for at most {@link LOOKUP_WAIT_DEFAULT_MS}.
  */
 export async function lookOnceMore<T>(
 	registry: AgentRegistryApi,
@@ -1069,6 +1095,8 @@ async function waitForRosterCovering(
 			: undefined;
 		if (!latch?.settled || latch.claimGeneration >= since || !latch.refresh) return waited;
 		waited = true;
+		// A caller waits: a held re-scan starts now ({@link refreshHold}).
+		latch.releaseRefresh?.();
 		if (!(await settlesBefore(latch.refresh, deadline))) return waited;
 	}
 	return waited;
@@ -1078,28 +1106,24 @@ async function waitForRosterCovering(
 async function settlesBefore(promise: Promise<void>, deadline: number): Promise<boolean> {
 	const remaining = deadline - performance.now();
 	if (remaining <= 0) return false;
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timedOut = new Promise<false>(resolve => {
-		timer = setTimeout(() => resolve(false), remaining);
-	});
+	const { promise: timedOut, resolve } = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => resolve(false), remaining);
 	try {
-		return await Promise.race([promise.then(() => true as const), timedOut]);
+		return await Promise.race([promise.then(() => true), timedOut]);
 	} finally {
 		clearTimeout(timer);
 	}
 }
 
 /**
- * Scan `root` into a new latch, behind any other root's in-flight scan and,
- * when given, behind `after`. The tail always stores a settled wrapper, so a
- * failed scan settles it and the next root still proceeds. The caller sets
- * the latch's `pending`.
+ * Scan `root` into a new latch, behind any other root's in-flight scan. The
+ * tail always stores a settled wrapper, so a failed scan settles it and the
+ * next root still proceeds. The caller sets the latch's `pending`.
  */
 function scanRoot(
 	registry: AgentRegistryApi,
 	root: string,
 	storage: SessionStorage,
-	after?: Promise<void>,
 ): { latch: PersistedRosterLatch; scan: Promise<void> } {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	const latch: PersistedRosterLatch = {
@@ -1111,8 +1135,7 @@ function scanRoot(
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
 	};
-	const queued = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
-	const tail = after ? Promise.all([queued, after]) : queued;
+	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scanOptions = {
 		hydrateHistory: false,
 		owned: latch.owned,
@@ -1143,14 +1166,47 @@ function scanRoot(
 }
 
 /**
+ * Hold a background re-scan until no roster call has come for
+ * {@link REFRESH_QUIET_MS}, or {@link REFRESH_HOLD_MAX_MS} after now,
+ * whichever comes first. A caller that needs the re-scan ends the hold at
+ * once with `release` (a stale call joining it, or a lookup waiting on a
+ * miss). The timer does not keep the process alive.
+ */
+function refreshHold(registry: RegistryWithPersistedRosterLatches): { ready: Promise<void>; release(): void } {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const started = performance.now();
+	const holds = (registry[kPersistedRosterHolds] ??= new Set());
+	let timer: NodeJS.Timeout | undefined;
+	const release = () => {
+		clearTimeout(timer);
+		holds.delete(release);
+		resolve();
+	};
+	const check = () => {
+		const quietAt = (registry[kPersistedRosterLastCall] ?? started) + REFRESH_QUIET_MS;
+		const due = Math.min(quietAt, started + REFRESH_HOLD_MAX_MS);
+		const now = performance.now();
+		if (now >= due) {
+			release();
+			return;
+		}
+		timer = setTimeout(check, due - now);
+		timer.unref?.();
+	};
+	holds.add(release);
+	check();
+	return { ready: promise, release };
+}
+
+/**
  * Re-scan `root` in the background for a settled latch whose roster only a
  * journal writer change made old: the latch keeps answering meanwhile, and
  * the latch the scan fills replaces it when the scan ends, unless a call has
- * dropped it since. The scan starts in a later event-loop turn, so the call
- * that started it returns before the scan's first slice runs. One re-scan at
- * a time per latch; a writer change while it runs makes it scan once more
- * ({@link scanRoot}). A failure keeps the old latch, and a later call starts
- * another.
+ * dropped it since. The scan is held first ({@link refreshHold}), outside the
+ * scan tail, so no other root's scan waits on the hold. One re-scan at a time
+ * per latch; a writer change while it is held is in its scan, and one while
+ * it runs makes it scan once more ({@link scanRoot}). A failure keeps the old
+ * latch, and a later call starts another.
  */
 function refreshInBackground(
 	registry: AgentRegistryApi,
@@ -1160,25 +1216,31 @@ function refreshInBackground(
 	storage: SessionStorage,
 ): void {
 	if (old.refresh) return;
-	const { latch, scan } = scanRoot(registry, root, storage, Bun.sleep(0));
-	latch.pending = scan.then(
-		() => {
-			latch.settled = true;
-			if (latches.get(root) === old) latches.set(root, latch);
-		},
-		error => {
-			old.refresh = undefined;
-			logger.warn("Persisted agent roster background re-scan failed; keeping the last roster", {
-				rootSessionFile: root,
-				error: rosterScanError(error),
-			});
-		},
-	);
-	old.refresh = latch.pending;
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const hold = refreshHold(taggedRegistry);
+	old.releaseRefresh = hold.release;
+	const refresh = hold.ready.then(() => {
+		old.releaseRefresh = undefined;
+		const { latch, scan } = scanRoot(registry, root, storage);
+		latch.pending = scan.then(
+			() => {
+				latch.settled = true;
+				if (latches.get(root) === old) latches.set(root, latch);
+			},
+			error => {
+				old.refresh = undefined;
+				logger.warn("Persisted agent roster background re-scan failed; keeping the last roster", {
+					rootSessionFile: root,
+					error: rosterScanError(error),
+				});
+			},
+		);
+		return latch.pending;
+	});
+	old.refresh = refresh;
 	const running = (taggedRegistry[kPersistedRosterRefreshes] ??= new Set());
-	running.add(latch.pending);
-	void latch.pending.then(() => running.delete(latch.pending));
+	running.add(refresh);
+	void refresh.then(() => running.delete(refresh));
 }
 
 /**

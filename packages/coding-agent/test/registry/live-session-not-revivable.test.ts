@@ -1204,11 +1204,12 @@ describe("a session this process is running is not a revivable transcript", () =
 		const listings = countRootListings(tree.rootFile);
 		try {
 			gated.hold();
+			const started = gated.nextLoad();
 			first.claimForWriting();
 			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
-			// The re-scan has started and waits at the gate; a second writer
+			// Once the re-scan has started and waits at the gate, a second writer
 			// change and call while it is held start no other re-scan.
-			await Bun.sleep(20);
+			await started;
 			second.claimForWriting();
 			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
 			gated.release();
@@ -1853,6 +1854,112 @@ describe("a session this process is running is not a revivable transcript", () =
 		const second = await unlessHeld(send());
 		expect(second === "held" ? second : second.isError).toBe(true);
 		await waitForPersistedRosterRefresh(registry);
+	}, 30_000);
+
+	it("starts no re-scan within 100 ms of the last roster call, and scans once for the changes of a burst", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-burst-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const first = await unrelatedWriter(tempDir, "First", tree.dir);
+		const second = await unrelatedWriter(tempDir, "Second", tree.dir);
+		openManagers.push(first, second);
+		const listings = countRootListings(tree.rootFile);
+		let started = false;
+		void gated.nextLoad().then(() => {
+			started = true;
+		});
+		try {
+			// Two subagent starts in a burst, each followed by a roster call.
+			first.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			// This timer is due before the hold's, so it runs first even when the
+			// loop stalls: no re-scan has started yet.
+			await Bun.sleep(50);
+			expect(started).toBe(false);
+			second.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			// The re-scan starts once the calls pause, and sees both changes.
+			await waitForPersistedRosterRefresh(registry);
+			expect(listings.count()).toBe(1);
+		} finally {
+			listings.restore();
+		}
+	}, 30_000);
+
+	it("starts a writer change's re-scan within its hold bound while roster calls keep coming", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-stream-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		const other = await unrelatedWriter(tempDir, "Other", tree.dir);
+		openManagers.push(other);
+		const listings = countRootListings(tree.rootFile);
+		try {
+			other.claimForWriting();
+			const changed = performance.now();
+			// A call every few milliseconds: never a pause long enough to start
+			// the re-scan, so only the hold's bound (1 s) can.
+			while (performance.now() - changed < 3_000 && listings.count() === 0) {
+				await ensurePersistedRoster(registry, tree.rootFile);
+				await Bun.sleep(5);
+			}
+			const startedAfter = performance.now() - changed;
+			expect(listings.count()).toBeGreaterThan(0);
+			expect(startedAfter).toBeLessThan(2_000);
+			await waitForPersistedRosterRefresh(registry);
+		} finally {
+			listings.restore();
+		}
+	}, 30_000);
+
+	it("starts a held re-scan at once for a lookup that misses, so the lookup waits one re-scan", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-miss-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		// Lane is revived, and the re-scan that follows meets it running here.
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		expect(registry.attachSession("Lane", makeFakeSession().session, tree.laneFile)).toBe(true);
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		await waitForPersistedRosterRefresh(registry);
+		// A steady stream of roster calls would hold the next re-scan until its
+		// 1 s bound.
+		let streaming = true;
+		const stream = (async () => {
+			while (streaming) {
+				await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+				await Bun.sleep(5);
+			}
+		})();
+		try {
+			// Lane ends; the re-scan its end starts is held.
+			gated.hold();
+			await manager.close();
+			expect(registry.unregister("Lane")).toBe(true);
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			// A message for it misses, and the re-scan starts at once.
+			const loaded = gated.nextLoad();
+			const sent = performance.now();
+			const sending = executeSend(
+				{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+				{ to: "Lane", message: "ping" },
+			);
+			await loaded;
+			const startedAfter = performance.now() - sent;
+			gated.release();
+			const result = await sending;
+			expect(startedAfter).toBeLessThan(500);
+			expect(result.isError).toBeFalsy();
+			expect(revived).toEqual(["Lane"]);
+		} finally {
+			streaming = false;
+			gated.release();
+			await stream;
+		}
 	}, 30_000);
 
 	it("gives a held ref's name to a session that claims its journal during a roster rescan, in that roster call", async () => {
