@@ -393,11 +393,11 @@ interface ImageDescription {
 async function stageImageFile(
 	image: ImageContent,
 	deps: DescribeAttachedImagesDeps,
+	sessionId: string | null | undefined,
 	discardSignal: AbortSignal | undefined,
 ): Promise<StagedImageFile> {
 	discardSignal?.throwIfAborted();
 	const options = deps.localProtocolOptions;
-	const sessionId = options.getSessionId?.();
 	const localRoot = resolveLocalRoot(options);
 	const localParent = path.dirname(localRoot);
 	const artifacts = options.getArtifactsDir?.();
@@ -412,7 +412,12 @@ async function stageImageFile(
 		if (discarded) return;
 		discarded = true;
 		discardSignal?.removeEventListener("abort", discard);
-		fs.rmSync(staging, { recursive: true, force: true });
+		// Staging is private, so a leftover directory is harmless; a throw here would drop a published image's block.
+		try {
+			fs.rmSync(staging, { recursive: true, force: true });
+		} catch (error) {
+			logger.warn("failed to remove staged image attachments", { error: toError(error).message });
+		}
 	};
 	try {
 		if (!(await writeStagedImage(path.join(staging, fileName), image, discardSignal))) {
@@ -512,6 +517,8 @@ async function createImageDescriber(
 	deferSave = deps.deferSave !== undefined,
 ): Promise<ImageDescriber> {
 	const localRoot = resolveLocalRoot(deps.localProtocolOptions);
+	// Read before the credential lookup: a session that takes over during it must not receive these images.
+	const sessionId = deps.localProtocolOptions.getSessionId?.();
 	const visionModel = resolveVisionModel(deps);
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
@@ -522,7 +529,7 @@ async function createImageDescriber(
 		discardSignal = deps.discardSignal,
 	): Promise<ImageDescription> => {
 		signal?.throwIfAborted();
-		const files = await stageImageFile(image, deps, discardSignal);
+		const files = await stageImageFile(image, deps, sessionId, discardSignal);
 		let transferred = false;
 		try {
 			if (!deferSave && !files.publishImage()) throw new Error("Image attachment could not be published");
@@ -571,16 +578,18 @@ async function createImageDescriber(
 }
 
 /**
- * Save each attached image under `local://` and replace it with a descriptive
- * text block. Returns one {@link TextContent} per input image, in order. Never
- * throws for an individual image: a failed description falls back to a note while
- * the saved-path block is still emitted.
+ * Stage each attached image privately, then save it under `local://` (at once, or through `deps.deferSave` when
+ * the input is accepted) with a text block that describes it and names its saved path. Returns one entry per input
+ * image, in order, so a caller can pair each description with its image by position. An image that cannot be
+ * staged, or saved into the session this call started in, has `undefined` in its place; a failed description of a
+ * saved image still gives a note with its path. Returns an empty array once `signal` or `deps.discardSignal`
+ * aborts. Never throws for an individual image.
  */
 export async function describeAttachedImagesForTextModel(
 	images: readonly ImageContent[],
 	deps: DescribeAttachedImagesDeps,
 	signal?: AbortSignal,
-): Promise<TextContent[]> {
+): Promise<Array<TextContent | undefined>> {
 	if (images.length === 0) return [];
 	const describer = await createImageDescriber(deps);
 	if (signal?.aborted || deps.discardSignal?.aborted) return [];
@@ -601,7 +610,7 @@ export async function describeAttachedImagesForTextModel(
 		return [];
 	}
 	if (files.length > 0) deps.deferSave?.(combineImageFiles(files));
-	return results.flatMap(result => (result ? [{ type: "text" as const, text: result.text }] : []));
+	return results.map(result => (result ? { type: "text" as const, text: result.text } : undefined));
 }
 
 /** Bounds each vision request, and how long a request to a text-only model waits for descriptions. */

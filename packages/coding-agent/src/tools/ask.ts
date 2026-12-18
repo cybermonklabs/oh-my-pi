@@ -535,7 +535,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		signal: AbortSignal | undefined,
 	): Promise<Array<TextContent | ImageContent>> {
 		if (images.length === 0) return [];
-		let descriptions: TextContent[] | undefined;
+		let descriptions: Array<TextContent | undefined> | undefined;
 		const model = this.session.getActiveModel?.();
 		const modelRegistry = this.session.modelRegistry;
 		if (modelRegistry && shouldDescribeImagesForTextModel(model, this.session.settings)) {
