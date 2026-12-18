@@ -157,6 +157,7 @@
 - Windows native packages record addon size and SHA-256 and stage each build into its own digest-named directory, without locking the package-manager copy.
 - Workspace addons now report when their recorded Rust sources differ from the checkout, including edits during a build and generated build-script inputs.
 - bash mode's notice of a timed `( … )` a signal killed names it as bash does, with its `time` first: `time ( kill -9 $BASHPID )` prints `bash: line 1: PID Killed … time ( kill -9 $BASHPID )`, `time -p ( … )` keeps its `-p`, and a `time` a `( … )` passes on to the one `( … )` its body is shows on that one; the `time` was left out. A timed `( … )` that is a `( … )`'s whole body (`time ( ( … ) )`, `( time ( … ) )`) is now a process of its own, as bash forks it (`CMD_TIME_PIPELINE` keeps it from `CMD_NO_FORK`): when a signal kills it, the outer `( … )` reports it, through its own redirections, and exits with its status, where the outer died with it and the shell named the outer.
+- Fixed timed-out or aborted `glob`, `grep`, `fuzzyFind`, `astGrep` and `astEdit` calls continuing to walk the tree in the background when their walks occupied every filesystem worker, pinning CPUs, holding the path of every entry walked, and stalling every later filesystem call in the process. A walk now gives up its worker once per coop budget of directories, ends at its next directory once its call is cancelled, and keeps in memory only the paths it returns or still has to walk
 
 ## [19.4.8] - 2026-12-07
 

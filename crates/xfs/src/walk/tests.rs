@@ -2232,6 +2232,65 @@ async fn a_caller_held_stop_ends_the_record_loop() {
 	assert_eq!(seen.load(Ordering::Acquire), 0, "a walk started stopped still examined entries");
 }
 
+/// A walk whose driving task is aborted stops soon after, also when its
+/// workers share the runtime's only thread. Native listings never suspend
+/// and the job queue hands over work without waiting, so a worker that never
+/// yields would hold the thread until the walk ran out of directories, and the
+/// abort (a native call's timeout) would land only then.
+#[test]
+fn an_aborted_walk_stops_on_a_busy_runtime() {
+	// The worker takes remote work, the abort among it, every 4 polls; a
+	// walker that yields spends at most one coop budget per poll. Tokio's
+	// own interval adapts (up to 127 polls), which would make the bound
+	// this test can check depend on timing.
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(1)
+		.global_queue_interval(4)
+		.enable_all()
+		.build()
+		.expect("runtime");
+	// Four directories below the root, each with 1,000 directories holding
+	// one file. A file is visited only when its own directory is listed, one
+	// listing per coop budget unit, so the files count listings.
+	let names: Vec<String> = (0..4)
+		.flat_map(|top| (0..1000).map(move |leaf| format!("{top}/{leaf}/f")))
+		.collect();
+	let specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	let tmp = make_tree("aborted-busy", &specs);
+	let files = names.len();
+	let visits = Arc::new(AtomicUsize::new(0));
+	let files_seen = Arc::new(AtomicUsize::new(0));
+	let (counted, counted_files) = (Arc::clone(&visits), Arc::clone(&files_seen));
+	// The first visit (of the root's listing) holds the worker until the
+	// abort is issued, so the test does not race the walk.
+	let handshake = Arc::new(std::sync::Barrier::new(2));
+	let held = Arc::clone(&handshake);
+	let root = tmp.path().to_path_buf();
+	let walk = runtime.spawn(async move {
+		collect(&Fs::native(), &root, &Options::default(), false, move |_, entry| {
+			if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+				held.wait();
+				held.wait();
+			}
+			if entry.file_type == FileType::File {
+				counted_files.fetch_add(1, Ordering::Relaxed);
+			}
+			Action::Skip
+		})
+		.await
+	});
+	handshake.wait();
+	walk.abort();
+	handshake.wait();
+	let _ = runtime.block_on(walk);
+	let seen = files_seen.load(Ordering::Relaxed);
+	assert!(
+		seen < files / 2,
+		"the walk listed {seen} of {files} leaf directories after its task was aborted, so a \
+		 timed-out native call's walk runs on over the whole tree"
+	);
+}
+
 /// A walk started under [`Stop::scope`] ends on that flag, set by something
 /// that neither drives nor drops the walk, and a walk ending on its own does
 /// not set it for the others in the scope.
