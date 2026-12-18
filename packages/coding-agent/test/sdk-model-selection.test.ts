@@ -2063,14 +2063,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					{ name: "refused copy, then disabled keyed", value: `${flat.id},${keyed}`, servesChain: true },
 					{ name: "disabled keyed, then refused copy", value: `${keyed},${flat.id}`, servesChain: true },
 				];
-				const setup = (value: string) => {
+				/** `value` is the review role's value, or the roles as a whole; the chain is `chainKey`'s. */
+				const setup = (value: string | Record<string, string>, chainKey = "review") => {
 					const authStorage = createInMemoryAuthStorage();
 					authStoragesToClose.push(authStorage);
 					const modelRegistry = registryWith(authStorage, {});
 					authStorage.keys.setRuntime("anthropic", "anthropic-key");
 					const settings = Settings.isolated({
-						modelRoles: { review: value },
-						"retry.fallbackChains": { review: [chainEntry] },
+						modelRoles: typeof value === "string" ? { review: value } : value,
+						"retry.fallbackChains": { [chainKey]: [chainEntry] },
 						disabledProviders: ["anthropic"],
 					});
 					return { authStorage, modelRegistry, settings };
@@ -2079,9 +2080,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				 * The model `--model <target>` starts on and whether it serves as a fallback (with `request`: the model its
 				 * first request goes to), or the launch's exit codes and error output.
 				 */
-				const launch = (value: string, target: string, { request = false }: { request?: boolean } = {}) =>
+				const launch = (
+					value: string | Record<string, string>,
+					target: string,
+					{ request = false, chainKey = "review" }: { request?: boolean; chainKey?: string } = {},
+				) =>
 					withoutAmbientCredentials(async () => {
-						const { authStorage, modelRegistry, settings } = setup(value);
+						const { authStorage, modelRegistry, settings } = setup(value, chainKey);
 						const exits: number[] = [];
 						const errors: string[] = [];
 						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
@@ -2188,6 +2193,32 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							const candidates = selectorCandidates("@review", settings, modelRegistry);
 							expect(candidates.map(model => `${model.provider}/${model.id}`)).toEqual([keyless, chainEntry]);
 						}));
+				}
+
+				// A `--model` role whose model has no credentials walks its own chain, as `@default` does, also where the
+				// role's value names that model only through an alias, by inheritance, or by a bare id: there the role's
+				// chain had no model to start from (`getRetryFallbackPrimarySelector`) and the request failed with
+				// "No API key". 9ae88b95 already failed all three.
+				for (const [name, roles, target, chainKey] of [
+					[
+						"review names a bare id whose only enabled copy has no key",
+						{ review: "claude-fable-5-1" },
+						"@review",
+						"review",
+					],
+					[
+						"review names @default, a model without credentials",
+						{ review: "@default", default: keyless },
+						"@review",
+						"review",
+					],
+					["an unset smol inherits default, a model without credentials", { default: keyless }, "@smol", "smol"],
+				] as const) {
+					test(`\`--model ${target}\`, ${name}: the first request goes to the role's chain entry`, async () => {
+						expect(await launch({ ...roles }, target, { request: true, chainKey })).toEqual({
+							firstRequest: chainEntry,
+						});
+					});
 				}
 			});
 

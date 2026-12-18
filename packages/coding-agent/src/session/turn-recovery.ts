@@ -3072,7 +3072,11 @@ export class TurnRecovery {
 					? this.retryFallbackChainKeys(selector, from, { pinnedRole: sessionRole })
 					: this.retryFallbackChainKeys(selector, from);
 			for (const role of roles) {
-				for (const entry of this.findRetryFallbackCandidates(role, selector, from)) {
+				// The session's own role (the role `--model <role>` or a list gave the requested model) starts its chain
+				// with that model where the role's value names no model itself (an alias such as `@default`, an unset
+				// role that inherits one, a bare id): the rule the `default` chain follows.
+				const allowMissingPrimary = index === 0 && role === sessionRole;
+				for (const entry of this.findRetryFallbackCandidates(role, selector, from, { allowMissingPrimary })) {
 					const model =
 						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
 						registry.find(entry.provider, entry.id);
@@ -3550,7 +3554,7 @@ export class TurnRecovery {
 		role: string,
 		currentSelector: string,
 		currentModel: Model | null | undefined = this.#host.model(),
-		options?: { wrapAround?: boolean },
+		options?: { wrapAround?: boolean; allowMissingPrimary?: boolean },
 	): RetryFallbackSelector[] {
 		return findRetryFallbackCandidates(
 			this.#getRetryFallbackResolutionContext(),
