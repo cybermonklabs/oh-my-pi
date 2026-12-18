@@ -3509,6 +3509,12 @@ describe("agentLoop passive additionalContext", () => {
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
 	});
 
+	const noTextPause: MockResponse = { content: [], stopReason: "stop", stopDetails: { type: "pause_turn" } };
+	const textPause: MockResponse = {
+		content: ["Still reading the files."],
+		stopReason: "stop",
+		stopDetails: { type: "pause_turn" },
+	};
 	const blockedCall = (id: string, text?: string): MockResponse => ({
 		content: [...(text ? [text] : []), call("write", { value: "real" }, id)],
 	});
@@ -3526,6 +3532,19 @@ describe("agentLoop passive additionalContext", () => {
 	const pairs = (count: number, pair: (n: number) => MockResponse[]): MockResponse[] =>
 		Array.from({ length: count }, (_, i) => pair(i + 1)).flat();
 
+	it("ends silent pauses that alternate with blocked calls on the shared no-progress budget", async () => {
+		const { mock } = await runBlocked([
+			cut("cut-1"),
+			cut("cut-2"),
+			cut("cut-3"),
+			...pairs(12, n => [noTextPause, blockedCall(`blocked-${n}`)]),
+		]);
+
+		// Three cut resamples, then pauses and blocked calls in turn, until eight continuations
+		// without progress have been spent.
+		expect(mock.calls).toHaveLength(9);
+	});
+
 	it("ends cuts that alternate with visible text and a blocked call", async () => {
 		const { mock, messages } = await runBlocked(
 			pairs(12, n => [cut(`cut-${n}`), blockedCall(`blocked-${n}`, "Writing it now.")]),
@@ -3534,6 +3553,215 @@ describe("agentLoop passive additionalContext", () => {
 		// Text beside a call that never starts is no progress: the run ends on the fourth cut.
 		expect(mock.calls).toHaveLength(7);
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("ends cuts that alternate with pauses with visible text on the pause cap", async () => {
+		const { mock } = await runBlocked(pairs(12, n => [cut(`cut-${n}`), textPause]));
+
+		// Each text pause restarts the cut count, but a cut does not restart the pause count: the
+		// ninth pause is refused.
+		expect(mock.calls).toHaveLength(18);
+	});
+
+	it("ends a run of blocked calls on the shared no-progress budget", async () => {
+		const { mock } = await runBlocked(pairs(12, n => [blockedCall(`blocked-${n}`)]));
+
+		// The first reply and eight continuations without progress.
+		expect(mock.calls).toHaveLength(9);
+	});
+
+	it("lets a run of eight silent pauses finish", async () => {
+		const { mock, messages } = await runBlocked(pairs(8, () => [noTextPause]));
+
+		// A chain of hosted web searches pauses with no visible text; eight in a row still reach the answer.
+		expect(mock.calls).toHaveLength(9);
+		expect(messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "done" }] });
+	});
+
+	it("refuses a pause after blocked calls spent the shared no-progress budget", async () => {
+		const { mock, messages } = await runBlocked([
+			...pairs(8, n => [blockedCall(`blocked-${n}`)]),
+			...pairs(8, () => [noTextPause]),
+		]);
+
+		// Eight blocked calls spend the budget, so the first pause is refused while its own count is
+		// still zero.
+		expect(mock.calls).toHaveLength(9);
+		expect(messages.at(-1)).toMatchObject({ role: "assistant", stopDetails: { type: "pause_turn" } });
+	});
+
+	it("refuses a cut-call resample after blocked calls spent the shared no-progress budget", async () => {
+		const { mock, messages } = await runBlocked([
+			...pairs(8, n => [blockedCall(`blocked-${n}`)]),
+			...pairs(4, n => [cut(`cut-${n}`)]),
+		]);
+
+		// Eight blocked calls spend the budget, so the run ends on the first cut while the cut count is
+		// still zero.
+		expect(mock.calls).toHaveLength(9);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-1" });
+	});
+
+	it.each([
+		{
+			name: "a tool call that runs",
+			responses: [
+				...pairs(8, () => [noTextPause]),
+				{ content: [call("write", { value: "real" }, "real-1")] },
+				...pairs(8, () => [noTextPause]),
+			],
+			followUps: [] as AgentMessage[],
+			ran: ["real"] as string[],
+		},
+		{
+			// The ninth pause is refused, which ends the first task; the follow-up starts the next one.
+			name: "new input",
+			responses: pairs(17, () => [noTextPause]),
+			followUps: [createUserMessage("next task")],
+			ran: [] as string[],
+		},
+	])(
+		"restores the pause count and the shared no-progress budget after $name",
+		async ({ responses, followUps, ran }) => {
+			const executed: string[] = [];
+			const queuedFollowUps = [...followUps];
+			const { mock, messages } = await runLoop({
+				tools: [echoTool(executed, { name: "write" })],
+				responses: [...responses, DONE],
+				getFollowUpMessages: async () => queuedFollowUps.splice(0),
+			});
+
+			// Eight pauses spend the pause count and the budget; progress restores both, so eight more
+			// pauses still reach the answer.
+			expect(executed).toEqual(ran);
+			expect(mock.calls).toHaveLength(18);
+			expect(messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "done" }] });
+		},
+	);
+
+	it("restores the shared no-progress budget on a paused reply with only an image", async () => {
+		const blocked = (n: number) =>
+			createAssistantMessage([call("write", { value: "real" }, `blocked-${n}`)], "toolUse");
+		const imagePause: AssistantMessage = {
+			...createAssistantMessage([{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }]),
+			stopDetails: { type: "pause_turn" },
+		};
+		const replies = [...Array.from({ length: 8 }, (_, i) => blocked(i + 1)), imagePause];
+		replies.push(...Array.from({ length: 9 }, (_, i) => blocked(i + 9)));
+		const streamFn = scriptedStream(...replies.map(completed));
+		const executed: string[] = [];
+		const { messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			streamFn,
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+		});
+
+		// Eight blocked calls spend the budget. An image is visible output, so the paused reply restores
+		// the budget and continues; it and seven blocked calls spend the budget again, and the eighth
+		// blocked call after the image ends the run.
+		expect(executed).toEqual([]);
+		expect(streamFn.calls).toBe(17);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "blocked-16" });
+	});
+
+	/**
+	 * Runs `responses`, then a final answer, with every tool call blocked; on turn `n` the host asks for
+	 * a `resolve` call under the id `requirementId(n)` returns, or asks for nothing when it returns
+	 * `undefined`.
+	 */
+	const runSoftRequirement = async (
+		responses: MockResponse[],
+		requirementId: (turn: number) => string | undefined,
+	) => {
+		const executed: string[] = [];
+		const mock = createMockModel({ responses: [...responses, DONE] });
+		let turn = 0;
+		const failure = await runLoop({
+			mock,
+			tools: [echoTool(executed, { name: "write" })],
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+			getToolChoice: () => {
+				const id = requirementId(++turn);
+				return id === undefined ? undefined : { soft: true, id, toolName: "resolve", reminder: [] };
+			},
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(executed).toEqual([]);
+		return { mock, failure };
+	};
+	/** A requirement id that alternates between two values for the first `turns` turns. */
+	const alternatingIds = (turns: number) => (turn: number) => (turn <= turns ? `requirement-${turn % 2}` : undefined);
+	const textOnly: MockResponse = { content: ["Not yet; reading the files first."] };
+	const zeroWidthOnly: MockResponse = { content: ["\u200B"] };
+
+	it("ends soft retries that change the requirement id on the shared no-progress budget", async () => {
+		const { mock, failure } = await runSoftRequirement(
+			pairs(24, n => [blockedCall(`blocked-${n}`)]),
+			alternatingIds(24),
+		);
+
+		// A new id restarts the requirement's own cap of three retries, not the shared budget: the first
+		// reply and eight retries, then the run fails.
+		expect(mock.calls).toHaveLength(9);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("continuations without progress");
+	});
+
+	it("refuses a soft retry after blocked calls spent the shared no-progress budget", async () => {
+		const { mock, failure } = await runSoftRequirement(
+			pairs(24, n => [blockedCall(`blocked-${n}`)]),
+			turn => (turn >= 9 && turn <= 24 ? `requirement-${turn % 2}` : undefined),
+		);
+
+		// Eight blocked calls spend the budget, so the first reply that ignores the requirement ends the run.
+		expect(mock.calls).toHaveLength(9);
+		expect((failure as Error).message).toContain("continuations without progress");
+	});
+
+	it.each([
+		{ name: "text-only replies, alternating ids", responses: pairs(30, () => [textOnly]), ids: alternatingIds(30) },
+		{
+			name: "text-only replies, a new id every turn",
+			responses: pairs(30, () => [textOnly]),
+			ids: (turn: number) => (turn <= 30 ? `requirement-${turn}` : undefined),
+		},
+		{
+			name: "text-only replies and silent pauses in turn, alternating ids",
+			responses: pairs(15, () => [textOnly, noTextPause]),
+			ids: alternatingIds(30),
+		},
+		{
+			name: "12 zero-width replies, alternating ids",
+			responses: pairs(12, () => [zeroWidthOnly]),
+			ids: alternatingIds(12),
+		},
+		{
+			name: "24 zero-width replies, alternating ids",
+			responses: pairs(24, () => [zeroWidthOnly]),
+			ids: alternatingIds(24),
+		},
+	])(
+		"does not restore the shared no-progress budget on a reply the soft gate rejects: $name",
+		async ({ responses, ids }) => {
+			const { mock, failure } = await runSoftRequirement(responses, ids);
+
+			// A rejected reply is no progress, whatever it shows: the first reply and eight retries.
+			expect(mock.calls).toHaveLength(9);
+			expect((failure as Error).message).toContain("continuations without progress");
+		},
+	);
+
+	it("ends text-only replies to a fixed soft requirement on its own cap", async () => {
+		const { mock, failure } = await runSoftRequirement(
+			pairs(12, () => [textOnly]),
+			turn => (turn <= 12 ? "requirement" : undefined),
+		);
+
+		// The first reply and three retries, then the requirement's own cap fails the run.
+		expect(mock.calls).toHaveLength(4);
+		expect((failure as Error).message).toContain("after 3 retries");
 	});
 
 	it("does not restart the cut-call resample count on a pause of only zero-width text", async () => {

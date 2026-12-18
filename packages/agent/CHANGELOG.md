@@ -5,6 +5,7 @@
 ### Fixed
 
 - The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut; then the run ends on that turn.
+- Automatic continuations that make no progress (cut tool calls, paused replies, tool calls a hook blocks, retries for a soft tool requirement) share a limit of 8 in a row. A tool that runs, new input, or visible text or an image in a reply with no tool call restores it, unless a soft tool requirement rejects that reply.
 
 ## [19.7.0] - 2026-12-15
 
