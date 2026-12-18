@@ -14,6 +14,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { refusalDisplayRows } from "../../../agent/test/helpers";
 
 function makeEvent(): AgentEvent {
 	return { type: "tool_execution_start", toolCallId: "probe-1", toolName: "probe", args: {} };
@@ -102,20 +103,34 @@ describe("#emit listener isolation", () => {
 			}
 		});
 
-		it("continues to deliver to later listeners when an earlier listener throws synchronously", () => {
-			const calls: string[] = [];
-			session.subscribe(() => {
-				calls.push("A");
-				throw new Error("session listener A boom");
-			});
-			session.subscribe(() => {
-				calls.push("B");
-			});
+		it.each(refusalDisplayRows())(
+			"continues to deliver to later listeners when an earlier listener throws %s synchronously",
+			(_label, failure) => {
+				const calls: string[] = [];
+				const first = session.subscribe(() => {
+					calls.push("A");
+					throw failure;
+				});
+				const second = session.subscribe(() => {
+					calls.push("B");
+				});
+				let threw = false;
 
-			session.emitNotice("info", "probe", "test");
+				try {
+					try {
+						session.emitNotice("info", "probe", "test");
+					} catch {
+						threw = true;
+					}
 
-			expect(calls).toEqual(["A", "B"]);
-		});
+					expect(calls).toEqual(["A", "B"]);
+					expect(threw).toBe(false);
+				} finally {
+					first();
+					second();
+				}
+			},
+		);
 
 		it("does not surface an unhandled rejection when an async listener rejects", async () => {
 			const unhandled: unknown[] = [];

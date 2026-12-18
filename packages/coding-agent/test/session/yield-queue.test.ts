@@ -201,6 +201,74 @@ describe("YieldQueue", () => {
 		);
 	}
 
+	for (const mode of ["streaming", "idle"] as const) {
+		test.each(refusalDisplayRows())(
+			`rejects drained receipts when ${mode} injection throws %s`,
+			async (_label, failure) => {
+				const queue = new YieldQueue({
+					isStreaming: () => mode === "streaming",
+					injectStreaming: () => {
+						throw failure;
+					},
+					injectIdle: async () => {
+						throw failure;
+					},
+					scheduleIdleFlush: () => {},
+				});
+				queue.register<Entry>("items", { build: () => userMessage("never delivered") });
+				const outcomes: unknown[] = [];
+				void queue.enqueueWithReceipt("items", { id: "failed" }).then(
+					() => outcomes.push("delivered"),
+					reason => outcomes.push(reason),
+				);
+				const threw = await queue.flush(mode).then(
+					() => false,
+					() => true,
+				);
+				expect(outcomes, "The drained entry's receipt must reject instead of remaining pending").toEqual([
+					failure instanceof Error ? failure : expect.any(Error),
+				]);
+				expect(threw).toBe(false);
+			},
+		);
+	}
+
+	test.each(refusalDisplayRows())(
+		"keeps an entry for the next idle flush when scheduling its flush throws %s",
+		async (_label, failure) => {
+			const scheduledFlushes: Array<() => Promise<void>> = [];
+			const idleBatches: string[][] = [];
+			let schedulingFails = true;
+			const queue = new YieldQueue({
+				isStreaming: () => false,
+				injectIdle: async messages => {
+					idleBatches.push(messages.map(messageText));
+				},
+				scheduleIdleFlush: run => {
+					if (schedulingFails) {
+						schedulingFails = false;
+						throw failure;
+					}
+					scheduledFlushes.push(run);
+				},
+			});
+			queue.register<Entry>("items", {
+				build: entries => userMessage(entries.map(entry => entry.id).join(",")),
+			});
+			const first = Promise.try(() => queue.enqueueWithReceipt("items", { id: "first" }));
+			const second = queue.enqueueWithReceipt("items", { id: "second" });
+			await scheduledFlushes[0]!();
+			expect(
+				await first.then(
+					() => "delivered",
+					(error: unknown) => error,
+				),
+			).toBe("delivered");
+			await second;
+			expect(idleBatches).toEqual([["first,second"]]);
+		},
+	);
+
 	test("enqueue while streaming defers until streaming flush", async () => {
 		const harness = createHarness(true);
 		harness.queue.register<Entry>("items", {

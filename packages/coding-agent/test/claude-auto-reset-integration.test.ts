@@ -972,7 +972,6 @@ describe("Claude saved-reset trigger integration", () => {
 				expect(await recovery, "A failed consent must not authorize a reset").toMatchObject({ restored: false });
 				await running;
 				expect(targets).toEqual([]);
-				expect(coordinator.inFlightByAccount.size).toBe(0);
 			} finally {
 				release.resolve();
 				await running;

@@ -39,7 +39,6 @@ import { tinyTitleClient } from "../tiny/title-client";
 import { cfgRetryModelFallback } from "../session/settings";
 import { DEFAULT_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "@oh-my-pi/pi-tui/spinner-clock";
 
-/** Keep title failure reports printable without changing ordinary Error messages. */
 function titleFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);

@@ -1,5 +1,5 @@
 import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
-import { logger, toError } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 
 export interface YieldDispatcher<P> {
 	/** Drop entries already delivered through another path. Called per-entry at flush time. */
@@ -42,11 +42,6 @@ interface BuiltMessage {
 	entries: StoredEntry[];
 }
 
-function formatError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-/** Receipt failures must remain printable even when a dispatcher throws an unprintable value. */
 function yieldFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);
@@ -164,9 +159,9 @@ export class YieldQueue {
 					this.#options.injectStreaming(built.message);
 					this.#resolveEntries(built.entries);
 				} catch (error) {
-					const dispatchError = toError(error);
+					const dispatchError = error instanceof Error ? error : new Error(yieldFailureText(error));
 					this.#rejectEntries(built.entries, dispatchError);
-					logger.warn("Yield queue streaming dispatch failed", { kind, error: formatError(error) });
+					logger.warn("Yield queue streaming dispatch failed", { kind, error });
 				}
 			} else {
 				idleMessages.push(built);
@@ -185,13 +180,13 @@ export class YieldQueue {
 					}
 				}
 			} catch (error) {
-				const dispatchError = toError(error);
+				const dispatchError = error instanceof Error ? error : new Error(yieldFailureText(error));
 				for (const item of idleMessages) {
 					(item.message as AgentMessage & { [ASIDE_MESSAGE_DISCARD]?: (error: Error) => void })[
 						ASIDE_MESSAGE_DISCARD
 					]?.(dispatchError);
 				}
-				logger.warn("Yield queue idle dispatch failed", { error: formatError(error) });
+				logger.warn("Yield queue idle dispatch failed", { error });
 			}
 		}
 	}
@@ -249,7 +244,7 @@ export class YieldQueue {
 			});
 		} catch (error) {
 			this.#idleFlushPending = false;
-			logger.warn("Yield queue idle flush scheduling failed", { error: formatError(error) });
+			logger.warn("Yield queue idle flush scheduling failed", { error });
 		}
 	}
 

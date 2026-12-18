@@ -1474,7 +1474,7 @@ function rejectPreparedInput(config: AgentLoopConfig): never {
 }
 
 function logRecordOnlyFailure(error: unknown): void {
-	logger.debug("Could not record prepared input", { error: String(error) });
+	logger.debug("Could not record prepared input", { error });
 }
 
 function throwIfRunRefused(owner: AgentRunRefusal | undefined): void {
@@ -1608,7 +1608,6 @@ async function runLoopBody(
 			if (retained.length !== preparations.length) batch = undefined;
 			let refreshed = false;
 			while (retained.length > 0) {
-				// Even a current draft stays uncommitted once the run accepts a refusal.
 				if (owner?.refusal !== undefined) {
 					recordWithoutStalePreview(inputs, replacements);
 					return;
@@ -2065,7 +2064,6 @@ async function runLoopBody(
 							owner,
 						);
 						if (!staged) {
-							// A refusal ends the run as itself; cancelling the prepared input would end it as a cancellation.
 							throwIfRunRefused(owner);
 							rejectPreparedInput(config);
 						}
@@ -2317,8 +2315,6 @@ async function runLoopBody(
 						preparedProviderCall,
 						promptCacheKey,
 						() => {
-							// A refusal accepted during the key read or a pause wait (it aborts no loop signal) starts
-							// no publication, commit or input emission, on each start and each start after a rebuild.
 							throwIfRunRefused(owner);
 							if (staged || config.isUndeliveredQueuedMessage || settled) signal?.throwIfAborted();
 							if (

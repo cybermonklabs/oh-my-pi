@@ -35,7 +35,13 @@ import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage, refusalOwner } from "./helpers";
+import {
+	createAssistantMessage,
+	createHarmonyMitigationModel,
+	createUserMessage,
+	refusalDisplayRows,
+	refusalOwner,
+} from "./helpers";
 import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 declare module "@oh-my-pi/pi-agent-core/types" {
@@ -82,14 +88,12 @@ function makeEchoTool(executions: string[]) {
 	return tool;
 }
 
-/** Refusal values a run's record keeps as given, `undefined` included. */
 const runRefusalValues = [
 	["an Error", new Error("memory refused the request")],
 	["a string", "memory refused the request"],
 	["undefined", undefined],
 ] as const;
 
-/** Drains a run's events and settles on its result or its raw rejection, `undefined` included. */
 function settleRun(run: EventStream<AgentEvent, AgentMessage[]>) {
 	const events: AgentEvent[] = [];
 	const drained = (async () => {
@@ -341,9 +345,6 @@ describe("agentLoop with AgentMessage", () => {
 		},
 	);
 
-	// The record-only control above records a stale draft's input after refreshing it once. An accepted run refusal
-	// starts no further preparation and commits no draft not yet accepted: the run records its direct input once,
-	// leaves the queued steer to its host and ends with the refusal value.
 	for (const arrival of [
 		"while the turn's context syncs",
 		"at the provider gate",
@@ -411,7 +412,6 @@ describe("agentLoop with AgentMessage", () => {
 								effects.cancels++;
 							},
 							beforeModelCall: () => {
-								// The draft goes stale at the gate, as in the record-only control.
 								revision++;
 								if (arrival === "at the provider gate") refuse(refusal);
 								return arrival === "during the record-only refresh" ? { stop: true } : undefined;
@@ -490,7 +490,6 @@ describe("agentLoop with AgentMessage", () => {
 					release.resolve();
 					await running;
 					expect(commit).not.toHaveBeenCalled();
-					expect(recorded.filter(message => message === steer)).toHaveLength(0);
 					expect(recorded).toEqual([input]);
 					expect(agent.peekSteeringQueue()).toEqual([steer]);
 					expect(mock.calls).toHaveLength(0);
@@ -502,8 +501,6 @@ describe("agentLoop with AgentMessage", () => {
 		);
 	}
 
-	// A refusal aborts no loop signal, so neither wait before the provider start ends the run. The start itself must
-	// read the run's refusal before it publishes, commits or emits anything for the request.
 	for (const wait of ["pause gate", "key read"] as const) {
 		it.each(runRefusalValues)(
 			`starts no provider input after a run refusal of %s accepted while the provider start waits on the ${wait}`,
@@ -599,6 +596,41 @@ describe("agentLoop with AgentMessage", () => {
 					releaseKey.resolve();
 					await observed.settled;
 				}
+			},
+		);
+	}
+
+	for (const refused of [false, true]) {
+		it.each(refusalDisplayRows())(
+			`rejects a run ${refused ? "with its accepted refusal" : "with its own preparation failure"} when recording its input then throws %s`,
+			async (_label, failure) => {
+				const { owner, refuse } = refusalOwner();
+				const refusal = new Error("memory refused the request");
+				const syncFailure = new Error("context sync failed");
+				const mock = createMockModel({ handler: { content: ["must not send"] } });
+				const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+				const observed = settleRun(
+					agentLoop(
+						[createUserMessage("staged input")],
+						context,
+						{
+							model: mock.model,
+							convertToLlm: identityConverter,
+							runRefusal: () => owner,
+							syncContextBeforeModelCall: async () => {
+								if (refused) refuse(refusal);
+								throw syncFailure;
+							},
+							onInputMessagesEmitted: () => {
+								throw failure;
+							},
+						},
+						undefined,
+						mock.stream,
+					),
+				);
+				expect(await observed.settled).toEqual({ kind: "rejected", error: refused ? refusal : syncFailure });
+				expect(mock.calls).toHaveLength(0);
 			},
 		);
 	}

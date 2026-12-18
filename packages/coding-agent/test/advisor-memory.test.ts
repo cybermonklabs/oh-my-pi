@@ -2254,19 +2254,9 @@ describe("advisor memory context", () => {
 		},
 	);
 
-	/** Sonnet is in reserve, so the usage check serves its turns on Haiku, its fallback. */
 	const RESERVE_MODEL = "claude-sonnet-4-5";
-	/** The model a preparation below switches to. */
 	const SWITCH_TARGET = "claude-opus-4-5";
 
-	/**
-	 * A session whose first turn the usage check sent to Haiku, Sonnet's fallback, where its one request failed: the
-	 * retry-fallback state stays armed with no turn served, so `servingModel` reads it. The thinking level is high. Then
-	 * the first `before_agent_start` handler of a `reason` preparation switches the requested model to Opus, the thinking
-	 * level to low and the active tools, which makes the base its attempt prepared from stale. With `refuse`, it then
-	 * clears memory with the repair failing, so the next attempt's memory check refuses the preparation. From then on
-	 * Sonnet's metadata fails to load, so the rollback's model undo throws `undoFailure`.
-	 */
 	async function createSwitchingPreparationSession(reason: "prompt" | "wake", refuse: boolean) {
 		useOwnCredentials();
 		vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
@@ -2335,7 +2325,6 @@ describe("advisor memory context", () => {
 		advised.setThinkingLevel(ThinkingLevel.High);
 		await outcomeOf(advised.prompt("First turn."));
 		await advised.waitForIdle();
-		// Precondition: the first turn went out on the fallback and failed, so the session reads as fallback-routed.
 		expect({ requests: requests.length, fallback: advised.servingModel?.isFallback }).toEqual({
 			requests: 1,
 			fallback: true,
@@ -2352,10 +2341,6 @@ describe("advisor memory context", () => {
 		return { advised, requests, refusals, repair, handler, undoFailure, warn };
 	}
 
-	/**
-	 * Queues a steer with the session's idle drain held, and prepares it as a run's dequeue does, before any run starts.
-	 * Returns what the preparation threw, and the release of the held drain.
-	 */
 	async function prepareSteerBeforeAnyRun(advised: AgentSession): Promise<{ thrown: unknown; release: () => void }> {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -2379,12 +2364,7 @@ describe("advisor memory context", () => {
 		}
 	}
 
-	// A queued steer whose preparation switched the model, the thinking level and the retry-fallback state, and which
-	// memory then refused before any run started, fails with that refusal even when the model undo of its rollback
-	// fails: the undo's failure is logged as it is, and the thinking level and retry-fallback state still come back.
-	// The model stays where the failed undo left it, and the next request works. Failure mode: the undo's failure
-	// replaces the refusal, which no run records, and the restorations after the undo are skipped.
-	it("fails a queued batch memory refused after its model switch with the refusal when its model undo fails", async () => {
+	it("fails a queued batch memory refused after its model switch with the refusal, logs its failed model undo and still restores its thinking level and retry-fallback state", async () => {
 		tempDir = TempDir.createSync("@pi-memory-refused-batch-rollback-");
 		const { advised, requests, refusals, repair, handler, undoFailure, warn } =
 			await createSwitchingPreparationSession("prompt", true);
@@ -2417,8 +2397,6 @@ describe("advisor memory context", () => {
 		await expectUsableAfter(advised, requests, "Later prompt after the refused batch.");
 	});
 
-	// Control: a queued preparation that fails for another reason, after the same switch, still fails with what its
-	// failed rollback throws, as before.
 	it("keeps an ordinary queued preparation failure's failed model undo as the batch's failure (control)", async () => {
 		tempDir = TempDir.createSync("@pi-memory-failed-batch-rollback-");
 		const { advised, handler, undoFailure } = await createSwitchingPreparationSession("prompt", false);
@@ -2441,11 +2419,6 @@ describe("advisor memory context", () => {
 		await advised.waitForIdle();
 	});
 
-	// A retry's wake whose preparation switched the model, the thinking level and the retry-fallback state, and which
-	// memory then refused for the run, ends that run on the refusal even when the model undo of its rollback fails: the
-	// undo's failure is logged as it is, and the thinking level and retry-fallback state still come back. The model
-	// stays where the failed undo left it, and the next request works. Failure mode: the undo's failure goes unlogged,
-	// and the restorations after the undo are skipped.
 	it("logs a refused wake's failed model undo and still restores its thinking level and retry-fallback state", async () => {
 		tempDir = TempDir.createSync("@pi-memory-refused-wake-rollback-");
 		const { advised, requests, refusals, repair, handler, undoFailure, warn } =
@@ -3592,7 +3565,6 @@ describe("advisor memory context", () => {
 		for (const request of requests) expect(request).not.toContain("CLEARED-MANUAL-CASCADE-MEMORY");
 	});
 
-	// Failure mode: printing a manual end subscriber's throw replaces the accepted refusal and skips cleanup.
 	it.each(refusalDisplayRows())(
 		"keeps a refused manual compaction and its cleanup when a %s end subscriber throws",
 		async (_label, failure) => {

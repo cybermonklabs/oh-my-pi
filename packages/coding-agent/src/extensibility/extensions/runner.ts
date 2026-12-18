@@ -127,7 +127,6 @@ import {
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
 
-/** Text of a handler failure, even when outside code throws an unprintable value. */
 function handlerFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);

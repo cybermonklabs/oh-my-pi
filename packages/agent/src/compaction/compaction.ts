@@ -1327,6 +1327,14 @@ export async function generateHandoff(
 /** Result of the short-summary request before it is mapped to the optional field. */
 type ShortSummaryOutcome = { kind: "text"; text: string } | { kind: "failed"; error: string } | { kind: "aborted" };
 
+function summaryFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable summary failure>";
+	}
+}
+
 /**
  * Generate the optional display summary. Cancellation propagates as an
  * `AbortError`; every other failure or an empty answer yields `undefined`, so
@@ -1434,9 +1442,7 @@ async function generateShortSummary(
 			}
 		}
 	} catch (err) {
-		outcome = signal?.aborted
-			? { kind: "aborted" }
-			: { kind: "failed", error: err instanceof Error ? err.message : String(err) };
+		outcome = signal?.aborted ? { kind: "aborted" } : { kind: "failed", error: summaryFailureText(err) };
 	}
 
 	if (signal?.aborted) outcome = { kind: "aborted" };

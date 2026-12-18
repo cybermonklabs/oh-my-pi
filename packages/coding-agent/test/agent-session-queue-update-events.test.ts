@@ -200,33 +200,6 @@ describe("AgentSession queue_update events", () => {
 	}
 
 	it.each(refusalDisplayRows())(
-		"notifies later session subscribers when a %s subscriber throws",
-		(_label, failure) => {
-			const target = createSession([]);
-			const received: string[] = [];
-			const first = target.subscribe(event => {
-				if (event.type === "notice") throw failure;
-			});
-			const second = target.subscribe(event => {
-				if (event.type === "notice") received.push(event.message);
-			});
-			let threw = false;
-			try {
-				try {
-					target.emitNotice("info", "Subscriber containment.");
-				} catch {
-					threw = true;
-				}
-				expect(received).toEqual(["Subscriber containment."]);
-				expect(threw).toBe(false);
-			} finally {
-				first();
-				second();
-			}
-		},
-	);
-
-	it.each(refusalDisplayRows())(
 		"contains a %s session subscriber rejection without rejecting its catch child",
 		async (_label, failure) => {
 			const target = createSession([]);

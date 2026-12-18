@@ -323,7 +323,7 @@ export class SessionMemory {
 			signal?.throwIfAborted();
 			// Logged, not chained: a refusal is final, and a cause an error classifier walks (a repair failure that
 			// reads transient, an auth or a usage-limit error) would make a consumer retry or route it elsewhere.
-			logger.warn("Memory lifecycle: memory refresh after a clear failed", { error: String(error) });
+			logger.warn("Memory lifecycle: memory refresh after a clear failed", { error });
 			throw refuseMemoryRequest(onRefusal);
 		}
 		signal?.throwIfAborted();

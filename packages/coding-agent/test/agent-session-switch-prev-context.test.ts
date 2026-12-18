@@ -105,6 +105,27 @@ describe("AgentSession.switchSession previous-context build", () => {
 		};
 	}
 
+	async function writeTargetSession(dir: TempDir): Promise<string> {
+		const target = SessionManager.create(dir.path(), dir.path());
+		target.appendMessage({ role: "user", content: "target", timestamp: 2 });
+		await target.ensureOnDisk();
+		await target.flush();
+		const file = target.getSessionFile();
+		await target.close();
+		if (!file) throw new Error("Expected target session file");
+		return file;
+	}
+
+	function captureBashTransition(): { transition?: BashSessionTransition } {
+		const captured: { transition?: BashSessionTransition } = {};
+		const begin = BashRunner.prototype.beginSessionTransition;
+		vi.spyOn(BashRunner.prototype, "beginSessionTransition").mockImplementation(function (this: BashRunner, options) {
+			captured.transition = begin.call(this, options);
+			return captured.transition;
+		});
+		return captured;
+	}
+
 	it("skips building the previous display context when switching to a different session", async () => {
 		const tempDir = TempDir.createSync("@pi-switch-prev-ctx-different-");
 		tempDirs.push(tempDir);
@@ -292,22 +313,9 @@ describe("AgentSession.switchSession previous-context build", () => {
 				const targetDir = TempDir.createSync("@pi-switch-unprintable-target-");
 				tempDirs.push(sourceDir, targetDir);
 				const { session } = buildSession(sourceDir);
-				const target = SessionManager.create(targetDir.path(), targetDir.path());
-				target.appendMessage({ role: "user", content: "target", timestamp: 2 });
-				await target.ensureOnDisk();
-				await target.flush();
-				const file = target.getSessionFile();
-				await target.close();
-				if (!file) throw new Error("Expected target session file");
+				const file = await writeTargetSession(targetDir);
 				let calls = 0;
-				let transition: BashSessionTransition | undefined;
-				const begin = BashRunner.prototype.beginSessionTransition;
-				vi.spyOn(BashRunner.prototype, "beginSessionTransition").mockImplementation(
-					function (this: BashRunner, options) {
-						transition = begin.call(this, options);
-						return transition;
-					},
-				);
+				const bash = captureBashTransition();
 				const outcome = await session
 					.switchSession(file, {
 						onCwdChange: async () => {
@@ -321,10 +329,11 @@ describe("AgentSession.switchSession previous-context build", () => {
 					);
 				// beginDispose must run before the failure is reported; no further prompt may claim this session.
 				expect(session.isDisposed, "The failed cwd rollback must fail closed").toBe(true);
-				expect(transition?.newTarget.destination?.kind, "Bash ownership must settle after the failed switch").toBe(
-					"current",
-				);
-				expect(transition?.newTarget.pending).toBeUndefined();
+				expect(
+					bash.transition?.newTarget.destination?.kind,
+					"Bash ownership must settle after the failed switch",
+				).toBe("current");
+				expect(bash.transition?.newTarget.pending).toBeUndefined();
 				expect(calls).toBe(2);
 				expect(outcome).toBeInstanceOf(Error);
 				expect((outcome as Error).message).toContain("cwd rollback failed");
@@ -348,21 +357,8 @@ describe("AgentSession.switchSession previous-context build", () => {
 					},
 				});
 				const previous = session.sessionId;
-				const target = SessionManager.create(targetDir.path(), targetDir.path());
-				target.appendMessage({ role: "user", content: "target", timestamp: 2 });
-				await target.ensureOnDisk();
-				await target.flush();
-				const file = target.getSessionFile();
-				await target.close();
-				if (!file) throw new Error("Expected target session file");
-				let transition: BashSessionTransition | undefined;
-				const begin = BashRunner.prototype.beginSessionTransition;
-				vi.spyOn(BashRunner.prototype, "beginSessionTransition").mockImplementation(
-					function (this: BashRunner, options) {
-						transition = begin.call(this, options);
-						return transition;
-					},
-				);
+				const file = await writeTargetSession(targetDir);
+				const bash = captureBashTransition();
 				if (where !== "committed prompt")
 					session.setSessionSwitchReconciler(async () => {
 						throw failure;
@@ -383,10 +379,10 @@ describe("AgentSession.switchSession previous-context build", () => {
 						reason => ({ resolved: false, value: false, reason }),
 					);
 				expect(
-					transition?.newTarget.destination?.kind,
+					bash.transition?.newTarget.destination?.kind,
 					"Bash ownership must settle despite the failed report",
 				).toBe("current");
-				expect(transition?.newTarget.pending).toBeUndefined();
+				expect(bash.transition?.newTarget.pending).toBeUndefined();
 				if (where === "rollback reconciler") {
 					expect(outcome.reason).toBe(original);
 					expect(cwdCalls).toBe(2);

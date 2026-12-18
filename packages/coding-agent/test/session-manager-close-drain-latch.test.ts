@@ -79,7 +79,7 @@ describe("SessionManager persistence latch on drain-only failures", () => {
 				throw failure;
 			});
 			manager.onPersistenceError(error => observed.push(error));
-			storage.writeTextSync("/sessions/observer.jsonl", '{"type":"session"}\\n');
+			storage.writeTextSync("/sessions/observer.jsonl", '{"type":"session"}\n');
 			const reason = await manager.flush().then(
 				() => undefined,
 				error => error,

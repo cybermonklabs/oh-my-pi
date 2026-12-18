@@ -17,7 +17,6 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgPrewalkAuto } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -1055,27 +1054,6 @@ describe("AgentSession auto-prewalk", () => {
 					});
 					await f.session.prompt("task one");
 					expect(f.session.model?.id).toBe(f.target.id);
-					// Observe only promises returned by real model switches. Consume the fulfillment-only
-					// bookkeeping child's rejection without changing the promise abort() itself awaits.
-					const track = SessionTools.prototype.trackModelSwitch;
-					vi.spyOn(SessionTools.prototype, "trackModelSwitch").mockImplementation(function <T>(
-						this: SessionTools,
-						work: () => Promise<T>,
-					): Promise<T> {
-						const promise = track.call(this, work) as Promise<T>;
-						const originalCatch = promise.catch.bind(promise);
-						vi.spyOn(promise, "catch").mockImplementation(onRejected => {
-							const result = originalCatch(onRejected);
-							const originalThen = result.then.bind(result);
-							vi.spyOn(result, "then").mockImplementation((onFulfilled, onRejected) => {
-								const child = originalThen(onFulfilled, onRejected);
-								void child.catch(() => {});
-								return child;
-							});
-							return result;
-						});
-						return promise;
-					});
 					f.session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
 					f.session.agent.getApiKey = () => () => {
 						credentialsEntered.resolve();
@@ -1094,7 +1072,6 @@ describe("AgentSession auto-prewalk", () => {
 								throw new Error("Expected held credentials");
 							}),
 						]);
-						// The new run chose the planning route, but sent none of the tagged task.
 						expect(f.session.model?.id).toBe(f.primary.id);
 						f.session.agent.abort();
 						credentials.resolve("test-key");

@@ -7,7 +7,6 @@ import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { IrcBus } from "../irc/bus";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
-/** Text retained for a failed job or delivery, even when outside code throws an unprintable value. */
 function jobFailureText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);

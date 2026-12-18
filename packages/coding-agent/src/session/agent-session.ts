@@ -910,7 +910,6 @@ export class SessionBusyError extends Error {
 	}
 }
 
-/** Text of a caught value supplied by outside code, even when it cannot be printed. */
 function caughtValueText(value: unknown): string {
 	try {
 		return value instanceof Error ? value.message : String(value);
@@ -1119,7 +1118,6 @@ function firstRunRefusal(stopState: AgentRunStopState): AgentRunRefusal["refusal
 	return stopState.dispatchRefusals?.refusal ?? stopState.usagePreflightDenial?.refusal;
 }
 
-/** A failed rollback step of a preparation whose refusal was accepted: logged as its raw value, never thrown. */
 function logRefusedRollbackFailure(error: unknown): void {
 	logger.warn("Refused preparation's rollback step failed", { error });
 }

@@ -17,6 +17,7 @@ import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { refusalDisplayRows } from "./helpers";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -591,6 +592,25 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 				expect(outcome).toMatchObject({ summary: expect.stringContaining("earlier summary") });
 				expect(outcome).not.toHaveProperty("shortSummary");
 			}
+		},
+	);
+
+	test.each(refusalDisplayRows())(
+		"compact() keeps the previous summary without a short summary its hold refuses with %s",
+		async (_label, refusal) => {
+			const { preparation, model } = remoteEndpointCompaction([]);
+			const fetch = vi.fn<FetchImpl>(async () => Response.json({ summary: "summary" }));
+
+			const outcome = await compact(preparation, model, "key", undefined, undefined, {
+				beforeDispatch: () => {
+					throw refusal;
+				},
+				fetch,
+			}).catch((error: unknown) => error);
+
+			expect(fetch).not.toHaveBeenCalled();
+			expect(outcome).toMatchObject({ summary: expect.stringContaining("earlier summary") });
+			expect(outcome).not.toHaveProperty("shortSummary");
 		},
 	);
 

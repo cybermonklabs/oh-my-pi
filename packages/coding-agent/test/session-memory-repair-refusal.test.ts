@@ -6,8 +6,9 @@
  */
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { refuseMemoryRequest } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
+import { MemoryPublicationError, refuseMemoryRequest } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import { SessionMemory, type SessionMemoryHost } from "@oh-my-pi/pi-coding-agent/session/session-memory";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 /** A session memory whose published memory is stale, so each request asks `repair` to republish it. */
 function staleMemory(repair: (onRefusal: (error: unknown) => void) => Promise<void>): SessionMemory {
@@ -82,4 +83,24 @@ describe("memory repair refusing its request", () => {
 		expect(told).toEqual([]);
 		expect(outcome).toBe(cancelled);
 	});
+
+	it.each(refusalDisplayRows())(
+		"records and ends on a refusal when the repair fails with %s",
+		async (_label, failure) => {
+			const told: unknown[] = [];
+			const memory = staleMemory(async () => {
+				throw failure;
+			});
+
+			const outcome = await memory
+				.ensurePublishedMemory(undefined, error => told.push(error))
+				.then(
+					() => "admitted",
+					(error: unknown) => error,
+				);
+
+			expect(told).toEqual([expect.any(MemoryPublicationError)]);
+			expect(outcome).toBe(told[0]);
+		},
+	);
 });

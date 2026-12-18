@@ -204,7 +204,6 @@ describe("AsyncJobManager", () => {
 						value => value,
 						() => false,
 					);
-					// Suppress a retry of the failed sink: this case proves the first attempt's owner notification.
 					manager.acknowledgeDeliveries([id]);
 					release.resolve();
 					const drained = await draining;
