@@ -4119,8 +4119,9 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// an open ordinary call can instead prove completion with its retained
 		// strict-complete JSON.
 		if (pending[kStreamingArgumentsDone]) {
-			// The output bound can cut the `.done` payload too, so it must parse.
-			if ("__parseError" in pending.arguments) return false;
+			// The output bound can cut the `.done` payload too, so it must parse. JSON that is not
+			// an object (`null`, `5`) parses, carries no diagnostic, and stays runnable.
+			if (isRecord(pending.arguments) && "__parseError" in pending.arguments) return false;
 			continue;
 		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;

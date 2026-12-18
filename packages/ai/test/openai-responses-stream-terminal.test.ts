@@ -290,8 +290,14 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.stopReason).toBe("length");
 	});
 
-	test("promotes max-output incomplete function calls closed by arguments.done in a completed item", async () => {
-		const args = '{"text":"The sea."}';
+	// A completed item whose `.done` arguments parse is a finished call, also when the JSON is not an object.
+	test.each([
+		{ name: "an object", args: '{"text":"The sea."}' },
+		{ name: "an empty object", args: "{}" },
+		{ name: "null", args: "null" },
+		{ name: "a number", args: "5" },
+		{ name: "a string", args: '"s"' },
+	])("promotes max-output incomplete function calls closed by arguments.done: $name", async ({ args }) => {
 		const item = { type: "function_call", id: "fc_whole", call_id: "call_whole", name: "reply", arguments: "" };
 		const output = makeOutput();
 
@@ -320,7 +326,7 @@ describe("processResponsesStream: terminal events", () => {
 		);
 
 		expect(output.stopReason).toBe("toolUse");
-		expect(output.content).toEqual([expect.objectContaining({ type: "toolCall", arguments: { text: "The sea." } })]);
+		expect(output.content).toEqual([expect.objectContaining({ type: "toolCall", arguments: JSON.parse(args) })]);
 	});
 
 	test("promotes max-output incomplete custom tool calls closed by input done", async () => {
