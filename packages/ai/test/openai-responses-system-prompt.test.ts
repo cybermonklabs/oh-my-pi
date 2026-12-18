@@ -20,6 +20,26 @@ const DEVELOPER = [
 	{ role: "developer", content: "Second." },
 ];
 
+function gatewayModel(
+	provider: string,
+	id: string,
+	compat?: ModelSpec<"openai-responses">["compat"],
+): Model<"openai-responses"> {
+	return buildModel({
+		id,
+		name: id,
+		api: "openai-responses",
+		provider,
+		baseUrl: "https://gw.example/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 400_000,
+		maxTokens: 128_000,
+		compat,
+	});
+}
+
 it.each([
 	[
 		"non-reasoning joins prompts into instructions",
@@ -46,6 +66,43 @@ it.each([
 		undefined,
 		DEVELOPER,
 	],
+	[
+		"GPT-6.3 Astra on a proxy uses cacheable developer messages",
+		gatewayModel("openai", "gpt-6.3-astra"),
+		["First.", "Second."],
+		undefined,
+		DEVELOPER,
+	],
+	// Discovery seeds `supportsDeveloperRole: false` on proxies it cannot vouch for (LiteLLM);
+	// that default must not send the uncached field.
+	[
+		"GPT-6.2 keeps developer messages when discovery defaults the developer role off",
+		gatewayModel("openai", "gpt-6.2-sol", { supportsDeveloperRole: false }),
+		["First.", "Second."],
+		undefined,
+		DEVELOPER,
+	],
+	[
+		"a proxy opts GPT-6.3 Astra out with uncachedInstructions: false",
+		gatewayModel("openai", "gpt-6.3-astra", { uncachedInstructions: false }),
+		["First.", "Second."],
+		"First.\n\nSecond.",
+		[],
+	],
+	[
+		"a collapsed gpt-52-codex ID does not opt into the GPT-6.2 cache rule",
+		gatewayModel("openai", "gpt-52-codex"),
+		["First.", "Second."],
+		"First.\n\nSecond.",
+		[],
+	],
+	[
+		"a non-OpenAI model on the same proxy keeps instructions",
+		gatewayModel("vllm-openai", "glm-5.2"),
+		["First.", "Second."],
+		"First.\n\nSecond.",
+		[],
+	],
 ] as const)("%s", async (_label, model, systemPrompt, instructions, roleMessages) => {
 	const body = await captureRequest(model, {
 		systemPrompt: systemPrompt && [...systemPrompt],
@@ -53,6 +110,7 @@ it.each([
 	});
 	expect(body.instructions).toBe(instructions);
 	const input = body.input as Array<{ role?: string }>;
+	if (roleMessages.length) expect<unknown[]>(input.slice(0, roleMessages.length)).toEqual([...roleMessages]);
 	expect<unknown[]>(input.filter(item => item.role === "developer" || item.role === "system")).toEqual([
 		...roleMessages,
 	]);

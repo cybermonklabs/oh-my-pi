@@ -1843,9 +1843,8 @@ export function buildParams(
 	let systemInstructions: string | undefined;
 	if (systemPrompts.length > 0) {
 		if (needsDeveloperRole || model.compat.uncachedInstructions) {
-			// Reasoning models on known OpenAI-compatible endpoints require the
-			// `developer` role, and models that never prompt-cache top-level
-			// `instructions` (GPT-6.2) need it on every host, proxies included.
+			// Use leading developer items for reasoning models that require them
+			// and for hosts where top-level instructions would miss the cache.
 			// Prepend after building the transcript. A native history snapshot can
 			// replace previously built items, but must not replace these instructions.
 			messages.unshift(
