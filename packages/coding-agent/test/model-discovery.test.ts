@@ -393,10 +393,19 @@ describe("ModelRegistry runtime discovery", () => {
 			},
 			expected: "MDev PZ3",
 		},
+		{
+			name: "a github-copilot listing that names itself by its full listed id",
+			provider: "github-copilot",
+			listed: { id: "github-copilot/claude-fable-5-pz3", name: "github-copilot/claude-fable-5-pz3" },
+			catalog: {
+				"github-copilot": { models: { "claude-fable-5-pz3": { name: "MDev PZ3", tool_call: true } } },
+			},
+			expected: "github-copilot/claude-fable-5-pz3",
+		},
 	])("$name keeps the name it was given", async ({ provider, listed, catalog, expected }) => {
-		// A name the listing or models.dev gives is kept, also one equal to the bare id; only a row
-		// nothing names takes its listed id. github-copilot is not one of the providers whose
-		// prefixed rows 9ae88b95 renamed, so models.dev names it, as 9ae88b95's bare row was named.
+		// A name the listing or models.dev gives is kept, also one equal to the bare id or to the
+		// listed id; only a row nothing names takes its listed id. github-copilot is not a built-in
+		// provider whose redirected rows keep their listed id, so models.dev names an unnamed row.
 		const credentials = { ["api" + "Key"]: "gateway-key" };
 		writeRawModelsJson({ [provider]: { baseUrl: "https://gateway.example/v1", ...credentials } });
 		const bareId = listed.id.slice(provider.length + 1);
@@ -413,6 +422,54 @@ describe("ModelRegistry runtime discovery", () => {
 		const model = registry.find(provider, bareId);
 		expect({ name: model?.name, wire: model?.requestModelId }).toEqual({ name: expected, wire: listed.id });
 	});
+
+	test.each([
+		{ name: "with a models.dev entry", catalog: { "MDev PZ3": true }, expected: "MDev PZ3" },
+		{ name: "without one", catalog: {}, expected: "github-copilot/claude-fable-5-pz3" },
+	])(
+		"an unnamed listing's name is cached and offered without its provenance, $name",
+		async ({ catalog, expected }) => {
+			// Discovery marks a row its listing left unnamed only until the merge names it: the mark is
+			// on no offered model, in no cache row, and a restart reads the same name from the cache.
+			const provider = "github-copilot";
+			const bareId = "claude-fable-5-pz3";
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({ [provider]: { baseUrl: "https://gateway.example/v1", ...credentials } });
+			const devName = Object.keys(catalog)[0];
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") {
+						return Response.json(
+							devName ? { [provider]: { models: { [bareId]: { name: devName, tool_call: true } } } } : {},
+						);
+					}
+					if (url.host !== "gateway.example") return new Response("", { status: 404 });
+					return Response.json({ object: "list", data: [{ id: `${provider}/${bareId}`, object: "model" }] });
+				},
+			});
+			await registry.refreshProvider(provider, "online");
+			const db = new Database(cacheDbPath, { readonly: true });
+			const cached = db
+				.query<{ provider_id: string; models: string }, []>("SELECT provider_id, models FROM model_cache")
+				.all()
+				.filter(row => row.provider_id.startsWith(`${provider}:`));
+			db.close();
+			const offline = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async () => {
+					throw new Error("offline");
+				},
+			});
+			await offline.refreshProvider(provider, "offline");
+			const views = [registry.find(provider, bareId), offline.find(provider, bareId)];
+			expect({
+				names: views.map(model => model?.name),
+				marked: views.map(model => model !== undefined && Object.hasOwn(model, "unnamedListing")),
+				cachedRows: cached.length > 0,
+				cachedMarks: cached.filter(row => row.models.includes("unnamedListing")).length,
+			}).toEqual({ names: [expected, expected], marked: [false, false], cachedRows: true, cachedMarks: 0 });
+		},
+	);
 
 	test("keeps the endpoint's prices and limits for a catalog model listed only prefixed", async () => {
 		// The prefixed row maps as the bare listing does: SambaNova's live prices and

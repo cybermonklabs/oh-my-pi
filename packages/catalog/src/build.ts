@@ -544,8 +544,10 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 		spec.endpointDescription?.reasoning === false ? (withoutReasoning(spec) as ModelSpec<TApi>) : spec,
 	);
 	const supportsComputerUseConfig = explicitComputerUseConfig(spec);
+	// Discovery's naming record is consumed before a build and is no part of a model.
+	const fields = spec.unnamedListing === undefined ? spec : withoutUnnamedListing(spec);
 	const model: Model<TApi> = {
-		...spec,
+		...fields,
 		// A reviewed `thinking-upgrade-neutral` policy can repair a stale
 		// `reasoning: false` discovery default, and an unclassified neutral spec
 		// gets an unverified ladder (see `resolveThinkingPolicy`); materialize
@@ -569,4 +571,9 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };
 	return model;
+}
+
+function withoutUnnamedListing<TApi extends Api>(spec: ModelSpec<TApi>): ModelSpec<TApi> {
+	const { unnamedListing: _unnamedListing, ...fields } = spec;
+	return fields;
 }

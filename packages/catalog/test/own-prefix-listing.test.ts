@@ -119,7 +119,7 @@ describe("a listing under the provider's own prefix", () => {
 
 	test("a redirected Anthropic listing under the prefix with no display name takes its models.dev name", async () => {
 		// The mapper sees the bare id (`ListingRoster`); the listed id says the listing had the
-		// prefix. As in 9ae88b95, such a row is named from models.dev, and a bare one keeps its id.
+		// prefix. Such a row is named from models.dev, and a bare one keeps its id.
 		const fetch: FetchImpl = async input => {
 			if (new URL(String(input)).host === "gateway.example") {
 				return Response.json({
@@ -152,7 +152,7 @@ describe("a listing under the provider's own prefix", () => {
 		).toEqual({
 			"claude-prefixname-9": { name: "Claude Prefix Name 9", wire: "anthropic/claude-prefixname-9" },
 			"claude-barename-9": { name: "claude-barename-9", wire: "claude-barename-9" },
-			// No models.dev entry and no display name: named as listed, as in 9ae88b95.
+			// No models.dev entry and no display name: named as listed.
 			"claude-nodev-9": { name: "anthropic/claude-nodev-9", wire: "anthropic/claude-nodev-9" },
 		});
 	});
@@ -165,7 +165,7 @@ describe("a listing under the provider's own prefix", () => {
 	] as const)(
 		"a $provider listing under the prefix with no name of its own is named as listed",
 		async ({ provider, id, create }) => {
-			// 9ae88b95 kept such a row's listed id as its name; the bare id the mapper now sees is no
+			// A row nothing names keeps its listed id as its name; the bare id the mapper sees is no
 			// better name. A row the catalog or the endpoint names keeps that name.
 			const listed = `${provider}/${id}`;
 			const fetch: FetchImpl = async input => {

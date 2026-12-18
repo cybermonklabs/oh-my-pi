@@ -131,6 +131,18 @@ export function seedsServedAt<TApi extends Api>(
 }
 
 /**
+ * The name {@link ListingRoster.add} hands a mapper to give a row when nothing else names it.
+ * Every mapper reads an empty name in a listing as no name, so a row comes back with this one
+ * only when nothing named it; the roster then names it by its listed id ({@link listingRowName}).
+ */
+export const UNNAMED_LISTING_NAME = "";
+
+/** The name of a row a mapper returned for `listedId`: the listed id when nothing named it. */
+export function listingRowName(name: string, listedId: string): string {
+	return name === UNNAMED_LISTING_NAME ? listedId : name;
+}
+
+/**
  * The rows a provider's discovery reads, one listing at a time. Every fetcher
  * maps its listings through {@link ListingRoster.add}, so a listing under the
  * provider's own prefix reaches the mapper under its bare id, as the bare listing
@@ -158,12 +170,13 @@ export class ListingRoster<TApi extends Api> {
 
 	/**
 	 * Maps one listing by its bare id (`id`); `listedId` is the id the endpoint listed, for its wire.
-	 * `unnamedName` is the name the mapper gives a row that nothing names (no name in the listing,
-	 * no catalog or models.dev reference the mapper reads): the listed id, for a listing under the
-	 * provider's prefix whose bare id the provider's catalog does not bundle; else undefined, and
-	 * the mapper keeps its own fallback. A row that comes back with that name is marked
-	 * `unnamedListing`, so the model manager can still name it from models.dev. A bundled one
-	 * keeps the mapper's fallback, so the model manager names it from its catalog row.
+	 * `unnamedName` is what the mapper names a row with when nothing else names it (no name in the
+	 * listing, no catalog or models.dev reference the mapper reads): {@link UNNAMED_LISTING_NAME},
+	 * for a listing under the provider's prefix whose bare id the provider's catalog does not
+	 * bundle; else undefined, and the mapper keeps its own fallback. A row that comes back with
+	 * that name takes the listed id as its name and is marked `unnamedListing`, so the model
+	 * manager can still name it from models.dev. A bundled one keeps the mapper's fallback, so the
+	 * model manager names it from its catalog row.
 	 */
 	add(
 		listedId: string,
@@ -171,12 +184,15 @@ export class ListingRoster<TApi extends Api> {
 	): void {
 		const bareId = bareListingId(this.provider, listedId);
 		if (bareId === undefined || !this.#listed.has(bareId)) this.#listed.set(bareId ?? listedId, listedId);
-		const unnamedName = bareId !== undefined && !getBundledModel(this.provider, bareId) ? listedId : undefined;
+		const unnamedName =
+			bareId !== undefined && !getBundledModel(this.provider, bareId) ? UNNAMED_LISTING_NAME : undefined;
 		const mapped = map(bareId ?? listedId, listedId, unnamedName);
 		if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) return;
 		const prefixed = bareId !== undefined;
 		const row =
-			unnamedName !== undefined && mapped.name === unnamedName ? { ...mapped, unnamedListing: true } : mapped;
+			unnamedName !== undefined && mapped.name === unnamedName
+				? { ...mapped, name: listingRowName(mapped.name, listedId), unnamedListing: true }
+				: mapped;
 		if (this.#rows.has(row.id)) {
 			const heldPrefixed = this.#prefixed.has(row.id);
 			if (prefixed && !heldPrefixed) return;

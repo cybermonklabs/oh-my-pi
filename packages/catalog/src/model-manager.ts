@@ -518,7 +518,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		mergedWithCache,
 		modelsDevModels,
 		mergeAuthority,
-		fetchedModelsDevModels?.explicitKindModels,
+		fetchedModelsDevModels ?? undefined,
 	);
 	const catalogMetricsSource = modelsDevFetchSucceeded ? normalizedModelsDevModels : preparedCacheModels;
 	const mergedWithCatalogMetrics = (
@@ -535,7 +535,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				mergedWithCatalogMetrics,
 				dynamicModels,
 				mergeAuthority,
-				fetchedDynamicModels?.explicitKindModels,
+				fetchedDynamicModels ?? undefined,
 				true,
 			);
 	// A listed-only row (a seed at a redirected endpoint) stays only when this cycle's listing,
@@ -676,10 +676,17 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	};
 }
 
-/** Materialized discovery rows plus kind provenance captured before policy can supply a KDL kind. */
-interface DiscoveredModelSet<TApi extends Api> {
-	models: Model<TApi>[];
+/**
+ * Materialized discovery rows plus provenance captured from their specs: a kind present
+ * before policy can supply a KDL kind, and a row its listing left unnamed (`unnamedListing`),
+ * which `buildModel` does not carry.
+ */
+type DiscoveredModelSet<TApi extends Api> = DiscoveredProvenance<TApi> & { models: Model<TApi>[] };
+
+/** What a discovery source said about its rows beyond the rows themselves. */
+interface DiscoveredProvenance<TApi extends Api> {
 	explicitKindModels: ReadonlySet<Model<TApi>>;
+	unnamedModels: ReadonlySet<Model<TApi>>;
 }
 
 async function fetchModelsDevPayload<TApi extends Api, TModelsDevPayload>(
@@ -829,7 +836,7 @@ async function mergeDynamicModels<TApi extends Api>(
 	baseModels: readonly Model<TApi>[],
 	dynamicModels: readonly Model<TApi>[],
 	authority: DynamicMergeAuthority,
-	explicitKindModels?: ReadonlySet<Model<TApi>>,
+	provenance?: DiscoveredProvenance<TApi>,
 	takesWireIds = false,
 ): Promise<Model<TApi>[]> {
 	// Empty-side fast paths: `mergeDynamicModels(base, [])` is the common shape
@@ -849,7 +856,7 @@ async function mergeDynamicModels<TApi extends Api>(
 		}
 		// A policy-derived kind on a chat row is not permission to replace an
 		// authored runner. Only a kind present before materialization can do so.
-		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) {
+		if (modelKind(existingModel) !== "chat" && !provenance?.explicitKindModels.has(dynamicModel)) {
 			// The runner keeps its route and fields, but it is sent under the ids the
 			// endpoint listed: the discovered row's wire id and routed effort ids, which
 			// replace a cached runner's earlier ones in either direction.
@@ -857,7 +864,15 @@ async function mergeDynamicModels<TApi extends Api>(
 			continue;
 		}
 		while (sliceExpired()) await nextSlice();
-		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
+		merged.set(
+			dynamicModel.id,
+			mergeDynamicModel(
+				existingModel,
+				dynamicModel,
+				authority,
+				provenance?.unnamedModels.has(dynamicModel) === true,
+			),
+		);
 	}
 	return Array.from(merged.values());
 }
@@ -1047,10 +1062,15 @@ export function* fingerprintStaticModelsSteps<TApi extends Api>(
 	return `${MODEL_CACHE_FINGERPRINT_VERSION}${policyKey}:${Bun.hash(text).toString(36)}`;
 }
 
+/**
+ * `dynamicModel` laid over `existingModel`. `unnamed`: the dynamic row's listing left it unnamed,
+ * so it carries its listed id as its name only until the existing row names it.
+ */
 function mergeDynamicModel<TApi extends Api>(
 	existingModel: Model<TApi>,
 	dynamicModel: Model<TApi>,
 	authority: DynamicMergeAuthority,
+	unnamed: boolean,
 ): Model<TApi> {
 	// When discovery resolves the same model id to a different endpoint (e.g.
 	// a GitHub Copilot business/enterprise host), the bundled reference's
@@ -1128,13 +1148,9 @@ function mergeDynamicModel<TApi extends Api>(
 	return buildModel({
 		...existingModel,
 		...dynamicModel,
-		// A row its listing left unnamed (`unnamedListing`) carries its listed id only until a
-		// catalog or models.dev row names it.
 		name:
 			authority.staticNames?.get(dynamicModel.id) ??
-			(dynamicModel.unnamedListing === true
-				? existingModel.name
-				: preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id)),
+			(unnamed ? existingModel.name : preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id)),
 		reasoning,
 		...(trustsOwnThinking ? { thinking: dynamicModel.thinking } : {}),
 		...(keepsFallbackLock ? { thinking: { ...liveThinking, requiresEffort: fallbackLock } } : {}),
@@ -1207,8 +1223,9 @@ function preferDiscoveryLimit(discoveryLimit: number | null, fallbackLimit: numb
 async function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): Promise<DiscoveredModelSet<TApi>> {
 	const models: Model<TApi>[] = [];
 	const explicitKindModels = new Set<Model<TApi>>();
+	const unnamedModels = new Set<Model<TApi>>();
 	if (!Array.isArray(values)) {
-		return { models, explicitKindModels };
+		return { models, explicitKindModels, unnamedModels };
 	}
 	const failures: unknown[] = [];
 	for (const value of values) {
@@ -1229,9 +1246,10 @@ async function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): Pro
 		}
 		models.push(model);
 		if (item.kind !== undefined) explicitKindModels.add(model);
+		if (item.unnamedListing === true) unnamedModels.add(model);
 	}
 	if (models.length === 0 && failures.length > 0) throw failures[0];
-	return { models, explicitKindModels };
+	return { models, explicitKindModels, unnamedModels };
 }
 
 /** Finite rates; 0 and negatives stay valid. */

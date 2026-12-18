@@ -3675,9 +3675,9 @@ export class ModelRegistry {
 								// bare id (`ListingRoster`). A provider that takes its roster from its
 								// endpoint (`redirected`) offers every id the endpoint lists, also one in no
 								// known family (an embedding model, a new id), but never one of another
-								// vendor's family. As in 9ae88b95, which renamed these rows here, an
-								// unnamed prefixed listing keeps its listed id as its name, even where
-								// models.dev names the bare id: its `unnamedListing` mark is dropped.
+								// vendor's family. A built-in provider at another endpoint keeps an unnamed
+								// prefixed listing's listed id as its name, even where models.dev names the
+								// bare id: its `unnamedListing` mark is dropped here.
 								const offered: ModelSpec<Api>[] = [];
 								for (const model of models) {
 									if (
