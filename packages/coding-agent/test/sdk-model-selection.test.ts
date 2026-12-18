@@ -41,7 +41,11 @@ import {
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import {
+	MODEL_FALLBACK_NOTICE_TYPE,
+	TurnRecovery,
+	type TurnRecoveryHost,
+} from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -1611,6 +1615,40 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					// The control: the same held run on a model named outright.
 					const outcome = await modelChangedMidRun(`/model ${chainEntry}`);
 					expect(outcome).toEqual({ servedOn: chainEntry, isFallback: false, start: chainEntry, events: [] });
+				});
+
+				/** The model-facing fallback notices two prompts after `command` leave on the branch, `retry.fallbackNotice` on. */
+				const fallbackNoticesAfter = (command: string) =>
+					withSession([chainEntry], { "retry.fallbackNotice": true }, async ({ session, settings }) => {
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: () => {},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						await promptModels(session, "first");
+						await promptModels(session, "second");
+						return session.sessionManager
+							.getBranch()
+							.filter(
+								entry => entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE,
+							)
+							.map(entry => (entry.type === "custom_message" ? entry.details : undefined));
+					});
+
+				test("with `retry.fallbackNotice` on, the model is told it answers for the selector", async () => {
+					// `to` is the served selector with the session's thinking level (`<entry>:high`).
+					expect(await fallbackNoticesAfter(`/model ${flat.id}`)).toEqual([
+						{ from: flat.id, to: expect.stringMatching(new RegExp(`^${chainEntry}(:|$)`)) },
+					]);
+				});
+
+				test("with `retry.fallbackNotice` on, a model named outright gets no fallback notice", async () => {
+					// The control: `/model` to a model named outright is no move a fallback caused.
+					expect(await fallbackNoticesAfter(`/model ${chainEntry}`)).toEqual([]);
 				});
 
 				test("a prewalk target arms the chain's entry", async () => {

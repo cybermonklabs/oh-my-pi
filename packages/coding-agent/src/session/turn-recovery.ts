@@ -3337,6 +3337,8 @@ export class TurnRecovery {
 		}
 		if (announced) return;
 		this.#selectorFallbackAnnounced = key;
+		// With `retry.fallbackNotice` on, the model is told it answers for the selector, as for a runtime move.
+		this.#noteServingChange(fallbackOf.selector, undefined, fallbackOf.notice);
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: fallbackOf.selector,
@@ -4050,7 +4052,10 @@ export class TurnRecovery {
 		);
 	}
 
-	/** Records that a runtime move left `fromSelector`; ignored unless `retry.fallbackNotice` is on. */
+	/**
+	 * Records that a runtime move, or a selector's fallback, left `fromSelector`; ignored unless `retry.fallbackNotice`
+	 * is on.
+	 */
 	#noteServingChange(fromSelector: string, fromModel: Model | undefined, reason: string | undefined): void {
 		if (!cfgRetryFallbackNotice.get(this.#host.settings)) return;
 		const sessionId = this.#host.sessionManager.getSessionId();
