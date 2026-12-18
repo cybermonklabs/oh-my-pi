@@ -258,6 +258,71 @@ describe("processResponsesStream: terminal events", () => {
 		]);
 	});
 
+	// The OpenAI Responses API closes a function call cut by `max_output_tokens` with
+	// `function_call_arguments.done` carrying the cut JSON prefix, then an `incomplete`
+	// output item. Neither proves a finished call, so the turn stays at length.
+	test.each([
+		{ name: "cut arguments in an incomplete item", args: '{"text":"The sea begins where', status: "incomplete" },
+		{ name: "whole arguments in an incomplete item", args: '{"text":"The sea."}', status: "incomplete" },
+		{ name: "cut arguments with no output item done", args: '{"text":"The sea begins where', status: undefined },
+	])("keeps max-output incomplete function calls at length: $name", async ({ args, status }) => {
+		const item = { type: "function_call", id: "fc_cut", call_id: "call_cut", name: "reply", arguments: "" };
+		const events: unknown[] = [
+			{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } },
+			{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_cut", delta: args },
+			{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_cut", arguments: args },
+		];
+		if (status !== undefined) {
+			events.push({
+				type: "response.output_item.done",
+				output_index: 0,
+				item: { ...item, arguments: args, status },
+			});
+		}
+		events.push({
+			type: "response.incomplete",
+			response: { id: "resp_cut", status: "incomplete", incomplete_details: { reason: "max_output_tokens" } },
+		});
+		const output = makeOutput();
+
+		await processResponsesStream(makeStream(events), output, { push: () => {}, end: () => {} } as never, makeModel());
+
+		expect(output.stopReason).toBe("length");
+	});
+
+	test("promotes max-output incomplete function calls closed by arguments.done in a completed item", async () => {
+		const args = '{"text":"The sea."}';
+		const item = { type: "function_call", id: "fc_whole", call_id: "call_whole", name: "reply", arguments: "" };
+		const output = makeOutput();
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } },
+				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_whole", delta: args },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_whole", arguments: args },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { ...item, arguments: args, status: "completed" },
+				},
+				{
+					type: "response.incomplete",
+					response: {
+						id: "resp_whole",
+						status: "incomplete",
+						incomplete_details: { reason: "max_output_tokens" },
+					},
+				},
+			]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+
+		expect(output.stopReason).toBe("toolUse");
+		expect(output.content).toEqual([expect.objectContaining({ type: "toolCall", arguments: { text: "The sea." } })]);
+	});
+
 	test("promotes max-output incomplete custom tool calls closed by input done", async () => {
 		const output = makeOutput();
 		const stream = { push: () => {}, end: () => {} } as never;
