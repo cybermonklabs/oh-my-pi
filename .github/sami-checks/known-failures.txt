@@ -27,6 +27,9 @@
 # line the test prints (each `{...}` any text). A test that skipped itself reads KNOWN when each of
 # its skip lines starts as an entry of its row, user and test says; one user's entry never covers
 # the other user, and a unit with any other self-skip (not passed as the other user) is UNKNOWN.
+# The platform rows read a skip line from each passing attempt's output in the platform checks'
+# passes.json; a platform row has one user, and no other row's pass covers its self-skip. Its entry
+# names the missing capability and the proof that the platform lacks it.
 # An entry whose test ran without skipping itself, or printed no line that starts so, is listed
 # for removal.
 # One per line, tab-separated: <row> <user> <unit> <test> <reason> [<skip line start>].

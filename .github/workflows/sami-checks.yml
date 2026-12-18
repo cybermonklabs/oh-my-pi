@@ -123,7 +123,9 @@
 # control caught and every unit of its crate linted), in which a passing test printed a skip
 # marker (unless the same test passed as
 # the other user, or each skip line is a sub-case .github/sami-checks/partial-skips.txt lets that
-# test skip and its witness line is in its output: a partial pass, listed), whose platform the
+# test skip and its witness line is in its output: a partial pass, listed; a platform row has one
+# user, and reads each passing attempt's output from the platform checks' passes.json, a test with
+# none kept UNKNOWN), whose platform the
 # platform checks gave no verdict, or that no job or two jobs reported, is UNKNOWN, and so is its
 # row unless another of its units failed (a fault outranks a unit that could not be read). A row
 # the run did not select reads NOT RUN, never PASS. The summary step exits 0 when every row that
@@ -313,6 +315,7 @@ jobs:
       seed_control: ${{ steps.plan.outputs.seed_control }}
     steps:
       # .github/workflows: the plan reads each job's needs: from sami-checks.yml.
+      # .github/platform-checks: the selftest builds a platform fixture with pc.py's own report.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -325,6 +328,7 @@ jobs:
             .github/sami-checks
             .github/sami
             .github/workflows
+            .github/platform-checks
       - name: Controls of the counters, the plan and the summary (hand-made inputs)
         run: python3 tool/.github/sami-checks/sc.py selftest
       # The release this candidate carries: the newest `sami release CutN` commit in its history
@@ -1103,6 +1107,11 @@ jobs:
       crates: ${{ needs.plan.outputs.platform_crates }}
       partitions: ${{ needs.plan.outputs.platform_partitions }}
       retries: ${{ needs.plan.outputs.platform_retries }}
+      # Every passing test's output in each leg's JUnit report, which the platform checks' report
+      # writes to passes.json: the summary reads a skip marker in it as on the Linux rows (a test
+      # that passed having checked nothing makes its unit UNKNOWN), and a pass with no output kept
+      # reads UNKNOWN, so this cannot be dropped quietly.
+      keep_success_output: true
       # The control `silent=macos-bash`: the macOS legs skip the Homebrew bash install, and their
       # check stops them, so the macOS row must read UNKNOWN.
       skip_bash_install: ${{ needs.plan.outputs.silent == 'macos-bash' }}
@@ -1199,7 +1208,8 @@ jobs:
         with:
           name: sc-build
           path: ${{ github.workspace }}/sc/build
-      # The platform checks' report, each leg's record and JUnit report (for its times), and each
+      # The platform checks' report (passes.json: every passing attempt's output, where a skip
+      # marker is read), each leg's record and JUnit report (its times and retries), and each
       # build's record and log (an UNKNOWN names a failed build's first compiler error).
       - name: Platform report
         if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
