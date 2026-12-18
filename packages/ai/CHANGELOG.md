@@ -52,6 +52,7 @@
 
 ### Fixed
 
+- OpenAI Responses turns that `max_output_tokens` cuts inside a function call now end with `length` instead of running the unfinished call.
 - An image request error now keeps the provider's error code in its message (`cyber_policy: …`, for example) when the provider's text does not already name it, so a `cyber_policy` image refusal is recognized as one
 - GitLab Duo setup POSTs (the workflow's `/api/graphql`, `/direct_access` and `/workflows`, and the Messages route's `/direct_access` token request) still wait on `StreamOptions.beforeDispatch`, but no longer fire `DispatchHold.onDispatch` (via the new `withoutDispatchReport` transport helper): model dispatch is recorded only when the WebSocket sends the model frame, so an abort after `/direct_access` and before the frame does not mark the request dispatched
 - An Anthropic request over a session's rebuilt conversation sends the effort and tool controls of an earlier request that failed where the live conversation sent them: a message can carry the failed turns, with their paired tool results, a rebuild left out right after it (`getLeftOutTurns`, `setLeftOutTurns` and `copyLeftOutTurns` in `utils/block-symbols`), which a conversion puts back where a later turn follows them (`messageAfterLeftOutTurns`), so the provider counts and places their controls as the live requests did
