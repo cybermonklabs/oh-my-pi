@@ -281,21 +281,41 @@ fn the_shell_reads_the_bytes_an_externals_feed_holds() {
 
 // Failure mode (macOS): many externals asleep in their reads of one shared
 // stdin, and the shell's close of the feed's write end gives the end of file
-// to only some of them; the rest sleep for ever and the `wait` never
+// to only some of them; the rest sleep for ever and their `wait` never
 // returns. On the FIFO feed, with its kicks, 16 readers left some asleep in
 // 13 of 15 rounds and 24 readers in 15 of 15 (platform checks run
 // 50241835866). Every `cat` here inherits the group's stdin, a process
-// substitution whose producer ends 2 s on, once the readers are asleep; the
-// group prints `all` once `wait` has seen every `cat` exit. Three rounds of
-// each count, each bounded by `first_line`.
+// substitution whose producer writes nothing and ends once it finds the
+// marker file. The group makes the marker only once every reader is asleep
+// in its read: `ps` reads each one as `cat` (it has exec'd) in state `S` in
+// two looks 50 ms apart, and a `cat` given no input waits nowhere but in its
+// read. Then it waits for each `cat` by its pid and prints `all` followed by
+// any that exited with a status other than 0. Three rounds of each count,
+// each bounded by `first_line`.
 #[test]
 fn every_reader_of_a_shared_stdin_gets_its_end_of_file() {
 	let mut wrong = Vec::new();
 	for (name, shell) in shells() {
 		for readers in [16, 24] {
 			let script = format!(
-				"{{ i=0; while [ $i -lt {readers} ]; do cat >/dev/null & i=$((i + 1)); done; wait; \
-				 echo all; }} < <(sleep 2)"
+				r#"F="$D/go"
+{{ pids=""; i=0
+  while [ $i -lt {readers} ]; do cat >/dev/null & pids="$pids $!"; i=$((i + 1)); done
+  list=$(echo $pids | tr ' ' ',')
+  looks=0; tries=0
+  while [ $looks -lt 2 ]; do
+    states=$(ps -o comm=,stat= -p "$list")
+    asleep=$(printf '%s\n' "$states" | awk '$1 ~ /cat$/ && $2 ~ /^S/' | wc -l)
+    if [ $asleep -eq {readers} ]; then looks=$((looks + 1)); else looks=0; fi
+    tries=$((tries + 1))
+    if [ $tries -gt 200 ]; then echo "never all asleep: $states"; exit 1; fi
+    sleep 0.05
+  done
+  : >"$F"
+  bad=""
+  for p in $pids; do wait "$p" || bad="$bad $p:$?"; done
+  echo "all$bad"
+}} < <(while [ ! -e "$F" ]; do sleep 0.05; done)"#
 			);
 			for round in 1..=3 {
 				match first_line(&shell, &script) {
