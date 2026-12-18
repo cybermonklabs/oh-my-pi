@@ -536,8 +536,14 @@ fn settle_walk<T>(
 ///
 /// Never dropped: dropping a runtime from inside another one panics, and this
 /// lives as long as the addon.
+///
+/// At most [`FS_RUNTIME_WORKER_THREADS_CAP`] workers, not Tokio's one per CPU:
+/// that default alone would grow every process's thread count with the host's
+/// CPUs. An explicit `TOKIO_WORKER_THREADS` still sets the count
+/// ([`crate::pool_threads`]).
 static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 	tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(crate::pool_threads("TOKIO_WORKER_THREADS", FS_RUNTIME_WORKER_THREADS_CAP))
 		// A distinct name so these threads are tellable apart from the
 		// scheduler's in `/proc/<pid>/task/*/comm` when a stall is diagnosed.
 		.thread_name("pi-fs-worker")
@@ -554,6 +560,14 @@ pub(crate) fn filesystem_runtime() -> tokio::runtime::Handle {
 	FS_RUNTIME.handle().clone()
 }
 
+/// A walk runs `PI_WALK_WORKERS` directory tasks (8 by default; the variable
+/// can raise it), and native grep searches files on those same tasks; the
+/// shell's in-process utilities walk here too ([`filesystem_runtime`]). Each
+/// task in a synchronous filesystem call holds a worker, so about 8 walks
+/// parked on slow storage at once take all 64 and later walks queue until
+/// their I/O returns. An idle worker costs a parked thread.
+const FS_RUNTIME_WORKER_THREADS_CAP: usize = 64;
+
 /// Drive the work future until it settles or its caller cancels.
 ///
 /// The work and everything it spawns run on [`FS_RUNTIME`], not on the
@@ -561,9 +575,9 @@ pub(crate) fn filesystem_runtime() -> tokio::runtime::Handle {
 /// `grep`, `fuzzy_find`, `ast_grep`, `ast_edit`) end in synchronous syscalls —
 /// `getdents64` for a directory listing, `statx` for an entry — and an
 /// uncached inode parks the calling thread in uninterruptible IO for as long
-/// as the device takes. The scheduler pool has one worker per CPU and is
-/// shared with `shell.run`, so enough simultaneous walks there leave no worker
-/// to poll anything else and every native call in the process stops.
+/// as the device takes. The scheduler pool (64 workers at most outside Windows)
+/// is shared with `shell.run`, so enough simultaneous walks there leave no
+/// worker to poll anything else and every native call in the process stops.
 async fn run_filesystem_future<T, F, Fut>(
 	tag: &'static str,
 	cancel_token: CancelToken,
