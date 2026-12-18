@@ -1068,6 +1068,149 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(outcome).toEqual({ started: entrySelector, message: undefined, isFallback: false });
 			});
 
+			// A selector whose model has no credentials, and is no other provider's copy: `anthropic/<id>` with
+			// `anthropic` unkeyed. Its own chain names a keyed `openai` model, and the session runs on another keyed one.
+			describe("a model without credentials", () => {
+				const [startModel, chainModel] = getBundledModels("openai").filter(
+					model => model.id.startsWith("gpt-") && !/[:@]/.test(model.id) && model.id !== bare,
+				);
+				const claude = getBundledModels("anthropic").find(model => model.id.startsWith("claude-"));
+				if (!startModel || !chainModel || !claude) throw new Error("Expected bundled openai and anthropic models");
+				const keyless = `anthropic/${claude.id}`;
+				const chainEntry = `openai/${chainModel.id}`;
+				const startSelector = `openai/${startModel.id}`;
+				/** A session started for `modelPattern`, `chain` configured for the keyless selector, given to `body`. */
+				const onKeyless = <T>(
+					chain: string[],
+					body: (session: AgentSession, settings: Settings) => Promise<T> | T,
+					options: { modelPattern?: string; settings?: Record<string, unknown> } = {},
+				) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						const settings = Settings.isolated({
+							"retry.fallbackChains": { [keyless]: chain },
+							...options.settings,
+						});
+						const { session } = await createAgentSession({
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(),
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+							modelPattern: options.modelPattern ?? startSelector,
+						});
+						try {
+							return await body(session, settings);
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+				/** Runs `command` at a session started on `startSelector`; reports the model, the armed target and the output. */
+				const typed = (command: string, chain: string[]) =>
+					onKeyless(chain, async (session, settings) => {
+						const output: string[] = [];
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: (text: string) => {
+								output.push(text);
+							},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						const prewalk = session.getPrewalkState()?.target;
+						return {
+							model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+							prewalk: prewalk ? `${prewalk.provider}/${prewalk.id}` : undefined,
+							isFallback: session.servingModel?.isFallback,
+							output,
+						};
+					});
+				const notice = `Model "${keyless}" not started (${keyless} has no credentials); served by its retry.fallbackChains entry`;
+
+				test("`/model` serves the selector's chain entry, marked", async () => {
+					const { model, isFallback, output } = await typed(`/model ${keyless}`, [chainEntry]);
+					expect({ model, isFallback, output }).toEqual({
+						model: chainEntry,
+						isFallback: true,
+						output: [notice, `Model set to ${chainEntry}.`],
+					});
+				});
+
+				test("`/switch` serves the selector's chain entry, marked", async () => {
+					const { model, isFallback, output } = await typed(`/switch ${keyless}`, [chainEntry]);
+					expect({ model, isFallback, output }).toEqual({
+						model: chainEntry,
+						isFallback: true,
+						output: [notice, `Session-only model: ${chainEntry}.`],
+					});
+				});
+
+				test("`/prewalk` arms the selector's chain entry", async () => {
+					const { prewalk, output } = await typed(`/prewalk ${keyless}`, [chainEntry]);
+					expect(prewalk).toBe(chainEntry);
+					expect(output[0]).toBe(notice);
+				});
+
+				test("a configured prewalk target arms the selector's chain entry", async () => {
+					const armed = await onKeyless(
+						[chainEntry],
+						async session => {
+							await session.newSession();
+							const target = session.getPrewalkState()?.target;
+							return target ? `${target.provider}/${target.id}` : undefined;
+						},
+						{ settings: { "prewalk.into": keyless, "prewalk.enabled": true } },
+					);
+					expect(armed).toBe(chainEntry);
+				});
+
+				test("`/model` keeps No API key where the chain is empty", async () => {
+					// The control: nothing to serve, so the refusal stands and the session keeps its model.
+					const { model, output } = await typed(`/model ${keyless}`, []);
+					expect(model).toBe(startSelector);
+					expect(output.join("\n")).toContain(`No API key for ${keyless}`);
+				});
+
+				test("startup passes over the model to its chain entry and marks it a fallback", async () => {
+					const outcome = await onKeyless(
+						[chainEntry],
+						async session => {
+							const applied: Array<{ from: string; to: string }> = [];
+							session.subscribe(event => {
+								if (event.type === "retry_fallback_applied") applied.push({ from: event.from, to: event.to });
+							});
+							const requests = await promptModels(session, "first");
+							return { requests, isFallback: session.servingModel?.isFallback, applied };
+						},
+						{ modelPattern: keyless },
+					);
+					expect(outcome).toEqual({
+						requests: [chainEntry],
+						isFallback: true,
+						applied: [{ from: expect.stringContaining(keyless), to: chainEntry }],
+					});
+				});
+			});
+
 			// `--prewalk-into` and `prewalk.into` at launch reach `resolvePrewalkTarget` (main.ts, and sdk.ts for a
 			// target deferred until extensions load), not the session's own resolution, so they read the target's
 			// chain there too. `openai` is keyed and lists its other models; the chain's entry is a keyed `anthropic`

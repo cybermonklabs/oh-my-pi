@@ -234,13 +234,21 @@ export function configuredRetryFallbackChainKey(configuredChains: RetryFallbackC
 
 /**
  * The warning a session shows where it serves the chain of a selector that names no model it may start on: the same
- * text at startup (`sdk.ts`), on `/model` and `/switch`, and for a prewalk target. `refused` is the other provider's
- * copy the selector matched, when that is why; else the selector matched nothing (a role whose models the catalog
- * lacks).
+ * text at startup (`sdk.ts`), on `/model` and `/switch`, and for a prewalk target. Why it did not start the selector:
+ * `refused`, the other provider's copy it matched; `keyless`, the model it names, which has no credentials; else it
+ * matched nothing (a role whose models the catalog lacks).
  */
-export function chainServedNotice(selector: string, refused: RefusedMatch | undefined): string {
-	const why = refused ? `not started${refusedSwapNote(refused.model, refused.via)}` : "not found";
-	return `Model "${selector}" ${why}; served by its retry.fallbackChains entry`;
+export function chainServedNotice(
+	selector: string,
+	why: { refused: RefusedMatch } | { keyless: Model } | undefined,
+): string {
+	const reason =
+		why === undefined
+			? "not found"
+			: "refused" in why
+				? `not started${refusedSwapNote(why.refused.model, why.refused.via)}`
+				: `not started (${formatModelString(why.keyless)} has no credentials)`;
+	return `Model "${selector}" ${reason}; served by its retry.fallbackChains entry`;
 }
 
 /**
@@ -303,7 +311,11 @@ export function resolveTypedModelSelector(args: {
 	const { selector, settings, modelRegistry, availableModels } = args;
 	const preferences = args.preferences ?? getModelMatchPreferences(settings);
 	const resolved = resolveCliModel({ cliModel: selector, modelRegistry, availableModels, settings, preferences });
-	if (resolved.model || resolved.disabledProvider !== undefined) return resolved;
+	if (resolved.disabledProvider !== undefined) return resolved;
+	// A model with credentials serves; one without them is no model the session may start on, so its chain serves,
+	// and with no usable entry the caller's "No API key" stands.
+	const keyless = resolved.model && !modelRegistry.hasConfiguredAuth(resolved.model) ? resolved.model : undefined;
+	if (resolved.model && !keyless) return resolved;
 	const trimmed = selector.trim();
 	const chain = resolveUnservedSelectorChain({
 		selector: trimmed,
@@ -311,6 +323,7 @@ export function resolveTypedModelSelector(args: {
 			resolved.configuredRole !== undefined
 				? { name: resolved.configuredRole, patterns: resolved.configuredPatterns ?? [] }
 				: undefined,
+		keyless,
 		settings,
 		modelRegistry,
 		preferences,
@@ -325,7 +338,10 @@ export function resolveTypedModelSelector(args: {
 		fallbackOf: {
 			selector: trimmed,
 			chainKey: chain.chainKey,
-			notice: chainServedNotice(trimmed, chain.refused && { model: chain.refused }),
+			notice: chainServedNotice(
+				trimmed,
+				chain.refused ? { refused: { model: chain.refused } } : keyless ? { keyless } : undefined,
+			),
 		},
 	};
 }
@@ -385,19 +401,22 @@ export interface UnservedSelectorChain {
  * The chain a session serves in place of a selector that names no model it may start on, as startup reads it
  * (`sdk.ts`): for a role alias (`role`, the role and its models), the role's chain, whose primary is the role's first
  * model; for any other selector, where its match among the enabled models is another provider's copy without
- * credentials ({@link refusedSwapMatch}), the selector's own chain, by the key runtime fallback resolves from the
- * selector, never from the refused copy, whose provider is another. Undefined where `retry.modelFallback` is off,
- * where a direct selector is not refused (a model the catalog lacks has no chain here), or where there is no chain.
- * A chain with no entry that serves has empty `entries`: the caller then refuses as before.
+ * credentials ({@link refusedSwapMatch}), or where it names a model without credentials (`keyless`), the selector's
+ * own chain, by the key runtime fallback resolves from the selector, never from a refused copy, whose provider is
+ * another. Undefined where `retry.modelFallback` is off, where a direct selector is neither refused nor keyless (a
+ * model the catalog lacks has no chain here), or where there is no chain. A chain with no entry that serves has empty
+ * `entries`: the caller then refuses as before.
  */
 export function resolveUnservedSelectorChain(args: {
 	selector: string;
 	role: { name: string; patterns: readonly string[] } | undefined;
+	/** The model the selector names, where it has no credentials. */
+	keyless?: Model;
 	settings: Settings;
 	modelRegistry: UnservedChainRegistry;
 	preferences?: ModelMatchPreferences;
 }): UnservedSelectorChain | undefined {
-	const { selector, role, settings, modelRegistry, preferences } = args;
+	const { selector, role, keyless, settings, modelRegistry, preferences } = args;
 	if (!cfgRetryModelFallback.get(settings)) return undefined;
 	// Startup matches among the enabled providers' models (`sdk.ts`, `enabledProviderModels`): those with credentials
 	// first, then every one.
@@ -426,11 +445,12 @@ export function resolveUnservedSelectorChain(args: {
 			if (refused) break;
 		}
 	} else {
-		refused = refusedSwapMatch(selector, catalog, preferences, credentials);
-		if (!refused) return undefined;
+		refused = keyless ? undefined : refusedSwapMatch(selector, catalog, preferences, credentials);
+		if (!refused && !keyless) return undefined;
 		context = absentModelChainContext(settings, modelRegistry);
 		primary = selector;
-		chainKey = resolveRetryFallbackChainKey(context, selector, undefined, "default");
+		primaryModel = keyless;
+		chainKey = resolveRetryFallbackChainKey(context, selector, keyless, "default");
 	}
 	if (!chainKey) return undefined;
 	const level = parseModelString(primary, {

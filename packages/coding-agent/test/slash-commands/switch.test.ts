@@ -28,7 +28,8 @@ function createRuntime() {
 				settings,
 				session: {
 					scopedModels: [],
-					modelRegistry: { getAll: () => MODELS, getAvailable: () => MODELS },
+					// The typed resolution asks whether a matched model has credentials; these models all do.
+					modelRegistry: { getAll: () => MODELS, getAvailable: () => MODELS, hasConfiguredAuth: () => true },
 				},
 				showModelSelector,
 				switchSessionModel,

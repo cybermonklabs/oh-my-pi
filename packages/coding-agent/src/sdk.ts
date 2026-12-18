@@ -1493,7 +1493,9 @@ export async function resolvePrewalkTarget(
 	}
 
 	if (deferred) return { warnings: [], deferred: true };
-	if (!authenticated && !firstUnauthenticated) {
+	// No pattern names a model with credentials: a refused copy, a role whose models cannot serve, or a model without
+	// credentials arms its chain's first usable entry, as a typed target does; with none, the warnings below stand.
+	if (!authenticated) {
 		const served = resolveTypedModelSelector({ selector: target, settings, modelRegistry, preferences });
 		if (served.model && served.fallbackOf) {
 			return {
@@ -3908,7 +3910,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// so the session says which one it served instead rather than switching in silence, and records the
 				// model as that selector's fallback, which its recovery reads (`TurnRecovery.requestedSelectorFallback`).
 				if (refusedOrigin) {
-					modelFallbackMessage = chainServedNotice(refusedOrigin.selector, { model: refusedOrigin.model });
+					modelFallbackMessage = chainServedNotice(refusedOrigin.selector, {
+						refused: { model: refusedOrigin.model },
+					});
 					startupFallbackOf = {
 						selector: refusedOrigin.selector,
 						chainKey: refusedOrigin.chainKey,

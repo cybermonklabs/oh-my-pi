@@ -79,6 +79,8 @@ interface FakeAcpBuiltinSession {
 	modelRegistry: {
 		getAll(): Array<{ provider: string; id: string; contextWindow?: number }>;
 		getAvailable(): Array<{ provider: string; id: string; contextWindow?: number }>;
+		/** The typed resolution asks whether a matched model has credentials; this fake's models all do. */
+		hasConfiguredAuth(model: unknown): boolean;
 	};
 	setModel(model: unknown): Promise<void>;
 	setModelTemporary(model: unknown, thinkingLevel?: string): Promise<void>;
@@ -189,6 +191,7 @@ function createRuntime() {
 		modelRegistry: {
 			getAll: () => session.getAvailableModels(),
 			getAvailable: () => session.getAvailableModels(),
+			hasConfiguredAuth: () => true,
 		},
 		async setModel(_model: unknown) {},
 		async setModelTemporary(_model: unknown, _thinkingLevel?: string) {},

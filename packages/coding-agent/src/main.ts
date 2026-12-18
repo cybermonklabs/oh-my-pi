@@ -1996,9 +1996,10 @@ export async function buildSessionOptions(
 			modelRegistry,
 			preferences: modelMatchPreferences,
 		});
-		// A target that names no model the session may start on hands off to its chain's first entry with
-		// credentials, as a typed or prewalk target does; an empty or exhausted chain keeps the refusal below.
-		if (!resolved.model) {
+		// A target that names no model the session may start on (none, a refused copy, or one without credentials)
+		// hands off to its chain's first entry with credentials, as a typed or prewalk target does; an empty or
+		// exhausted chain keeps the refusal or the "No API key" below.
+		if (!resolved.model || !modelRegistry.hasConfiguredAuth(resolved.model)) {
 			const served = resolveTypedModelSelector({
 				selector: requested,
 				settings: activeSettings,
