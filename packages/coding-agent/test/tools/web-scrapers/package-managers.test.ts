@@ -83,6 +83,9 @@ describe.skipIf(SKIP)("handleMaven", () => {
 		expect(result?.content).toContain("<groupId>");
 		expect(result?.content).toContain("implementation");
 		expect(result?.contentType).toBe("text/markdown");
+		// Read from repo1.maven.org's metadata, not search.maven.org's Solr API.
+		expect(result?.notes).toContain("Fetched via Maven Central repository (repo1.maven.org)");
+		expect(result?.content).toContain("**Packaging:** jar");
 	});
 
 	it("fetches commons-lang3 artifact from mvnrepository.com", async () => {
@@ -92,5 +95,6 @@ describe.skipIf(SKIP)("handleMaven", () => {
 		expect(result?.content).toContain("org.apache.commons");
 		expect(result?.content).toContain("commons-lang3");
 		expect(result?.contentType).toBe("text/markdown");
-	}, 60000);
+		expect(result?.notes).toContain("Fetched via Maven Central repository (repo1.maven.org)");
+	});
 });
