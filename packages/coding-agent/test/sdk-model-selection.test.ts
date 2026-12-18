@@ -860,7 +860,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 
 			test("starts on the first usable entry and says the refused model was not started", async () => {
-				// `openai` is keyed but lists nothing, so only the unkeyed kilo copy matches the selector.
+				// `openai` is keyed and lists its other models but not this id, so only the unkeyed kilo copy matches.
 				const { started, message } = await startWithChain([entrySelector]);
 				expect(started).toBe(entrySelector);
 				expect(message).toContain(`Model "${flat.id}" not started`);
@@ -874,6 +874,20 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 			test("still refuses where every entry is unusable", async () => {
 				const { started, message } = await startWithChain(["openai/gpt-planted-unserved-9", flat.id]);
+				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
+			});
+
+			/** A chat model of `anthropic`, which has no credentials here. */
+			const unkeyedEntry = `anthropic/${getBundledModels("anthropic").find(model => model.id.startsWith("claude-"))?.id}`;
+
+			test("passes over an entry without credentials to the first that has them", async () => {
+				const { started, message } = await startWithChain([unkeyedEntry, entrySelector]);
+				expect(started).toBe(entrySelector);
+				expect(message).toContain(`Model "${flat.id}" not started`);
+			});
+
+			test("still refuses where no entry has credentials", async () => {
+				const { started, message } = await startWithChain([unkeyedEntry]);
 				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
 			});
 

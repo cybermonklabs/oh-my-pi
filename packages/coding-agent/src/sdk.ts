@@ -3806,6 +3806,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					refusedSwap ??= { model: primary.model, via };
 					continue;
 				}
+				// A candidate of the chain of a refused selector stands in for a model the session will not start, as a
+				// fallback; one without credentials cannot serve in its place. The first entry with credentials is the
+				// requested model, and with none the refusal stands (`modelNotFoundMessage` below), as a typed
+				// selector's walk keeps it (`resolveUnservedSelectorChain`).
+				if (refusedOrigin && !hasModelAuth(primary.model)) continue;
 				let selectedThinkingLevel = primary.thinkingLevel;
 				let selectedExplicitThinkingLevel = primary.explicitThinkingLevel;
 				// A chain entry without its own `:level` suffix inherits the
