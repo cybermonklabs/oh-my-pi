@@ -1471,7 +1471,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							const options = await buildCliSessionOptions(
 								parseArgs(["--model", startOpenai, "--prewalk-into", target]),
 								[],
-								SessionManager.inMemory(),
+								SessionManager.inMemory(tempDir),
 								modelRegistry,
 								settings,
 								() => {},
@@ -1483,7 +1483,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								authStorage,
 								modelRegistry,
 								settings,
-								sessionManager: SessionManager.inMemory(),
+								// The session's working directory is `tempDir`, so the write below lands there, not in the package.
+								sessionManager: SessionManager.inMemory(tempDir),
 								disableExtensionDiscovery: true,
 								extensions: [],
 								skills: [],
@@ -1516,7 +1517,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 															type: "toolCall",
 															id: "write-1",
 															name: "write",
-															arguments: { path: "notes.txt", content: "notes\n" },
+															arguments: { path: path.join(tempDir, "notes.txt"), content: "notes\n" },
 														},
 													],
 													stopReason: "toolUse",
