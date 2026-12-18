@@ -2,12 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { toFireworksPublicModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { ollamaCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/ollama";
+import { googleModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/google";
 import {
 	anthropicModelManagerOptions,
 	deepinfraModelManagerOptions,
+	deepseekModelManagerOptions,
 	fireworksModelManagerOptions,
+	mistralModelManagerOptions,
 	sambanovaModelManagerOptions,
 	umansModelManagerOptions,
+	xaiModelManagerOptions,
 	xaiOAuthModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
@@ -118,7 +122,13 @@ describe("a listing under the provider's own prefix", () => {
 		// prefix. As in 9ae88b95, such a row is named from models.dev, and a bare one keeps its id.
 		const fetch: FetchImpl = async input => {
 			if (new URL(String(input)).host === "gateway.example") {
-				return Response.json({ data: [{ id: "anthropic/claude-prefixname-9" }, { id: "claude-barename-9" }] });
+				return Response.json({
+					data: [
+						{ id: "anthropic/claude-prefixname-9" },
+						{ id: "claude-barename-9" },
+						{ id: "anthropic/claude-nodev-9" },
+					],
+				});
 			}
 			const model = (name: string) => ({ name, tool_call: true, limit: { context: 100_000, output: 8_000 } });
 			return Response.json({
@@ -142,6 +152,38 @@ describe("a listing under the provider's own prefix", () => {
 		).toEqual({
 			"claude-prefixname-9": { name: "Claude Prefix Name 9", wire: "anthropic/claude-prefixname-9" },
 			"claude-barename-9": { name: "claude-barename-9", wire: "claude-barename-9" },
+			// No models.dev entry and no display name: named as listed, as in 9ae88b95.
+			"claude-nodev-9": { name: "anthropic/claude-nodev-9", wire: "anthropic/claude-nodev-9" },
 		});
 	});
+
+	test.each([
+		{ provider: "xai", id: "grok-nodev-9", create: xaiModelManagerOptions },
+		{ provider: "mistral", id: "mistral-nodev-9", create: mistralModelManagerOptions },
+		{ provider: "deepseek", id: "deepseek-nodev-9", create: deepseekModelManagerOptions },
+		{ provider: "google", id: "gemini-nodev-9", create: googleModelManagerOptions },
+	] as const)(
+		"a $provider listing under the prefix with no name of its own is named as listed",
+		async ({ provider, id, create }) => {
+			// 9ae88b95 kept such a row's listed id as its name; the bare id the mapper now sees is no
+			// better name. A row the catalog or the endpoint names keeps that name.
+			const listed = `${provider}/${id}`;
+			const fetch: FetchImpl = async input => {
+				if (new URL(String(input)).host !== "gateway.example") return Response.json({});
+				return provider === "google"
+					? Response.json({
+							models: [{ name: `models/${listed}`, supportedGenerationMethods: ["generateContent"] }],
+						})
+					: Response.json({ data: [{ id: listed }] });
+			};
+			const options = (create as (config: object) => { fetchDynamicModels?: () => Promise<unknown> })({
+				apiKey: "k",
+				baseUrl: GATEWAY,
+				fetch,
+				redirected: true,
+			});
+			const rows = ((await options.fetchDynamicModels?.()) ?? []) as { id: string; name: string }[];
+			expect(rows.find(row => row.id === id)?.name).toBe(listed);
+		},
+	);
 });

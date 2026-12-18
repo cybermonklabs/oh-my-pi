@@ -60,6 +60,28 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		});
 	});
 
+	it("an openai-responses request of an openai model with an empty or whitespace root goes to OpenAI", async () => {
+		// A blank root is no root on every OpenAI vendor path (`resolveOpenAIVendorBaseUrl`), chat included.
+		await withEnv({ OPENAI_BASE_URL: undefined }, async () => {
+			for (const baseUrl of ["", "   "]) {
+				const urls: string[] = [];
+				const fetch = async (input: string | URL | Request) => {
+					urls.push(input instanceof Request ? input.url : String(input));
+					return new Response("{}", { status: 599 });
+				};
+				await stream(
+					{ ...rootlessModel("openai-responses", "openai"), baseUrl },
+					{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+					{ apiKey: "probe-key", fetch },
+				).result();
+				expect({ baseUrl, urls: [...new Set(urls)] }).toEqual({
+					baseUrl,
+					urls: ["https://api.openai.com/v1/responses"],
+				});
+			}
+		});
+	});
+
 	it.each([
 		{ api: "typesafe", provider: "self-hosted", model: "jev-latest" },
 		{ api: "openrouter-decisions", provider: "openrouter", model: "clef" },

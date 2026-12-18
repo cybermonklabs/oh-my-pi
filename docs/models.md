@@ -551,7 +551,9 @@ model, a new id) is kept as well. Configure a custom provider with `discovery.ty
 `openai-models-list` when an aggregate proxy roster is intentional.
 
 Each discovered model is sent only under ids its endpoint lists. A model listed under the provider's
-own prefix (`openai/gpt-6.3-astra`) appears under its bare id and is sent under the listed id. An
+own prefix (`openai/gpt-6.3-astra`) appears under its bare id and is sent under the listed id. When
+the provider's catalog does not have it and the listing gives it no name, it is named by the listed
+id (Anthropic first takes models.dev's name). An
 effort variant or an alias's target goes out as the endpoint lists it; an effort whose variant the
 endpoint does not list is not offered, and an alias whose target it does not list is not offered.
 When that list is the provider's roster ([A built-in provider at another
