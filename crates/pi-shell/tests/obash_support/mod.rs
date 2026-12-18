@@ -113,14 +113,31 @@ pub fn output(cmd: &mut Command) -> Output {
 	run(cmd).0
 }
 
+/// [`output`] of `cmd`, killed at `deadline` (the test fails): a deadline
+/// the caller set before it started, so the process and whatever else the
+/// test waits for share it.
+pub fn output_by(cmd: &mut Command, deadline: Instant) -> Output {
+	finish_by(cmd.spawn().unwrap(), deadline)
+}
+
 /// The output of `child` (spawned from [`command`]) once it exits; it is
 /// killed after `limit` (the test fails). Its pipes are drained meanwhile,
 /// so a chatty process cannot block on them, and what it left in its
 /// process group is killed after it exits.
-pub fn finish(mut child: Child, limit: Duration) -> Output {
+pub fn finish(child: Child, limit: Duration) -> Output {
+	finish_until(child, Instant::now() + limit, &format!("within {limit:?}"))
+}
+
+/// [`finish`], with the child killed at `deadline` rather than a limit from
+/// now.
+pub fn finish_by(child: Child, deadline: Instant) -> Output {
+	finish_until(child, deadline, "by its deadline")
+}
+
+/// [`finish_by`], naming the bound as `bound` when it kills the child.
+fn finish_until(mut child: Child, deadline: Instant, bound: &str) -> Output {
 	let stdout = drain(child.stdout.take());
 	let stderr = drain(child.stderr.take());
-	let deadline = Instant::now() + limit;
 	let status: ExitStatus = loop {
 		if let Some(status) = child.try_wait().unwrap() {
 			break status;
@@ -128,7 +145,7 @@ pub fn finish(mut child: Child, limit: Duration) -> Output {
 		if Instant::now() >= deadline {
 			kill_all(&mut child);
 			let _ = child.wait();
-			panic!("pid {} did not finish within {limit:?}", child.id());
+			panic!("pid {} did not finish {bound}", child.id());
 		}
 		thread::sleep(Duration::from_millis(5));
 	};
