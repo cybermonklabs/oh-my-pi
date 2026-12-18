@@ -587,11 +587,12 @@ models.dev's name. So a catalog model keeps its catalog name when its listing gi
 its bare id. A few providers keep the catalog's name whatever the listing says: OpenAI Codex
 (`keep-bundled-names`), CoralBricks and DeepInfra, which name a catalog model from the catalog,
 Alibaba Token Plan, which offers its catalog row as it is, xAI OAuth for its curated models, and
-Cline Pass for its catalog ids. CoreWeave and GitHub Copilot follow the rule for catalog models
-too: CoreWeave offers the catalog models its endpoint lists from that listing, and GitHub Copilot
-merges a model's prefixed listing into its catalog row. A model outside the catalog listed only under
-the provider's prefix, with no name, takes its listed id at a built-in provider at another endpoint
-([A built-in provider at another endpoint](#a-built-in-provider-at-another-endpoint)), where
+Cline Pass for its subscription models. CoreWeave and GitHub Copilot follow the rule for catalog
+models too: CoreWeave offers the catalog models its endpoint lists from that listing, and GitHub
+Copilot merges a model's prefixed listing into its catalog row. A model outside the catalog listed
+only under the provider's prefix, with no name, takes its listed id at a built-in provider at
+another endpoint ([A built-in provider at another
+endpoint](#a-built-in-provider-at-another-endpoint)), where
 Anthropic first takes models.dev's name; another provider, such as GitHub Copilot, takes
 models.dev's name, and with no models.dev entry it is the listed id. A bare listing that nothing
 names, or a model listed both ways, takes models.dev's name where the provider's discovery reads
