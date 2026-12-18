@@ -64,6 +64,18 @@ export function expiryMs(value: string | Date): number {
 }
 
 /**
+ * When an expiry retires its memory, in ms since the epoch, by {@link normalizeExpiry}'s policy:
+ * null for no expiry (never); `-Infinity` for a non-null value that does not parse, so it
+ * counts as already passed and sorts before every instant. The comparison key for an expiry
+ * read into JavaScript; SQL compares through `mnemopi_expiry_ms`, built on the same parser.
+ */
+export function expiryRetiresAt(value: unknown): number | null {
+	if (value === null || value === undefined) return null;
+	const ms = expiryMs(value instanceof Date ? value : String(value));
+	return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
+}
+
+/**
  * A memory expiry (`valid_until`) as stored. One policy for every path that writes or reads
  * an expiry (remember, import, consolidation, the migration at open, recall, polyphonic
  * recall, context, fact visibility):

@@ -3,14 +3,14 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { consolidateToEpisodic } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
+import { consolidateToEpisodic, sleep } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
 import { factRecall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
-import { normalizeExpiry, UNPARSEABLE_EXPIRY } from "@oh-my-pi/pi-mnemopi/util/datetime";
+import { expiryRetiresAt, normalizeExpiry, UNPARSEABLE_EXPIRY } from "@oh-my-pi/pi-mnemopi/util/datetime";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -46,6 +46,23 @@ describe("memory expiry policy: null never expires, a parsed value expires at it
 		expect(normalizeExpiry("someday")).toBe(UNPARSEABLE_EXPIRY);
 		expect(normalizeExpiry(null)).toBeNull();
 		expect(normalizeExpiry(undefined)).toBeNull();
+	});
+
+	it("orders expiries by the instant they retire their memory, an unparseable one first", () => {
+		const keys = [
+			"+010000-01-01T00:00:00.000Z",
+			"2026-12-18T07:30:00+0200",
+			"",
+			"2026-12-18T05:00:00.000Z",
+			null,
+		].map(expiryRetiresAt);
+		expect(keys).toEqual([
+			Date.parse("+010000-01-01T00:00:00.000Z"),
+			Date.parse("2026-12-18T05:30:00.000Z"),
+			Number.NEGATIVE_INFINITY,
+			Date.parse("2026-12-18T05:00:00.000Z"),
+			null,
+		]);
 	});
 
 	it("recalls a memory by its expiry instant, however the expiry is spelled", async () => {
@@ -332,6 +349,46 @@ describe("memory expiry policy: null never expires, a parsed value expires at it
 			db.close();
 		}
 	}, 120_000);
+
+	it("sleep gives a summary the expiry of its first item to expire, by instant, so recall still hides an expired note", async () => {
+		const memory = openMemory();
+		try {
+			const ago = new Date(Date.now() - 30 * 60_000);
+			const old = new Date(Date.now() - 20 * 3_600_000).toISOString();
+			const insert = memory.db.prepare(
+				`INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, scope, created_at, valid_until)
+				 VALUES (?, ?, ?, ?, ?, 0.7, 'session', ?, ?)`,
+			);
+			// Each source becomes one summary: an expired note beside one that lives to year 10000,
+			// which sorts first as text; and an unparseable expiry beside the same far-future one.
+			const rows: [string, string, string, string][] = [
+				["saffron", "Saffron note: the canary host was retired.", "notes", ago.toISOString()],
+				["cobalt", "Cobalt note: the deploy host stays up.", "notes", "+010000-01-01T00:00:00.000Z"],
+				["garnet", "Garnet note: the mirror host was retired.", "logs", ""],
+				["topaz", "Topaz note: the build host stays up.", "logs", "+010000-01-01T00:00:00.000Z"],
+			];
+			for (const [id, content, source, validUntil] of rows)
+				insert.run(id, content, source, old, memory.beam.sessionId, old, validUntil);
+			const shows = async (word: string) =>
+				(await memory.recall(word, 20)).some(row => String(row.content).toLowerCase().includes(word));
+			expect({ saffron: await shows("saffron"), garnet: await shows("garnet") }).toEqual({
+				saffron: false,
+				garnet: false,
+			});
+
+			expect(sleep(memory.beam, false).status).toBe("consolidated");
+			const summaries = memory.db
+				.query("SELECT valid_until FROM episodic_memory WHERE source = 'sleep_consolidation' ORDER BY valid_until")
+				.all() as { valid_until: string }[];
+			expect({
+				saffron: await shows("saffron"),
+				garnet: await shows("garnet"),
+				summaryExpiries: summaries.map(row => row.valid_until),
+			}).toEqual({ saffron: false, garnet: false, summaryExpiries: [UNPARSEABLE_EXPIRY, ago.toISOString()] });
+		} finally {
+			memory.close();
+		}
+	});
 
 	it("a graph and a polyphonic engine on a caller's own connection apply the expiry rule", () => {
 		const dir = mkdtempSync(join(tmpdir(), "mnemopi-expiry-"));

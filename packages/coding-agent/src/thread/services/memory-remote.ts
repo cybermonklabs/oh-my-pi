@@ -253,6 +253,10 @@ export class RemoteMnemopiSessionState implements MnemopiSessionStateApi {
 		return this.#remote.callSync("getScopedMemory", id);
 	}
 
+	hasScopedMemory(id: string): boolean {
+		return this.#remote.callSync("hasScopedMemory", id);
+	}
+
 	editScopedMemory(
 		op: MnemopiMemoryEditOperation,
 		id: string,

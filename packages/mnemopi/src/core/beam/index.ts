@@ -300,9 +300,12 @@ export class BeamMemory implements BeamMemoryState {
 		return factSourceRetired(this, factId);
 	}
 
-	/** Whether recall hides the `tier` memory `id`: superseded, or expired by the expiry policy. */
-	memoryRowRetired(tier: "working" | "episodic", id: string): boolean {
-		return memoryRowRetired(this, tier, id);
+	/**
+	 * Whether recall hides a working or episodic memory row already read (`get`): superseded, or
+	 * expired by the expiry policy. Runs no query.
+	 */
+	memoryRowRetired(row: { readonly superseded_by?: unknown; readonly valid_until?: unknown }): boolean {
+		return memoryRowRetired(row);
 	}
 
 	getEpisodicStats(

@@ -1,7 +1,7 @@
 import type { SQLQueryBindings } from "bun:sqlite";
 import { logger } from "@oh-my-pi/pi-utils";
 import { polyphonicRecallEnabled } from "../../config";
-import { normalizeExpiry } from "../../util/datetime";
+import { expiryRetiresAt, normalizeExpiry } from "../../util/datetime";
 import { generateId, stableMemoryId } from "../../util/ids";
 import { aaakEncode } from "../aaak";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
@@ -1136,11 +1136,20 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 		for (const chunk of splitSleepItems(beam, source, items)) {
 			const ids = chunk.items.map(item => rowValue(item, "id")).filter((id): id is string => id !== null);
 			let scope = "session";
+			// The summary expires with the first of its items to expire, by instant, not by
+			// string order (`+010000-…` sorts before `2026-…`); one that does not parse counts as
+			// already expired, so it is the earliest.
 			let validUntil: string | null = null;
+			let validUntilAt = Number.POSITIVE_INFINITY;
 			for (const item of chunk.items) {
 				if (rowValue(item, "scope") === "global") scope = "global";
 				const itemValidUntil = rowValue(item, "valid_until");
-				if (itemValidUntil && (validUntil === null || itemValidUntil < validUntil)) validUntil = itemValidUntil;
+				const itemAt = expiryRetiresAt(itemValidUntil);
+				if (itemValidUntil === null || itemAt === null) continue;
+				if (itemAt < validUntilAt) {
+					validUntil = itemValidUntil;
+					validUntilAt = itemAt;
+				}
 			}
 			const sleepSummary = buildSleepSummary(beam, source, chunk);
 			const metadata: Metadata = { original_count: chunk.items.length, source, llm_used: false };

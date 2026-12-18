@@ -111,6 +111,7 @@ export type MnemopiSessionStateProtocol = {
 	getScopedRecallTargets: RpcMethod<[], MnemopiBankTarget[]>;
 	getGlobalRetainTarget: RpcMethod<[], MnemopiBankTarget>;
 	getScopedMemory: RpcMethod<[id: string], MnemopiScopedMemoryHit | null>;
+	hasScopedMemory: RpcMethod<[id: string], boolean>;
 	editScopedMemory: RpcMethod<
 		[op: MnemopiMemoryEditOperation, id: string, options?: MnemopiMemoryEditOptions],
 		MnemopiMemoryEditResult

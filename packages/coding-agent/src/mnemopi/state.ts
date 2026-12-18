@@ -297,6 +297,7 @@ export interface MnemopiSessionStateApi {
 	getScopedRecallTargets(): readonly MnemopiBankTarget[];
 	getGlobalRetainTarget(): MnemopiBankTarget;
 	getScopedMemory(id: string): MnemopiScopedMemoryHit | null;
+	hasScopedMemory(id: string): boolean;
 	editScopedMemory(
 		op: MnemopiMemoryEditOperation,
 		id: string,
@@ -448,14 +449,13 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			if (!raw) continue;
 			const store: MnemopiMemoryStore =
 				raw.memory_store === "episodic" || raw.memory_store === "fact" ? raw.memory_store : "working";
-			// Retired by the rule recall applies (Mnemopi's source-lifecycle predicates): a fact
-			// with its source, a memory row by its own superseded_by and valid_until, with the
-			// same expiry parser, so an unparseable expiry counts as expired here too.
+			// Retired by the rule recall applies (Mnemopi's source-lifecycle rule): a fact with its
+			// source, which takes one query; a memory row from the row this lookup already read,
+			// with the same expiry parser, so an unparseable expiry counts as expired here too.
 			const invalidated =
-				typeof raw.id === "string" &&
-				(store === "fact"
-					? target.memory.beam.factSourceRetired(raw.id)
-					: target.memory.beam.memoryRowRetired(store, raw.id));
+				store === "fact"
+					? typeof raw.id === "string" && target.memory.beam.factSourceRetired(raw.id)
+					: target.memory.beam.memoryRowRetired(raw);
 			return {
 				bank: target.bank,
 				store,
@@ -475,6 +475,18 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			};
 		}
 		return null;
+	}
+
+	/**
+	 * Whether {@link getScopedMemory} finds `id` in scope, without judging retirement: the
+	 * lookup alone, for a fresh recall that only needs to know each result resolves.
+	 */
+	hasScopedMemory(id: string): boolean {
+		const parent = this.#remoteParent();
+		if (parent) return parent.hasScopedMemory(id);
+		const scoped = this.#local();
+		const targets = dedupeScopedTargets([scoped.retain, ...scoped.recall, ...(scoped.global ? [scoped.global] : [])]);
+		return targets.some(target => target.memory.get(id) !== null);
 	}
 
 	editScopedMemory(
@@ -661,8 +673,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (signal?.aborted) return undefined;
 		if (results.length === 0) return { text: "", memories: [] };
 		const { text, offsets } = formatRecallBlock(results);
+		// Only whether each result resolves: a fresh recall needs no retirement judgment.
 		const memories = results.flatMap((result, index) =>
-			result.id && this.getScopedMemory(result.id)
+			result.id && this.hasScopedMemory(result.id)
 				? [{ id: result.id, text: recalledText(result.content), offset: offsets[index] }]
 				: [],
 		);

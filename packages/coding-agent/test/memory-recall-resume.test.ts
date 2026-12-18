@@ -8,7 +8,7 @@
  * recall replaces the block only where the transcript asks a new question:
  * another memory store, a context reset, or a branch that edits the first prompt.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
@@ -397,6 +397,42 @@ describe("Mnemopi recall across a resume", () => {
 			empty: live.getScopedMemory(ids.empty)?.invalidated,
 			none: live.getScopedMemory(ids.none)?.invalidated,
 		}).toEqual({ invalid: true, empty: true, none: false });
+	});
+
+	it("assembles a fresh prompt from three recalled memories with no expiry query per memory", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const memories = [
+			"The deploy host is alpha-7.",
+			"The deploy host listens on port 8443.",
+			"The deploy host reboots on Sundays.",
+		];
+		for (const memory of memories) live.rememberScoped(memory);
+		const db = live.memory.beam.db;
+		const statements: string[] = [];
+		const spies = (["query", "prepare"] as const).map(method => {
+			const original = db[method].bind(db);
+			return spyOn(db, method).mockImplementation(((sql: string) => {
+				statements.push(sql);
+				return original(sql);
+			}) as never);
+		});
+		let block: string | undefined;
+		try {
+			block = (await firstTurn(live)).block;
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+		for (const memory of memories) expect(block).toContain(memory);
+		// A point query that judges one memory's expiry: keyed on a memory or fact id, and calling
+		// the expiry parser. Recall itself filters by expiry in bulk; prompt assembly needs none.
+		const expiryPointQueries = statements.filter(
+			sql => sql.includes("mnemopi_expiry_ms") && /\b(?:\w+\.)?(?:id|fact_id) = \?/.test(sql),
+		);
+		expect({ statements: statements.length > 0, expiryPointQueries }).toEqual({
+			statements: true,
+			expiryPointQueries: [],
+		});
 	});
 
 	it("reports a recalled fact whose value changed in place", async () => {

@@ -16,6 +16,7 @@
  * whose source no longer exists stays: nothing contradicts it.
  */
 
+import { expiryRetiresAt } from "../../util/datetime";
 import type { BeamMemoryState } from "./types";
 
 /**
@@ -61,13 +62,15 @@ export function factSourceRetired(beam: BeamMemoryState, factId: string): boolea
 }
 
 /**
- * Whether recall hides the `tier` memory `id`: superseded, or expired by `normalizeExpiry`'s
- * policy (an unparseable expiry included), by {@link retiredRowSql}. False for an unknown id.
+ * Whether recall hides a working or episodic memory row already read into JavaScript:
+ * superseded, or expired by `normalizeExpiry`'s policy (an unparseable expiry included). The
+ * same rule as {@link retiredRowSql}, through the same parser, with no query.
  */
-export function memoryRowRetired(beam: BeamMemoryState, tier: "working" | "episodic", id: string): boolean {
-	const table = tier === "working" ? "working_memory" : "episodic_memory";
-	const row = beam.db
-		.query(`SELECT 1 FROM ${table} m WHERE m.id = ? AND ${retiredRowSql("m")} LIMIT 1`)
-		.get(id, new Date().toISOString());
-	return row !== null;
+export function memoryRowRetired(
+	row: { readonly superseded_by?: unknown; readonly valid_until?: unknown },
+	now: number = Date.now(),
+): boolean {
+	if (row.superseded_by !== null && row.superseded_by !== undefined) return true;
+	const retiresAt = expiryRetiresAt(row.valid_until);
+	return retiresAt !== null && retiresAt <= now;
 }
