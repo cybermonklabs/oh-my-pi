@@ -579,7 +579,10 @@ async function openOnKind(
 	} catch (error) {
 		// Caller cancellation stays a ToolAbortError; the requested timeout
 		// becomes a timeout ToolError naming the stalled step; anything else
-		// passes through unchanged.
+		// passes through unchanged. Known limit: on Chrome for Testing 150 a tab's
+		// navigation can stay unfinished in the browser, so this open runs out of
+		// its budget (default 30 s) "while opening tab"; see docs/tools/browser.md,
+		// "Known limits".
 		if (signal?.aborted) throw error instanceof ToolAbortError ? error : new ToolAbortError();
 		if (timeoutSignal.aborted) throw new ToolError(`Browser open timed out after ${timeoutMs}ms while ${stage}`);
 		throw error;

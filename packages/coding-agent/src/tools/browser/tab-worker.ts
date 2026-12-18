@@ -2001,6 +2001,11 @@ export class WorkerCore {
 			);
 	}
 
+	/**
+	 * Report the tab's URL, title and viewport. The title read waits for an execution context from puppeteer's world
+	 * acquisition, whose Page.createIsolatedWorld Chromium holds on a page whose navigation it never finished; an
+	 * open's default 30 s deadline fires first (docs/tools/browser.md, "Known limits").
+	 */
 	async #postReadyInfo(): Promise<void> {
 		try {
 			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
