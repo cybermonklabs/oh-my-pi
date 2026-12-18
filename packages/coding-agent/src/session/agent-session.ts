@@ -2238,16 +2238,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pending = this.#pendingAgentEndEmit;
 		if (!pending) return;
 		this.#pendingAgentEndEmit = undefined;
-		if (pending.type !== "agent_end" || pending.isTerminal === false) {
-			this.#emit(pending);
+		this.#publishAgentEnd(pending);
+	}
+
+	/**
+	 * Publishes an `agent_end` once no prompt is in flight: one {@link #flushPendingAgentEnd}
+	 * deferred, or one whose maintenance settles after the count already reached zero (an abort's
+	 * reset, or the stopped turn's own finalizer, ends the bracket before that maintenance
+	 * publishes). Both take the same continuation decision, so a turn still owed after either is
+	 * not announced as the last.
+	 */
+	#publishAgentEnd(event: AgentSessionEvent): void {
+		if (event.type !== "agent_end" || event.isTerminal === false) {
+			this.#emit(event);
 			return;
 		}
 
-		// `agent_end` is deferred until the prompt count reaches zero, but it is
-		// emitted immediately before the settle drain schedules work that arrived
-		// after the loop's final queue/aside poll. Such a tail arrival is a real
-		// continuation, not a terminal stop: mark this end non-terminal so
-		// subscribers wait through the queued steer/follow-up or stranded IRC wake.
+		// The settle drain schedules work that arrived after the loop's final queue/aside poll,
+		// either right after this end or, when its maintenance outlasted the bracket, already
+		// before it. Such a tail arrival is a real continuation, not a terminal stop: mark this
+		// end non-terminal so subscribers wait through the queued steer/follow-up or stranded IRC wake.
 		// An abort flushes here before its own `finally` drain, which delivers a queued steer
 		// (interrupt-and-send) and wakes the stranded records #strandedRecordWakes decides for,
 		// so both count during an abort, including a `triggerTurn` aside that reaches the session
@@ -2268,7 +2278,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#canAutoContinueForFollowUp() &&
 			this.agent.hasQueuedMessages();
 		const ircContinuation = this.#ircContinuationWillFollow();
-		const emitted = queuedContinuation || ircContinuation ? { ...pending, isTerminal: false } : pending;
+		const emitted = queuedContinuation || ircContinuation ? { ...event, isTerminal: false } : event;
 		// A queued steer or follow-up runs on its own and settles with its own end; only the IRC
 		// continuation can be folded away by an interrupt before any turn starts.
 		this.#continuationAgentEnd = ircContinuation && !queuedContinuation ? emitted : undefined;
@@ -4329,8 +4339,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// unrelated events, mid-turn maintenance, or queued steering.
 		// RPC/ACP consumers may submit again on agent_end, so defer that frame
 		// until the owning prompt unwinds and the session actually becomes idle.
-		if (event.type === "agent_end" && this.#promptInFlightCount > 0) {
-			this.#pendingAgentEndEmit = event;
+		if (event.type === "agent_end") {
+			if (this.#promptInFlightCount > 0) this.#pendingAgentEndEmit = event;
+			else this.#publishAgentEnd(event);
 		} else {
 			this.#emit(event);
 		}

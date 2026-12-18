@@ -2035,4 +2035,36 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(requestsContaining(mock, "CARD_OWN_TURN")).toBe(1);
 		expect(agentEnds).toEqual([false, true]);
 	});
+
+	/** Queues a second `triggerTurn` aside behind the aside's own held turn, then an Esc stops that turn. */
+	async function stopOwnTurnWithSuccessorQueued(escInWait: boolean): Promise<Harness> {
+		const { harness, releaseStream } = await holdOwnAsideTurn("stream", escInWait);
+		const { session } = harness;
+		expect(await session.sendCustomMessage(card("CARD_SUCCESSOR"), { deliverAs: "aside", triggerTurn: true })).toBe(
+			false,
+		);
+		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+		releaseStream();
+		await aborted;
+		await settle(session);
+		return harness;
+	}
+
+	it("keeps a stopped turn's end open for a triggerTurn aside queued while it ran, after an Esc in its wait", async () => {
+		const { mock, agentEnds } = await stopOwnTurnWithSuccessorQueued(true);
+
+		expect(mock.calls).toHaveLength(3);
+		expect(JSON.stringify(mock.calls[2]!.context.messages)).toContain("CARD_SUCCESSOR");
+		// The stopped turn's end comes while the queued aside still owes its turn: only the end of
+		// that turn is terminal.
+		expect(agentEnds).toEqual([false, false, true]);
+	});
+
+	it("keeps a stopped turn's end open for a triggerTurn aside queued while it ran", async () => {
+		const { mock, agentEnds } = await stopOwnTurnWithSuccessorQueued(false);
+
+		expect(mock.calls).toHaveLength(3);
+		expect(JSON.stringify(mock.calls[2]!.context.messages)).toContain("CARD_SUCCESSOR");
+		expect(agentEnds).toEqual([false, false, true]);
+	});
 });
