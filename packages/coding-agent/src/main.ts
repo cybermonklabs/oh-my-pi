@@ -1972,7 +1972,7 @@ export async function buildSessionOptions(
 			target,
 			modelRegistry,
 			modelMatchPreferences,
-			disabledProviders,
+			activeSettings,
 			{ deferUnregistered: true },
 		);
 		if (selection.deferred) {

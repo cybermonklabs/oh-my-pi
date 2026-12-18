@@ -273,6 +273,7 @@ import {
 	registrySwapCredentials,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
+	resolveTypedModelSelector,
 	roleChainContext,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
@@ -1414,18 +1415,24 @@ export async function loadCliExtensionProviders(
 	if (options.discoverModels !== false) await modelRegistry.refreshRuntimeProviders();
 }
 
-/** Resolve prewalk with the same ordering before and after extension registration. */
+/**
+ * Resolve prewalk with the same ordering before and after extension registration. A target none of whose patterns
+ * names a model, where the target's only match is another provider's copy without credentials or its role's models
+ * cannot serve, arms its chain's first entry with credentials, as a typed target does
+ * ({@link resolveTypedModelSelector}), and the notice it shows is the first warning.
+ */
 export async function resolvePrewalkTarget(
 	patterns: readonly string[],
 	target: string,
 	modelRegistry: ModelRegistry,
 	preferences: ModelMatchPreferences,
-	disabledProviders: ReadonlySet<string>,
+	settings: Settings,
 	{
 		deferUnregistered = false,
 		beforeRefresh,
 	}: { deferUnregistered?: boolean; beforeRefresh?: () => Promise<void> } = {},
 ): Promise<{ prewalk?: Prewalk; warnings: string[]; deferred: boolean }> {
+	const disabledProviders = disabledProviderIds(settings);
 	let refreshedProviders: Set<string> | undefined;
 	const resolveCandidate = (pattern: string) => resolveCliModel({ cliModel: pattern, modelRegistry, preferences });
 	let authenticated: ResolveCliModelResult | undefined;
@@ -1486,6 +1493,16 @@ export async function resolvePrewalkTarget(
 	}
 
 	if (deferred) return { warnings: [], deferred: true };
+	if (!authenticated && !firstUnauthenticated) {
+		const served = resolveTypedModelSelector({ selector: target, settings, modelRegistry, preferences });
+		if (served.model && served.fallbackNotice) {
+			return {
+				prewalk: { target: served.model, thinkingLevel: served.thinkingLevel },
+				warnings: [served.fallbackNotice],
+				deferred: false,
+			};
+		}
+	}
 	const resolved = authenticated ?? firstUnauthenticated ?? lastResolution ?? resolveCandidate(patterns[0] ?? target);
 	const warnings = resolved.warning ? [resolved.warning] : [];
 	if (resolved.error || !resolved.model) {
@@ -4116,7 +4133,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				target,
 				modelRegistry,
 				modelMatchPreferences,
-				disabledProviderIds(settings),
+				settings,
 				{ beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined },
 			);
 			prewalk = selection.prewalk;

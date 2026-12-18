@@ -919,6 +919,93 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect([started, message]).toEqual([entrySelector, undefined]);
 			});
 
+			// `--prewalk-into` and `prewalk.into` at launch reach `resolvePrewalkTarget` (main.ts, and sdk.ts for a
+			// target deferred until extensions load), not the session's own resolution, so they read the target's
+			// chain there too. `openai` is keyed and lists its other models; the chain's entry is a keyed `anthropic`
+			// model, and the session starts on another one.
+			describe("a prewalk target at launch", () => {
+				const [startModel, chainModel] = getBundledModels("anthropic").filter(model =>
+					model.id.startsWith("claude-"),
+				);
+				if (!startModel || !chainModel) throw new Error("Expected two bundled anthropic chat models");
+				const chainEntry = `anthropic/${chainModel.id}`;
+				const startSelector = `anthropic/${startModel.id}`;
+				/** The prewalk target a session armed, and its prewalk warnings. */
+				const launch = (
+					chain: string[],
+					start: (context: {
+						modelRegistry: ModelRegistry;
+						settings: Settings;
+					}) => Promise<Partial<Parameters<typeof createAgentSession>[0]>>,
+				) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						const settings = Settings.isolated({ "retry.fallbackChains": { [flat.id]: chain } });
+						const warnings: string[] = [];
+						const { session } = await createAgentSession({
+							...(await start({ modelRegistry, settings })),
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(),
+							onPrewalkWarning: warning => warnings.push(warning),
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+						});
+						try {
+							const target = session.getPrewalkState()?.target;
+							return { armed: target ? `${target.provider}/${target.id}` : undefined, warnings };
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+				const deferred = async () => ({
+					modelPattern: startSelector,
+					deferredPrewalk: { target: flat.id, patterns: [flat.id] },
+				});
+				const cli = async ({ modelRegistry, settings }: { modelRegistry: ModelRegistry; settings: Settings }) =>
+					buildCliSessionOptions(
+						parseArgs(["--model", startSelector, "--prewalk-into", flat.id]),
+						[],
+						SessionManager.inMemory(),
+						modelRegistry,
+						settings,
+					);
+
+				test("a deferred target arms the chain's entry and says the refused model was not started", async () => {
+					const { armed, warnings } = await launch([chainEntry], deferred);
+					expect(armed).toBe(chainEntry);
+					expect(warnings).toEqual([expect.stringContaining(`Model "${flat.id}" not started`)]);
+				});
+
+				test("`--prewalk-into` arms the chain's entry", async () => {
+					const { armed } = await launch([chainEntry], cli);
+					expect(armed).toBe(chainEntry);
+				});
+
+				test("a deferred target still arms nothing where the chain is empty", async () => {
+					const { armed, warnings } = await launch([], deferred);
+					expect(armed).toBeUndefined();
+					expect(warnings).toEqual([expect.stringContaining(`prewalk disabled — Model "${flat.id}" not found`)]);
+				});
+			});
+
 			// A selector a person types at a live session reads the same chain: `/model`, `/switch` and a
 			// prewalk target all resolve through `resolveTypedModelSelector`. `openai` is keyed and lists
 			// nothing, as above, so only the unkeyed aggregator copy matches the selector; the chain's entry
