@@ -1705,6 +1705,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				const keyless = `google/${gemini.id}`;
 				if (!getBundledModel("cursor", "default" as never))
 					throw new Error("Expected a bundled cursor/default model");
+				if (!getBundledModels("kilo").some(model => model.id === keyed))
+					throw new Error(`Expected kilo to list ${keyed}`);
 				interface RoleShape {
 					name: string;
 					value: string;
@@ -1783,6 +1785,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						keys: ["cursor"],
 						expected: "chain served",
 					},
+					// Aggregators (kilo, openrouter, vercel-ai-gateway) list `anthropic/claude-fable-5` too, but a provider-qualified
+					// pattern is locked to its provider: their rows are no refused copy, so the role's only match is on the
+					// disabled provider.
+					{
+						name: "a model its disabled provider and aggregators list, no key",
+						value: keyed,
+						disabledProviders: ["anthropic"],
+						keys: [],
+						expected: "provider disabled",
+					},
 				];
 				const spellings = [
 					{ target: "@default", role: "default" },
@@ -1815,7 +1827,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					preloadedCustomToolPaths: [],
 					toolNames: ["read"],
 				};
-				/** A prewalk target and the settings it is decided under. */
+				/** A prewalk target, the settings it is decided under, and what every path must give. */
 				interface PrewalkCase {
 					/** The row's first column. */
 					name: string;
@@ -1825,24 +1837,84 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					chains: Record<string, string[]>;
 					disabledProviders: string[];
 					keys: string[];
-					/** What every path must arm and the kind of message it must give, as `<armed>, <kind>`. */
+					/** What every prewalk path must arm and the kind of message it must give, as `<armed>, <kind>`. */
 					expected: string;
+					/**
+					 * The target is a role alias, which `--model <target>` and the stdio gateway serve too: `--model`'s first
+					 * request, and the gateway's first candidate with credentials, must be `expected`'s model (`none`: the
+					 * launch stops, the gateway has no candidate).
+					 */
+					aliasPaths?: boolean;
+					/** After the prewalk handoff, `provider` gains credentials, and the next request must go to `model`. */
+					returnsTo?: { provider: string; model: string };
 				}
-				/** What `path` arms for a case's target, and the kind of message it gave. */
+				/** A case's credentials and settings; `rewriteDefault` reads `default` as `--model openai/gpt-4` rewrote it. */
+				const caseSetup = (prewalkCase: PrewalkCase, rewriteDefault: boolean) => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					for (const provider of prewalkCase.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
+					const roles = { ...prewalkCase.roles };
+					if (rewriteDefault && roles.default !== undefined) roles.default = start;
+					const settings = Settings.isolated({
+						modelRoles: roles,
+						"retry.fallbackChains": prewalkCase.chains,
+						disabledProviders: prewalkCase.disabledProviders,
+					});
+					return { authStorage, modelRegistry, settings };
+				};
+				/**
+				 * One prompt that writes a file (the prewalk handoff to the armed target), then `provider` gains
+				 * credentials: the model the next prompt asks.
+				 */
+				const handOffThenCredentials = async (
+					session: AgentSession,
+					authStorage: AuthStorage,
+					provider: string,
+				) => {
+					if (!schedulerClockMocked) {
+						mockSchedulerWaitWithClock();
+						schedulerClockMocked = true;
+					}
+					const requests: string[] = [];
+					let wrote = false;
+					const mock = createMockModel();
+					session.agent.streamFn = (model, context, streamOptions) => {
+						requests.push(`${model.provider}/${model.id}`);
+						mock.push(
+							wrote
+								? { content: ["done"] }
+								: {
+										content: [
+											{
+												type: "toolCall",
+												id: "write-1",
+												name: "write",
+												arguments: { path: path.join(tempDir, "notes.txt"), content: "notes\n" },
+											},
+										],
+										stopReason: "toolUse",
+									},
+						);
+						wrote = true;
+						return mock.stream(model, context, streamOptions);
+					};
+					await session.prompt("Write the notes");
+					await session.waitForIdle();
+					requests.length = 0;
+					authStorage.keys.setRuntime(provider, `${provider}-key`);
+					await session.prompt("Continue");
+					await session.waitForIdle();
+					return requests[0] ?? "none";
+				};
+				/**
+				 * What `path` arms for a case's target and the kind of message it gave; with `returnsTo`, the model the
+				 * session asks after the handoff once that provider has credentials.
+				 */
 				const decide = (prewalkCase: PrewalkCase, path: Path) =>
 					withoutAmbientCredentials(async () => {
-						const authStorage = createInMemoryAuthStorage();
-						authStoragesToClose.push(authStorage);
-						const modelRegistry = registryWith(authStorage, {});
-						for (const provider of prewalkCase.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
-						const roles = { ...prewalkCase.roles };
 						// The deferred launch runs after `--model` rewrote `default`.
-						if (path === "deferred" && roles.default !== undefined) roles.default = start;
-						const settings = Settings.isolated({
-							modelRoles: roles,
-							"retry.fallbackChains": prewalkCase.chains,
-							disabledProviders: prewalkCase.disabledProviders,
-						});
+						const { authStorage, modelRegistry, settings } = caseSetup(prewalkCase, path === "deferred");
 						const messages: string[] = [];
 						let options: Partial<Parameters<typeof createAgentSession>[0]>;
 						if (path === "launch") {
@@ -1878,6 +1950,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						const { session } = await createAgentSession({
 							...options,
 							...sessionOptions,
+							toolNames: prewalkCase.returnsTo ? ["read", "write"] : ["read"],
 							authStorage,
 							modelRegistry,
 							settings,
@@ -1899,155 +1972,227 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								});
 							}
 							const target = session.getPrewalkState()?.target;
-							return {
-								armed: target ? `${target.provider}/${target.id}` : "none",
-								kind: kindOf(messages),
-							};
+							const outcome = `${target ? `${target.provider}/${target.id}` : "none"}, ${kindOf(messages)}`;
+							const returned = prewalkCase.returnsTo
+								? await handOffThenCredentials(session, authStorage, prewalkCase.returnsTo.provider)
+								: undefined;
+							return { outcome, returned };
 						} finally {
 							await session.dispose();
 							vi.restoreAllMocks();
 						}
 					});
+				/** The model `--model <target>`'s first request goes to; `none` where the launch stops. */
+				const servedAtLaunch = (prewalkCase: PrewalkCase) =>
+					withoutAmbientCredentials(async () => {
+						const { authStorage, modelRegistry, settings } = caseSetup(prewalkCase, false);
+						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+							throw new Error(`launch exited with ${code}`);
+						});
+						vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+						let options: Partial<Parameters<typeof createAgentSession>[0]>;
+						try {
+							options = await buildCliSessionOptions(
+								parseArgs(["--model", prewalkCase.target]),
+								[],
+								SessionManager.inMemory(tempDir),
+								modelRegistry,
+								settings,
+							);
+						} catch {
+							return "none";
+						} finally {
+							vi.restoreAllMocks();
+						}
+						const { session } = await createAgentSession({
+							...options,
+							...sessionOptions,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(tempDir),
+						});
+						try {
+							const requests: string[] = [];
+							const mock = createMockModel();
+							session.agent.streamFn = (model, context, streamOptions) => {
+								requests.push(`${model.provider}/${model.id}`);
+								mock.push({ content: ["ok"] });
+								return mock.stream(model, context, streamOptions);
+							};
+							await session.prompt("hi");
+							await session.waitForIdle();
+							return requests[0] ?? "no request";
+						} catch (error) {
+							return `error: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+						} finally {
+							await session.dispose();
+						}
+					});
+				/** The stdio gateway's first candidate with credentials for a case's target; `none` where it has none. */
+				const gatewayServes = (prewalkCase: PrewalkCase) =>
+					withoutAmbientCredentials(async () => {
+						const { modelRegistry, settings } = caseSetup(prewalkCase, false);
+						const served = selectorCandidates(prewalkCase.target, settings, modelRegistry).find(model =>
+							modelRegistry.hasConfiguredAuth(model),
+						);
+						return served ? `${served.provider}/${served.id}` : "none";
+					});
 				/**
-				 * Runs each case through the launch, the deferred launch and `/prewalk`, prints the table, and fails on a
-				 * launch path that disagrees with `/prewalk` or on any outcome other than the case's `expected`.
+				 * Runs each case through the launch, the deferred launch and `/prewalk` (and, for a role alias, `--model`
+				 * and the stdio gateway), prints the table, and fails on a path that disagrees with `/prewalk` or on any
+				 * outcome other than the case's expected one.
 				 */
 				const expectSameOnEveryPath = async (cases: PrewalkCase[]) => {
 					const rows: string[] = [];
 					const disagreements: string[] = [];
 					const unexpected: string[] = [];
+					const check = (label: string, path: string, outcome: string, typed: string, expected: string) => {
+						rows.push(`| ${label.replaceAll(" / ", " | ")} | ${path} | ${outcome} | ${typed} |`);
+						if (outcome !== typed) disagreements.push(`${label} / ${path}`);
+						if (outcome !== expected) unexpected.push(`${label} / ${path}: ${outcome}`);
+					};
 					for (const prewalkCase of cases) {
 						const label = `${prewalkCase.name} / ${prewalkCase.target}`;
 						const typed = await decide(prewalkCase, "typed");
-						if (`${typed.armed}, ${typed.kind}` !== prewalkCase.expected) {
-							unexpected.push(`${label} / typed: ${typed.armed}, ${typed.kind}`);
+						if (typed.outcome !== prewalkCase.expected) unexpected.push(`${label} / typed: ${typed.outcome}`);
+						const returnsTo = prewalkCase.returnsTo?.model;
+						if (returnsTo && typed.returned !== returnsTo) {
+							unexpected.push(`${label} / typed, after credentials: ${typed.returned}`);
 						}
 						for (const path of ["launch", "deferred"] as const) {
 							const launched = await decide(prewalkCase, path);
-							rows.push(
-								`| ${prewalkCase.name} | ${prewalkCase.target} | ${path} | ${launched.armed}, ${launched.kind} | ${typed.armed}, ${typed.kind} |`,
-							);
-							if (launched.armed !== typed.armed || launched.kind !== typed.kind) {
-								disagreements.push(`${label} / ${path}`);
+							check(label, path, launched.outcome, typed.outcome, prewalkCase.expected);
+							if (returnsTo) {
+								check(
+									label,
+									`${path}, after credentials`,
+									launched.returned ?? "none",
+									typed.returned ?? "none",
+									returnsTo,
+								);
 							}
-							if (`${launched.armed}, ${launched.kind}` !== prewalkCase.expected) {
-								unexpected.push(`${label} / ${path}: ${launched.armed}, ${launched.kind}`);
-							}
+						}
+						if (prewalkCase.aliasPaths) {
+							const [typedModel = "none"] = typed.outcome.split(", ");
+							const [expectedModel = "none"] = prewalkCase.expected.split(", ");
+							check(label, "--model", await servedAtLaunch(prewalkCase), typedModel, expectedModel);
+							check(label, "gateway", await gatewayServes(prewalkCase), typedModel, expectedModel);
 						}
 					}
 					console.log(
-						[
-							"| Shape | Target | Launch path | Launch: armed, message | Typed /prewalk: armed, message |",
-							"|---|---|---|---|---|",
-							...rows,
-						].join("\n"),
+						["| Shape | Target | Path | Outcome | Typed /prewalk |", "|---|---|---|---|---|", ...rows].join("\n"),
 					);
 					expect({ disagreements, unexpected }).toEqual({ disagreements: [], unexpected: [] });
 				};
 
-				test("every role shape arms the same model with the same kind of message on every path", async () => {
-					await expectSameOnEveryPath(
-						shapes.flatMap(shape =>
-							spellings.map(spelling => ({
-								name: shape.name,
-								target: spelling.target,
-								roles: { [spelling.role]: shape.value },
-								chains: { [spelling.role]: [chainEntry] },
-								disabledProviders: shape.disabledProviders,
-								keys: shape.keys,
-								expected:
-									shape.expected === "chain served"
-										? `${chainEntry}, chain served`
-										: "none, provider disabled",
-							})),
-						),
-					);
-				}, 600_000);
-
-				// A target that is a list (`a,b`) is read entry by entry, in the order a role with the same value is: the
-				// first entry that names a model with credentials arms, else the first entry whose chain serves; with
-				// neither, the first entry's refusal stands.
-				test("a list target arms its first model with credentials, else its first chain that serves, on every path", async () => {
+				// Every role shape the reviews have used, each through every path that serves it: the launch prewalk (at
+				// once and deferred), a typed `/prewalk`, and, for a role alias, `--model <role>`'s first request and the
+				// stdio gateway's first candidate with credentials. A list target is read entry by entry, in the order a
+				// role with the same value is. Bare spellings (`default`, `review`) do not go through `--model` and the
+				// gateway: there a model whose id is the bare word comes first, the order `--model` documents (with cursor
+				// keyed, `--model default` starts on `cursor/default`).
+				test("every target shape the reviews have used gives its expected outcome on every path", async () => {
 					const keyedOpenai = "openai/gpt-4o";
-					const list = (fields: Pick<PrewalkCase, "name" | "target" | "expected"> & Partial<PrewalkCase>) => ({
-						roles: {},
-						chains: {},
-						disabledProviders: [],
-						keys: [],
-						...fields,
-					});
+					const row = (
+						fields: Pick<PrewalkCase, "name" | "target" | "expected"> & Partial<PrewalkCase>,
+					): PrewalkCase => ({ roles: {}, chains: {}, disabledProviders: [], keys: [], ...fields });
+					const capturedList = "anthropic/claude-sonnet-4-5,anthropic/review-original-absent-42";
 					await expectSameOnEveryPath([
-						// The control: one entry, a model with credentials.
-						list({ name: "one keyed model", target: keyedOpenai, expected: `${keyedOpenai}, none` }),
-						list({
+						...shapes.flatMap(shape =>
+							spellings.map(spelling =>
+								row({
+									name: shape.name,
+									target: spelling.target,
+									roles: { [spelling.role]: shape.value },
+									chains: { [spelling.role]: [chainEntry] },
+									disabledProviders: shape.disabledProviders,
+									keys: shape.keys,
+									expected:
+										shape.expected === "chain served"
+											? `${chainEntry}, chain served`
+											: "none, provider disabled",
+									aliasPaths: spelling.target.startsWith("@"),
+								}),
+							),
+						),
+						row({
+							name: "list: both keyed",
+							target: `${keyedOpenai},${chainEntry}`,
+							expected: `${keyedOpenai}, none`,
+						}),
+						row({
 							name: "list: disabled keyed, then keyed",
 							target: `${keyed},${keyedOpenai}`,
 							disabledProviders: ["anthropic"],
 							keys: ["anthropic"],
 							expected: `${keyedOpenai}, none`,
 						}),
-						list({
+						row({
 							name: "list: keyless, then keyed",
 							target: `${keyless},${keyedOpenai}`,
 							expected: `${keyedOpenai}, none`,
 						}),
-						list({
+						row({
 							name: "list: keyless with a chain, then keyed",
 							target: `${keyless},${keyedOpenai}`,
 							chains: { [keyless]: [chainEntry] },
 							expected: `${keyedOpenai}, none`,
 						}),
-						list({
+						row({
 							name: "list: refused copy with a chain, then keyless",
 							target: `${flat.id},${keyless}`,
 							chains: { [flat.id]: [chainEntry] },
 							expected: `${chainEntry}, chain served`,
 						}),
-						list({
+						row({
 							name: "list: nothing serves",
 							target: `${keyless},openai/absent-model-xyz-42`,
 							expected: "none, no API key",
 						}),
-					]);
-				}, 600_000);
-
-				// A role the target reaches through another role (`review = @default`) or by inheritance (an unset `smol`
-				// reads `default`) reads `default` as the launch read it, as the outer role does: `--model openai/gpt-4`
-				// rewrote it only in the settings. A typed `/prewalk` reads the settings, where nothing rewrote it.
-				test("a role that names or inherits the default role reads it as the launch read it, on every path", async () => {
-					const keyedOpenai = "openai/gpt-4o";
-					const roleCase = (
-						fields: Pick<PrewalkCase, "name" | "target" | "roles" | "expected"> & Partial<PrewalkCase>,
-					): PrewalkCase => ({ chains: {}, disabledProviders: [], keys: [], ...fields });
-					await expectSameOnEveryPath([
-						roleCase({
+						row({
 							name: "nested: review names @default, a keyed model",
 							target: "@review",
 							roles: { review: "@default", default: keyedOpenai },
 							expected: `${keyedOpenai}, none`,
+							aliasPaths: true,
 						}),
-						roleCase({
+						row({
 							name: "nested: review names @default, a model without credentials",
 							target: "@review",
 							roles: { review: "@default", default: keyless },
 							chains: { review: [chainEntry] },
 							expected: `${chainEntry}, chain served`,
+							aliasPaths: true,
 						}),
-						roleCase({
+						row({
 							name: "inherited: smol unset, default a keyed model",
 							target: "@smol",
 							roles: { default: keyedOpenai },
 							expected: `${keyedOpenai}, none`,
+							aliasPaths: true,
 						}),
-						roleCase({
+						row({
 							name: "inherited: smol unset, default a model without credentials",
 							target: "@smol",
 							roles: { default: keyless },
 							chains: { smol: [chainEntry] },
 							expected: `${chainEntry}, chain served`,
+							aliasPaths: true,
 						}),
+						...["@default", "default"].map(target =>
+							row({
+								name: "a captured role list whose first model gains credentials later",
+								target,
+								roles: { default: capturedList },
+								chains: { default: [chainEntry] },
+								expected: `${chainEntry}, chain served`,
+								aliasPaths: target === "@default",
+								returnsTo: { provider: "anthropic", model: "anthropic/claude-sonnet-4-5" },
+							}),
+						),
 					]);
-				}, 600_000);
+				}, 1_800_000);
 			});
 
 			// `--model <role>` at launch (main.ts) and `omp auth-gateway stdio` (`selectorCandidates`) read a role through
