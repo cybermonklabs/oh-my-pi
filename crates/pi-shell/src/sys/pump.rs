@@ -185,6 +185,24 @@ impl PollIo for OsPipe {
 pub(super) const BUF: usize = 64 << 10;
 /// Reads plus writes one poll of a pump does at most before it yields.
 pub(super) const BURST: usize = 32;
+/// macOS: how long after a feed's write end closed its FIFO is kicked first
+/// ([`Feed::kick`]); each later kick waits twice as long as the one before.
+#[cfg(target_os = "macos")]
+const KICK_FIRST: std::time::Duration = std::time::Duration::from_millis(1);
+/// macOS: how many times a feed's FIFO is kicked: the first 1 ms after the
+/// close, each later one twice as long after the kick before it; the delays
+/// add up to 2.047 s, so the last kick comes that long after the close or
+/// later.
+#[cfg(target_os = "macos")]
+const KICKS: u32 = 11;
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+	/// Tests: how long the thread runs late between arming a kick's timer
+	/// and polling it ([`Feed::kick`]).
+	static KICK_LATE: std::cell::Cell<Option<std::time::Duration>> =
+		const { std::cell::Cell::new(None) };
+}
 
 /// Bytes read from one side and not yet all written to the other.
 struct Chunk {
@@ -562,6 +580,65 @@ impl Drop for Pumps {
 /// without `/proc`, macOS where the FIFO cannot be made) is not read through:
 /// the shell takes the object's bytes only, and what the pump moved comes
 /// back at the drop.
+///
+/// macOS: the pipe is a FIFO, whose end of file XNU gives to one read and
+/// then takes back (`fifo_read` clears `SS_CANTRCVMORE` after a read that
+/// returned nothing, `bsd/miscfs/fifofs/fifo_vnops.c`): a read of ours that
+/// found it empty once our write end, its only writer, had closed would
+/// leave a child blocked in its read waiting for an end of file no writer
+/// will bring again, and a byte count before the read does not stop a child
+/// emptying it in between. So the shell reads the FIFO only while our write
+/// end is open, where such a read says `WouldBlock`, and the pump closes it
+/// only once the FIFO is empty ([`Feed::emptied`]), so nothing is left for
+/// the shell to read or give back after.
+///
+/// macOS: a child asleep in its read can miss the end of file that our close
+/// brings, in two ways that XNU's FIFOs (a pair of local sockets) allow:
+///
+/// - The close's window. `soreceive` (`bsd/kern/uipc_socket.c` 3381-3506 in
+///   xnu-12377.121.6) looks for `SS_CANTRCVMORE` (3444), then calls `pru_rcvd`,
+///   which for a local socket can drop the socket's lock to take its peer's
+///   (`uipc_rcvd` → `unp_get_locks_in_order`, `bsd/kern/uipc_usrreq.c` 454-476
+///   and 233-254), and then sleeps (`sbwait`, 3505-3506) looking only for data
+///   again. A last writer's close (`fifo_close` → `socantrcvmore`,
+///   `bsd/miscfs/fifofs/fifo_vnops.c` 511-518) that lands in that window marks
+///   the end of file and wakes nobody; the reader then sleeps with no writer
+///   left to wake it.
+/// - One reader per close. `fifo_read` clears `SS_CANTRCVMORE` after any read
+///   that returned no byte (359-366). A close wakes every reader asleep in the
+///   FIFO; the first to return takes the end of file and clears it, and one
+///   that looks again after that sleeps on.
+///
+/// Only a read that starts with no writer left gets the end of file whatever
+/// the mark says (`fifo_read`, 342-358); a read already under way waits for
+/// a last writer's close, which a writer's open first undoes (`fifo_open`,
+/// 242-253). So no end of file through a FIFO reaches every reader on XNU:
+/// any close can be missed, a later open and close (a kick) included. An
+/// anonymous pipe has neither fault (its read looks for `PIPE_EOF` and
+/// sleeps under the pipe's lock, and nothing clears it:
+/// `bsd/kern/sys_pipe.c` 823-826, 854-858, 1370-1375), but on macOS it has
+/// no second open file description, and its `O_NONBLOCK` belongs to the one
+/// the children share (854), so the shell could not read it without waiting
+/// (the drain) and the shell's reads would not come through the feed.
+///
+/// The feed therefore makes up for the missed close, as well as it can: once
+/// our write end has closed, it opens the FIFO for writing and closes it
+/// again ([`Feed::kick`]), [`KICKS`] times, the delays adding up to 2.047 s.
+/// Each close wakes every reader asleep in the FIFO and gives the end of file
+/// to the first to return. What the kicks leave:
+///
+/// - A reader in the window of the last kick's close, or one that misses every
+///   close (kept from running across the whole schedule while another reader
+///   takes each end of file), sleeps for ever.
+/// - More readers asleep at once than closes left (one each): the rest sleep
+///   for ever.
+/// - Each kick takes the end-of-file mark away for the microseconds between its
+///   open and its close: a non-blocking read then returns `EAGAIN` rather than
+///   0, and an edge-triggered kqueue watcher sees one more `EV_EOF`, at most
+///   [`KICKS`] times.
+/// - No kick comes once the feed is dropped (its drain, and with it the FIFO's
+///   name, goes with it): a process a child left behind that still reads the
+///   FIFO then and misses its end of file has nobody to wake it.
 pub struct Feed {
 	/// The child's end.
 	read:   fs::File,
@@ -582,10 +659,30 @@ pub struct Feed {
 struct FeedState {
 	/// Our write end, the pipe's only one; `None` once the pump ended (the
 	/// children read end of file).
-	pipe:  Option<OsPipe>,
-	src:   End,
+	pipe:    Option<OsPipe>,
+	src:     End,
 	/// Bytes taken from the engine object, not written into the pipe yet.
-	chunk: Chunk,
+	chunk:   Chunk,
+	/// macOS: the timer that polls the pump again while it keeps its write
+	/// end open for bytes the children have not read yet ([`Feed::emptied`]),
+	/// and its period.
+	#[cfg(target_os = "macos")]
+	recheck: Option<(os::Timer, std::time::Duration)>,
+	/// macOS: once our write end has closed, the next kick ([`Feed::kick`]);
+	/// `None` before, and once the kicks have ended.
+	#[cfg(target_os = "macos")]
+	kick:    Option<Kick>,
+	/// macOS: how many kicks the feed has made.
+	#[cfg(target_os = "macos")]
+	kicked:  u32,
+}
+
+/// macOS: a feed's next kick ([`Feed::kick`]): its timer and the wait it
+/// was armed for.
+#[cfg(target_os = "macos")]
+struct Kick {
+	timer: os::Timer,
+	every: std::time::Duration,
 }
 
 impl Feed {
@@ -601,9 +698,15 @@ impl Feed {
 			drain,
 			fd: fd.clone(),
 			state: Mutex::new(FeedState {
-				pipe:  Some(pipe),
-				src:   End::Fd(fd),
+				pipe: Some(pipe),
+				src: End::Fd(fd),
 				chunk: Chunk::new(),
+				#[cfg(target_os = "macos")]
+				recheck: None,
+				#[cfg(target_os = "macos")]
+				kick: None,
+				#[cfg(target_os = "macos")]
+				kicked: 0,
 			}),
 			wakers,
 			waker,
@@ -637,15 +740,124 @@ impl Feed {
 	/// Move what the pump can, woken through the feed's own waker.
 	fn advance(&self, st: &mut FeedState) {
 		let mut fcx = Context::from_waker(&self.waker);
-		let FeedState { pipe, src, chunk } = st;
-		if let Some(p) = pipe
-			&& chunk.poll_copy(&mut fcx, src, p).is_ready()
-		{
-			// End of the engine object (flushed): the children read end of
-			// file. A refused write cannot happen while `read` is open; any
-			// other failure keeps the unwritten bytes for the drop.
-			*pipe = None;
+		#[cfg(target_os = "macos")]
+		if st.pipe.is_none() {
+			self.kick(st, &fcx);
+			return;
 		}
+		let ended = match st.pipe.as_mut() {
+			Some(p) => st.chunk.poll_copy(&mut fcx, &mut st.src, p).is_ready(),
+			None => false,
+		};
+		// End of the engine object (flushed): the children read end of file.
+		// A refused write cannot happen while `read` is open; any other
+		// failure keeps the unwritten bytes for the drop.
+		#[cfg(target_os = "macos")]
+		let ended = ended && self.emptied(st, &fcx);
+		if ended {
+			st.pipe = None;
+			#[cfg(target_os = "macos")]
+			{
+				st.kick = Some(Kick { timer: os::Timer::after(KICK_FIRST), every: KICK_FIRST });
+				self.kick(st, &fcx);
+			}
+		}
+	}
+
+	/// macOS: once our write end has closed, open the FIFO for writing and
+	/// close it again ([`os::Drain::kick`]) each time the kick timer is due,
+	/// so a child that missed its end of file (see [`Feed`]) is woken with
+	/// it: first [`KICK_FIRST`] after the close, then twice as long after
+	/// each kick, [`KICKS`] kicks in all. Each delay starts at the kick
+	/// before it, so the delays add up to 2.047 s and the last kick comes
+	/// that long after the close, or later when the thread runs late.
+	///
+	/// Why that schedule: the probe of the 30 reader rows of
+	/// `process_signals`' pipeline test on the macOS runner (obash, each run
+	/// bounded at 15 s) found readers stuck so 4 times in 59,430 runs without
+	/// kicks, once in 70,020 with one kick at 1 ms, and never in 70,020 with
+	/// this schedule (platform checks runs 50130240218, 50197625186 and
+	/// 50197616234). The one hang with one kick shows that a kick's close
+	/// can be missed as well, so one kick is not enough; the counts do not
+	/// show how many are (with so few hangs, the difference between one kick
+	/// and eleven is not significant). The doubling up to about a second is a
+	/// margin for a reader the scheduler of a loaded machine keeps from
+	/// running; it is chosen, not measured.
+	///
+	/// A thread that polls a kick's timer late finds it due
+	/// ([`os::Timer::poll_due`]): it kicks then, and when the next timer is due
+	/// already, it wakes the holder, whose next poll kicks. A timer that cannot
+	/// be armed or watched before it is due ends the kicks, rather than make one
+	/// at every poll.
+	#[cfg(target_os = "macos")]
+	fn kick(&self, st: &mut FeedState, cx: &Context<'_>) {
+		let (Some(drain), Some(next)) = (self.drain.as_ref(), st.kick.as_mut()) else {
+			return;
+		};
+		match next.timer.poll_due(cx) {
+			Poll::Pending => return,
+			Poll::Ready(Err(_)) => {
+				st.kick = None;
+				return;
+			},
+			Poll::Ready(Ok(())) => {},
+		}
+		// Our drain holds a read description, so the open finds a reader
+		// (no `ENXIO`).
+		let _ = drain.kick();
+		st.kicked += 1;
+		if st.kicked >= KICKS {
+			st.kick = None;
+			return;
+		}
+		next.every *= 2;
+		next.timer = os::Timer::after(next.every);
+		#[cfg(test)]
+		if let Some(late) = KICK_LATE.get() {
+			std::thread::sleep(late);
+		}
+		match next.timer.poll_due(cx) {
+			Poll::Pending => {},
+			Poll::Ready(Ok(())) => cx.waker().wake_by_ref(),
+			Poll::Ready(Err(_)) => st.kick = None,
+		}
+	}
+
+	/// macOS: whether our write end may close now, the engine object having
+	/// ended: only once the FIFO is empty (see [`Feed`]).
+	/// Until then, a timer polls the pump again, as nothing else wakes it
+	/// when the children have read the rest: every millisecond at first,
+	/// twice as long after each look, and at most every 64 ms. A timer that
+	/// is due when polled (the thread ran late, or its descriptor could not
+	/// be armed or watched) registers no wake: the feed wakes its holder
+	/// itself, so the pump is polled again soon, and the next look arms the
+	/// next timer. A loop here would spin under the feed's lock for as long
+	/// as the timers fail and the children leave the bytes unread.
+	#[cfg(target_os = "macos")]
+	fn emptied(&self, st: &mut FeedState, cx: &Context<'_>) -> bool {
+		use std::time::Duration;
+		const FIRST: Duration = Duration::from_millis(1);
+		const MOST: Duration = Duration::from_millis(64);
+		if self.drain.as_ref().is_none_or(|d| d.available() == 0) {
+			st.recheck = None;
+			return true;
+		}
+		// Its waker is the feed's own.
+		let (timer, every) = st
+			.recheck
+			.get_or_insert_with(|| (os::Timer::after(FIRST), FIRST));
+		if timer.poll(cx).is_ready() {
+			*every = (*every * 2).min(MOST);
+			*timer = os::Timer::after(*every);
+			cx.waker().wake_by_ref();
+		}
+		false
+	}
+
+	/// Whether the shell may read the pipe through the drain: not on macOS
+	/// once our write end has closed (see [`Feed`]).
+	const fn drain_open(st: &FeedState) -> bool {
+		!cfg!(target_os = "macos") || st.pipe.is_some()
 	}
 }
 
@@ -675,11 +887,13 @@ impl FeedRead for Feed {
 		}
 		// What the pipe holds, without a readiness wait: a read that finds the
 		// feed empty goes on to `next`, whose own wait wakes it.
-		match drain.read_now(buf) {
-			Ok(0) => {},
-			Ok(n) => return Poll::Ready(Ok(n)),
-			Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
-			Err(e) => return Poll::Ready(Err(e)),
+		if Self::drain_open(&st) {
+			match drain.read_now(buf) {
+				Ok(0) => {},
+				Ok(n) => return Poll::Ready(Ok(n)),
+				Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
+				Err(e) => return Poll::Ready(Err(e)),
+			}
 		}
 		if st.chunk.pending().is_empty() {
 			// The pump holds nothing: the object's next bytes are its own, read
@@ -691,6 +905,10 @@ impl FeedRead for Feed {
 		// pipe had no room for): they come before the object's. Its write
 		// lands in the pipe, which this read or the drain's wait finds.
 		self.advance(&mut st);
+		if !Self::drain_open(&st) {
+			// It wrote them, the children read them and the pipe closed.
+			return next(cx, buf);
+		}
 		match drain.poll_read(cx, buf) {
 			Poll::Ready(Ok(0)) | Poll::Pending => Poll::Pending,
 			read => read,
@@ -702,7 +920,10 @@ impl Drop for Feed {
 	fn drop(&mut self) {
 		let st = self.state.get_mut();
 		// What the pipe holds, read without waiting, then what the pump took
-		// but the pipe never did ([`os::reclaim`]).
+		// but the pipe never did ([`os::reclaim`]). macOS: the drain, and
+		// with it the FIFO's name, goes with the feed, so no kick comes after
+		// (see [`Feed`]): a process a child left behind that still reads the
+		// FIFO and misses the end of file of this close stays asleep.
 		let back = os::reclaim(st.pipe.take(), &self.read, st.chunk.pending(), self.drain.as_deref());
 		if !back.is_empty() {
 			// An object that cannot take them back loses them.
@@ -1330,5 +1551,359 @@ mod tests {
 			.zip(0u32..)
 			.find(|(w, i)| *w != i.to_be_bytes());
 		assert!(first_wrong.is_none(), "out of order at word {:?}", first_wrong.map(|(_, i)| i));
+	}
+
+	// Failure mode (macOS): the pump closes its write end, the FIFO's only
+	// writer, while the FIFO holds bytes; a child reads them, and a read of
+	// the shell's that then finds the FIFO empty takes back the end of file
+	// XNU gave the child (`fifo_read`), which waits for ever. The pump keeps
+	// its end open until the children have read the FIFO empty, polled again
+	// by a timer; a poll of a timer already due registered no wake and left
+	// the end open with nothing to poll the pump again. Here the pump is
+	// polled only when it woke its holder (a lost wake fails the test), and
+	// the child is in its next read, blocked, when the pump closes: that read
+	// must end with the end of file. One reader of the FIFO: each close gives
+	// the end of file to the first blocked reader that returns, which takes
+	// it back (`fifo_read`), so a second one waits for the feed's next kick
+	// ([`Feed::kick`]), if one is left.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn the_feed_closes_its_fifo_only_once_the_children_emptied_it() {
+		use std::{
+			sync::atomic::Ordering,
+			time::{Duration, Instant},
+		};
+		let (read, write, feed) = fed_engine_pipe();
+		// Only the pump is polled with the counting waker.
+		let mut noop = Context::from_waker(Waker::noop());
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(Arc::clone(&woken));
+		let cx = Context::from_waker(&waker);
+		assert!(matches!(write.poll_write(&mut noop, b"abc"), Poll::Ready(Ok(3))));
+		// The engine pipe's end of file.
+		drop(write);
+		let mut key = WaitKey::default();
+		feed.poll(&cx, &mut key);
+		assert_eq!(feed.drain.as_ref().expect("a drain").available(), 3, "the FIFO holds the bytes");
+		assert!(feed.state.lock().pipe.is_some(), "the pump closed the FIFO while it held bytes");
+		// The child reads the bytes, then reads again, which blocks: the FIFO
+		// is empty and our write end open.
+		let mut child = feed.child_end().expect("the child's end");
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let mut got = Vec::new();
+			let mut buf = [0u8; 8];
+			let end = loop {
+				match child.read(&mut buf) {
+					Ok(0) => break Ok(got),
+					Ok(n) => got.extend_from_slice(&buf[..n]),
+					Err(e) => break Err(e),
+				}
+			};
+			let _ = tx.send(end);
+		});
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while feed.drain.as_ref().expect("a drain").available() > 0 {
+			assert!(Instant::now() < deadline, "the child never read the bytes");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		// Time for the child to block in its next read; then the pump goes on
+		// only as its timer wakes it.
+		std::thread::sleep(Duration::from_millis(50));
+		while feed.state.lock().pipe.is_some() {
+			while !woken.0.swap(false, Ordering::SeqCst) {
+				assert!(Instant::now() < deadline, "no wake came: the pump's end stays open");
+				std::thread::sleep(Duration::from_millis(1));
+			}
+			feed.poll(&cx, &mut key);
+		}
+		let got = rx
+			.recv_timeout(Duration::from_secs(10))
+			.expect("the child's blocked read ended");
+		assert_eq!(
+			got.expect("the child's reads"),
+			b"abc",
+			"the child reads the bytes, then its end of file"
+		);
+		assert!(
+			matches!(read.poll_read(&mut noop, &mut [0u8; 8]), Poll::Ready(Ok(0))),
+			"the shell reads the object's end of file"
+		);
+	}
+
+	// Failure mode (macOS): the replacement timer of a feed whose FIFO still
+	// holds bytes is due at once when it cannot be armed or watched (a
+	// `kqueue` refused for want of descriptors), and registers no wake. The
+	// feed looked again at once, in a loop under its lock: with a reader that
+	// never drains, the poll never returned. A timer due at once now wakes the
+	// feed's holder itself, and the poll returns. Bounded: the poll runs on a
+	// thread of its own and must return within 10 s.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_feed_whose_timer_cannot_be_armed_returns_and_wakes_its_holder() {
+		use std::{
+			sync::atomic::Ordering,
+			time::{Duration, Instant},
+		};
+		let (_read, write, feed) = fed_engine_pipe();
+		let mut noop = Context::from_waker(Waker::noop());
+		assert!(matches!(write.poll_write(&mut noop, b"abc"), Poll::Ready(Ok(3))));
+		// The engine pipe's end of file; no child reads the FIFO.
+		drop(write);
+		let woken = Arc::new(Woken::default());
+		let (tx, rx) = std::sync::mpsc::channel();
+		let polled = Arc::clone(&feed);
+		let wake = Arc::clone(&woken);
+		std::thread::spawn(move || {
+			os::fail_arming(true);
+			let waker = Waker::from(wake);
+			let cx = Context::from_waker(&waker);
+			polled.poll(&cx, &mut WaitKey::default());
+			let _ = tx.send(());
+		});
+		rx.recv_timeout(Duration::from_secs(10))
+			.expect("the poll returned: a timer due at once spun the feed under its lock");
+		assert_eq!(feed.drain.as_ref().expect("a drain").available(), 3, "the FIFO holds the bytes");
+		assert!(feed.state.lock().pipe.is_some(), "the pump closed the FIFO while it held bytes");
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !woken.0.load(Ordering::SeqCst) {
+			assert!(Instant::now() < deadline, "no wake came: nothing polls the pump again");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+
+	// Failure mode (macOS): a child asleep in its read of the FIFO misses the
+	// end of file our close brings (XNU's `soreceive` can drop the socket's
+	// lock between its look for the end of file and its sleep, see [`Feed`])
+	// and then sleeps for ever, with no writer left to wake it. That window
+	// cannot be hit at will; here the child misses its end of file another
+	// way XNU allows. It is stopped (`SIGSTOP`) while asleep in its read; the
+	// close marks the end of file and wakes it, but it does not run; a read
+	// through the drain, which finds the FIFO empty with no writer, returns
+	// that end of file and takes the mark back (`fifo_read`,
+	// `bsd/miscfs/fifofs/fifo_vnops.c` 342-366 in xnu-12377.121.6); then it
+	// is continued. Mostly it starts its read again and gets the end of file
+	// from `fifo_read` at once, as the FIFO has no writer (342-358); now and
+	// then it goes back to sleep instead, and only a kick wakes it: with the
+	// kicks planted out, ten such rounds all passed in 5 of 20 runs (platform
+	// checks run 50220019856), about one round in eight failing. So the test
+	// runs 40 rounds (all passing so with a chance of about 1 in 200), each
+	// with a feed and a `cat` of its own, and each `cat` must exit at its end
+	// of file within 10 s, having written the one byte it was given.
+	//
+	// Asleep in its read of the FIFO, shown so: one byte goes through the
+	// pump, the FIFO and `cat`, and comes back on `cat`'s output. `cat`
+	// (`raw_cat`) reads and writes in a loop, with nothing else that waits, so
+	// once the byte is back its next wait is its read of the FIFO; it is
+	// asleep there once `ps` reads it as sleeping (`S`) in two looks 5 ms
+	// apart (a thread still in its write, or between the two calls, runs).
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_child_that_missed_its_end_of_file_gets_it_from_the_next_kick() {
+		use std::{
+			process::{Command, Stdio},
+			sync::atomic::Ordering,
+			time::{Duration, Instant},
+		};
+		/// The child, killed and reaped however the test ends.
+		struct Reaped(std::process::Child);
+		impl Drop for Reaped {
+			fn drop(&mut self) {
+				let _ = self.0.kill();
+				let _ = self.0.wait();
+			}
+		}
+		for round in 1..=40 {
+			let (_read, write, feed) = fed_engine_pipe();
+			let woken = Arc::new(Woken::default());
+			let waker = Waker::from(Arc::clone(&woken));
+			let cx = Context::from_waker(&waker);
+			let mut key = WaitKey::default();
+			let mut child = Reaped(
+				Command::new("/bin/cat")
+					.stdin(feed.child_end().expect("the child's end"))
+					.stdout(Stdio::piped())
+					.spawn()
+					.expect("start /bin/cat"),
+			);
+			let pid = libc::pid_t::try_from(child.0.id()).expect("a pid");
+			// `cat`'s output, read to its end on a thread of its own.
+			let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+			let mut out = child.0.stdout.take().expect("cat's output");
+			std::thread::spawn(move || {
+				let mut buf = [0u8; 64];
+				while let Ok(n @ 1..) = io::Read::read(&mut out, &mut buf) {
+					if out_tx.send(buf[..n].to_vec()).is_err() {
+						break;
+					}
+				}
+			});
+			let state = || {
+				Command::new("ps")
+					.args(["-o", "stat=", "-p", &pid.to_string()])
+					.output()
+					.map_or_default(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+			};
+			let deadline = Instant::now() + Duration::from_secs(10);
+			let wait_state = |letter: char| {
+				while !state().starts_with(letter) {
+					assert!(
+						Instant::now() < deadline,
+						"round {round}: the child never reached state {letter}"
+					);
+					std::thread::sleep(Duration::from_millis(5));
+				}
+			};
+			let mut noop = Context::from_waker(Waker::noop());
+			assert!(matches!(write.poll_write(&mut noop, b"x"), Poll::Ready(Ok(1))));
+			let echoed = loop {
+				feed.poll(&cx, &mut key);
+				if let Ok(bytes) = out_rx.recv_timeout(Duration::from_millis(5)) {
+					break bytes;
+				}
+				assert!(Instant::now() < deadline, "round {round}: cat never wrote the byte back");
+			};
+			assert_eq!(echoed, b"x", "round {round}: what cat wrote back");
+			loop {
+				wait_state('S');
+				std::thread::sleep(Duration::from_millis(5));
+				if state().starts_with('S') {
+					break;
+				}
+			}
+			// SAFETY: kill takes integer ids; the test's own child.
+			assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0, "stop the child");
+			wait_state('T');
+			// The engine pipe's end of file: the pump closes its write end, the
+			// FIFO's only writer. No kick before the child runs again: the
+			// pump is not polled until then.
+			drop(write);
+			feed.poll(&cx, &mut key);
+			assert!(feed.state.lock().pipe.is_none(), "the pump closed its write end");
+			let drain = feed.drain.as_ref().expect("a drain");
+			assert_eq!(
+				drain
+					.read_raw(&mut [0u8; 1])
+					.expect("a read through the drain"),
+				0,
+				"the drain's read took the end of file"
+			);
+			// SAFETY: as above.
+			assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0, "continue the child");
+			let status = loop {
+				if let Some(status) = child.0.try_wait().expect("look at the child") {
+					break status;
+				}
+				assert!(
+					Instant::now() < deadline,
+					"round {round}: the child still waits for its end of file"
+				);
+				if woken.0.swap(false, Ordering::SeqCst) {
+					feed.poll(&cx, &mut key);
+				}
+				std::thread::sleep(Duration::from_millis(1));
+			};
+			assert!(status.success(), "round {round}: cat ended at its end of file: {status}");
+			let rest: Vec<u8> = out_rx.try_iter().flatten().collect();
+			assert!(rest.is_empty(), "round {round}: cat wrote more than its byte: {rest:?}");
+		}
+	}
+
+	/// macOS: close a feed's write end (its engine pipe ends with the FIFO
+	/// empty), then poll the feed each time it wakes its holder until its
+	/// kicks end or `bound` passes; how long that took.
+	#[cfg(target_os = "macos")]
+	fn kicks_after_the_close(
+		bound: std::time::Duration,
+	) -> (Arc<Feed>, Arc<Woken>, std::time::Duration) {
+		use std::{
+			sync::atomic::Ordering,
+			time::{Duration, Instant},
+		};
+		let (_read, write, feed) = fed_engine_pipe();
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(Arc::clone(&woken));
+		let cx = Context::from_waker(&waker);
+		let mut key = WaitKey::default();
+		drop(write);
+		let closed = Instant::now();
+		feed.poll(&cx, &mut key);
+		assert!(feed.state.lock().pipe.is_none(), "the pump closed its write end");
+		while feed.state.lock().kick.is_some() && closed.elapsed() < bound {
+			if woken.0.swap(false, Ordering::SeqCst) {
+				feed.poll(&cx, &mut key);
+			}
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		(feed, woken, closed.elapsed())
+	}
+
+	// Failure mode (macOS): a thread that polls a kick's timer later than
+	// the timer's deadline found it ready, as one that cannot be armed is,
+	// and ended the kicks after the first; a reader that missed its end of
+	// file after that was never woken. The thread here runs 20 ms late
+	// between arming each next timer and polling it (`KICK_LATE`), later
+	// than the 2 to 16 ms waits: every kick of the schedule must still come.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_thread_that_runs_late_still_makes_every_kick() {
+		use std::time::Duration;
+		KICK_LATE.set(Some(Duration::from_millis(20)));
+		let (feed, _, took) = kicks_after_the_close(Duration::from_secs(15));
+		KICK_LATE.set(None);
+		assert_eq!(
+			feed.state.lock().kicked,
+			KICKS,
+			"the kicks the feed made in {took:?} (their delays add up to 2.047 s)"
+		);
+	}
+
+	// Failure mode (macOS): the feed kicked its FIFO every second for as
+	// long as it lived, so a long-running child whose input had ended kept
+	// waking the shell, and each kick took its end-of-file mark away for a
+	// moment. The kicks must end after their schedule: all of them, not
+	// before their delays (each from the kick before it) add up to 2.047 s
+	// after the close (no wait cut short), and no wake of the holder in the
+	// 1.5 s after the last.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn the_kicks_end_after_their_schedule() {
+		use std::{sync::atomic::Ordering, time::Duration};
+		let (feed, woken, took) = kicks_after_the_close(Duration::from_secs(15));
+		assert!(feed.state.lock().kick.is_none(), "the kicks never ended: {took:?} after the close");
+		assert_eq!(feed.state.lock().kicked, KICKS, "the kicks the feed made");
+		assert!(took >= Duration::from_millis(2047), "the schedule ended at {took:?}");
+		woken.0.store(false, Ordering::SeqCst);
+		std::thread::sleep(Duration::from_millis(1500));
+		assert!(
+			!woken.0.load(Ordering::SeqCst),
+			"the feed still woke its holder after its last kick"
+		);
+	}
+
+	// Failure mode (macOS): a timer whose arm failed after its deadline had
+	// passed returned the arm's error, and the feed, taking that for a timer
+	// that cannot be armed, ended its kicks with one due. The arm here takes
+	// 200 ms and fails (`arming_takes`, `fail_arming`), on a timer due in
+	// 50 ms: it must read as due. And the control: one that fails long before
+	// its deadline (10 s) is the arm's error.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_timer_whose_arm_fails_after_its_deadline_reads_as_due() {
+		use std::time::Duration;
+		let cx = Context::from_waker(Waker::noop());
+		let mut late = os::Timer::after(Duration::from_millis(50));
+		os::fail_arming(true);
+		os::arming_takes(Duration::from_millis(200));
+		let got = late.poll_due(&cx);
+		os::arming_takes(Duration::ZERO);
+		let mut early = os::Timer::after(Duration::from_secs(10));
+		let control = early.poll_due(&cx);
+		os::fail_arming(false);
+		assert!(matches!(got, Poll::Ready(Ok(()))), "an arm that failed after the deadline: {got:?}");
+		assert!(
+			matches!(control, Poll::Ready(Err(_))),
+			"an arm that failed before the deadline: {control:?}"
+		);
 	}
 }

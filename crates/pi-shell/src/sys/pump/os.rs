@@ -167,6 +167,29 @@ impl Timer {
 	pub fn poll(&mut self, cx: &Context<'_>) -> Poll<()> {
 		self.0.poll(cx)
 	}
+
+	/// As [`Self::poll`], but telling the two readies apart: `Ok` once the
+	/// timer is due (also when the thread polls it late), the error when the
+	/// OS cannot arm or watch it.
+	#[cfg(target_os = "macos")]
+	pub fn poll_due(&mut self, cx: &Context<'_>) -> Poll<io::Result<()>> {
+		self.0.poll_due(cx)
+	}
+}
+
+/// Test hook: whether the timers this thread arms fail to arm, as a `kqueue`
+/// or `timerfd` refused for want of descriptors (`EMFILE`) does: such a timer
+/// is due at once ([`Timer::poll`]).
+#[cfg(all(test, target_os = "macos"))]
+pub fn fail_arming(on: bool) {
+	imp::FAIL_ARM.set(on);
+}
+
+/// Test hook: how long an arm of a timer on this thread takes before it
+/// returns (and fails, with [`fail_arming`]).
+#[cfg(all(test, target_os = "macos"))]
+pub fn arming_takes(time: std::time::Duration) {
+	imp::ARM_TAKES.set(time);
 }
 
 #[cfg(unix)]
@@ -204,6 +227,10 @@ mod imp {
 		/// descriptor closes.
 		watch: Mutex<Option<ready::Watch>>,
 		file:  fs::File,
+		/// macOS: the FIFO's name, for [`Self::kick`]; removed when the drain
+		/// is dropped.
+		#[cfg(target_os = "macos")]
+		name:  crate::sys::fifo_pair::FifoName,
 	}
 
 	impl Drain {
@@ -240,14 +267,34 @@ mod imp {
 
 		/// Read what the pipe holds now, without a readiness wait:
 		/// `WouldBlock` while it holds nothing and a writer may still write,
-		/// `Ok(0)` at end of file.
+		/// `Ok(0)` at end of file. macOS: `WouldBlock` whenever it holds
+		/// nothing, end of file too, as the read that would report it takes
+		/// it from the children ([`reclaim`]).
 		pub fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
+			#[cfg(target_os = "macos")]
+			if self.available() == 0 {
+				return Err(io::ErrorKind::WouldBlock.into());
+			}
 			loop {
 				match (&self.file).read(buf) {
 					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
 					read => return read,
 				}
 			}
+		}
+
+		/// macOS: open the FIFO for writing and close it again
+		/// ([`FifoName::kick`](crate::sys::fifo_pair::FifoName::kick)), so a
+		/// reader asleep in it is woken at end of file once more.
+		#[cfg(target_os = "macos")]
+		pub fn kick(&self) -> io::Result<()> {
+			self.name.kick()
+		}
+
+		/// Tests: one read of the pipe through the drain, whatever it holds.
+		#[cfg(all(test, target_os = "macos"))]
+		pub fn read_raw(&self, buf: &mut [u8]) -> io::Result<usize> {
+			(&self.file).read(buf)
 		}
 
 		/// How many bytes the pipe holds now.
@@ -262,10 +309,16 @@ mod imp {
 		}
 
 		/// Append what the pipe holds now to `back`, without waiting; how
-		/// many bytes that was.
+		/// many bytes that was. macOS: it reads only while the pipe holds
+		/// bytes, so it never makes the read that reports end of file and
+		/// takes it from the children ([`reclaim`]).
 		fn take_now(&self, back: &mut Vec<u8>, buf: &mut [u8]) -> usize {
 			let mut took = 0;
 			loop {
+				#[cfg(target_os = "macos")]
+				if self.available() == 0 {
+					return took;
+				}
 				match (&self.file).read(buf) {
 					Ok(n) if n > 0 => {
 						back.extend_from_slice(&buf[..n]);
@@ -337,18 +390,18 @@ mod imp {
 	///   in a private directory under the temporary directory and opened four
 	///   times (`fifo_descriptions`): the pump writes through the shell's write
 	///   description, the children read the externals' read one, the drain is
-	///   the shell's read one, and the externals' write one is closed. The FIFO
-	///   and its directory are removed before any end is handed out, so neither
-	///   a drop nor a crash leaves anything behind. Where it cannot be made, an
-	///   anonymous pipe without a drain.
+	///   the shell's read one, and the externals' write one is closed. The drain
+	///   keeps the FIFO's name, so the feed can open it for writing again
+	///   ([`Drain::kick`]); the FIFO and its directory go with the drain. Where
+	///   it cannot be made, an anonymous pipe without a drain.
 	pub fn feed_pipe() -> io::Result<(OsPipe, fs::File, Option<Drain>)> {
 		#[cfg(target_os = "macos")]
-		if let Ok([ours_read, ours_write, theirs_read, theirs_write]) =
+		if let Ok(([ours_read, ours_write, theirs_read, theirs_write], name)) =
 			crate::sys::fifo_pair::fifo_descriptions(&std::env::temp_dir())
 		{
 			drop(theirs_write);
 			let ours = OsPipe(UnixEnd::new(OwnedFd::from(ours_write))?);
-			let drain = Drain { watch: Mutex::new(None), file: ours_read };
+			let drain = Drain { watch: Mutex::new(None), file: ours_read, name };
 			return Ok((ours, theirs_read, Some(drain)));
 		}
 		let (ours, read) = pipe(true)?;
@@ -540,6 +593,19 @@ mod imp {
 	/// comes, while its end of file may (a process another thread forked holds
 	/// a copy of the write end until its exec). Without one, the child's end
 	/// `read` is read to end of file.
+	///
+	/// macOS: the pipe is a FIFO, and XNU gives its end of file to one read
+	/// and then takes it back (`fifo_read` clears `SS_CANTRCVMORE` after a
+	/// read that returned nothing), so a drain read at end of file would
+	/// leave a child already blocked in its read waiting for an end of file
+	/// that no writer will bring again (`cat` reading a feed whose shell died
+	/// waited for ever). The drain empties the pipe while our write end is
+	/// still open, where a read of an empty pipe says `WouldBlock`, and the
+	/// write end closes last: its end of file goes to the children. A pipe
+	/// whose write end the pump closed already is not read at all: the pump
+	/// closed it only once it was empty (`Feed`'s `emptied`). The feed's
+	/// kicks (`Feed::kick`) end with the feed: a reader a child left behind
+	/// that misses the end of file of a close made here is not woken again.
 	pub fn reclaim(
 		pipe: Option<OsPipe>,
 		mut read: &fs::File,
@@ -553,15 +619,23 @@ mod imp {
 			let mut pipe = pipe;
 			pipe.as_mut().map_or(0, |p| p.0.settle(held, &mut back))
 		};
+		// The drain reads before our write end closes (above), and not after
+		// the pump closed it.
 		#[cfg(not(any(target_os = "linux", target_os = "android")))]
 		let made = {
+			if let (Some(drain), Some(_)) = (drain, &pipe) {
+				drain.take_now(&mut back, &mut vec![0u8; 64 << 10]);
+			}
 			drop(pipe);
 			0
 		};
 		match drain {
+			#[cfg(any(target_os = "linux", target_os = "android"))]
 			Some(drain) => {
 				drain.take_now(&mut back, &mut vec![0u8; 64 << 10]);
 			},
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
+			Some(_) => {},
 			None => {
 				let _ = read.read_to_end(&mut back);
 			},
@@ -614,6 +688,15 @@ mod imp {
 		}
 	}
 
+	#[cfg(test)]
+	thread_local! {
+		/// [`super::fail_arming`].
+		pub static FAIL_ARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+		/// [`super::arming_takes`].
+		pub static ARM_TAKES: std::cell::Cell<std::time::Duration> =
+			const { std::cell::Cell::new(std::time::Duration::ZERO) };
+	}
+
 	pub struct TimerImp {
 		/// Declared first: forgotten before the timer descriptor closes.
 		watch:    Option<ready::Watch>,
@@ -627,26 +710,53 @@ mod imp {
 		}
 
 		pub fn poll(&mut self, cx: &Context<'_>) -> Poll<()> {
-			if Instant::now() >= self.deadline {
+			self.poll_due(cx).map(|_| ())
+		}
+
+		/// Ready with `Ok` once due, with the error once the timer cannot be
+		/// armed or watched ([`super::Timer::poll_due`]). A deadline that
+		/// passes while an arm or a watch fails still reads as due: the clock
+		/// is read again before the error is returned.
+		pub fn poll_due(&mut self, cx: &Context<'_>) -> Poll<io::Result<()>> {
+			let deadline = self.deadline;
+			let due_or = move |e: io::Error| {
+				Poll::Ready(if Instant::now() >= deadline {
+					Ok(())
+				} else {
+					Err(e)
+				})
+			};
+			if Instant::now() >= deadline {
 				self.watch = None;
-				return Poll::Ready(());
+				return Poll::Ready(Ok(()));
 			}
 			if self.fd.is_none() {
-				match arm(self.deadline) {
+				#[cfg(test)]
+				let armed = {
+					std::thread::sleep(ARM_TAKES.get());
+					if FAIL_ARM.get() {
+						Err(io::Error::from_raw_os_error(libc::EMFILE))
+					} else {
+						arm(deadline)
+					}
+				};
+				#[cfg(not(test))]
+				let armed = arm(deadline);
+				match armed {
 					Ok(fd) => self.fd = Some(fd),
-					Err(_) => return Poll::Ready(()),
+					Err(e) => return due_or(e),
 				}
 			}
 			let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
-				return Poll::Ready(());
+				return due_or(io::Error::other("the timer has no descriptor"));
 			};
 			self.watch = None;
 			match ready::watch(fd, ready::READ, cx.waker()) {
 				Ok(w) => self.watch = Some(w),
-				Err(_) => return Poll::Ready(()),
+				Err(e) => return due_or(e),
 			}
-			if Instant::now() >= self.deadline {
-				Poll::Ready(())
+			if Instant::now() >= deadline {
+				Poll::Ready(Ok(()))
 			} else {
 				Poll::Pending
 			}
