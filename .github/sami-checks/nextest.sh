@@ -57,6 +57,7 @@ pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its
 	local rc=$? j
 	for j in "${junits[@]}"; do
 		if sudo test -f "$j"; then
+			# shellcheck disable=SC2024 # only the read needs root (nextest ran as root); the copy is the runner's
 			sudo cat "$j" > "$3"
 			break
 		fi
@@ -101,10 +102,11 @@ for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$SC/res/logs/$safe.retry$try.xml
 	unit "$rj" "$SC/res/logs/$safe.retry$try.log"
+	rrc=$?
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" \
-			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who")
+			"the unit again: nextest, ${part:+partition $part, }nextest's threads ($(nproc) CPUs), as $who" --exit "$rrc")
 		echo "RETRY $row $unit $who $t: try $try of 2 (the whole unit): $got"
 		[ "$got" = pass ] || left+=("$t")
 	done

@@ -87,9 +87,10 @@ if [ "$part" = set ]; then
 			[ "${#flaky[@]}" -gt 0 ] || break
 			rlog=$res/logs/$safe.retry$try.log
 			run_bin "$rlog" "$SC_BIN_BOUND" "${threads[@]}"
+			rrc=$?
 			left=()
 			for t in "${flaky[@]}"; do
-				got=$(python3 "$tool/sc.py" retried "$res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who, gVisor runsc")
+				got=$(python3 "$tool/sc.py" retried "$res/$safe.json" "$t" "$rlog" "the binary again, ${threads[*]}, as $who, gVisor runsc" --exit "$rrc")
 				echo "RETRY $ident $who $t: try $try of 2 (the whole binary): $got"
 				[ "$got" = pass ] || left+=("$t")
 			done
@@ -184,9 +185,10 @@ for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$res/logs/gv-builtins-$who.retry$try.xml
 	unit "$rj"
+	rrc=$?
 	left=()
 	for t in "${flaky[@]}"; do
-		got=$(python3 "$tool/sc.py" retried "$res/gv-builtins.json" "$t" "$rj" "the unit again: nextest, nextest's threads ($(nproc) CPUs), as $who, gVisor runsc")
+		got=$(python3 "$tool/sc.py" retried "$res/gv-builtins.json" "$t" "$rj" "the unit again: nextest, nextest's threads ($(nproc) CPUs), as $who, gVisor runsc" --exit "$rrc")
 		echo "RETRY gv-builtins-$who $t: try $try of 2 (the whole unit): $got"
 		[ "$got" = pass ] || left+=("$t")
 	done
