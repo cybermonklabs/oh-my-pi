@@ -720,6 +720,29 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 	});
 
+	test("refresh refetches a configured discovery provider once its catalog is past the TTL", async () => {
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+		let served = ["old-model"];
+		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			const registry = newRegistry(fetch);
+			await registry.refresh("online-if-uncached");
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(1);
+			expect(registry.find("gw", "old-model")).toBeDefined();
+			expect(registry.find("gw", "new-model")).toBeUndefined();
+
+			served = ["old-model", "new-model"];
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			await registry.refresh("online-if-uncached");
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
+			expect(registry.find("gw", "new-model")).toBeDefined();
+		} finally {
+			setSystemTime();
+		}
+	});
+
 	test("refreshIfStale refetches a configured discovery provider once its catalog is past the TTL", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		let served = ["old-model"];
