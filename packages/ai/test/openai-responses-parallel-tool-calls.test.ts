@@ -366,6 +366,83 @@ describe("processResponsesStream: parallel function_call items", () => {
 		},
 	);
 
+	test("routes a sibling's identifierless chunk past a call that took an empty chunk and then a blank arguments done", async () => {
+		const output = makeOutput();
+		const stream = { push: () => {}, end: () => {} } as never;
+		const item = (k: string) => ({
+			type: "function_call",
+			id: `fc_${k}`,
+			call_id: `call_${k}`,
+			name: "bash",
+			arguments: "",
+		});
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: item("a") },
+				{ type: "response.output_item.added", output_index: 1, item: item("b") },
+				// The empty chunk makes `a` the call later identifierless chunks continue; its blank `.done`
+				// closes it, so the next chunk starts the sibling.
+				{ type: "response.function_call_arguments.delta", delta: "" },
+				{ type: "response.function_call_arguments.done", arguments: "" },
+				{ type: "response.function_call_arguments.delta", delta: '{"command":"printf b"}' },
+				{ type: "response.function_call_arguments.done", arguments: '{"command":"printf b"}' },
+				{ type: "response.output_item.done", output_index: 0, item: item("a") },
+				{ type: "response.output_item.done", output_index: 1, item: item("b") },
+			]),
+			output,
+			stream,
+			makeModel(),
+		);
+
+		expect(output.content.map(block => (block.type === "toolCall" ? block.arguments : block.type))).toEqual([
+			{},
+			{ command: "printf b" },
+		]);
+	});
+
+	test("keeps an identifierless chunk on the open call when the only later call was closed by a blank arguments done", async () => {
+		const output = makeOutput();
+		const emitted: EmittedEvent[] = [];
+		const stream = { push: (e: unknown) => emitted.push(e as EmittedEvent), end: () => {} } as never;
+		const item = (k: string) => ({
+			type: "function_call",
+			id: `fc_${k}`,
+			call_id: `call_${k}`,
+			name: "bash",
+			arguments: "",
+		});
+		const hello = '{"command":"echo hello"}';
+		const goodbye = '{"command":"echo goodbye"}';
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: item("a") },
+				{ type: "response.output_item.added", output_index: 1, item: item("b") },
+				{ type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_b", arguments: "" },
+				{ type: "response.function_call_arguments.delta", delta: hello },
+				// `a` cannot absorb a new object, but no later call is open to start it: it stays with `a`, as
+				// main routes it, and is not dropped.
+				{ type: "response.function_call_arguments.delta", delta: goodbye },
+				{ type: "response.function_call_arguments.done", arguments: hello },
+				{ type: "response.output_item.done", output_index: 0, item: item("a") },
+				{ type: "response.output_item.done", output_index: 1, item: item("b") },
+			]),
+			output,
+			stream,
+			makeModel(),
+		);
+
+		expect(output.content.map(block => (block.type === "toolCall" ? block.arguments : block.type))).toEqual([
+			{ command: "echo hello" },
+			{},
+		]);
+		expect(emitted.filter(e => e.type === "toolcall_delta").map(e => [e.contentIndex, e.delta])).toEqual([
+			[0, hello],
+			[0, goodbye],
+		]);
+	});
+
 	test("routes identifierless argument deltas to sibling calls when a new JSON object starts", async () => {
 		const output = makeOutput();
 		const emitted: EmittedEvent[] = [];
