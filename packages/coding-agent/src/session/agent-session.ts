@@ -1832,7 +1832,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  re-drains anything that stranded during it.
 	 *
 	 *  The wake takes custody of its records for its whole run. From here they are in no IRC
-	 *  queue, so {@link #ircContinuationOwed} can no longer see the `agent_end` they carry as a
+	 *  queue, so {@link #continuationOwed} can no longer see the `agent_end` they carry as a
 	 *  pending record — the custody stands in for them, which is both why no other path may decide
 	 *  that end while the wake lives and why the single release below is where it is decided.
 	 *  Every way {@link #runIrcWake} can end reaches that release: a park, a drop, a deferral, a
@@ -2274,28 +2274,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// (interrupt-and-send) and wakes the stranded records #strandedRecordWakes decides for,
 		// so both count during an abort, including a `triggerTurn` aside that reaches the session
 		// while the abort unwinds (an extension timer, an `agent_end` handler, an SDK caller).
-		// What the IRC side still owes is #ircContinuationOwed's single rule, shared with the
-		// decision that later publishes this end terminal. A mode exit
+		// What is still owed is #continuationOwed's single rule, shared with the decision that
+		// later publishes this end terminal. A mode exit
 		// (#modeExitDrainSuppressionDepth) suppresses the queue drain only for the length of its
 		// teardown — runModeExitTeardown re-schedules it the moment the depth returns to zero — so
-		// work parked behind it is a continuation, not a stop, and `canDrain` does not count it.
+		// work parked behind it is a continuation, not a stop.
 		// The prompt can unwind before abort() reaches its own idle barrier. Once
 		// the core loop is idle its claimed inputs have been restored, so promote
 		// forced follow-ups before deciding whether this end is terminal.
 		if (this.#forcedQueuedMessageDeliveryCount > 0) this.#promoteForcedFollowUps();
-		// A disposed session starts no turn (#scheduleAgentContinue refuses it), so a message it
-		// leaves queued is no continuation, as #ircContinuationWillFollow rules for IRC records.
-		const canDrain = !this.#isDisposed && this.#unsubscribeAgent !== undefined;
-		const queuedContinuation =
-			canDrain &&
-			!this.#queuedMessageDrainBlocked &&
-			this.#canAutoContinueForFollowUp() &&
-			this.agent.hasQueuedMessages();
-		const ircContinuation = this.#ircContinuationWillFollow();
-		const emitted = queuedContinuation || ircContinuation ? { ...event, isTerminal: false } : event;
-		// A queued steer or follow-up runs on its own and settles with its own end; only the IRC
-		// continuation can be folded away by an interrupt before any turn starts.
-		this.#continuationAgentEnd = ircContinuation && !queuedContinuation ? emitted : undefined;
+		const continues = this.#queuedContinuationWillFollow() || this.#ircContinuationWillFollow();
+		const emitted = continues ? { ...event, isTerminal: false } : event;
+		// Any continuation can be cancelled before its turn starts (disposal, an interrupt that
+		// withdraws the queue, a skipped resume), so the end held open for it is recorded:
+		// #settleCancelledContinuation publishes it terminal once nothing owes that turn.
+		this.#continuationAgentEnd = continues ? emitted : undefined;
 		this.#emit(emitted);
 	}
 
@@ -2322,7 +2315,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * end another live record owns.
 	 */
 	#settleCancelledContinuation(): void {
-		if (!this.#continuationAgentEnd || this.#ircContinuationOwed()) return;
+		if (!this.#continuationAgentEnd || this.#continuationOwed()) return;
 		this.#publishOpenContinuationTerminal();
 	}
 
@@ -2336,14 +2329,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Whether anything still owes this session the turn an open `agent_end` was left for, which is
-	 * the only question {@link #settleCancelledContinuation} may act on. Records a wake or a send
-	 * has already given to a turn count here, also once disposal has begun: that turn's own end
-	 * supersedes the open one ({@link #settleAgentEnd}), and until it does nobody else may publish
-	 * it — otherwise one path's failure ends a run while the turn it was held open for is still
-	 * streaming. Disposal cancels only the future work {@link #ircContinuationWillFollow} counts.
+	 * the only question {@link #settleCancelledContinuation} may act on. A turn already claimed owes
+	 * it whatever happens next, disposal included: while the core runs, while its own `agent_end`
+	 * maintenance has not settled, or while records a wake or send gave it are in that turn. Its
+	 * own end supersedes the open one ({@link #settleAgentEnd}); until it does nobody else may
+	 * publish it, or one path's decision ends a run while the turn it was held open for is still
+	 * streaming. Disposal cancels only the work no turn has claimed yet: a resume being prepared,
+	 * a queued steer or follow-up, and the IRC records and admissions
+	 * {@link #ircContinuationWillFollow} counts.
 	 */
-	#ircContinuationOwed(): boolean {
-		return this.#recordsInTurn > 0 || this.#ircContinuationWillFollow();
+	#continuationOwed(): boolean {
+		if (this.#recordsInTurn > 0 || this.agent.state.isStreaming || this.#inFlightAgentEndMaintenance.size > 0) {
+			return true;
+		}
+		if (this.#isDisposed) return false;
+		return (
+			this.#activeAgentContinue !== undefined ||
+			this.#queuedContinuationWillFollow() ||
+			this.#ircContinuationWillFollow()
+		);
+	}
+
+	/** Whether a queued steer or follow-up will start the next turn on its own. */
+	#queuedContinuationWillFollow(): boolean {
+		// A disposed session starts no turn (#scheduleAgentContinue refuses it), so a message it
+		// leaves queued is no continuation, as #ircContinuationWillFollow rules for IRC records.
+		return (
+			!this.#isDisposed &&
+			this.#unsubscribeAgent !== undefined &&
+			!this.#queuedMessageDrainBlocked &&
+			this.#canAutoContinueForFollowUp() &&
+			this.agent.hasQueuedMessages()
+		);
 	}
 
 	/**
@@ -2872,6 +2889,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let turnError: unknown;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
+					// The builder and the observer above are outside callbacks and can end the
+					// session: the turn is unclaimed, so disposal keeps the delivery without one.
+					if (this.#isDisposed) {
+						this.#recordWithoutTurn(messages);
+						return;
+					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -4523,6 +4546,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();
+			// This turn's end is published: an end it held open settles if nothing else owes it.
+			this.#settleCancelledContinuation();
 		}
 	};
 
@@ -5774,6 +5799,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			schedulerToken: request.schedulerToken,
 		});
 		request.options.onSkip?.(reason);
+		// A skipped resume runs no turn: an end held open for it settles if nothing else owes it.
+		this.#settleCancelledContinuation();
 	}
 
 	#handleAgentContinueOutcome(outcome: AgentContinueOutcome, request: ScheduledAgentContinueRequest): void {
@@ -5824,6 +5851,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
+					// The observer is an outside callback and can end the session: the turn is unclaimed.
+					if (this.#isDisposed) return { status: "skipped", reason: "session-unavailable" };
 					await this.agent.continue(signal);
 					return { status: "completed" };
 				} catch (error) {
@@ -10022,8 +10051,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
 			}
+			let claimed: boolean;
 			try {
-				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
+				claimed = await this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when THIS
 					// client-owned run goes live (never on a busy-retry that
@@ -10032,10 +10062,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
 				});
-				await run;
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
 			}
+			// Disposal cancelled the claim: the prompt goes back to its caller as a dropped one.
+			if (!claimed) return false;
 			if (!options?.skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery(generation);
 			}

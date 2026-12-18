@@ -2120,6 +2120,36 @@ describe("advisor", () => {
 			expect(promptText(promptInputs[0])).toContain("first");
 		});
 
+		it("does not prompt the advisor when its update hook disposes the runtime", async () => {
+			const promptInputs: Array<string | AgentMessage[]> = [];
+			const updateStarted = Promise.withResolvers<void>();
+			const agent: AdvisorAgent = {
+				prompt: async input => {
+					promptInputs.push(input);
+				},
+				abort: () => {},
+				reset: () => {},
+				state: { messages: [] },
+			};
+			const messages: AgentMessage[] = [{ role: "user", content: "hello", timestamp: 1 } as AgentMessage];
+			const live: { runtime?: AdvisorRuntime } = {};
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				// The hook reaches the primary session's listeners, which can end the session and its advisors.
+				beginAdvisorUpdate: () => {
+					live.runtime?.dispose();
+					updateStarted.resolve();
+				},
+			};
+			const runtime = new AdvisorRuntime(agent, host);
+			live.runtime = runtime;
+			runtime.onTurnEnd();
+			await updateStarted.promise;
+			await Promise.resolve();
+
+			expect(promptInputs).toHaveLength(0);
+		});
+
 		it("excludes advisor custom messages from the rendered delta", async () => {
 			const promptInputs: Array<string | AgentMessage[]> = [];
 			const { promise: promptStarted, resolve: startPrompt } = Promise.withResolvers<void>();

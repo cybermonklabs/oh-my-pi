@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, type SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -1587,5 +1587,29 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			]);
 			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(withOutput)).toBe(false);
 		});
+	});
+
+	it("claims no prompt turn after the session is disposed while it waits out a busy agent", async () => {
+		let disposed = false;
+		let claims = 0;
+		const host: TurnRecoveryHost = {
+			...createHost(model, modelRegistry),
+			agent: {
+				state: { messages: [] },
+				prompt: () => {
+					claims++;
+					return claims === 1 ? Promise.reject(new AgentBusyError()) : Promise.resolve();
+				},
+				// The run it waits behind ends, and a listener of that end disposes the session.
+				waitForIdle: async () => {
+					disposed = true;
+				},
+			} as never,
+			isDisposed: () => disposed,
+		};
+		const recovery = new TurnRecovery(host);
+
+		expect(await recovery.promptAgentWithIdleRetry([], undefined)).toBe(false);
+		expect(claims).toBe(1);
 	});
 });

@@ -1362,6 +1362,13 @@ export class AdvisorRuntime {
 				const contextWasFresh = resetContext || recoveringOverflow || messageSnapshot === 0;
 				try {
 					this.host.beginAdvisorUpdate?.(wip);
+					// The hook can reach the primary session's listeners, which may dispose this runtime:
+					// the batch, not prompted yet, is dropped as the check above drops it.
+					if (this.disposed) {
+						this.#backlog = Math.max(0, this.#backlog - finalTurns);
+						this.#notifyWaiters();
+						continue;
+					}
 					// Candidate 4 (multi-message split): deliver the Session update as
 					// multiple user messages so the provider prompt cache can
 					// incrementally hit each appended message (cache_read grows with

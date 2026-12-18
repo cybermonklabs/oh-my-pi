@@ -2269,4 +2269,110 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(context).toContain("CARD_OBSERVED_DISPOSE");
 		expect(agentEnds).toEqual([false, true]);
 	});
+
+	/** Registers an idle background delivery kind whose `build` runs `onBuild` before returning its message. */
+	function registerDelivery(target: AgentSession, onBuild?: () => void): void {
+		target.yieldQueue.register<string>("test-delivery", {
+			build: entries => {
+				onBuild?.();
+				return {
+					role: "custom",
+					customType: "test-delivery",
+					content: entries.join("\n"),
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				};
+			},
+		});
+	}
+
+	it("starts no idle delivery turn when the delivery's builder disposes the session", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		registerDelivery(session, () => session.beginDispose());
+		void session.yieldQueue.enqueueWithReceipt("test-delivery", "DELIVERY_BUILT_AT_DISPOSE").catch(() => {});
+		await settle(session);
+
+		// The delivery is kept in the transcript without the turn disposal cancelled.
+		expect(persisted(session, "DELIVERY_BUILT_AT_DISPOSE")).toBe(true);
+		await session.dispose();
+		expect(mock.calls).toHaveLength(0);
+		expect(agentEnds).toEqual([]);
+	});
+
+	it("starts no idle delivery turn when its turn observer disposes the session", async () => {
+		const { session, mock, agentEnds } = await createHarness();
+		registerDelivery(session);
+		session.setIrcWakeTurnObserver(() => {
+			session.beginDispose();
+			return undefined;
+		});
+		void session.yieldQueue.enqueueWithReceipt("test-delivery", "DELIVERY_OBSERVED_AT_DISPOSE").catch(() => {});
+		await settle(session);
+
+		expect(persisted(session, "DELIVERY_OBSERVED_AT_DISPOSE")).toBe(true);
+		await session.dispose();
+		expect(mock.calls).toHaveLength(0);
+		expect(agentEnds).toEqual([]);
+	});
+
+	it("starts no queued resume when its turn observer disposes the session, and ends the run once", async () => {
+		let queued = false;
+		const harness = await createHarness(async () => {
+			if (queued) return;
+			queued = true;
+			// After the run's last queue poll: only a queued resume delivers this steer.
+			await harness.session.sendCustomMessage(card("STEER_AT_STOP"));
+		});
+		const { session, mock, agentEnds } = harness;
+		session.setIrcWakeTurnObserver(() => {
+			session.beginDispose();
+			return undefined;
+		});
+		await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+		await settle(session);
+		await session.dispose();
+
+		// The run's end was left open for the resume; disposal cancelled it, so that end settles.
+		expect(mock.calls).toHaveLength(1);
+		expect(agentEnds).toEqual([false, true]);
+	});
+
+	it("settles the end a queued steer held open when an interrupt withdraws that steer before its resume starts", async () => {
+		let queued = false;
+		const harness = await createHarness(async () => {
+			if (queued) return;
+			queued = true;
+			await harness.session.sendCustomMessage(card("STEER_WITHDRAWN"));
+		});
+		const { session, mock, agentEnds } = harness;
+		// Holds the resume in its preparation, before it claims a turn.
+		const resumeReached = Promise.withResolvers<void>();
+		const releaseResume = Promise.withResolvers<void>();
+		const restoreSpy = spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementation(
+			async () => {
+				resumeReached.resolve();
+				await releaseResume.promise;
+				return false;
+			},
+		);
+		try {
+			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			await resumeReached.promise;
+			expect(agentEnds).toEqual([false]);
+
+			// An editor-restoring Esc takes the steer back: nothing is left for the resume to run.
+			session.clearQueue({ forInterrupt: true });
+			const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+			releaseResume.resolve();
+			await aborted;
+			await settle(session);
+		} finally {
+			releaseResume.resolve();
+			restoreSpy.mockRestore();
+		}
+
+		expect(mock.calls).toHaveLength(1);
+		expect(agentEnds).toEqual([false, true]);
+	});
 });
