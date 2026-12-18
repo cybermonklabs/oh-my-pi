@@ -1182,10 +1182,14 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// 0) and has no `syscall` file (`still::switches_absent`,
 /// `still::calls_absent`). Every caller (`process_signals`' INT test among
 /// them) has only that there; a signal that comes early there is a flaky
-/// failure, not a false pass. On macOS the first holds with `pti_csw`,
-/// which XNU sums one thread at a time, and the second has no reading (no
-/// wait channel in `proc_threadinfo`); obash spawns on its engine thread
-/// there, with no handoff before its wait.
+/// failure, not a false pass. So there one look that finds every thread
+/// blocked ends the wait (`still::Looks::take`): a second look would see
+/// only the threads and their `sched_yield` calls, and require them the
+/// same, which a command that polls (a new `/bin/sleep` each 10 ms) does
+/// not keep for two looks of gVisor's `/proc`. On macOS the first holds
+/// with `pti_csw`, which XNU sums one thread at a time, and the second has
+/// no reading (no wait channel in `proc_threadinfo`); obash spawns on its
+/// engine thread there, with no handoff before its wait.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked(pid: i32) {
 	wait_blocked_window(pid);
@@ -1193,7 +1197,9 @@ pub fn wait_blocked(pid: i32) {
 
 /// [`wait_blocked`], returning the span its two last looks prove every
 /// thread blocked in, from the end of the first to the start of the
-/// second, in `CLOCK_MONOTONIC` nanoseconds ([`now`]).
+/// second, in `CLOCK_MONOTONIC` nanoseconds ([`now`]); where no context
+/// switch is counted (gVisor), the span of its one last look, which proves
+/// each thread blocked only at its own read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked_window(pid: i32) -> (u64, u64) {
 	wait_looks(pid, still::Looks::default(), true)

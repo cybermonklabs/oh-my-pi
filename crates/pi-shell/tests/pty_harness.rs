@@ -410,6 +410,72 @@ fn hand_off(file: &std::path::Path) {
 	std::fs::write(file, "").expect("make the file");
 }
 
+/// The variable that makes this test binary, run again, the process of
+/// [`where_no_switch_is_counted_one_look_ends_the_wait`]: the file it makes
+/// once its threads yield.
+#[cfg(target_os = "linux")]
+const YIELDING: &str = "PI_SHELL_TEST_YIELDING";
+
+/// The threads of [`where_no_switch_is_counted_one_look_ends_the_wait`]'s
+/// process that each yield (`sched_yield`) and sleep a millisecond, again
+/// and again.
+#[cfg(target_os = "linux")]
+const YIELDERS: usize = 8;
+
+/// Where no context switch is counted (gVisor), `wait_blocked` ends at one
+/// look that finds every thread blocked, also for a process whose counts
+/// move between any two looks. gVisor counts a thread's `sched_yield`
+/// calls alone, as its voluntary switches (`still::switches_absent`); the
+/// process, this test binary run again, has [`YIELDERS`] threads that each
+/// yield and sleep a millisecond in a loop, so some count moves between
+/// two looks 3 ms apart (the wait's gap), while each thread is asleep at
+/// nearly every read; its first thread blocks reading its standard input.
+/// A wait that needs the same threads with the same counts in two looks
+/// never ends here and fails at its bound, as `process_signals`' INT test
+/// did as root under gVisor once in 300 runs: there the shell's command
+/// forks `/bin/sleep 0.01` in a loop, so each look found another `sleep`
+/// (Job builds/infra-psigint-r13-gvisor-root-p9q4n).
+///
+/// Held where context switches are counted: there two looks with the same
+/// counts prove a moment when all were blocked, and this process has none,
+/// so the test prints its `COUNTED:` line and makes no run.
+#[cfg(target_os = "linux")]
+#[test]
+fn where_no_switch_is_counted_one_look_ends_the_wait() {
+	const NAME: &str = "where_no_switch_is_counted_one_look_ends_the_wait";
+	if let Some(file) = std::env::var_os(YIELDING) {
+		for _ in 0..YIELDERS {
+			std::thread::spawn(|| {
+				loop {
+					std::thread::yield_now();
+					std::thread::sleep(Duration::from_millis(1));
+				}
+			});
+		}
+		std::fs::write(file, "").expect("make the file");
+		let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
+		return;
+	}
+	if pty_support::switches_absent().is_none() {
+		println!("COUNTED: this system counts context switches; wait_blocked takes two looks here");
+		return;
+	}
+	let dir = tempfile::tempdir().expect("a directory for the file");
+	let file = dir.path().join("yielding");
+	let mut child = rerun(NAME, YIELDING, &file);
+	wait_for_file(&file, "the threads never started");
+	let pid = i32::try_from(child.id()).expect("a pid");
+	let began = Instant::now();
+	let (from, to) = pty_support::wait_blocked_window(pid);
+	let took = began.elapsed();
+	child.kill().expect("kill the process");
+	child.wait().expect("reap the process");
+	assert!(
+		from <= to && took < TIMEOUT,
+		"wait_blocked for process {pid} took {took:?} and gave the look from {from} to {to} (ns)"
+	);
+}
+
 /// The variable that makes this test binary, run again, fork the process
 /// of [`wait_parked_waits_for_the_poll_not_a_futex_before_it`]: the file it
 /// makes as it starts.

@@ -11,7 +11,8 @@ use super::children;
 /// The pause between the two looks of [`super::wait_blocked`] and
 /// [`super::wait_until_it_waits`]. Short, so that a command that polls (a
 /// loop around `/bin/sleep 0.01`, whose shell wakes every 10 ms) is found
-/// still between two of its wakes.
+/// still between two of its wakes. Where no context switch is counted
+/// (gVisor) one look ends the wait ([`Looks::take`]).
 pub(super) const LOOK_GAP: Duration = Duration::from_millis(3);
 
 /// The pause after a look that found a thread running.
@@ -46,6 +47,21 @@ impl Looks {
 	/// `CLOCK_MONOTONIC` nanoseconds ([`now`]). No thread switched between
 	/// its reads in the two looks, so every thread was blocked all through
 	/// that span ([`look_itself`]).
+	///
+	/// Where no context switch is counted ([`uncounted`]: gVisor), a look
+	/// that finds every thread blocked is the wait's end, and its span is
+	/// the look itself, from its start to its end: each thread was blocked
+	/// at its own read, and nothing more can be read there. gVisor counts a
+	/// thread's `sched_yield` calls alone, so a second look would miss every
+	/// other run between the two and require only the same threads with the
+	/// same yields: no proof the wait needs, and one a tree that polls
+	/// breaks. A shell that forks `/bin/sleep 0.01` in a loop has a new
+	/// thread each 10 ms or so, and two looks of gVisor's `/proc` (each read
+	/// a round trip into its kernel) with [`LOOK_GAP`] between can take
+	/// longer than that. Each look then found another `sleep`, and the wait
+	/// ran out at its bound with nothing running (`process_signals`' INT
+	/// test as root under gVisor, Job
+	/// builds/infra-psigint-r13-gvisor-root-p9q4n).
 	pub(super) fn take(&mut self, pid: i32, below: bool) -> (Option<(u64, u64)>, Vec<Running>) {
 		let (mut running, mut still) = (Vec::new(), Vec::new());
 		let start = now();
@@ -59,6 +75,9 @@ impl Looks {
 		if !running.is_empty() {
 			self.last = None;
 			return (None, running);
+		}
+		if uncounted() {
+			return (Some((start, end)), running);
 		}
 		let window = match &self.last {
 			Some((seen, ended)) if *seen == still => Some((*ended, start)),
@@ -123,7 +142,8 @@ fn look_below(
 /// kernel refused as busy (`ETXTBSY`), which waits on a timer before its
 /// next try with no process started yet ([`super::wait_blocked`]). A
 /// stopped obash is parked. Where no thread's system call can be read
-/// (gVisor has no `/proc/PID/task/TID/syscall`), only the two looks hold.
+/// (gVisor has no `/proc/PID/task/TID/syscall`), only each thread's state
+/// at its read holds ([`Looks::take`] ends at one look there).
 #[cfg(target_os = "linux")]
 fn look_itself(
 	pid: i32,
@@ -279,6 +299,15 @@ pub(super) fn task_counts(pid: i32) -> Option<(i32, u64)> {
 	// SAFETY: proc_pidinfo filled it when it returned its size.
 	let info = (got == want).then(|| unsafe { info.assume_init() })?;
 	Some((info.pti_numrunning, u64::try_from(info.pti_csw).unwrap_or(0)))
+}
+
+/// Whether this system counts no thread's context switches
+/// ([`switches_absent`], probed once per test process): gVisor. A look's
+/// counts prove nothing there ([`Looks::take`]).
+fn uncounted() -> bool {
+	static UNCOUNTED: std::sync::LazyLock<bool> =
+		std::sync::LazyLock::new(|| switches_absent().is_some());
+	*UNCOUNTED
 }
 
 /// Where a thread's context switches are not counted, the `ABSENT:` line a
