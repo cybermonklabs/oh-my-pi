@@ -44,6 +44,7 @@
 
 ### Fixed
 
+- A run that accepted a refusal starts no later tool call's `beforeToolCall` hook ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Queue, pause and event listeners that throw unprintable values no longer stop later listeners or fail the operation that notified them ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Accepted run refusals stop further input preparation and provider-start commits, including after credential or pause waits, and return unaccepted queued input to its queue without committing its preview ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A run whose input recording fails with an unprintable value while the run ends on another failure now rejects with that failure instead of a `TypeError` ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))

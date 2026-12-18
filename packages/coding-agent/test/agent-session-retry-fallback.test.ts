@@ -12176,7 +12176,20 @@ describe("AgentSession retry fallback", () => {
 				["assistant", "error", expect.stringContaining(`Usage preflight blocked: reserve reached for ${SONNET}`)],
 			]);
 			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toHaveLength(1);
-			expect(agent.peekFollowUpQueue()).toHaveLength(1);
+			// The refused request carried the first follow-up: it stays queued but withheld, so no dequeue takes it.
+			const texts = (messages: readonly AgentMessage[]): string[] =>
+				messages.flatMap(message => {
+					if (message.role !== "user") return [];
+					if (typeof message.content === "string") return [message.content];
+					return message.content.flatMap(part => (part.type === "text" ? [part.text] : []));
+				});
+			expect({
+				queued: texts(agent.peekFollowUpQueue()),
+				deliverable: texts(agent.peekNextFollowUpBatch()),
+			}).toEqual({
+				queued: ["A first user follow-up", "A second user follow-up"],
+				deliverable: ["A second user follow-up"],
+			});
 		});
 
 		/** Error text that reads as a transient provider failure: turn recovery retries a turn that ends with it. */

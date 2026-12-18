@@ -1125,7 +1125,7 @@ function logRefusedRollbackFailure(error: unknown): void {
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
 type AgentEndSettleOptions = { willContinue?: boolean; awaitingAsyncWork?: boolean };
 
-type PostPromptSkipReason = "aborted" | "stale-generation";
+type PostPromptSkipReason = "aborted" | "stale-generation" | "refused";
 
 /** Request inputs outside the transcript that are part of the prompt cache key. */
 interface PromptCacheShape {
@@ -1235,6 +1235,8 @@ type ScheduledAgentContinueOptions = {
 	 * no run, so no hidden prompt it carries is recorded.
 	 */
 	refusalEndsRun?: true;
+	/** A fresh run, not an automatic continuation: see {@link AgentSession} `#schedulePostPromptTask`. */
+	freshRun?: true;
 };
 
 type ScheduledAgentContinueRequest = {
@@ -3939,13 +3941,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// run's record is taken before the preparation awaits: a refusal it makes ends this run's request.
 		const detachMemoryAdmission = this.agent.addBeforeModelCallHook(async (signal, context) => {
 			const recordRunRefusal = this.#runRecorder("dispatchRefusals");
-			let cohorts: Set<QueuedMessageCohort> | undefined;
-			let recorded: Set<AgentMessage> | undefined;
-			for (const message of context.messages) {
-				const cohort = this.#queuedMessageCohorts.get(message);
-				if (cohort && !(recorded ??= new Set(this.agent.state.messages)).has(message))
-					(cohorts ??= new Set()).add(cohort);
-			}
+			const cohorts = this.#unrecordedQueuedCohorts(context);
 			const ready = await this.#memory.prepareMemoryRequest(signal, error => {
 				if (cohorts) {
 					for (const cohort of cohorts) this.#withholdRefusedBatch(cohort);
@@ -4222,6 +4218,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					},
 					{
 						delayMs: 1,
+						freshRun: true,
 						onSkip: () => this.yieldQueue.cancelIdleFlushScheduling(),
 					},
 				);
@@ -7488,7 +7485,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"priority",
 					);
 				}
+				// A run that already accepted its refusal: the notice TTSR queues for this message is that run's input.
+				const queuedBefore =
+					firstRunRefusal(stopState) === undefined ? undefined : new Set(this.agent.peekFollowUpQueue());
 				this.#ttsr.onAssistantMessageEnd(assistantMsg);
+				if (queuedBefore) this.#withholdAutomaticInput(queuedBefore);
 				if (this.#handoff.isGeneratingHandoff) {
 					const completion = this.#maintenance.runningSpeculationCompletion("handoff");
 					if (completion) {
@@ -8098,12 +8099,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 	}
 
+	/**
+	 * Schedules `task` as a continuation of the run current now. A task without `freshRun` is automatic: once that run
+	 * accepted a refusal ({@link firstRunRefusal}), it starts nothing and is skipped as `"refused"`, and the signal it
+	 * gets aborts as the run accepts one, so each wait in the task ends on it and the checks after the wait read it.
+	 * A `freshRun` task starts its turn as a fresh run under fresh admission: an explicit call of the host (a resume, a
+	 * retry, an answer given again), or input from outside the run (the user's queued input, a job's result).
+	 */
 	#schedulePostPromptTask(
 		task: (signal: AbortSignal) => Promise<void>,
-		options?: { delayMs?: number; generation?: number; onSkip?: (reason: PostPromptSkipReason) => void },
+		options?: {
+			delayMs?: number;
+			generation?: number;
+			freshRun?: true;
+			onSkip?: (reason: PostPromptSkipReason) => void;
+		},
 	): void {
 		const delayMs = options?.delayMs ?? 0;
-		const signal = this.#postPromptTasksAbortController.signal;
+		const stopState = this.#agentRunStopState;
+		const cancellation = this.#postPromptTasksAbortController.signal;
+		const signal = options?.freshRun
+			? cancellation
+			: AbortSignal.any([cancellation, this.#agentRefusalOf(stopState).controller.signal]);
+		const skipped = (): boolean => {
+			if (!options?.freshRun && firstRunRefusal(stopState) !== undefined) {
+				options?.onSkip?.("refused");
+				return true;
+			}
+			if (!signal.aborted) return false;
+			options?.onSkip?.("aborted");
+			return true;
+		};
 		// A scheduled task is detached from the operation that scheduled it (a compaction command's continuation, an
 		// auto-continue, a queued drain): it starts with no refusal scope (`refusal-scope.ts`).
 		const scheduled = runOutsideRefusalScope(async () => {
@@ -8111,14 +8137,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				try {
 					await scheduler.wait(delayMs, { signal });
 				} catch {
-					if (signal.aborted) options?.onSkip?.("aborted");
+					skipped();
 					return;
 				}
 			}
-			if (signal.aborted) {
-				options?.onSkip?.("aborted");
-				return;
-			}
+			if (skipped()) return;
 			if (options?.generation !== undefined && this.#promptGeneration !== options.generation) {
 				options.onSkip?.("stale-generation");
 				return;
@@ -8129,6 +8152,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#skipAgentContinue(reason: AgentContinueSkipReason, request: ScheduledAgentContinueRequest): void {
+		// Whichever check stopped it first, an automatic continuation of a run that accepted a refusal ends as refused.
+		if (!request.options.freshRun && firstRunRefusal(request.stopState) !== undefined) reason = "refused";
 		logger.debug("agent.continue skipped after scheduling", {
 			reason,
 			source: request.options.source,
@@ -8137,9 +8162,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A guard can reject a continuation before maintenance publishes its settle.
 		if (
 			reason === "should-continue-false" ||
+			reason === "refused" ||
 			(reason === "session-unavailable" && this.#maintenance.isRewritingHistory)
 		) {
-			this.#recordDroppedContinuation(request.stopState, request.generation);
+			this.#recordDroppedContinuation(request.stopState, request.generation, reason === "refused");
 		}
 		request.options.onSkip?.(reason);
 	}
@@ -8155,7 +8181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#recordDroppedContinuation(stopState: AgentRunStopState, generation: number): void {
+	#recordDroppedContinuation(stopState: AgentRunStopState, generation: number, refused = false): void {
 		if (
 			generation !== this.#promptGeneration ||
 			this.#abortInProgress ||
@@ -8164,7 +8190,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		const continuation = this.#maintenance.isRewritingHistory ? "refused" : "allowed";
+		// The run's stop hook hears of its stop, but sends nothing: no continuation of a refused run starts.
+		const continuation = refused || this.#maintenance.isRewritingHistory ? "refused" : "allowed";
 		if (stopState.droppedContinuation !== "refused") {
 			stopState.droppedContinuation = continuation;
 		}
@@ -8361,10 +8388,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const generation = this.#promptGeneration;
 		const cohort = this.#captureQueuedMessageCohort();
+		// The batches this run dequeued for the request: a denial is the refusal of the request that carries them.
+		const dequeued = this.#unrecordedQueuedCohorts(context);
 		let allowed: boolean;
 		try {
 			allowed = await this.#runUsageAwarePreflight(signal, undefined, false, error => {
 				this.#settleQueuedMessageHold(cohort, true);
+				if (dequeued) {
+					for (const batch of dequeued) this.#withholdRefusedBatch(batch);
+				}
 				onUsageDenial(error);
 			});
 		} catch (error) {
@@ -8694,6 +8726,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			{
 				delayMs: options.delayMs,
 				generation: options.generation,
+				freshRun: options.freshRun,
 				onSkip: reason => this.#skipAgentContinue(reason, request),
 			},
 		);
@@ -8779,7 +8812,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!started) this.#recordDroppedContinuation(stopState, generation);
 				}
 			},
-			{ generation },
+			{
+				generation,
+				onSkip: reason => {
+					if (reason === "refused") this.#recordDroppedContinuation(stopState, generation, true);
+				},
+			},
 		);
 		return true;
 	}
@@ -9542,9 +9580,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Both denial kinds end the run's active call; their separate records preserve their routing behavior. The
 			// run's refusal signal aborts as the first one is accepted, with its value, never on a cancellation.
-			const record = (stopState[field] ??= recordDispatchRefusal(undefined, error =>
-				this.#agentRefusalOf(stopState).controller.abort(error),
-			));
+			const record = (stopState[field] ??= recordDispatchRefusal(undefined, error => {
+				this.#withholdAutomaticInput();
+				this.#agentRefusalOf(stopState).controller.abort(error);
+			}));
 			record.refuse(value);
 		};
 	}
@@ -10951,6 +10990,52 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const message of cohort.followUp) this.#queuedMessageCohorts.set(message, cohort);
 			this.agent.suppressCurrentRunMessages(cohort.followUp);
 		}
+	}
+
+	/**
+	 * The queue cohorts of the batches `context` took that the transcript has not recorded: the queued input the
+	 * request built from `context` carries.
+	 */
+	#unrecordedQueuedCohorts(context: AgentContext): Set<QueuedMessageCohort> | undefined {
+		let cohorts: Set<QueuedMessageCohort> | undefined;
+		let recorded: Set<AgentMessage> | undefined;
+		for (const message of context.messages) {
+			const cohort = this.#queuedMessageCohorts.get(message);
+			if (cohort && !(recorded ??= new Set(this.agent.state.messages)).has(message))
+				(cohorts ??= new Set()).add(cohort);
+		}
+		return cohorts;
+	}
+
+	/**
+	 * Withholds the queued messages the agent or an extension queued itself, except those in `kept`, for a run that
+	 * accepted its refusal: what is queued as it accepts it, and what TTSR queues for one of its messages afterwards.
+	 * That input is the refused run's, so no turn the session starts after the refusal (a drain of the user's untouched
+	 * input, a job's result) takes it; input queued after the refusal keeps its own eligibility. A user's prompt and its
+	 * companions are the user's input; a message already in a cohort keeps that cohort. Explicit input releases what
+	 * this withholds, as it releases the input a refused request reached.
+	 */
+	#withholdAutomaticInput(kept?: ReadonlySet<AgentMessage>): void {
+		let cohort: QueuedMessageCohort | undefined;
+		const withhold = (queue: readonly AgentMessage[]): void => {
+			for (const message of queue) {
+				if (
+					kept?.has(message) ||
+					this.#queuedMessageCohorts.has(message) ||
+					isUserAuthoredQueuedMessage(message) ||
+					isHiddenUserCompanion(message)
+				)
+					continue;
+				cohort ??= {
+					releaseEpoch: this.#queuedMessageReleaseEpoch,
+					holdEpoch: this.#queuedMessageHoldEpoch,
+					withheld: true,
+				};
+				this.#queuedMessageCohorts.set(message, cohort);
+			}
+		};
+		withhold(this.agent.peekSteeringQueue());
+		withhold(this.agent.peekFollowUpQueue());
 	}
 
 	#reconcileQueuedMessageDrain(): void {
@@ -13030,7 +13115,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A person's continue releases withheld input; an inside continuation only retries its own work.
 			this.#allowQueuedMessageDrainRetry();
 			this.#releaseWithheldFor(origin, false);
-			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
+			this.#scheduleAgentContinue({
+				source: "manual-continue",
+				turnRecords: [prompt],
+				refusalEndsRun: true,
+				freshRun: true,
+			});
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
 		}
@@ -15778,6 +15868,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a refused request reached) leaves the drain no turn to start.
 		this.#scheduleAgentContinue({
 			source: "queued-message-drain",
+			// The drain takes only what a refusal left deliverable: the user's input that no refused request reached.
+			freshRun: true,
 			hasQueuedInput: () => !this.#queuedMessageDrainBlocked && this.#hasEligibleQueueDrainInput(),
 			shouldContinue: () => {
 				this.#queuedMessageDrainScheduled = false;
@@ -15936,14 +16028,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return delivered;
 	}
 
-	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean): void {
+	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean, freshRun = false): void {
 		this.#pushPendingNextTurnMessage(message);
 		if (!triggerTurn) return;
 		const generation = this.#promptGeneration;
-		if (this.#scheduledHiddenNextTurnGeneration === generation) {
+		// A trigger from outside the session schedules its own turn: one scheduled before it may be automatic.
+		if (this.#scheduledHiddenNextTurnGeneration === generation && !freshRun) {
 			return;
 		}
 		this.#scheduledHiddenNextTurnGeneration = generation;
+		const scheduledStopState = this.#agentRunStopState;
 		this.#schedulePostPromptTask(
 			async () => {
 				if (this.#scheduledHiddenNextTurnGeneration === generation) {
@@ -15969,10 +16063,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			{
 				generation,
-				onSkip: () => {
+				freshRun: freshRun ? true : undefined,
+				onSkip: reason => {
 					if (this.#scheduledHiddenNextTurnGeneration === generation) {
 						this.#scheduledHiddenNextTurnGeneration = undefined;
 					}
+					// A refused run's continuation is dropped as one whose setup failed: the run's end settles terminal.
+					const end = scheduledStopState.hiddenContinuationEnd;
+					if (reason === "refused" && end?.promptSequence === this.#promptSequence) end.dropped = true;
 				},
 			},
 		);
@@ -16490,7 +16588,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// from another prompt's setup claims nothing (that prompt decides).
 			outcome.sessionClaimed = this.agent.state.isStreaming;
 			if (options?.deliverAs === "nextTurn") {
-				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
+				this.#queueHiddenNextTurnMessage(
+					normalizedAppMessage,
+					options?.triggerTurn ?? false,
+					releasesWithheldInput(options?.origin, true),
+				);
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
@@ -21998,7 +22100,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * guards as every other post-prompt continuation.
 	 */
 	resumeAfterAskReanswer(): void {
-		this.#scheduleAgentContinue({ source: "ask-reanswer" });
+		this.#scheduleAgentContinue({ source: "ask-reanswer", freshRun: true });
 	}
 
 	/**

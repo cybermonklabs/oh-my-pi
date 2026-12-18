@@ -3614,7 +3614,7 @@ async function streamAssistantResponse(
 									finalMessage.stopReason !== "aborted" &&
 									finalMessage.stopReason !== "length"));
 						const preparedDispatch = finalToolCallsCanDispatch
-							? await prepareToolCallDispatch(finalMessage, context, config, requestSignal)
+							? await prepareToolCallDispatch(finalMessage, context, config, requestSignal, owner)
 							: undefined;
 						throwIfCallRefused(finalMessage, true);
 						if (preparedDispatch?.size) {
@@ -3906,7 +3906,7 @@ async function streamAssistantResponse(
 							trailing.stopReason !== "aborted" &&
 							trailing.stopReason !== "length"));
 				const preparedDispatch = finalToolCallsCanDispatch
-					? await prepareToolCallDispatch(trailing, context, config, requestSignal)
+					? await prepareToolCallDispatch(trailing, context, config, requestSignal, owner)
 					: undefined;
 				throwIfCallRefused(trailing, true);
 				if (preparedDispatch?.size) {
@@ -4387,6 +4387,7 @@ async function prepareToolCallDispatch(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
+	owner: AgentRunRefusal | undefined,
 ): Promise<Map<string, PreparedToolCall>> {
 	const { resolveFallbackTool, suggestFallbackToolNames, intentTracing, beforeToolCall } = config;
 	// Unique, non-empty ids first: everything below and every consumer of this
@@ -4445,6 +4446,9 @@ async function prepareToolCallDispatch(
 		if (effectiveArgs === undefined) continue;
 		entry.args = effectiveArgs;
 		if (!beforeToolCall || !tool) continue;
+		// A refused run dispatches no call, so no later call's pre-dispatch hook (an approval, an external change, a
+		// TTSR interrupt) starts once the run accepted its refusal.
+		if (owner?.refusal) break;
 		let beforeResult: BeforeToolCallResult | undefined;
 		try {
 			beforeResult = await beforeToolCall(
@@ -4628,7 +4632,7 @@ async function executeToolCalls(
 	// that bypassed the streamed path is prepared here instead.
 	const preparedDispatch =
 		preparedDispatchByMessage.get(assistantMessage) ??
-		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
+		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal, owner));
 	const speculationCoordinator = SpeculativeOperationCoordinator.take(assistantMessage);
 
 	const records = toolCalls.map(toolCall => {

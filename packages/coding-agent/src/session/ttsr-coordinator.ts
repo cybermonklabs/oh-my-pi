@@ -38,7 +38,8 @@ type TtsrContinueSkipReason =
 	| "stale-generation"
 	| "session-unavailable"
 	| "should-continue-false"
-	| "post-restore-unavailable";
+	| "post-restore-unavailable"
+	| "refused";
 
 /** How long a finishing run waits for in-flight judgments; later verdicts still arrive as asides. */
 const JUDGED_SETTLE_TIMEOUT_MS = 5_000;
@@ -61,7 +62,10 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number; onSkip?: (reason: TtsrContinueSkipReason) => void },
+	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
@@ -352,6 +356,15 @@ export class TtsrCoordinator {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#resumePromise = promise;
 		this.#resumeResolve = resolve;
+	}
+
+	/** Ends the pending interrupt with no continuation: its injections go with it, and the resume gate opens. */
+	#dropInterrupt(): void {
+		this.#abortPending = false;
+		this.#pendingInjections = [];
+		this.#pendingExcerpts = {};
+		this.#perToolInjections.clear();
+		this.resolveResume();
 	}
 
 	#formatAbortReason(rules: Rule[]): string {
@@ -717,11 +730,7 @@ export class TtsrCoordinator {
 				}
 				const targetAssistantIndex = this.#findAssistantIndex(targetTimestamp);
 				if (!this.#abortPending || this.#host.promptGeneration() !== generation || targetAssistantIndex === -1) {
-					this.#abortPending = false;
-					this.#pendingInjections = [];
-					this.#pendingExcerpts = {};
-					this.#perToolInjections.clear();
-					this.resolveResume();
+					this.#dropInterrupt();
 					return;
 				}
 				this.#abortPending = false;
@@ -794,7 +803,15 @@ export class TtsrCoordinator {
 					onError: () => this.resolveResume(),
 				});
 			},
-			{ delayMs: 50 },
+			{
+				delayMs: 50,
+				// The interrupted run accepted a refusal: no continuation follows the interrupt.
+				onSkip: reason => {
+					if (reason !== "refused") return;
+					if (this.#retryToken === retryToken) this.#dropInterrupt();
+					else this.resolveResume();
+				},
+			},
 		);
 		return true;
 	}
