@@ -170,6 +170,11 @@ export type { ShakeMode, ShakeResult } from "./shake-types";
 export interface Prewalk {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * Why `target` stands in for the selector that named it: that selector's chain served (`chainServedNotice`). The
+	 * caller that commits the arm shows it, after its own no-op checks.
+	 */
+	notice?: string;
 }
 
 /**

@@ -4862,14 +4862,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (this.#prewalk.state) return;
 			const prewalk = this.#resolveDefaultPrewalk();
-			if (prewalk) this.#prewalk.arm(prewalk.target, prewalk.thinkingLevel);
+			if (prewalk && this.#prewalk.arm(prewalk.target, prewalk.thinkingLevel) && prewalk.notice) {
+				this.emitNotice("warning", prewalk.notice, "prewalk");
+			}
 		});
 	}
 
 	/**
 	 * Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences,
-	 * and, where the selector's only match is another provider's copy this session will not start on, the chain
-	 * of the selector ({@link resolveTypedModelSelector}), which the session says it armed instead.
+	 * and, where the selector names no model this session may start on, the chain of the selector
+	 * ({@link resolveTypedModelSelector}). Its notice (`Prewalk.notice`) is the caller's to show once it commits the
+	 * arm: a no-op or withdrawn arm shows nothing.
 	 */
 	#resolvePrewalkTarget(selector: string): Prewalk | string {
 		const scoped = this.scopedModels.map(entry => entry.model);
@@ -4879,14 +4882,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			availableModels: scoped.length > 0 ? scoped : undefined,
 		});
-		if (resolved.fallbackNotice) this.emitNotice("warning", resolved.fallbackNotice, "prewalk");
 		const target = resolved.model;
 		if (!target) return resolved.error ?? `model "${selector}" not found`;
 		if (cfgDisabledProviders.get(this.settings).includes(target.provider)) {
 			return `provider "${target.provider}" is disabled`;
 		}
 		if (!this.#modelRegistry.hasConfiguredAuth(target)) return `no API key for ${target.provider}/${target.id}`;
-		return { target, thinkingLevel: resolved.thinkingLevel };
+		return { target, thinkingLevel: resolved.thinkingLevel, notice: resolved.fallbackNotice };
 	}
 
 	/** Resolve the configured startup/new-session handoff using the settings-change selection path. */

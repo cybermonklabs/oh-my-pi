@@ -241,6 +241,7 @@ export class PrewalkCoordinator {
 		}
 		// Like startup, inject guidance at the first completed turn, not into an empty transcript.
 		this.#prewalk = prewalk;
+		if (prewalk.notice) this.#host.emitNotice("warning", prewalk.notice, "prewalk");
 	}
 
 	/** Whether the session still sits on the model and effort `handoff` switched to. */
@@ -419,6 +420,7 @@ export class PrewalkCoordinator {
 				if (this.#autoMode() !== "on" || this.#prewalk !== undefined || this.#isNoop(target)) return;
 				this.#autoArm = target;
 				this.#armPrewalk(target);
+				if (target.notice) this.#host.emitNotice("warning", target.notice, "prewalk");
 			},
 		};
 	}

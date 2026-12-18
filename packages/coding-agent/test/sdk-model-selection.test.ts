@@ -1017,14 +1017,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				const chainEntry = `anthropic/${chainModel.id}`;
 				const startSelector = `anthropic/${startModel.id}`;
 				/**
-				 * A session started on `startSelector`, with `chain` configured for the refused selector. `openai` lists
-				 * nothing unless `openaiListsOthers`: then it lists its other bundled models, but not the selector's id.
+				 * A session started on `startOn` (default `startSelector`), with `chain` configured for the refused
+				 * selector. `openai` lists nothing unless `openaiListsOthers`: then it lists its other bundled models, but
+				 * not the selector's id.
 				 */
 				const withSession = <T>(
 					chain: string[],
 					extraSettings: Record<string, unknown>,
 					body: (context: { session: AgentSession; settings: Settings }) => Promise<T> | T,
-					options: { openaiListsOthers?: boolean } = {},
+					options: { openaiListsOthers?: boolean; startOn?: string } = {},
 				) =>
 					withoutAmbientCredentials(async () => {
 						const authStorage = createInMemoryAuthStorage();
@@ -1056,7 +1057,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							rules: [],
 							preloadedCustomToolPaths: [],
 							toolNames: ["read"],
-							modelPattern: startSelector,
+							modelPattern: options.startOn ?? startSelector,
 						});
 						try {
 							return await body({ session, settings });
@@ -1132,6 +1133,61 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						},
 					);
 					expect(armed).toBe(chainEntry);
+				});
+
+				/** The `prewalk` notices a fresh main session shows for `prewalk.into: <refused selector>`. */
+				const configuredPrewalkNotices = (startOn: string) =>
+					withSession(
+						[chainEntry],
+						{ "prewalk.into": flat.id, "prewalk.enabled": true },
+						async ({ session }) => {
+							const notices: string[] = [];
+							session.subscribe(event => {
+								if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
+							});
+							await session.newSession();
+							const target = session.getPrewalkState()?.target;
+							return { armed: target ? `${target.provider}/${target.id}` : undefined, notices };
+						},
+						{ startOn },
+					);
+
+				test("a configured prewalk target says the refused model was not started once it arms", async () => {
+					const { armed, notices } = await configuredPrewalkNotices(startSelector);
+					expect(armed).toBe(chainEntry);
+					expect(notices).toEqual([expect.stringContaining(`Model "${flat.id}" not started`)]);
+				});
+
+				test("a configured prewalk target the session already runs on arms nothing and shows no chain notice", async () => {
+					// The resolution's notice is the caller's to show after its no-op check: a target the session already
+					// runs on is no handoff, and only says so.
+					const { armed, notices } = await configuredPrewalkNotices(chainEntry);
+					expect(armed).toBeUndefined();
+					expect(notices).toEqual([expect.stringContaining("already matches the active model")]);
+				});
+
+				test("`/prewalk` to the model the session runs on shows no chain notice", async () => {
+					const output = await withSession(
+						[chainEntry],
+						{},
+						async ({ session, settings }) => {
+							const lines: string[] = [];
+							await executeAcpBuiltinSlashCommand(`/prewalk ${flat.id}`, {
+								session,
+								sessionManager: session.sessionManager,
+								settings,
+								cwd: tempDir,
+								output: (text: string) => {
+									lines.push(text);
+								},
+								refreshCommands: () => {},
+								reloadPlugins: async () => {},
+							});
+							return lines;
+						},
+						{ startOn: chainEntry },
+					);
+					expect(output.some(line => line.includes("not started"))).toBe(false);
 				});
 
 				test("`/model` still refuses where the chain is empty", async () => {

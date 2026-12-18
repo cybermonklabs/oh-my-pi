@@ -765,7 +765,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (!runtime.session.modelRegistry.hasConfiguredAuth(target.model)) {
 				return usage(`No API key for ${target.model.provider}/${target.model.id}`, runtime);
 			}
-			if (target.fallbackNotice) await runtime.output(target.fallbackNotice);
 			const targetLabel = `${into} (${target.model.provider}/${target.model.id})`;
 			if (restart) {
 				const from = args[0] ?? cfgPrewalkFrom.get(runtime.settings);
@@ -776,7 +775,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				if (!runtime.session.modelRegistry.hasConfiguredAuth(source.model)) {
 					return usage(`No API key for ${source.model.provider}/${source.model.id}`, runtime);
 				}
-				if (source.fallbackNotice) await runtime.output(source.fallbackNotice);
 				const result = await runtime.session.restartPrewalk(
 					source.model,
 					source.thinkingLevel,
@@ -784,6 +782,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					target.thinkingLevel,
 				);
 				if (result === "rejected") return commandConsumed();
+				// The notices follow the commit: a rejected restart changed nothing to explain.
+				if (source.fallbackNotice) await runtime.output(source.fallbackNotice);
+				if (result === "armed" && target.fallbackNotice) await runtime.output(target.fallbackNotice);
 				const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
 				await runtime.output(
 					result === "armed"
@@ -794,6 +795,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const armed = runtime.session.armPrewalk(target.model, target.thinkingLevel);
 			if (armed) {
+				// The notice follows the arm: a target the session already runs on arms nothing to explain.
+				if (target.fallbackNotice) await runtime.output(target.fallbackNotice);
 				await runtime.output(
 					`Prewalk on: switching to ${target.model.provider}/${target.model.id} at the next edit/write (todo-gated).`,
 				);
