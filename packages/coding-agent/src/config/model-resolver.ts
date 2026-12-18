@@ -2409,6 +2409,13 @@ export interface ResolveCliModelResult {
 	 * itself (`omp bench`) can still start from it.
 	 */
 	refusedSwap?: { model: Model<Api>; thinkingLevel: ConfiguredThinkingLevel | undefined };
+	/**
+	 * A role that names no model (`configuredPatterns` set, no `model`): the first model one of its patterns matched on
+	 * another provider without credentials, refused as a provider swap. That copy is an enabled match the role's
+	 * fallback chain serves in place of, as a model without credentials is, so such a role is no disabled-provider
+	 * refusal even where another of its patterns names a disabled provider.
+	 */
+	refusedRoleMatch?: Model<Api>;
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2505,7 +2512,9 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 			credentials: scope.credentials,
 		}),
 	);
-	if (enabled.model) return enabled;
+	// A role whose enabled patterns matched a refused copy has an enabled match: its chain serves it, so the
+	// disabled-provider refusal below is only for a role, or a selector, whose matches are all on disabled providers.
+	if (enabled.model || enabled.refusedRoleMatch) return enabled;
 
 	// Nothing enabled matched. An explicit `--provider` names its target
 	// directly; otherwise re-resolve unfiltered to see what the selector was
@@ -2656,6 +2665,7 @@ function resolveCliModelInScope(
 					thinkingLevel: undefined,
 					warning: resolved.warning,
 					error: `Model "${trimmedModel}" not found${refusedSwap ? refusedSwapNote(refusedSwap) : ""}. Run "omp models" to see available models.`,
+					...(refusedSwap ? { refusedRoleMatch: refusedSwap } : {}),
 				};
 			}
 		}

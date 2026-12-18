@@ -11,6 +11,7 @@ import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -1687,6 +1688,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					value: string;
 					disabledProviders: string[];
 					keys: string[];
+					/**
+					 * What every path must give: the chain's entry with its notice, or nothing with "provider disabled". A
+					 * refused copy is a match the chain serves, as a model without credentials is; "provider disabled"
+					 * is only for a role whose matches are all on disabled providers.
+					 */
+					expected: "chain served" | "provider disabled";
 				}
 				const shapes: RoleShape[] = [
 					{
@@ -1694,43 +1701,56 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						value: "google/absent-model-xyz-42",
 						disabledProviders: ["google"],
 						keys: [],
+						expected: "chain served",
 					},
 					{
 						name: "disabled match, enabled uncredentialed copy",
 						value: "claude-fable-5-1",
 						disabledProviders: ["anthropic"],
 						keys: [],
+						expected: "chain served",
 					},
 					{
 						name: "keyed model on a disabled provider",
 						value: keyed,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
+						expected: "provider disabled",
 					},
-					{ name: "keyless model on an enabled provider", value: keyless, disabledProviders: [], keys: [] },
+					{
+						name: "keyless model on an enabled provider",
+						value: keyless,
+						disabledProviders: [],
+						keys: [],
+						expected: "chain served",
+					},
 					{
 						name: "mixed: disabled keyed, then keyless",
 						value: `${keyed},${keyless}`,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
+						expected: "chain served",
 					},
 					{
 						name: "mixed: keyless, then disabled keyed",
 						value: `${keyless},${keyed}`,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
+						expected: "chain served",
 					},
 					{
 						name: "mixed: refused copy, then disabled keyed",
 						value: `${flat.id},${keyed}`,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
+						expected: "chain served",
 					},
 					{
 						name: "mixed: disabled keyed, then refused copy",
 						value: `${keyed},${flat.id}`,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
+						expected: "chain served",
 					},
 				];
 				const spellings = [
@@ -1845,9 +1865,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				test("every role shape arms the same model with the same kind of message on every path", async () => {
 					const rows: string[] = [];
 					const disagreements: string[] = [];
+					const unexpected: string[] = [];
 					for (const shape of shapes) {
+						const want =
+							shape.expected === "chain served" ? `${chainEntry}, chain served` : "none, provider disabled";
 						for (const spelling of spellings) {
 							const typed = await decide(shape, spelling, "typed");
+							if (`${typed.armed}, ${typed.kind}` !== want) {
+								unexpected.push(`${shape.name} / ${spelling.target} / typed: ${typed.armed}, ${typed.kind}`);
+							}
 							for (const path of ["launch", "deferred"] as const) {
 								const launched = await decide(shape, spelling, path);
 								rows.push(
@@ -1855,6 +1881,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								);
 								if (launched.armed !== typed.armed || launched.kind !== typed.kind) {
 									disagreements.push(`${shape.name} / ${spelling.target} / ${path}`);
+								}
+								if (`${launched.armed}, ${launched.kind}` !== want) {
+									unexpected.push(
+										`${shape.name} / ${spelling.target} / ${path}: ${launched.armed}, ${launched.kind}`,
+									);
 								}
 							}
 						}
@@ -1866,8 +1897,113 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							...rows,
 						].join("\n"),
 					);
-					expect(disagreements).toEqual([]);
+					expect({ disagreements, unexpected }).toEqual({ disagreements: [], unexpected: [] });
 				}, 600_000);
+			});
+
+			// `--model <role>` at launch (main.ts) and `omp auth-gateway stdio` (`selectorCandidates`) read a role through
+			// `resolveCliModel`, as the prewalk paths above do: a role that lists a refused copy beside a keyed model on a
+			// disabled provider, in either order, serves its chain, and only a role whose every match is on a disabled
+			// provider stops with "provider disabled". `openai` and `anthropic` are keyed, anthropic is disabled, and the
+			// role's chain names openai/gpt-4-turbo.
+			describe("a role beside a disabled provider, at launch and in the stdio gateway", () => {
+				const chainEntry = "openai/gpt-4-turbo";
+				const keyed = "anthropic/claude-fable-5";
+				const shapes = [
+					{ name: "keyed model on a disabled provider", value: keyed, servesChain: false },
+					{ name: "refused copy, then disabled keyed", value: `${flat.id},${keyed}`, servesChain: true },
+					{ name: "disabled keyed, then refused copy", value: `${keyed},${flat.id}`, servesChain: true },
+				];
+				const setup = (value: string) => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					authStorage.keys.setRuntime("anthropic", "anthropic-key");
+					const settings = Settings.isolated({
+						modelRoles: { review: value },
+						"retry.fallbackChains": { review: [chainEntry] },
+						disabledProviders: ["anthropic"],
+					});
+					return { authStorage, modelRegistry, settings };
+				};
+				/** The model `--model <target>` starts on and whether it serves as a fallback, or the launch's exit codes and error output. */
+				const launch = (value: string, target: string) =>
+					withoutAmbientCredentials(async () => {
+						const { authStorage, modelRegistry, settings } = setup(value);
+						const exits: number[] = [];
+						const errors: string[] = [];
+						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+							exits.push(code ?? 0);
+							throw new Error(`launch exited with ${code}`);
+						});
+						vi.spyOn(process.stderr, "write").mockImplementation(((text: string | Uint8Array) => {
+							errors.push(String(text));
+							return true;
+						}) as typeof process.stderr.write);
+						try {
+							const options = await buildCliSessionOptions(
+								parseArgs(["--model", target]),
+								[],
+								SessionManager.inMemory(tempDir),
+								modelRegistry,
+								settings,
+							);
+							vi.restoreAllMocks();
+							const { session } = await createAgentSession({
+								...options,
+								cwd: tempDir,
+								agentDir: tempDir,
+								authStorage,
+								modelRegistry,
+								settings,
+								sessionManager: SessionManager.inMemory(tempDir),
+								disableExtensionDiscovery: true,
+								extensions: [],
+								skills: [],
+								contextFiles: [],
+								promptTemplates: [],
+								slashCommands: [],
+								enableMCP: false,
+								enableLsp: false,
+								skipPythonPreflight: true,
+								rules: [],
+								preloadedCustomToolPaths: [],
+								toolNames: ["read"],
+							});
+							try {
+								return {
+									started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+									isFallback: session.servingModel?.isFallback,
+								};
+							} finally {
+								await session.dispose();
+							}
+						} catch {
+							return { exits, error: errors.join("") };
+						} finally {
+							vi.restoreAllMocks();
+						}
+					});
+
+				for (const shape of shapes) {
+					for (const target of ["@review", "review"]) {
+						test(`\`--model ${target}\`, ${shape.name}: ${shape.servesChain ? "starts on the chain's entry" : "stops with provider disabled"}`, async () => {
+							expect(await launch(shape.value, target)).toEqual(
+								shape.servesChain
+									? { started: chainEntry, isFallback: true }
+									: { exits: [1], error: expect.stringContaining('Provider "anthropic" is disabled') },
+							);
+						});
+					}
+					test(`the stdio gateway's candidates for \`@review\`, ${shape.name}: ${shape.servesChain ? "the chain's entry" : "none"}`, () =>
+						withoutAmbientCredentials(async () => {
+							const { modelRegistry, settings } = setup(shape.value);
+							const candidates = selectorCandidates("@review", settings, modelRegistry);
+							expect(candidates.map(model => `${model.provider}/${model.id}`)).toEqual(
+								shape.servesChain ? [chainEntry] : [],
+							);
+						}));
+				}
 			});
 
 			// A selector a person types at a live session reads the same chain: `/model`, `/switch` and a
