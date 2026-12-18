@@ -22,8 +22,10 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		treePreparationStarted = Promise.withResolvers<void>();
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => observeTreePreparation && eventType === "session_before_tree"),
-			emit: vi.fn().mockImplementation(async () => {
-				treePreparationStarted.resolve();
+			// AgentSession emits agent and turn events to the runner on every prompt, so only the
+			// tree preparation's own event marks the point where its abort controller exists.
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type === "session_before_tree") treePreparationStarted.resolve();
 				return undefined;
 			}),
 			// AgentSession asks the runner before every turn, whatever handlers it has.
