@@ -304,7 +304,9 @@ export function refusedSwapMatch(
  * session's `--models` scope and match preferences apply as for `--model` ({@link resolveCliModel}). Where the
  * selector names no model the session may start on, its chain serves instead ({@link resolveUnservedSelectorChain}),
  * with the notice startup shows: refusing there would skip the fallback chain of the model the person asked for.
- * Only an empty or exhausted chain refuses. A selector that names a disabled provider keeps its refusal.
+ * Only an empty or exhausted chain refuses. A selector that names a disabled provider keeps its refusal. A launch
+ * prewalk target resolves here too, with `roleLookup`, the roles as the launch read them, so the two paths decide a
+ * role the same way.
  */
 export function resolveTypedModelSelector(args: {
 	selector: string;
@@ -312,10 +314,19 @@ export function resolveTypedModelSelector(args: {
 	modelRegistry: ModelRegistry;
 	availableModels?: Model[];
 	preferences?: ModelMatchPreferences;
+	/** What a role names, where that is not what `settings` holds now ({@link serveSelectorChain}). */
+	roleLookup?: ModelRoleLookup;
 }): TypedModelSelectorResolution {
-	const { selector, settings, modelRegistry, availableModels } = args;
+	const { selector, settings, modelRegistry, availableModels, roleLookup } = args;
 	const preferences = args.preferences ?? getModelMatchPreferences(settings);
-	const resolved = resolveCliModel({ cliModel: selector, modelRegistry, availableModels, settings, preferences });
+	const resolved = resolveCliModel({
+		cliModel: selector,
+		modelRegistry,
+		availableModels,
+		settings,
+		roleLookup,
+		preferences,
+	});
 	if (resolved.disabledProvider !== undefined) return resolved;
 	// A model with credentials serves; one without them is no model the session may start on, so its chain serves,
 	// and with no usable entry the caller's "No API key" stands.
@@ -331,6 +342,7 @@ export function resolveTypedModelSelector(args: {
 		settings,
 		modelRegistry,
 		preferences,
+		roleLookup,
 	});
 	return served ? { ...resolved, ...served, error: undefined } : resolved;
 }
@@ -343,7 +355,7 @@ export function resolveTypedModelSelector(args: {
  * `--model` rewrote); `fallbackOf.selector`, what the session asks for again before each prompt, is then the role's
  * value as that lookup gives it, so the session returns to the model the person meant, not to `--model`'s.
  */
-export function serveSelectorChain(args: {
+function serveSelectorChain(args: {
 	selector: string;
 	role: { name: string; patterns: readonly string[] } | undefined;
 	keyless?: Model;

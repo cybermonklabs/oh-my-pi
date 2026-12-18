@@ -2419,6 +2419,11 @@ interface CliModelOptions {
 	/** Authenticated models to prefer for unqualified selectors; defaults to the registry's authenticated set. */
 	availableModels?: Model<Api>[];
 	settings?: Settings;
+	/**
+	 * What a role names, where that is not what `settings` holds now (a launch's `default` before `--model` rewrote
+	 * it): the role tier reads role aliases, bare role names and their patterns from it. Defaults to `settings`.
+	 */
+	roleLookup?: ModelRoleLookup;
 	preferences?: ModelMatchPreferences;
 }
 
@@ -2594,10 +2599,11 @@ function resolveCliModelInScope(
 			-1,
 			MAX_THINKING_SUFFIX_OPTIONS,
 		);
+		const roles: ModelRoleLookup | undefined = options.roleLookup ?? settings;
 		const roleSelector =
 			modelRoleAliasPrefixLength(trimmedModel) !== undefined
 				? trimmedModel
-				: settings?.getModelRole(bareRoleName) !== undefined
+				: roles?.getModelRole(bareRoleName) !== undefined
 					? `${formatModelRoleAlias(bareRoleName)}${bareRoleThinkingLevel ? `:${bareRoleThinkingLevel}` : ""}`
 					: undefined;
 		if (roleSelector) {
@@ -2606,9 +2612,9 @@ function resolveCliModelInScope(
 				modelRoleAliasPrefixLength(roleSelector) ?? -1,
 				MAX_THINKING_SUFFIX_OPTIONS,
 			);
-			const configuredRole = getModelRoleAlias(roleAlias, settings);
-			configuredPatterns = resolveConfiguredModelPatterns([roleSelector], settings);
-			const matchOptions = { settings, matchPreferences: preferences };
+			const configuredRole = getModelRoleAlias(roleAlias, roles);
+			configuredPatterns = resolveConfiguredModelPatterns([roleSelector], roles);
+			const matchOptions = { settings, roleLookup: roles, matchPreferences: preferences };
 			// Prefer the session's `--models` scope, then the models with credentials,
 			// then the whole catalog. In the catalog a pattern must not land on another
 			// provider's flat id (`swapsToUncredentialedProvider`); a later pattern still may.

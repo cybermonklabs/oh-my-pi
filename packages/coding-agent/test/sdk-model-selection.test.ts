@@ -16,6 +16,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	resolveCliModel,
+	resolveConfiguredModelPatterns,
 	resolveModelScope,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -1665,6 +1666,207 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						isFallback: true,
 					});
 				});
+			});
+
+			// A launch prewalk target and a typed `/prewalk` decide a role the same way, by construction: the launch
+			// resolves its target through `resolveTypedModelSelector`, with the role as the launch read it. Each role
+			// shape goes through the launch (live, and deferred until extensions load) and through `/prewalk` at a
+			// session, for `@default`, bare `default` and `@review`; every pair must agree on the armed model and the
+			// kind of message. `openai` is keyed and lists its other models; the role's chain names keyed
+			// openai/gpt-4-turbo; the launch passes `--model openai/gpt-4`, which rewrites `default`.
+			describe("a role target decided the same at launch and typed", () => {
+				const gemini = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
+				if (!gemini) throw new Error("Expected a bundled google gemini model");
+				const chainEntry = "openai/gpt-4-turbo";
+				const start = "openai/gpt-4";
+				const keyed = "anthropic/claude-fable-5";
+				const keyless = `google/${gemini.id}`;
+				interface RoleShape {
+					name: string;
+					value: string;
+					disabledProviders: string[];
+					keys: string[];
+				}
+				const shapes: RoleShape[] = [
+					{
+						name: "absent id on a disabled provider",
+						value: "google/absent-model-xyz-42",
+						disabledProviders: ["google"],
+						keys: [],
+					},
+					{
+						name: "disabled match, enabled uncredentialed copy",
+						value: "claude-fable-5-1",
+						disabledProviders: ["anthropic"],
+						keys: [],
+					},
+					{
+						name: "keyed model on a disabled provider",
+						value: keyed,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+					},
+					{ name: "keyless model on an enabled provider", value: keyless, disabledProviders: [], keys: [] },
+					{
+						name: "mixed: disabled keyed, then keyless",
+						value: `${keyed},${keyless}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+					},
+					{
+						name: "mixed: keyless, then disabled keyed",
+						value: `${keyless},${keyed}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+					},
+					{
+						name: "mixed: refused copy, then disabled keyed",
+						value: `${flat.id},${keyed}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+					},
+					{
+						name: "mixed: disabled keyed, then refused copy",
+						value: `${keyed},${flat.id}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+					},
+				];
+				const spellings = [
+					{ target: "@default", role: "default" },
+					{ target: "default", role: "default" },
+					{ target: "@review", role: "review" },
+				];
+				type Path = "launch" | "deferred" | "typed";
+				/** The kind of message a prewalk outcome gave. */
+				const kindOf = (messages: string[]): string => {
+					const text = messages.join("\n").toLowerCase();
+					if (text.includes("served by its retry.fallbackchains entry")) return "chain served";
+					if (text.includes("is disabled")) return "provider disabled";
+					if (text.includes("no api key")) return "no API key";
+					if (text.includes("not found")) return "not found";
+					return "none";
+				};
+				const sessionOptions = {
+					cwd: tempDir,
+					agentDir: tempDir,
+					disableExtensionDiscovery: true,
+					extensions: [],
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+				};
+				/** What `path` arms for `target` under `shape`, and the kind of message it gave. */
+				const decide = (shape: RoleShape, spelling: (typeof spellings)[number], path: Path) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						for (const provider of shape.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
+						const roles: Record<string, string> = { [spelling.role]: shape.value };
+						// The deferred launch runs after `--model` rewrote `default`.
+						if (path === "deferred" && spelling.role === "default") roles.default = start;
+						const settings = Settings.isolated({
+							modelRoles: roles,
+							"retry.fallbackChains": { [spelling.role]: [chainEntry] },
+							disabledProviders: shape.disabledProviders,
+						});
+						const messages: string[] = [];
+						let options: Partial<Parameters<typeof createAgentSession>[0]>;
+						if (path === "launch") {
+							options = await buildCliSessionOptions(
+								parseArgs(["--model", start, "--prewalk-into", spelling.target]),
+								[],
+								SessionManager.inMemory(tempDir),
+								modelRegistry,
+								settings,
+								warning => messages.push(warning),
+							);
+						} else if (path === "deferred") {
+							const lookup = {
+								getModelRole: (name: string) =>
+									name === spelling.role ? shape.value : settings.getModelRole(name),
+							};
+							const targetSelector = spelling.target === "default" ? shape.value : spelling.target;
+							const configured = resolveConfiguredModelPatterns(targetSelector, lookup);
+							options = {
+								modelPattern: start,
+								deferredPrewalk: {
+									target: spelling.target,
+									patterns: configured.length > 0 ? configured : [targetSelector],
+									role: { name: spelling.role, value: shape.value },
+								},
+							};
+						} else {
+							options = { modelPattern: start };
+						}
+						const { session } = await createAgentSession({
+							...options,
+							...sessionOptions,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(tempDir),
+							onPrewalkWarning: warning => messages.push(warning),
+						});
+						try {
+							if (path === "typed") {
+								await executeAcpBuiltinSlashCommand(`/prewalk ${spelling.target}`, {
+									session,
+									sessionManager: session.sessionManager,
+									settings,
+									cwd: tempDir,
+									output: (text: string) => {
+										messages.push(text);
+									},
+									refreshCommands: () => {},
+									reloadPlugins: async () => {},
+								});
+							}
+							const target = session.getPrewalkState()?.target;
+							return {
+								armed: target ? `${target.provider}/${target.id}` : "none",
+								kind: kindOf(messages),
+							};
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+
+				test("every role shape arms the same model with the same kind of message on every path", async () => {
+					const rows: string[] = [];
+					const disagreements: string[] = [];
+					for (const shape of shapes) {
+						for (const spelling of spellings) {
+							const typed = await decide(shape, spelling, "typed");
+							for (const path of ["launch", "deferred"] as const) {
+								const launched = await decide(shape, spelling, path);
+								rows.push(
+									`| ${shape.name} | ${spelling.target} | ${path} | ${launched.armed}, ${launched.kind} | ${typed.armed}, ${typed.kind} |`,
+								);
+								if (launched.armed !== typed.armed || launched.kind !== typed.kind) {
+									disagreements.push(`${shape.name} / ${spelling.target} / ${path}`);
+								}
+							}
+						}
+					}
+					console.log(
+						[
+							"| Shape | Target | Launch path | Launch: armed, message | Typed /prewalk: armed, message |",
+							"|---|---|---|---|---|",
+							...rows,
+						].join("\n"),
+					);
+					expect(disagreements).toEqual([]);
+				}, 600_000);
 			});
 
 			// A selector a person types at a live session reads the same chain: `/model`, `/switch` and a

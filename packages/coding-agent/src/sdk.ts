@@ -275,7 +275,6 @@ import {
 	resolveRetryFallbackChainKey,
 	resolveTypedModelSelector,
 	roleChainContext,
-	serveSelectorChain,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
@@ -1429,11 +1428,13 @@ export interface PrewalkTargetRole {
 }
 
 /**
- * Resolve prewalk with the same ordering before and after extension registration. A target none of whose patterns
- * names a model with credentials, where the target's only match is another provider's copy without credentials, its
- * model has no credentials, or its role's models cannot serve, arms its chain's first entry with credentials, as a
- * typed target does ({@link resolveTypedModelSelector}), and the notice it shows is the first warning. A role target
- * (`role`) reads the role's chain from the role as the launch read it, not from settings `--model` has rewritten.
+ * Resolve prewalk with the same ordering before and after extension registration. The patterns are walked for
+ * discovery only (a provider-qualified pattern the catalog lacks refreshes its provider, or defers the target until
+ * extensions load); the target itself is then decided by the resolution a typed `/prewalk` target gets
+ * ({@link resolveTypedModelSelector}), so the two paths agree on every target: a model with credentials arms; a
+ * refused copy, a model without credentials or a role whose models cannot serve arms its chain's first usable entry,
+ * with its notice as the first warning; otherwise prewalk is disabled with the typed path's reason. A role target
+ * (`role`) is resolved with the role as the launch read it, not as settings `--model` rewrote name it.
  */
 export async function resolvePrewalkTarget(
 	patterns: readonly string[],
@@ -1450,115 +1451,56 @@ export async function resolvePrewalkTarget(
 	const disabledProviders = disabledProviderIds(settings);
 	let refreshedProviders: Set<string> | undefined;
 	const resolveCandidate = (pattern: string) => resolveCliModel({ cliModel: pattern, modelRegistry, preferences });
-	let authenticated: ResolveCliModelResult | undefined;
-	let firstUnauthenticated: ResolveCliModelResult | undefined;
-	let lastResolution: ResolveCliModelResult | undefined;
-	let deferred = false;
-	let disabledProvider: string | undefined;
-	// Whether the first pattern, in the role's order, that matched anything (a model, or another provider's copy
-	// refused) named a disabled provider: the complete role resolution then refuses as `resolveCliModel` does, unless
-	// some pattern names an enabled model.
-	let firstMatchDisabled: boolean | undefined;
+	const usable = (candidate: ResolveCliModelResult) =>
+		candidate.model !== undefined &&
+		!disabledProviders.has(candidate.model.provider) &&
+		modelRegistry.hasConfiguredAuth(candidate.model);
 
 	// Each provider-qualified candidate gets its scoped discovery opportunity
 	// before advancing to the next candidate in the configured role chain.
 	for (const pattern of patterns) {
-		disabledProvider = undefined;
-		let candidate = resolveCandidate(pattern);
-		lastResolution = candidate;
-		if (candidate.model && disabledProviders.has(candidate.model.provider)) {
-			disabledProvider = candidate.model.provider;
-			firstMatchDisabled ??= true;
-			continue;
-		}
-		if (candidate.model && modelRegistry.hasConfiguredAuth(candidate.model)) {
-			authenticated = candidate;
-			break;
-		}
-		if (candidate.model) {
-			firstMatchDisabled ??= false;
-			firstUnauthenticated ??= candidate;
-			continue;
-		}
-		if (candidate.refusedSwap) firstMatchDisabled ??= false;
-
+		const candidate = resolveCandidate(pattern);
+		if (usable(candidate)) break;
+		if (candidate.model) continue;
 		const requestedProvider = parseModelString(pattern)?.provider.toLowerCase();
-		if (requestedProvider && disabledProviders.has(requestedProvider)) {
-			disabledProvider = requestedProvider;
-			firstMatchDisabled ??= true;
-			continue;
-		}
+		if (requestedProvider && disabledProviders.has(requestedProvider)) continue;
 		if (!requestedProvider) {
-			if (deferUnregistered) deferred = true;
+			if (deferUnregistered) return { warnings: [], deferred: true };
 			continue;
 		}
 		if (refreshedProviders?.has(requestedProvider)) continue;
 		const provider = modelRegistry.getDiscoveryProviderId(requestedProvider);
 		if (!provider) {
-			if (deferUnregistered) deferred = true;
+			if (deferUnregistered) return { warnings: [], deferred: true };
 			continue;
 		}
-
 		(refreshedProviders ??= new Set()).add(requestedProvider);
 		await beforeRefresh?.();
 		await modelRegistry.refreshDiscoverableProviders([provider], "online-if-uncached");
-		candidate = resolveCandidate(pattern);
-		lastResolution = candidate;
-		if (candidate.model && disabledProviders.has(candidate.model.provider)) {
-			disabledProvider = candidate.model.provider;
-			firstMatchDisabled ??= true;
-			continue;
-		}
-		if (candidate.model && modelRegistry.hasConfiguredAuth(candidate.model)) {
-			authenticated = candidate;
-			break;
-		}
-		if (candidate.model) {
-			firstMatchDisabled ??= false;
-			firstUnauthenticated ??= candidate;
-		} else if (candidate.refusedSwap) {
-			firstMatchDisabled ??= false;
-		}
+		if (usable(resolveCandidate(pattern))) break;
 	}
 
-	if (deferred) return { warnings: [], deferred: true };
-	// No pattern names a model with credentials: a refused copy, a role whose models cannot serve, or a model without
-	// credentials arms its chain's first usable entry, as a typed target does; with none, the warnings below stand. A
-	// role target whose resolution reached a disabled provider before any enabled model keeps that refusal, as a typed
-	// one does (`resolveTypedModelSelector` stops at `disabledProvider`): its chain is not walked.
-	const roleDisabled = role !== undefined && firstMatchDisabled === true && !firstUnauthenticated;
-	if (!authenticated && !roleDisabled) {
-		const served = role
-			? serveSelectorChain({
-					selector: target,
-					role: { name: role.name, patterns },
-					keyless: firstUnauthenticated?.model,
-					settings,
-					modelRegistry,
-					preferences,
-					roleLookup: {
-						getModelRole: name => (name === role.name ? role.value : settings.getModelRole(name)),
-					},
-				})
-			: resolveTypedModelSelector({ selector: target, settings, modelRegistry, preferences });
-		if (served?.model && served.fallbackOf) {
-			return {
-				prewalk: { target: served.model, thinkingLevel: served.thinkingLevel, fallbackOf: served.fallbackOf },
-				warnings: [served.fallbackOf.notice],
-				deferred: false,
-			};
-		}
+	const resolved = resolveTypedModelSelector({
+		selector: target,
+		settings,
+		modelRegistry,
+		preferences,
+		roleLookup: role && {
+			getModelRole: name => (name === role.name ? role.value : settings.getModelRole(name)),
+		},
+	});
+	if (resolved.model && resolved.fallbackOf) {
+		return {
+			prewalk: { target: resolved.model, thinkingLevel: resolved.thinkingLevel, fallbackOf: resolved.fallbackOf },
+			warnings: [resolved.fallbackOf.notice],
+			deferred: false,
+		};
 	}
-	const resolved = authenticated ?? firstUnauthenticated ?? lastResolution ?? resolveCandidate(patterns[0] ?? target);
 	const warnings = resolved.warning ? [resolved.warning] : [];
-	if (resolved.error || !resolved.model) {
-		warnings.push(
-			disabledProvider
-				? `prewalk disabled — provider "${disabledProvider}" is disabled`
-				: `prewalk disabled — ${resolved.error ?? `model "${target}" not found`}`,
-		);
-	} else if (disabledProviders.has(resolved.model.provider)) {
-		warnings.push(`prewalk disabled — provider "${resolved.model.provider}" is disabled`);
+	if (resolved.disabledProvider !== undefined) {
+		warnings.push(`prewalk disabled — provider "${resolved.disabledProvider}" is disabled`);
+	} else if (!resolved.model) {
+		warnings.push(`prewalk disabled — ${resolved.error ?? `model "${target}" not found`}`);
 	} else if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
 		warnings.push(`prewalk disabled — no API key for ${resolved.model.provider}/${resolved.model.id}`);
 	} else {
