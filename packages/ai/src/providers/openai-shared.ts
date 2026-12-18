@@ -4230,7 +4230,7 @@ interface ResponsesCallItem {
 export class ResponsesCutRecorder {
 	readonly #calls = new Map<ToolCall, ResponsesCallEvidence>();
 	readonly #keys = new Set<string>();
-	#opened = 0;
+	#keylessRouted = false;
 	#ambiguousIdentity = false;
 
 	/** A tool call's item opened. Notes each routing key an earlier call already used. */
@@ -4245,12 +4245,14 @@ export class ResponsesCutRecorder {
 			if (this.#keys.has(key)) this.#ambiguousIdentity = true;
 			this.#keys.add(key);
 		}
-		this.#opened++;
 	}
 
-	/** An event that named no item reached a call; once two calls are in the stream, it may be the wrong one. */
+	/**
+	 * An event that named no item reached a call. In a stream of two or more calls it may be the wrong one,
+	 * also when it came before the call it belongs to was opened.
+	 */
 	routedWithoutKey(): void {
-		if (this.#opened > 1) this.#ambiguousIdentity = true;
+		this.#keylessRouted = true;
 	}
 
 	/** The call's own arguments `.done` (a custom call's `input.done`) arrived, before it is applied. */
@@ -4292,7 +4294,8 @@ export class ResponsesCutRecorder {
 			if (block.providerMetadata?.type === "computer") recorded.actions = block.providerMetadata.actions.length;
 			return recorded;
 		});
-		const { toolUse, cut } = decideCut({ calls, ambiguousIdentity: this.#ambiguousIdentity }, listing, reason);
+		const ambiguousIdentity = this.#ambiguousIdentity || (this.#keylessRouted && blocks.length > 1);
+		const { toolUse, cut } = decideCut({ calls, ambiguousIdentity }, listing, reason);
 		for (const [index, block] of blocks.entries()) {
 			if (cut.has(calls[index]!)) markToolCallIncomplete(block);
 		}

@@ -965,7 +965,7 @@ class CodexStreamRuntime {
 		this.noteKeylessToolCallEvent(rawEvent);
 		const args = (rawEvent as { arguments?: string }).arguments;
 		if (typeof args !== "string") return;
-		this.cutRecorder.argumentsDone(entry.block, args);
+		// Codex takes no arguments `.done` as proof that a call finished: its rows record none.
 		finalizeToolCallArgumentsDone(entry.block, args);
 	}
 
@@ -992,7 +992,6 @@ class CodexStreamRuntime {
 		this.noteKeylessToolCallEvent(rawEvent);
 		const input = (rawEvent as { input?: string }).input;
 		if (typeof input !== "string") return;
-		this.cutRecorder.argumentsDone(entry.block, input);
 		finalizeCustomToolCallInputDone(entry.block, input);
 	}
 }

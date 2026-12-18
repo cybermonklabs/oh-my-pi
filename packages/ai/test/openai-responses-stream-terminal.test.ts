@@ -1727,6 +1727,29 @@ describe("processResponsesStream: the max-output cut decision", () => {
 			name: "a finished call that an entry with its item id and another call id lists incomplete",
 			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(call("call_other", "fc_a"), first, "incomplete")])],
 		},
+		{
+			name: "a delta that names no call and reaches the only open call before its sibling opens",
+			events: [
+				added(a, 0),
+				delta({}, second),
+				argsDone({ index: 0, id: "fc_a" }, ""),
+				itemDone(a, 0, { arguments: "", status: "completed" }),
+				...finishedAt(b, 1, second),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a call whose item id is fc_ and another call's call id, so its .done reaches that call by the alias",
+			events: [
+				added(call("call_x", "fc_a")),
+				delta({ id: "fc_a" }, first),
+				added(call("call_y", "fc_call_x")),
+				delta({ id: "call_y" }, second),
+				argsDone({ id: "fc_call_x" }, second),
+				maxOutputIncomplete(),
+			],
+		},
 	])("ends a max-output turn at length: $name", async ({ events }) => {
 		const output = await decode(events);
 

@@ -1110,20 +1110,31 @@ describe("openai-codex streaming", () => {
 	});
 	const readArgs = '{"path":"a.txt"}';
 	const otherArgs = '{"path":"b.txt"}';
+	const added = (item: object, index?: number) => ({
+		type: "response.output_item.added",
+		...(index === undefined ? {} : { output_index: index }),
+		item,
+	});
+	const delta = (args: string, index?: number, id?: string) => ({
+		type: "response.function_call_arguments.delta",
+		...(index === undefined ? {} : { output_index: index }),
+		...(id === undefined ? {} : { item_id: id }),
+		delta: args,
+	});
 	it.each([
 		{
-			name: "a call its own non-blank .done finished",
+			name: "a call closed only by its own non-blank .done, which Codex takes as no proof",
 			events: [
-				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
+				added(codexCall("call_a", "fc_a"), 0),
 				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: readArgs },
 				codexCut(),
 			],
-			stopReason: "toolUse",
+			stopReason: "length",
 		},
 		{
 			name: "a call a blank .done closed, then its own completed item",
 			events: [
-				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
+				added(codexCall("call_a", "fc_a"), 0),
 				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: "" },
 				{
 					type: "response.output_item.done",
@@ -1132,45 +1143,61 @@ describe("openai-codex streaming", () => {
 				},
 				codexCut(),
 			],
+			stopReason: "length",
+		},
+		{
+			name: "a call whose own deltas form complete JSON and that no item closed",
+			events: [added(codexCall("call_a", "fc_a"), 0), delta(readArgs, 0, "fc_a"), codexCut()],
 			stopReason: "toolUse",
 		},
 		{
 			name: "a call a blank .done closed after cut deltas",
 			events: [
-				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
-				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_a", delta: '{"path":"a' },
+				added(codexCall("call_a", "fc_a"), 0),
+				delta('{"path":"a', 0, "fc_a"),
 				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: "" },
 				codexCut([{ ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "completed" }]),
 			],
 			stopReason: "length",
 		},
 		{
-			name: "a finished call the terminal output lists incomplete",
+			name: "a call with complete deltas that the terminal output lists incomplete",
 			events: [
-				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
-				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: readArgs },
+				added(codexCall("call_a", "fc_a"), 0),
+				delta(readArgs, 0, "fc_a"),
 				codexCut([{ ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "incomplete" }]),
 			],
 			stopReason: "length",
 		},
 		{
-			name: "two finished calls that share an item id",
+			name: "two calls with complete deltas that share an item id",
 			events: [
-				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_dup") },
-				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_dup", arguments: readArgs },
-				{ type: "response.output_item.added", output_index: 1, item: codexCall("call_b", "fc_dup") },
-				{ type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_dup", arguments: otherArgs },
+				added(codexCall("call_a", "fc_dup"), 0),
+				delta(readArgs, 0, "fc_dup"),
+				added(codexCall("call_b", "fc_dup"), 1),
+				delta(otherArgs, 1, "fc_dup"),
 				codexCut(),
 			],
 			stopReason: "length",
 		},
 		{
-			name: "two calls whose events name no call, the first call's .done reaching the second",
+			name: "two calls with complete deltas whose events name no call",
 			events: [
-				{ type: "response.output_item.added", item: codexCall("call_a") },
-				{ type: "response.function_call_arguments.delta", delta: readArgs },
-				{ type: "response.output_item.added", item: codexCall("call_b") },
-				{ type: "response.function_call_arguments.done", arguments: readArgs },
+				added(codexCall("call_a")),
+				delta(readArgs),
+				added(codexCall("call_b")),
+				delta(otherArgs),
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "a delta that names no call and reaches the only open call before its sibling opens",
+			events: [
+				added(codexCall("call_a", "fc_a"), 0),
+				delta(otherArgs),
+				added(codexCall("call_b", "fc_b"), 1),
+				delta(otherArgs, 1, "fc_b"),
 				codexCut(),
 			],
 			stopReason: "length",
