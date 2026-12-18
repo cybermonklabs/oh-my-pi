@@ -716,6 +716,8 @@ const kPersistedRosterLatches = Symbol("persistedRosterLatches");
  * the queue for the next root.
  */
 const kPersistedRosterScanTail = Symbol("persistedRosterScanTail");
+/** Background roster re-scans still running, whether or not their latch is still cached. */
+const kPersistedRosterRefreshes = Symbol("persistedRosterRefreshes");
 
 interface PersistedRosterLatch {
 	/** Settles when the root's roster scan finishes (success or logged failure). */
@@ -761,6 +763,7 @@ interface PersistedRosterLatch {
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterLatches]?: Map<string, PersistedRosterLatch>;
 	[kPersistedRosterScanTail]?: Promise<void>;
+	[kPersistedRosterRefreshes]?: Set<Promise<void>>;
 }
 
 /**
@@ -912,6 +915,8 @@ export async function ensurePersistedRoster(
 	// Forget settled latches oldest-first once the bound is reached, so a
 	// process that visits many roots doesn't accumulate one entry per root.
 	// In-flight scans are never evicted: their latch is the single-flight guard.
+	// A settled latch whose background re-scan still runs can be; that re-scan's
+	// result is then dropped, and the next call for its root scans anew.
 	if (latches.size >= MAX_PERSISTED_ROSTER_LATCHES) {
 		for (const [latchedRoot, latch] of latches) {
 			if (latches.size < MAX_PERSISTED_ROSTER_LATCHES) break;
@@ -951,9 +956,8 @@ export async function ensurePersistedRoster(
  * writer change has made old.
  */
 export async function waitForPersistedRosterRefresh(registry: AgentRegistryApi): Promise<void> {
-	const latches = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches];
-	if (!latches) return;
-	await Promise.all(Array.from(latches.values(), latch => latch.refresh));
+	const running = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterRefreshes];
+	if (running) await Promise.all(running);
 }
 
 /**
@@ -1034,6 +1038,10 @@ function refreshInBackground(
 		},
 	);
 	old.refresh = latch.pending;
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const running = (taggedRegistry[kPersistedRosterRefreshes] ??= new Set());
+	running.add(latch.pending);
+	void latch.pending.then(() => running.delete(latch.pending));
 }
 
 /**

@@ -26,7 +26,11 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, sessionJournalLiveness } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	type SessionStorage,
+	sessionJournalLiveness,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -1017,6 +1021,54 @@ describe("a session this process is running is not a revivable transcript", () =
 		} finally {
 			list.mockRestore();
 		}
+	}, 30_000);
+
+	it("waits for a background re-scan whose latch a later roster call dropped", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-dropped-");
+		const tree = await buildTree(tempDir);
+		// A storage whose directory loads wait at a gate holds a scan in place,
+		// and whose root lookup says when a roster call has passed it.
+		const storage: SessionStorage = new FileSessionStorage();
+		let gate = Promise.withResolvers<void>();
+		gate.resolve();
+		storage.load = async () => {
+			await gate.promise;
+		};
+		const realExists = storage.exists.bind(storage);
+		let looked = Promise.withResolvers<void>();
+		storage.exists = async file => {
+			const found = await realExists(file);
+			looked.resolve();
+			return found;
+		};
+		await ensurePersistedRoster(registry, tree.rootFile, storage);
+		const otherFile = await writeTranscript(tempDir.join("elsewhere"), "Other", tree.dir);
+		const other = await SessionManager.open(otherFile, path.dirname(otherFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(other);
+		gate = Promise.withResolvers<void>();
+		// A writer change: the call answers at once, and its re-scan waits at the gate.
+		other.claimForWriting();
+		await ensurePersistedRoster(registry, tree.rootFile, storage);
+		// A ref the scan restored goes away: the next call drops the latch and
+		// scans behind that re-scan.
+		expect(registry.unregister("Parked")).toBe(true);
+		looked = Promise.withResolvers<void>();
+		const blocking = ensurePersistedRoster(registry, tree.rootFile, storage);
+		await looked.promise;
+		await Bun.sleep(0);
+		let waited = false;
+		const waiting = waitForPersistedRosterRefresh(registry).then(() => {
+			waited = true;
+		});
+		await Bun.sleep(20);
+		expect(waited).toBe(false);
+		gate.resolve();
+		await waiting;
+		await blocking;
+		expect(registry.get("Parked")).toMatchObject({ status: "parked", session: null });
 	}, 30_000);
 
 	it("gives a held ref's name to a session that claims its journal during a roster rescan, in that roster call", async () => {
