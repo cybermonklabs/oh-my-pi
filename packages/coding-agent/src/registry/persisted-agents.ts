@@ -912,7 +912,8 @@ export async function ensurePersistedRoster(
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
-		claimGeneration: sessionWriterClaimGeneration(),
+		// Read when the scan body starts, after any other root's scan ahead of it.
+		claimGeneration: 0,
 	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scanOptions = { hydrateHistory: false, owned: latch.owned, suppressed: latch.suppressed, storage };
