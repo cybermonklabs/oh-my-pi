@@ -120,7 +120,7 @@ describe("AsyncJobManager", () => {
 		"marks a job failed and tells its owner when its body throws %s",
 		async (_label, failure) => {
 			const manager = new AsyncJobManager({});
-			const delivered: string[] = [];
+			const delivered: Array<string | undefined> = [];
 			manager.registerDeliverySink("owner", async (_id, text) => {
 				delivered.push(text);
 			});
