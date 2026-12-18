@@ -35,10 +35,12 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 
 	beforeEach(() => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-test-${Snowflake.next()}`);
+		fs.mkdirSync(sessionDir, { recursive: true });
 		client = new RpcClient({
 			// The package's own entry, as its `bin` names it: dist/cli.js exists only after `prepack`.
 			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
-			cwd: path.join(import.meta.dir, ".."),
+			// Run in the test's own directory: a default export path, such as export_html's, lands in the cwd.
+			cwd: sessionDir,
 			env: { PI_CODING_AGENT_DIR: sessionDir },
 			provider: "anthropic",
 			model: "claude-sonnet-4-5",
@@ -46,7 +48,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	});
 
 	afterEach(async () => {
-		client.stop();
+		// The agent runs in sessionDir: it exits before the directory goes.
+		await client.stop();
 		if (sessionDir && fs.existsSync(sessionDir)) {
 			removeSyncWithRetries(sessionDir);
 		}
@@ -297,6 +300,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 		expect(result.path).toBeDefined();
 		expect(result.path.endsWith(".html")).toBe(true);
 		expect(fs.existsSync(result.path)).toBe(true);
+		// The default export path is the agent's working directory: the test's own, never the checkout.
+		expect(path.dirname(fs.realpathSync(result.path))).toBe(fs.realpathSync(sessionDir));
 	}, 90000);
 
 	test("should get last assistant text", async () => {
