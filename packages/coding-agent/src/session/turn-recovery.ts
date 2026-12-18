@@ -42,9 +42,12 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
+	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveSpawnModelIdentity,
 } from "../config/model-resolver";
+import { formatModelRoleAlias } from "../config/model-roles";
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -58,6 +61,7 @@ import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redire
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
 import { previewLine } from "@oh-my-pi/pi-tui/render/render-utils";
+import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { escapeHarnessTags } from "./harness-tags";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
@@ -2884,9 +2888,10 @@ export class TurnRecovery {
 	}
 
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
+		const ownRole = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		return {
 			chains: this.#getRetryFallbackChains(),
-			getModelRole: role => this.#roleSelector(role),
+			getModelRole: role => (role === ownRole ? this.#ownRoleSelector(role) : this.#roleSelector(role)),
 			modelLookup: this.#host.modelRegistry,
 		};
 	}
@@ -2910,6 +2915,34 @@ export class TurnRecovery {
 	#roleSelector(role: string): string | undefined {
 		const candidates = this.#modelCandidates;
 		return candidates?.role === role ? candidates.primary : this.#host.settings.getModelRole(role);
+	}
+
+	/**
+	 * What the session's own role (the role its last model change records, as `--model @review` records `review`)
+	 * names, as one model however `modelRoles` spells it: a `provider/id` as written; an alias (`@default`), a bare id
+	 * (`gpt-4o`) or, for a role left unset, the value it inherits (`smol` reads `default`), resolved to the model it
+	 * names. The role's chain key and its chain's first model are then read the same way for every spelling: its own
+	 * `retry.fallbackChains` key where it has one, an empty list stopping there, else the `default` chain. A value that
+	 * names no model with credentials stays as written.
+	 */
+	#ownRoleSelector(role: string): string | undefined {
+		const configured = this.#roleSelector(role);
+		if (configured !== undefined && parseRetryFallbackSelector(configured, this.#host.modelRegistry)) {
+			return configured;
+		}
+		const alias = formatModelRoleAlias(role);
+		const patterns =
+			configured !== undefined
+				? [configured]
+				: resolveExplicitModelRole(alias, this.#host.settings) !== undefined
+					? resolveConfiguredModelPatterns([alias], this.#host.settings)
+					: [];
+		const resolved = resolveModelOverride(patterns, this.#host.modelRegistry, this.#host.settings);
+		if (!resolved.model) return configured;
+		return formatModelSelectorValue(
+			formatModelStringWithRouting(resolved.model),
+			resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+		);
 	}
 
 	/**
@@ -3537,14 +3570,15 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Live session role for chain lookup, provided its assignment still matches the active model.
-	 * Temporary switches record the `fallback` role; skipping them keeps the assigned role (e.g. a
-	 * subagent's own, possibly empty, chain) once the session is back on that role's model.
+	 * Live session role for chain lookup, provided its assignment still matches the active model, however
+	 * `modelRoles` spells it ({@link #ownRoleSelector}). Temporary switches record the `fallback` role; skipping
+	 * them keeps the assigned role (e.g. a subagent's own, possibly empty, chain) once the session is back on that
+	 * role's model.
 	 */
 	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || !currentModel) return undefined;
-		const configured = this.#roleSelector(role);
+		const configured = this.#ownRoleSelector(role);
 		if (!configured) return undefined;
 		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
 		return resolved.model && modelsAreEqual(resolved.model, currentModel) ? role : undefined;

@@ -2174,6 +2174,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					const keyedOpenai = "openai/gpt-4o";
 					/** A model only `providerExtension` registers. */
 					const runtimeModel = "runtime-provider/runtime-model";
+					/** The `default` chain's entry in the failover rows of settings A and B. */
+					const defaultChainEntry = "anthropic/claude-sonnet-4-5";
 					const row = (
 						fields: Pick<PrewalkCase, "name" | "target" | "expected"> & Partial<PrewalkCase>,
 					): PrewalkCase => ({ roles: {}, chains: {}, disabledProviders: [], keys: [], ...fields });
@@ -2300,6 +2302,40 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								aliasPaths: true,
 								failover: { failing: [keyedOpenai, keyed], requests: [keyedOpenai, keyed, chainEntry] },
 							}),
+						),
+						// The session role's own `retry.fallbackChains` key governs, however `modelRoles` spells the role: with
+						// no key of its own the role takes the `default` chain (setting A), and its own empty list stops the
+						// walk (setting B), for the literal `provider/id` role (the control) and for the alias, bare-id and
+						// inherited ones alike. `default` is openai/gpt-4o with the chain [anthropic/claude-sonnet-4-5], and
+						// openai/gpt-4o has no chain of its own.
+						...(["A: no key of its own", "B: its own key, empty"] as const).flatMap(setting =>
+							(
+								[
+									["literal (control)", "@review", { review: keyedOpenai, default: keyedOpenai }],
+									["alias", "@review", { review: "@default", default: keyedOpenai }],
+									["bare id", "@review", { review: "gpt-4o", default: keyedOpenai }],
+									["inherited", "@smol", { default: keyedOpenai }],
+								] as const
+							).map(([spelling, target, roles]) =>
+								row({
+									name: `failover, ${setting}: ${spelling}`,
+									target,
+									roles: { ...roles },
+									chains: {
+										default: [defaultChainEntry],
+										...(setting.startsWith("B") ? { [target.slice(1)]: [] } : {}),
+									},
+									keys: ["anthropic"],
+									expected: `${keyedOpenai}, none`,
+									aliasPaths: true,
+									failover: {
+										failing: [keyedOpenai],
+										requests: setting.startsWith("A")
+											? [keyedOpenai, defaultChainEntry]
+											: [keyedOpenai, keyedOpenai],
+									},
+								}),
+							),
 						),
 						// A target an extension's provider serves, through the real launch: main.ts defers it until extensions
 						// load and resolves it with its own `deferredPrewalk` (the deferred column builds that by hand). With
