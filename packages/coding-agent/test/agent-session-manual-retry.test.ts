@@ -86,6 +86,11 @@ type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
 	sessionManager?: SessionManager;
 };
 
+/**
+ * A custom row a run took as its input, which the session stores with `startedTurn: true`: a rule's injection, or a
+ * background result delivered at idle. The before-model-call gate (a cost cap) stopped that run before its first
+ * request, so no answer follows it.
+ */
 const STARTED_TURN_ROWS = [
 	["a rule injection", "ttsr-injection", "Output interrupted: violated user-defined rule."],
 	["a background result", "async-result", "Background job bg_1 finished: build ok"],
@@ -201,6 +206,8 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toEqual([{ type: "text", text: "recovered" }]);
 	});
 
+	// The custom row is the last row. It is context the aborted turn trails, as it is for a row that started no turn,
+	// so the session offers the Retry of the aborted tool call and retries it with the custom row kept.
 	it.each(STARTED_TURN_ROWS)(
 		"retries an aborted tool-call turn past %s no answer followed",
 		async (_label, customType, content) => {
@@ -233,6 +240,9 @@ describe("AgentSession manual retry", () => {
 		},
 	);
 
+	// The same after a reopen. The rebuild leaves the failed tool-call turn and its result out of the active context and
+	// carries them on the prompt: the Retry picks the carried turn. The "Retry" offer reads the stored transcript, which
+	// ends with the custom row.
 	it.each(STARTED_TURN_ROWS)(
 		"retries a stored failed tool-call turn past %s no answer followed, after a reopen",
 		async (_label, customType, content) => {
@@ -257,6 +267,8 @@ describe("AgentSession manual retry", () => {
 			reopenedManager.restoreState(sessionManager.captureState());
 			await session.dispose();
 			const restoredMessages = reopenedManager.buildSessionContext().messages;
+			// The failed turn left the active context: the rebuild ends with the prompt and the custom row (stored with
+			// `startedTurn: true` where the session records that mark).
 			expect(restoredMessages.map(message => message.role)).toEqual(["user", "custom"]);
 			session = startSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
 			expect(session.hasAbortedToolCallTail).toBe(true);

@@ -430,14 +430,27 @@ for (const { adapter, url } of BACKENDS) {
 			);
 		}, 60_000);
 
-		// If this regresses, a window inside the first 256 bytes of an untitled row that begins with a UTF-8 BOM
-		// loses the bytes after the BOM because decoding stripped those three bytes before the window cut.
-		it("preserves byte offsets after a leading UTF-8 BOM in an untitled row", async () => {
+		// If this regresses, an untitled row starting with a UTF-8 BOM loses its leading three bytes in the backend's
+		// decode, so `readTextFrom(path, 3, 2)` slices past the decoded text and returns "" instead of "ab". A window
+		// that starts at a U+FEFF, at byte 0 or past the slot, keeps it, as a file read's does: a read from an offset
+		// takes it for the text's own character, not a byte order mark.
+		it("keeps byte offsets aligned after a leading UTF-8 BOM on untitled rows", async () => {
 			await using db = connect();
 			const storage = await db.open();
-			const path = "/sessions/p/bom.jsonl";
-			await storage.writeText(path, "\uFEFFabc");
-			expect(await storage.readTextFrom(path, 3, 2)).toEqual({ text: "ab", size: 6 });
+			const shortPath = "/sessions/p/bom.jsonl";
+			await storage.writeText(shortPath, "\uFEFFabc");
+			const longPath = "/sessions/p/bom-past-slot.jsonl";
+			await storage.writeText(longPath, `${"x".repeat(300)}\uFEFFyz`);
+
+			expect({
+				afterBom: await storage.readTextFrom(shortPath, 3, 2),
+				fromBom: await storage.readTextFrom(shortPath, 0, 5),
+				pastSlot: await storage.readTextFrom(longPath, 300, 4),
+			}).toEqual({
+				afterBom: { text: "ab", size: 6 },
+				fromBom: { text: "\uFEFFab", size: 6 },
+				pastSlot: { text: "\uFEFFy", size: 305 },
+			});
 		}, 60_000);
 
 		it("reads a titled session's window as readText's bytes cut there, where the cut splits a character", async () => {

@@ -22,6 +22,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { assistant, useTempAgentDir } from "../helpers/session-dirs-3";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
 const SESSION_ID = "019ea530-5e55-7000-8000-00000000c0de";
@@ -461,6 +462,10 @@ describe("omp --resume <id>", () => {
 describe("a whole id whose file no longer holds its session", () => {
 	useTempAgentDir("omp-cli-session-id-replaced-");
 
+	/**
+	 * Session CONTINUATION_ID, stored at LATER in `dir`, that continues SESSION_ID in a sibling file: its header
+	 * names SESSION_ID in `continuationOf`, so a lookup of SESSION_ID finds a file that holds another session.
+	 */
 	async function storeContinuation(dir: string): Promise<string> {
 		const file = await storeSession(new FileSessionStorage(), dir, CONTINUATION_ID, dir, LATER);
 		const [header = "{}", ...rest] = (await Bun.file(file).text()).split("\n");
@@ -479,24 +484,43 @@ describe("a whole id whose file no longer holds its session", () => {
 			using dir = TempDir.createSync("@omp-session-id-replaced-");
 			const named = path.join(dir.path(), `${EARLIER.toISOString().replace(/[:.]/g, "-")}_${SESSION_ID}.jsonl`);
 			if (held === "another session") {
+				// A file replaced under the id's name: it holds another session's journal.
 				await storeSession(new FileSessionStorage(), dir.path(), OTHER_ID, dir.path(), EARLIER, SESSION_ID);
 			} else {
+				// Conflict recovery leaves a file that no longer reads as a session as it found it.
 				await Bun.write(named, "not a session journal\n");
 			}
 			const continuation = await storeContinuation(dir.path());
 			const files = [named, continuation];
 			const stored = await Promise.all(files.map(file => Bun.file(file).text()));
 			const before = fs.readdirSync(dir.path()).sort();
+			expect(before).toEqual(files.map(file => path.basename(file)));
 
-			const attempt = createSessionManager(
-				{ ...parseArgs(["--resume", SESSION_ID]), sessionDir: dir.path() },
-				dir.path(),
-				settings(),
-			);
-			await expect(attempt).rejects.toBeInstanceOf(SessionResolutionError);
-			await expect(attempt).rejects.toMatchObject({ message: `Session "${SESSION_ID}" not found.` });
-			expect(fs.readdirSync(dir.path()).sort(), "no session file was written").toEqual(before);
-			expect(await Promise.all(files.map(file => Bun.file(file).text()))).toEqual(stored);
+			for (const exclusive of [undefined, "1"]) {
+				const label = `OMP_SESSION_EXCLUSIVE=${exclusive ?? "(unset)"}`;
+				const { manager, error } = await withEnv({ OMP_SESSION_EXCLUSIVE: exclusive }, () =>
+					createSessionManager(
+						{ ...parseArgs(["--resume", SESSION_ID]), sessionDir: dir.path() },
+						dir.path(),
+						settings(),
+					).then(
+						opened => ({ manager: opened, error: undefined }),
+						(failure: unknown) => ({ manager: undefined, error: failure }),
+					),
+				);
+				try {
+					expect(manager?.getSessionId(), `${label}: the session --resume opened`).toBeUndefined();
+					expect(error, label).toBeInstanceOf(SessionResolutionError);
+					expect((error as Error).message, label).toBe(`Session "${SESSION_ID}" not found.`);
+				} finally {
+					await manager?.close();
+				}
+				expect(fs.readdirSync(dir.path()).sort(), `${label}: no session file was written`).toEqual(before);
+				expect(
+					await Promise.all(files.map(file => Bun.file(file).text())),
+					`${label}: the session files are as they were`,
+				).toEqual(stored);
+			}
 
 			const followed: SessionContinuation[] = [];
 			const parsed = { ...parseArgs(["--session-id", SESSION_ID]), sessionDir: dir.path() };

@@ -362,7 +362,7 @@ describe("pi.sendUserInput", () => {
 				signal: new AbortController().signal,
 				closed: Promise.withResolvers<void>().promise,
 			} as unknown as AgentSideConnection;
-			const acp = (acpAgent = new AcpAgent(connection, async () => created));
+			const acp = (acpAgent = new AcpAgent(connection, async () => created, undefined, { persistSessions: false }));
 			await acp.initialize({ protocolVersion: 1, clientCapabilities: {} });
 			const { sessionId } = await acp.newSession({ cwd: manager.getCwd(), mcpServers: [] });
 			prompt = text => acp.prompt({ sessionId, prompt: [{ type: "text", text }] });

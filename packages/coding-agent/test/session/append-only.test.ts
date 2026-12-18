@@ -566,9 +566,9 @@ for (const kind of ["a", "b", "b2", "c", "d"] as const) {
 	inventory(`extension-prompt (${kind})`, () => {
 		let guide: string | undefined = GUIDE;
 		let starts = 0;
-		// Resolved by the next request: the base sends an idle wake's turn after its delivery window, and runs no
-		// before_agent_start hook for a wake turn (only `prompt` reaches `emitBeforeAgentStart`,
-		// src/session/agent-session.ts:11564), so the request, not the hook, shows the turn.
+		// Resolved by the next request. A turn an idle delivery (an IRC message, a job result) wakes starts once the
+		// delivery window closes, and runs before_agent_start with reason `wake` before its request, so `starts` counts
+		// it; its request shows that the turn was sent.
 		let nextRequest: PromiseWithResolvers<void> | undefined;
 		const firstSent = Promise.withResolvers<void>();
 		const releaseFirst = Promise.withResolvers<void>();

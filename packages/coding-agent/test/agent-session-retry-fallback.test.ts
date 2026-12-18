@@ -1070,6 +1070,28 @@ describe("AgentSession retry fallback", () => {
 		expect(sent[3]).not.toContain(MINI);
 	});
 
+	it("adds no notice for a fallback move no turn was served on once the model is switched by hand (retry.fallbackNotice)", async () => {
+		const { session, sent, requested } = noticeRun({
+			chains: [MINI],
+			settings: {
+				"retry.fallbackNotice": true,
+				"retry.maxRetries": 1,
+				// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+				"retry.maxDelayMs": 1_000,
+			},
+			respond: model => (sel(model) === FLASH ? { content: [`ok:${sel(model)}`] } : { throw: OVERLOADED_503 }),
+		});
+
+		// The primary and its fallback both refuse, so no turn is served on the fallback.
+		await turn(session, "First turn: every model of the chain refuses");
+		await session.setModel(bundled(FLASH));
+		await turn(session, "Second turn on the model picked by hand");
+		await turn(session, "Third turn: which model are you?");
+
+		expect(requested.slice(-2)).toEqual([FLASH, FLASH]);
+		expect(sent.slice(-2).flatMap(fallbackNotices)).toEqual([]);
+	});
+
 	it("sends one notice on the return to the primary (retry.fallbackNotice)", async () => {
 		let primaryCredential = false;
 		const getApiKey = h.registry.getApiKey.bind(h.registry);

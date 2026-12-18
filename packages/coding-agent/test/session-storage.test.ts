@@ -732,6 +732,8 @@ describe("updateSessionTitle", () => {
 describe("IndexedSessionStorage.updateSessionTitle", () => {
 	const sessionPath = "/sessions/session.jsonl";
 	const content = `${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t0" })}${header("session-id", "/cwd")}`;
+
+	/** The title each reader of `storage` gives the session: its text, its head slice, its head window and its first line. */
 	async function titlesOf(storage: IndexedSessionStorage): Promise<Record<string, string | undefined>> {
 		const titleOf = (text: string) => parseTitleSlotLine(text.split("\n")[0] ?? "")?.title;
 		let firstLine = "";
@@ -742,13 +744,18 @@ describe("IndexedSessionStorage.updateSessionTitle", () => {
 		return {
 			readText: titleOf(await storage.readText(sessionPath)),
 			readTextSlices: titleOf((await storage.readTextSlices(sessionPath, 256, 0))[0]),
+			readTextFrom: titleOf((await storage.readTextFrom(sessionPath, 0, 256)).text),
 			scanLines: titleOf(firstLine),
 		};
 	}
+
+	/** `title` from every reader {@link titlesOf} asks. */
 	function everywhere(title: string): Record<string, string> {
-		return { readText: title, readTextSlices: title, scanLines: title };
+		return { readText: title, readTextSlices: title, readTextFrom: title, scanLines: title };
 	}
 
+	// If this regresses, a title update that fails after a newer one was queued puts the old title back over the
+	// newer one, or the newer one's time, on this store or on another store over the same backend.
 	it("does not roll a newer optimistic title back when an older backend write fails", async () => {
 		const backend = new ControlledTitleUpdateBackend(sessionPath, content);
 		const storage = new IndexedSessionStorage(backend);

@@ -49,6 +49,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
@@ -738,19 +739,74 @@ async function forgeSpecSettingsKey(sessionFile: string, key: string): Promise<v
 	if (!isRecord(layers) || !isRecord(layers.overrides)) {
 		throw new Error("The spawn recorded no spec holding its settings layers");
 	}
-	layers.overrides[key] = { polluted: true };
+	// An own key, as JSON.parse makes one: assigning `__proto__` would swap the object's prototype, and the
+	// written line would not hold the key at all.
+	Object.defineProperty(layers.overrides, key, {
+		value: { polluted: true },
+		enumerable: true,
+		writable: true,
+		configurable: true,
+	});
 	lines[index] = JSON.stringify(entry);
+	if (!lines[index].includes(`${JSON.stringify(key)}:{"polluted":true}`)) {
+		throw new Error(`The forged spawn spec does not hold the key ${key}`);
+	}
 	await Bun.write(sessionFile, lines.join("\n"));
 }
 
+/**
+ * Installs the persisted reviver factory as the top-level session does (`main.ts`), over the run's auth storage and
+ * model registry, settings like the ones the run spawned under, and a root session in the run's cwd on `model`, and
+ * counts the revivers asked of it: `count` is how many cold revives the lifecycle began. The workspace's `afterEach`
+ * resets the lifecycle, which drops the factory.
+ */
+function installColdReviver(run: KeptAliveRun, model: Model<Api>): { count: number } {
+	// What a cold revive reads of a root session that holds no tool session: its cwd, its artifacts, its session id
+	// (the main session a revived agent whose record names none joins), its extension policy, and its model, which a
+	// subagent whose model the registry does not hold revives on.
+	const rootSession = {
+		sessionManager: {
+			getCwd: () => workspace.join("home", "work"),
+			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
+		},
+		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+		model,
+	} as unknown as AgentSession;
+	const factory = createPersistedSubagentReviverFactory({
+		session: rootSession,
+		authStorage: run.modelRegistry.authStorage,
+		modelRegistry: run.modelRegistry,
+		// A revive whose stored overlay does not restore builds on these.
+		settings: quietWorkerSettings({
+			"async.enabled": false,
+			"todo.enabled": false,
+			modelRoles: { default: "mock/mock-model" },
+		}),
+		enableLsp: false,
+	});
+	const coldRevivers = { count: 0 };
+	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+		async ref => {
+			coldRevivers.count++;
+			return factory(ref);
+		},
+		() => 0,
+	);
+	return coldRevivers;
+}
+
 // If this regresses, a session file whose spawn spec names a settings layer through `__proto__` (forged or damaged)
-// adds that field to every object of the process when its subagent is woken for a follow-up, and settings then fail to
-// load with `Unknown setting`.
+// adds that field to every object of the process when its subagent is woken for a follow-up, or the subagent cannot
+// be woken. An edited spec never revives warm (it is not the spec the park wrote), so the subagent revives cold, as
+// the top-level session's reviver revives it, on the settings of an older record where the stored ones do not load.
 it("revives from a spawn spec naming a settings layer through `__proto__` without changing Object.prototype", async () => {
 	const models: Model<Api>[] = [];
 	registerCustomApi(SECRET_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
-	const run = await runKeptAliveSubagent({ model: providerModel({ baseUrl: "https://llm.example.test/v1" }) });
+	const model = providerModel({ baseUrl: "https://llm.example.test/v1" });
+	const run = await runKeptAliveSubagent({ model });
 	try {
+		const coldRevivers = installColdReviver(run, model);
 		await AgentLifecycleManager.global().park(AGENT_ID);
 		run.release();
 		const sessionFile = AgentRegistry.global().get(AGENT_ID)?.sessionFile;
@@ -764,6 +820,7 @@ it("revives from a spawn spec naming a settings layer through `__proto__` withou
 			storeMaskCwd: workspace.join("home", "work"),
 		});
 		expect(followUp.exitCode).toBe(0);
+		expect(coldRevivers.count).toBe(1);
 		expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
 	} finally {
 		Reflect.deleteProperty(Object.prototype, "polluted");
