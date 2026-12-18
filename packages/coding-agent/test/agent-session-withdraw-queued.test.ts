@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, type Mock, setSystemTime, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
@@ -41,7 +41,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { cfgTaskAutoParallel, cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -1441,112 +1440,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 			}
 		},
 	);
-
-	it("H1: no input admitted to the queue, withdrawn or deliberate, ends the cyber_policy hold; the advisor's held batch, review text intact, is its first request once the hold ends", async () => {
-		const live = Promise.withResolvers<void>();
-		const finish = Promise.withResolvers<void>();
-		const normalizing = Promise.withResolvers<void>();
-		const normalized = Promise.withResolvers<void>();
-		const advisorStarted = Promise.withResolvers<void>();
-		const advisor = createMockModel({ handler: { content: ["held review completed"] } });
-		const firstInput = "review work that started before the hold";
-		const { session, manager, mock } = await createSession(
-			[
-				() => {
-					session.cyberPolicyClosure.record();
-					return { content: ["first reply held for review"] };
-				},
-				async () => {
-					live.resolve();
-					await finish.promise;
-					return { content: ["existing run completed"] };
-				},
-			],
-			undefined,
-			true,
-			{
-				advisorStreamFn: (model, context, options) => {
-					advisorStarted.resolve();
-					return advisor.stream(model, context, options);
-				},
-			},
-		);
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		await session.prompt(firstInput);
-		await session.waitForIdle();
-		expect(session.cyberPolicyClosure.active).toBe(true);
-		expect(advisor.calls).toHaveLength(0);
-
-		const running = session.agent.prompt("continue on the current route while review is held");
-		let sending: Promise<SendUserInputResult> | undefined;
-		let clock: Mock<() => number> | undefined;
-		const normalizeImages = imageLoading.normalizeModelContextImages;
-		const imageBoundary = spyOn(imageLoading, "normalizeModelContextImages");
-		try {
-			await withTimeout(live.promise, 2_000, "the existing primary run did not start");
-			// R3: the hold cools OpenAI's routes, so the advisor's route hook stopped its first batch and sent nothing.
-			const held = session.getAdvisorStatusOverview().advisors[0]?.backlog;
-			imageBoundary.mockImplementationOnce(async (images, options) => {
-				const result = await normalizeImages(images, options);
-				normalizing.resolve();
-				await normalized.promise;
-				return result;
-			});
-			sending = sendSessionUserInput(session, TARGET, { tag: TAG, origin: "outside" });
-			await withTimeout(normalizing.promise, 2_000, "the outside send did not reach queue preparation");
-			expect(withdraw(session, [TAG])).toEqual({
-				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-				taken: [],
-			});
-			normalized.resolve();
-			expect(await sending).toEqual({ handled: "withdrawn" });
-			expect(session.cyberPolicyClosure.active).toBe(true);
-			expect(session.getAdvisorStatusOverview().advisors[0]?.backlog).toBe(held);
-			expect(advisor.calls).toHaveLength(0);
-
-			expect(await sendSessionUserInput(session, OTHER, { tag: OTHER_TAG, origin: "outside" })).toEqual({
-				handled: "prompt",
-			});
-			// No input ends a cooldown (R3): the deliberate input leaves the hold, and the advisor's batch, as they were.
-			expect(session.cyberPolicyClosure.active).toBe(true);
-			expect(session.getAdvisorStatusOverview().advisors[0]?.backlog).toBe(held);
-			expect(advisor.calls).toHaveLength(0);
-			finish.resolve();
-			await running;
-			await session.waitForIdle();
-			// The run's later turns end while the hold still cools the advisor's route: it sends nothing.
-			expect(session.cyberPolicyClosure.active).toBe(true);
-			expect(advisor.calls).toHaveLength(0);
-			expect(persistedTranscript(manager).map(item => item.tag)).toContain(OTHER_TAG);
-			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
-			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
-
-			// The hold ends at its deadline, and only there. The advisor's held batch survived the withdrawal and the
-			// deliberate input: the first advisor request after the hold carries the review the hold stopped, and
-			// nothing of the withdrawn input.
-			const endsAt = session.cyberPolicyClosure.endsAt;
-			expect(endsAt).toBeDefined();
-			const base = performance.now();
-			setSystemTime(new Date(endsAt! + 1));
-			clock = spyOn(Date, "now").mockImplementation(() => endsAt! + 1 + Math.floor(performance.now() - base));
-			expect(session.cyberPolicyClosure.active).toBe(false);
-			await session.prompt("the first turn after the hold ends");
-			await session.waitForIdle();
-			await withTimeout(advisorStarted.promise, 2_000, "the advisor's held batch did not go out after the hold");
-			const firstReview = JSON.stringify(advisor.calls[0]?.context.messages);
-			expect(firstReview).toContain(firstInput);
-			expect(firstReview).toContain("first reply held for review");
-			expect(firstReview).not.toContain(TARGET);
-			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
-		} finally {
-			normalized.resolve();
-			finish.resolve();
-			await Promise.allSettled([running, sending]);
-			imageBoundary.mockRestore();
-			clock?.mockRestore();
-			setSystemTime();
-		}
-	});
 
 	it.each([undefined, false, true])(
 		"O1: an opening aside still records on abort (interrupt option: %s)",

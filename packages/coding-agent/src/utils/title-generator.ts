@@ -3,6 +3,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -379,8 +380,11 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// The candidate loop is one operation: after OpenAI refuses the title input with `cyber_policy`, no other OpenAI
+	// candidate gets it (`refusal-scope.ts`).
+	const refusalScope = newRefusalScope();
 
-	for (const model of models) {
+	for (const model of refusalFilteredCandidates(models, candidate => candidate, refusalScope)) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -440,44 +444,48 @@ async function generateTitleOnlineWithModels(
 			// a title. Committing the marker first skips the reasoning channel entirely.
 			if (model.supportsAssistantPrefill) messages.push(unmeteredMessage(model, "<title>"));
 
-			const response = await retryTransientCompletion(
-				async () => {
-					// The provider boundary, re-tested per attempt: the credential
-					// resolution above and this wrapper's backoff both await, so a
-					// `/pause` entered after the check at the top of this loop would
-					// otherwise let the request — or its retry — start under the hold.
-					if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
-					const message = await completeSimple(
-						model,
-						{
-							systemPrompt,
-							messages,
+			const response = await runInRefusalScope(
+				() =>
+					retryTransientCompletion(
+						async () => {
+							// The provider boundary, re-tested per attempt: the credential
+							// resolution above and this wrapper's backoff both await, so a
+							// `/pause` entered after the check at the top of this loop would
+							// otherwise let the request — or its retry — start under the hold.
+							if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
+							const message = await completeSimple(
+								model,
+								{
+									systemPrompt,
+									messages,
+								},
+								{
+									apiKey: registry.resolver(model, sessionId),
+									sessionId,
+									maxTokens,
+									disableReasoning: true,
+									// Greedy decode: titling is extraction, not generation. Backends that
+									// default temperature high (e.g. Ollama's 0.8) otherwise garble names
+									// from the message ("hashline" → "HasHroshi"). Providers whose models
+									// reject sampling params drop this via `supportsSamplingParams`.
+									temperature: 0,
+									metadata,
+									// Every request the completion layer puts on the wire —
+									// this one, a thinking-loop re-sample, an attempt with a
+									// rotated credential — holds here, immediately before the
+									// transport, where no credential or header await follows.
+									beforeDispatch: agentPauseGate.dispatchHold(signal),
+									signal,
+								},
+							);
+							// Every attempt that reached the provider was billed, failures included,
+							// so a transient retry must not discard the attempt it replaced.
+							reportTitleAttempt(onUsage, message, userMessage, modelContext);
+							return message;
 						},
-						{
-							apiKey: registry.resolver(model, sessionId),
-							sessionId,
-							maxTokens,
-							disableReasoning: true,
-							// Greedy decode: titling is extraction, not generation. Backends that
-							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
-							// from the message ("hashline" → "HasHroshi"). Providers whose models
-							// reject sampling params drop this via `supportsSamplingParams`.
-							temperature: 0,
-							metadata,
-							// Every request the completion layer puts on the wire —
-							// this one, a thinking-loop re-sample, an attempt with a
-							// rotated credential — holds here, immediately before the
-							// transport, where no credential or header await follows.
-							beforeDispatch: agentPauseGate.dispatchHold(signal),
-							signal,
-						},
-					);
-					// Every attempt that reached the provider was billed, failures included,
-					// so a transient retry must not discard the attempt it replaced.
-					reportTitleAttempt(onUsage, message, userMessage, modelContext);
-					return message;
-				},
-				{ signal, provider: model.provider, baseUrl: model.baseUrl },
+						{ signal, provider: model.provider, baseUrl: model.baseUrl },
+					),
+				refusalScope,
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {

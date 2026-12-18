@@ -63,7 +63,6 @@ import type { LivePromptBuild } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
-import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
 import type { CustomMessage } from "./messages";
 import type { ModelCandidates } from "./retry-fallback-chains";
@@ -275,12 +274,6 @@ export interface AgentSessionConfig {
 	disableExtensionDiscovery?: boolean;
 	/** Cost gate of the session tree; refuses this session's model requests at `session.maxCost`. */
 	costGate?: CostGateApi;
-	/**
-	 * The session tree's cyber-policy closure; a subagent receives its root's. Without one the session
-	 * owns a closure of its own. No input ends its hold, which ends only at its deadline
-	 * (`retry.cyberPolicyCooldownMs`).
-	 */
-	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** The session's spawn policy (an agent's `spawns` frontmatter): which agents it may spawn. Defaults to `*`, any. */
 	spawns?: string;
 	/** Whether the caller explicitly requested yolo/auto-approve behavior for this session. */
@@ -610,7 +603,7 @@ export interface AgentSessionConfig {
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). Anything else, unset included, came from inside the session:
  * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
- * route's cooldown or the cyber-policy hold: each ends at its deadline.
+ * route's cooldown: it ends at its deadline.
  */
 export type InputOrigin = "outside" | "inside";
 

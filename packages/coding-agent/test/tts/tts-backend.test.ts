@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { installRefusalGuard, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { resolveSpeechCandidates, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 
@@ -151,6 +152,89 @@ describe("tts speech chain execution", () => {
 		);
 		expect(result.isError).toBe(true);
 		expect(synthesis).not.toHaveBeenCalled();
+	});
+
+	// The tts tool runs inside its turn's refusal scope: after OpenAI refuses the text with `cyber_policy`, the speech
+	// walk skips the next OpenAI speech model before trying it and synthesizes on xAI.
+	test("skips the next OpenAI speech model after a cyber_policy refusal and synthesizes on xAI", async () => {
+		// A gateway serving OpenAI's speech models over the OpenAI speech API: their ids place them in OpenAI's family.
+		const modelsYml = path.join(tempDir, "models.yml");
+		fs.writeFileSync(
+			modelsYml,
+			[
+				"providers:",
+				"  speechgw:",
+				"    api: openai-completions",
+				"    baseUrl: http://127.0.0.1:9/v1",
+				"    auth: none",
+				"    models:",
+				"      - id: gpt-4o-mini-tts",
+				"        name: gpt-4o-mini-tts",
+				"        api: openai-speech",
+				"        kind: tts",
+				"        contextWindow: 4096",
+				"        maxTokens: 4096",
+				"      - id: tts-1",
+				"        name: tts-1",
+				"        api: openai-speech",
+				"        kind: tts",
+				"        contextWindow: 4096",
+				"        maxTokens: 4096",
+				"",
+			].join("\n"),
+		);
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const settings = Settings.isolated({
+			modelRoles: { speech: "speechgw/gpt-4o-mini-tts" },
+			"retry.fallbackChains": { speech: ["speechgw/tts-1", `${xai.provider}/${xai.id}`] },
+		});
+		const registry = new ModelRegistry(authStorage, modelsYml, { settings });
+		const openaiTts = registry.find("speechgw", "gpt-4o-mini-tts");
+		const openaiTtsLegacy = registry.find("speechgw", "tts-1");
+		if (!openaiTts || !openaiTtsLegacy) throw new Error("Expected the gateway speech models");
+		expect(openaiTts.identity.class).toBe("openai");
+		// `tts-1` the catalog cannot place: as a speech model of no known family, the skip covers it too.
+		expect(openaiTtsLegacy.identity.class).toBe("unknown");
+		const openAiBodies: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init) => {
+			if (String(input).startsWith(openaiTts.baseUrl)) {
+				openAiBodies.push(typeof init?.body === "string" ? init.body : "");
+				return Response.json(
+					{
+						error: { code: "cyber_policy", message: "This content was flagged for possible cybersecurity risk." },
+					},
+					{ status: 400 },
+				);
+			}
+			return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+		};
+		const releaseGuard = installRefusalGuard();
+		try {
+			const result = await runInRefusalScope(() =>
+				ttsTool.execute(
+					"tts-refused",
+					{ text: "Read this aloud", language: "en", output_path: "voice.mp3" },
+					undefined,
+					{
+						sessionManager: SessionManager.create(tempDir, tempDir),
+						modelRegistry: registry,
+						model: undefined,
+						isIdle: () => true,
+						hasQueuedMessages: () => false,
+						abort() {},
+						settings,
+						fetch: fetchImpl,
+					},
+				),
+			);
+
+			expect(result.isError).not.toBe(true);
+			expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
+			// One OpenAI request: the refused one. The next OpenAI speech model was never sent the text.
+			expect(openAiBodies).toHaveLength(1);
+		} finally {
+			releaseGuard();
+		}
 	});
 
 	test("advances from a cloud HTTP error to the next local candidate", async () => {

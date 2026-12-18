@@ -162,6 +162,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		model: () => current,
 		requestedModel: () => current,
 		modelRouter: () => router,
+		turnRefusalScope: () => ({ openAiFamilyRefused: false }),
 		contextFitsModel: () => options.contextFits !== false,
 		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
@@ -433,6 +434,22 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				modelId: model.id,
 				signal: expect.any(AbortSignal),
 			});
+		});
+
+		it("does not mark a usage limit for an error that is also a cyber_policy refusal", async () => {
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			try {
+				// The error is classified both cyber_policy (ContentBlocked) and a quota limit. The refusal takes
+				// precedence: no credential is marked or rotated.
+				const failed = msg([], {
+					errorMessage:
+						"cyber_policy: This content was flagged for possible cybersecurity risk. 429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+				});
+				expect(await rec().recordUsageLimitOutcome(failed)).toBe(false);
+				expect(mark).not.toHaveBeenCalled();
+			} finally {
+				mark.mockRestore();
+			}
 		});
 
 		it("ignores old-provider quota policy when the model changes during marking", async () => {

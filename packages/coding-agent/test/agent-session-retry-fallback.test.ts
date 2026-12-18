@@ -15,6 +15,8 @@ import {
 	type FetchImpl,
 	type Message,
 } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -74,7 +76,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { type MockModel, type MockResponse, createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { parseModelPattern, formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -3562,7 +3564,7 @@ describe("AgentSession retry fallback", () => {
 			failure: {
 				stopReason: "error",
 				errorMessage:
-					"This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+					'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}',
 			},
 			attempts: 1,
 		},
@@ -4866,6 +4868,99 @@ describe("AgentSession retry fallback", () => {
 		await turn(promotion.session);
 		expect(promotion.requested).toContain(disableModelFallback ? MINI : GPT4O);
 		expect(promotion.requested).not.toContain(disableModelFallback ? GPT4O : MINI);
+	});
+
+	// A `cyber_policy` refusal that also reads as a context overflow is never replayed: the refusal guard refuses the
+	// send to the promoted OpenAI model, so the larger model's handler never runs. An ordinary overflow still promotes
+	// and answers. The stream runs through pi-ai's `streamSimple`, so the process guard sees each call.
+	it.each([
+		{
+			label: "a cyber_policy refusal that also reads as a context overflow is not replayed on the promoted model",
+			errorMessage:
+				"cyber_policy: This content was flagged for possible cybersecurity risk. context_length_exceeded: This model's maximum context length is 4000 tokens.",
+			refusal: true,
+		},
+		{
+			label: "an ordinary context overflow still promotes to the larger model and answers (control)",
+			errorMessage: "context_length_exceeded: This model's maximum context length is 4000 tokens.",
+			refusal: false,
+		},
+	])("context promotion after an overflow error: $label", async ({ errorMessage, refusal }) => {
+		const mockApiSource = `test/retry-fallback-promotion-${refusal}`;
+		registerMockApi(mockApiSource);
+		const modelsConfigPath = path.join(tempDir.path(), `refusal-overflow-${refusal}.json`);
+		await Bun.write(
+			modelsConfigPath,
+			JSON.stringify({
+				providers: {
+					openai: {
+						modelOverrides: {
+							"gpt-4o-mini": { contextWindow: 4000, contextPromotionTarget: "openai/gpt-4o" },
+							"gpt-4o": { contextWindow: 1_000_000 },
+						},
+					},
+				},
+			}),
+		);
+		modelRegistry = new ModelRegistry(authStorage, modelsConfigPath);
+		const small = modelRegistry.find("openai", "gpt-4o-mini");
+		const large = modelRegistry.find("openai", "gpt-4o");
+		if (!small || !large) throw new Error("Expected override models to resolve");
+
+		const sent: string[] = [];
+		const mocks = new Map<string, MockModel>();
+		const mockFor = (model: Model): MockModel => {
+			const key = `${model.provider}/${model.id}`;
+			let mock = mocks.get(key);
+			if (!mock) {
+				mock = createMockModel({
+					id: model.id,
+					provider: model.provider,
+					handler: () => {
+						sent.push(key);
+						return model.id === small.id ? { stopReason: "error", errorMessage } : { content: ["ok"] };
+					},
+				});
+				mocks.set(key, mock);
+			}
+			return mock;
+		};
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: small, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => aiStream.streamSimple(mockFor(model).model, context, options),
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.thresholdTokens": -1,
+				"contextPromotion.enabled": true,
+				"retry.baseDelayMs": 1,
+			}),
+			modelRegistry,
+		});
+
+		await session.prompt("A short request");
+		await session.waitForIdle();
+
+		const smallId = `${small.provider}/${small.id}`;
+		const largeId = `${large.provider}/${large.id}`;
+		if (refusal) {
+			// The refused content was never sent to the promoted OpenAI model, and nothing answered the turn.
+			expect(sent).toEqual([smallId]);
+			expect(
+				session.messages.some(
+					message => message.role === "assistant" && message.content.some(block => block.type === "text"),
+				),
+			).toBe(false);
+		} else {
+			expect(sent).toEqual([smallId, largeId]);
+			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		}
+		unregisterCustomApis(mockApiSource);
 	});
 
 	it.each([false, true])("disableModelFallback=%p gates usage-aware fallback", async disableModelFallback => {

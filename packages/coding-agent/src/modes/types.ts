@@ -144,8 +144,7 @@ export type SubmittedUserInput = {
 	dispatched?: boolean;
 	/**
 	 * `"outside"` for input a person typed or the CLI passed; unset for loop iterations, goal continuations
-	 * and other submissions the mode makes. The session's prompt carries it, and it changes no behaviour: no
-	 * input ends the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * and other submissions the mode makes. The session's prompt carries it.
 	 */
 	origin?: InputOrigin;
 	cancelled: boolean;

@@ -1,4 +1,4 @@
-import { describe, expect, it, mock as spyFunction } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock as spyFunction } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentOptions, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -10,8 +10,10 @@ import type {
 	ToolResultMessage,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { ResponseInput, ResponseOutputItem } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
@@ -26,6 +28,11 @@ import {
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import {
+	installRefusalGuard,
+	newRefusalScope,
+	runInRefusalScope,
+} from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 
@@ -751,5 +758,83 @@ describe("buildAutoLearnInstructions", () => {
 	it("adds the long-term memory guidance only when learn is available", () => {
 		expect(buildAutoLearnInstructions({ manageSkill: true, learn: true })).toContain("long-term memory");
 		expect(buildAutoLearnInstructions({ manageSkill: true, learn: false })).not.toContain("long-term memory");
+	});
+});
+
+// An auto-learn capture is one refusal operation (`refusal-scope.ts`): its whole run, every send of it included,
+// shares one scope, opened fresh at the capture's entry. A capture's own agent loop ends on an error reply, so the
+// refused send here is made from the capture's tool step; the capture's next request must then skip OpenAI.
+describe("auto-learn capture refusal scope", () => {
+	const MOCK_API_SOURCE = "test/autolearn-capture-refusal";
+	const CYBER_POLICY = {
+		stopReason: "error" as const,
+		errorMessage: "cyber_policy: This content was flagged for possible cybersecurity risk.",
+	};
+	let releaseGuard: () => void;
+	beforeEach(() => {
+		registerMockApi(MOCK_API_SOURCE);
+		releaseGuard = installRefusalGuard();
+	});
+	afterEach(() => {
+		releaseGuard();
+		unregisterCustomApis(MOCK_API_SOURCE);
+	});
+
+	function captureRun(learnSends: () => Promise<unknown>) {
+		let captureSends = 0;
+		const captureModel = createMockModel({
+			provider: "openai",
+			id: "gpt-5.5",
+			handler: () => {
+				captureSends++;
+				return captureSends === 1
+					? { content: [{ type: "toolCall", id: "call_learn", name: "learn", arguments: {} }] }
+					: { content: ["Done."] };
+			},
+		});
+		expect(captureModel.identity.class).toBe("openai");
+		const learnTool: AgentTool = {
+			name: "learn",
+			label: "learn",
+			description: "Remember a fact",
+			parameters: type({}),
+			execute: async () => {
+				await learnSends();
+				return { content: [{ type: "text", text: "learned" }] };
+			},
+		};
+		const sourceAgent = new Agent({
+			initialState: { model: captureModel, systemPrompt: ["Test"], tools: [learnTool] },
+		});
+		const runCapture = createAutoLearnCaptureRunner({
+			sourceAgent,
+			settings: Settings.isolated(),
+			captureTools: () => [learnTool],
+			createAgent: options => new Agent({ ...options, convertToLlm, streamFn: streamSimple }),
+		});
+		return { runCapture, captureSends: () => captureSends };
+	}
+
+	it("skips OpenAI for the capture's next send after a send of the same capture is refused with cyber_policy", async () => {
+		const refusing = createMockModel({ provider: "openai-codex", id: "gpt-5.6-sol", handler: CYBER_POLICY });
+		const { runCapture, captureSends } = captureRun(() =>
+			streamSimple(refusing, { messages: [{ role: "user", content: "fact", timestamp: 0 }] }).result(),
+		);
+
+		await runCapture("Automated capture prompt");
+
+		expect(refusing.calls).toHaveLength(1);
+		// The capture's first request reached OpenAI; after its tool step's refusal, the next one did not.
+		expect(captureSends()).toBe(1);
+	});
+
+	it("does not inherit the refusal of the turn that triggered it: its first send reaches OpenAI", async () => {
+		const { runCapture, captureSends } = captureRun(async () => {});
+		const turnScope = newRefusalScope();
+		turnScope.openAiFamilyRefused = true;
+
+		await runInRefusalScope(() => runCapture("Automated capture prompt"), turnScope);
+
+		expect(captureSends()).toBe(2);
 	});
 });

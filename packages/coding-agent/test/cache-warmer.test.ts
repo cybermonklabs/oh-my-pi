@@ -896,16 +896,6 @@ describe("cache warmer rent and buy-out", () => {
 		expect(h.warmer.status.state).toBe("inactive");
 	});
 
-	test("never replays to a route the host reports closed", async () => {
-		let closed = false;
-		const h = harness({ isRouteClosed: () => closed });
-		start(h);
-		closed = true;
-		await advance(SHORT_DELAY_MS);
-		expect(h.replays).toHaveLength(0);
-		expect(h.warmer.status.state).toBe("inactive");
-	});
-
 	test("still refreshes after an ordinary failed response, as before", async () => {
 		const h = harness();
 		start(h);

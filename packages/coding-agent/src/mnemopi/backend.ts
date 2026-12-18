@@ -1,4 +1,5 @@
 import { rm } from "node:fs/promises";
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
@@ -620,7 +621,14 @@ async function resolveMnemopiProviderOptions(
 					? AbortSignal.timeout(opts.timeout)
 					: undefined;
 
-			for (const { model, thinkingLevel } of resolveCandidates()) {
+			// The candidate loop is one operation: after OpenAI refuses the prompt with `cyber_policy`, no other OpenAI
+			// candidate gets it (`refusal-scope.ts`).
+			const refusalScope = newRefusalScope();
+			for (const { model, thinkingLevel } of refusalFilteredCandidates(
+				resolveCandidates(),
+				entry => entry.model,
+				refusalScope,
+			)) {
 				if (signal?.aborted) return null;
 				if (cfgOffline.get(settings) && session.model?.provider !== model.provider) continue;
 				try {
@@ -667,24 +675,28 @@ async function resolveMnemopiProviderOptions(
 							if (cfgOffline.get(settings) && session.model?.provider !== model.provider) {
 								throw new Error("Memory model provider differs from the active session provider");
 							}
-							return withLoopPhase("mnemopi.extract", () =>
-								completeSimple(
-									model,
-									{
-										...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
-										messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
-									},
-									{
-										apiKey: modelRegistry.resolver(model, sessionId),
-										sessionId,
-										maxTokens: opts?.maxTokens,
-										temperature: opts?.temperature,
-										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
-										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
-										signal,
-										beforeDispatch: hold,
-									},
-								),
+							return runInRefusalScope(
+								() =>
+									withLoopPhase("mnemopi.extract", () =>
+										completeSimple(
+											model,
+											{
+												...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
+												messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
+											},
+											{
+												apiKey: modelRegistry.resolver(model, sessionId),
+												sessionId,
+												maxTokens: opts?.maxTokens,
+												temperature: opts?.temperature,
+												reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
+												disableReasoning: shouldDisableReasoning(level) ? true : undefined,
+												signal,
+												beforeDispatch: hold,
+											},
+										),
+									),
+								refusalScope,
 							);
 						},
 						{ provider: model.provider, signal, onAttempt: message => journal?.(message, request.prompt) },

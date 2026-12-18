@@ -23,6 +23,7 @@ import { settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
@@ -265,7 +266,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const authenticated = async (model: Model) =>
 				isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
 			let inputImages: ImageGenerationRequest["inputImages"];
-			for (const model of candidates) {
+			// The candidate walk is one operation (`refusal-scope.ts`): after OpenAI refuses the prompt with
+			// `cyber_policy`, no other OpenAI or unknown-family image route gets it (`generateImage` reports each
+			// outcome to the model-call guards).
+			const refusalScope = newRefusalScope();
+			for (const model of refusalFilteredCandidates(candidates, candidate => candidate, refusalScope)) {
 				const label = `${model.provider}/${model.id}`;
 				if (offline && (!activeProvider || model.provider !== activeProvider)) {
 					skipped.push(`${label} (offline provider restriction)`);
@@ -325,15 +330,19 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				});
 				try {
 					const started = performance.now();
-					const result = await generateImage(withRegistryHeaders(model, registry), request, {
-						apiKey: registry.resolver(carrier ?? model, sessionId),
-						// A refusal recorded while `/pause` holds must still stop the model POST; with no fetch from
-						// the caller, the held fetch is the image client's own default.
-						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(model, carrier), model),
-						signal: requestSignal,
-						carrier: carrier && withRegistryHeaders(carrier, registry),
-						sessionId,
-					});
+					const result = await runInRefusalScope(
+						() =>
+							generateImage(withRegistryHeaders(model, registry), request, {
+								apiKey: registry.resolver(carrier ?? model, sessionId),
+								// A cooldown recorded while `/pause` holds must still stop the model POST; with no fetch
+								// from the caller, the held fetch is the image client's own default.
+								fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(model, carrier), model),
+								signal: requestSignal,
+								carrier: carrier && withRegistryHeaders(carrier, registry),
+								sessionId,
+							}),
+						refusalScope,
+					);
 					journal?.({
 						role: "assistant",
 						content: [],

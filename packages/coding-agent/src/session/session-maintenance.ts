@@ -108,6 +108,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import { findCompactMode } from "./compact-modes";
+import { runInRefusalScope } from "./refusal-scope";
 import {
 	type CompactionMethod,
 	canUseRemoteCompaction,
@@ -859,6 +860,50 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
+type AutoCompactionReason = "overflow" | "threshold" | "idle" | "incomplete";
+
+interface AutoCompactionOptions {
+	autoContinue?: boolean;
+	triggerContextTokens?: number;
+	/** Tokens from pending messages included in triggerContextTokens but absent from the prepared history. */
+	pendingContextTokens?: number;
+	/** Stored context before pending messages, measured before preparation rewrites its representation. */
+	preparedContextTokens?: number;
+	suppressContinuation?: boolean;
+	phase?: CodexCompactionContext["phase"];
+	terminalTextAnswer?: boolean;
+	/** Mid-turn: splice history then return; do not await UI/extension fan-out. */
+	detachPostCommit?: boolean;
+	/** Index to resume from after an earlier preferred method failed. */
+	methodIndex?: number;
+	/** A preceding shake already rewrote history before this fallback attempt. */
+	fallbackFromShake?: boolean;
+	/**
+	 * This call services an explicit model-requested rollover
+	 * (`new_context`): it bypasses the Auto-Compact toggle, and never
+	 * falls through to ordinary summary compaction when the experimental
+	 * capability is no longer present at dispatch time.
+	 */
+	explicitNewContextRequest?: boolean;
+	/**
+	 * Skip `snapcompact` regardless of model image support — a byte/payload-
+	 * limit 413 recovery must not retry with an even larger, media-heavy
+	 * request (#11482).
+	 */
+	excludeMediaMethods?: boolean;
+	/**
+	 * A bridge result the caller already claimed: commit it under its own method whatever the
+	 * configured order, with no fallback to another method if the commit fails.
+	 */
+	bridgeSpeculation?: ArmedSpeculation;
+	/**
+	 * This call makes the context fit the route a run is about to serve on
+	 * ({@link SessionMaintenance.fitContextToRoute}). It bypasses the Auto-Compact toggle, as an explicit
+	 * `new_context` request does: with the toggle off the run would otherwise send a context
+	 * the route cannot hold.
+	 */
+	routeFit?: boolean;
+}
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
@@ -1641,6 +1686,24 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Manually compact the session context. The whole command (each method it falls back to, their summary
+	 * candidate walks and the handoff side request) is one refusal operation (`refusal-scope.ts`): after OpenAI
+	 * refuses the context with `cyber_policy`, no later method sends it to an OpenAI or unknown-family route.
+	 * A nested fallback frame (`methodOffset` > 0) joins its command's operation.
+	 */
+	compact(
+		customInstructions?: string,
+		options?: CompactOptions,
+		methodOffset = 0,
+		retryController?: AbortController,
+		onCommitted?: () => void,
+	): Promise<CompactionResult> {
+		const run = () => this.#compactFrom(customInstructions, options, methodOffset, retryController, onCommitted);
+		// The command's entry opens its scope; a method fallback frame (`methodOffset` > 0) runs inside it.
+		return methodOffset === 0 ? runInRefusalScope(run) : run();
+	}
+
+	/**
 	 * Manually compact context. Foreground modes interrupt the current turn;
 	 * background modes prepare against a snapshot and apply at a safe boundary.
 	 * @param customInstructions Optional instructions for the compaction summary
@@ -1650,7 +1713,7 @@ export class SessionMaintenance {
 	 * `session_compact` hook or `onComplete` throwing after the append) still
 	 * resumes the interrupted turn exactly as the direct path does.
 	 */
-	async compact(
+	async #compactFrom(
 		customInstructions?: string,
 		options?: CompactOptions,
 		methodOffset = 0,
@@ -2885,7 +2948,8 @@ export class SessionMaintenance {
 		// Keyed now: the session can switch before the run settles.
 		const remoteKey = model && this.#remoteSpeculationKey(model);
 		this.#speculation = run;
-		run.promise = this.#runSpeculation(run, contextTokens).catch(error => {
+		// A speculative pre-compaction is an operation of its own (`refusal-scope.ts`).
+		run.promise = runInRefusalScope(() => this.#runSpeculation(run, contextTokens)).catch(error => {
 			logger.debug("Speculative compaction failed", {
 				method,
 				error: error instanceof Error ? error.message : String(error),
@@ -2902,6 +2966,8 @@ export class SessionMaintenance {
 				method === "remote" &&
 				model &&
 				!controller.signal.aborted &&
+				// A cyber_policy refusal belongs to its operation: a later command tries its remote method again.
+				!AIError.isCyberPolicyRefusal(error) &&
 				!AIError.retriable(
 					AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
 				)
@@ -4552,6 +4618,8 @@ export class SessionMaintenance {
 
 		const triedRoutes = new Set<string>();
 		let cooling: unknown;
+		// The summary walk reads its command's refusal scope (`refusal-scope.ts`): its route choice drops the OpenAI and
+		// unknown-family routes once the command meets OpenAI's `cyber_policy` refusal.
 		for (;;) {
 			// One choice over every candidate and its chain, before the request is built: a candidate that cools while
 			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
@@ -5487,34 +5555,36 @@ export class SessionMaintenance {
 	 * changed: for example a Claude route after OpenAI's remote compaction, which Claude cannot read, so
 	 * its context is the history behind that compaction. `model` is the active model already, so each
 	 * method and summary model is chosen for the model that reads the result, and the history behind
-	 * an unreadable compaction is what gets compacted; the cyber_policy hold holds every call the
-	 * compaction makes to an OpenAI route. The configured methods run in their order, with Auto-Compact
+	 * an unreadable compaction is what gets compacted. The configured methods run in their order, with Auto-Compact
 	 * off too, each handing on to the next when its result still does not fit. True when the context
 	 * fits `model`.
 	 */
 	async fitContextToRoute(model: Model): Promise<boolean> {
-		if (this.contextFitsModel(model)) return true;
-		const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
-		let methodIndex = 0;
-		while (methodIndex < methods.length) {
-			const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-			// The run goes on by itself: no continuation of the compaction's own.
-			const result = await this.runAutoCompaction("overflow", false, {
-				suppressContinuation: true,
-				phase: "mid_turn",
-				detachPostCommit: true,
-				methodIndex,
-				routeFit: true,
-			});
+		// One compaction command: every method it tries shares one refusal operation (`refusal-scope.ts`).
+		return runInRefusalScope(async () => {
 			if (this.contextFitsModel(model)) return true;
-			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-			const committed = compaction !== compactionBefore;
-			// Nothing from `methodIndex` on changed the history, so a later call finds the same.
-			if (!committed && result.historyRewritten !== true) return false;
-			const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
-			methodIndex = Math.max(methodIndex, used) + 1;
-		}
-		return false;
+			const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
+			let methodIndex = 0;
+			while (methodIndex < methods.length) {
+				const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+				// The run goes on by itself: no continuation of the compaction's own.
+				const result = await this.runAutoCompaction("overflow", false, {
+					suppressContinuation: true,
+					phase: "mid_turn",
+					detachPostCommit: true,
+					methodIndex,
+					routeFit: true,
+				});
+				if (this.contextFitsModel(model)) return true;
+				const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+				const committed = compaction !== compactionBefore;
+				// Nothing from `methodIndex` on changed the history, so a later call finds the same.
+				if (!committed && result.historyRewritten !== true) return false;
+				const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
+				methodIndex = Math.max(methodIndex, used) + 1;
+			}
+			return false;
+		});
 	}
 
 	/**
@@ -6424,51 +6494,25 @@ export class SessionMaintenance {
 	 *
 	 * @returns whether auto-compaction scheduled a follow-up turn.
 	 */
-	async runAutoCompaction(
-		reason: "overflow" | "threshold" | "idle" | "incomplete",
+	runAutoCompaction(
+		reason: AutoCompactionReason,
 		willRetry: boolean,
-		options: {
-			autoContinue?: boolean;
-			triggerContextTokens?: number;
-			/** Tokens from pending messages included in triggerContextTokens but absent from the prepared history. */
-			pendingContextTokens?: number;
-			/** Stored context before pending messages, measured before preparation rewrites its representation. */
-			preparedContextTokens?: number;
-			suppressContinuation?: boolean;
-			phase?: CodexCompactionContext["phase"];
-			terminalTextAnswer?: boolean;
-			/** Mid-turn: splice history then return; do not await UI/extension fan-out. */
-			detachPostCommit?: boolean;
-			/** Index to resume from after an earlier preferred method failed. */
-			methodIndex?: number;
-			/** A preceding shake already rewrote history before this fallback attempt. */
-			fallbackFromShake?: boolean;
-			/**
-			 * This call services an explicit model-requested rollover
-			 * (`new_context`): it bypasses the Auto-Compact toggle, and never
-			 * falls through to ordinary summary compaction when the experimental
-			 * capability is no longer present at dispatch time.
-			 */
-			explicitNewContextRequest?: boolean;
-			/**
-			 * Skip `snapcompact` regardless of model image support — a byte/payload-
-			 * limit 413 recovery must not retry with an even larger, media-heavy
-			 * request (#11482).
-			 */
-			excludeMediaMethods?: boolean;
-			/**
-			 * A bridge result the caller already claimed: commit it under its own method whatever the
-			 * configured order, with no fallback to another method if the commit fails.
-			 */
-			bridgeSpeculation?: ArmedSpeculation;
-			/**
-			 * This call makes the context fit the route a run is about to serve on
-			 * ({@link fitContextToRoute}). It bypasses the Auto-Compact toggle, as an explicit
-			 * `new_context` request does: with the toggle off the run would otherwise send a context
-			 * the route cannot hold.
-			 */
-			routeFit?: boolean;
-		} = {},
+		options: AutoCompactionOptions = {},
+	): Promise<CompactionCheckResult> {
+		// One compaction command is one refusal operation (`refusal-scope.ts`): the methods it falls back to (a
+		// nested `runAutoCompaction` with a later `methodIndex`), their summary walks and the handoff side request
+		// join it, so after OpenAI refuses the context no later method sends it to an OpenAI or unknown-family route.
+		const run = () => this.#runAutoCompactionFrom(reason, willRetry, options);
+		// A method fallback (a later `methodIndex`, a fallback after a shake) and a route fit's methods run inside the
+		// command's scope; only the command's entry opens one.
+		const nested = (options.methodIndex ?? 0) > 0 || options.fallbackFromShake === true || options.routeFit === true;
+		return nested ? run() : runInRefusalScope(run);
+	}
+
+	async #runAutoCompactionFrom(
+		reason: AutoCompactionReason,
+		willRetry: boolean,
+		options: AutoCompactionOptions,
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
@@ -7163,6 +7207,8 @@ export class SessionMaintenance {
 				});
 
 				const triedRoutes = new Set<string>();
+				// The summary walk reads its command's refusal scope (`refusal-scope.ts`): its route choice drops the
+				// OpenAI and unknown-family routes once the command meets OpenAI's `cyber_policy` refusal.
 				for (;;) {
 					// One choice over every candidate and its chain, as on the manual path (#compactWithFallbackModel):
 					// a candidate that cools while another can serve is passed over at once, and a wait or a stop is for

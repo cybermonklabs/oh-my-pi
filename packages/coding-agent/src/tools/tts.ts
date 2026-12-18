@@ -19,6 +19,7 @@ import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
+import { refusalFilteredCandidates } from "../session/refusal-scope";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 import { pauseHeldFetch } from "./pause-held-fetch";
@@ -197,7 +198,9 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		if (candidates.length === 0) return textResult("No available speech model matches the speech role.");
 
 		const failures: string[] = [];
-		for (const { model } of candidates) {
+		// The tool runs inside its turn's refusal scope: after OpenAI refuses the text with `cyber_policy`, the walk
+		// drops the remaining OpenAI and unknown-family speech models before trying them (`refusal-scope.ts`).
+		for (const { model } of refusalFilteredCandidates(candidates, candidate => candidate.model)) {
 			const label = `${model.provider}/${model.id}`;
 			if (cfgOffline.get(settingsInstance) && model.provider !== ctx.model?.provider) {
 				failures.push(`${label}: not the active session provider in offline mode`);
