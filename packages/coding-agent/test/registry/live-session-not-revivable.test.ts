@@ -43,6 +43,62 @@ interface FakeSession {
 	delivered: IrcMessage[];
 }
 
+/**
+ * A file storage whose directory loads can be held at a gate or made to fail
+ * once: it holds a roster scan in place before the scan lists anything.
+ */
+function gatedStorage() {
+	const storage: SessionStorage = new FileSessionStorage();
+	let gate: Promise<void> = Promise.resolve();
+	let open = () => {};
+	let failNext = false;
+	storage.load = async () => {
+		await gate;
+		if (failNext) {
+			failNext = false;
+			throw Object.assign(new Error("EIO: injected load fault"), { code: "EIO" });
+		}
+	};
+	return {
+		storage,
+		hold(): void {
+			const held = Promise.withResolvers<void>();
+			gate = held.promise;
+			open = held.resolve;
+		},
+		release(): void {
+			open();
+		},
+		failNextLoad(): void {
+			failNext = true;
+		},
+	};
+}
+
+/** Counts the listings of `rootFile`'s artifacts directory: one per roster scan of that root. */
+function countRootListings(rootFile: string): { count(): number; restore(): void } {
+	const dir = rootFile.slice(0, -".jsonl".length);
+	let listings = 0;
+	const realListFilesSync = FileSessionStorage.prototype.listFilesSync;
+	const list = spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (
+		this: FileSessionStorage,
+		...args: Parameters<typeof realListFilesSync>
+	) {
+		if (args[0] === dir) listings++;
+		return Reflect.apply(realListFilesSync, this, args);
+	} as typeof realListFilesSync);
+	return { count: () => listings, restore: () => list.mockRestore() };
+}
+
+/** Opens an unrelated transcript outside the tree; each `claimForWriting` on it is a writer change here. */
+async function unrelatedWriter(tempDir: TempDir, name: string, cwd: string): Promise<SessionManager> {
+	const file = await writeTranscript(tempDir.join("elsewhere"), name, cwd);
+	return SessionManager.open(file, path.dirname(file), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+		throwIfMissing: true,
+	});
+}
+
 function makeFakeSession(): FakeSession {
 	const delivered: IrcMessage[] = [];
 	const session = {
@@ -1069,6 +1125,105 @@ describe("a session this process is running is not a revivable transcript", () =
 		await waiting;
 		await blocking;
 		expect(registry.get("Parked")).toMatchObject({ status: "parked", session: null });
+	}, 30_000);
+
+	it("answers a call after a writer change while that call's re-scan is held", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-answers-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const other = await unrelatedWriter(tempDir, "Other", tree.dir);
+		openManagers.push(other);
+		gated.hold();
+		other.claimForWriting();
+		const call = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const answer = await Promise.race([call, Bun.sleep(5_000).then(() => "held")]);
+		gated.release();
+		await call;
+		await waitForPersistedRosterRefresh(registry);
+		expect(answer).toBe(tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+	}, 30_000);
+
+	it("joins the root's held background re-scan when a ref it restored goes away, and scans no more", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-join-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const other = await unrelatedWriter(tempDir, "Other", tree.dir);
+		openManagers.push(other);
+		const listings = countRootListings(tree.rootFile);
+		try {
+			gated.hold();
+			other.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			// A ref the latch restored goes away while its re-scan is held: the
+			// next call waits for that re-scan, which restores the ref.
+			expect(registry.unregister("Parked")).toBe(true);
+			const stale = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			await Bun.sleep(20);
+			gated.release();
+			await stale;
+			expect(registry.get("Parked")).toMatchObject({ status: "parked", session: null });
+			await waitForPersistedRosterRefresh(registry);
+			expect(listings.count()).toBe(1);
+		} finally {
+			listings.restore();
+		}
+	}, 30_000);
+
+	it("starts no second background re-scan for a writer change while one is held", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-single-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const first = await unrelatedWriter(tempDir, "First", tree.dir);
+		const second = await unrelatedWriter(tempDir, "Second", tree.dir);
+		openManagers.push(first, second);
+		const listings = countRootListings(tree.rootFile);
+		try {
+			gated.hold();
+			first.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			// The re-scan has started and waits at the gate; a second writer
+			// change and call while it is held start no other re-scan.
+			await Bun.sleep(20);
+			second.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+			// The held re-scan, then its one pass for the change it saw.
+			expect(listings.count()).toBe(2);
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			await waitForPersistedRosterRefresh(registry);
+			expect(listings.count()).toBe(2);
+		} finally {
+			listings.restore();
+		}
+	}, 30_000);
+
+	it("re-scans at a later call after a background re-scan failed", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-failed-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const other = await unrelatedWriter(tempDir, "Other", tree.dir);
+		openManagers.push(other);
+		const listings = countRootListings(tree.rootFile);
+		try {
+			gated.failNextLoad();
+			other.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			await waitForPersistedRosterRefresh(registry);
+			// The re-scan failed before it listed anything; the last roster stays.
+			expect(listings.count()).toBe(0);
+			expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			await waitForPersistedRosterRefresh(registry);
+			expect(listings.count()).toBe(1);
+		} finally {
+			listings.restore();
+		}
 	}, 30_000);
 
 	it("gives a held ref's name to a session that claims its journal during a roster rescan, in that roster call", async () => {

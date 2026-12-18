@@ -152,7 +152,7 @@ function transcriptStamp(sessionFile: string, storage: SessionStorage): string |
 /**
  * Size, mtime and (on a file backend) birth time of a transcript, read from
  * the storage that holds it. A vanished transcript reads as `undefined`, as
- * before; a real storage fault propagates so the roster latch drops.
+ * before; a real storage fault propagates so the scan fails and a later call scans again.
  */
 function transcriptStat(sessionFile: string, storage: SessionStorage): SessionStorageStat | undefined {
 	try {
@@ -268,8 +268,8 @@ function setAssistantContent(metrics: AssistantMetrics, content: unknown): void 
  * JSONL records never surface as errors: the stream visitor skips them
  * in-band. ENOENT is the tolerated optional-file race (a transcript listed by
  * readdir can vanish before its metadata is read). So a coded non-ENOENT
- * error means the read itself failed and must propagate — dropping the
- * roster latch so the next call retries — instead of masquerading as an
+ * error means the read itself failed and must propagate — failing the scan
+ * so a later call scans again — instead of masquerading as an
  * incomplete transcript.
  */
 function isFilesystemError(error: unknown): boolean {
@@ -281,7 +281,7 @@ function isFilesystemError(error: unknown): boolean {
  * A transcript read failure the roster must not swallow: a storage fault
  * ({@link isFilesystemError}), or a read full rewrites raced on every pass
  * {@link retryRacedRead} made. The roster scan's metadata reads throw it, so
- * the roster latch drops and the next scan reads again; the history
+ * the scan fails and a later scan reads again; the history
  * hydration logs a raced read and goes on with the other subagents.
  */
 function isReadFailure(error: unknown): boolean {
@@ -504,8 +504,8 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
  * local files whatever the session storage (kill tombstones, isolation-run
  * patches). A directory that does not exist — the ordinary case for a session
  * whose transcripts are rows and which wrote no artifact — lists as empty;
- * any other fault propagates so the roster latch drops and the next call
- * retries.
+ * any other fault propagates so the scan fails and a later call scans
+ * again.
  */
 async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
 	try {
@@ -531,8 +531,8 @@ async function readPersistedAgentMetadata(
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<PersistedAgentMetadata> {
 	// Read before the transcript, so a storage fault (EACCES/EMFILE/EIO, or an
-	// unreachable session database) drops the roster latch and the next call
-	// retries. A vanished transcript stays the tolerated race — one listed by
+	// unreachable session database) fails the scan and a later call scans
+	// again. A vanished transcript stays the tolerated race — one listed by
 	// the scan can be deleted before its metadata is read — and degrades to an
 	// incomplete record.
 	const stat = transcriptStat(sessionFile, storage);
@@ -641,7 +641,7 @@ async function readPersistedAgentMetadata(
 		// visitor, so the only errors reaching this catch are storage faults
 		// and reads raced past their retries. ENOENT races degrade to an
 		// incomplete record; transient faults (EACCES/EMFILE/EIO) and raced
-		// reads surface so the roster latch drops and the next call retries.
+		// reads surface so the scan fails and a later call scans again.
 		// A readable transcript with a malformed metadata prefix still yields
 		// what it can.
 		if (isReadFailure(error)) throw error;
@@ -877,40 +877,43 @@ export async function ensurePersistedRoster(
 		latches = new Map();
 		taggedRegistry[kPersistedRosterLatches] = latches;
 	}
-	const existing = latches.get(root);
-	if (existing) {
+	for (;;) {
+		const existing = latches.get(root);
+		if (!existing) break;
 		await existing.pending;
-		if (existing.settled) {
-			// A settled latch is reusable only while every parked ref its scan
-			// restored still matches registry identity/session, and every
-			// transcript it refused is still held by a live session. Another
-			// root's scan can replace a shared id globally while this root's
-			// latch sits settled; reusing the latch then would leave this root's
-			// roster pointing at the other root's transcripts, or keep offering
-			// nothing for a pane that has since exited. On any such change, drop
-			// the latch and refresh this root through the same serialized scan
-			// tail so its own transcripts win again. A journal writer change alone
-			// leaves the roster as a latch that ignored writers would answer it,
-			// so this call returns it and the re-scan runs in the background.
-			const state = latchState(registry, existing);
-			if (state === "current") return root;
-			if (state === "old") {
-				refreshInBackground(registry, latches, root, existing, storage);
-				return root;
-			}
-			if (latches.get(root) === existing) latches.delete(root);
-			// A concurrent superseded waiter may already have inserted the fresh
-			// latch; join it instead of scanning twice.
-			const replacement = latches.get(root);
-			if (replacement) {
-				await replacement.pending;
-				return root;
-			}
-		} else {
-			// A failed scan already dropped its own latch; degrade to in-memory
-			// peers and let the next call retry.
+		// A failed scan already dropped its own latch; degrade to in-memory
+		// peers and let the next call retry.
+		if (!existing.settled) return root;
+		// A re-scan replaced this latch while the call waited: judge that one.
+		if (latches.get(root) !== existing) continue;
+		// A settled latch is reusable only while every parked ref its scan
+		// restored still matches registry identity/session, and every
+		// transcript it refused is still held by a live session. Another
+		// root's scan can replace a shared id globally while this root's latch
+		// sits settled; reusing the latch then would leave this root's roster
+		// pointing at the other root's transcripts, or keep offering nothing
+		// for a pane that has since exited. On any such change, drop the latch
+		// and refresh this root through the same serialized scan tail so its
+		// own transcripts win again. A journal writer change alone leaves the
+		// roster as a latch that ignored writers would answer it, so this call
+		// returns it and the re-scan runs in the background. The decision is
+		// made on what the registry and the journals say now, with nothing
+		// awaited between reading them and returning.
+		const state = latchState(registry, existing);
+		if (state === "current") return root;
+		if (state === "old") {
+			refreshInBackground(registry, latches, root, existing, storage);
 			return root;
 		}
+		// A re-scan of this root already runs, and a scan queued now would
+		// only start after it: wait for it and judge the latch it leaves,
+		// which already answers for what changed before that re-scan read it.
+		if (existing.refresh) {
+			await existing.refresh;
+			continue;
+		}
+		latches.delete(root);
+		break;
 	}
 	// Forget settled latches oldest-first once the bound is reached, so a
 	// process that visits many roots doesn't accumulate one entry per root.
@@ -1194,7 +1197,7 @@ async function registerPersistedSubagentsFromDir(
 	// transcripts are rows, and the artifacts directory holds only their
 	// sidecars. Name order makes the restored roster deterministic. A listing
 	// fault (EACCES, EMFILE, EIO) throws rather than listing as empty, so the
-	// roster latch drops and the next call retries instead of settling a
+	// scan fails and a later call scans again instead of settling a
 	// roster that is missing transcripts. A key-indexed store lists only a
 	// directory it loaded: one the launch's directory load did not cover (a
 	// session of another project's directory) is loaded here, once.
@@ -1482,8 +1485,8 @@ async function registerPersistedSubagentsFromDir(
 				tombstoned = true;
 			} catch (error) {
 				// A missing tombstone is the normal case. Any other fault (EACCES/
-				// EMFILE/EIO) is transient: surface it so the roster latch drops and
-				// the next call retries instead of silently skipping this transcript.
+				// EMFILE/EIO) is transient: surface it so the scan fails and a
+				// later call scans again instead of silently skipping this transcript.
 				if (isFilesystemError(error)) throw error;
 			}
 			if (!shouldContinue()) return;
