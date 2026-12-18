@@ -14,10 +14,14 @@
 //! leaves the run's: a leak, never a kill of another's process.
 //!
 //! A member's own pid is not held that way: it can end, and its pid be
-//! taken, at any moment. So each signal goes to the process by its
-//! identity, never by a pid alone ([`Pin`]): through a pidfd on Linux, and
-//! through its audit token on macOS, whose pid version the kernel checks
-//! while it holds the process.
+//! taken, at any moment. So each signal to one member goes to the process
+//! by its identity, never by a pid alone ([`Pin`]): through a pidfd on
+//! Linux, and through its audit token on macOS, whose pid version the
+//! kernel checks while it holds the process. The one signal sent by a
+//! number is to the leader's process group, whose id is the session's (the
+//! leader made both with `setsid`), held the same way by the unreaped
+//! leader, and whose members are all of the session (a process group lies
+//! within one session).
 
 #[cfg(target_os = "linux")]
 use std::{
@@ -31,10 +35,10 @@ use std::{io, time::Instant};
 pub type Id = (i32, u64);
 
 /// What the cleanup asks of the system: the list of processes, a process's
-/// session, [`Facts`] and [`Pin`], and the signal that ends it. Each is
-/// the system's ([`Kernel`]) unless a test replaces it
-/// ([`end_session_with`]: a test makes a list, a read, a pin or a signal
-/// fail).
+/// session, [`Facts`] and [`Pin`], and the signals that stop and end the
+/// session's processes. Each is the system's ([`Kernel`]) unless a test
+/// replaces it ([`end_session_with`]: a test makes a list, a read, a pin or
+/// a signal fail, or a member start a child at a chosen moment).
 pub trait Os {
 	/// Every process's pid ([`list_processes`]).
 	///
@@ -92,6 +96,25 @@ pub trait Os {
 	fn kill(&mut self, pid: i32, pin: &Pin) -> io::Result<()> {
 		kill_pinned(pin, pid)
 	}
+
+	/// Send `sig` to process group `pgid` (`kill(-pgid, sig)`): `Ok` too
+	/// where the group has no live member (`ESRCH`).
+	///
+	/// # Errors
+	///
+	/// As `kill`, but `ESRCH`.
+	fn signal_group(&mut self, pgid: i32, sig: libc::c_int) -> io::Result<()> {
+		// SAFETY: kill takes integer ids.
+		if unsafe { libc::kill(-pgid, sig) } == 0 {
+			return Ok(());
+		}
+		let e = io::Error::last_os_error();
+		if e.raw_os_error() == Some(libc::ESRCH) {
+			Ok(())
+		} else {
+			Err(e)
+		}
+	}
 }
 
 /// The system itself, as [`end_session`] asks it.
@@ -131,13 +154,28 @@ pub fn end_session(leader: Id, deadline: Instant) -> Result<(), String> {
 /// read that fails otherwise, the session asked again among them, is kept
 /// for that look: a look with one is no clean end.
 ///
+/// Each look first stops the leader's process group (`SIGSTOP` to group
+/// `sid`, [`Os::signal_group`]), so no member of it can start a child
+/// during the look: one list is a snapshot, and a member that starts a
+/// child after it and ends before the look reads it leaves the child out
+/// of that look, once per look (GPT's and Claude's two-handoff probes, round
+/// 7). A stopped process forks nothing, and Linux gives a child forked
+/// while its group is signalled the group's signal too (`copy_process`'s
+/// "Process group and session signals" rule), so the list holds every
+/// member of that group. Group `sid` is the run's alone: the leader made it
+/// with the session, and its unreaped zombie keeps the id from reuse, as
+/// it keeps the session's. A stopped member dies of its `SIGKILL` all the
+/// same; an error exit sends the group `SIGCONT`, so a member left by a
+/// failed cleanup runs on as before.
+///
 /// The cleanup ends clean only after two whole looks in a row found no
-/// process of the session and no failed read. One list is a snapshot: a
-/// member can start a child after it and end before the look reads the
-/// member, and on macOS the list can leave out processes started while it
-/// is taken (XNU sizes it before it takes its lock, [`list_processes`]).
-/// Such a child is alive when the next look lists, so the next look finds
-/// it. What two looks still miss is a chain that does that once per look.
+/// process of the session and no failed read. That covers the members a
+/// group stop does not: one that made a process group of its own (job
+/// control), or, on macOS, one the list left out while it was taken (XNU
+/// sizes it before it takes its lock, [`list_processes`]): such a child is
+/// alive when the next look lists, so the next look finds it. What two
+/// looks still miss is a member of another group that starts a child and
+/// ends once in each look's window.
 ///
 /// At the deadline every process still there is named, with its failure,
 /// and so is each failed read. The first look, and a look after a clean
@@ -160,6 +198,16 @@ pub fn end_session_with(leader: Id, deadline: Instant, os: &mut dyn Os) -> Resul
 			));
 		},
 	}
+	let ended = looks(sid, deadline, os);
+	if ended.is_err() {
+		// The leader is unreaped still: group `sid` is the run's.
+		let _ = os.signal_group(sid, libc::SIGCONT);
+	}
+	ended
+}
+
+/// The looks of [`end_session_with`], once its leader is known to be there.
+fn looks(sid: i32, deadline: Instant, os: &mut dyn Os) -> Result<(), String> {
 	let this = i32::try_from(std::process::id()).unwrap_or(0);
 	let mut failures: Vec<(Id, io::Error)> = Vec::new();
 	// The processes the last whole look found, and the reads that failed
@@ -173,6 +221,9 @@ pub fn end_session_with(leader: Id, deadline: Instant, os: &mut dyn Os) -> Resul
 		let mut there: Vec<(Id, String)> = Vec::new();
 		let mut unreadable: Vec<String> = Vec::new();
 		let mut cut = false;
+		if let Err(e) = os.signal_group(sid, libc::SIGSTOP) {
+			unreadable.push(format!("the stop of the leader's group {sid}: {e}"));
+		}
 		match os.list() {
 			Err(e) => unreadable.push(format!("the list of processes: {e}")),
 			Ok(pids) => {
@@ -225,28 +276,26 @@ pub fn end_session_with(leader: Id, deadline: Instant, os: &mut dyn Os) -> Resul
 					failures.retain(|(failed, _)| *failed != id);
 					match os.kill(pid, &pin) {
 						Ok(()) => {},
+						// The signal found no process: the pinned one has gone, or
+						// ran a new program (macOS). Still the run's to end if a
+						// live process of the session has the pid: the same one
+						// (its start time), or another that took the pid.
 						Err(e) if e.raw_os_error() == Some(libc::ESRCH) => match os.facts(pid) {
 							Ok(now) if now.zombie => continue,
-							Ok(now) if now.start == facts.start => failures.push((
-								id,
-								io::Error::other(
-									"its signal found no process, yet it runs with its start time",
-								),
-							)),
-							// Another process has the pid now: still the run's if
-							// it is of the session.
-							Ok(_) => match os.session(pid) {
+							Ok(now) => match os.session(pid) {
 								Ok(Some(s)) if s == sid => failures.push((
 									id,
-									io::Error::other(
-										"its signal found no process, and another process of the session \
-										 has its pid",
-									),
+									io::Error::other(if now.start == facts.start {
+										"its signal found no process, yet it runs with its start time"
+									} else {
+										"its signal found no process, and another process of the session has \
+										 its pid"
+									}),
 								)),
 								Ok(_) => continue,
 								Err(e) => {
 									unreadable.push(format!(
-										"{pid}: its session, once another process had its pid: {e}"
+										"{pid}: its session, once its signal found no process: {e}"
 									));
 									continue;
 								},
@@ -339,14 +388,39 @@ pub fn live(pid: i32) -> bool {
 	facts(pid).is_ok_and(|f| !f.zombie)
 }
 
+/// Whether process `pid` is stopped (a stop signal, or a tracer): Linux
+/// state `T` or `t`, macOS `SSTOP` ([`facts`]); `false` once it has gone.
+#[must_use]
+pub fn stopped(pid: i32) -> bool {
+	facts(pid).is_ok_and(|f| f.stopped)
+}
+
 /// What is read of a process.
 #[derive(Clone, Copy)]
 pub struct Facts {
 	/// A zombie (or, on Linux, a dead process: state `Z` or `X`).
-	zombie: bool,
+	zombie:  bool,
+	/// Stopped (Linux state `T` or `t`, macOS `SSTOP`).
+	stopped: bool,
 	/// When it started, in the platform's own unit: on Linux clock ticks
 	/// since boot (10 ms at the usual 100 Hz), on macOS microseconds.
-	start:  u64,
+	start:   u64,
+}
+
+impl Facts {
+	/// These facts with the start time `start` in place of the process's,
+	/// so a test can give a pid another process with a start time that
+	/// differs for certain.
+	#[must_use]
+	pub const fn started_at(self, start: u64) -> Self {
+		Self { start, ..self }
+	}
+
+	/// The process's start time ([`Facts::started_at`]'s unit).
+	#[must_use]
+	pub const fn start(&self) -> u64 {
+		self.start
+	}
 }
 
 /// Process `pid`'s [`Facts`] from `/proc/PID/stat`: its state and its start
@@ -362,9 +436,11 @@ pub fn facts(pid: i32) -> io::Result<Facts> {
 	let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("/proc/{pid}/stat: {stat:?}"));
 	let close = stat.rfind(')').ok_or_else(bad)?;
 	let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+	let state = *rest.first().ok_or_else(bad)?;
 	Ok(Facts {
-		zombie: matches!(*rest.first().ok_or_else(bad)?, "Z" | "X"),
-		start:  rest.get(19).and_then(|s| s.parse().ok()).ok_or_else(bad)?,
+		zombie:  matches!(state, "Z" | "X"),
+		stopped: matches!(state, "T" | "t"),
+		start:   rest.get(19).and_then(|s| s.parse().ok()).ok_or_else(bad)?,
 	})
 }
 
@@ -404,8 +480,9 @@ pub fn facts(pid: i32) -> io::Result<Facts> {
 	// SAFETY: proc_pidinfo filled it, as it returned its size.
 	let info = unsafe { info.assume_init() };
 	Ok(Facts {
-		zombie: info.pbi_status == libc::SZOMB,
-		start:  info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+		zombie:  info.pbi_status == libc::SZOMB,
+		stopped: info.pbi_status == libc::SSTOP,
+		start:   info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
 	})
 }
 
