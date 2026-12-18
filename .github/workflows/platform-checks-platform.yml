@@ -8,6 +8,13 @@ name: platform checks (one platform)
 on:
   workflow_call:
     inputs:
+      # The calling job's call path, which each job of this file states as its first step
+      # (.github/sami-checks/job-identity.py); a dispatch leaves it empty.
+      sc_call:
+        description: "Leave it empty: the calling job's call path, which a caller sets"
+        required: false
+        default: ""
+        type: string
       builds:
         description: "The plan's build matrix for this platform (JSON)"
         required: true
@@ -93,6 +100,14 @@ jobs:
       PC_PLATFORM: ${{ matrix.platform }}
       PC_TREE: ${{ matrix.tree }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks-platform.yml:build"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -186,6 +201,14 @@ jobs:
       PC_PARTITION: ${{ matrix.partition }}
       PC_PARTITIONS: ${{ matrix.partitions }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks-platform.yml:legs"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
