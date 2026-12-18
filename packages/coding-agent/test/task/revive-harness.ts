@@ -523,7 +523,6 @@ export function spawnerOptions(session: ToolSession, restrictToolNames = false):
 	return {
 		cwd: session.cwd,
 		costGate: session.costGate,
-		cyberPolicyClosure: session.cyberPolicyClosure,
 		additionalDirectories: session.additionalDirectories,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),

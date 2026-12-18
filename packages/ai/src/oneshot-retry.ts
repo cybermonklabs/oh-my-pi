@@ -77,6 +77,14 @@ export interface OneshotRetryOptions {
 	 * Beijing time), so an over-cap wait is not misread as UTC and discarded.
 	 */
 	provider?: string;
+	/**
+	 * Whether a rate limit (HTTP 429) may be sent again. Default `true`. A caller
+	 * that can send the request to another model sets `false`: the refusal is
+	 * returned (or rethrown) after one attempt, as it is by a provider under
+	 * {@link StreamOptions.retryRateLimits}, and the caller's own list decides
+	 * what happens next.
+	 */
+	retryRateLimits?: boolean;
 	/** Observability hook. Fires immediately before sleeping. */
 	onRetry?: (info: OneshotRetryInfo) => void;
 }
@@ -208,7 +216,10 @@ export async function retryTransientCompletion(
 			: ((message as AssistantMessage).errorMessage ?? "unknown error");
 		const errorStatus = didThrow ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
 		const lastAttempt = attempt >= maxAttempts;
-		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
+		// A caller that can send the request to another model takes the rate limit
+		// after one attempt: its own list, not this loop, owns the wait.
+		const rateLimitForCaller = options?.retryRateLimits === false && errorStatus === 429;
+		if (lastAttempt || rateLimitForCaller || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
 			if (didThrow) throw thrown;
 			return message as AssistantMessage;
 		}

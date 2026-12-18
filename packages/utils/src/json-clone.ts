@@ -61,7 +61,8 @@ export function cloneJsonTree<T>(value: T): T {
  * met twice is copied once and a cycle through them stays a cycle, and it
  * copies each other object (a `Map`, `Set`, `Date`, class instance, typed
  * array) with a `structuredClone` call of its own, so that object keeps its
- * type but not what it shares with the rest of the value or with another such
+ * type (a class instance becomes a plain object, as under `structuredClone`)
+ * but not what it shares with the rest of the value or with another such
  * object (a buffer two typed arrays view, a plain object both inside a `Map`
  * and beside it, a cycle through a `Map`), and a value nested past
  * `structuredClone`'s reach inside one still throws. A function or symbol
@@ -114,7 +115,9 @@ function structuredCloneIteratively(root: unknown): unknown {
 		if (typeof value !== "object" || value === null) {
 			return typeof value === "function" || typeof value === "symbol" ? structuredClone(value) : value;
 		}
-		if (copies.has(value)) return copies.get(value);
+		// A copy is never `undefined`: an array, a plain object, or what `structuredClone` makes of an object.
+		const known = copies.get(value);
+		if (known !== undefined) return known;
 		let copy: unknown;
 		if (Array.isArray(value)) {
 			// The copy starts at the source's length, so a hole the source leaves stays a hole.

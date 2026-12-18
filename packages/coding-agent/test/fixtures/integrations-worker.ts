@@ -1,3 +1,4 @@
+import { spyOn } from "bun:test";
 import { type MessagePort, parentPort } from "node:worker_threads";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../../src/config/model-registry";
@@ -7,6 +8,13 @@ import type { PreparedExtension } from "../../src/extensibility/extensions/types
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { MCPManager } from "../../src/mcp/manager";
 import { SessionManager } from "../../src/session/session-manager";
+import { carryRulesDigest } from "../../src/session/cold-entry-policy";
+import { readResumeRecord } from "../../src/session/resume-record";
+import type { CompactionEntry, SessionEntry } from "../../src/session/session-entries";
+import { SessionHistoryNotLoadedError } from "../../src/session/session-history-error";
+import { FileSessionStorage } from "../../src/session/session-storage";
+import * as registry from "../../src/session/session-reducers";
+import { threadCountReducer } from "./integrations-extension";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
@@ -59,6 +67,28 @@ export interface IntegrationsProbe {
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
+	/** Bind through the real codec, then consume another thread's record using only its tail. */
+	reuseRecord(
+		prepared: PreparedExtension[],
+		cwd: string,
+		tail: SessionEntry[],
+		sessionId: string,
+	): Promise<{
+		accepted: boolean;
+		count: number | null;
+		reducerDigest: string;
+		rulesDigest: string;
+		moduleHash: string | undefined;
+	}>;
+	/** A main-thread tool loads a partial worker session before the worker reads its older entry. */
+	loadOlderFromTool(
+		tool: CustomTool,
+		registry: ModelRegistry,
+		file: string,
+		dir: string,
+		entryId: string,
+		prepared: PreparedExtension[],
+	): Promise<ToolCallOutcome & { before: boolean; fenced: boolean; after: boolean; older: string }>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -101,9 +131,13 @@ async function runTool(
 	}
 }
 
-function workerContext(registry: ModelRegistry, onAbort: () => void): CustomToolContext {
+function workerContext(
+	registry: ModelRegistry,
+	onAbort: () => void,
+	sessionManager = SessionManager.inMemory("/tmp/worker-cwd"),
+): CustomToolContext {
 	return {
-		sessionManager: SessionManager.inMemory("/tmp/worker-cwd"),
+		sessionManager,
 		modelRegistry: registry,
 		model: undefined,
 		isIdle: () => false,
@@ -198,6 +232,75 @@ function buildProbe(): IntegrationsProbe {
 				commands: result.extensions.flatMap(extension => [...extension.commands.keys()]),
 				errors: result.errors.map(entry => entry.error),
 			};
+		},
+		reuseRecord: async (prepared, cwd, tail, sessionId) => {
+			// The binding imports the extension module afresh, so the reducer this file imports is another object, which
+			// owns no recorded state. Read with the reducer this thread's binding registered, as the extension would.
+			const registration = spyOn(registry, "registerSessionReducer");
+			let bound: typeof threadCountReducer | undefined;
+			try {
+				const result = await bindPreparedExtensions(prepared, cwd);
+				if (result.errors.length) throw new Error(result.errors.map(item => item.error).join("; "));
+				bound = registration.mock.calls.find(([reducer]) => reducer.id === threadCountReducer.id)?.[0] as
+					| typeof threadCountReducer
+					| undefined;
+			} finally {
+				registration.mockRestore();
+			}
+			if (!bound) throw new Error(`The worker's binding registered no ${threadCountReducer.id} reducer`);
+			const compaction = tail.find(entry => entry.type === "compaction") as CompactionEntry;
+			const accepted = readResumeRecord(compaction, sessionId) !== undefined;
+			const count = accepted
+				? new registry.SessionReducerReads().read(
+						bound,
+						tail,
+						tail,
+						"0",
+						Date.now(),
+						undefined,
+						false,
+						() => true,
+						sessionId,
+					)
+				: null;
+			return {
+				accepted,
+				count,
+				reducerDigest: registry.sessionReducersDigest(),
+				rulesDigest: carryRulesDigest(),
+				moduleHash: registry.sessionReducerIdentities().find(item => item.id === threadCountReducer.id)?.moduleHash,
+			};
+		},
+		loadOlderFromTool: async (tool, registry, file, dir, entryId, prepared) => {
+			const bound = await bindPreparedExtensions(prepared, dir);
+			if (bound.errors.length > 0) throw new Error(bound.errors.map(item => item.error).join("; "));
+			const session = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+			try {
+				await session.admitHistory();
+				const before = session.isHistoryLoaded();
+				let fenced = false;
+				try {
+					session.getEntry(entryId);
+				} catch (error) {
+					if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+					fenced = true;
+				}
+				const outcome = await runTool(
+					tool,
+					workerContext(registry, () => {}, session),
+					{},
+					undefined,
+				);
+				return {
+					...outcome,
+					before,
+					fenced,
+					after: session.isHistoryLoaded(),
+					older: JSON.stringify(session.getEntry(entryId)),
+				};
+			} finally {
+				await session.close();
+			}
 		},
 	};
 }

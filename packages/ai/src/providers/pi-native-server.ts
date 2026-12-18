@@ -63,6 +63,7 @@ const ALLOWED_OPTION_KEYS: ReadonlySet<keyof SimpleStreamOptions> = new Set([
 	"headers",
 	"initiatorOverride",
 	"maxRetryDelayMs",
+	"retryRateLimits",
 	"metadata",
 	"sessionId",
 	"parentSessionId",

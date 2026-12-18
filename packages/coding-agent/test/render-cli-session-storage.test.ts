@@ -17,13 +17,13 @@ import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storag
 import { closeSessionIndex, recordSessionTitle } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "./helpers/settings-test-state";
 import { getHistoryDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { SQL } from "bun";
 import { cliDatabase, LEASE_BACKENDS } from "./session/sql-session-lease-fixture";
 
 const CLI_ENTRY = path.join(import.meta.dir, "..", "src", "cli.ts");
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 /** Rows history.db holds for `id`: the prompt history and the indexed title. */
 function historyRows(agentDir: string, id: string): { history?: number; titles?: number } {
@@ -48,28 +48,106 @@ describe("omp render keeps the rendered session's history", () => {
 	let tempDir: TempDir;
 	let agentDir: string;
 	let project: string;
+	let cleanup: AsyncDisposableStack;
 
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		tempDir = TempDir.createSync("@omp-render-history-");
 		agentDir = tempDir.join("agent");
 		project = tempDir.join("project");
 		fs.mkdirSync(project, { recursive: true });
 		HistoryStorage.close();
 		closeSessionIndex();
-		setAgentDir(agentDir);
+		useAgentDir(cleanup, agentDir);
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		HistoryStorage.close();
 		closeSessionIndex();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
+		await cleanup.disposeAsync();
 		tempDir.removeSync();
 	});
+
+	it("renders and counts pre-compaction history when full transcript display is selected", async () => {
+		const id = `01a1ffff-${crypto.randomUUID().slice(9)}`;
+		const at = "2026-11-21T00:00:00.000Z";
+		const sessionPath = path.join(sessionDirForCwd(project), `2026-11-21T00-00-00-000Z_${id}.jsonl`);
+		const entries = [
+			{ type: "session", version: 3, id, timestamp: at, cwd: project },
+			{
+				type: "message",
+				id: "u1",
+				parentId: null,
+				timestamp: at,
+				message: { role: "user", content: "OLD-HISTORY", timestamp: 1 },
+			},
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: "u1",
+				timestamp: at,
+				summary: "summary",
+				firstKeptEntryId: "",
+				tokensBefore: 10,
+			},
+			{
+				type: "message",
+				id: "u2",
+				parentId: "c1",
+				timestamp: at,
+				message: { role: "user", content: "LIVE-TAIL", timestamp: 2 },
+			},
+		];
+		fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+		fs.writeFileSync(sessionPath, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		fs.mkdirSync(path.join(project, ".omp"), { recursive: true });
+		const render = async (collapse: boolean) => {
+			fs.writeFileSync(path.join(project, ".omp", "config.yml"), `display:\n  collapseCompacted: ${collapse}\n`);
+			const proc = Bun.spawn(
+				[process.execPath, CLI_ENTRY, "render", sessionPath, "--plain", "--timing", "--repaint", "1"],
+				{
+					cwd: project,
+					env: {
+						...process.env,
+						NO_COLOR: "1",
+						PI_NO_TITLE: "1",
+						PI_CODING_AGENT_DIR: agentDir,
+						OMP_SESSION_STORAGE: "file",
+					},
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			const [exitCode, stdout, stderr] = await Promise.all([
+				proc.exited,
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+			]);
+			expect(exitCode, stderr).toBe(0);
+			const rows = Number(stderr.match(/(\d+) transcript rows/)?.[1]);
+			const size = (pattern: RegExp) => {
+				const match = stderr.match(pattern);
+				if (!match) throw new Error(`missing byte count: ${stderr}`);
+				return Number(match[1]) * ({ B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 }[match[2]!] ?? 1);
+			};
+			return {
+				stdout,
+				rows,
+				paint: size(/full frame compose \+ emit: ([\d.]+)(B|KB|MB|GB)/),
+				repaint: size(/repaint\s+.*?, ([\d.]+)(B|KB|MB|GB)\/frame/),
+				stderr,
+			};
+		};
+		const full = await render(false);
+		const collapsed = await render(true);
+		expect(full.stdout).toContain("OLD-HISTORY");
+		expect(full.stdout).toContain("LIVE-TAIL");
+		expect(collapsed.stdout).not.toContain("OLD-HISTORY");
+		expect(full.rows).toBeGreaterThan(collapsed.rows);
+		expect(full.paint, full.stderr).toBeGreaterThan(collapsed.paint);
+		expect(full.repaint, full.stderr).toBeGreaterThan(collapsed.repaint);
+	}, 60_000);
 
 	for (const { name, backend } of KINDS) {
 		it.skipIf(backend !== undefined && !backend.url)(
@@ -139,6 +217,8 @@ describe("omp render keeps the rendered session's history", () => {
 						const client = new SQL(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
+							// A store loads no row when it opens: every row, to see that only the session is left.
+							await storage.refresh();
 							expect(storage.listAllSync()).toEqual([sessionPath]);
 						} finally {
 							await client.end();

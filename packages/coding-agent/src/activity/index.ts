@@ -507,6 +507,8 @@ export class AgentActivityIndex {
 		const storage = this.#storage ?? defaultSessionStorage();
 		let stat: SessionStorageStat;
 		try {
+			// A key-indexed store answers the synchronous stat only for a path it loaded.
+			await storage.load?.({ paths: [sessionFile] });
 			stat = storage.statSync(sessionFile);
 		} catch {
 			return;

@@ -110,7 +110,8 @@ export class AgentOutputManager {
 			files = []; // Directory doesn't exist yet
 		}
 		const storage = this.#storage ?? defaultSessionStorage();
-		await storage.refresh?.();
+		// Only the folder scanned holds the transcripts this manager's ids could clobber.
+		await storage.refresh?.({ dirs: [dir] });
 		for (const transcript of storage.listFilesSync(dir, "*.jsonl")) files.push(path.basename(transcript));
 
 		const prefix = this.#parentPrefix ? `${this.#parentPrefix}.` : "";

@@ -55,7 +55,6 @@ import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { LivePromptBuild } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { CostGateApi } from "./cost-gate";
-import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
 import type { CustomMessage } from "./messages";
 import type { ModelCandidates } from "./retry-fallback-chains";
@@ -250,12 +249,6 @@ export interface AgentSessionConfig {
 	disableExtensionDiscovery?: boolean;
 	/** Cost gate of the session tree; refuses this session's model requests at `session.maxCost`. */
 	costGate?: CostGateApi;
-	/**
-	 * The session tree's cyber-policy closure; a subagent receives its root's. Without one the session
-	 * owns a closure of its own. No input ends its hold, which ends only at its deadline
-	 * (`retry.cyberPolicyCooldownMs`).
-	 */
-	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** The session's spawn policy (an agent's `spawns` frontmatter): which agents it may spawn. Defaults to `*`, any. */
 	spawns?: string;
 	/** Whether the caller explicitly requested yolo/auto-approve behavior for this session. */
@@ -553,11 +546,10 @@ export interface AgentSessionConfig {
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). `"inside"`: input made inside the session: its extensions,
  * loops, job results, queued drains, other agents. Origin changes neither attribution nor turn
- * accounting, and no input of either kind ends a route's cooldown or the cyber-policy hold: each ends
- * at its deadline. Input marked `"outside"` releases a steer or follow-up a refusal withheld; input
- * marked `"inside"` does not, and neither does synthetic, custom or extension input with no origin.
- * An ordinary prompt, steer, follow-up or continue with no origin keeps its ordinary release,
- * whatever its delivery mode.
+ * accounting, and no input of either kind ends a route's cooldown: it ends at its deadline. Input
+ * marked `"outside"` releases a steer or follow-up a refusal withheld; input marked `"inside"` does
+ * not, and neither does synthetic, custom or extension input with no origin. An ordinary prompt,
+ * steer, follow-up or continue with no origin keeps its ordinary release, whatever its delivery mode.
  */
 export type InputOrigin = "outside" | "inside";
 

@@ -159,9 +159,9 @@ export function recordSessionTitles(titles: ReadonlyMap<string, string>): void {
 }
 
 /**
- * Every indexed title by session id, in one query: the resume picker
- * pre-populates its rows from it before any session file is read. Empty when
- * the index is unavailable or unreadable.
+ * Every indexed title by session id, in one query: the resume picker selects
+ * its initial candidates from it, then each candidate's current header
+ * validates its row. Empty when the index is unavailable or unreadable.
  */
 export function listSessionTitles(): Map<string, string> {
 	const titles = new Map<string, string>();

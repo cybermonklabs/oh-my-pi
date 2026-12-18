@@ -217,6 +217,86 @@ describe("committed transcript blocks release render caches", () => {
 		vi.restoreAllMocks();
 		setMcpRenderMarkdownResults(false);
 	});
+	it("drops acknowledged components without losing the separator before later history", () => {
+		const transcript = new TranscriptContainer();
+		const first = new ReleaseCountingBlock(["first"], true);
+		transcript.addChild(first);
+		const offered = transcript.peekFlushBatch(80);
+		if (!offered) throw new Error("expected first history batch");
+		transcript.discardCommitted();
+		expect(transcript.children).toEqual([first]);
+		transcript.acknowledgeFinalizedBatch(offered.id);
+		transcript.discardCommitted();
+		expect(transcript.children).toEqual([]);
+		transcript.addChild(new ReleaseCountingBlock(["second"], true));
+		const second = transcript.peekFlushBatch(80);
+		if (!second) throw new Error("expected second history batch");
+		expect([...offered.rows, ...second.rows]).toEqual(["first", "", "second", ""]);
+	});
+
+	it("retires bounded oldest rows without duplication across a resize", () => {
+		const tokens = Array.from({ length: 2500 }, (_, i) => `T${String(i).padStart(4, "0")}`);
+		const transcript = new TranscriptContainer();
+		transcript.addChild(new UserMessageComponent(tokens.join(" "), { timestamp: 1 }));
+		const first = transcript.peekBoundedBatch(100, 128);
+		if (!first) throw new Error("expected first bounded batch");
+		expect(first.rows.length).toBeLessThanOrEqual(128);
+		const rows = [...first.rows];
+		transcript.acknowledgeFinalizedBatch(first.id);
+		transcript.discardCommitted();
+		for (;;) {
+			const batch = transcript.peekBoundedBatch(40, 128);
+			if (!batch) break;
+			expect(batch.rows.length).toBeLessThanOrEqual(128);
+			rows.push(...batch.rows);
+			transcript.acknowledgeFinalizedBatch(batch.id);
+			transcript.discardCommitted();
+		}
+		expect(Array.from(Bun.stripANSI(rows.join("\n")).match(/\bT\d{4}\b/g) ?? [])).toEqual(tokens);
+		expect(transcript.children).toHaveLength(0);
+	});
+
+	it("releases each bounded page's blocks when that page is acknowledged", () => {
+		const transcript = new TranscriptContainer();
+		const blocks = Array.from({ length: 300 }, (_, i) => new ReleaseCountingBlock([`block-${i}`], true));
+		for (const block of blocks) transcript.addChild(block);
+		const rows: string[] = [];
+		let pages = 0;
+		for (;;) {
+			const batch = transcript.peekBoundedBatch(80, 20);
+			if (!batch) break;
+			expect(batch.rows.length).toBeLessThanOrEqual(20);
+			rows.push(...batch.rows);
+			const before = transcript.children.length;
+			transcript.acknowledgeFinalizedBatch(batch.id);
+			transcript.discardCommitted();
+			pages++;
+			// Every page hands over whole blocks, so its acknowledgement releases them.
+			expect(transcript.children.length).toBeLessThan(before);
+		}
+		expect(pages).toBeGreaterThan(1);
+		expect(rows.filter(row => row.startsWith("block-"))).toEqual(blocks.map((_, i) => `block-${i}`));
+		expect(transcript.children).toHaveLength(0);
+	});
+
+	it("bounds retirement before a barrier block that stays live", () => {
+		const transcript = new TranscriptContainer();
+		const before = new ReleaseCountingBlock(["before"], true);
+		const barrier = new ReleaseCountingBlock(["barrier"], true);
+		const after = new ReleaseCountingBlock(["after"], true);
+		transcript.addChild(before);
+		transcript.addChild(barrier);
+		transcript.addChild(after);
+		const batch = transcript.peekBoundedBatch(80, 20, barrier);
+		if (!batch) throw new Error("expected a batch before the barrier");
+		expect(batch.rows.filter(row => row !== "")).toEqual(["before"]);
+		transcript.acknowledgeFinalizedBatch(batch.id);
+		transcript.discardCommitted();
+		expect(transcript.children).toEqual([barrier, after]);
+		expect(transcript.peekBoundedBatch(80, 20, barrier)).toBeUndefined();
+		const rest = transcript.peekBoundedBatch(80, 20);
+		expect(rest?.rows.filter(row => row !== "")).toEqual(["barrier", "after"]);
+	});
 
 	it("releases a block once when it commits and after every replay render, never while it is live", () => {
 		const transcript = new TranscriptContainer();

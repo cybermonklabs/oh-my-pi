@@ -159,8 +159,10 @@ class StreamingAcknowledgementLossStorage extends MemorySessionStorage {
 		return super.readText(path);
 	}
 
-	async *readChunks(path: string, fromByte = 0): AsyncGenerator<Uint8Array> {
-		const bytes = new TextEncoder().encode(super.readTextSync(path)).subarray(fromByte);
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
+		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		const bytes = new TextEncoder().encode(super.readTextSync(path)).subarray(fromByte, end);
 		for (let offset = 0; offset < bytes.length; offset += STORED_CHUNK_BYTES) {
 			this.chunksServed++;
 			yield bytes.subarray(offset, offset + STORED_CHUNK_BYTES);

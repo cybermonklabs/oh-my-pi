@@ -47,6 +47,7 @@ import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advis
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
+import type { SessionReducer, SessionReducerWindowCache } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { sharpshooterBackend } from "@oh-my-pi/pi-coding-agent/sharpshooter/backend";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
@@ -886,6 +887,54 @@ describe("advisor memory context", () => {
 		await advised.runEphemeralTurn({ promptText: "Recovered.", tools: false });
 		expect(requests).toHaveLength(1);
 		expect(advised.systemPrompt).toEqual(["An unchanged empty-memory host prompt."]);
+	});
+
+	// Failure mode: a clear that lands while a tool change's commit reads the stored prompt listing, after the render
+	// read the memory, leaves that render, which carries what the clear removed, as the session's base prompt.
+	it("holds a tool change's render that a clear made stale while its commit read the prompt listing", async () => {
+		tempDir = TempDir.createSync("@pi-memory-listing-read-clear-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const marker = "CLEARED-DURING-LISTING-READ";
+		await Bun.write(summaryFile(), marker);
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()));
+		session = advised;
+		advised.setAdvisorEnabled(false);
+		const before = [...advised.systemPrompt];
+		expect(before.join("\n")).toContain(marker);
+		const stage = { changing: false, rendered: false };
+		const build = localBackend.buildDeveloperInstructions;
+		vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			const instructions = await build.apply(localBackend, args);
+			if (stage.changing) stage.rendered = true;
+			return instructions;
+		});
+		const manager = advised.sessionManager;
+		const read = manager.readReducer.bind(manager);
+		let clearing: Promise<void> | undefined;
+		// The commit's listing read asks for the record of the prompt it rendered.
+		const listingRead: typeof manager.readReducer = <State, Answer, Query>(
+			reducer: SessionReducer<State, Answer, Query>,
+			query?: Query,
+			now?: number,
+			cache?: SessionReducerWindowCache,
+		): Answer => {
+			if (stage.rendered && !clearing && typeof query === "object" && query !== null && "record" in query) {
+				clearing = localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			}
+			return read(reducer, query as Query, now, cache);
+		};
+		vi.spyOn(manager, "readReducer").mockImplementation(listingRead);
+		stage.changing = true;
+		await advised.setActiveToolsByName(["read"]);
+		stage.changing = false;
+		// Precondition: the clear began between the render and its commit.
+		expect(clearing).toBeDefined();
+		await clearing;
+		expect(advised.systemPrompt).toEqual(before);
+		await advised.prompt("Request after the clear.");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).not.toContain(marker);
 	});
 
 	// Failure mode: `/memory clear` that lands while the SDK's first build reads the memory files, before the session

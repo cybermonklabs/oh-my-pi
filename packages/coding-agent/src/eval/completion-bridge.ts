@@ -51,6 +51,7 @@ import type { JsStatusEvent } from "./js/shared/types";
 
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgRetry } from "../session/settings";
+import { refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 
 /** Synthetic bridge name reserved for the `completion()` helper across both runtimes. */
 export const EVAL_COMPLETION_BRIDGE_NAME = "__completion__";
@@ -368,69 +369,73 @@ async function executeCompletion(
 	let retriesUsed = 0;
 	let completed = false;
 	let attempt: CompletionAttempt | undefined;
-	for (const [index, candidate] of candidates.entries()) {
-		if (index > 0 && retriesUsed >= maxRetries) break;
-		model = candidate.model;
-		// The session's cost cap covers completions a cell makes, attempt by attempt.
-		const refusal = session.costGate?.check();
-		if (refusal) throw new ToolError(refusal.message);
-		attempt = {
-			model: formatModelStringWithRouting(model),
-			effort: candidate.disableReasoning ? "off" : (candidate.reasoning ?? null),
-			outcome: "running",
-		};
-		attempts.push(attempt);
-		try {
-			// Forward the session id so session-sticky OAuth credentials
-			// resolve (see #5325); without it a usable fallback looks keyless.
-			const apiKey = await probeModelApiKey(registry, model, session.getSessionId?.() ?? undefined, { signal });
-			if (!apiKey) {
-				attempt.outcome = "no-credentials";
-				lastError = new ToolError(
-					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another tier.`,
+	// One completion() call is one operation: after OpenAI refuses it with `cyber_policy`, no other OpenAI candidate
+	// gets it (`refusal-scope.ts`).
+	await runInRefusalScope(async () => {
+		for (const [index, candidate] of refusalFilteredCandidates(candidates.entries(), ([, entry]) => entry.model)) {
+			if (index > 0 && retriesUsed >= maxRetries) break;
+			model = candidate.model;
+			// The session's cost cap covers completions a cell makes, attempt by attempt.
+			const refusal = session.costGate?.check();
+			if (refusal) throw new ToolError(refusal.message);
+			attempt = {
+				model: formatModelStringWithRouting(model),
+				effort: candidate.disableReasoning ? "off" : (candidate.reasoning ?? null),
+				outcome: "running",
+			};
+			attempts.push(attempt);
+			try {
+				// Forward the session id so session-sticky OAuth credentials
+				// resolve (see #5325); without it a usable fallback looks keyless.
+				const apiKey = await probeModelApiKey(registry, model, session.getSessionId?.() ?? undefined, { signal });
+				if (!apiKey) {
+					attempt.outcome = "no-credentials";
+					lastError = new ToolError(
+						`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another tier.`,
+					);
+					continue;
+				}
+				if (index > 0) retriesUsed += 1;
+				response = await instrumentedCompleteSimple(
+					model,
+					{
+						systemPrompt,
+						messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
+						tools,
+					},
+					{
+						apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
+						signal,
+						reasoning: candidate.reasoning,
+						disableReasoning: candidate.disableReasoning,
+						toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
+						// An eval cell already running when `/pause` lands still runs,
+						// but its `completion()` call is a new request: hold it here.
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
+					},
+					{ telemetry, oneshotKind: "eval_completion" },
 				);
+				session.costGate?.record(response.usage.cost.total);
+			} catch (error) {
+				failAttempt(attempt, error, signal);
+				lastError = error;
+				if (signal.aborted || index === candidates.length - 1) throw error;
 				continue;
 			}
-			if (index > 0) retriesUsed += 1;
-			response = await instrumentedCompleteSimple(
-				model,
-				{
-					systemPrompt,
-					messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
-					tools,
-				},
-				{
-					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
-					signal,
-					reasoning: candidate.reasoning,
-					disableReasoning: candidate.disableReasoning,
-					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
-					// An eval cell already running when `/pause` lands still runs,
-					// but its `completion()` call is a new request: hold it here.
-					beforeDispatch: agentPauseGate.dispatchHold(signal),
-				},
-				{ telemetry, oneshotKind: "eval_completion" },
-			);
-			session.costGate?.record(response.usage.cost.total);
-		} catch (error) {
-			failAttempt(attempt, error, signal);
-			lastError = error;
-			if (signal.aborted || index === candidates.length - 1) throw error;
-			continue;
+			if (response.stopReason === "aborted") {
+				attempt.outcome = "cancelled";
+				throw new ToolError("completion() request aborted.");
+			}
+			if (response.stopReason === "error") {
+				lastError = new ToolError(errorDisplayText(response) ?? "completion() request failed.");
+				failAttempt(attempt, lastError, signal);
+				if (!signal.aborted && index < candidates.length - 1) continue;
+				throw lastError;
+			}
+			completed = true;
+			break;
 		}
-		if (response.stopReason === "aborted") {
-			attempt.outcome = "cancelled";
-			throw new ToolError("completion() request aborted.");
-		}
-		if (response.stopReason === "error") {
-			lastError = new ToolError(errorDisplayText(response) ?? "completion() request failed.");
-			failAttempt(attempt, lastError, signal);
-			if (!signal.aborted && index < candidates.length - 1) continue;
-			throw lastError;
-		}
-		completed = true;
-		break;
-	}
+	});
 	if (!completed || !response || !model || !attempt) {
 		if (lastError instanceof Error) throw lastError;
 		throw new ToolError("completion() request failed.");

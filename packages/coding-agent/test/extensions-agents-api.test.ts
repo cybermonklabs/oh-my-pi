@@ -694,6 +694,7 @@ describe("ExtensionAPI agents", () => {
 		});
 
 		const revivedSession = {
+			applyPendingPrompt: async (_reason: string) => {},
 			getAgentId: () => childId,
 			getMountedXdevToolNames: () => [],
 			setActiveToolsByName: async () => {},
@@ -930,6 +931,7 @@ describe("ExtensionAPI agents", () => {
 			new ModelRegistry(bAuthStorage),
 		);
 		const revivedBSession = {
+			applyPendingPrompt: async (_reason: string) => {},
 			getAgentId: () => bId,
 			getMountedXdevToolNames: () => [],
 			setActiveToolsByName: async () => {},
@@ -950,6 +952,7 @@ describe("ExtensionAPI agents", () => {
 			// successfully instead of throwing "no reviver registered".
 			return {
 				session: {
+					applyPendingPrompt: async (_reason: string) => {},
 					getAgentId: () => options.agentId,
 					getMountedXdevToolNames: () => [],
 					setActiveToolsByName: async () => {},

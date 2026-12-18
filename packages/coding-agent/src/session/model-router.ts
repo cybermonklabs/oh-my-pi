@@ -16,9 +16,7 @@
  * (`formatModelStringWithRouting`), and the record keeps the cause and the deadline. Of two deadlines
  * of one route the later stands, in this thread and at the thread that owns the record
  * (`ModelRegistry.suppressSelector`), so no record shortens a cooldown another session or a provider's
- * longer hint set. OpenAI's `cyber_policy` refusal cools every OpenAI route, and every route whose
- * family the catalog cannot tell, for `retry.cyberPolicyCooldownMs` (the session tree's closure,
- * `cyber-policy-closure.ts`). A cooldown ends at its deadline and only then: no prompt, message,
+ * longer hint set. A cooldown ends at its deadline and only then: no prompt, message,
  * daemon prompt, compaction, person's choice or other input ends one.
  *
  * One record is walk-only (`RouteFailure.walkOnly`): a usage limit of a model that has no other candidate.
@@ -61,14 +59,13 @@ import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
-import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
-import { cfgRetry, cfgRetryCyberPolicyCooldownMs } from "./settings";
+import { cfgRetry } from "./settings";
 
 /** The cooldown of a failure that states no time and whose text names no known limit, and of a refusal: 5 minutes. */
 export const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 
 /** Why a route cools. */
-export type RouteFailureCause = "error" | "usage" | "credential" | "cyber_policy" | "extension" | "refusal";
+export type RouteFailureCause = "error" | "usage" | "credential" | "extension" | "refusal";
 
 /** A failure {@link ModelRouter.recordFailure} records. */
 export interface RouteFailure {
@@ -208,15 +205,12 @@ const NONE = { kind: "none" } as const;
 export class ModelRouter {
 	readonly #registry: ModelRegistry;
 	readonly #settings: Settings;
-	readonly #closure: () => CyberPolicyClosureApi | undefined;
 	readonly #sessionId: () => string | undefined;
 	readonly #onRecord: ((cooldown: RecordedCooldown) => void) | undefined;
 
 	constructor(deps: {
 		registry: ModelRegistry;
 		settings: Settings;
-		/** The session tree's cyber_policy hold. */
-		closure?: () => CyberPolicyClosureApi | undefined;
 		/** The session id keys resolve for (session-sticky accounts). */
 		sessionId?: () => string | undefined;
 		/** Hears each cooldown {@link recordFailure} records (the session writes it to its transcript). */
@@ -224,7 +218,6 @@ export class ModelRouter {
 	}) {
 		this.#registry = deps.registry;
 		this.#settings = deps.settings;
-		this.#closure = deps.closure ?? (() => undefined);
 		this.#sessionId = deps.sessionId ?? (() => undefined);
 		this.#onRecord = deps.onRecord;
 	}
@@ -261,9 +254,8 @@ export class ModelRouter {
 
 	/**
 	 * The running cooldown of `model` (and of `spelling`, a chain entry that names it) that holds every request to
-	 * it: the later of the registry's deadline for either key and, while the cyber_policy hold closes `model`, the
-	 * hold's end. With `walk`, a walk-only record of either key counts too: what a choice reads for a candidate it
-	 * walks to ({@link cooldownOf}). Undefined while none runs.
+	 * it: the later of the registry's deadline for either key. With `walk`, a walk-only record of either key
+	 * counts too: what a choice reads for a candidate it walks to ({@link cooldownOf}). Undefined while none runs.
 	 */
 	cooldown(model: Model, spelling?: string, walk = false): CoolingRoute | undefined {
 		const route = formatModelStringWithRouting(model);
@@ -274,12 +266,6 @@ export class ModelRouter {
 			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
 			}
-		}
-		const closure = this.#closure();
-		if (closure?.isClosed(model)) {
-			// A subagent's mirror of the hold may not know its end yet: the hold lasts its full length then.
-			const untilMs = closure.endsAt ?? Date.now() + cfgRetryCyberPolicyCooldownMs.get(this.#settings);
-			if (!cooling || untilMs > cooling.untilMs) cooling = { route, untilMs, cause: "cyber_policy" };
 		}
 		return cooling;
 	}

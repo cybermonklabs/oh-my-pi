@@ -11,10 +11,20 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import {
+	RedisSessionStorage,
+	type RedisSessionStorageOptions,
+} from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createFakeRedis } from "../helpers/fake-redis";
+
+/** A store over `options` with every key loaded: the store loads no key when it opens, and a session manager writes synchronously. */
+async function createLoaded(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
+	const storage = await RedisSessionStorage.create(options);
+	await storage.refresh();
+	return storage;
+}
 
 function fakeUsage(input: number, output: number): Usage {
 	return {
@@ -34,7 +44,7 @@ const sessionRoot = path.resolve("/sessions");
 describe("SessionManager + RedisSessionStorage", () => {
 	it("persists appended assistant messages into Redis and reloads them via open()", async () => {
 		const redis = createFakeRedis();
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const sessionDir = path.join(sessionRoot, "proj");
 
 		const manager = SessionManager.create("/cwd", sessionDir, storage);
@@ -85,7 +95,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 
 	it("SessionManager.list returns Redis-backed sessions for the cwd", async () => {
 		const redis = createFakeRedis();
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const sessionDir = path.join(sessionRoot, "list-proj");
 
 		const a = SessionManager.create("/cwd", sessionDir, storage);
@@ -131,14 +141,14 @@ describe("SessionManager + RedisSessionStorage", () => {
 
 	it("rejects a stale rewrite after another Redis storage appends", async () => {
 		const redis = createFakeRedis();
-		const firstStorage = await RedisSessionStorage.create({ client: redis });
+		const firstStorage = await createLoaded({ client: redis });
 		const sharedDir = path.join(sessionRoot, "shared");
 		const first = SessionManager.create("/cwd", sharedDir, firstStorage);
 		await first.ensureOnDisk();
 		const sessionFile = first.getSessionFile();
 		if (!sessionFile) throw new Error("Expected session file");
 
-		const secondStorage = await RedisSessionStorage.create({ client: redis });
+		const secondStorage = await createLoaded({ client: redis });
 		const second = await SessionManager.open(sessionFile, sharedDir, secondStorage);
 		second.appendMessage({ role: "user", content: "durable Redis peer turn", timestamp: Date.now() });
 		await second.close();
@@ -162,12 +172,12 @@ describe("SessionManager + RedisSessionStorage", () => {
 			}
 			return result;
 		};
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const manager = SessionManager.create("/cwd", path.join(sessionRoot, "removing"), storage);
 		await manager.ensureOnDisk();
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected session file");
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 
 		const removal = manager.dropSession(sessionFile);
 		// Never rejects, so the case waits for the removal however it ends, after the reply is let through.
@@ -180,12 +190,12 @@ describe("SessionManager + RedisSessionStorage", () => {
 			await Promise.race([hdelStarted.promise, settled]);
 			held = {
 				stored: redis.strings.has(`omp:sessions:file:${sessionFile}`),
-				confirmed: manager.isSessionConfirmedOnDisk(),
+				confirmed: await manager.isSessionConfirmedOnDisk(),
 			};
 		} finally {
 			allowHdel.resolve();
 		}
-		expect({ held, error: await settled, after: manager.isSessionConfirmedOnDisk() }).toEqual({
+		expect({ held, error: await settled, after: await manager.isSessionConfirmedOnDisk() }).toEqual({
 			held: { stored: false, confirmed: false },
 			error: undefined,
 			after: false,
@@ -196,7 +206,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		// The removal script ran, then its reply was lost: the rollback restores the index entry,
 		// but the content is gone, so an exit-time resume hint must not offer it.
 		const redis = createFakeRedis();
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const manager = SessionManager.create("/cwd", path.join(sessionRoot, "failed-removal"), storage);
 		await manager.ensureOnDisk();
 		const sessionFile = manager.getSessionFile();
@@ -211,7 +221,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		await expect(manager.dropSession(sessionFile)).rejects.toThrow("connection lost");
 		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
 		expect(storage.existsSync(sessionFile)).toBe(true);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// An append extends whatever the backend holds, which no longer includes the header.
 		const writer = storage.openWriter(sessionFile);
@@ -220,11 +230,11 @@ describe("SessionManager + RedisSessionStorage", () => {
 		} finally {
 			await writer.close();
 		}
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// A later full write replaces the content, so the backend confirms the path again.
 		storage.writeTextSync(sessionFile, "rewritten\n");
 		await storage.drain();
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 	}, 30_000);
 });

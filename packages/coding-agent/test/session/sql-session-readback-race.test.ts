@@ -28,7 +28,10 @@ async function openStores() {
 		clients.push(client);
 		// The other store may hold the SQLite write lock for a moment.
 		await client.unsafe("PRAGMA busy_timeout = 5000");
-		return SqlSessionStorage.create({ client });
+		const storage = await SqlSessionStorage.create({ client });
+		// A store loads no row when it opens; the session managers below write synchronously in their directory.
+		await storage.refresh();
+		return storage;
 	};
 	const ours = await open();
 	const theirs = await open();
@@ -91,11 +94,12 @@ function raceReadBackOfLandedPublish(ours: SqlSessionStorage, theirs: SqlSession
 		landed = { file, content };
 		throw new Error("the store's acknowledgement of the publish was lost");
 	});
-	spyOn(ours, "readChunks").mockImplementation((file: string, fromByte?: number) =>
+	spyOn(ours, "readChunks").mockImplementation((file: string, ...rest: unknown[]) =>
 		(async function* () {
-			for await (const chunk of readChunks(file, fromByte)) {
+			for await (const chunk of Reflect.apply(readChunks, ours, [file, ...rest])) {
 				yield chunk;
-				if (state.raced || landed?.file !== file) continue;
+				// After a chunk of bytes: a stored read's start record holds none.
+				if (state.raced || landed?.file !== file || !(chunk instanceof Uint8Array)) continue;
 				state.raced = true;
 				await theirs.refresh();
 				await theirs.writeTextAtomic(landed.file, landed.content, {

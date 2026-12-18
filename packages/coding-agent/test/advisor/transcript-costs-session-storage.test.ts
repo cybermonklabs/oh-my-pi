@@ -129,6 +129,8 @@ describe("loadAdvisorTranscriptCosts", () => {
 		const client = new SQL("sqlite::memory:");
 		clients.push(client);
 		const storage = await SqlSessionStorage.create({ client });
+		// The store loads no row when it opens: the directory the session manager writes in is loaded first.
+		await storage.refresh({ dirs: [tmp.path()] });
 		setDefaultSessionStorage(new FileSessionStorage());
 		const parent = SessionManager.create(tmp.path(), tmp.path(), storage);
 		const sessionFile = parent.getSessionFile();
@@ -164,6 +166,8 @@ describe("loadAdvisorTranscriptCosts", () => {
 		const reader = await SqlSessionStorage.create({ client: readerClient });
 		const writer = await SqlSessionStorage.create({ client: writerClient });
 		const sessionFile = tmp.join("sess.jsonl");
+		// The reader's view holds the session's subdirectory from before the other client writes in it.
+		await reader.refresh({ dirs: [sessionFile.slice(0, -".jsonl".length)] });
 		const record = async (storage: SessionStorage, slug: string, cost: number): Promise<void> => {
 			const recorder = new AdvisorTranscriptRecorder(
 				() => sessionFile,

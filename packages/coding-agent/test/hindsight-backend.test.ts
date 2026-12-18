@@ -22,6 +22,7 @@ import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-c
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 import {
 	cfgHindsightApiUrl,
@@ -118,6 +119,7 @@ function makeFakeSession(deps: FakeSessionDeps) {
 		isDisposed: false,
 		addDisposer: () => {},
 	};
+	Object.assign(session.sessionManager, sessionReducerReader(session.sessionManager.getEntries));
 	return session;
 }
 

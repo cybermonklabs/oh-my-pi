@@ -47,7 +47,10 @@ saved session whose file the backing store has confirmed and is still being
 written: an unsaved session (`--no-session`, one not yet on disk, or a remote
 session whose write the store has not confirmed), a failed teardown, or a
 latched disk failure get the full flush, because scrollback is then the only
-complete copy.
+complete copy. The provider cannot wait for a store read, so it asks the
+session's synchronous `SessionManager.persistenceView()` and caps only on
+`"confirmed"`: a file the store holds no loaded view of (`"unknown"`, a session
+of another directory after the close let go of its key) gets the full flush.
 Even for a saved session, only persisted messages survive the cap: errors,
 warnings and other notices older than the capped rows are not kept anywhere.
 

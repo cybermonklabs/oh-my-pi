@@ -46,7 +46,7 @@ function buildCtx(compact: InteractiveModeContext["session"]["compact"]) {
 		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
 		session: { compact },
 		// handleCompactCommand compacts only a session with at least two messages.
-		sessionManager: { getEntries: () => [{ type: "message" }, { type: "message" }] },
+		sessionManager: { isHistoryLoaded: () => true, getEntries: () => [{ type: "message" }, { type: "message" }] },
 		rebuildChatFromMessages,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),
@@ -132,8 +132,7 @@ describe("executeCompaction UI lifecycle", () => {
 		expect(statusAtRebuild()).toBe(0);
 	});
 
-	// Only a person's action ends the session's cyber-policy hold: a compaction takes its origin from its
-	// caller and never forces one.
+	// A compaction takes its origin from its caller and never forces one.
 	describe("the origin a compaction carries", () => {
 		const done = async (): Promise<CompactionResult<unknown>> => ({
 			summary: "",
@@ -220,6 +219,7 @@ describe("compaction queued for the next yield", () => {
 			getSessionId: () => "s1",
 			getBranch: () => sessionManager.branch,
 			getEntries: () => [{ type: "message" }],
+			isHistoryLoaded: () => true,
 		};
 		const ctx = {
 			session,

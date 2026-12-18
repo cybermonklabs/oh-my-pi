@@ -37,7 +37,6 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -576,7 +575,7 @@ export async function advisorBatch(live: AgentSession, text: string): Promise<vo
 
 /**
  * Moves the clock to `at` (epoch ms): the system time (`setSystemTime`, which code that keeps its own
- * reference to `Date.now` reads, as the cyber_policy closure does) and `Date.now`, which goes on ticking.
+ * reference to `Date.now` reads) and `Date.now`, which goes on ticking.
  */
 export function clockAt(at: number): void {
 	setSystemTime(new Date(at));
@@ -599,7 +598,8 @@ export interface TaskRun {
 /**
  * Runs a task subagent on `modelOverride` (a list names its candidates), over mock models `ids` (provider
  * `mock`, every one keyed); a model whose id is in `unusableKeys` has a configured key that resolves to
- * none. Every request is answered.
+ * none. Every request is answered: by `answer` (the model's id and its attempt, 1-based), else `done by <id>`.
+ * `prepare` runs on the child's model registry before the child starts (a row seeds a cooldown there).
  */
 export async function runTaskSubagent(options: {
 	modelOverride: string | string[];
@@ -607,6 +607,8 @@ export async function runTaskSubagent(options: {
 	unusableKeys?: readonly string[];
 	/** Settings beside the harness's own. */
 	settings?: Record<string, unknown>;
+	answer?: (id: string, attempt: number) => MockResponse;
+	prepare?: (registry: ModelRegistry) => void;
 }): Promise<TaskRun> {
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 	const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
@@ -637,7 +639,8 @@ export async function runTaskSubagent(options: {
 			id,
 			handler: () => {
 				requests.push(id);
-				return { content: [`done by ${id}`] };
+				const attempt = requests.filter(requested => requested === id).length;
+				return options.answer?.(id, attempt) ?? { content: [`done by ${id}`] };
 			},
 		}),
 	);
@@ -647,6 +650,7 @@ export async function runTaskSubagent(options: {
 	vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, sessionId, keyOptions) =>
 		options.unusableKeys?.includes(model.id) ? Promise.resolve(undefined) : getApiKey(model, sessionId, keyOptions),
 	);
+	options.prepare?.(modelRegistry);
 	const sessionFile = path.join(root, "child.jsonl");
 	try {
 		const result = await runSubprocess({
@@ -669,7 +673,6 @@ export async function runTaskSubagent(options: {
 				"advisor.enabled": false,
 				...options.settings,
 			}),
-			cyberPolicyClosure: new CyberPolicyClosure(),
 			sessionFile,
 			structured: false,
 			enableLsp: false,

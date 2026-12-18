@@ -365,8 +365,9 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". Some upstreams validate the exact value — the droid
-	 * proxy's DeepSeek family requires a single space.
+	 * captured. Default: "" where the provider rejects synthetic placeholders,
+	 * "." where it accepts them. Some upstreams validate the exact value — the
+	 * droid proxy's DeepSeek family requires a single space.
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**
@@ -569,6 +570,13 @@ export interface OpenAICompat {
 	 * next request boundary.
 	 */
 	supportsSteering?: boolean;
+	/**
+	 * Whether system prompts go out as leading `developer` input items instead of
+	 * the top-level `instructions` field, which GPT-6.2 and later never
+	 * prompt-cache. Default: rule-detected (`true` for GPT-6.2+ on any host).
+	 * Set `false` for proxies that reject `developer` items.
+	 */
+	uncachedInstructions?: boolean;
 	/** Whether streamed reasoning deltas for the same field may repeat the full cumulative text snapshot. Default: false. */
 	reasoningDeltasMayBeCumulative?: boolean;
 	/** Strip leaked DeepSeek chat-template special tokens from visible content deltas. Default: auto-detected. */
@@ -1101,6 +1109,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsImageDetailOriginal"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
+			| "uncachedInstructions"
 			| "stripImageInput"
 			| "whenThinking"
 		>
@@ -1147,6 +1156,13 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * input into the in-flight response. Rule-owned: GPT-6 family.
 	 */
 	supportsSteering: boolean;
+	/**
+	 * Whether the model never prompt-caches the top-level `instructions` field,
+	 * so system prompts ride as leading `developer` input items on every host.
+	 * Rule-owned: GPT-6.2 and later (openai/codex#62312); a host that rejects
+	 * `developer` items opts out in its provider rules or `models.yml` compat.
+	 */
+	uncachedInstructions: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1548,6 +1564,15 @@ export interface CursorModelRoute {
 	maxMode?: boolean;
 }
 
+/** What one model's endpoint said of it in its model list; see `Model.endpointDescription`. */
+export interface EndpointDescription {
+	contextWindow?: number;
+	maxTokens?: number;
+	input?: ("text" | "image")[];
+	/** The endpoint states the model does not reason. */
+	reasoning?: false;
+}
+
 /**
  * Antigravity Cloud Code Assist request constants for one upstream SKU, as the
  * native client sends them; see {@link Model.antigravityWireProfiles}.
@@ -1741,6 +1766,13 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * The fields the model's own endpoint gave for this row (a gateway's model
+	 * list). `buildModel` applies them over catalog corrections on every
+	 * rebuild: a correction fills what a vendor's list omits, and this endpoint
+	 * said it.
+	 */
+	endpointDescription?: EndpointDescription;
 	contextWindow: number | null;
 	/** Preserve the host's supplied window instead of applying inferred expansion or reference-price caps. */
 	contextWindowAuthoritative?: boolean;

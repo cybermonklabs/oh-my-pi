@@ -382,6 +382,17 @@ export class EditTool implements AgentTool<TInput> {
 	) {
 		this.#editMode = mode;
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		// A call that streamed its arguments but never executed (blocked, denied) and that the loop did not
+		// settle is closed by nothing else, and an open native session roots the resolver that captures this
+		// tool and its session. Over the maps alone: the session keeps this callback until it ends, and must
+		// not keep a tool the registry retired (an `edit.mode` change builds a new one) alive with it.
+		const sessions = this.#sessions;
+		const streamedArgs = this.#streamedArgs;
+		session.registerDisposeCallback?.(() => {
+			for (const open of sessions.values()) open.native.close();
+			sessions.clear();
+			streamedArgs.clear();
+		});
 	}
 
 	get mode(): EditMode {
@@ -512,17 +523,23 @@ export class EditTool implements AgentTool<TInput> {
 			this.#sessions.delete(oldestId);
 			this.#streamedArgs.delete(oldestId);
 		}
+		// Releases the session while this call still owns it: `execute` takes it out of the map when the
+		// edit begins, and a reopen or an eviction already closed it.
+		const release = (): void => {
+			if (this.#sessions.get(init.toolCallId) !== open) return;
+			this.#sessions.delete(init.toolCallId);
+			this.#streamedArgs.delete(init.toolCallId);
+			editSession.close();
+		};
 		return {
 			push: delta => editSession.push(delta),
 			end: args => {
 				editSession.finish();
 				this.#streamedArgs.set(init.toolCallId, JSON.stringify(args));
 			},
-			cancel: () => {
-				editSession.close();
-				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
-				this.#streamedArgs.delete(init.toolCallId);
-			},
+			cancel: release,
+			// The call is over; it never reached `execute` (blocked, denied, invalid, skipped) unless it is gone.
+			settle: release,
 		};
 	}
 
@@ -533,55 +550,58 @@ export class EditTool implements AgentTool<TInput> {
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
-		let open = this.#sessions.get(toolCallId);
+		// Serialized before the streamed session is taken over: a throw here leaves it to the loop's settle.
 		const argsJson = JSON.stringify(params);
-		if (open && this.#streamedArgs.get(toolCallId) !== argsJson) {
-			open.native.close();
-			this.#sessions.delete(toolCallId);
-			open = undefined;
-		}
+		let open = this.#sessions.get(toolCallId);
+		const streamedJson = this.#streamedArgs.get(toolCallId);
+		// The edit takes the streamed session over here, so the loop's settle of this call leaves it alone.
+		// From here this call closes it, however the call ends.
+		if (open) this.#sessions.delete(toolCallId);
 		this.#streamedArgs.delete(toolCallId);
-		if (open) {
-			// The streamed session was opened before any signal existed; URL targets
-			// resolved during apply honor this call's abort.
-			open.resolveContext.signal = signal;
-		} else {
-			// No deltas were streamed (non-streaming provider, inline recovery,
-			// Cursor batch frames), or a pre-execution hook revised the arguments:
-			// the parsed args are the whole effective payload.
-			open = this.#openSession(false, signal);
-			open.native.setArgsJson(argsJson);
-			open.native.finish();
-		}
-		const editSession = open.native;
-		const batch = getLspBatchRequest(context?.toolCall);
 		let outcome;
 		try {
-			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false, signal },
-				(_error, request) => this.#write(request, signal),
-			);
-			if (outcome.isError && batch?.flush) {
-				try {
-					await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
-				} catch (error) {
-					// The flush can still fail on its own (an earlier batch file that
-					// cannot be read back, say); after a cancel, the cancel outcome, which
-					// names what this call changed, is the result.
-					if (outcome.errorKind !== "cancelled") throw error;
-					logger.debug("LSP batch flush after a cancelled edit failed", {
-						batchId: batch.id,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
+			if (open && streamedJson !== argsJson) {
+				open.native.close();
+				open = undefined;
 			}
-		} catch (error) {
-			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
-			throw error;
+			if (open) {
+				// The streamed session was opened before any signal existed; URL targets
+				// resolved during apply honor this call's abort.
+				open.resolveContext.signal = signal;
+			} else {
+				// No deltas were streamed (non-streaming provider, inline recovery,
+				// Cursor batch frames), or a pre-execution hook revised the arguments:
+				// the parsed args are the whole effective payload.
+				open = this.#openSession(false, signal);
+				open.native.setArgsJson(argsJson);
+				open.native.finish();
+			}
+			const batch = getLspBatchRequest(context?.toolCall);
+			try {
+				outcome = await open.native.apply(
+					{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false, signal },
+					(_error, request) => this.#write(request, signal),
+				);
+				if (outcome.isError && batch?.flush) {
+					try {
+						await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+					} catch (error) {
+						// The flush can still fail on its own (an earlier batch file that
+						// cannot be read back, say); after a cancel, the cancel outcome, which
+						// names what this call changed, is the result.
+						if (outcome.errorKind !== "cancelled") throw error;
+						logger.debug("LSP batch flush after a cancelled edit failed", {
+							batchId: batch.id,
+							error: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
+			} catch (error) {
+				if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+				throw error;
+			}
 		} finally {
-			editSession.close();
-			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
-			this.#streamedArgs.delete(toolCallId);
+			open?.native.close();
 		}
 
 		if (outcome.isError) {

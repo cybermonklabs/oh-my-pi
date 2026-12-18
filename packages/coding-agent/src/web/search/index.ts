@@ -18,6 +18,7 @@ import type { CustomTool, CustomToolContext } from "../../extensibility/custom-t
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
 import { resolveConfiguredModelTarget } from "../../session/role-models";
+import { refusalFilteredCandidates, runInRefusalScope } from "../../session/refusal-scope";
 import { discoverAuthStorage } from "../../sdk";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
@@ -239,131 +240,141 @@ async function executeSearch(
 	let availableProviderCount = 0;
 	let lastProvider: { id: string; label: string } | undefined;
 	let failedResponseProvider: SearchResponse["provider"] = "none";
-	for (const candidate of expanded) {
-		let provider: SearchProvider | undefined;
-		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
-		lastProvider = candidateMeta;
-		try {
-			const model = candidate.model;
-			if (isHostedPlaceholder(model)) {
-				if (!candidate.explicit) continue;
-				throw new Error("The session model has no web search grounding.");
-			}
-			if (modelKind(model) === "search") {
-				provider = await getSearchProvider(model.id);
-			} else if (model.webSearch) {
-				provider = await getGroundedSearchProvider(model.webSearch);
-			} else {
-				throw new Error(`Model ${model.provider}/${model.id} does not support web search`);
-			}
-			lastProvider = provider;
-			const available = candidate.explicit
-				? await provider.isExplicitlyAvailable(authStorage, model)
-				: await provider.isAvailable(authStorage, model);
-			if (!available && !candidate.explicit) continue;
-			if (!available && candidate.explicit) {
-				throw new SearchProviderError(
-					provider.id,
-					`${provider.label} web search is unavailable. Configure its credentials or select the automatic provider chain.`,
-				);
-			}
-			availableProviderCount++;
-			lastProvider = provider;
-
-			const response = await provider.search({
-				query: params.query,
-				parsedQuery,
-				limit: params.limit,
-				recency: params.recency,
-				systemPrompt: webSearchSystemPrompt,
-				maxOutputTokens: params.max_tokens,
-				numSearchResults: params.num_search_results,
-				temperature: params.temperature,
-				signal,
-				timeoutMs,
-				authStorage,
-				model,
-				thinkingLevel: candidate.thinkingLevel,
-				modelRegistry,
-				explicit: candidate.explicit,
-				sessionId,
-				antigravityEndpointMode,
-			});
-
-			// A host that silently drops the hosted search tool still answers from the
-			// model's weights; without sources that answer is not a search result.
-			if (modelKind(model) !== "search" && response.sources.length === 0 && !response.citations?.length) {
-				throw new SearchProviderError(
-					provider.id,
-					`${provider.label} returned no sources; ${model.provider}/${model.id} may not support hosted web search.`,
-					204,
-				);
-			}
-
-			// Lenient constraint pass over whatever the provider returned: enforce
-			// site:/inurl:/intitle:/filetype:/date directives the provider could
-			// not (or only partially) honor natively, relaxing any dimension that
-			// would wipe out every result. Citations/answer text stay untouched.
-			let finalResponse = response;
-			const constraintNotes: string[] = [];
-			if (parsedQuery.hasConstraints && response.sources.length > 0) {
-				const filtered = applyQueryConstraints(response.sources, parsedQuery);
-				if (filtered.sources.length !== response.sources.length) {
-					finalResponse = { ...response, sources: filtered.sources };
+	// One web search is one operation: after an OpenAI-grounded search refuses it with `cyber_policy`, no other
+	// OpenAI candidate gets it (`refusal-scope.ts`).
+	return runInRefusalScope(async () => {
+		for (const candidate of refusalFilteredCandidates(expanded, entry => entry.model)) {
+			let provider: SearchProvider | undefined;
+			const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
+			lastProvider = candidateMeta;
+			try {
+				const model = candidate.model;
+				if (isHostedPlaceholder(model)) {
+					if (!candidate.explicit) continue;
+					throw new Error("The session model has no web search grounding.");
 				}
-				for (const label of filtered.dropped) {
-					constraintNotes.push(`no results matched \`${label}\`; the constraint was relaxed`);
+				if (modelKind(model) === "search") {
+					provider = await getSearchProvider(model.id);
+				} else if (model.webSearch) {
+					provider = await getGroundedSearchProvider(model.webSearch);
+				} else {
+					throw new Error(`Model ${model.provider}/${model.id} does not support web search`);
 				}
+				lastProvider = provider;
+				const available = candidate.explicit
+					? await provider.isExplicitlyAvailable(authStorage, model)
+					: await provider.isAvailable(authStorage, model);
+				if (!available && !candidate.explicit) continue;
+				if (!available && candidate.explicit) {
+					throw new SearchProviderError(
+						provider.id,
+						`${provider.label} web search is unavailable. Configure its credentials or select the automatic provider chain.`,
+					);
+				}
+				availableProviderCount++;
+				lastProvider = provider;
+
+				const response = await provider.search({
+					query: params.query,
+					parsedQuery,
+					limit: params.limit,
+					recency: params.recency,
+					systemPrompt: webSearchSystemPrompt,
+					maxOutputTokens: params.max_tokens,
+					numSearchResults: params.num_search_results,
+					temperature: params.temperature,
+					signal,
+					timeoutMs,
+					authStorage,
+					model,
+					thinkingLevel: candidate.thinkingLevel,
+					modelRegistry,
+					explicit: candidate.explicit,
+					sessionId,
+					antigravityEndpointMode,
+				});
+
+				// A host that silently drops the hosted search tool still answers from the
+				// model's weights; without sources that answer is not a search result.
+				if (modelKind(model) !== "search" && response.sources.length === 0 && !response.citations?.length) {
+					throw new SearchProviderError(
+						provider.id,
+						`${provider.label} returned no sources; ${model.provider}/${model.id} may not support hosted web search.`,
+						204,
+					);
+				}
+
+				// Lenient constraint pass over whatever the provider returned: enforce
+				// site:/inurl:/intitle:/filetype:/date directives the provider could
+				// not (or only partially) honor natively, relaxing any dimension that
+				// would wipe out every result. Citations/answer text stay untouched.
+				let finalResponse = response;
+				const constraintNotes: string[] = [];
+				if (parsedQuery.hasConstraints && response.sources.length > 0) {
+					const filtered = applyQueryConstraints(response.sources, parsedQuery);
+					if (filtered.sources.length !== response.sources.length) {
+						finalResponse = { ...response, sources: filtered.sources };
+					}
+					for (const label of filtered.dropped) {
+						constraintNotes.push(`no results matched \`${label}\`; the constraint was relaxed`);
+					}
+				}
+
+				if (!hasRenderableSearchContent(finalResponse)) {
+					throw new SearchProviderError(
+						provider.id,
+						`${provider.label} returned no renderable search content.`,
+						204,
+					);
+				}
+
+				const failed = failureDetails(failures);
+				const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
+
+				return {
+					content: [{ type: "text" as const, text }],
+					details: failed.length > 0 ? { response: finalResponse, failures: failed } : { response: finalResponse },
+				};
+			} catch (error) {
+				// Surface user-initiated cancellation immediately so the session sees
+				// a clean abort instead of a generic "all providers failed" message.
+				// Without this, an AbortError from `fetch()` is treated as a provider
+				// failure and the loop falls through to the next provider (or to the
+				// summary error), masking the cancellation.
+				throwIfAborted(signal);
+				failedResponseProvider = provider?.id ?? "none";
+				failures.push({ provider: provider ?? candidateMeta, error });
 			}
-
-			if (!hasRenderableSearchContent(finalResponse)) {
-				throw new SearchProviderError(provider.id, `${provider.label} returned no renderable search content.`, 204);
-			}
-
-			const failed = failureDetails(failures);
-			const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
-
-			return {
-				content: [{ type: "text" as const, text }],
-				details: failed.length > 0 ? { response: finalResponse, failures: failed } : { response: finalResponse },
-			};
-		} catch (error) {
-			// Surface user-initiated cancellation immediately so the session sees
-			// a clean abort instead of a generic "all providers failed" message.
-			// Without this, an AbortError from `fetch()` is treated as a provider
-			// failure and the loop falls through to the next provider (or to the
-			// summary error), masking the cancellation.
-			throwIfAborted(signal);
-			failedResponseProvider = provider?.id ?? "none";
-			failures.push({ provider: provider ?? candidateMeta, error });
 		}
-	}
 
-	if (availableProviderCount === 0 && failures.length === 0) {
-		const message = params.model
-			? `No web search model matches selector "${params.model}".`
-			: "No web search model configured.";
+		if (availableProviderCount === 0 && failures.length === 0) {
+			const message = params.model
+				? `No web search model matches selector "${params.model}".`
+				: "No web search model configured.";
+			return {
+				content: [{ type: "text" as const, text: `Error: ${message}` }],
+				details: { response: { provider: "none", sources: [] }, error: message },
+			};
+		}
+
+		const lastFailure = failures[failures.length - 1];
+		const baseMessage = lastFailure
+			? formatSearchProviderFailure(lastFailure.error, lastFailure.provider)
+			: `Unknown error from ${lastProvider?.label ?? "web search provider"}`;
+		const message =
+			failures.length > 1
+				? `All web search providers failed: ${formatSearchProviderFailures(failures)}`
+				: baseMessage;
+
 		return {
 			content: [{ type: "text" as const, text: `Error: ${message}` }],
-			details: { response: { provider: "none", sources: [] }, error: message },
+			details: {
+				response: { provider: failedResponseProvider, sources: [] },
+				error: message,
+				failures: failureDetails(failures),
+			},
 		};
-	}
-
-	const lastFailure = failures[failures.length - 1];
-	const baseMessage = lastFailure
-		? formatSearchProviderFailure(lastFailure.error, lastFailure.provider)
-		: `Unknown error from ${lastProvider?.label ?? "web search provider"}`;
-	const message =
-		failures.length > 1 ? `All web search providers failed: ${formatSearchProviderFailures(failures)}` : baseMessage;
-
-	return {
-		content: [{ type: "text" as const, text: `Error: ${message}` }],
-		details: {
-			response: { provider: failedResponseProvider, sources: [] },
-			error: message,
-			failures: failureDetails(failures),
-		},
-	};
+	});
 }
 
 /**

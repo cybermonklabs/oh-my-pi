@@ -255,10 +255,9 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 
 	// Each attempt's URL reads the model-call guards before the attempt, and the held send reads them again in its
 	// own step, after the hold's wait. Here the first attempt closes the hold and is answered 503; the retry reads
-	// its URL with no refusal yet, then waits in the held send, and the refusal another call meets lands during that
-	// wait (an OpenAI `cyber_policy` refusal, which holds the OpenAI and unknown families). When the hold opens the
-	// retry is not sent. "holds every attempt the completion retries" above, where the hold opens with no refusal
-	// and the retry goes out, is the control.
+	// its URL with no refusal yet, then waits in the held send, and a guard starts refusing during that wait. When
+	// the hold opens the retry is not sent. "holds every attempt the completion retries" above, where the hold opens
+	// with no refusal and the retry goes out, is the control.
 	it.each([
 		["a remote completion's", "completion"],
 		["a remote embedding's", "embedding"],

@@ -9,7 +9,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
 import {
 	advisorBatch,
-	CYBER_POLICY,
+	OVERLOADED,
 	OK,
 	type RouteRequest,
 	requestText,
@@ -81,7 +81,7 @@ describe("c-member-tests rows: review round 9 of the member (53d7e365), advisor"
 		expectSecondBatchFitsClaude(requests);
 	}, 20_000);
 
-	it("round 9, Kimi finding 2 (fit the advisor's history to its route with automatic compaction off, also the route it grew on): after an OpenAI cyber_policy refusal moves the advisor to a small-window Claude model, its next batch, again on that Claude route, is compacted to fit", async () => {
+	it("round 9, Kimi finding 2 (fit the advisor's history to its route with automatic compaction off, also the route it grew on): after an ordinary outage moves the advisor to a small-window Claude model, its next batch, again on that Claude route, is compacted to fit", async () => {
 		stubSummaries();
 		const { live, requests } = rows.session({
 			model: rows.model("google", "gemini-2.5-flash"),
@@ -89,8 +89,8 @@ describe("c-member-tests rows: review round 9 of the member (53d7e365), advisor"
 			roles: { advisor: MINI_ROUTE },
 			settings: { "advisor.syncBacklog": "1", "compaction.enabled": false, "compaction.methodOrder": ["soft"] },
 			answer: () => OK,
-			// GPT-4o mini refuses the first batch with cyber_policy, which closes every OpenAI route for the hour.
-			advisor: model => (routeOf(model) === MINI_ROUTE ? CYBER_POLICY : OK),
+			// GPT-4o mini fails the first batch with an outage, which cools its route past the test.
+			advisor: model => (routeOf(model) === MINI_ROUTE ? OVERLOADED : OK),
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
 

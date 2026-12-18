@@ -814,6 +814,8 @@ describe("PluginManager.install with git sources", () => {
 		expect(installed.name).toBe("real-name");
 	}, 2000);
 
+	// Two real `bun install` runs against a local git remote: on a loaded machine they take longer
+	// than the default 5 s, and a timed-out body runs on after afterEach restored the spies.
 	test("refreshes Bun's cached git clone before updating an existing plugin (#5401)", async () => {
 		const remote = await serveLocalGitPackage(tmpRoot);
 		try {
@@ -832,7 +834,7 @@ describe("PluginManager.install with git sources", () => {
 		} finally {
 			await remote.stop();
 		}
-	});
+	}, 60_000);
 
 	// Runs the real CLI because Bun.spawn resolves bare names against the
 	// PATH the process started with, so only a fresh process sees a bun-less PATH.

@@ -105,7 +105,10 @@ function processConfig(db: LeaseDb, lease = STILL): LeaseProcessConfig {
 /**
  * `client`, which answers the store's own fence statement with a held row
  * while `forging()` holds, as if that write's fence were gone: a write that
- * then lands proves its fence, not an earlier check, is what refuses it.
+ * then lands proves its fence, not an earlier check, is what refuses it. On
+ * PostgreSQL an append sends its fence in its first round trip, one simple
+ * query with its opening, which answers one result per statement: the
+ * query runs, and the fence's result is forged.
  */
 function forgingFence(
 	client: SqlSessionStorageClient,
@@ -114,8 +117,14 @@ function forgingFence(
 ): SqlSessionStorageClient {
 	const fence = new RegExp(`^SELECT holder FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id = .* AND holder = `);
 	const forged = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-		unsafe: (query, values) =>
-			forging() && fence.test(query) ? Promise.resolve([{ holder: "forged" }]) : executor.unsafe(query, values),
+		async unsafe(query, values) {
+			if (!forging()) return executor.unsafe(query, values);
+			if (fence.test(query)) return [{ holder: "forged" }];
+			const statements = values === undefined ? query.split("; ") : [];
+			if (!statements.some(statement => fence.test(statement))) return executor.unsafe(query, values);
+			const results = await executor.unsafe(query, values);
+			return statements.map((statement, index) => (fence.test(statement) ? [{ holder: "forged" }] : results[index]));
+		},
 	});
 	return {
 		options: client.options,
@@ -472,8 +481,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
+					// On PostgreSQL an append's fence goes in its first round trip, with its opening: the append is held
+					// there, before that round trip opens its transaction.
 					const fence = new RegExp(
-						`^SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
+						`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
 					);
 					const owner = await db.open({
 						lease: STILL,
@@ -517,8 +528,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			it(`makes a takeover wait for ${write.name} once its fence ran, so the new holder sees it`, async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let gate: GatedClient | undefined;
+				// On PostgreSQL an append's fence goes in its first round trip, with its opening.
 				const fence = new RegExp(
-					`^SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
+					`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
 				);
 				const owner = await db.open({
 					lease: STILL,
@@ -1452,7 +1464,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		);
 
 		it.skipIf(adapter !== "mysql")(
-			"opens, claims, heartbeats, writes and releases as a MySQL user with row access and CREATE on the four tables only",
+			"opens with the id table, claims, heartbeats, writes, finds the session by id and releases as a MySQL user with row access and CREATE on the six tables and no ALTER or INDEX",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const user = `lease_agent_${process.pid}`;
@@ -1466,9 +1478,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const parts = `${db.table}_parts`;
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
+				const ids = `${db.table}_ids`;
 				const options = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
-				// Another user makes the tables and the index from docs/session.md; this user gets row
-				// access and CREATE, which `CREATE TABLE IF NOT EXISTS` needs even on a table that exists.
+				// Another user makes the six tables and their indexes from docs/session.md, the id table with its
+				// session_id index among them; this user gets row access and CREATE on each, which
+				// `CREATE TABLE IF NOT EXISTS` needs even on a table that exists, and neither ALTER nor INDEX, so the
+				// server refuses any statement that needs one.
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
 						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
@@ -1479,11 +1494,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						`byte_len BIGINT NOT NULL, mime_type VARCHAR(127) NULL, created_ms BIGINT NOT NULL)${options}`,
 					`CREATE TABLE ${refs} (path VARCHAR(512) NOT NULL, sha256 CHAR(64) NOT NULL, ` +
 						`PRIMARY KEY (path, sha256), INDEX ${db.table}_rhash (sha256))${options}`,
+					`CREATE TABLE ${ids} (path VARCHAR(512) NOT NULL PRIMARY KEY, session_id VARCHAR(255) NOT NULL, ` +
+						`INDEX ${db.table}_sid (session_id))${options}`,
 					`CREATE TABLE ${db.leaseTable} (session_id VARCHAR(512) NOT NULL PRIMARY KEY, holder VARCHAR(64) NOT NULL, ` +
 						"host VARCHAR(255) NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, " +
 						`heartbeat_at BIGINT NOT NULL, INDEX ${db.leaseTable}_holder (holder))${options}`,
 					`CREATE USER ${account} IDENTIFIED BY '${secret}'`,
-					...[db.table, parts, blobs, refs, db.leaseTable].map(
+					...[db.table, parts, blobs, refs, ids, db.leaseTable].map(
 						table => `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON ${table} TO ${account}`,
 					),
 				]) {
@@ -1507,6 +1524,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await storage.writeText(file, transcript(ID, "written by the agent user"));
 					await storage.drain();
 					expect((await db.row(file))?.content).toContain("written by the agent user");
+					// The id read finds the written session: a store that fell back to no-ids mode at start-up answers
+					// undefined here.
+					expect((await storage.findPathsById(ID))?.map(entry => entry.path)).toEqual([file]);
 					await db.ageLease(ID, SHORT.expiryMs);
 					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
 					release?.();
@@ -1533,16 +1553,20 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 	const columns = ["path", "content", "mtime_ms", "title", "title_source", "title_updated_at", "byte_len"].map(
 		column_name => ({ column_name }),
 	);
+	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
-		if (sql.includes(" AS column_name FROM ")) return columns;
+		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
 		// Every table is there, so PostgreSQL's start-up makes none.
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
-			return [{ session: true, parts: true, lease: true, blobs: true, refs: true }];
+			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true }];
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
-		// MySQL: the blob and reference tables' keys, as docs/session.md gives them.
+		// MySQL: the blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
 		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-			return String(values?.[0]).endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
+			const table = String(values?.[0]);
+			if (table.endsWith("_ids")) return [{ name: "path" }];
+			return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
 		}
+		if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 		// The lease table's holder index exists, under the name the store gives it.
 		if (sql.startsWith("SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i")) return [{ oid: "1" }];
 		if (sql.startsWith("SELECT c.oid::text AS oid, c.relkind::text AS kind")) {
@@ -1584,7 +1608,6 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT pg_advisory_xact_lock\(\d+\)$/,
 	/^SELECT (attname|column_name) AS column_name FROM /,
 	/^SELECT pg_catalog\.to_regclass\((\$1| \$omp\$)/,
-	/^SELECT 1 AS unmeasured FROM /,
 	/^SELECT i\.indexrelid::text AS oid FROM pg_catalog\.pg_index i /,
 	/^SELECT c\.oid::text AS oid, c\.relkind::text AS kind, /,
 	// The index load: plain columns of every session row, whichever columns it lists, and nothing after the table.
@@ -1596,8 +1619,17 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT pg_catalog\.to_jsonb\(c\)::pg_catalog\.text AS collation, pg_catalog\.to_jsonb\(d\)::pg_catalog\.text AS database FROM pg_catalog\.pg_attribute a JOIN pg_catalog\.pg_collation c ON c\.oid = a\.attcollation JOIN pg_catalog\.pg_database d ON d\.datname = pg_catalog\.current_database\(\) WHERE a\.attrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND a\.attname = 'path' AND NOT a\.attisdropped$/,
 	/^SELECT a\.attname::text AS name FROM pg_catalog\.pg_index i /,
 	/^SELECT pg_catalog\.has_table_privilege\(/,
+	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
+	// PostgreSQL: whether the session table has an index on `path` in the C collation, for directory loads: one
+	// read-only pg_catalog SELECT, matched whole.
+	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND i\.indcollation\[0\] IN \('pg_catalog\."C"'::pg_catalog\.regcollation, 'pg_catalog\."POSIX"'::pg_catalog\.regcollation\)\) AS indexed$/,
+	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
+	// PostgreSQL: what this login may make of the id table, read before it would make any.
+	/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /,
 	// MySQL: the blob and reference tables' keys, and statements that change no row and need one privilege each.
 	/^SELECT COLUMN_NAME AS name FROM information_schema\.KEY_COLUMN_USAGE /,
+	// MySQL: the id table's indexes led by session_id.
+	/^SELECT INDEX_NAME AS name FROM information_schema\.STATISTICS /,
 	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT [a-z0-9_, ]+ FROM \S+ WHERE 1 = 0$/,
 	/^DELETE FROM \S+ WHERE 1 = 0$/,
 	/^UPDATE \S+ SET (path = path|sha256 = sha256) WHERE 1 = 0$/,
@@ -1617,9 +1649,10 @@ describe("SqlSessionStorage start-up on tables another login made", () => {
 			expect(
 				sent.filter(sql => !NON_OWNER_OPENINGS.has(sql) && !NON_OWNER_STARTUP.some(allowed => allowed.test(sql))),
 			).toEqual([]);
-			// PostgreSQL looks first and makes nothing that is there; MySQL runs its five no-op creates, as before.
+			// PostgreSQL looks first and makes nothing that is there; MySQL runs its no-op creates: the five tables, as
+			// before, and the id table.
 			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toHaveLength(
-				adapter === "postgres" ? 0 : 5,
+				adapter === "postgres" ? 0 : 6,
 			);
 		});
 	}

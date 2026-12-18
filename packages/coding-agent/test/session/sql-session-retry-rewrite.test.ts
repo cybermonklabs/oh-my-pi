@@ -196,13 +196,13 @@ async function retriedTurnAndNext(
 	let released = false;
 	const failedReads: string[] = [];
 	const readText = storage.readText.bind(storage);
-	storage.readText = async (requested: string) => {
+	vi.spyOn(storage, "readText").mockImplementation(async (requested: string, ...rest: unknown[]) => {
 		if (options.failReadBack && released && failedReads.length === 0 && requested === file) {
 			failedReads.push(requested);
 			throw new Error("canceling statement due to statement timeout");
 		}
-		return readText(requested);
-	};
+		return Reflect.apply(readText, storage, [requested, ...rest]);
+	});
 
 	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
 	await manager.claimOpenedSession();

@@ -6,7 +6,6 @@ import {
 	type LiveTranscript,
 } from "@oh-my-pi/pi-coding-agent/live/controller";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { logger } from "@oh-my-pi/pi-utils";
 
@@ -93,8 +92,6 @@ function liveCall(base: string, apiKey: () => Promise<string> = async () => KEY)
 		modelRegistry: { authStorage: {}, getProviderBaseUrl: () => base, getApiKeyForProvider: apiKey },
 		settings: Settings.isolated({ "live.provider": "openai" }),
 		sessionId: "s1",
-		// The session tree's cyber-policy hold, which the call reads before each send to OpenAI; none stands here.
-		cyberPolicyClosure: new CyberPolicyClosure(),
 		subscribe: (next: (event: AgentSessionEvent) => void) => {
 			listener = next;
 			return () => {

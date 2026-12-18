@@ -10,10 +10,17 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SQL } from "bun";
-import { readStoredSession } from "../helpers/sql-session-storage";
+import { HeldSqlClient, readStoredSession } from "../helpers/sql-session-storage";
+
+/** A store with every row loaded: a store loads none when it opens, and session managers write synchronously. */
+async function createLoaded(options: Parameters<typeof SqlSessionStorage.create>[0]): Promise<SqlSessionStorage> {
+	const storage = await SqlSessionStorage.create(options);
+	await storage.refresh();
+	return storage;
+}
 
 // Storage keys are platform paths; `/sessions/...` is only drive-relative on Windows,
 // so a resolved `open()` would address a different key than `create()` wrote.
@@ -30,37 +37,10 @@ function fakeUsage(input: number, output: number): Usage {
 	};
 }
 
-class HeldSqlClient implements SqlSessionStorageClient {
-	readonly options: SqlSessionStorageClient["options"];
-	holdNextReplace = false;
-	holdQueryPrefix = "UPDATE omp_session_files SET content";
-	readonly replaceStarted = Promise.withResolvers<void>();
-	readonly allowReplace = Promise.withResolvers<void>();
-	readonly #client: InstanceType<typeof SQL>;
-
-	constructor(client: InstanceType<typeof SQL>) {
-		this.#client = client;
-		this.options = client.options;
-	}
-
-	unsafe(query: string, values?: unknown[]) {
-		if (this.holdNextReplace && query.startsWith(this.holdQueryPrefix)) {
-			this.holdNextReplace = false;
-			this.replaceStarted.resolve();
-			return this.allowReplace.promise.then(() => this.#client.unsafe(query, values));
-		}
-		return this.#client.unsafe(query, values);
-	}
-
-	transaction(callback: (transaction: SqlSessionStorageClient) => Promise<void>): Promise<void> {
-		return this.#client.transaction(transaction => callback(transaction));
-	}
-}
-
 describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 	it("persists appended assistant messages into SQL and reloads via open()", async () => {
 		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const sessionDir = virtualDir("/sessions/proj");
 
 		const manager = SessionManager.create("/cwd", sessionDir, storage);
@@ -111,7 +91,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 
 	it("SessionManager.list returns SQL-backed sessions for the cwd", async () => {
 		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const sessionDir = virtualDir("/sessions/list-proj");
 
 		const a = SessionManager.create("/cwd", sessionDir, storage);
@@ -158,14 +138,14 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 
 	it("rejects a stale rewrite after another SQL storage appends", async () => {
 		const client = new SQL("sqlite::memory:");
-		const firstStorage = await SqlSessionStorage.create({ client });
+		const firstStorage = await createLoaded({ client });
 		const sessionDir = virtualDir("/sessions/shared");
 		const first = SessionManager.create("/cwd", sessionDir, firstStorage);
 		await first.ensureOnDisk();
 		const sessionFile = first.getSessionFile();
 		if (!sessionFile) throw new Error("Expected session file");
 
-		const secondStorage = await SqlSessionStorage.create({ client });
+		const secondStorage = await createLoaded({ client });
 		const second = await SessionManager.open(sessionFile, sessionDir, secondStorage);
 		second.appendMessage({ role: "user", content: "durable SQL peer turn", timestamp: Date.now() });
 		await second.close();
@@ -177,7 +157,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 	it("recovers a fenced rewrite size conflict with the real SQLite backend", async () => {
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);
-		const storage = await SqlSessionStorage.create({ client: heldClient });
+		const storage = await createLoaded({ client: heldClient });
 		const manager = SessionManager.create("/cwd", virtualDir("/sessions/rewrite-race"), storage);
 		await manager.ensureOnDisk();
 		const sessionFile = manager.getSessionFile();
@@ -227,19 +207,19 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		// resume hint read in that window would advertise a session the exit then loses.
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);
-		const storage = await SqlSessionStorage.create({ client: heldClient });
+		const storage = await createLoaded({ client: heldClient });
 		const manager = SessionManager.create("/cwd", virtualDir("/sessions/unconfirmed"), storage);
 		heldClient.holdQueryPrefix = "INSERT INTO omp_session_files";
 		heldClient.holdNextReplace = true;
 
 		const firstWrite = manager.ensureOnDisk();
 		await heldClient.replaceStarted.promise;
-		expect(manager.isSessionOnDisk()).toBe(true);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		heldClient.allowReplace.resolve();
 		await firstWrite;
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 		await manager.close();
 		await client.end();
 	});
@@ -249,7 +229,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		// and queues its own publish; until that publish lands the store holds nothing.
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);
-		const storage = await SqlSessionStorage.create({ client: heldClient });
+		const storage = await createLoaded({ client: heldClient });
 		const sessionFile = path.join(virtualDir("/sessions/superseded"), "s.jsonl");
 		let atomicStillCurrent = true;
 

@@ -147,6 +147,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 
 	const storage = defaultSessionStorage();
 	const sourcePath = await resolveSessionFileArg(args.session, cwd);
+	await storage.load?.({ paths: [sourcePath] });
 	const sourceSize = storage.statSync(sourcePath).size;
 
 	// Copy before opening: SessionManager.open takes the single-writer lock and
@@ -170,6 +171,8 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		const sessionManager = await SessionManager.open(workingCopy, undefined, undefined, {
 			suppressBreadcrumb: true,
 		});
+		// The render reads the whole session: those entries before a newest compaction's cut are read too.
+		await sessionManager.loadHistory();
 		const openMs = performance.now() - openStart;
 
 		const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
@@ -197,7 +200,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		// Replay: transcript context build + component construction (the phase
 		// renderInitialMessages runs after /tree navigation and on resume).
 		const replayStart = performance.now();
-		await mode.renderInitialMessages({ clearTerminalHistory: true });
+		await mode.renderInitialMessages({ clearTerminalHistory: true, forceFullHistory: true });
 		const replayMs = performance.now() - replayStart;
 
 		// First full paint: compose every transcript row and emit it, exactly

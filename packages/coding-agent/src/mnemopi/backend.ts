@@ -1,6 +1,7 @@
 import { rm } from "node:fs/promises";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { recordDispatchRefusal, tellListener, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
@@ -595,7 +596,14 @@ async function resolveMnemopiProviderOptions(
 			// again by no retry and on no other model. The operation that asked hears of the first.
 			const refusals = recordDispatchRefusal(signal, opts?.onDispatchRefusal);
 
-			for (const { model, thinkingLevel } of candidates) {
+			// The candidate loop is one operation: after OpenAI refuses the prompt with `cyber_policy`, no other OpenAI
+			// candidate gets it (`refusal-scope.ts`).
+			const refusalScope = newRefusalScope();
+			for (const { model, thinkingLevel } of refusalFilteredCandidates(
+				candidates,
+				entry => entry.model,
+				refusalScope,
+			)) {
 				if (signal?.aborted) return null;
 				try {
 					if (model.api === "local-inference") {
@@ -625,37 +633,41 @@ async function resolveMnemopiProviderOptions(
 					const level = concreteThinkingLevel(thinkingLevel);
 					const message = await retryTransientCompletion(
 						(_attempt, onAttemptRefusal) =>
-							withLoopPhase("mnemopi.extract", () =>
-								completeSimple(
-									model,
-									{
-										...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
-										messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
-									},
-									{
-										apiKey: modelRegistry.resolver(model, sessionId),
-										sessionId,
-										maxTokens: opts?.maxTokens,
-										temperature: opts?.temperature,
-										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
-										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
-										signal,
-										// Each attempt holds at the provider boundary too.
-										beforeDispatch: hold,
-										onDispatchRefusal: tellRefusal(onAttemptRefusal, refusals.refuse),
-										onAttempt: message =>
-											onUsage?.({
-												purpose: "memory",
-												role: "memory",
-												api: model.api,
-												provider: model.provider,
-												model: model.id,
-												usage: message.usage,
-												stopReason: message.stopReason,
-												errorMessage: errorDisplayText(message),
-											}),
-									},
-								),
+							runInRefusalScope(
+								() =>
+									withLoopPhase("mnemopi.extract", () =>
+										completeSimple(
+											model,
+											{
+												...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
+												messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
+											},
+											{
+												apiKey: modelRegistry.resolver(model, sessionId),
+												sessionId,
+												maxTokens: opts?.maxTokens,
+												temperature: opts?.temperature,
+												reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
+												disableReasoning: shouldDisableReasoning(level) ? true : undefined,
+												signal,
+												// Each attempt holds at the provider boundary too.
+												beforeDispatch: hold,
+												onDispatchRefusal: tellRefusal(onAttemptRefusal, refusals.refuse),
+												onAttempt: message =>
+													onUsage?.({
+														purpose: "memory",
+														role: "memory",
+														api: model.api,
+														provider: model.provider,
+														model: model.id,
+														usage: message.usage,
+														stopReason: message.stopReason,
+														errorMessage: errorDisplayText(message),
+													}),
+											},
+										),
+									),
+								refusalScope,
 							),
 						{ provider: model.provider, signal },
 					);

@@ -99,9 +99,11 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
+import type { CarryRule, CarryRuleOptions, CarryRuleSpec } from "../../session/cold-entry-policy";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { SessionReducer } from "../../session/session-reducers";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
@@ -562,8 +564,7 @@ export interface CompactOptions {
 	readerModel?: Model;
 	/**
 	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction; unset for
-	 * compactions the session starts. It changes no behaviour: no input of either origin ends the session's
-	 * cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * compactions the session starts.
 	 */
 	origin?: InputOrigin;
 }
@@ -613,8 +614,7 @@ export interface ExtensionModelQuery {
 	recordFailure(model: Model, options: ExtensionModelFailure): number;
 	/**
 	 * When the cooldown of `model` ends (epoch ms), or undefined while none runs: the cooldown its
-	 * route has, and for an OpenAI model (or one whose family the catalog cannot tell) the session
-	 * tree's `cyber_policy` hold, whichever ends later. No run sends a request to `model` before then.
+	 * route has. No run sends a request to `model` before then.
 	 * A walk-only cooldown (a usage limit of a model that has no other candidate) is not one: a session
 	 * that asks for the model still sends to it.
 	 */
@@ -896,8 +896,7 @@ export interface ExtensionContext {
 	 * Pass `input.origin: "outside"` only when the answer relays a person's pick; an extension's own answer
 	 * leaves it unset and counts as made inside the session. The approval or refinement the answer starts
 	 * carries it, and only one from outside releases a steer or follow-up a refusal withheld. It changes no
-	 * attribution, user-turn accounting or cooldown: no input of either origin ends the session's
-	 * `cyber_policy` hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * attribution or user-turn accounting.
 	 * False when that review is not open, the choice is disabled or missing its feedback,
 	 * `input.role` names no selectable tier or accompanies a non-approval choice, or the
 	 * mode has no plan review.
@@ -2277,10 +2276,8 @@ export interface ExtensionAPI {
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session. Only a message from
-	 * outside releases a steer or follow-up a refusal withheld; the message's attribution, user-turn
-	 * accounting and cooldowns do not depend on it: no message of either origin ends the session's
-	 * cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`). An omp without the
-	 * option ignores it.
+	 * outside releases a steer or follow-up a refusal withheld; the message's attribution and user-turn
+	 * accounting do not depend on it.
 	 *
 	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
 	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every
@@ -2320,6 +2317,36 @@ export interface ExtensionAPI {
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
+
+	/**
+	 * Declare what a compaction's resume record carries of the entries named `name`: the `custom` entries and
+	 * `custom_message`s of that `customType`, a type this extension writes (`appendEntry`, `sendMessage`), and the
+	 * results of this extension's tool of that name. A resume that reads only the entries from the newest
+	 * compaction on then gets what this extension's readers need of the older ones. `rule` is `"newest-on-path"`
+	 * (the newest on the branch the compaction is on), `"newest"` (on any branch), `"all-on-path"`, `"all"` or
+	 * `"none"`, with `options` (`key`: a `data`/`details` field a newest rule keeps one entry for each value of;
+	 * `maxAgeMs` from the entry's `timestamp` and `untilField`, a field holding Unix ms, end an entry's carrying), or
+	 * a {@link CarryRuleSpec}: `accepts` selects the entries its readers take and `key` is a field or a function
+	 * giving one key or several. For projections, bounded counts or folds, use {@link registerSessionReducer}.
+	 * Applies to every session of the process; a later declaration for the name replaces an earlier one.
+	 * Throws for any other rule or option (`rule` and `accepts` belong to a {@link CarryRuleSpec}, never to
+	 * `options`), and for a type omp itself writes.
+	 */
+	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;
+
+	/**
+	 * Register an open-time reader as a session reducer, whose bounded state each compaction's resume record stores.
+	 * Ids belong to this extension's resolved module path, or for a host's inline factory to that factory's
+	 * process-local identity; another owner cannot replace one. The same prepared extension may rebind it across
+	 * sessions and threads, and a child session in the same process may rebind the same inline factory. The owner
+	 * joins the record digest, so loading the same module from another path, or an inline factory in a new process,
+	 * refuses each earlier record whole: every reducer then reads complete history.
+	 * Read it through `ctx.sessionManager.readReducer(reducer, query)`.
+	 */
+	registerSessionReducer<State, Answer, Query = void>(
+		reducer: SessionReducer<State, Answer, Query>,
+		settings?: unknown,
+	): void;
 
 	/** Execute a shell command. */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
@@ -2573,8 +2600,7 @@ export interface SendUserInputOptions {
 	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
 	 * the extension's own input leaves it unset and counts as made inside the session. The prompt, skill or
 	 * command the text submits carries it, and only input from outside releases a steer or follow-up a
-	 * refusal withheld. It changes no attribution, user-turn accounting or cooldown: no input of either
-	 * origin ends the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * refusal withheld. It records the origin of the input and changes no attribution or user-turn accounting.
 	 */
 	origin?: InputOrigin;
 }
@@ -2730,6 +2756,10 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 export interface Extension {
 	path: string;
 	resolvedPath: string;
+	/** Hash of the module bytes when imported, kept when a prepared factory is rebound. */
+	moduleHash?: string;
+	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */
+	sessionReducerIds?: Set<string>;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
@@ -2773,6 +2803,7 @@ export interface ExtensionPathEntry {
  */
 export interface PreparedExtension extends ExtensionPathEntry {
 	resolvedPath: string;
+	moduleHash?: string;
 	factory: ExtensionFactory | null;
 	error: string | null;
 }

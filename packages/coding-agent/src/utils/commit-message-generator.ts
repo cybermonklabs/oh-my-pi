@@ -13,6 +13,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import commitSystemPrompt from "../prompts/system/commit-message-system.md" with { type: "text" };
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { concreteThinkingLevel, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 
 const COMMIT_SYSTEM_PROMPT = prompt.render(commitSystemPrompt);
@@ -103,34 +104,41 @@ export async function generateCommitMessage(
 	// The message is one request above every candidate: a hold's refusal of any candidate's send, whatever value it is,
 	// ends it with no message, and no other candidate is asked. A genuine failure still moves to the next one.
 	const refusals = recordDispatchRefusal(undefined);
+	// The candidate loop is one operation: after OpenAI refuses the diff with `cyber_policy`, no other OpenAI candidate
+	// gets it (`refusal-scope.ts`).
+	const refusalScope = newRefusalScope();
 
-	for (const candidate of candidates) {
+	for (const candidate of refusalFilteredCandidates(candidates, entry => entry.model, refusalScope)) {
 		const apiKey = await registry.getApiKey(candidate.model, sessionId);
 		if (!apiKey) continue;
 
 		try {
 			const maxTokens = COMMIT_MAX_TOKENS;
-			const response = await retryTransientCompletion(
-				(_attempt, onAttemptRefusal) =>
-					completeSimple(
-						candidate.model,
-						{
-							systemPrompt: [COMMIT_SYSTEM_PROMPT],
-							messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
-						},
-						{
-							apiKey: registry.resolver(candidate.model, sessionId),
-							sessionId,
-							maxTokens,
-							reasoning: toReasoningEffort(candidate.thinkingLevel),
-							// An isolated task commits from beside the agent loop, so
-							// `/pause` holds the request here.
-							beforeDispatch: agentPauseGate.dispatchHold(),
-							// The attempt's record and the message's both hear of the hold's refusal.
-							onDispatchRefusal: tellRefusal(onAttemptRefusal, refusals.refuse),
-						},
+			const response = await runInRefusalScope(
+				() =>
+					retryTransientCompletion(
+						(_attempt, onAttemptRefusal) =>
+							completeSimple(
+								candidate.model,
+								{
+									systemPrompt: [COMMIT_SYSTEM_PROMPT],
+									messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
+								},
+								{
+									apiKey: registry.resolver(candidate.model, sessionId),
+									sessionId,
+									maxTokens,
+									reasoning: toReasoningEffort(candidate.thinkingLevel),
+									// An isolated task commits from beside the agent loop, so
+									// `/pause` holds the request here.
+									beforeDispatch: agentPauseGate.dispatchHold(),
+									// The attempt's record and the message's both hear of the hold's refusal.
+									onDispatchRefusal: tellRefusal(onAttemptRefusal, refusals.refuse),
+								},
+							),
+						{ provider: candidate.model.provider },
 					),
-				{ provider: candidate.model.provider },
+				refusalScope,
 			);
 
 			if (refusals.refusal) return refusedMessage(candidate.model);

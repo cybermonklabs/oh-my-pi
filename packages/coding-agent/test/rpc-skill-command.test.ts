@@ -112,7 +112,7 @@ describe("tryRunRpcSkillCommand", () => {
 
 			expect(handled).toEqual({ agentInvoked: true });
 			expect(options?.streamingBehavior).toBe("followUp");
-			// An RPC client's `/skill:` command is input from outside the session: it ends a cyber-policy hold.
+			// An RPC client's `/skill:` command is input from outside the session.
 			expect(options?.origin).toBe("outside");
 		} finally {
 			await removeWithRetries(dir);
@@ -282,7 +282,7 @@ describe("dispatchRpcSkillPrompt", () => {
 		dispatchGate.resolve();
 		await settleUntil(() => promptCustomMessageCalls === 1);
 		expect(promptCustomMessageCalls).toBe(1);
-		// An RPC client's `/skill:` command is input from outside the session: it ends a cyber-policy hold.
+		// An RPC client's `/skill:` command is input from outside the session.
 		expect(origin).toBe("outside");
 
 		await removeWithRetries(dir);

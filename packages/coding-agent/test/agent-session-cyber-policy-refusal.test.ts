@@ -10,33 +10,19 @@ import { createMockModel, type MockModel, type MockResponse, registerMockApi } f
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
-import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { CyberPolicyClosureApi } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
-import { ModelCooldownError } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
+import { newRefusalScope, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as imageVision from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 
 /** A 1x1 PNG, for a prompt that carries an image. */
 const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
-/**
- * OpenAI refuses a request whose content it flags for cybersecurity risk with the error code
- * `cyber_policy`. Every copy of that request sent again, on any route that reaches OpenAI, adds a
- * refusal to the organization's record, and repeated refusals can revoke its access. So the refusal
- * ends the model call, and for `retry.cyberPolicyCooldownMs` (1 h) no model call of the session tree
- * reaches an OpenAI route (or a route the catalog cannot classify); a model of another family may
- * still take the work. Only the cooldown's time ends the hold: no input does.
- *
- * Every request here goes through pi-ai's real `streamSimple`, so the process's model-call checkpoint
- * sees it; a mock-API model with the route's provider and id answers it, and `requested` records only
- * the requests that got past the checkpoint. The error responses are synthetic: only the refusal's
- * code and OpenAI's wording.
- */
+/** Requests go through the real model-call checkpoint to mock provider responses. */
 const MOCK_API_SOURCE = "test/agent-session-cyber-policy";
 const CYBER_POLICY: MockResponse = {
 	stopReason: "error",
@@ -103,18 +89,6 @@ function lastAssistant(session: AgentSession): AssistantMessage {
 	const message = session.messages.findLast(entry => entry.role === "assistant");
 	if (message?.role !== "assistant") throw new Error("Expected an assistant message");
 	return message;
-}
-
-/** Whether a user message of the session's context holds `text`. */
-function hasUserText(session: AgentSession, text: string): boolean {
-	return session.messages.some(
-		message =>
-			message.role === "user" &&
-			(typeof message.content === "string"
-				? message.content
-				: message.content.map(part => (part.type === "text" ? part.text : "")).join("")
-			).includes(text),
-	);
 }
 
 describe("AgentSession after a cyber_policy refusal", () => {
@@ -199,8 +173,6 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		maxRetries?: number;
 		answer: (model: Model, routeAttempt: number) => MockResponse;
 		tools?: AgentTool[];
-		/** The parent's closure, as a subagent session receives it. */
-		cyberPolicyClosure?: CyberPolicyClosureApi;
 		/** Keeps an earlier session alive beside this one. */
 		keepOthers?: boolean;
 		/** A file-backed journal when the row compares a reopened session. */
@@ -250,7 +222,6 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 			settings,
 			modelRegistry,
-			cyberPolicyClosure: options.cyberPolicyClosure,
 			// Side turns (`runEphemeralTurn`, the idle recap) go to the same mock-API models as the agent's turns.
 			sideStreamFn: (model, context, streamOptions) => streamSimple(mockFor(model), context, streamOptions),
 		});
@@ -266,23 +237,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		return { live, requested, fallbacks, nextRequest };
 	}
 
-	it("sends the refused request to no other OpenAI route and lets another family take the turn", async () => {
-		const { gateway, gatewayAlias, codex, openai, sonnet } = models();
-		const { live, requested, fallbacks } = startSession({
-			primary: gateway,
-			chains: { [selector(gateway)]: [selector(gatewayAlias), selector(codex), selector(openai), selector(sonnet)] },
-			answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
-		});
-
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-
-		expect(requested).toEqual([selector(gateway), selector(sonnet)]);
-		expect(fallbacks).toEqual([selector(sonnet)]);
-		expect(lastAssistant(live).stopReason).toBe("stop");
-	});
-
-	it("dropping a refused turn keeps a copied refresh's usage and cache outcome without billing it twice", async () => {
+	it("dropping a cooldown-held turn keeps a copied refresh's usage and cache outcome without billing it twice", async () => {
 		const { gateway, sonnet } = models();
 		const manager = SessionManager.create(tempDir.path(), tempDir.join("copied-refresh"));
 		let before = manager.getUsageStatistics();
@@ -297,7 +252,13 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			answer: (model, attempt) => {
 				if (model.provider === gateway.provider) {
 					if (attempt === 1) return { content: ["Earlier cached answer."], usage: { cacheRead: 4096 } };
-					return { ...CYBER_POLICY, content: ["Refused request."] };
+					const untilMs = Date.now() + 60_000;
+					modelRegistry.suppressSelector(selector(gateway), untilMs, "test cooldown");
+					return {
+						stopReason: "error",
+						errorMessage: modelCooldownHoldMessage(selector(gateway), untilMs, "test cooldown"),
+						content: ["Held request."],
+					};
 				}
 				atDrop = manager.getUsageStatistics();
 				return { content: ["Answered by the fallback."] };
@@ -334,7 +295,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			}
 			return id;
 		});
-		await live.prompt("The refused task");
+		await live.prompt("The held task");
 		await live.waitForIdle();
 		await manager.flush();
 		const file = manager.getSessionFile();
@@ -365,79 +326,6 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			touchedBefore: sentAt,
 			touchedAfter: sentAt,
 		});
-	});
-
-	// Every route of the chain is OpenAI's, so the hold cools each for its hour, past `retry.maxDelayMs`: the turn
-	// ends with the retryable stop that names the route and the end of its cooldown, and sends nothing more.
-	it("ends the turn with the retryable model_cooldown stop when every fallback is an OpenAI route", async () => {
-		const { gateway, gatewayAlias, codex } = models();
-		const { live, requested, fallbacks } = startSession({
-			primary: gateway,
-			chains: { [selector(gateway)]: [selector(gatewayAlias), selector(codex)] },
-			answer: () => CYBER_POLICY,
-		});
-
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-
-		expect(requested).toEqual([selector(gateway)]);
-		expect(fallbacks).toEqual([]);
-		expect(live.lastRouteStop).toMatchObject({
-			code: "model_cooldown",
-			retryable: true,
-			route: selector(gateway),
-			retryAtMs: live.cyberPolicyClosure.endsAt,
-		});
-		expect(live.lastRouteStop?.reason).toContain("cyber_policy");
-		expect(live.isRetrying).toBe(false);
-	});
-
-	it("keeps every OpenAI route out of the walk while the hold runs, a person's next prompt included", async () => {
-		const { codex, openai, sonnet, opus } = models();
-		const executed: string[] = [];
-		const noop: AgentTool = {
-			name: "noop",
-			label: "No-op",
-			description: "Does nothing",
-			parameters: type({}),
-			execute: async id => {
-				executed.push(id);
-				return { content: [{ type: "text", text: "done" }] };
-			},
-		};
-		const { live, requested, fallbacks } = startSession({
-			primary: codex,
-			// A later failure on the Claude fallback consults these chains, whose next entry is OpenAI.
-			chains: {
-				[selector(codex)]: [selector(sonnet), selector(openai), selector(opus)],
-				[selector(sonnet)]: [selector(openai), selector(opus)],
-			},
-			maxRetries: 0,
-			tools: [noop],
-			answer: (model, attempt) => {
-				if (model.identity.class === "openai") return CYBER_POLICY;
-				if (model.id === sonnet.id) {
-					return attempt === 1 ? { content: [{ type: "toolCall", name: "noop", arguments: {} }] } : OVERLOADED;
-				}
-				return { content: [`answered by ${model.id}`] };
-			},
-		});
-
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-
-		expect(executed).toHaveLength(1);
-		expect(requested).toEqual([selector(codex), selector(sonnet), selector(sonnet), selector(opus)]);
-		expect(fallbacks).toEqual([selector(sonnet), selector(opus)]);
-		expect(lastAssistant(live).stopReason).toBe("stop");
-
-		// A person's next prompt does not end the hold: its walk passes over OpenAI again.
-		modelRegistry.clearSuppressedSelectors();
-		await live.setModel(sonnet);
-		requested.length = 0;
-		await live.prompt("A new request", OUTSIDE);
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(sonnet), selector(opus)]);
 	});
 
 	it("still walks to another OpenAI route on a 503, as before", async () => {
@@ -500,321 +388,8 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		expect(lastAssistant(live).stopReason).toBe("stop");
 	});
 
-	it("closes OpenAI routes the catalog cannot classify: Daybreak and a gateway alias", async () => {
-		const { codex, daybreak, aliasB, sonnet } = models();
-		const { live, requested } = startSession({
-			primary: codex,
-			chains: { [selector(codex)]: [selector(aliasB), selector(daybreak), selector(sonnet)] },
-			answer: model => (model.provider === sonnet.provider ? { content: ["answered by Claude"] } : CYBER_POLICY),
-		});
-
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-
-		expect(requested).toEqual([selector(codex), selector(sonnet)]);
-		expect(lastAssistant(live).stopReason).toBe("stop");
-	});
-
-	it("closes an unclassified route's aliases but not a known other family on the same gateway", async () => {
-		const { aliasA, aliasB, gatewayClaude } = models();
-		const { live, requested } = startSession({
-			primary: aliasA,
-			chains: { [selector(aliasA)]: [selector(aliasB), selector(gatewayClaude)] },
-			answer: model => (model.id === gatewayClaude.id ? { content: ["answered by Claude"] } : CYBER_POLICY),
-		});
-
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-
-		expect(requested).toEqual([selector(aliasA), selector(gatewayClaude)]);
-		expect(lastAssistant(live).stopReason).toBe("stop");
-	});
-
-	it("sends nothing for any turn while every route left is closed, a person's prompt included, and keeps its input", async () => {
-		const { gateway, gatewayAlias, codex } = models();
-		const { live, requested } = startSession({
-			primary: gateway,
-			chains: { [selector(gateway)]: [selector(gatewayAlias), selector(codex)] },
-			answer: () => CYBER_POLICY,
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway)]);
-
-		// A background job result arrives: the session starts a turn of its own, which the stop ends at once.
-		await expect(
-			live.sendCustomMessage(
-				{ customType: "test-job-result", content: "job finished", display: true },
-				{ triggerTurn: true },
-			),
-		).rejects.toThrow(ModelCooldownError);
-		await live.waitForIdle();
-
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.lastRouteStop?.code).toBe("model_cooldown");
-		expect(live.messages.some(message => message.role === "custom" && message.customType === "test-job-result")).toBe(
-			true,
-		);
-
-		// A person's next prompt does not end the hold: its turn ends at the same stop, and the prompt stays.
-		await live.prompt("Try another way", OUTSIDE);
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.lastRouteStop).toMatchObject({
-			code: "model_cooldown",
-			retryable: true,
-			route: selector(gateway),
-		});
-		expect(hasUserText(live, "Try another way")).toBe(true);
-	});
-
-	it("keeps the hold through every prompt, a person's included", async () => {
-		const { codex, sonnet } = models();
-		const { live, requested, nextRequest } = startSession({
-			primary: codex,
-			chains: { [selector(codex)]: [selector(sonnet)] },
-			answer: model => (model.provider === codex.provider ? CYBER_POLICY : { content: ["answered by Claude"] }),
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(codex), selector(sonnet)]);
-
-		// The refusing route's own cooldown runs out, then a hook continues the turn on its own.
-		modelRegistry.clearSuppressedSelectors();
-		const continued = nextRequest();
-		live.queueDeferredMessage({
-			role: "custom",
-			customType: "test-hook-continuation",
-			content: "Continue.",
-			display: false,
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
-		await continued;
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(codex), selector(sonnet), selector(sonnet)]);
-
-		// A prompt with no origin (an SDK or test caller) keeps it too.
-		await live.prompt("Another request");
-		await live.waitForIdle();
-		expect(requested.at(-1)).toBe(selector(sonnet));
-
-		// So does a person's prompt: the turn stays on Claude.
-		const before = requested.length;
-		await live.prompt("Next request", OUTSIDE);
-		await live.waitForIdle();
-		expect(requested.slice(before)).toEqual([selector(sonnet)]);
-	});
-
-	// A cooldown ends at its deadline and at no other time. Each input below, from a person or relayed for one, leaves
-	// the hold and its end as they were, and sends nothing to the closed route.
-	it("no input ends the hold: a person's relayed message, Send, typed submission or compact leaves it", async () => {
-		const { gateway } = models();
-		const { live, requested } = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		const endsAt = live.cyberPolicyClosure.endsAt;
-		expect(endsAt).toBeGreaterThan(Date.now());
-		const mode = {
-			markPendingSubmissionStarted: () => true,
-			finishPendingSubmission: () => {},
-			showError: () => {},
-			checkShutdownRequested: async () => {},
-			skillCommands: new Map(),
-			renderOptimisticSkillMessage: () => {},
-			clearOptimisticSkillMessage: () => {},
-			optimisticSkillMessagePending: false,
-			restoreDroppedPrompt: () => {},
-		} as never;
-
-		await live.sendUserMessage("A person's reply", OUTSIDE);
-		await live.waitForIdle();
-		await expect(
-			live.sendCustomMessage(
-				{ customType: "relay-message", content: "a person's comment", display: true },
-				{ triggerTurn: true, origin: "outside" },
-			),
-		).rejects.toThrow(ModelCooldownError);
-		await live.waitForIdle();
-		await sendSessionUserInput(live, "A person's Send", OUTSIDE);
-		await live.waitForIdle();
-		await submitInteractiveInput(mode, live, {
-			text: "Try this",
-			cancelled: false,
-			started: true,
-			origin: "outside",
-		});
-		await live.waitForIdle();
-		// The compaction itself may fail on this fixture; only the hold is read.
-		await live.compact(undefined, OUTSIDE).catch(() => {});
-
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.cyberPolicyClosure.active).toBe(true);
-		expect(live.cyberPolicyClosure.endsAt).toBe(endsAt);
-	});
-
-	// A follow-up the session queues and a client's steer, each sent while the hold blocks every route: the hold stays,
-	// nothing reaches the route, and the session settles. `runs` stops a session that would start runs without end.
-	it("a queued follow-up and a client's steer leave the hold, send nothing and let the session settle", async () => {
-		const { gateway } = models();
-		const { live, requested } = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		let runs = 0;
-		live.subscribe(event => {
-			if (event.type === "agent_end" && ++runs > 20) void live.abort();
-		});
-
-		await live.followUp("queued by the session", undefined, { synthetic: true });
-		await live.steer("a client's steer", undefined, OUTSIDE).catch(() => {});
-		await withTimeout(live.waitForIdle(), 2_000, "The session did not settle");
-
-		expect(runs).toBeLessThanOrEqual(20);
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.cyberPolicyClosure.active).toBe(true);
-	});
-
-	// Once the hold's cooldown ends (the clock moves past it), the next run's route is the requested OpenAI model again.
-	it("ends the hold by its time alone, and the next turn returns to the requested OpenAI model", async () => {
-		const { codex, sonnet } = models();
-		const realNow = Date.now.bind(Date);
-		let offsetMs = 0;
-		// Before the session: its closure reads this clock.
-		vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
-		const { live, requested } = startSession({
-			primary: codex,
-			chains: { [selector(codex)]: [selector(sonnet)] },
-			answer: (model, attempt) =>
-				model.provider === codex.provider && attempt === 1
-					? CYBER_POLICY
-					: { content: [`answered by ${model.id}`] },
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-		expect(requested).toEqual([selector(codex), selector(sonnet)]);
-		const endsAt = live.cyberPolicyClosure.endsAt;
-		if (endsAt === undefined) throw new Error("Expected the hold to run");
-
-		// Within the cooldown, a person's prompt is served by Claude.
-		await live.prompt("Within the hold", OUTSIDE);
-		await live.waitForIdle();
-		expect(requested.at(-1)).toBe(selector(sonnet));
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		offsetMs += endsAt - Date.now() + 1;
-		expect(live.cyberPolicyClosure.active).toBe(false);
-		await live.prompt("After the hold");
-		await live.waitForIdle();
-		expect(requested.at(-1)).toBe(selector(codex));
-		expect(lastAssistant(live).content).toContainEqual({ type: "text", text: `answered by ${codex.id}` });
-	});
-
-	it("sends no side-channel turn over the conversation to a closed route", async () => {
-		const { gateway, gatewayAlias, sonnet } = models();
-		const { live, requested } = startSession({
-			primary: gateway,
-			chains: { [selector(gateway)]: [selector(gatewayAlias)] },
-			answer: () => CYBER_POLICY,
-		});
-		await live.prompt("Review this change");
-		await live.waitForIdle();
-
-		// The side turn's request uses pi-ai's own streamSimple: the checkpoint holds it.
-		await expect(live.runEphemeralTurn({ promptText: "Recap where things stand." })).rejects.toThrow("cyber_policy");
-		expect(requested).toEqual([selector(gateway)]);
-		expect(live.cyberPolicyClosure.isClosed(sonnet)).toBe(false);
-	});
-
-	it("holds a run already in flight when its subagent's refusal closes the routes", async () => {
-		const { openai, codex } = models();
-		let child: { live: AgentSession; requested: string[] } | undefined;
-		const delegate: AgentTool = {
-			name: "delegate",
-			label: "Delegate",
-			description: "Runs a subagent",
-			parameters: type({}),
-			execute: async () => {
-				child = startSession({
-					primary: codex,
-					chains: {},
-					answer: () => CYBER_POLICY,
-					cyberPolicyClosure: parent.live.cyberPolicyClosure,
-					keepOthers: true,
-				});
-				await child.live.prompt("The delegated work");
-				await child.live.waitForIdle();
-				return { content: [{ type: "text", text: "the subagent stopped" }] };
-			},
-		};
-		const parent = startSession({
-			primary: openai,
-			chains: {},
-			maxRetries: 0,
-			tools: [delegate],
-			answer: (_model, attempt) =>
-				attempt === 1
-					? { content: [{ type: "toolCall", name: "delegate", arguments: {} }] }
-					: { content: ["done"] },
-		});
-
-		await parent.live.prompt("Review this change", OUTSIDE);
-		await parent.live.waitForIdle();
-
-		expect(child?.requested).toEqual([selector(codex)]);
-		// The parent's run was in flight when the closure opened: its next call is held, and with no route open its
-		// turn ends with the retryable cooldown stop.
-		expect(parent.requested).toEqual([selector(openai)]);
-		expect(parent.live.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
-		expect(parent.live.lastRouteStop?.reason).toContain("cyber_policy");
-	});
-
-	it("a subagent shares its root's closure, and input to the subagent does not end it", async () => {
-		const { codex, openai, sonnet } = models();
-		const parent = startSession({
-			primary: codex,
-			chains: { [selector(codex)]: [selector(sonnet)] },
-			answer: model => (model.provider === codex.provider ? CYBER_POLICY : { content: ["answered by Claude"] }),
-		});
-		await parent.live.prompt("Review this change");
-		await parent.live.waitForIdle();
-		const child = startSession({
-			primary: openai,
-			chains: {},
-			answer: () => ({ content: ["child answer"] }),
-			cyberPolicyClosure: parent.live.cyberPolicyClosure,
-			keepOthers: true,
-		});
-
-		await child.live.prompt("Subagent task", OUTSIDE);
-		await child.live.waitForIdle();
-
-		expect(child.requested).toEqual([]);
-		expect(child.live.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
-		expect(child.live.lastRouteStop?.reason).toContain("cyber_policy");
-		expect(parent.live.cyberPolicyClosure.isClosed(codex)).toBe(true);
-	});
-
-	it("a subagent's refusal closes its root's routes, and only OpenAI's", async () => {
-		const { codex, openai, sonnet } = models();
-		const root = startSession({ primary: sonnet, chains: {}, answer: () => ({ content: ["ok"] }) });
-		const child = startSession({
-			primary: openai,
-			chains: {},
-			answer: () => CYBER_POLICY,
-			cyberPolicyClosure: root.live.cyberPolicyClosure,
-			keepOthers: true,
-		});
-
-		await child.live.prompt("Subagent task");
-		await child.live.waitForIdle();
-
-		expect(child.requested).toEqual([selector(openai)]);
-		expect(root.live.cyberPolicyClosure.isClosed(codex)).toBe(true);
-		expect(root.live.cyberPolicyClosure.isClosed(sonnet)).toBe(false);
-	});
-
-	// Two session trees in one process (an SDK host, an ACP agent, a server): one tree's refusal holds
-	// its own tree, not the other, and a tree left undisposed never takes on the other's refusal.
+	// Two session trees in one process (an SDK host, an ACP agent, a server): one tree's refusal leaves the other
+	// tree's requests to its OpenAI model as they were.
 	it("another session tree in the same process is neither held nor closed by this tree's refusal", async () => {
 		const { gateway, openai } = models();
 		const refusing = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
@@ -827,19 +402,16 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 		await refusing.live.prompt("Review this change");
 		await refusing.live.waitForIdle();
-		expect(refusing.live.cyberPolicyClosure.active).toBe(true);
 
 		await other.live.prompt("Unrelated work");
 		await other.live.waitForIdle();
 
-		expect(other.live.cyberPolicyClosure.active).toBe(false);
 		expect(other.requested).toEqual([selector(openai)]);
 		expect(lastAssistant(other.live).stopReason).toBe("stop");
 	});
 
 	// A host can start a run on the session's agent itself (`session.agent.prompt`, public in the SDK),
-	// past every session entry point: the agent's run still carries its tree's scope, so another tree's
-	// refusal does not hold it as a call made outside every session.
+	// past every session entry point: another tree's refusal leaves that run as it was.
 	it("a run started on another tree's agent itself is not held by this tree's refusal", async () => {
 		const { gateway, openai } = models();
 		const refusing = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
@@ -852,7 +424,6 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 		await refusing.live.prompt("Review this change");
 		await refusing.live.waitForIdle();
-		expect(refusing.live.cyberPolicyClosure.active).toBe(true);
 
 		await other.live.agent.prompt("Unrelated work");
 
@@ -860,9 +431,8 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		expect(lastAssistant(other.live).stopReason).toBe("stop");
 	});
 
-	// `runEphemeralTurn` (`/btw`, `/omfg`, an extension's context) is public and called directly: its model
-	// call runs in its own tree's scope, so another tree's hold does not take it for a call made outside
-	// every session.
+	// `runEphemeralTurn` (`/btw`, `/omfg`, an extension's context) is public and called directly: another tree's
+	// refusal leaves its model call as it was.
 	it("another tree's ephemeral side turn is not held by this tree's refusal", async () => {
 		const { gateway, openai } = models();
 		const refusing = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
@@ -875,17 +445,59 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 		await refusing.live.prompt("Review this change");
 		await refusing.live.waitForIdle();
-		expect(refusing.live.cyberPolicyClosure.active).toBe(true);
 
 		await other.live.runEphemeralTurn({ promptText: "A side question", tools: false });
 
 		expect(other.requested).toEqual([selector(openai)]);
 	});
 
-	// The session's other own model calls that hosts reach directly run in its tree's scope too: `navigateTree`'s
-	// branch summary (ACP, RPC, an extension's context), `generateTitle` (the TUI's first-message title) and the
-	// description of an image sent to a text-only model. Another tree's hold does not take them for calls made
-	// outside every session.
+	// A side turn (a `/btw` turn, the handoff summary) runs as its own operation: its image-source retries, which
+	// re-send the same request to the same OpenAI model with another image source, are skipped after a refusal.
+	it("sends a refused side turn to no second OpenAI image source", async () => {
+		const { openai } = models();
+		const sent: string[] = [];
+		const mock = createMockModel({
+			provider: openai.provider,
+			id: openai.id,
+			handler: () => {
+				sent.push(selector(openai));
+				return CYBER_POLICY;
+			},
+		});
+		const agent = new Agent({
+			getApiKey: () => "openai-test-key",
+			initialState: { model: openai, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, streamOptions) => streamSimple(mock, context, streamOptions),
+		});
+		// The session's side stream retries a refused image request with the next image source, as the SDK's
+		// blob-broker wrapper does: both attempts go to the same OpenAI model.
+		const live = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.maxRetries": 0 }),
+			modelRegistry,
+			sideStreamFn: (model, context, streamOptions) => {
+				const first = streamSimple(mock, context, streamOptions);
+				void first.result().then(result => {
+					if (result.stopReason === "error") void streamSimple(mock, context, streamOptions).result();
+				});
+				return first;
+			},
+		});
+		others.push(live);
+
+		// The refused side turn throws; the detached image-source retry runs after it.
+		await live.runEphemeralTurn({ promptText: "Describe this image", tools: false }).catch(() => {});
+		await live.waitForIdle();
+		await Bun.sleep(50);
+
+		// One send: the image-source retry beneath the side turn was skipped on the OpenAI model.
+		expect(sent).toEqual([selector(openai)]);
+	});
+
+	// The session's other own model calls that hosts reach directly: `navigateTree`'s branch summary (ACP, RPC, an
+	// extension's context), `generateTitle` (the TUI's first-message title) and the description of an image sent to
+	// a text-only model. Another tree's refusal leaves each as it was.
 	describe("another tree's own model calls are not held by this tree's refusal", () => {
 		async function refuseThenStartOther() {
 			const { gateway, openai } = models();
@@ -901,7 +513,6 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		async function refuse(refusing: ReturnType<typeof startSession>) {
 			await refusing.live.prompt("Review this change");
 			await refusing.live.waitForIdle();
-			expect(refusing.live.cyberPolicyClosure.active).toBe(true);
 		}
 		/** A model call on an OpenAI model, as the title and vision helpers make: sent unless a guard holds it. */
 		function openAICall(openai: Model, sent: string[]) {
@@ -963,21 +574,145 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		});
 	});
 
-	// A turn the hold held ends with the hold's own error, which names `cyber_policy` so nothing retries it.
-	// Turn recovery must not record that error as a refusal: no request was sent and OpenAI refused nothing.
-	it("turn recovery does not record a held turn's error as a refusal", async () => {
-		const { gateway } = models();
-		const { live, requested } = startSession({ primary: gateway, chains: {}, answer: () => CYBER_POLICY });
-		await live.prompt("Review this change");
+	// Control 4a: an OpenAI cyber_policy refusal ends with its operation. The next prompt is a new operation and
+	// reaches the requested OpenAI model.
+	it("the next prompt reaches the requested OpenAI model after a cyber_policy refusal", async () => {
+		const { codex, sonnet } = models();
+		const { live, requested } = startSession({
+			primary: codex,
+			chains: { [selector(codex)]: [selector(sonnet)] },
+			answer: (model, attempt) =>
+				model.provider === codex.provider && attempt === 1 ? CYBER_POLICY : { content: ["answered"] },
+		});
+		await live.prompt("First request");
 		await live.waitForIdle();
-		expect(live.cyberPolicyClosure.active).toBe(true);
-		const record = vi.spyOn(live.cyberPolicyClosure, "record");
-
-		// The session's own prompt keeps the hold: its turn is held and sends nothing.
-		await live.prompt("Carry on");
+		expect(requested).toEqual([selector(codex), selector(sonnet)]);
+		const before = requested.length;
+		await live.prompt("A distinct next request", OUTSIDE);
 		await live.waitForIdle();
+		expect(requested.slice(before)).toEqual([selector(codex)]);
+		expect(lastAssistant(live).stopReason).toBe("stop");
+	});
 
-		expect(requested).toEqual([selector(gateway)]);
-		expect(record).not.toHaveBeenCalled();
+	// Row 1: within one operation, the refusal skips the chain's other OpenAI route (no request goes to it) and the
+	// walk goes on to the Anthropic model, which answers.
+	it("walks an OpenAI cyber_policy refusal past the chain's other OpenAI route to the Anthropic model, with one OpenAI send", async () => {
+		const { codex, openai, sonnet } = models();
+		const { live, requested } = startSession({
+			primary: codex,
+			chains: { [selector(codex)]: [selector(openai), selector(sonnet)] },
+			answer: model =>
+				model.provider === codex.provider ? CYBER_POLICY : { content: [`answered by ${selector(model)}`] },
+		});
+		await live.prompt("Refused request");
+		await live.waitForIdle();
+		expect(requested).toEqual([selector(codex), selector(sonnet)]);
+		expect(lastAssistant(live).stopReason).toBe("stop");
+		expect(lastAssistant(live).content).toContainEqual({ type: "text", text: `answered by ${selector(sonnet)}` });
+	});
+
+	// Row 2: with no candidate outside the OpenAI and unknown families, the operation sends once and ends with the
+	// refusal.
+	it("ends with the refusal after one send when the chain holds only OpenAI and unknown-family routes", async () => {
+		const { codex, openai, daybreak } = models();
+		const { live, requested } = startSession({
+			primary: codex,
+			chains: { [selector(codex)]: [selector(openai), selector(daybreak)] },
+			answer: () => CYBER_POLICY,
+		});
+		await live.prompt("Refused request");
+		await live.waitForIdle();
+		expect(requested).toEqual([selector(codex)]);
+		expect(lastAssistant(live).stopReason).toBe("error");
+		expect(lastAssistant(live).errorMessage).toContain("cyber_policy");
+	});
+
+	// Control 4b: a sibling session's operation is not part of this session's operation.
+	it("a sibling session's prompt still reaches its OpenAI routes after this session's refusal", async () => {
+		const { codex, openai, sonnet } = models();
+		const refusing = startSession({
+			primary: codex,
+			chains: { [selector(codex)]: [selector(sonnet)] },
+			answer: model => (model.provider === codex.provider ? CYBER_POLICY : { content: ["answered by Claude"] }),
+		});
+		await refusing.live.prompt("Refused request");
+		await refusing.live.waitForIdle();
+		const sibling = startSession({
+			primary: openai,
+			chains: {},
+			answer: () => ({ content: ["sibling answer"] }),
+			keepOthers: true,
+		});
+		await sibling.live.prompt("Sibling task", OUTSIDE);
+		await sibling.live.waitForIdle();
+		expect(sibling.requested).toEqual([selector(openai)]);
+		expect(lastAssistant(sibling.live).stopReason).toBe("stop");
+	});
+
+	// One turn is one operation: its model sends AND its tool execution run in the turn's refusal scope. A tool that
+	// calls a model (the read tool's image question, the edit tool's auto-repair) is part of the turn.
+	describe("a turn's refusal scope covers its tools", () => {
+		/** A tool that asks an OpenAI model through the real model-call checkpoint, recording each call it reaches. */
+		function openAiAskingTool() {
+			const asked = createMockModel({ provider: "openai", id: "gpt-5.5", handler: { content: ["tool answer"] } });
+			expect(asked.identity.class).toBe("openai");
+			const tool: AgentTool = {
+				name: "probe",
+				label: "Probe",
+				description: "Asks a model a question",
+				parameters: type({}),
+				execute: async () => {
+					const reply = await streamSimple(asked, {
+						messages: [{ role: "user", content: "a question", timestamp: 0 }],
+					}).result();
+					return { content: [{ type: "text", text: reply.stopReason }] };
+				},
+			};
+			return { asked, tool };
+		}
+		const toolCallThenDone = (attempt: number): MockResponse =>
+			attempt === 1
+				? { content: [{ type: "toolCall", id: "call_probe", name: "probe", arguments: {} }] }
+				: { content: ["done"] };
+
+		it("a tool's OpenAI call in the same turn as the turn's refused send is skipped", async () => {
+			const { codex, sonnet } = models();
+			const { asked, tool } = openAiAskingTool();
+			const { live, requested } = startSession({
+				primary: codex,
+				chains: { [selector(codex)]: [selector(sonnet)] },
+				tools: [tool],
+				answer: (model, attempt) => (model.provider === codex.provider ? CYBER_POLICY : toolCallThenDone(attempt)),
+			});
+
+			await live.prompt("Refused request");
+			await live.waitForIdle();
+
+			// The turn walked to Claude, whose tool call ran: the tool's OpenAI call is the same operation and is skipped.
+			// (The next turn is an operation of its own and goes to the requested model again.)
+			expect(requested.slice(0, 2)).toEqual([selector(codex), selector(sonnet)]);
+			expect(asked.calls).toHaveLength(0);
+		});
+
+		it("a turn started inside another operation's refused scope runs its tools in a fresh scope", async () => {
+			const { openai } = models();
+			const { asked, tool } = openAiAskingTool();
+			const { live, requested } = startSession({
+				primary: openai,
+				chains: {},
+				tools: [tool],
+				answer: (_model, attempt) => toolCallThenDone(attempt),
+			});
+			const outer = newRefusalScope();
+			outer.openAiFamilyRefused = true;
+
+			await runInRefusalScope(async () => {
+				await live.prompt("A request made from inside another operation");
+				await live.waitForIdle();
+			}, outer);
+
+			expect(requested).toEqual([selector(openai), selector(openai)]);
+			expect(asked.calls).toHaveLength(1);
+		});
 	});
 });

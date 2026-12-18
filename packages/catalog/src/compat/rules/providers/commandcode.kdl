@@ -10,6 +10,8 @@
 provider "commandcode" {
 	default-model "claude-sonnet-5"
 	env "COMMAND_CODE_API_KEY" "COMMANDCODE_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.commandcode.ai"
 	allow-unauthenticated #true
 	dynamic-models-authoritative #true
 	// The Provider API rows carry no reasoning/modality metadata and KDL owns

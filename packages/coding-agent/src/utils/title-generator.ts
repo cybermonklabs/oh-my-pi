@@ -3,6 +3,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -18,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { recordDispatchRefusal, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getActiveTerminal, writeTerminalSequence } from "@oh-my-pi/pi-tui";
 import { isNativeRendering, onNativeRenderingChange } from "@oh-my-pi/pi-tui/native/state";
 import { theme } from "@oh-my-pi/pi-tui/theme";
@@ -374,8 +376,53 @@ async function generateTitleOnlineWithModels(
 	// The title is one request above every model: a hold's refusal of any model's send, whatever value it is, ends it
 	// with no title, and no fallback model is asked. A genuine failure still moves to the next one.
 	const refusals = recordDispatchRefusal(signal);
+	// The candidate loop is one operation: after OpenAI refuses the title input with `cyber_policy`, no other OpenAI
+	// candidate gets it (`refusal-scope.ts`).
+	const refusalScope = newRefusalScope();
 
-	for (const model of models) {
+	// Walk the models in order. A model with a usable later model fast-fails its
+	// rate limit and the walk moves on; the last usable model keeps its provider
+	// retries. The look-ahead only decides that: each model's own attempt reads
+	// its key again, so a key that became available after the look-ahead (or one
+	// that was revoked since) is judged as it is when the request is sent.
+	const resolveKey = async (model: Model): Promise<string | undefined> => {
+		try {
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
+			}
+			const key = await registry.getApiKey(model, sessionId, { signal });
+			signal?.throwIfAborted();
+			return key;
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("title-generator: credential lookup failed", {
+				provider: model.provider,
+				id: model.id,
+				error: titleFailureText(error),
+			});
+			return undefined;
+		}
+	};
+	// Each attempt judges its later models as they are now: an answer from an
+	// earlier attempt's look-ahead may have changed since. A model the
+	// operation's refusal scope drops is no successor.
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (const later of refusalFilteredCandidates(models.slice(from), candidate => candidate, refusalScope)) {
+			if (await resolveKey(later)) return true;
+		}
+		return false;
+	};
+
+	for (const [step, model] of refusalFilteredCandidates(
+		models.entries(),
+		([, candidate]) => candidate,
+		refusalScope,
+	)) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -398,15 +445,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await resolveKey(model);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -422,6 +461,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			// A later model that can serve makes a resend of a rate limit here pure
+			// latency: fast-fail and move on. The last usable model keeps its retries.
+			const nextModelUsable = supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1));
+			signal?.throwIfAborted();
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -431,54 +474,59 @@ async function generateTitleOnlineWithModels(
 			const messages: Message[] = [{ role: "user", content: userMessage, timestamp: Date.now() }];
 			if (model.supportsAssistantPrefill) messages.push(titlePrefill(model));
 
-			const response = await retryTransientCompletion(
-				async (_attempt, onDispatchRefusal) => {
-					// The provider boundary, re-tested per attempt: the credential
-					// resolution above and this wrapper's backoff both await, so a
-					// `/pause` entered after the check at the top of this loop would
-					// otherwise let the request — or its retry — start under the hold.
-					if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
-					const message = await completeSimple(
-						model,
-						{
-							systemPrompt,
-							messages,
+			const response = await runInRefusalScope(
+				() =>
+					retryTransientCompletion(
+						async (_attempt, onDispatchRefusal) => {
+							// The provider boundary, re-tested per attempt: the credential
+							// resolution above and this wrapper's backoff both await, so a
+							// `/pause` entered after the check at the top of this loop would
+							// otherwise let the request — or its retry — start under the hold.
+							if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
+							const message = await completeSimple(
+								model,
+								{
+									systemPrompt,
+									messages,
+								},
+								{
+									apiKey: registry.resolver(model, sessionId),
+									sessionId,
+									maxTokens,
+									disableReasoning: true,
+									// Greedy decode: titling is extraction, not generation. Backends that
+									// default temperature high (e.g. Ollama's 0.8) otherwise garble names
+									// from the message ("hashline" → "HasHroshi"). Providers whose models
+									// reject sampling params drop this via `supportsSamplingParams`.
+									temperature: 0,
+									metadata,
+									// Every request the completion layer puts on the wire —
+									// this one, a thinking-loop re-sample, an attempt with a
+									// rotated credential — holds here, immediately before the
+									// transport, where no credential or header await follows.
+									beforeDispatch: agentPauseGate.dispatchHold(signal),
+									// The attempt's record and the title's both hear of the hold's refusal.
+									onDispatchRefusal: tellRefusal(onDispatchRefusal, refusals.refuse),
+									signal,
+									retryRateLimits: nextModelUsable ? false : undefined,
+								},
+							);
+							// Every attempt that reached the provider was billed, failures included,
+							// so a transient retry must not discard the attempt it replaced. Reporting
+							// is best-effort: accounting can never fail the title.
+							try {
+								onUsage?.(message);
+							} catch (err) {
+								logger.debug("title-generator: usage report failed", {
+									...modelContext,
+									error: err instanceof Error ? err.message : String(err),
+								});
+							}
+							return message;
 						},
-						{
-							apiKey: registry.resolver(model, sessionId),
-							sessionId,
-							maxTokens,
-							disableReasoning: true,
-							// Greedy decode: titling is extraction, not generation. Backends that
-							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
-							// from the message ("hashline" → "HasHroshi"). Providers whose models
-							// reject sampling params drop this via `supportsSamplingParams`.
-							temperature: 0,
-							metadata,
-							// Every request the completion layer puts on the wire —
-							// this one, a thinking-loop re-sample, an attempt with a
-							// rotated credential — holds here, immediately before the
-							// transport, where no credential or header await follows.
-							beforeDispatch: agentPauseGate.dispatchHold(signal),
-							// The attempt's record and the title's both hear of the hold's refusal.
-							onDispatchRefusal: tellRefusal(onDispatchRefusal, refusals.refuse),
-							signal,
-						},
-					);
-					// Every attempt that reached the provider was billed, failures included,
-					// so a transient retry must not discard the attempt it replaced. Reporting
-					// is best-effort: accounting can never fail the title.
-					try {
-						onUsage?.(message);
-					} catch (err) {
-						logger.debug("title-generator: usage report failed", {
-							...modelContext,
-							error: err instanceof Error ? err.message : String(err),
-						});
-					}
-					return message;
-				},
-				{ signal, provider: model.provider },
+						{ signal, provider: model.provider, retryRateLimits: nextModelUsable ? false : undefined },
+					),
+				refusalScope,
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {

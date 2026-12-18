@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { getBundledModels } from "../models";
+import { withEndpointDescription } from "../provider-models/advertised-reasoning";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
@@ -32,6 +33,12 @@ const geminiModelListItemSchema = type({
 	"supportedGenerationMethods?": "string[]",
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
+	// A gateway's description of the row (`withEndpointDescription`), read only at a redirected endpoint.
+	"architecture?": "unknown",
+	"input_modalities?": "unknown",
+	"supported_parameters?": "unknown",
+	"supports_reasoning?": "unknown",
+	"reasoning?": "unknown",
 });
 
 type GeminiModelListItem = typeof geminiModelListItemSchema.infer;
@@ -69,6 +76,8 @@ export interface GeminiDiscoveryOptions {
 	signal?: AbortSignal;
 	/** Optional fetch implementation override for tests. */
 	fetch?: FetchImpl;
+	/** The endpoint is a gateway's, so its description of each row outranks the catalog's. */
+	redirected?: boolean;
 }
 
 /**
@@ -126,9 +135,9 @@ export async function fetchGeminiModels(
 		}
 
 		for (const item of parsed.models) {
-			const model = normalizeModel(item, baseUrl, bundledById);
+			const model = normalizeModel(item, baseUrl, bundledById, options.redirected === true);
 			if (model) {
-				modelsById.set(model.id, model);
+				modelsById.set(model.id, options.redirected ? withEndpointDescription(item, model) : model);
 			}
 		}
 
@@ -185,12 +194,17 @@ function normalizeModel(
 	item: GeminiModelListItem,
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
+	redirected: boolean,
 ): ModelSpec<"google-generative-ai"> | null {
 	const id = normalizeModelId(item.name);
 	if (!id) {
 		return null;
 	}
-	if (!supportsTextGeneration(item.supportedGenerationMethods)) {
+	// A redirected endpoint's list is its roster of every kind: a listed catalog
+	// model stays with the catalog's kind and runner even when it does not
+	// generate content (a judge). An unknown id that does not is dropped, since
+	// nothing names the runner that would serve it.
+	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && bundledById.has(id))) {
 		return null;
 	}
 

@@ -107,7 +107,6 @@ import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
-import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
 import {
 	INTERRUPTED_TURN_ERROR,
 	ownedJobsAbortReason,
@@ -118,7 +117,7 @@ import {
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -425,8 +424,6 @@ export interface ExecutorOptions {
 	cwd: string;
 	/** Cost gate of the parent session tree; the subagent's requests count toward it. */
 	costGate?: CostGateApi;
-	/** Cyber-policy closure of the parent session tree: a refusal anywhere in the tree closes OpenAI's routes to all of it. */
-	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** Additional workspace directories to seed on the subagent session (multi-root). */
 	additionalDirectories?: string[];
 	/** Exact provider credential resolver inherited from the parent session. */
@@ -4418,10 +4415,16 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		};
 	}
 
-	// Set up artifact paths and write input file upfront if artifacts dir provided
+	// Set up artifact paths and write input file upfront if artifacts dir provided. The child's key keeps the
+	// spelling of the parent's artifacts directory, on a store that keeps keys as given, so the child stays in the
+	// parent's own stored tree (`path.join` would file a `./` or `nested/..` parent's child under another key's).
 	let subtaskSessionFile: string | undefined;
 	if (options.artifactsDir) {
-		subtaskSessionFile = path.join(options.artifactsDir, `${id}${SESSION_FILE_EXTENSION}`);
+		subtaskSessionFile = artifactKey(
+			options.sessionStorage ?? defaultSessionStorage(),
+			options.artifactsDir,
+			`${id}${SESSION_FILE_EXTENSION}`,
+		);
 	}
 
 	const settings = options.settings ?? Settings.isolated();

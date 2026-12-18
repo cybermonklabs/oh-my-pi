@@ -896,6 +896,58 @@ async fn oversized_file_matches_follow_normal_ones_regardless_of_path_order() {
 	assert_eq!((res.files_searched, res.skipped_oversized), (2, 0));
 }
 
+/// A search started under a set [`walk::Stop::scope`] reads no file, whether
+/// it walks in parallel or in path order with a budget: the scope is how a
+/// native call's timeout reaches a search whose task no worker polls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_scope_stop_ends_a_search() {
+	let dir = TempDir::new();
+	for index in 0..64 {
+		dir.write(&format!("d{index}/file.txt"), "needle\n");
+	}
+	let engine = needle();
+	for max_count in [None, Some(1000)] {
+		let opts = GrepOptions { max_count, ..options(&engine) };
+		let clear = walk::Stop::new();
+		let found = clear.scope(run(dir.path(), &opts)).await;
+		assert_eq!(found.files_searched, 64, "a clear scope stopped a search ({max_count:?})");
+		let set = walk::Stop::new();
+		set.stop();
+		let found = set.scope(run(dir.path(), &opts)).await;
+		assert_eq!(
+			found.files_searched, 0,
+			"a search read files after its scope's stop was set ({max_count:?})"
+		);
+	}
+}
+
+/// A single-file search under a set [`walk::Stop::scope`] does not read its
+/// file. A file over [`MAX_FILE_BYTES`] streams through a reader that
+/// checked only the search's own halt, which only dropping the search
+/// raises, so a timed-out native call read a file root to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_scope_stop_ends_a_file_search() {
+	let dir = TempDir::new();
+	// The only match is on the last line: reported only if the search reads
+	// the whole file.
+	let line = "filler line of haystack text\n";
+	let mut content = line.repeat((5 << 20) / line.len());
+	content.push_str("needle\n");
+	let file = dir.write("big.txt", content);
+	let engine = needle();
+	let opts = options(&engine);
+	let found = walk::Stop::new().scope(run(&file, &opts)).await;
+	assert_eq!(found.total_matches, 1, "a clear scope stopped a file search");
+	let set = walk::Stop::new();
+	set.stop();
+	let result = set.scope(grep(&Fs::native(), &file, opts.clone())).await;
+	assert!(
+		matches!(&result, Err(GrepError::Search(message)) if message.starts_with("grep stopped")),
+		"a file search read on after its scope's stop was set: {:?}",
+		result.map(|res| res.total_matches)
+	);
+}
+
 fn populate_parity_tree(dir: &TempDir) {
 	fs::create_dir_all(dir.path().join(".git")).expect("repo marker");
 	dir.write("dir_00/.gitignore", "ignored_match.txt\n");

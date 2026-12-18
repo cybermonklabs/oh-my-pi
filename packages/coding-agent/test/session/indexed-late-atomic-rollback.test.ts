@@ -152,11 +152,12 @@ class GatedBackend implements SessionStorageBackend {
 
 /** A {@link GatedBackend} with its own chunked read: its start record, then the stored bytes 7 at a time. */
 class ChunkedGatedBackend extends GatedBackend {
-	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 		const text = this.files.get(path);
 		if (text === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
 		yield { title: this.titles.get(path) };
-		const bytes = Buffer.from(text, "utf8").subarray(fromByte);
+		const end = maxBytes === undefined ? undefined : fromByte + maxBytes;
+		const bytes = Buffer.from(text, "utf8").subarray(fromByte, end);
 		for (let at = 0; at < bytes.byteLength; at += 7) yield bytes.subarray(at, at + 7);
 	}
 }

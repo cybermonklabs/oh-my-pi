@@ -86,7 +86,7 @@ Argument handling:
 | `--continue`, `-c`                      | Continue the previous session.                                                                                                                                                                                                                                                                                |
 | `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A session whose ID is exactly the value wins over one whose ID or file name only starts with it. A whole session ID opens only a session whose header holds that ID (see below).                                            |
 | `--restore [id]`                        | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore). |
-| `--resume-in-cwd` | With a named `--resume` or `--restore`, use the launch directory for project settings, context, and tools. Keep the selected session at its existing storage path. Restored subagents that used the same project follow the launch directory. Subagents with a different working directory keep it. |
+| `--resume-in-cwd`                       | With a named `--resume` or `--restore`, use the launch directory for project settings, context, and tools. Keep the selected session at its existing storage path. Restored subagents that used the same project follow the launch directory. Subagents with a different working directory keep it.           |
 | `--fork <session>`                      | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md).                                                                                                                                                                   |
 | `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                        |
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                              |
@@ -105,27 +105,35 @@ A whole session ID (`8-4-4-4-12` hex digits) given to `--resume` or
 reads, in the launch directory's session directory first and then (without
 `--session-dir`) in each project directory under the sessions root, the file
 named `<time>_<id>.jsonl` for the ID and then the files whose names hold no ID
-(`current.jsonl`); it never reads a file named for another ID. A file named for
-the ID that holds no session or another session never matches: when no other
-file holds the ID, `--resume <id>` fails with `Session "<id>" not found.`, and
-`--session-id <id>` opens the copy that continues the session the file was named
-for, when one exists. On file storage, without `--session-dir`, sessions moved out
-by `omp gc --archive` follow the same rule. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
+(`current.jsonl`). On a session store with an id table (SQL storage, Redis
+storage) it also reads each file the table names for the ID, whatever its name
+says (a generated file named for another ID whose header holds this one), and
+the other project directories' files are only those the table names for the
+ID, so a file there that the table does not name is not found, and no walk of
+the sessions root is made. It reads no other file named for another ID. A file
+named for the ID that holds no session or another session never matches: when no
+other file holds the ID, `--resume <id>` fails with `Session "<id>" not found.`,
+and `--session-id <id>` opens the copy that continues the session the file was
+named for, when one exists in the launch directory's session directory (a
+replaced file in another project's directory is not followed). On file storage,
+without `--session-dir`, sessions moved out by `omp gc --archive` follow the
+same rule. See [session
+operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 
-| Flag                         | Description                                                                                                                |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `--model <id-or-role>` | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
-| `--smol <id>`                | Smol/fast model for lightweight tasks (or `PI_SMOL_MODEL`).                                                                |
-| `--slow <id>`                | Slow/reasoning model for thorough analysis (or `PI_SLOW_MODEL`).                                                           |
-| `--plan <id>`                | Plan model for architectural planning (or `PI_PLAN_MODEL`).                                                                |
-| `--models <a,b,c>`           | Comma-separated model patterns for `Ctrl+P` cycling.                                                                       |
-| `--provider <name>`          | Provider to use (legacy; prefer `--model`).                                                                                |
-| `--api-key <key>`            | API key (defaults to env vars).                                                                                            |
-| `--provider-session-id <id>` | Reuse a specific provider-side session id for continuity and cache scoping.                                                |
-| `--prompt-cache-key <key>`   | Override the provider prompt-cache key for this session.                                                                   |
-| `--service-tier <tier>`      | OpenAI service tier: `none`, `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast` (`none` omits `service_tier`). |
+| Flag                         | Description                                                                                                                                              |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--model <id-or-role>`       | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
+| `--smol <id>`                | Smol/fast model for lightweight tasks (or `PI_SMOL_MODEL`).                                                                                              |
+| `--slow <id>`                | Slow/reasoning model for thorough analysis (or `PI_SLOW_MODEL`).                                                                                         |
+| `--plan <id>`                | Plan model for architectural planning (or `PI_PLAN_MODEL`).                                                                                              |
+| `--models <a,b,c>`           | Comma-separated model patterns for `Ctrl+P` cycling.                                                                                                     |
+| `--provider <name>`          | Provider to use (legacy; prefer `--model`).                                                                                                              |
+| `--api-key <key>`            | API key (defaults to env vars).                                                                                                                          |
+| `--provider-session-id <id>` | Reuse a specific provider-side session id for continuity and cache scoping.                                                                              |
+| `--prompt-cache-key <key>`   | Override the provider prompt-cache key for this session.                                                                                                 |
+| `--service-tier <tier>`      | OpenAI service tier: `none`, `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast` (`none` omits `service_tier`).                               |
 
 See [providers](./providers.md) and [models](./models.md) for model resolution.
 
@@ -151,22 +159,22 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 
 #### Tools, approvals, and runtime
 
-| Flag                       | Description                                                                                                                                                                                          |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: all).                                                                                                                                              |
-| `--no-tools`               | Disable all built-in tools.                                                                                                                                                                          |
-| `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                      |
-| `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                        |
-| `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
-| `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
-| `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
-| `--wait-async`             | Print mode: before exiting, wait for this run's background jobs and start another turn in the same session with each result (`async.printWake`). See [Headless / print mode](#headless--print-mode). |
-| `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
-| `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
-| `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
-| `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
-| `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                         |
-| `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                        |
+| Flag                       | Description                                                                                                                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: all).                                                                                                                                                                              |
+| `--no-tools`               | Disable all built-in tools.                                                                                                                                                                                                          |
+| `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                                                      |
+| `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                                                        |
+| `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                                                     |
+| `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                                                        |
+| `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                                                         |
+| `--wait-async`             | Print mode: before exiting, wait for this run's background jobs and start another turn in the same session with each result (`async.printWake`). See [Headless / print mode](#headless--print-mode).                                 |
+| `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                                                      |
+| `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run. |
+| `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                   |
+| `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                          |
+| `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                                                         |
+| `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                                                        |
 
 #### Extensions, hooks, skills, and rules
 

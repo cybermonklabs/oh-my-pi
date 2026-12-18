@@ -65,6 +65,16 @@ import { cfgShellPath } from "../exec/settings";
 /** Settings layer that supplies an effective value; see {@link Settings.getProvenance}. */
 export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "global" | "default";
 
+/** How each {@link SettingProvenance} reads in messages. */
+export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
+	env: "environment variable",
+	runtime: "session override",
+	overlay: "--config overlay",
+	project: "project config",
+	global: "global config",
+	default: "default",
+};
+
 /** Raw settings object as stored in YAML */
 export interface RawSettings {
 	[key: string]: unknown;
@@ -821,7 +831,9 @@ export class Settings {
 	/**
 	 * Initialize the global singleton.
 	 * Call once at startup before accessing `settings`. Rejects (never throws) on an invalid
-	 * override or configuration.
+	 * override or configuration. A load that stopped being the global one while it ran (a test
+	 * reset, or a later global install) settles for its own callers only: it neither publishes
+	 * its instance nor clears the global state that replaced it.
 	 */
 	static init(options: SettingsOptions = {}): Promise<Settings> {
 		if (globalInstancePromise) return globalInstancePromise;
@@ -831,6 +843,7 @@ export class Settings {
 
 		return promise.then(
 			instance => {
+				if (globalInstancePromise !== promise) return instance;
 				globalInstance = instance;
 				clearBoundSettingsMethods();
 				globalInstancePromise = Promise.resolve(instance);
@@ -838,9 +851,11 @@ export class Settings {
 				return instance;
 			},
 			error => {
-				globalInstance = null;
-				globalInstancePromise = null;
-				clearBoundSettingsMethods();
+				if (globalInstancePromise === promise) {
+					globalInstance = null;
+					globalInstancePromise = null;
+					clearBoundSettingsMethods();
+				}
 				throw error;
 			},
 		);
@@ -1173,6 +1188,19 @@ export class Settings {
 		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
 		if (getByPath(this.#global, segments) !== undefined) return "global";
 		return this.#parent?.getProvenance(setting) ?? "default";
+	}
+
+	/**
+	 * Layer above the global config that holds `setting` (a value, or a `null` that unsets it), so a
+	 * global write does not take effect here; `undefined` when none does. Unlike {@link getProvenance},
+	 * a `null` names its layer instead of reading as the default.
+	 */
+	globalShadowedBy(setting: AnySetting): SettingProvenance | undefined {
+		const segments = setting.segments;
+		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
+		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
+		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
+		return undefined;
 	}
 
 	/**
@@ -4481,7 +4509,8 @@ export function findScopedSettings(cwd?: string, agentDir?: string): Settings | 
 }
 
 /**
- * Reset the global singleton for testing.
+ * Reset the global singleton for testing. A {@link Settings.init} load still running settles for its own
+ * callers only and never publishes over, or clears, a later global.
  * @internal
  */
 export function resetSettingsForTest(): void {

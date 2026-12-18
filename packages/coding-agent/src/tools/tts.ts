@@ -17,6 +17,7 @@ import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
 import { DEFAULT_TTS_VOICE, KOKORO_VOICES } from "../tts/models";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
+import { refusalFilteredCandidates } from "../session/refusal-scope";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 import { pauseHeldFetch } from "./pause-held-fetch";
@@ -214,7 +215,9 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		}
 
 		const failures: string[] = [];
-		for (const { model } of candidates) {
+		// The tool runs inside its turn's refusal scope: after OpenAI refuses the text with `cyber_policy`, the walk
+		// drops the remaining OpenAI and unknown-family speech models before trying them (`refusal-scope.ts`).
+		for (const { model } of refusalFilteredCandidates(candidates, candidate => candidate.model)) {
 			try {
 				if (model.api === "local-inference") {
 					return await synthesizeLocal(model, params, settingsInstance, cwd, outputPath, signal);

@@ -3966,6 +3966,8 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = args;
 					if (item.namespace) block.namespace = item.namespace;
 					clearStreamingPartialJson(block);
+					// An `incomplete` item is a call the output bound cut: its `.done` arguments did not finish it.
+					if (item.status === "incomplete") block[kStreamingArgumentsDone] = false;
 					contentIndex = contentIndexOf(block);
 				} else {
 					// `output_item.added` never arrived (lossy proxy) — synthesize the
@@ -4159,9 +4161,15 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// `output_item.done` is not positive completion proof: our Responses
 		// compatibility encoder force-closes still-open calls before forwarding an
 		// upstream `length` stop. Only an explicit arguments/input-done event sets
-		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON.
-		if (pending[kStreamingArgumentsDone]) continue;
+		// this marker, and a function call's `incomplete` output item clears it;
+		// an open ordinary call can instead prove completion with its retained
+		// strict-complete JSON.
+		if (pending[kStreamingArgumentsDone]) {
+			// The output bound can cut the `.done` payload too, so it must parse. JSON that is not
+			// an object (`null`, `5`) parses, carries no diagnostic, and stays runnable.
+			if (isRecord(pending.arguments) && "__parseError" in pending.arguments) return false;
+			continue;
+		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
 		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
 	}

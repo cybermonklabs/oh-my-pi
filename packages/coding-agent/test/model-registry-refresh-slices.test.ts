@@ -744,4 +744,52 @@ describe("ModelRegistry discovery slicing", () => {
 		// Far below one 20 s timer period, and far above what a loaded machine adds to a refresh.
 		expect(refreshMs).toBeLessThan(10_000);
 	}, 30_000);
+
+	test("an endpoint changed during a committed snapshot rebuild cannot restore the old roster", async () => {
+		const modelsPath = tempDir.join("models.json");
+		fs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: { anthropic: { baseUrl: "https://old-roster.example/v1", ["api" + "Key"]: "fake-key" } },
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsPath, {
+			cacheDbPath: tempDir.join("models.db"),
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host === "old-roster.example") return Response.json({ data: [{ id: "claude-old-roster-only" }] });
+				throw new Error(`Unexpected discovery URL: ${url}`);
+			},
+		});
+		registry.getAll();
+		let ticks = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => (ticks += 0.2));
+		let switched = false;
+		let visibleBeforeSwitch: unknown;
+		// Real event-loop turns are the boundary under test; fake timers cannot drive the sliced rebuild.
+		const watch = setInterval(() => {
+			const { snapshot, unsubscribe } = registry.subscribeMirror(() => undefined);
+			unsubscribe();
+			if (
+				!snapshot.discovery?.catalog?.models.some(
+					row => row.provider === "anthropic" && row.id === "claude-old-roster-only",
+				)
+			)
+				return;
+			clearInterval(watch);
+			// The discovery layer committed, but its sliced full snapshot has not.
+			visibleBeforeSwitch = registry.find("anthropic", "claude-old-roster-only");
+			switched = true;
+			registry.registerProvider("anthropic", { baseUrl: "https://new-roster.example/v1" });
+		}, 0);
+		try {
+			await registry.refreshProvider("anthropic", "online");
+			expect(visibleBeforeSwitch).toBeUndefined();
+			expect(switched).toBe(true);
+			expect(registry.find("anthropic", "claude-old-roster-only")).toBeUndefined();
+		} finally {
+			clearInterval(watch);
+		}
+	}, 30_000);
 });

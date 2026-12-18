@@ -178,11 +178,17 @@ export class ExtensionUiController {
 	 * and the link browser's copy while it is open. A plain terminal cannot repaint rows it already
 	 * moved into scrollback, so a reply with retired rows rebuilds the scrollback, as the
 	 * thinking-visibility toggle does (once the link browser closes, if it covers the screen); one
-	 * still in the live viewport (and any block in Tern's native view) just repaints.
+	 * still in the live viewport (and any block in Tern's native view) just repaints. A reply in the
+	 * stored history has no component (the replay released it once its rows were written): the
+	 * rebuild renders it from the session again.
 	 */
 	#rerenderAssistantMessage(timestamp: number): void {
 		if (!cfgExtensionAssistantTextRenderers.get(this.ctx.settings)) return;
 		this.ctx.rerenderInLinkBrowser(timestamp);
+		if (this.ctx.storedHistoryHoldsReply(timestamp)) {
+			this.ctx.rebuildTranscriptScrollback();
+			return;
+		}
 		this.ctx.redrawTranscriptBlocks(
 			this.ctx.chatContainer.children,
 			child => child instanceof AssistantMessageComponent && child.rerenderMessage(timestamp),

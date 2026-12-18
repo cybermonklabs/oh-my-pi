@@ -287,13 +287,18 @@ function raceAroundEndCheck(
 	const ran: string[] = [];
 	let yielded = 0;
 	let armed = false;
-	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 		(async function* () {
 			if (chunkPath !== file) {
-				yield* readChunks(chunkPath, fromByte);
+				yield* Reflect.apply(readChunks, reader, [chunkPath, ...rest]);
 				return;
 			}
-			for await (const chunk of readChunks(chunkPath, fromByte)) {
+			for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
+				// A stored read's start record holds no byte: the races count chunks of bytes.
+				if (!(chunk instanceof Uint8Array)) {
+					yield chunk;
+					continue;
+				}
 				const first = yielded === 0;
 				yielded += chunk.byteLength;
 				yield chunk;

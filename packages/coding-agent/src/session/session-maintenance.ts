@@ -34,6 +34,7 @@ import {
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
 	findTranscriptUsageAnchor,
+	getAnthropicCompactionPayload,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
 	NativeCompactionError,
@@ -81,6 +82,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { isReplyLeftOut, markReplyLeftOut, type ReplyLeftOutCarrier } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type DispatchRefusalRecord, recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -105,6 +107,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown, HandoffResult, SessionHandoffOptions } from "./agent-session-types";
 import { findCompactMode } from "./compact-modes";
+import { runInRefusalScope } from "./refusal-scope";
 import {
 	type CompactionMethod,
 	canUseRemoteCompaction,
@@ -134,9 +137,11 @@ import {
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
 	buildSessionContext,
+	compactionContextStart,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
+	modelContextReducer,
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
@@ -662,6 +667,8 @@ export interface SessionMaintenanceHost {
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
 	/** The prompt cache entry the next request would read (`AgentSession.getPromptCacheStatus`'s entry). */
 	observedPromptCacheEntry(): ObservedPromptCacheEntry | undefined;
+	/** Whether any model keeps an append-only prefix in the branch's current compaction epoch. */
+	retainsAppendOnlyPrefix(): boolean;
 	/** The anchor turn's answer in {@link getContextUsage}, also counted as `reader`'s request replays it. */
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
@@ -728,6 +735,51 @@ function archiveReader(model: Model): ArchiveReader {
  */
 function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 	return message.method === undefined || message.method === "snapcompact";
+}
+
+type AutoCompactionReason = "overflow" | "threshold" | "idle" | "incomplete";
+
+interface AutoCompactionOptions {
+	autoContinue?: boolean;
+	triggerContextTokens?: number;
+	/** Tokens from pending messages included in triggerContextTokens but absent from the prepared history. */
+	pendingContextTokens?: number;
+	/** Stored context before pending messages, measured before preparation rewrites its representation. */
+	preparedContextTokens?: number;
+	suppressContinuation?: boolean;
+	phase?: CodexCompactionContext["phase"];
+	terminalTextAnswer?: boolean;
+	/** Mid-turn: splice history then return; do not await UI/extension fan-out. */
+	detachPostCommit?: boolean;
+	/** Index to resume from after an earlier preferred method failed. */
+	methodIndex?: number;
+	/** A preceding shake already rewrote history before this fallback attempt. */
+	fallbackFromShake?: boolean;
+	/**
+	 * This call services an explicit model-requested rollover
+	 * (`new_context`): it bypasses the Auto-Compact toggle, and never
+	 * falls through to ordinary summary compaction when the experimental
+	 * capability is no longer present at dispatch time.
+	 */
+	explicitNewContextRequest?: boolean;
+	/**
+	 * Skip `snapcompact` regardless of model image support — a byte/payload-
+	 * limit 413 recovery must not retry with an even larger, media-heavy
+	 * request (#11482).
+	 */
+	excludeMediaMethods?: boolean;
+	/**
+	 * This call makes the context fit the route a run is about to serve on
+	 * ({@link SessionMaintenance.fitContextToRoute}). It bypasses the Auto-Compact toggle, as an explicit
+	 * `new_context` request does: with the toggle off the run would otherwise send a context
+	 * its route cannot take.
+	 */
+	routeFit?: boolean;
+	/**
+	 * Internal: the refusal-record slot every fallback frame shares. A primary refusal ends the pass:
+	 * no retry, no other candidate, no later method. A resolved primary retires an optional-only refusal.
+	 */
+	memoryRefusals?: CompactionRefusalSlot;
 }
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
@@ -910,7 +962,7 @@ export class SessionMaintenance {
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return;
 		if (thresholdTokens - contextTokens > resolveSpeculationLeadTokens(thresholdTokens)) return;
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchFromCut();
 		const boundaryId =
 			branch.findLast(entry => entry.type === "compaction" || entry.type === "reset_boundary")?.id ??
 			branch[0]?.id ??
@@ -1053,17 +1105,40 @@ export class SessionMaintenance {
 		return entry?.change === undefined ? entry : undefined;
 	}
 
+	/**
+	 * Raw entries the active model can replay, bounded by what this manager loaded. Do not pass an already-cut branch
+	 * through `historyAfterLatestReset`: its missing replay-through entry can make that helper skip a still-sent tail.
+	 */
+	#pruneHistory(model: Model | undefined): PassHistory<readonly SessionEntry[]> {
+		const manager = this.#host.sessionManager;
+		if (!manager.isHistoryLoaded()) manager.readReducer(modelContextReducer, { model });
+		const branch = manager.getLoadedBranch();
+		const compaction = getReadableCompactionEntry(branch, model);
+		const compactionIndex = compaction ? branch.indexOf(compaction) : -1;
+		const resetIndex = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		let start = 0;
+		if (resetIndex > compactionIndex) {
+			start = resetIndex + 1;
+		} else if (compaction) {
+			const payload =
+				getOpenAiRemoteCompactionPayload(compaction) ?? getAnthropicCompactionPayload(compaction.preserveData);
+			start = compactionContextStart(branch, compaction, compactionIndex, payload);
+		}
+		const entries = start === 0 ? branch : branch.slice(start);
+		// The replay range is already sliced, so no additional boundary is needed. Resolving the compaction again
+		// could skip replayed entries when its snapshot lies outside this range.
+		return { entries, keepBoundaryId: undefined };
+	}
+
 	#pruneToolOutputs(): { prunedCount: number; tokensSaved: number } | undefined {
-		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
-			this.#host.sessionManager.getBranchView(),
-		);
 		const model = this.#host.model();
+		const { entries: branchEntries, keepBoundaryId } = this.#pruneHistory(model);
 		const result = pruneToolOutputs(
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
 				...DEFAULT_PRUNE_CONFIG,
-				model,
+				retainsPrefix: this.#host.retainsAppendOnlyPrefix(),
 				pruneUseless: this.#compactionSettings.dropUseless,
 				// Cache-stable boundary: never re-write the warm, already-sent prefix
 				// (deep stale/age victims) or summarized-away entries every turn.
@@ -1098,15 +1173,13 @@ export class SessionMaintenance {
 	#pruneStaleToolResults(): { prunedCount: number; tokensSaved: number } | undefined {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
-			this.#host.sessionManager.getBranchView(),
-		);
 		const model = this.#host.model();
+		const { entries: branchEntries, keepBoundaryId } = this.#pruneHistory(model);
 		const result = pruneSupersededToolResults(
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
-				model,
+				retainsPrefix: this.#host.retainsAppendOnlyPrefix(),
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
@@ -1149,6 +1222,7 @@ export class SessionMaintenance {
 	 * and skips the disk rewrite.
 	 */
 	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const countOptions = { excludeEncryptedReasoning: true } as const;
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
@@ -1265,6 +1339,7 @@ export class SessionMaintenance {
 			toolResultsOnly?: boolean;
 		} = {},
 	): Promise<ShakeResult> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		if (mode === "images") {
 			const { removed, tokensFreed } = await this.#host.dropImages();
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
@@ -1520,6 +1595,24 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Manually compact the session context. The whole command (each method it falls back to, their summary
+	 * candidate walks and the handoff side request) is one refusal operation (`refusal-scope.ts`): after OpenAI
+	 * refuses the context with `cyber_policy`, no later method sends it to an OpenAI or unknown-family route.
+	 * A nested fallback frame (`methodOffset` > 0) joins its command's operation.
+	 */
+	compact(
+		customInstructions?: string,
+		options?: CompactOptions,
+		methodOffset = 0,
+		retryController?: AbortController,
+		onCommitted?: () => void,
+	): Promise<CompactionResult> {
+		const run = () => this.#compactFrom(customInstructions, options, methodOffset, retryController, onCommitted);
+		// The command's entry opens its scope; a method fallback frame (`methodOffset` > 0) runs inside it.
+		return methodOffset === 0 ? runInRefusalScope(run) : run();
+	}
+
+	/**
 	 * Manually compact the session context.
 	 * Aborts current agent operation first.
 	 * @param customInstructions Optional instructions for the compaction summary
@@ -1531,7 +1624,7 @@ export class SessionMaintenance {
 	 * @param memoryRefusals Internal: the owning frame's refusal-record slot, which nested fallback frames share:
 	 * a primary refusal ends the compaction, while a resolved primary retires an optional-only refusal for every frame.
 	 */
-	async compact(
+	async #compactFrom(
 		customInstructions?: string,
 		options?: CompactOptions,
 		methodOffset = 0,
@@ -1724,6 +1817,9 @@ export class SessionMaintenance {
 						memoryRefusals,
 					),
 				);
+			}
+			if (!this.#host.sessionManager.isHistoryLoaded()) {
+				await this.#host.sessionManager.loadHistory();
 			}
 			const pathEntries = this.#host.sessionManager.getBranch();
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
@@ -2116,6 +2212,7 @@ export class SessionMaintenance {
 		signalController: AbortController,
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		const entries = this.#host.sessionManager.getBranch();
 		const settings = this.#compactionSettings;
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
@@ -2581,6 +2678,12 @@ export class SessionMaintenance {
 		this.cancelSpeculation();
 		const model = this.#model;
 		if (!model) throw new Error("No model selected for handoff");
+		// The handoff reads the whole branch: a session read from its newest compaction on reads the entries before
+		// the cut first, or the read meets its fence.
+		if (!this.#host.sessionManager.isHistoryLoaded()) {
+			await this.#host.sessionManager.loadHistory();
+			if (this.isCompacting) throw new Error("Compaction already in progress");
+		}
 		const entries = this.#host.sessionManager.getBranch();
 		const messageCount = entries.filter(e => e.type === "message").length;
 		if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
@@ -2685,7 +2788,8 @@ export class SessionMaintenance {
 		// Keyed now: the session can switch before the run settles.
 		const nativeKey = model && this.#nativeSpeculationKey(model);
 		this.#speculation = run;
-		run.promise = this.#runSpeculation(run, contextTokens).catch(error => {
+		// A speculative pre-compaction is an operation of its own (`refusal-scope.ts`).
+		run.promise = runInRefusalScope(() => this.#runSpeculation(run, contextTokens)).catch(error => {
 			logger.debug("Speculative compaction failed", {
 				method,
 				error:
@@ -2708,6 +2812,8 @@ export class SessionMaintenance {
 				!controller.signal.aborted &&
 				error instanceof NativeCompactionError &&
 				run.memoryRefusals.refusal === undefined &&
+				// A cyber_policy refusal belongs to its operation: a later command tries its remote method again.
+				!AIError.isCyberPolicyRefusal(error) &&
 				!AIError.retriable(AIError.classify(error.cause, model.api))
 			) {
 				this.#failedNativeSpeculation = nativeKey;
@@ -2779,6 +2885,7 @@ export class SessionMaintenance {
 
 	/** Produce and arm one speculative compaction result off a branch snapshot. */
 	async #runSpeculation(run: SpeculationRun, contextTokens: number): Promise<void> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		const { method } = run;
 		const clear = () => {
 			if (this.#speculation === run) this.#speculation = undefined;
@@ -2898,7 +3005,7 @@ export class SessionMaintenance {
 		) {
 			return false;
 		}
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchFromCut();
 		const leafIdx = branch.findIndex(entry => entry.id === armed.snapshotLeafId);
 		if (leafIdx < 0) return false;
 		for (let i = leafIdx + 1; i < branch.length; i++) {
@@ -3439,7 +3546,7 @@ export class SessionMaintenance {
 		// The error shouldn't trigger another compaction since we already compacted.
 		// Example: opus fails -> switch to codex -> compact -> switch back to opus -> opus error
 		// is still in context but shouldn't trigger compaction again.
-		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranchFromCut());
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
 		const payloadRejection =
@@ -4156,97 +4263,101 @@ export class SessionMaintenance {
 
 		const triedRoutes = new Set<string>();
 		let cooling: unknown;
-		for (;;) {
-			// One choice over every candidate and its chain, before the request is built: a candidate that cools while
-			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
-			let candidate: Model | undefined;
-			try {
-				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes);
-				throwIfRefused(memoryRefusals);
-			} catch (error) {
-				throwIfRefused(memoryRefusals);
-				if (signal.aborted) throw error;
-				cooling = error;
-				break;
-			}
-			if (!candidate) break;
-			triedRoutes.add(formatModelStringWithRouting(candidate));
-			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-			throwIfRefused(memoryRefusals);
-			if (!apiKey) continue;
-			if (
-				nativeCompactionFailure &&
-				(candidate.provider !== nativeCompactionFailure.provider ||
-					!shouldUseProviderNativeCompaction(candidate, preparation.settings))
-			) {
-				throw nativeCompactionFailure.error;
-			}
-
-			try {
-				return await compact(
-					this.#host.obfuscatePreparationForProvider(preparation),
-					candidate,
-					this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-					this.#host.obfuscateTextForProvider(customInstructions),
-					signal,
-					{
-						...options,
-						// The prompt the live turn actually sent — a per-turn
-						// `before_agent_start` override included — so a provider-native
-						// compaction shares the live request's cached prefix. Read after
-						// memory admission, which may have republished it.
-						remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-						metadata: this.#host.agent.metadataForProvider(candidate.provider),
-						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
-						buildProviderContext: (summarized, retained, signal, model) =>
-							this.#host.buildLiveProviderContext(summarized, retained, signal, model),
-						isUserAuthored: isUserAuthoredMessage,
-						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
-							? (payload, model, signal) =>
-									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
-							: undefined,
-						telemetry,
-						// Honor the user's /model thinking selection (incl. `off`) on
-						// the manual `/compact` path. Clamped per-model inside compact()
-						// via resolveCompactionEffort so unsupported-effort models
-						// (xai-oauth/grok-build) don't trip requireSupportedEffort.
-						thinkingLevel: this.#host.thinkingLevel(),
-						tools: this.#host.agent.state.tools,
-						sessionId: this.#host.sessionId(),
-						// Explicit cache keys only (never a sessionId fallback): V2
-						// treats any truthy key as provenance for x-opencode-session.
-						// Conventional summaries run on `candidate`; remote compaction
-						// may send a different api/model, so it is gated separately.
-						promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
-						remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
-						providerSessionState: this.#host.providerSessionState,
-						preferWebsockets: this.#host.preferWebsockets(candidate),
-						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
-						// The remote and provider-native requests fetch on their own
-						// and never reach `completeImpl`, so `/pause` holds every
-						// request this compaction sends here.
-						beforeDispatch: agentPauseGate.dispatchHold(signal, memoryReady),
-						completeImpl: this.#completeOnSideStream,
-					},
-				);
-			} catch (error) {
-				// A memory refusal this compaction recorded is final: no other candidate sends the refused compaction. The
-				// recorded value is what it ends with, whatever a lower layer or a later cancellation made of it.
-				if (memoryRefusals.refusal) throw memoryRefusals.outcome(error);
-				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
-				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
-				if (error instanceof NativeCompactionError) {
-					nativeCompactionFailure ??= { error, provider: candidate.provider };
-					continue;
+		// The summary walk reads its command's refusal scope (`refusal-scope.ts`): its route choice drops the OpenAI and
+		// unknown-family routes once the command meets OpenAI's `cyber_policy` refusal.
+		return (async () => {
+			for (;;) {
+				// One choice over every candidate and its chain, before the request is built: a candidate that cools while
+				// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
+				let candidate: Model | undefined;
+				try {
+					candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes);
+					throwIfRefused(memoryRefusals);
+				} catch (error) {
+					throwIfRefused(memoryRefusals);
+					if (signal.aborted) throw error;
+					cooling = error;
+					break;
 				}
-				throw error;
-			}
-		}
+				if (!candidate) break;
+				triedRoutes.add(formatModelStringWithRouting(candidate));
+				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+				throwIfRefused(memoryRefusals);
+				if (!apiKey) continue;
+				if (
+					nativeCompactionFailure &&
+					(candidate.provider !== nativeCompactionFailure.provider ||
+						!shouldUseProviderNativeCompaction(candidate, preparation.settings))
+				) {
+					throw nativeCompactionFailure.error;
+				}
 
-		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
-		// Every route not yet tried cools past the wait bound: the stop that names the soonest and its deadline.
-		if (cooling) throw cooling;
-		throw this.#buildCompactionAuthError();
+				try {
+					return await compact(
+						this.#host.obfuscatePreparationForProvider(preparation),
+						candidate,
+						this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+						this.#host.obfuscateTextForProvider(customInstructions),
+						signal,
+						{
+							...options,
+							// The prompt the live turn actually sent — a per-turn
+							// `before_agent_start` override included — so a provider-native
+							// compaction shares the live request's cached prefix. Read after
+							// memory admission, which may have republished it.
+							remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+							metadata: this.#host.agent.metadataForProvider(candidate.provider),
+							convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
+							buildProviderContext: (summarized, retained, signal, model) =>
+								this.#host.buildLiveProviderContext(summarized, retained, signal, model),
+							isUserAuthored: isUserAuthoredMessage,
+							onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
+								? (payload, model, signal) =>
+										this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
+								: undefined,
+							telemetry,
+							// Honor the user's /model thinking selection (incl. `off`) on
+							// the manual `/compact` path. Clamped per-model inside compact()
+							// via resolveCompactionEffort so unsupported-effort models
+							// (xai-oauth/grok-build) don't trip requireSupportedEffort.
+							thinkingLevel: this.#host.thinkingLevel(),
+							tools: this.#host.agent.state.tools,
+							sessionId: this.#host.sessionId(),
+							// Explicit cache keys only (never a sessionId fallback): V2
+							// treats any truthy key as provenance for x-opencode-session.
+							// Conventional summaries run on `candidate`; remote compaction
+							// may send a different api/model, so it is gated separately.
+							promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
+							remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
+							providerSessionState: this.#host.providerSessionState,
+							preferWebsockets: this.#host.preferWebsockets(candidate),
+							codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
+							// The remote and provider-native requests fetch on their own
+							// and never reach `completeImpl`, so `/pause` holds every
+							// request this compaction sends here.
+							beforeDispatch: agentPauseGate.dispatchHold(signal, memoryReady),
+							completeImpl: this.#completeOnSideStream,
+						},
+					);
+				} catch (error) {
+					// A memory refusal this compaction recorded is final: no other candidate sends the refused compaction. The
+					// recorded value is what it ends with, whatever a lower layer or a later cancellation made of it.
+					if (memoryRefusals.refusal) throw memoryRefusals.outcome(error);
+					const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
+					if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+					if (error instanceof NativeCompactionError) {
+						nativeCompactionFailure ??= { error, provider: candidate.provider };
+						continue;
+					}
+					throw error;
+				}
+			}
+
+			if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+			// Every route not yet tried cools past the wait bound: the stop that names the soonest and its deadline.
+			if (cooling) throw cooling;
+			throw this.#buildCompactionAuthError();
+		})();
 	}
 
 	async #prepareCompactionFromHooks(
@@ -4649,7 +4760,7 @@ export class SessionMaintenance {
 	 */
 	#countProjectedMessages(
 		rebuilt: AgentMessage[],
-		entries: readonly SessionEntry[] = this.#host.sessionManager.getBranchView(),
+		entries: readonly SessionEntry[] = this.#host.sessionManager.getBranchFromCut(),
 	): number {
 		const messages = this.#messagesAsRead(rebuilt, entries);
 		const options = { excludeEncryptedReasoning: true } as const;
@@ -4676,7 +4787,7 @@ export class SessionMaintenance {
 	 * Current branch context tokens in the same `buildSessionContext` +
 	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
 	 */
-	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranch()): number {
+	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranchFromCut()): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -4869,7 +4980,10 @@ export class SessionMaintenance {
 		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
 			? this.#tokenizer
 			: new Tokenizer(model, tokenizerOptions);
-		const branch = this.#host.sessionManager.getBranch();
+		if (!this.#host.sessionManager.isHistoryLoaded()) {
+			this.#host.sessionManager.readReducer(modelContextReducer, { model });
+		}
+		const branch = this.#host.sessionManager.getBranchFromCut();
 		if (
 			this.#model &&
 			getReadableCompactionEntry(branch, model) !== getReadableCompactionEntry(branch, this.#model)
@@ -4910,7 +5024,7 @@ export class SessionMaintenance {
 			this.#model?.api === model.api &&
 			modelsAreEqual(this.#model, model) &&
 			(!anchor || isSameModelTurn(anchor.message, model));
-		const readerMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
+		const readerMessages = this.#messagesAsRead(messages, branch, model);
 		if (!usageDescribesModel) {
 			// No usage describes the request, so count all of it. The local floor leaves to usage the
 			// native content a turn replays (signed or redacted reasoning, Anthropic server-tool blocks),
@@ -4956,34 +5070,36 @@ export class SessionMaintenance {
 	 * changed: for example a Claude route after OpenAI's remote compaction, which Claude cannot read, so
 	 * its context is the history behind that compaction. `model` is the active model already, so each
 	 * method and summary model is chosen for the model that reads the result, and the history behind
-	 * an unreadable compaction is what gets compacted; the cyber_policy hold holds every call the
-	 * compaction makes to an OpenAI route. The configured methods run in their order, with Auto-Compact
+	 * an unreadable compaction is what gets compacted. The configured methods run in their order, with Auto-Compact
 	 * off too, each handing on to the next when its result still does not fit. True when the context
 	 * fits `model`.
 	 */
 	async fitContextToRoute(model: Model): Promise<boolean> {
-		if (this.contextFitsModel(model)) return true;
-		const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
-		let methodIndex = 0;
-		while (methodIndex < methods.length) {
-			const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-			// The run goes on by itself: no continuation of the compaction's own.
-			const result = await this.runAutoCompaction("overflow", false, {
-				suppressContinuation: true,
-				phase: "mid_turn",
-				detachPostCommit: true,
-				methodIndex,
-				routeFit: true,
-			});
+		// One compaction command: every method it tries shares one refusal operation (`refusal-scope.ts`).
+		return runInRefusalScope(async () => {
 			if (this.contextFitsModel(model)) return true;
-			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-			const committed = compaction !== compactionBefore;
-			// Nothing from `methodIndex` on changed the history, so a later call finds the same.
-			if (!committed && result.historyRewritten !== true) return false;
-			const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
-			methodIndex = Math.max(methodIndex, used) + 1;
-		}
-		return false;
+			const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
+			let methodIndex = 0;
+			while (methodIndex < methods.length) {
+				const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+				// The run goes on by itself: no continuation of the compaction's own.
+				const result = await this.runAutoCompaction("overflow", false, {
+					suppressContinuation: true,
+					phase: "mid_turn",
+					detachPostCommit: true,
+					methodIndex,
+					routeFit: true,
+				});
+				if (this.contextFitsModel(model)) return true;
+				const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+				const committed = compaction !== compactionBefore;
+				// Nothing from `methodIndex` on changed the history, so a later call finds the same.
+				if (!committed && result.historyRewritten !== true) return false;
+				const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
+				methodIndex = Math.max(methodIndex, used) + 1;
+			}
+			return false;
+		});
 	}
 
 	/**
@@ -5411,7 +5527,7 @@ export class SessionMaintenance {
 		if (!mayHoldArchive(message)) return false;
 		const known = this.#replaysThinking.get(message);
 		if (typeof known === "boolean") return known;
-		const branch = this.#host.sessionManager.getBranchView();
+		const branch = this.#host.sessionManager.getBranchFromCut();
 		if (known === branch) return false;
 		const entry = this.#archiveEntry(message, branch);
 		const archive = entry && snapcompact.getPreservedArchive(entry.preserveData);
@@ -5479,7 +5595,7 @@ export class SessionMaintenance {
 		model: Model,
 		reader: ArchiveReader,
 	): Promise<CompactionSummaryMessage> {
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchFromCut());
 		let view: snapcompact.ArchiveView | undefined;
 		if (entry) {
 			view = reader.withoutFrames
@@ -5659,51 +5775,25 @@ export class SessionMaintenance {
 	 *
 	 * @returns whether auto-compaction scheduled a follow-up turn.
 	 */
-	async runAutoCompaction(
-		reason: "overflow" | "threshold" | "idle" | "incomplete",
+	runAutoCompaction(
+		reason: AutoCompactionReason,
 		willRetry: boolean,
-		options: {
-			autoContinue?: boolean;
-			triggerContextTokens?: number;
-			/** Tokens from pending messages included in triggerContextTokens but absent from the prepared history. */
-			pendingContextTokens?: number;
-			/** Stored context before pending messages, measured before preparation rewrites its representation. */
-			preparedContextTokens?: number;
-			suppressContinuation?: boolean;
-			phase?: CodexCompactionContext["phase"];
-			terminalTextAnswer?: boolean;
-			/** Mid-turn: splice history then return; do not await UI/extension fan-out. */
-			detachPostCommit?: boolean;
-			/** Index to resume from after an earlier preferred method failed. */
-			methodIndex?: number;
-			/** A preceding shake already rewrote history before this fallback attempt. */
-			fallbackFromShake?: boolean;
-			/**
-			 * This call services an explicit model-requested rollover
-			 * (`new_context`): it bypasses the Auto-Compact toggle, and never
-			 * falls through to ordinary summary compaction when the experimental
-			 * capability is no longer present at dispatch time.
-			 */
-			explicitNewContextRequest?: boolean;
-			/**
-			 * Skip `snapcompact` regardless of model image support — a byte/payload-
-			 * limit 413 recovery must not retry with an even larger, media-heavy
-			 * request (#11482).
-			 */
-			excludeMediaMethods?: boolean;
-			/**
-			 * This call makes the context fit the route a run is about to serve on
-			 * ({@link fitContextToRoute}). It bypasses the Auto-Compact toggle, as an explicit
-			 * `new_context` request does: with the toggle off the run would otherwise send a context
-			 * its route cannot take.
-			 */
-			routeFit?: boolean;
-			/**
-			 * Internal: the refusal-record slot every fallback frame shares. A primary refusal ends the pass:
-			 * no retry, no other candidate, no later method. A resolved primary retires an optional-only refusal.
-			 */
-			memoryRefusals?: CompactionRefusalSlot;
-		} = {},
+		options: AutoCompactionOptions = {},
+	): Promise<CompactionCheckResult> {
+		// One compaction command is one refusal operation (`refusal-scope.ts`): the methods it falls back to (a
+		// nested `runAutoCompaction` with a later `methodIndex`), their summary walks and the handoff side request
+		// join it, so after OpenAI refuses the context no later method sends it to an OpenAI or unknown-family route.
+		const run = () => this.#runAutoCompactionFrom(reason, willRetry, options);
+		// A method fallback (a later `methodIndex`, a fallback after a shake) and a route fit's methods run inside the
+		// command's scope; only the command's entry opens one.
+		const nested = (options.methodIndex ?? 0) > 0 || options.fallbackFromShake === true || options.routeFit === true;
+		return nested ? run() : runInRefusalScope(run);
+	}
+
+	async #runAutoCompactionFrom(
+		reason: AutoCompactionReason,
+		willRetry: boolean,
+		options: AutoCompactionOptions,
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
@@ -5712,6 +5802,7 @@ export class SessionMaintenance {
 		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest && options.routeFit !== true) {
 			return COMPACTION_CHECK_NONE;
 		}
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
 		if (reason === "threshold" && !explicitNewContextRequest) {
 			const deadEnd = this.#thresholdFixedContextDeadEnd();
@@ -6407,219 +6498,259 @@ export class SessionMaintenance {
 				});
 
 				const triedRoutes = new Set<string>();
-				for (;;) {
-					// One choice over every candidate and its chain, as on the manual path (#compactWithFallbackModel):
-					// a candidate that cools while another can serve is passed over at once, and a wait or a stop is for
-					// the soonest cooldown of them all.
-					let candidate: Model | undefined;
-					try {
-						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes);
-						throwIfRefused(memoryRefusals.current);
-					} catch (error) {
-						throwIfRefused(memoryRefusals.current);
-						if (autoCompactionSignal.aborted) throw error;
-						lastError ??= error;
-						break;
-					}
-					if (!candidate) break;
-					triedRoutes.add(formatModelStringWithRouting(candidate));
-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-					throwIfRefused(memoryRefusals.current);
-					if (!apiKey) continue;
-					if (
-						nativeCompactionFailure &&
-						(candidate.provider !== nativeCompactionFailure.provider ||
-							!shouldUseProviderNativeCompaction(candidate, preparation.settings))
-					) {
-						throw nativeCompactionFailure.error;
-					}
-
-					let attempt = 0;
-					while (true) {
+				// The summary walk reads its command's refusal scope (`refusal-scope.ts`): its route choice drops the
+				// OpenAI and unknown-family routes once the command meets OpenAI's `cyber_policy` refusal.
+				// `summaryPreparation` keeps `preparation`'s narrowing inside the closure.
+				const summaryPreparation = preparation;
+				await (async () => {
+					for (;;) {
+						// One choice over every candidate and its chain, as on the manual path (#compactWithFallbackModel):
+						// a candidate that cools while another can serve is passed over at once, and a wait or a stop is for
+						// the soonest cooldown of them all.
+						let candidate: Model | undefined;
 						try {
+							candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes);
 							throwIfRefused(memoryRefusals.current);
-							const memoryReady = await this.#host.prepareMemoryRequest(
-								autoCompactionSignal,
-								memoryRefusals.current.refuse,
-							);
-							throwIfRefused(memoryRefusals.current);
-							compactResult = await compact(
-								this.#host.obfuscatePreparationForProvider(preparation),
-								candidate,
-								this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-								undefined,
-								autoCompactionSignal,
-								{
-									promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-									extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
-									loadExtraContext: compactionPrep.loadMemoryContext,
-									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-									metadata: this.#host.agent.metadataForProvider(candidate.provider),
-									initiatorOverride: "agent",
-									convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
-									buildProviderContext: (summarized, retained, signal, model) =>
-										this.#host.buildLiveProviderContext(summarized, retained, signal, model),
-									isUserAuthored: isUserAuthoredMessage,
-									telemetry,
-									// Honor the user's /model thinking selection on the
-									// auto-compaction path — the most-fired compaction
-									// site. Clamped per-model inside compact() via
-									// resolveCompactionEffort.
-									thinkingLevel: this.#host.thinkingLevel(),
-									tools: this.#host.agent.state.tools,
-									sessionId: this.#host.sessionId(),
-									// Same key split as the manual callsite in
-									// #compactWithFallbackModel.
-									promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
-									remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(
-										remoteCompactionPolicyModel(candidate),
-									),
-									providerSessionState: this.#host.providerSessionState,
-									preferWebsockets: this.#host.preferWebsockets(candidate),
-									codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
-									codexCompaction,
-									// See the manual callsite: every request this pass sends,
-									// remote and provider-native included, waits out `/pause`.
-									beforeDispatch: agentPauseGate.dispatchHold(autoCompactionSignal, memoryReady),
-									// This loop already retries the whole compaction attempt on
-									// transient errors, so the summarization oneshots must not
-									// retry too — the budgets would multiply and each outer
-									// wait would stack on top of an inner backoff.
-									oneshotRetry: false,
-									// Same side-stream transport as #compactWithFallbackModel: routes the summary
-									// request through the session's cooldown check, pause gate and concurrency cap.
-									completeImpl: this.#completeOnSideStream,
-								},
-							);
-							// A resolved primary has no outstanding writer: only its optional display
-							// summary can have refused. Later methods and commit observers own new work.
-							if (memoryRefusals.current.refusal) memoryRefusals.current = recordDispatchRefusal(undefined);
-							break;
 						} catch (error) {
-							// A memory refusal this pass recorded is final: no retry and no other candidate sends the
-							// refused compaction. It is read first: a cancellation after it does not replace its value.
-							if (memoryRefusals.current.refusal) throw memoryRefusals.current.outcome(error);
-							if (autoCompactionSignal.aborted) {
-								throw error;
-							}
+							throwIfRefused(memoryRefusals.current);
+							if (autoCompactionSignal.aborted) throw error;
+							lastError ??= error;
+							break;
+						}
+						if (!candidate) break;
+						triedRoutes.add(formatModelStringWithRouting(candidate));
+						const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+						throwIfRefused(memoryRefusals.current);
+						if (!apiKey) continue;
+						if (
+							nativeCompactionFailure &&
+							(candidate.provider !== nativeCompactionFailure.provider ||
+								!shouldUseProviderNativeCompaction(candidate, summaryPreparation.settings))
+						) {
+							throw nativeCompactionFailure.error;
+						}
+						// A later candidate that can serve makes a provider resend of a rate
+						// limit on a plain summarization request pure latency: fast-fail and
+						// move on. The last usable candidate keeps its retries. Usability is
+						// the router's own key-resolving look-ahead (`sideRouteServes`), not
+						// `hasConfiguredAuth`, which cannot tell a failing key command from a
+						// working one. A provider-native request (a remote endpoint, or live
+						// provider-native compaction) is left out: it keeps its provider
+						// retries, because its walk can only continue on a same-provider
+						// native route, which this chain-expanded look-ahead does not model —
+						// fast-failing it would strand compaction on a non-native next route.
+						const nextCandidateUsable =
+							supportsRateLimitRetryControl(candidate) &&
+							!(method === "remote" && !!effectiveSettings.remoteEndpoint) &&
+							!shouldUseProviderNativeCompaction(candidate, summaryPreparation.settings) &&
+							(await this.#host.sideRouteServes(candidates, autoCompactionSignal, triedRoutes));
 
-							const message = error instanceof Error ? error.message : String(error);
-							const id = AIError.classify(
-								error instanceof NativeCompactionError ? error.cause : error,
-								candidate.api,
-							);
-							if (AIError.is(id, AIError.Flag.AuthFailed)) {
-								if (!nativeCompactionFailure) lastError = this.#buildCompactionAuthError();
-								break;
-							}
-							if (AIError.is(id, AIError.Flag.Timeout)) {
-								const nativeFailure = error instanceof NativeCompactionError;
-								logger.warn(
-									nativeFailure
-										? "Provider-native auto-compaction timed out, preserving native failure"
-										: "Auto-compaction summarization timed out, not retrying the same model",
+						let attempt = 0;
+						while (true) {
+							try {
+								throwIfRefused(memoryRefusals.current);
+								const memoryReady = await this.#host.prepareMemoryRequest(
+									autoCompactionSignal,
+									memoryRefusals.current.refuse,
+								);
+								throwIfRefused(memoryRefusals.current);
+								compactResult = await compact(
+									this.#host.obfuscatePreparationForProvider(summaryPreparation),
+									candidate,
+									this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+									undefined,
+									autoCompactionSignal,
 									{
-										error: message,
-										model: `${candidate.provider}/${candidate.id}`,
+										promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
+										extraContext: this.#compactionExtraContext(
+											compactionPrep.hookContext,
+											summaryPreparation,
+										),
+										loadExtraContext: compactionPrep.loadMemoryContext,
+										remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+										metadata: this.#host.agent.metadataForProvider(candidate.provider),
+										initiatorOverride: "agent",
+										convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
+										buildProviderContext: (summarized, retained, signal, model) =>
+											this.#host.buildLiveProviderContext(summarized, retained, signal, model),
+										isUserAuthored: isUserAuthoredMessage,
+										telemetry,
+										// Honor the user's /model thinking selection on the
+										// auto-compaction path — the most-fired compaction
+										// site. Clamped per-model inside compact() via
+										// resolveCompactionEffort.
+										thinkingLevel: this.#host.thinkingLevel(),
+										tools: this.#host.agent.state.tools,
+										sessionId: this.#host.sessionId(),
+										// Same key split as the manual callsite in
+										// #compactWithFallbackModel.
+										promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
+										remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(
+											remoteCompactionPolicyModel(candidate),
+										),
+										providerSessionState: this.#host.providerSessionState,
+										preferWebsockets: this.#host.preferWebsockets(candidate),
+										codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
+										codexCompaction,
+										// See the manual callsite: every request this pass sends,
+										// remote and provider-native included, waits out `/pause`.
+										beforeDispatch: agentPauseGate.dispatchHold(autoCompactionSignal, memoryReady),
+										// This loop already retries the whole compaction attempt on
+										// transient errors, so the summarization oneshots must not
+										// retry too — the budgets would multiply and each outer
+										// wait would stack on top of an inner backoff.
+										oneshotRetry: false,
+										retryRateLimits: nextCandidateUsable ? false : undefined,
+										// Same side-stream transport as #compactWithFallbackModel: routes the summary
+										// request through the session's cooldown check, pause gate and concurrency cap.
+										completeImpl: this.#completeOnSideStream,
 									},
 								);
-								if (nativeFailure) {
-									nativeCompactionFailure ??= { error, provider: candidate.provider };
-									lastError = nativeCompactionFailure.error;
-								} else {
-									lastError = error;
-								}
+								// A resolved primary has no outstanding writer: only its optional display
+								// summary can have refused. Later methods and commit observers own new work.
+								if (memoryRefusals.current.refusal) memoryRefusals.current = recordDispatchRefusal(undefined);
 								break;
-							}
-
-							const retryAfterMs = this.#host.parseRetryAfterMsFromError(
-								message,
-								getRetryAfterMsFromHeaders(getHeadersFromError(error)),
-							);
-							// An input the summarizer cannot fit is deterministic: the same
-							// prompt fails identically every attempt, so the retry budget is
-							// pure latency and the next candidate (a larger window) is the
-							// only move that can succeed. Overflow therefore vetoes the
-							// transient/usage-limit arms, which a provider blob can trip on
-							// coincidence alone.
-							const shouldRetry =
-								retrySettings.enabled &&
-								attempt < retrySettings.maxRetries &&
-								!AIError.is(id, AIError.Flag.ContextOverflow) &&
-								(retryAfterMs !== undefined ||
-									AIError.is(id, AIError.Flag.Transient) ||
-									AIError.is(id, AIError.Flag.UsageLimit));
-							if (!shouldRetry) {
-								if (error instanceof NativeCompactionError) {
-									nativeCompactionFailure ??= { error, provider: candidate.provider };
-									lastError = nativeCompactionFailure.error;
-								} else {
-									lastError = error;
+							} catch (error) {
+								// A memory refusal this pass recorded is final: no retry and no other candidate sends the
+								// refused compaction. It is read first: a cancellation after it does not replace its value.
+								if (memoryRefusals.current.refusal) throw memoryRefusals.current.outcome(error);
+								if (autoCompactionSignal.aborted) {
+									throw error;
 								}
-								break;
-							}
 
-							const baseDelayMs = retrySettings.baseDelayMs * 2 ** attempt;
-							const delayMs = retryAfterMs !== undefined ? Math.max(baseDelayMs, retryAfterMs) : baseDelayMs;
-
-							// With another route that can take the request now (not cooling, admitted,
-							// keyed: a candidate that cools or has no key is no alternative), a long
-							// wait is not worth it. The last such route waits within the user's
-							// provider-wait cap (`retry.maxDelayMs`, 0 = uncapped); past it, the outer
-							// method cascade can still recover or report the failure (#15311).
-							// `retry.waitForUsageReset` opts into sleeping through a provider-
-							// stated usage-limit reset, as turn recovery does: only on the last
-							// route, only with the provider's own retry hint, and never
-							// longer than that hint.
-							const anotherRouteServes = await this.#host.sideRouteServes(
-								candidates,
-								autoCompactionSignal,
-								triedRoutes,
-							);
-							const waitForUsageReset =
-								!anotherRouteServes &&
-								retrySettings.waitForUsageReset === true &&
-								AIError.is(id, AIError.Flag.UsageLimit) &&
-								retryAfterMs !== undefined &&
-								delayMs <= retryAfterMs;
-							const maxAcceptableDelayMs = anotherRouteServes
-								? 30_000
-								: retrySettings.maxDelayMs > 0 && !waitForUsageReset
-									? retrySettings.maxDelayMs
-									: Number.POSITIVE_INFINITY;
-							if (delayMs > maxAcceptableDelayMs) {
-								if (error instanceof NativeCompactionError) {
-									nativeCompactionFailure ??= { error, provider: candidate.provider };
-									lastError = nativeCompactionFailure.error;
+								const message = error instanceof Error ? error.message : String(error);
+								const id = AIError.classify(
+									error instanceof NativeCompactionError ? error.cause : error,
+									candidate.api,
+								);
+								if (AIError.is(id, AIError.Flag.AuthFailed)) {
+									if (!nativeCompactionFailure) lastError = this.#buildCompactionAuthError();
 									break;
 								}
-								logger.warn("Auto-compaction retry delay too long, advancing fallback", {
+								if (AIError.is(id, AIError.Flag.Timeout)) {
+									const nativeFailure = error instanceof NativeCompactionError;
+									logger.warn(
+										nativeFailure
+											? "Provider-native auto-compaction timed out, preserving native failure"
+											: "Auto-compaction summarization timed out, not retrying the same model",
+										{
+											error: message,
+											model: `${candidate.provider}/${candidate.id}`,
+										},
+									);
+									if (nativeFailure) {
+										nativeCompactionFailure ??= { error, provider: candidate.provider };
+										lastError = nativeCompactionFailure.error;
+									} else {
+										lastError = error;
+									}
+									break;
+								}
+								// The next candidate can take this request, so the provider was
+								// told not to resend a rate limit: a retry here would re-hit the
+								// same cap. Move on; fast-failing this model is final (no second
+								// pass), which is the point — the ladder is the latency we are
+								// removing, and the last usable candidate keeps its full retries.
+								// Only plain summarization reaches here (native is left out of the
+								// fast-fail gate), so the error is never a NativeCompactionError.
+								if (nextCandidateUsable && AIError.status(error) === 429) {
+									logger.warn("Auto-compaction rate limited, advancing fallback", {
+										error: message,
+										model: `${candidate.provider}/${candidate.id}`,
+									});
+									lastError = error;
+									break;
+								}
+
+								const retryAfterMs = this.#host.parseRetryAfterMsFromError(
+									message,
+									getRetryAfterMsFromHeaders(getHeadersFromError(error)),
+								);
+								// An input the summarizer cannot fit is deterministic: the same
+								// prompt fails identically every attempt, so the retry budget is
+								// pure latency and the next candidate (a larger window) is the
+								// only move that can succeed. Overflow therefore vetoes the
+								// transient/usage-limit arms, which a provider blob can trip on
+								// coincidence alone.
+								const shouldRetry =
+									retrySettings.enabled &&
+									attempt < retrySettings.maxRetries &&
+									!AIError.is(id, AIError.Flag.ContextOverflow) &&
+									(retryAfterMs !== undefined ||
+										AIError.is(id, AIError.Flag.Transient) ||
+										AIError.is(id, AIError.Flag.UsageLimit));
+								if (!shouldRetry) {
+									if (error instanceof NativeCompactionError) {
+										nativeCompactionFailure ??= { error, provider: candidate.provider };
+										lastError = nativeCompactionFailure.error;
+									} else {
+										lastError = error;
+									}
+									break;
+								}
+
+								const baseDelayMs = retrySettings.baseDelayMs * 2 ** attempt;
+								const delayMs = retryAfterMs !== undefined ? Math.max(baseDelayMs, retryAfterMs) : baseDelayMs;
+
+								// With another route that can take the request now (not cooling, admitted,
+								// keyed: a candidate that cools or has no key is no alternative), a long
+								// wait is not worth it. The last such route waits within the user's
+								// provider-wait cap (`retry.maxDelayMs`, 0 = uncapped); past it, the outer
+								// method cascade can still recover or report the failure (#15311).
+								// `retry.waitForUsageReset` opts into sleeping through a provider-
+								// stated usage-limit reset, as turn recovery does: only on the last
+								// route, only with the provider's own retry hint, and never
+								// longer than that hint.
+								const anotherRouteServes = await this.#host.sideRouteServes(
+									candidates,
+									autoCompactionSignal,
+									triedRoutes,
+								);
+								const waitForUsageReset =
+									!anotherRouteServes &&
+									retrySettings.waitForUsageReset === true &&
+									AIError.is(id, AIError.Flag.UsageLimit) &&
+									retryAfterMs !== undefined &&
+									delayMs <= retryAfterMs;
+								const maxAcceptableDelayMs = anotherRouteServes
+									? 30_000
+									: retrySettings.maxDelayMs > 0 && !waitForUsageReset
+										? retrySettings.maxDelayMs
+										: Number.POSITIVE_INFINITY;
+								if (delayMs > maxAcceptableDelayMs) {
+									if (error instanceof NativeCompactionError) {
+										nativeCompactionFailure ??= { error, provider: candidate.provider };
+										lastError = nativeCompactionFailure.error;
+										break;
+									}
+									logger.warn("Auto-compaction retry delay too long, advancing fallback", {
+										delayMs,
+										retryAfterMs,
+										error: message,
+										model: `${candidate.provider}/${candidate.id}`,
+									});
+									lastError = error;
+									break; // Exit retry loop; try the next candidate or preferred method.
+								}
+
+								attempt++;
+								logger.warn("Auto-compaction failed, retrying", {
+									attempt,
+									maxRetries: retrySettings.maxRetries,
 									delayMs,
 									retryAfterMs,
 									error: message,
 									model: `${candidate.provider}/${candidate.id}`,
 								});
-								lastError = error;
-								break; // Exit retry loop; try the next candidate or preferred method.
+								await scheduler.wait(delayMs, { signal: autoCompactionSignal });
 							}
+						}
 
-							attempt++;
-							logger.warn("Auto-compaction failed, retrying", {
-								attempt,
-								maxRetries: retrySettings.maxRetries,
-								delayMs,
-								retryAfterMs,
-								error: message,
-								model: `${candidate.provider}/${candidate.id}`,
-							});
-							await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+						if (compactResult) {
+							break;
 						}
 					}
-
-					if (compactResult) {
-						break;
-					}
-				}
+				})();
 
 				if (!compactResult) {
 					if (lastError) {

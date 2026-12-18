@@ -887,6 +887,7 @@ describe("a parked subagent's MCP tool view", () => {
 		// The owner's tools as the clone copies them: its prompt carries the marker, so its turns are scripted.
 		const tools = ["read", ...manager.getTools().map(tool => tool.name)];
 		const owner = {
+			applyPendingPrompt: async (_reason: string) => {},
 			model,
 			modelRegistry,
 			asyncJobManager: jobs,

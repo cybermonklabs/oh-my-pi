@@ -1418,8 +1418,6 @@ describe("pi.sendUserInput", () => {
 				const ready = competingStage === "provider request" ? streaming : starting;
 				await waitForPhase(ready.promise, running, competingStage);
 			}
-			const checkPolicyHold = competingStage === "already streaming" || competingStage === "provider request";
-			if (checkPolicyHold) session.cyberPolicyClosure.record();
 			expect(render).not.toHaveBeenCalled();
 			expect(readModelMentions(manager.getBranch())).toEqual([]);
 			expect(withdraw([TAG])).toEqual({
@@ -1429,7 +1427,6 @@ describe("pi.sendUserInput", () => {
 			release.resolve();
 			expect(await sending).toEqual({ handled: "withdrawn" });
 			expect(render).not.toHaveBeenCalled();
-			expect(session.cyberPolicyClosure.active).toBe(checkPolicyHold);
 			assertTagGone(session);
 			expect(pendingInput(session)).toEqual([]);
 			expect(session.agent.hasQueuedAsides?.()).toBe(false);
@@ -1438,8 +1435,6 @@ describe("pi.sendUserInput", () => {
 			await waitForPhase(streaming.promise, running, "the competing model request");
 			expect(mock.calls).toHaveLength(1);
 			expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG, origin: "outside" })).toEqual({ handled: "prompt" });
-			// No input ends the cyber_policy hold (LINUX-2309 R3): it ends at its deadline.
-			expect(session.cyberPolicyClosure.active).toBe(checkPolicyHold);
 			releaseLocal.resolve();
 			if (local) expect(await local).toEqual({ handled: "command" });
 			finish.resolve();

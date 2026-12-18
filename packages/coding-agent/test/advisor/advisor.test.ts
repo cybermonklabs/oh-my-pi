@@ -6625,6 +6625,51 @@ describe("advisor", () => {
 			expect(runtime.quotaExhausted).toBe(true);
 			expect(quotaNotified).toBe(true);
 		});
+		it("ends the batch on a cyber_policy refusal that also reads as a quota error, with no quota pause or requeue", async () => {
+			const promptInputs: Array<string | AgentMessage[]> = [];
+			const failures: unknown[] = [];
+			let quotaNotified = false;
+			const agent: AdvisorAgent = {
+				prompt: async input => {
+					promptInputs.push(input);
+					if (promptText(input).includes("refused-turn")) {
+						throw new Error(
+							"insufficient_quota: you have exceeded your rate limit. cyber_policy: This content was flagged for possible cybersecurity risk.",
+						);
+					}
+				},
+				abort: () => {},
+				reset: () => {},
+				state: { messages: [] },
+			};
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => [],
+				onTurnError: async () => false,
+				notifyFailure: error => failures.push(error),
+				notifyQuotaExhausted: () => {
+					quotaNotified = true;
+				},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 0);
+
+			const messages: AgentMessage[] = [{ role: "user", content: "refused-turn", timestamp: 1 } as AgentMessage];
+			runtime.onTurnEnd(messages);
+			await settleUntil(() => failures.length === 1 || runtime.quotaExhausted);
+
+			// One request, surfaced once: no quota pause, no requeue of the refused batch.
+			expect(promptInputs).toHaveLength(1);
+			expect(runtime.quotaExhausted).toBe(false);
+			expect(quotaNotified).toBe(false);
+			expect(failures).toHaveLength(1);
+			expect(runtime.backlog).toBe(0);
+
+			// The advisor is not latched: the next update is reviewed.
+			messages.push({ role: "user", content: "next-turn", timestamp: 2 } as AgentMessage);
+			runtime.onTurnEnd(messages);
+			await settleUntil(() => promptInputs.length === 2);
+			expect(promptText(promptInputs[1])).toContain("next-turn");
+			runtime.dispose();
+		});
 		it("drops stale quota handling when reset happens during onTurnError", async () => {
 			const promptInputs: Array<string | AgentMessage[]> = [];
 			const agent: AdvisorAgent = {

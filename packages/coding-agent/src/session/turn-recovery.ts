@@ -64,7 +64,6 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
-import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
 import { isModelCooldownHold } from "./model-cooldown-guard";
 import {
 	ModelCooldownError,
@@ -75,6 +74,7 @@ import {
 	type RouteFailure,
 	type RouteRequest,
 } from "./model-router";
+import { type RefusalScope, skipsForRefusal } from "./refusal-scope";
 import {
 	getLeftOutTurns,
 	kReplyLeftOut,
@@ -111,11 +111,17 @@ import {
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import { describeUsageFallback } from "./retry-fallback-reason";
-import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry, isTranscriptEntry } from "./session-context";
+import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
-import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
+import {
+	type LastMessage,
+	lastMessageOf,
+	lastMessageReducer,
+	sameMessageContent,
+	sessionMessagePersistenceKey,
+} from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 
@@ -527,12 +533,12 @@ export interface TurnRecoveryHost {
 	modelFallbackDisabled?(): boolean;
 	/** Whether a person can be asked to confirm reserve spending before a model call (`retry.usageReservePolicy: confirm`). */
 	hasUsageFallbackConfirmer?(): boolean;
-	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
-	cyberPolicyClosure?(): CyberPolicyClosureApi;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
 	requestedModel(): Model | undefined;
 	/** The session's model router (`model-router.ts`), which the agent's route hook asks once per run. */
 	modelRouter(): ModelRouter;
+	/** The refusal state of the agent turn's current operation (`refusal-scope.ts`). */
+	turnRefusalScope(): RefusalScope;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -639,6 +645,12 @@ export interface RetryFallbackStateSnapshot {
 		| undefined;
 }
 
+/** The holds of a turn's walk that every route choice reads: the models that refused, and the routes the walk left. */
+export interface RouteHolds {
+	refusedModels: string[];
+	heldRoutes: string[];
+}
+
 type PendingRetryError = {
 	entryId: string;
 	persistenceKey: string;
@@ -684,22 +696,44 @@ function branchAssistantEntry(
 }
 
 /**
- * Whether the last message of `branch`, tool results aside, is the assistant
- * entry `entryId` names or one whose message has `persistenceKey`: a rebuilt
- * context keeps a continue reminder only right after the turn it continues.
+ * The {@link LastMessage} of the stored branch. Of a session read from its newest compaction on whose older entries
+ * are not read, the resume record's fold gives it (`core.last-message`): a compaction appended while the turn runs can
+ * put its cut past every message (the cut may be any entry, and `SessionManager.appendCompaction` is public), and a
+ * read of the history here would race the turn going on, since the continue reminder is recorded unawaited.
  */
-function branchEndsOnTurn(
-	branch: readonly SessionEntry[],
-	entryId: string | undefined,
-	persistenceKey: string,
-): boolean {
+function storedLastMessage(sessionManager: SessionManager): LastMessage | undefined {
+	if (sessionManager.isHistoryLoaded?.() === false) return sessionManager.readReducer(lastMessageReducer);
+	const branch = sessionManager.getBranchView();
 	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index]!;
-		if (!isTranscriptEntry(entry) || (entry.type === "message" && entry.message.role === "toolResult")) continue;
-		if (entry.type !== "message" || entry.message.role !== "assistant") return false;
-		return entry.id === entryId || sessionMessagePersistenceKey(entry.message) === persistenceKey;
+		const last = lastMessageOf(branch[index]!);
+		if (last) return last;
 	}
-	return false;
+	return undefined;
+}
+
+/** Whether `last` is the assistant entry `entryId` names or one whose message has `persistenceKey`. */
+function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, persistenceKey: string): boolean {
+	return last?.assistantKey !== undefined && (last.entryId === entryId || last.assistantKey === persistenceKey);
+}
+
+/**
+ * The stored branch a recovery of the turn running now searches from the leaf back for an entry
+ * ({@link branchAssistantEntry}, a newest match by persistence key), so that the search gives the answer the whole
+ * branch gives. That is the whole branch; of a session read from its newest compaction on whose older entries are not
+ * read, it is the branch from the newest compaction's cut on (`SessionManager.getBranchFromCut`) when that part holds
+ * what `holds` looks for: the search then stops inside it. The turn running now is usually written after that cut, but
+ * a compaction appended while it runs can put its cut past the turn's entries. When the newest part does not hold the
+ * entry, the history is read first and the whole branch is searched: each caller awaits this before the turn goes on.
+ */
+async function storedBranchFor(
+	sessionManager: SessionManager,
+	holds: (newest: readonly SessionEntry[]) => boolean,
+): Promise<readonly SessionEntry[]> {
+	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView();
+	const newest = sessionManager.getBranchFromCut();
+	if (holds(newest)) return newest;
+	await sessionManager.loadHistory();
+	return sessionManager.getBranchView();
 }
 
 /** How a retry saga's pending error entries are annotated when it closes. */
@@ -790,6 +824,12 @@ export class TurnRecovery {
 	 * Cleared when the saga ends (`resolveRetry()`, `#takeRetrySaga()`) and wherever `#retryAttempt` goes back to 0.
 	 */
 	#continuingCommittedText = false;
+	/**
+	 * Fallback routes (`formatModelStringWithRouting`) whose key a walk of the
+	 * current saga resolved to nothing: {@link hasRateLimitFallback} skips them
+	 * while the saga lasts. Cleared when a saga starts.
+	 */
+	#retryWalkKeyless = new Set<string>();
 	#genericAbortStreak = 0;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
@@ -1278,13 +1318,21 @@ export class TurnRecovery {
 	 * own `response.steer`, and the rejected steer drains as ordinary input next.
 	 */
 	handleCommittedTextStreamStall(message: AssistantMessage): boolean {
+		// Only a failure is classified: classification writes `errorId` onto the
+		// reply, and a completed turn's reply is already stored without one. A
+		// steer rejection is a failure by its text, whatever its stop reason.
+		const steerRejected = AIError.isCodexSteerRejection(message);
+		if (message.stopReason !== "error" && !steerRejected) {
+			this.#streamStallContinueCount = 0;
+			return false;
+		}
 		const id = this.#classifyRetryMessage(message);
 		const socketClosed =
 			message.stopReason === "error" &&
 			AIError.retriable(id) &&
 			!this.#host.streamingEditAbortTriggered() &&
 			isUnexpectedSocketCloseMessage(message.errorMessage ?? "");
-		if (!socketClosed && !AIError.isCodexSteerRejection(message) && !this.#isMidStreamTransportFailure(message, id)) {
+		if (!socketClosed && !steerRejected && !this.#isMidStreamTransportFailure(message, id)) {
 			this.#streamStallContinueCount = 0;
 			return false;
 		}
@@ -1380,9 +1428,9 @@ export class TurnRecovery {
 	 * result after it) are written. In AgentSession their persistence slots
 	 * have settled by the time the run's `agent_end` gets here; the wait guards
 	 * a host where a slot has not, so the reminder never lands in front of the
-	 * turn. Nothing is recorded when the branch no longer ends on the turn (it
-	 * was never written, or the session changed), since the reminder would
-	 * follow something else.
+	 * turn. Nothing is recorded when the branch's last message, tool results
+	 * aside, is not the turn (it was never written, or the session changed),
+	 * since the reminder would follow something else.
 	 */
 	async #recordContinueReminder(
 		turn: AssistantMessage,
@@ -1395,7 +1443,7 @@ export class TurnRecovery {
 		if (persistenceKey === undefined) return;
 		const sessionManager = this.#host.sessionManager;
 		const entryId = this.#host.persistedAssistantEntryId(turn);
-		if (!branchEndsOnTurn(sessionManager.getBranchView(), entryId, persistenceKey)) return;
+		if (!endsOnTurn(storedLastMessage(sessionManager), entryId, persistenceKey)) return;
 		sessionManager.appendCustomMessageEntry(
 			reminder.customType,
 			reminder.content,
@@ -1409,6 +1457,9 @@ export class TurnRecovery {
 	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
 	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
+		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
+		// read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		this.discardAssistantTurn(message);
 	}
 
@@ -1419,6 +1470,9 @@ export class TurnRecovery {
 	 */
 	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
+		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
+		// read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const dropped = this.#takeOutAssistantTurn(message);
 		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
 	}
@@ -1500,6 +1554,9 @@ export class TurnRecovery {
 	 */
 	async recordUsageLimitOutcome(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error") return false;
+		// A `cyber_policy` refusal takes precedence over quota accounting: an error flagged both must not mark or
+		// rotate the credential, since the refusal judges the content and no credential cures it.
+		if (AIError.isCyberPolicyRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
@@ -1589,6 +1646,11 @@ export class TurnRecovery {
 	#recordRefusedModel(model: Model): void {
 		this.#refusedModels.add(`${model.provider}/${model.id}`);
 		for (const key of productIdentityKeys(model)) this.#refusedIdentities.add(key);
+	}
+
+	/** The turn's walk holds every route choice reads (`routeRequest`): the refused models and the held routes, sorted. */
+	routeHolds(): RouteHolds {
+		return { refusedModels: [...this.#refusedModels].sort(), heldRoutes: [...this.#heldRoutes].sort() };
 	}
 
 	/**
@@ -1697,6 +1759,14 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Each failed reply a walk wrote and then dropped ({@link continueOnNextRoute}), with the failure text it wrote. The
+	 * reply is off the branch, where the already-persisted check does not look, and a stop or a failed continuation
+	 * would write it again. Only the walk records here: another path that moves the branch past a written turn and then
+	 * writes it again on purpose (a recovery compaction that freed nothing, before its dead end) still writes it.
+	 */
+	readonly #walkDroppedTurns = new WeakMap<AssistantMessage, string | undefined>();
+
+	/**
 	 * Durably record a terminal empty error turn (`stopReason: "error"` with no
 	 * substantive content) that `#persistSessionMessageIfMissing` skipped, so the
 	 * session JSONL keeps a record of why the run stopped instead of ending at the
@@ -1709,6 +1779,9 @@ export class TurnRecovery {
 	async #persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
 		if (!isEmptyErrorTurn(message)) return;
+		if (this.#walkDroppedTurns.has(message) && this.#walkDroppedTurns.get(message) === message.errorMessage) {
+			return;
+		}
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
 		this.#host.appendSessionMessage(message);
 	}
@@ -1751,14 +1824,15 @@ export class TurnRecovery {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchEntry = branch.findLast(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				sessionMessagePersistenceKey(entry.message) === persistenceKey &&
-				(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
-		);
+		const isFailedTurnEntry = (entry: SessionEntry): boolean =>
+			entry.type === "message" &&
+			entry.message.role === "assistant" &&
+			sessionMessagePersistenceKey(entry.message) === persistenceKey &&
+			(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message));
+		// The failed turn was written by this run, in the branch's newest part unless a compaction appended since put the
+		// cut past it.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest => newest.some(isFailedTurnEntry));
+		const branchEntry = branch.findLast(isFailedTurnEntry);
 		if (!branchEntry) return;
 		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
@@ -1783,7 +1857,11 @@ export class TurnRecovery {
 		completion: RetryErrorCompletion,
 	): Promise<RetryErrorUpdate[]> {
 		const stamps = completion.status === "recovered" ? await this.#continuedStamps() : [];
-		const branch = this.#host.sessionManager.getBranchView();
+		// Each pending entry was found when its turn failed. A compaction this saga appended since can leave it before
+		// the newest cut: the whole branch is read for it then, as a full open reads it.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
+			pendingRetryErrors.every(pending => branchAssistantEntry(newest, pending.entryId, pending.persistenceKey)),
+		);
 		const retryErrors: RetryErrorUpdate[] = [];
 		for (const pending of pendingRetryErrors) {
 			const target = branchAssistantEntry(branch, pending.entryId, pending.persistenceKey);
@@ -1862,10 +1940,16 @@ export class TurnRecovery {
 			await this.#host.waitForSessionMessagePersistence(turn);
 			held.push({ turn, persistenceKey });
 		}
-		const branch = this.#host.sessionManager.getBranchView();
+		const targetOf = (branch: readonly SessionEntry[], { turn, persistenceKey }: (typeof held)[number]) =>
+			branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey);
+		// A held turn's entry, if written, is in the branch's newest part unless a compaction appended since put the cut
+		// past it while the live context kept the turn.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
+			held.every(turn => targetOf(newest, turn)),
+		);
 		const stamps: RecoveryStamp[] = [];
-		for (const { turn, persistenceKey } of held) {
-			const target = branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey);
+		for (const turn of held) {
+			const target = targetOf(branch, turn);
 			if (target && !stamps.some(stamp => stamp.entryId === target.entryId)) {
 				stamps.push({ ...target, continued: true });
 			}
@@ -1905,7 +1989,7 @@ export class TurnRecovery {
 
 		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
 			this.#acceptTerminalEmptyStopForPrompt = false;
-			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+			await this.#discardAcceptedTerminalEmptyStop(assistantMessage);
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
@@ -2139,6 +2223,9 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
+		// The compactions and the turn's entry are read on the whole stored branch: the entries before the newest
+		// compaction's cut are read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		await this.#host.waitForSessionMessagePersistence(assistantMessage);
 		const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
@@ -2175,14 +2262,18 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(assistantMessage);
 	}
 
-	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchIndex = branch.findLastIndex(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				this.#isSameAssistantMessage(entry.message, assistantMessage),
-		);
+	async #discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): Promise<void> {
+		const replyIndex = (branch: readonly SessionEntry[]) =>
+			branch.findLastIndex(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					this.#isSameAssistantMessage(entry.message, assistantMessage),
+			);
+		// The empty reply and the prompt before it were written by this run, as the branch's newest entries unless a
+		// compaction appended since put the cut past them.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest => replyIndex(newest) > 0);
+		const branchIndex = replyIndex(branch);
 		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
 		// A branch entry's parent is the entry before it on the branch.
 		const parentEntry =
@@ -2492,11 +2583,13 @@ export class TurnRecovery {
 	 * unexecuted call must be reissued.
 	 */
 	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
+		// Only an aborted or failed turn is classified: classification writes
+		// `errorId` onto the reply, and a completed turn's reply is already stored.
+		if (message.stopReason !== "aborted" && message.stopReason !== "error") return undefined;
 		const id = this.#classifyRetryMessage(message);
 		const genericAbort =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
 		const reasonlessAbort =
-			(message.stopReason === "aborted" || message.stopReason === "error") &&
 			!this.#host.abortInProgress() &&
 			!this.#host.isDisposed() &&
 			!this.#host.streamingEditAbortTriggered() &&
@@ -2836,19 +2929,6 @@ export class TurnRecovery {
 		this.#servingChange = snapshot.servingChange ? { ...snapshot.servingChange } : undefined;
 	}
 	/**
-	 * Records an OpenAI `cyber_policy` refusal (a failed assistant message or a thrown error). The
-	 * refusal judges the request's content, and every copy sent again to OpenAI adds a refusal to the
-	 * organization's record, so the call is not retried (the error is not retryable) and the session
-	 * tree's closure cools every OpenAI route, and every route whose family the catalog cannot tell,
-	 * for `retry.cyberPolicyCooldownMs`. A model of a known other family may still take the turn
-	 * ({@link continueAfterCyberPolicyRefusal}).
-	 */
-	recordCyberPolicyRefusal(failure: unknown): void {
-		// A call the hold itself held names the code too; only OpenAI's own refusal is recorded.
-		if (isRecordableCyberPolicyRefusal(failure)) this.#host.cyberPolicyClosure?.().record();
-	}
-
-	/**
 	 * The routes a run may go to, in order: `requested`; for a Fireworks Fast model its Standard model
 	 * (Fast and Standard are one candidate pair, whatever `retry.modelFallback` says, except for a session
 	 * held to its own chain); then the models of `requested`'s fallback chain that resolve and have
@@ -2949,7 +3029,13 @@ export class TurnRecovery {
 	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
 	 * request, so the route the record site counts on is the route the next run takes.
 	 */
-	routeRequest(requested: Model, failed?: AssistantMessage): Omit<RouteRequest<RouteCandidate>, "signal"> {
+	routeRequest(
+		requested: Model,
+		failed?: AssistantMessage,
+		// The operation whose refusal the choice reads: the turn's own for the turn's walk, the operation running
+		// where a side request chooses (a compaction command's) for a side route.
+		refusal: RefusalScope | undefined = this.#host.turnRefusalScope(),
+	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const candidates = this.routeCandidates(requested);
 		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
@@ -2958,7 +3044,9 @@ export class TurnRecovery {
 		const turnExcludes = (model: Model): boolean =>
 			this.#refusedInTurn(model) ||
 			this.#walkExcludedProvider === model.provider ||
-			this.#heldRoutes.has(formatModelStringWithRouting(model));
+			this.#heldRoutes.has(formatModelStringWithRouting(model)) ||
+			// OpenAI refused the operation's content with `cyber_policy`: its OpenAI and unknown-family routes are skipped.
+			skipsForRefusal(model, refusal);
 		const fitting = new Map<string, boolean>();
 		const fits = (model: Model): boolean => {
 			const route = formatModelStringWithRouting(model);
@@ -3023,30 +3111,17 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Goes on with a turn whose route cannot take another request now: OpenAI refused it
-	 * (`cyber_policy`) or the hold then held its call, while the hold closes the route serving it; or the
-	 * process's guard held its call because the route cools (`model-cooldown-guard.ts`). The refusal
-	 * already cooled every OpenAI route ({@link recordCyberPolicyRefusal}), a held call's route already
-	 * cools, and no same-model retry applies to either. The failed reply and the synthetic result of each
-	 * tool call in it leave the context and the stored branch ({@link #dropRefusedTurn}), and the turn goes
-	 * on in a new run of the retry saga: that run's route hook chooses the next model of the requested
-	 * model's chain that is not cooling, waits for the soonest within `retry.maxDelayMs`, or ends the turn
-	 * with the retryable `model_cooldown` stop past it. False, and the turn ends on the error as before,
-	 * when retries or model fallback are off, or no model of the chain can serve and none is cooling.
+	 * Continues a turn whose model call was refused by the model-cooldown guard. The failed reply remains
+	 * in the session file, then leaves the active context with its synthetic tool results. The retry saga's
+	 * route hook chooses an available route or waits within `retry.maxDelayMs`.
 	 */
 	async continueOnNextRoute(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error") return false;
 		const serving = this.#host.model();
 		if (!serving) return false;
-		const cyberPolicy = AIError.isCyberPolicyRefusal(message);
-		if (cyberPolicy) {
-			if (!this.#host.cyberPolicyClosure?.().isClosed(serving)) return false;
-		} else if (!isModelCooldownHold(message)) {
-			return false;
-		}
+		if (!isModelCooldownHold(message)) return false;
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled) return false;
-		if (cyberPolicy && (!retrySettings.modelFallback || this.#host.modelFallbackDisabled?.())) return false;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		const open = await this.#host
 			.modelRouter()
@@ -3074,7 +3149,21 @@ export class TurnRecovery {
 			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 		}
 		this.#lastFailureReason = `Request failed: ${message.errorMessage ?? "provider returned an error without details"}`;
-		await this.#dropRefusedTurn(message);
+		try {
+			await this.persistTerminalEmptyErrorTurn(message);
+			await this.#dropRefusedTurn(message);
+			this.#walkDroppedTurns.set(message, message.errorMessage);
+		} catch (error) {
+			// A write that throws (a full disk, an unwritable transcript) leaves open the saga #beginRetryAttempt began,
+			// and nothing else would close it: the prompt would wait for its retry for good.
+			if (this.#retryResolve) {
+				await this.#closeRetrySaga(
+					{ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage },
+					{},
+				);
+			}
+			throw error;
+		}
 		this.#scheduleRetryContinue(message, generation, retryAbortController);
 		return true;
 	}
@@ -3199,6 +3288,9 @@ export class TurnRecovery {
 		for (const entry of writtenIndex < 0 ? [message] : written.slice(writtenIndex)) {
 			await this.#host.waitForSessionMessagePersistence(entry);
 		}
+		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
+		// read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		// Read after the waits, so a message appended meanwhile stays.
 		const messages = this.#host.agent.state.messages;
 		const index = messages.findLastIndex(isReply);
@@ -3213,7 +3305,10 @@ export class TurnRecovery {
 		const kept = branch
 			.slice(branch.findIndex(entry => entry.id === droppedEntryId) + 1)
 			.filter(entry => entry.type !== "message" || !isRefusedCallResult(entry.message));
-		if (kept.length > 0) this.#host.sessionManager.appendEntryCopies(kept);
+		// The marker moves the branch past the reply on disk, so a reload neither ends on the reply nor loses the rows
+		// after it, which follow the marker as copies. It leaves out the reply's error text, which the stored entry
+		// keeps: no part of the reply stays on the branch.
+		await this.#host.sessionManager.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
 	}
 
 	/**
@@ -3296,6 +3391,41 @@ export class TurnRecovery {
 			currentModel,
 			options,
 		);
+	}
+
+	/**
+	 * Whether a rate limit on `model` has another route now: retries and model
+	 * fallback are on, `retry.fallbackOn` admits a failure that is no usage limit,
+	 * the rate limit walks the chain at once (`retry.rateLimitWalksChain`, and a
+	 * context within `retry.rateLimitFallbackMaxContextTokens`: otherwise the turn
+	 * holds the model, see `rateLimitHoldsModel`), and the router would now move a
+	 * run of the requested model off `model` to a
+	 * route whose key a walk of this saga did not find missing: the walk's
+	 * synchronous checks ({@link routeRequest}, `ModelRouter.chooseNow`). The
+	 * session then asks the provider not to resend a 429 itself, so the refusal
+	 * reaches the chain walk after one request.
+	 */
+	hasRateLimitFallback(model: Model): boolean {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		// A rate limit the turn holds the model on keeps the provider's own resends as its retries.
+		if (!retrySettings.rateLimitWalksChain) return false;
+		if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens) return false;
+		const route = formatModelStringWithRouting(model);
+		const request = this.routeRequest(this.#host.requestedModel() ?? model);
+		const answer = this.#host.modelRouter().chooseNow({
+			...request,
+			excludes: candidate => {
+				const candidateRoute = formatModelStringWithRouting(candidate.model);
+				return (
+					candidateRoute === route ||
+					(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidateRoute)) ||
+					request.excludes?.(candidate) === true
+				);
+			},
+		});
+		return answer.kind === "model";
 	}
 
 	async #maybeApplyUsageAwareFallback(
@@ -3613,9 +3743,11 @@ export class TurnRecovery {
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			if (options.retriesFailedRoute) return "same";
 			const { failure } = options;
-			this.#host
-				.modelRouter()
-				.recordFailure(serving, failure.cause === "usage" ? { ...failure, walkOnly: true } : failure);
+			if (!AIError.isCyberPolicyRefusal(failed)) {
+				this.#host
+					.modelRouter()
+					.recordFailure(serving, failure.cause === "usage" ? { ...failure, walkOnly: true } : failure);
+			}
 			return "end";
 		}
 		const latestAssistant = options.preserveFailedTurn
@@ -3698,6 +3830,13 @@ export class TurnRecovery {
 			if (this.#retryAbortController === controller) this.#retryAbortController = undefined;
 		}
 		if (answer.kind === "aborted" || controller.signal.aborted) return "cancelled";
+		// A route the router passed over for its key alone (`none` names them) is skipped by
+		// `hasRateLimitFallback` for the rest of the saga.
+		if (answer.kind === "none") {
+			for (const candidate of answer.keyless ?? []) {
+				this.#retryWalkKeyless.add(formatModelStringWithRouting(candidate.model));
+			}
+		}
 		const outcome: RouteAfterFailure =
 			answer.kind === "model"
 				? "switch"
@@ -3709,9 +3848,10 @@ export class TurnRecovery {
 							? "same"
 							: "end";
 		// sami's same-model retry comes first: a route it retries next takes no cooldown, which the guard would hold it
-		// by. Every other walk cools the failed route, also one that found no route to go to.
+		// by. Every other walk cools the failed route, also one that found no route to go to, except after a
+		// `cyber_policy` refusal: its operation skips the OpenAI routes (`refusal-scope.ts`), and nothing outlives it.
 		if (outcome === "same") return outcome;
-		this.#host.modelRouter().recordFailure(serving, options.failure);
+		if (!AIError.isCyberPolicyRefusal(failed)) this.#host.modelRouter().recordFailure(serving, options.failure);
 		if (outcome === "end") return outcome;
 		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
 		// The saga does not go back to a fallback it walked away from, even once that route's cooldown ends: a turn
@@ -3923,6 +4063,7 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
+		if (this.#retryAttempt === 0) this.#retryWalkKeyless.clear();
 		this.#beginRetryAttempt();
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
@@ -4909,6 +5050,9 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(): Promise<boolean> {
+		// Retry finds the failed turn's entry and its marks on the whole stored branch: the entries before the newest
+		// compaction's cut are read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const messages = this.#host.agent.state.messages;
@@ -5020,6 +5164,9 @@ export class TurnRecovery {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
+		// The turn's entry and its marks are found on the whole stored branch: the entries before the newest
+		// compaction's cut are read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		this.#appendRetryReplacedEntry(message, options);
 	}
 

@@ -146,6 +146,14 @@ const listed = await SessionManager.list(process.cwd());
 const opened = listed[0] ? await SessionManager.open(listed[0].path) : null;
 ```
 
+### Custom storage and partial memory reads
+
+A custom `SessionStorage` needs both `readChunks` and `readBytesRange(path, start, bytes)` before a resume record can admit a partial open. An `IndexedSessionStorage` backend supplies the latter through optional `readRange(path, start, bytes): Promise<Uint8Array | null>`. A backend can return `null` for a missing path; indexed storage converts it to the usual missing-file error. The memory reader also checks short stored-range reads.
+
+The range method reads only `[start, start + bytes)` of the **stored** UTF-8 bytes, with no title overlay. Its backend fetch must be physically clamped to that range: reading a larger part and slicing the result in JavaScript does not meet the contract. File, SQLite, PostgreSQL and MySQL storage provide this capability. Redis storage does not: it resumes every session by a whole read. Existing custom backends without it still work, but open the complete transcript instead of admitting a partial session whose later memory reads would fail. Adding the capability enables the partial path, subject to the other record-admission checks.
+
+Built-in memory readers await their record-named bodies in an operation-local snapshot, not `withHistory()`. Concurrent appends remain in the running session. A storage failure is reported without advancing a retain cursor or persisting a refused recall. A record/transcript disagreement reports a defect and uses one full read for that operation; it does not permanently refuse memory or load the older entries into the manager. See [memory after a partial resume](./memory.md#memory-after-a-partial-resume).
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.
@@ -275,7 +283,7 @@ Related APIs:
 - `prompt(text, { ..., origin? })`, `resume({ origin? })`
 - `abort()`
 
-`origin: "outside"` marks input that crossed the session's outer boundary: a person, or a harness or RPC client on their behalf. Input with `origin: "outside"` releases input a refused request withheld; `"inside"` and unflagged synthetic, custom or extension input do not, while an ordinary unflagged prompt, steer, follow-up or continue keeps the ordinary release whatever its delivery mode, with attribution and turn accounting unchanged. The TUI, print mode, RPC and ACP set it on what a person or client sends. No input, outside or not, ends a model's cooldown: after an OpenAI `cyber_policy` refusal, every route to an OpenAI model (and to models the catalog cannot classify) cools for the whole session tree for `retry.cyberPolicyCooldownMs`, every model call included, and the turn goes on on the next model of the chain meanwhile. Another session tree in the same process is not held; a call the host makes outside every session is held while any tree's cooldown runs.
+`origin: "outside"` marks input that crossed the session's outer boundary: a person, or a harness or RPC client on their behalf. Input with `origin: "outside"` releases input a refused request withheld; `"inside"` and unflagged synthetic, custom or extension input do not, while an ordinary unflagged prompt, steer, follow-up or continue keeps the ordinary release whatever its delivery mode, with attribution and turn accounting unchanged. The TUI, print mode, RPC and ACP set it on what a person or client sends. It records the input's provenance and changes no routing. An OpenAI `cyber_policy` refusal is handled per operation: within the operation that met it, the refused request goes to no other OpenAI route (nor to a route whose family the catalog cannot tell), and the operation walks on to a candidate of another family if it has one, ending with the refusal only when none is left; it cools no route and rotates no account, so the next operation and a sibling session reach their OpenAI model again.
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead. In plan mode, or while a user interrupt keeps auto-resume suppressed, the custom message is folded into context without a turn, unless it was sent with `triggerTurn` and no user interrupt came after the send.
 

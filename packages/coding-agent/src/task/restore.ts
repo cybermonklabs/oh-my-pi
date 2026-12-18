@@ -111,6 +111,9 @@ async function restoreSubagents(
 	const sessionFile = session.sessionManager.getSessionFile();
 	const manager = session.asyncJobManager;
 	if (!sessionFile || !manager) return { ids: [], skippedByCall: { relaunched: {} } };
+	// The spawn records and the cut-off branch it reads lie anywhere in the session: the entries before its newest
+	// compaction's cut are read first.
+	if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 	const registry = AgentRegistry.global();
 	await ensurePersistedRoster(registry, sessionFile, options.storage);
 	const subSessions = await collectSubSessions(sessionFile, {

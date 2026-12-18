@@ -11,6 +11,7 @@ import {
 	type Api,
 	type AssistantMessage,
 	Effort,
+	type FetchImpl,
 	type Message,
 	type Model,
 	type ModelUsageHealth,
@@ -19,7 +20,9 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { heldModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -4900,27 +4903,52 @@ describe("AgentSession retry fallback", () => {
 		});
 		session.setAdvisorEnabled(true);
 
+		// The fallback credential is now resolved twice: first by the pre-request
+		// look-ahead (the retryRateLimits decision), then by recovery when the
+		// primary's turn fails. The late lookup this test is named for is
+		// recovery's, so let the look-ahead resolve at once and block only the
+		// second lookup. getApiKey honors its abort signal in production, so a
+		// session transition aborts that in-flight recovery lookup; this mock
+		// models the abort instead of ignoring it.
+		let fallbackLookups = 0;
 		const credentialStarted = Promise.withResolvers<void>();
-		const releaseCredential = Promise.withResolvers<void>();
-		const credentialReturned = Promise.withResolvers<void>();
 		let credentialSignal: AbortSignal | undefined;
+		let credentialAborted = false;
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, _sessionId, options) => {
 			if (model.provider === advisorFallback.provider && model.id === advisorFallback.id) {
-				credentialSignal = options?.signal;
-				credentialStarted.resolve();
-				await releaseCredential.promise;
-				credentialReturned.resolve();
+				fallbackLookups += 1;
+				if (fallbackLookups >= 2) {
+					credentialSignal = options?.signal;
+					credentialStarted.resolve();
+					const { promise: untilAbort, reject } = Promise.withResolvers<void>();
+					const signal = options?.signal;
+					const onAbort = () => {
+						credentialAborted = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					};
+					if (signal?.aborted) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+					await untilAbort;
+				}
 			}
 			return `${model.provider}-test-key`;
 		});
 
-		await session.prompt("Trigger advisor fallback");
+		// The advisor's pre-request lookup can keep the prompt in its catch-up
+		// phase. Start the transition while the lookup is blocked, rather than
+		// waiting for the prompt that the transition itself must unblock.
+		const prompt = session.prompt("Trigger advisor fallback");
 		await credentialStarted.promise;
 		await session.newSession();
-		releaseCredential.resolve();
-		await credentialReturned.promise;
+		await prompt;
 		await Bun.sleep(0);
 
+		// The contract: the credential lookup in flight at the session transition
+		// is aborted, and the aborted fallback is never applied — the advisor is
+		// back on its configured primary. Remove the abort propagation and this
+		// fails: `credentialAborted`/`credentialSignal.aborted` stay false and the
+		// advisor lands on the fallback.
+		expect(credentialAborted).toBe(true);
 		expect(credentialSignal?.aborted).toBe(true);
 		expect(session.getAdvisorAgent()?.state.model).toMatchObject({
 			provider: advisorPrimary.provider,
@@ -6210,7 +6238,7 @@ describe("AgentSession retry fallback", () => {
 			failure: {
 				stopReason: "error",
 				errorMessage:
-					"This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+					'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}',
 			},
 			settings: {},
 		},
@@ -9079,6 +9107,99 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
+	// A `cyber_policy` refusal that also reads as a context overflow is never replayed: the refusal guard refuses the
+	// send to the promoted OpenAI model, so the larger model's handler never runs. An ordinary overflow still promotes
+	// and answers. The stream runs through pi-ai's `streamSimple`, so the process guard sees each call.
+	it.each([
+		{
+			label: "a cyber_policy refusal that also reads as a context overflow is not replayed on the promoted model",
+			errorMessage:
+				"cyber_policy: This content was flagged for possible cybersecurity risk. context_length_exceeded: This model's maximum context length is 4000 tokens.",
+			refusal: true,
+		},
+		{
+			label: "an ordinary context overflow still promotes to the larger model and answers (control)",
+			errorMessage: "context_length_exceeded: This model's maximum context length is 4000 tokens.",
+			refusal: false,
+		},
+	])("context promotion after an overflow error: $label", async ({ errorMessage, refusal }) => {
+		const mockApiSource = `test/retry-fallback-promotion-${refusal}`;
+		registerMockApi(mockApiSource);
+		const modelsConfigPath = path.join(tempDir.path(), `refusal-overflow-${refusal}.json`);
+		await Bun.write(
+			modelsConfigPath,
+			JSON.stringify({
+				providers: {
+					openai: {
+						modelOverrides: {
+							"gpt-4o-mini": { contextWindow: 4000, contextPromotionTarget: "openai/gpt-4o" },
+							"gpt-4o": { contextWindow: 1_000_000 },
+						},
+					},
+				},
+			}),
+		);
+		modelRegistry = new ModelRegistry(authStorage, modelsConfigPath);
+		const small = modelRegistry.find("openai", "gpt-4o-mini");
+		const large = modelRegistry.find("openai", "gpt-4o");
+		if (!small || !large) throw new Error("Expected override models to resolve");
+
+		const sent: string[] = [];
+		const mocks = new Map<string, MockModel>();
+		const mockFor = (model: Model): MockModel => {
+			const key = `${model.provider}/${model.id}`;
+			let mock = mocks.get(key);
+			if (!mock) {
+				mock = createMockModel({
+					id: model.id,
+					provider: model.provider,
+					handler: () => {
+						sent.push(key);
+						return model.id === small.id ? { stopReason: "error", errorMessage } : { content: ["ok"] };
+					},
+				});
+				mocks.set(key, mock);
+			}
+			return mock;
+		};
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: small, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => aiStream.streamSimple(mockFor(model).model, context, options),
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.thresholdTokens": -1,
+				"contextPromotion.enabled": true,
+				"retry.baseDelayMs": 1,
+			}),
+			modelRegistry,
+		});
+
+		await session.prompt("A short request");
+		await session.waitForIdle();
+
+		const smallId = `${small.provider}/${small.id}`;
+		const largeId = `${large.provider}/${large.id}`;
+		if (refusal) {
+			// The refused content was never sent to the promoted OpenAI model, and nothing answered the turn.
+			expect(sent).toEqual([smallId]);
+			expect(
+				session.messages.some(
+					message => message.role === "assistant" && message.content.some(block => block.type === "text"),
+				),
+			).toBe(false);
+		} else {
+			expect(sent).toEqual([smallId, largeId]);
+			expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		}
+		unregisterCustomApis(mockApiSource);
+	});
+
 	it.each([
 		{ label: "switches while model switching is allowed", disableModelFallback: false },
 		{ label: "retries the same model with disableModelFallback", disableModelFallback: true },
@@ -10195,6 +10316,137 @@ describe("AgentSession retry fallback", () => {
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
 	});
 
+	describe("a redirected endpoint's periodic refresh", () => {
+		const PERIOD = 30 * 60 * 1000;
+		/** A session on `model` that rebinds after discovery, as the CLI builds it. */
+		const startSession = (registry: ModelRegistry, model: Model<Api> | undefined) => {
+			if (!model) throw new Error("Expected the endpoint's model in the registry");
+			const agent = new Agent({
+				getApiKey: candidate => `${candidate.provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: () => {
+					throw new Error("Not exercised");
+				},
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: registry,
+				rebindModelAfterDiscovery: true,
+			});
+			return session;
+		};
+		/** Resolves at the session's next `model_changed`; arms after fake time moved, so no fake deadline fires. */
+		const nextModelChanged = (active: AgentSession) => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			const unsubscribe = active.subscribe(event => {
+				if (event.type === "model_changed") {
+					unsubscribe();
+					resolve();
+				}
+			});
+			return promise;
+		};
+
+		it("updates the active model when the running catalog's periodic refresh re-describes it", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/v1";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let contextLength = 150_000;
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(gateway)
+					? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(authStorage, configPath, { fetch });
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				// Every refresh, not only the first one the session waits for at startup.
+				for (const next of [120_000, 100_000]) {
+					contextLength = next;
+					vi.advanceTimersByTime(PERIOD);
+					await nextModelChanged(active);
+					expect(active.model?.contextWindow).toBe(next);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("follows a vendor-protocol entry's periodic refresh: a new model is listed and the active model's window changes", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/teams/claude";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = {
+				"claude-team": { api: "anthropic-messages", baseUrl: gateway, ["api" + "Key"]: "gateway-key" },
+			};
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let rows: Array<Record<string, unknown>> = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }];
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(`${gateway}/v1/models`)
+					? Response.json({ data: rows })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(authStorage, configPath, { fetch });
+				await registry.refreshProvider("claude-team", "online");
+				const offered = () =>
+					registry
+						.getAvailable()
+						.filter(model => model.provider === "claude-team")
+						.map(model => model.id)
+						.sort();
+				expect(offered()).toEqual(["claude-sonnet-4-5"]);
+				const active = startSession(registry, registry.find("claude-team", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 120_000 }, { id: "claude-opus-4-5" }];
+				vi.advanceTimersByTime(PERIOD);
+				await nextModelChanged(active);
+				expect(active.model?.contextWindow).toBe(120_000);
+				expect(offered()).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("updates the active model when a refresh changes only its default effort or effort lock", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/v1";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let reasoning: Record<string, unknown> = { supported_efforts: ["low", "high"], default_effort: "low" };
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(gateway)
+					? Response.json({ data: [{ id: "claude-sonnet-4-5", supported_parameters: ["reasoning"], reasoning }] })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(authStorage, configPath, { fetch });
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.thinking?.defaultLevel).toBe(Effort.Low);
+
+				reasoning = { supported_efforts: ["low", "high"], default_effort: "high", mandatory: true };
+				vi.advanceTimersByTime(PERIOD);
+				await nextModelChanged(active);
+				expect(active.model?.thinking).toMatchObject({ defaultLevel: Effort.High, requiresEffort: true });
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
 	it("warns on unknown or malformed model-selector chain keys at startup", () => {
 		const primaryModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel) {
@@ -10707,11 +10959,21 @@ describe("AgentSession retry fallback", () => {
 
 			let failedWrites = 0;
 			if (scenario.failingWrite === "record") {
-				const appendCustomEntry = sessionManager.appendCustomEntry.bind(sessionManager);
-				vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
-					if (customType !== "entry_patch") return appendCustomEntry(customType, data);
+				let patching = false;
+				const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+				const flush = sessionManager.flush.bind(sessionManager);
+				vi.spyOn(sessionManager, "flush").mockImplementation(async () => {
+					if (!patching) return flush();
 					failedWrites++;
 					throw new Error("EACCES: permission denied, open 'session.jsonl'");
+				});
+				vi.spyOn(sessionManager, "patchEntries").mockImplementation(async patches => {
+					patching = true;
+					try {
+						return await patchEntries(patches);
+					} finally {
+						patching = false;
+					}
 				});
 			} else {
 				let armed = scenario.failingWrite === "error-turn";

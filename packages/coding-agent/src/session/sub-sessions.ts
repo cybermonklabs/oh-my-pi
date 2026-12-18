@@ -63,7 +63,10 @@ export async function collectSubSessions(
 		options.includeCompressed && sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
 	if (!transcriptName.endsWith(".jsonl")) return result;
 	const storage = options.storage ?? defaultSessionStorage();
-	await collectSubSessionsFromDir(transcriptName.slice(0, -6), null, result, options, storage);
+	const subdirectory = transcriptName.slice(0, -6);
+	// A key-indexed store lists only directories it loaded: the session's own subdirectory, with every level under it.
+	await storage.load?.({ dirs: [subdirectory] });
+	await collectSubSessionsFromDir(subdirectory, null, result, options, storage);
 	return result;
 }
 

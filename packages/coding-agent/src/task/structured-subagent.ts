@@ -821,6 +821,8 @@ async function leaseArtifacts(
  */
 async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
 	const { storage } = lease;
+	// A key-indexed store lists only directories it loaded: the lease's, which its subagents wrote through this store.
+	await storage.load?.({ dirs: [lease.artifactsDir] });
 	for (const transcript of listTranscriptTree(storage, lease.artifactsDir)) {
 		try {
 			await storage.unlink(transcript);
@@ -853,7 +855,6 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInputs {
 	return {
 		costGate: session.costGate,
-		cyberPolicyClosure: session.cyberPolicyClosure,
 		getApiKey: session.getApiKey,
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,

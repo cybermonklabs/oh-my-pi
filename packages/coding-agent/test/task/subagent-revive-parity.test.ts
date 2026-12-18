@@ -195,7 +195,6 @@ const OPTION_COMPARES = {
 	hasUI: "flag",
 	// Live inputs of the process: the spawner's at the spawn and a warm revive, the live parent's at a cold revive.
 	costGate: "data",
-	cyberPolicyClosure: "data",
 	authStorage: "data",
 	modelRegistry: "data",
 	getApiKey: "data",

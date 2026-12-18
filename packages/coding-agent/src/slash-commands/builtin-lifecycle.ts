@@ -104,6 +104,7 @@ async function relocateHeadlessSession(
 	} catch (err) {
 		return usage(`Failed to save pending settings: ${errorMessage(err)}`, runtime);
 	}
+	if (runtime.sessionManager.isHistoryLoaded?.() === false) await runtime.sessionManager.loadHistory();
 	const previousState = runtime.sessionManager.captureState();
 	try {
 		await runtime.session.moveSession(resolvedPath);

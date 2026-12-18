@@ -546,7 +546,7 @@ describe("title generator", () => {
 			errorMessage: "unexpected remote fallback",
 			content: [],
 		} as never);
-		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(() => {});
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
@@ -562,14 +562,14 @@ describe("title generator", () => {
 
 		expect(title).toBeNull();
 		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(warnSpy).toHaveBeenCalledWith(
-			"title-generator: error",
+		// A credential lookup that throws no longer aborts the walk (F1): the model
+		// is treated as not usable and logged; with no other model the title is null.
+		expect(debugSpy).toHaveBeenCalledWith(
+			"title-generator: credential lookup failed",
 			expect.objectContaining({
-				titleSessionId: "session-2",
 				provider: model.provider,
 				id: model.id,
-				reason: "exception",
-				error: "credential lookup failed",
+				error: expect.stringContaining("credential lookup failed"),
 			}),
 		);
 	});
@@ -619,7 +619,10 @@ describe("title generator", () => {
 
 		expect(title).toBeNull();
 		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-		expect(apiKeyCalls).toBe(1);
+		// Two key lookups, one request: the walk resolves the next model's key to
+		// decide whether the primary may fast-fail, then the primary's request is
+		// cancelled before the fallback is tried.
+		expect(apiKeyCalls).toBe(2);
 	});
 
 	describe("a title request a hold refuses", () => {

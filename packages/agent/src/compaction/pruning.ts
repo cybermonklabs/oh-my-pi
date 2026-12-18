@@ -2,8 +2,7 @@
  * Tool output pruning utilities for compaction.
  */
 
-import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
@@ -22,8 +21,11 @@ import { isAlternateFormReadSelector, splitReadSelector } from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
-	/** Model reading this history. Append-only models never prune tool results. */
-	model?: Model;
+	/**
+	 * The history's current compaction epoch keeps an append-only prefix, on any model: blanking a tool result would
+	 * change input that prefix already sent, so no result is pruned.
+	 */
+	retainsPrefix?: boolean;
 	/**
 	 * Prompt-cache lookback of the model the next request goes to, in block
 	 * positions (catalog `prompt-cache-lookback`; Anthropic: 20). When set,
@@ -430,7 +432,7 @@ export function pruneSupersededToolResults(
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
 ): PruneResult {
-	if (isAppendOnlyModel(config.model)) return NOTHING_PRUNED;
+	if (config.retainsPrefix) return NOTHING_PRUNED;
 
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
 	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
@@ -520,7 +522,7 @@ export function pruneToolOutputs(
 	tokenizer: Tokenizer,
 	config: PruneConfig = DEFAULT_PRUNE_CONFIG,
 ): PruneResult {
-	if (isAppendOnlyModel(config.model)) return NOTHING_PRUNED;
+	if (config.retainsPrefix) return NOTHING_PRUNED;
 
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;

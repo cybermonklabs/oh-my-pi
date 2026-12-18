@@ -1744,6 +1744,22 @@ async function runLoopBody(
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 		return true;
 	};
+	// Streams whose arguments completed, with their call ids, until their calls are over. Keyed by the
+	// receiver: a reply can repeat a wire id (dispatch renames the repeat later), and each receiver is
+	// settled once. Only the tool knows whether its `execute` took over what the stream opened (a
+	// blocked, invalid or skipped call never reaches it, nor does one an approval wrapper denies), so
+	// every one is settled.
+	const endedArgStreams = new Map<AgentToolArgStream, string>();
+	const settleArgStreams = (): void => {
+		for (const [argStream, id] of endedArgStreams) {
+			try {
+				argStream.settle?.();
+			} catch (error) {
+				logger.debug("Tool argument stream settle failed", { toolCallId: id, error });
+			}
+		}
+		endedArgStreams.clear();
+	};
 	try {
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
@@ -1821,6 +1837,14 @@ async function runLoopBody(
 			stream.push({ type: "turn_start" });
 			turnOpen = true;
 		};
+		// Whether a reply of this run has come back: the run's first request, the one its route was chosen for, opens no
+		// turn a gate may hand to another run ({@link AgentModelCall.turnBoundary}).
+		let answeredInRun = false;
+		// Whether the next request is the rest of the turn the last reply left open, not a new turn: a re-sample of a
+		// paused reply (`pause_turn`), also once the tool calls it carried ran, the continuation after a reply cut at its
+		// output limit, the forced turn of a soft tool requirement, the nudge after a tool call leaked as text. Input the
+		// boundary folds in (a steer, an aside) joins that request and does not make it a new turn.
+		let continuesTurn = false;
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
 		// (AgentSession.retry's tool replay). Run them before the first model
@@ -1902,14 +1926,22 @@ async function runLoopBody(
 			return;
 		}
 
+		// A run whose opening input was taken back before its first request (a continuation whose adopted input a
+		// clear or a withdrawal removed while its route was chosen) has nothing to answer: it goes to its stop poll,
+		// and ends there unless input arrived meanwhile, instead of sending a request with no new input.
+		let firstTurnOwed =
+			modelCallOwed || messagesToEmit.length > 0 || pendingMessages.length > 0 || signal?.aborted === true;
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
 		while (true) {
-			let hasMoreToolCalls = true;
+			let hasMoreToolCalls = firstTurnOwed;
+			firstTurnOwed = true;
 			let unacceptedReminders: readonly AgentMessage[] | undefined;
 			let rebuiltStaleInputs: AgentMessage[] | undefined;
 
 			// Inner loop: process tool calls and steering messages
 			while (hasMoreToolCalls || pendingMessages.length > 0 || messagesToEmit.length > 0) {
+				// The previous reply's calls are over, including ones a `continue` left without reaching the settle below.
+				settleArgStreams();
 				if (isDeadlineExceeded(config.deadline)) {
 					await emitRecordOnly(messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
@@ -2191,7 +2223,19 @@ async function runLoopBody(
 					if (liveDeferred.length === 0) {
 						preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					}
-					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
+					// A request opens a new turn when no turn is open, the run has had a reply, the request is not the rest
+					// of the turn that reply left open (`continuesTurn`), and the context ends on input to answer. The
+					// turn's reminder leaves the history when a gate stops the request, so it is no such input.
+					const turnBoundary =
+						!turnOpen &&
+						answeredInRun &&
+						!continuesTurn &&
+						currentContext.messages.findLast(message => message !== toolFreeReminder)?.role !== "assistant";
+					gateResult =
+						(await config.beforeModelCall?.(preparedProviderCall.context, signal, {
+							model: preparedProviderCall.model,
+							turnBoundary,
+						})) || undefined;
 				} catch (error) {
 					await failBeforeModel(error);
 					return;
@@ -2238,7 +2282,23 @@ async function runLoopBody(
 							throw error;
 						}
 					}
-					await recordTurnInputs();
+					if (gateResult.requeueUndelivered && config.handoffUndeliveredQueuedMessages) {
+						// Nothing in the queue-owned part of this draft was sent. Keep its
+						// preparations with the delivery rather than publishing them here.
+						// Live steering at the front already reached the previous provider.
+						const queued = config.handoffUndeliveredQueuedMessages(turnMessages.slice(replay?.count ?? 0));
+						if (queued.length === 0) {
+							await recordTurnInputs();
+						} else {
+							const removed = new WeakSet(queued);
+							dropMessages(currentContext.messages, removed);
+							dropMessages(newMessages, removed);
+							const retained = turnMessages.filter(message => !removed.has(message));
+							await emitRecordOnly(retained, replacements ?? undefined);
+						}
+					} else {
+						await recordTurnInputs();
+					}
 					if (turnOpen) {
 						const stopMessage = createGateStopMessage(preparedProviderCall.model, gateResult.reason);
 						currentContext.messages.push(stopMessage);
@@ -2318,7 +2378,7 @@ async function runLoopBody(
 							throwIfRunRefused(owner);
 							if (staged || config.isUndeliveredQueuedMessage || settled) signal?.throwIfAborted();
 							if (
-								(settled && turnMessages.some(message => config.isInputSuppressed?.(message))) ||
+								turnMessages.some(message => config.isInputSuppressed?.(message)) ||
 								staged?.preparations.some(
 									preparation => !ownsInputPreparation(config, preparation, turnMessages, replacements),
 								)
@@ -2397,6 +2457,7 @@ async function runLoopBody(
 						toolFreeTurn,
 						toolFreeContinuation,
 						owner,
+						endedArgStreams,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -2477,6 +2538,8 @@ async function runLoopBody(
 					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
 				}
 				newMessages.push(message);
+				answeredInRun = true;
+				continuesTurn = false;
 
 				// The escalation choice (if any) applied to the call above; clear it so
 				// only the single escalation turn carries the forced choice.
@@ -2605,6 +2668,7 @@ async function runLoopBody(
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (hasMoreToolCalls) {
 					// The run's refusal can land after the response committed its tool calls and before they are
 					// dispatched (while a call's approval hook awaits, say): none of them runs. Each is answered
@@ -2673,16 +2737,20 @@ async function runLoopBody(
 							(message.stopReason === "length" || message.content.at(-1)?.type === "toolCall")
 						) {
 							hasMoreToolCalls = true;
+							continuesTurn = true;
 							directiveResolvedForTurn = true;
 							toolFreeContinuation = true;
 						}
 					} else if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
+						continuesTurn = true;
 						// The continuation is the rest of this turn: a turn that takes no tool call keeps that decision
 						// through it, where a fresh resolution would let a tool call run.
 						if (turnToolChoice === "none") directiveResolvedForTurn = true;
 					}
 				}
+				// Every call of this reply has its result.
+				settleArgStreams();
 
 				// A tool hook may mark its completed result as terminal (e.g. subagent yield).
 				// Stop before the next provider call without changing external/user abort semantics.
@@ -2693,6 +2761,11 @@ async function runLoopBody(
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
 					dsmlLeakNudges = 0;
+					// A paused reply's tool calls ran (`stop` carries them as `toolUse` does), but the provider ended the
+					// response, not the turn: the request that answers them re-samples the paused turn.
+					if (hasMoreToolCalls && message.stopReason === "stop" && message.stopDetails?.type === "pause_turn") {
+						continuesTurn = true;
+					}
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -2706,6 +2779,7 @@ async function runLoopBody(
 					// mid-work turn.
 					pausedTurnContinuations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -2725,6 +2799,7 @@ async function runLoopBody(
 					if (nudge) additionalMessages.push(nudge);
 					dsmlLeakNudges++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				}
 
 				modelCallOwed = hasMoreToolCalls;
@@ -2753,7 +2828,7 @@ async function runLoopBody(
 						if (message.role === "user") message.liveSteered = true;
 					}
 				}
-				if (liveReachedModel && config.prepareInputMessages) {
+				if (liveReachedModel) {
 					liveReplay = { count: liveAccepted.length, replacements: liveAcceptedReplacements };
 				}
 				liveAcceptedReplacements = undefined;
@@ -2817,6 +2892,7 @@ async function runLoopBody(
 
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 	} finally {
+		settleArgStreams();
 		try {
 			discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
 		} finally {
@@ -3093,6 +3169,8 @@ async function streamAssistantResponse(
 	 */
 	hardNoneToolChoice = false,
 	owner?: AgentRunRefusal,
+	/** Gets each argument stream whose arguments completed, with its call id; the caller settles them. */
+	endedArgStreams?: Map<AgentToolArgStream, string>,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const {
@@ -3619,6 +3697,8 @@ async function streamAssistantResponse(
 						} else if (event.type === "toolcall_end") {
 							const entry = argStreams.get(event.contentIndex);
 							if (entry) {
+								// Recorded first: a receiver whose `end` throws is still settled with its call.
+								endedArgStreams?.set(entry.stream, entry.id);
 								try {
 									entry.stream.end(event.toolCall.arguments);
 								} catch (error) {

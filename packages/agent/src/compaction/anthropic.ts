@@ -236,6 +236,7 @@ export interface AnthropicNativeCompactionOptions
 			| "promptCacheKey"
 			| "providerSessionState"
 			| "maxInFlightRequests"
+			| "retryRateLimits"
 			| "beforeDispatch"
 			| "onDispatchRefusal"
 		>,
@@ -283,6 +284,7 @@ export async function requestAnthropicNativeCompaction(
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
+			retryRateLimits: options.retryRateLimits,
 			beforeDispatch: options.beforeDispatch,
 			onDispatchRefusal: options.onDispatchRefusal,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },

@@ -461,11 +461,6 @@ export interface CacheWarmerDeps {
 	getMode: () => CacheWarmingMode;
 	/** Extension override hook; failures fall back to the warmer's own decision. */
 	decide?: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
-	/**
-	 * Whether a request to `model` must not be sent now: a cyber-policy refusal holds its route closed.
-	 * A replay sends the refused request's content again, so the warmer stops instead.
-	 */
-	isRouteClosed?: (model: Model<Api>) => boolean;
 }
 
 /**
@@ -793,10 +788,6 @@ export class CacheWarmer {
 		const decision = this.#evaluate(run);
 		const action = await this.#decide(decision);
 		if (!this.#validateRun(run)) return;
-		if (this.#deps.isRouteClosed?.(run.model)) {
-			this.#stop(CYBER_POLICY_STOP_REASON);
-			return;
-		}
 		const extensionOverride = action !== decision.action;
 		if (action === "stop") {
 			const reason = extensionOverride

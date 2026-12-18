@@ -19,9 +19,8 @@ import { requestMethod, requestSignal } from "@oh-my-pi/pi-ai/utils/transport-fe
  *
  * `model` is the model the request calls. For a POST, the request to the
  * model, its model-call guards are read in that same step: the caller read
- * them when the call started, and a refusal recorded while the request was
- * parked (an OpenAI `cyber_policy` refusal met by another call of the session
- * tree) must hold it. A held request is not sent, and the call rejects with
+ * them when the call started, and a cooldown recorded while the request was
+ * parked must hold it. A held request is not sent, and the call rejects with
  * the hold's error (`ModelCallRefusedError`). Any other method (the image
  * tool's GET of an image the generation already made) is no model call and
  * is not held, as `transportFetch` reads only a POST.

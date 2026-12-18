@@ -11,7 +11,6 @@ import type { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-
 import * as contextHelpers from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 
 /** Fake InteractiveModeContext plus typed capture channels for focus/mount traffic. */
 interface ContextHarness {
@@ -310,8 +309,6 @@ describe("LiveSessionController with a caller-owned peer", () => {
 		const delegated: string[] = [];
 		const phases: string[] = [];
 		const agentSession = {
-			// The controller reads the session tree's cyber-policy hold before it starts a call; none stands here.
-			cyberPolicyClosure: new CyberPolicyClosure(),
 			modelRegistry: { authStorage: {} },
 			// The controller reads `live.provider` from the session's settings, as every AgentSession has.
 			settings: Settings.isolated(),

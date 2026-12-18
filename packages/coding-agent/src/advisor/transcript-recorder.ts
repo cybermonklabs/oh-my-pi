@@ -61,12 +61,13 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 */
 	storage?: SessionStorage;
 	/**
-	 * `false`: list the transcripts from the storage's index as it stands. Default `true`:
-	 * refresh it first, so a shared store (`session.storage: sql`) shows the transcripts
-	 * another process wrote since this one loaded it, at the cost of loading the store's
-	 * whole index again. A caller passes `false` when no other process can have written a
-	 * transcript this process has not loaded: a launch whose session held no entry when it
-	 * got it (a session that ran no turn has no advisor transcript).
+	 * `false`: list the transcripts from the storage's index as it stands, loading the
+	 * session's own subdirectory only when the storage has not loaded it. Default `true`:
+	 * refresh that subdirectory first, so a shared store (`session.storage: sql`) shows the
+	 * transcripts another process wrote since this one loaded it. A caller passes `false`
+	 * when no other process can have written a transcript this process has not loaded: a
+	 * launch whose session held no entry when it got it (a session that ran no turn has no
+	 * advisor transcript).
 	 */
 	refresh?: boolean;
 }
@@ -103,12 +104,28 @@ export async function loadAdvisorTranscriptCosts(
 	const snapshots: AdvisorTranscriptCostFileSnapshot[] = [];
 	if (sessionFile?.endsWith(JSONL_SUFFIX)) {
 		const directory = sessionFile.slice(0, -JSONL_SUFFIX.length);
-		if (options.refresh !== false) await storage.refresh?.();
 		let files: string[] = [];
-		try {
-			files = storage.listFilesSync(directory, "*.jsonl");
-		} catch (err) {
-			logger.debug("advisor transcript listing failed", { err: String(err) });
+		if (storage.listPrefixSync) {
+			// A key-indexed store reads only the advisor transcripts of the session's own subdirectory:
+			// `__advisor.jsonl` and `__advisor.<slug>.jsonl` share the key prefix `<subdirectory>/__advisor`, one range
+			// read that leaves the subagent transcripts beside them unread.
+			const prefix = path.join(directory, ADVISOR_TRANSCRIPT_STEM);
+			if (options.refresh !== false) await storage.refresh?.({ prefixes: [prefix] });
+			else await storage.load?.({ prefixes: [prefix] });
+			try {
+				files = storage.listPrefixSync(prefix);
+			} catch (err) {
+				logger.debug("advisor transcript listing failed", { err: String(err) });
+			}
+		} else {
+			// Only the session's own subdirectory holds its transcripts.
+			if (options.refresh !== false) await storage.refresh?.({ dirs: [directory] });
+			else await storage.load?.({ dirs: [directory] });
+			try {
+				files = storage.listFilesSync(directory, "*.jsonl");
+			} catch (err) {
+				logger.debug("advisor transcript listing failed", { err: String(err) });
+			}
 		}
 		for (const file of files) {
 			if (options.shouldContinue?.() === false) break;

@@ -9,13 +9,18 @@ export async function ownedDebuggerTabs(
 	const owned = await Promise.all(
 		targets.map(async target => {
 			if (!target.attached || target.tabId === undefined) return undefined;
-			try {
-				await probe(target.tabId);
-				return target.tabId;
-			} catch {
-				return undefined;
-			}
+			return (await ownsDebugger(target.tabId, probe)) ? target.tabId : undefined;
 		}),
 	);
 	return owned.filter((tabId): tabId is number => tabId !== undefined);
+}
+
+/** Whether `probe` reaches this extension's own attachment to `tabId`. */
+export async function ownsDebugger(tabId: number, probe: (tabId: number) => Promise<unknown>): Promise<boolean> {
+	try {
+		await probe(tabId);
+		return true;
+	} catch {
+		return false;
+	}
 }

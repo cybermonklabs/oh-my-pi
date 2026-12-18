@@ -174,17 +174,40 @@ export interface AgentPreModelCallStop {
 	stop: true;
 	/** Optional owner-facing reason, logged by the loop when it stops. */
 	reason?: string;
+	/** Preserve unaccepted queued inputs for the continuation committed by this stop. */
+	requeueUndelivered?: boolean;
 }
 
 export type AgentPreModelCallResult = AgentPreModelCallStop | undefined;
 
 /**
+ * What a pre-model-call gate is told about the request it gates ({@link AgentBeforeModelCall}).
+ */
+export interface AgentModelCall {
+	/** The route the request goes to: the run's model. */
+	model: Model;
+	/**
+	 * True when the request opens a new turn after a turn of this run ended: no turn is open, the run has had a reply
+	 * (so this is not the run's first request after its route was chosen), and the request is not the rest of the turn
+	 * that reply left open. False for a re-sample or retry inside an open turn (a Harmony re-sample) and for a
+	 * continuation of the same turn: a re-sample of a paused reply (`pause_turn`), also once the tool calls it carried
+	 * ran, the continuation after a reply cut at its output limit, a soft tool requirement's forced turn, the nudge
+	 * after a tool call leaked as text, whatever steer or aside joins it. A gate that stops here leaves no turn open;
+	 * it records the turn's input unless {@link AgentPreModelCallStop.requeueUndelivered} keeps queued input for the
+	 * continuation. A host can go on in a new run, whose route hook chooses again.
+	 */
+	turnBoundary: boolean;
+}
+
+/**
  * A pre-model-call gate. Return {@link AgentPreModelCallStop} to refuse the
- * request, or nothing to proceed; the signal aborts with the run.
+ * request, or nothing to proceed; the signal aborts with the run. `call`
+ * names the request's route and whether it opens a new turn.
  */
 export type AgentBeforeModelCall = (
 	context: Context,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	call: AgentModelCall,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
 /**
@@ -467,6 +490,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 
 	/** Whether input is still owned by a queue until the run records it. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
+	/** Hand queued input in a stopped request to the next run without accepting it. */
+	handoffUndeliveredQueuedMessages?: (messages: readonly AgentMessage[]) => readonly AgentMessage[];
 
 	/** Whether the call includes an unrecorded tagged aside drained by the existing run. */
 	hasPendingDrainedAside?: (messages: readonly AgentMessage[]) => boolean;
@@ -703,7 +728,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * dialect prompt injection. Returning {@link AgentPreModelCallStop} ends
 	 * the stream without emitting `turn_start`, so no turn is left open and no
 	 * request is billed. Return nothing to proceed. The signal aborts when
-	 * the run is canceled or its deadline expires.
+	 * the run is canceled or its deadline expires. The call ({@link AgentModelCall})
+	 * names the request's route and whether it opens a new turn: a gate that hands
+	 * the task to another model in a new run stops only where `turnBoundary` is true.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
 
@@ -1469,10 +1496,21 @@ export type AgentToolExecFn<TParameters extends TSchema = TSchema, TDetails = an
 export interface AgentToolArgStream {
 	/** Raw wire fragment of the arguments (JSON text, or verbatim payload for custom-format tools). */
 	push(delta: string): void;
-	/** Arguments are complete; `args` is the final parsed object the loop will pass to `execute`. */
+	/**
+	 * Arguments are complete; `args` is the object the provider sent. `execute` can get other arguments: a
+	 * `beforeToolCall` hook or an argument transform can revise them, so compare before reusing streamed work.
+	 */
 	end(args: unknown): void;
-	/** The call will never execute (stream error, abort, blocked). Release resources. */
+	/** The stream stopped before its arguments completed (stream error, abort): the call will never execute. Release resources. */
 	cancel(): void;
+	/**
+	 * The call whose arguments completed is over. Called once: after the tool results of its whole reply
+	 * (also for a call blocked by a hook, failed validation, skipped, or denied inside `execute`), or with
+	 * no result when the loop drops the reply (a retry of the response, an error after the arguments, an
+	 * exception out of the loop). An `execute` whose deadline passed can still be running, so release only
+	 * what `execute` has not taken over.
+	 */
+	settle?(): void;
 }
 
 export interface AgentToolArgStreamInit {

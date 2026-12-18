@@ -31,6 +31,8 @@ const storage = await SqlSessionStorage.create({
 	lease: config.lease,
 });
 const release = await storage.acquireSessionClaim?.(config.sessionId, config.path);
+// A store loads no row when it opens: the path is loaded by its key before the writer opens on it.
+await storage.refresh({ paths: [config.path] });
 const writer = storage.openWriter(config.path, { flags: "a" });
 await writer.append(config.header);
 // The test stops the process by ending its stdin.

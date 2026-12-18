@@ -1552,7 +1552,9 @@ export class SelectorController {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before forking.");
 			return;
 		}
-		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
+		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
+			? this.ctx.sessionManager.getSessionId()
+			: undefined;
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");

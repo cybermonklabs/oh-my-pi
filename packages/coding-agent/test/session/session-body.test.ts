@@ -954,12 +954,13 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		/** A backend that reads its bodies back in chunks of four bytes, counting the chunks it reads. */
 		class ChunkedBackend extends StreamingMemoryBackend {
 			chunksRead = 0;
-			async *readChunks(file: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+			async *readChunks(file: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 				yield { title: undefined };
 				const bytes = Buffer.from(this.sessions.get(file) ?? "");
-				for (let i = fromByte; i < bytes.length; i += 4) {
+				const end = maxBytes === undefined ? bytes.length : Math.min(bytes.length, fromByte + maxBytes);
+				for (let i = fromByte; i < end; i += 4) {
 					this.chunksRead++;
-					yield bytes.subarray(i, i + 4);
+					yield bytes.subarray(i, Math.min(end, i + 4));
 				}
 			}
 		}

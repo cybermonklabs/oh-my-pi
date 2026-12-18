@@ -755,6 +755,7 @@ export async function writeModelCacheInSlices<TApi extends Api>(
 	dbPath?: string,
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
+	shouldWrite?: () => boolean,
 ): Promise<void> {
 	try {
 		await runInSlices(
@@ -767,6 +768,7 @@ export async function writeModelCacheInSlices<TApi extends Api>(
 				dbPath,
 				staticHeaderSources,
 				restorableHeaderFallback,
+				shouldWrite,
 			),
 		);
 	} catch {
@@ -784,6 +786,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 	dbPath: string | undefined,
 	staticHeaderSources: readonly Model<TApi>[],
 	restorableHeaderFallback: Record<string, string> | undefined,
+	shouldWrite?: () => boolean,
 ): Generator<void, void, undefined> {
 	const headerOmittedModelIds: string[] = [];
 	const unrestorableHeaderModelIds: string[] = [];
@@ -838,6 +841,9 @@ function* writeModelCacheSteps<TApi extends Api>(
 	// Length prefix: a collision would also need an equal payload size.
 	const modelsHash = `${serializedModels.length.toString(36)}:${Bun.hash(serializedModels).toString(36)}`;
 	yield;
+	// Ownership may change during any of the preceding slices. Check in the
+	// same synchronous step as the transaction, not merely before serialization.
+	if (shouldWrite && !shouldWrite()) return;
 	// A commit on the shared connection leaves its own `PRAGMA data_version`
 	// unchanged, so drop the read memo in the step that writes: a reader may
 	// have memoized the old row while this write was in slices.

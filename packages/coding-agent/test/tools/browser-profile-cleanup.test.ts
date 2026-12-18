@@ -23,7 +23,7 @@ import {
 	restartSharedBrowser,
 	sharedBrowserDaemonName,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
-import type { DaemonSnapshot, DaemonState } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSnapshot, DaemonSpec, DaemonState } from "@oh-my-pi/pi-tui/tools/daemon";
 import * as piUtils from "@oh-my-pi/pi-utils";
 
 async function makeProfileDir(): Promise<string> {
@@ -36,8 +36,8 @@ async function makeProfileDir(): Promise<string> {
 /**
  * Route `ensureSharedBrowser` to one fake daemon broker shared by every client
  * in a test. Like the real broker, `describe` and `list` answer from its state
- * on receipt, `describe` rejects an unknown name, `start` is rejected once the
- * daemon exists, and `restart` relaunches it. `onDescribe` runs after the reply
+ * on receipt, `describe` rejects an unknown name, `open` adopts or starts with
+ * a distinct lease, and `restart` relaunches it. `onDescribe` runs after the reply
  * is fixed (to delay it, or to fail it in transit or with a rejection);
  * `onStop` runs when a stop is requested and returns the state the daemon ends
  * in (default `exited`); `onStart` runs once a launch is recorded, where
@@ -53,13 +53,14 @@ function fakeSharedBroker(
 	} = {},
 ): { client: DaemonBrokerClient; starts: number; restore(): void } {
 	let daemon: DaemonSnapshot | undefined;
+	let spec: DaemonSpec | undefined;
 	const spies: Array<{ mockRestore(): void }> = [];
 	const launch = async (name: string): Promise<DaemonSnapshot> => {
 		broker.starts++;
 		const now = Date.now();
 		const launched: DaemonSnapshot = {
 			name,
-			id: "fake",
+			id: `fake-${broker.starts}`,
 			state: "ready",
 			createdAt: now,
 			startedAt: now,
@@ -75,27 +76,41 @@ function fakeSharedBroker(
 		return launched;
 	};
 	const unknown = (name: string) => new DaemonBrokerRejectedError(`Unknown daemon ${name}`);
-	const client = {
+	const client: DaemonBrokerClient = {
 		projectDir,
 		onCompletion: () => () => {},
+		onReconnect: () => () => {},
 		close() {},
 		async request(operation: DaemonOperation): Promise<DaemonRpcResult> {
 			switch (operation.op) {
 				case "describe": {
 					const snapshot = daemon;
 					await hooks.onDescribe?.();
-					if (!snapshot) throw unknown(operation.name);
-					return { op: "describe", daemon: snapshot } as DaemonRpcResult;
+					if (!snapshot || !spec) throw unknown(operation.name);
+					return { op: "describe", daemon: snapshot, spec };
 				}
 				case "list":
 					return { op: "list", daemons: daemon ? [daemon] : [] };
-				case "start":
-					if (daemon) {
-						throw new DaemonBrokerRejectedError(`Daemon ${operation.spec.name} is already ${daemon.state}`);
+				case "open": {
+					const created = !daemon || daemon.state === "exited" || daemon.state === "failed";
+					if (created) {
+						spec = operation.spec;
+						await launch(operation.spec.name);
 					}
-					return { op: "start", daemon: await launch(operation.spec.name), readyTimedOut: false };
+					if (!daemon) throw unknown(operation.spec.name);
+					const lease = crypto.randomUUID();
+					return { op: "open", daemon, generation: broker.starts, lease, created, readyTimedOut: false };
+				}
+				case "release":
+					return { op: "release" };
 				case "stop": {
 					if (!daemon) throw unknown(operation.name);
+					if (
+						(operation.id !== undefined && operation.id !== daemon.id) ||
+						(operation.startedAt !== undefined && operation.startedAt !== daemon.startedAt)
+					) {
+						return { op: "stop", daemon };
+					}
 					daemon = { ...daemon, state: (await hooks.onStop?.()) ?? "exited" };
 					return { op: "stop", daemon };
 				}
@@ -106,7 +121,7 @@ function fakeSharedBroker(
 					throw new Error(`Unexpected broker op ${operation.op}`);
 			}
 		},
-	} as unknown as DaemonBrokerClient;
+	};
 	const broker = {
 		client,
 		starts: 0,
