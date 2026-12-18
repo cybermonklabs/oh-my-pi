@@ -50,9 +50,6 @@ export interface ConversationTracking {
 	readonly mnemopi: MnemopiConversationTracking | undefined;
 }
 
-/** The prompt a request sends: the installed one (a per-turn override when one is active) or only the base. */
-export type MemoryRequestPrompt = "installed" | "base";
-
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
 	agent: Agent;
@@ -71,11 +68,9 @@ export interface SessionMemoryHost {
 	takeMnemopiSessionState(): MnemopiSessionState | undefined;
 	/** Restores the base prompt captured before a memory promotion; the committed prompt sources stay. */
 	restoreBaseSystemPromptBeforeMemoryPromotion(prompt: string[]): void;
-	refreshBaseSystemPrompt(): Promise<void>;
+	proposeHeadRefresh(): Promise<void>;
 	/** The installed prompt's publication; none while an active per-turn override carries older memory. */
 	requestMemoryPublication(): MemoryPublicationStamp | undefined;
-	/** The base prompt's publication. */
-	baseMemoryPublication(): MemoryPublicationStamp;
 	repairMemoryPublication(): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 }
@@ -197,14 +192,10 @@ export class SessionMemory {
 	 * A refusal is recorded through `onRefusal`, the refused request's record, before it is thrown; a cancelled wait
 	 * records nothing and throws its cancellation.
 	 */
-	async ensurePublishedMemory(
-		signal?: AbortSignal,
-		prompt: MemoryRequestPrompt = "installed",
-		onRefusal?: (error: unknown) => void,
-	): Promise<void> {
+	async ensurePublishedMemory(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<void> {
 		await untilAborted(signal, this.transition);
 		const session = this.#host.memoryBackendSession();
-		if (isPublishedMemoryCurrent(session, this.#publication(prompt))) return;
+		if (isPublishedMemoryCurrent(session, this.#host.requestMemoryPublication())) return;
 		await waitForMemoryClears(session, signal);
 		try {
 			await untilAborted(signal, () => this.#host.repairMemoryPublication());
@@ -216,7 +207,8 @@ export class SessionMemory {
 			throw refuseMemoryRequest(onRefusal);
 		}
 		signal?.throwIfAborted();
-		if (!isPublishedMemoryCurrent(session, this.#publication(prompt))) throw refuseMemoryRequest(onRefusal);
+		if (!isPublishedMemoryCurrent(session, this.#host.requestMemoryPublication()))
+			throw refuseMemoryRequest(onRefusal);
 	}
 
 	/**
@@ -224,36 +216,27 @@ export class SessionMemory {
 	 * Every refusal, the returned send-time check's included, is recorded through `onRefusal`, captured here, so a check
 	 * that runs late reports only to the request it admitted.
 	 */
-	async prepareMemoryRequest(
-		signal?: AbortSignal,
-		prompt: MemoryRequestPrompt = "installed",
-		onRefusal?: (error: unknown) => void,
-	): Promise<() => void> {
-		await this.ensurePublishedMemory(signal, prompt, onRefusal);
-		return this.#capturePublishedMemoryRequest(signal, prompt, onRefusal);
+	async prepareMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<() => void> {
+		await this.ensurePublishedMemory(signal, onRefusal);
+		return this.#capturePublishedMemoryRequest(signal, onRefusal);
 	}
 
 	/** Synchronous final check for transports whose beforeDispatch callback cannot await a repair. */
 	#capturePublishedMemoryRequest(
 		signal: AbortSignal | undefined,
-		prompt: MemoryRequestPrompt,
 		onRefusal: ((error: unknown) => void) | undefined,
 	): () => void {
 		const session = this.#host.memoryBackendSession();
-		const stamp = this.#publication(prompt);
+		const stamp = this.#host.requestMemoryPublication();
 		const ready = () => {
 			signal?.throwIfAborted();
-			const current = this.#publication(prompt);
+			const current = this.#host.requestMemoryPublication();
 			if (current?.generation !== stamp?.generation || !isPublishedMemoryCurrent(session, stamp)) {
 				throw refuseMemoryRequest(onRefusal);
 			}
 		};
 		ready();
 		return ready;
-	}
-
-	#publication(prompt: MemoryRequestPrompt): MemoryPublicationStamp | undefined {
-		return prompt === "base" ? this.#host.baseMemoryPublication() : this.#host.requestMemoryPublication();
 	}
 
 	/** Clears the per-turn memory promotion after a canonical prompt rebuild. */
@@ -339,7 +322,7 @@ export class SessionMemory {
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
 		if (resetHindsight || resetMnemopi || hadPromotedMemoryPrompt) {
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		}
 	}
 
@@ -414,6 +397,14 @@ export class SessionMemory {
 		await request.done;
 	}
 
+	/**
+	 * Runs the session's initial backend start as a transition, so prompts and
+	 * disposal wait for the state it installs instead of racing it.
+	 */
+	start(work: () => Promise<void>): Promise<void> {
+		return this.#enqueueTransition(work);
+	}
+
 	/** Runs `work` after every earlier transition; its failure does not block later ones. */
 	#enqueueTransition<T>(work: () => Promise<T>): Promise<T> {
 		const transition = this.#memoryBackendTransition.then(work);
@@ -446,7 +437,7 @@ export class SessionMemory {
 			if (this.#host.isDisposed()) return;
 			await this.#refreshMemoryTools();
 			if (this.#host.isDisposed()) return;
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		} catch (error) {
 			await this.#disposeMemoryBackendState(false);
 			if (!this.#host.isDisposed()) {

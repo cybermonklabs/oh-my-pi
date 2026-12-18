@@ -680,10 +680,9 @@ describe("AgentSession queued preparation refused around an interrupt", () => {
 		vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementation(function (
 			this: SessionMemory,
 			signal,
-			prompt,
 			onRefusal,
 		) {
-			if (!refusing) return ensure.call(this, signal, prompt, onRefusal);
+			if (!refusing) return ensure.call(this, signal, onRefusal);
 			refusing = false;
 			return refuse(onRefusal);
 		});
@@ -772,7 +771,7 @@ describe("AgentSession cohort release ownership", () => {
 				});
 				const settlement = hold();
 				vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
-					async (_signal, _prompt, onRefusal) => {
+					async (_signal, onRefusal) => {
 						onRefusal?.(refusal);
 						await settlement.wait();
 						throw refusal;
@@ -842,7 +841,7 @@ describe("AgentSession cohort release ownership", () => {
 			await target.prompt("seed");
 			const refusing = hold();
 			vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
-				async (_signal, _prompt, onRefusal) => {
+				async (_signal, onRefusal) => {
 					const refusal = new RangeError("old drain refused");
 					onRefusal?.(refusal);
 					await refusing.wait();
@@ -1053,14 +1052,12 @@ describe("AgentSession cohort release ownership", () => {
 		});
 		await target.prompt("seed");
 		const settlement = hold();
-		vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(
-			async (_signal, _prompt, onRefusal) => {
-				const refusal = new RangeError("old drain refused");
-				onRefusal?.(refusal);
-				await settlement.wait();
-				throw refusal;
-			},
-		);
+		vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementationOnce(async (_signal, onRefusal) => {
+			const refusal = new RangeError("old drain refused");
+			onRefusal?.(refusal);
+			await settlement.wait();
+			throw refusal;
+		});
 		await target.followUp(RETAINED, undefined, PERSON);
 		try {
 			await settlement.reached;

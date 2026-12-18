@@ -145,7 +145,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(event.message);
 		});
-		return { session, targets, notices };
+		return { session, targets, notices, coordinator };
 	}
 
 	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
@@ -216,7 +216,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 	it.each(refusalDisplayRows())(
 		"keeps an approved reset's recovery after a %s unset-action consent failure",
 		async (_label, failure) => {
-			const { session, targets } = buildSession(4 * MINUTE, true);
+			const { session, targets, coordinator } = buildSession(4 * MINUTE, true);
 			cfgCodexResetsAutoRedeemWeekly.override(session.settings, "yes");
 			cfgCodexResetsAutoRedeem5h.override(session.settings, "unset");
 			const active = codexReport();
@@ -236,6 +236,10 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 				status,
 				{ ...status, credentialId: 2, accountId: "acct-b", email: "other@example.com" },
 			]);
+			// Recovery plans from the session's last known usage snapshot. The sweep a fresh snapshot starts waits out its
+			// interval, so the blocked turn alone plans the spend.
+			coordinator.lastSweepAt = Date.now();
+			await session.fetchUsageReports();
 			const questions = await attachFailingSelect(session, failure);
 			await trigger(session);
 			expect(targets.map(target => target.credentialId)).toEqual([1]);

@@ -34,7 +34,7 @@ export async function prepareBedrockCompactionRequest(
 	beforeDispatch?: () => void,
 	onDispatchRefusal?: (error: unknown) => void,
 ): Promise<BedrockCompactionRequest> {
-	const baseFetch = transportFetch(model, fetch, beforeDispatch, onDispatchRefusal);
+	const baseFetch = transportFetch(model, fetch, beforeDispatch, undefined, onDispatchRefusal);
 	const provider = getProviderDefinition(model.provider);
 	const providerModel = provider?.prepareModel?.(model) ?? model;
 	const prepared = provider?.prepareRequest?.(providerModel, { apiKey, fetch: baseFetch, signal }) ?? {
