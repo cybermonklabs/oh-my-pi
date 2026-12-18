@@ -226,6 +226,45 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.content).toEqual([...content]);
 	});
 
+	// The OpenAI Responses API closes a function call cut by `max_output_tokens` with
+	// `function_call_arguments.done` carrying the cut JSON prefix, then an `incomplete`
+	// output item. Neither proves a finished call, so the turn stays at length.
+	test.each([
+		{ name: "cut arguments in an incomplete item", args: '{"text":"The sea begins where', status: "incomplete" },
+		{ name: "whole arguments in an incomplete item", args: '{"text":"The sea."}', status: "incomplete" },
+		{ name: "cut arguments with no output item done", args: '{"text":"The sea begins where', status: undefined },
+	])("keeps max-output incomplete function calls at length: $name", async ({ args, status }) => {
+		const events = [
+			added({ ...fnCall("fc_cut", "", "reply"), status: "in_progress" }, 0),
+			fnDelta("fc_cut", args),
+			ev("function_call_arguments.done", { output_index: 0, item_id: "fc_cut", arguments: args }),
+		];
+		if (status !== undefined) events.push(itemDone({ ...fnCall("fc_cut", args, "reply"), status }, 0));
+		const { output } = await run([...events, incomplete("max_output_tokens", { id: "resp_cut" })]);
+
+		expect(output.stopReason).toBe("length");
+	});
+
+	// A completed item whose `.done` arguments parse is a finished call, also when the JSON is not an object.
+	test.each([
+		{ name: "an object", args: '{"text":"The sea."}' },
+		{ name: "an empty object", args: "{}" },
+		{ name: "null", args: "null" },
+		{ name: "a number", args: "5" },
+		{ name: "a string", args: '"s"' },
+	])("promotes max-output incomplete function calls closed by arguments.done: $name", async ({ args }) => {
+		const { output } = await run([
+			added({ ...fnCall("fc_whole", "", "reply"), status: "in_progress" }, 0),
+			fnDelta("fc_whole", args),
+			ev("function_call_arguments.done", { output_index: 0, item_id: "fc_whole", arguments: args }),
+			itemDone({ ...fnCall("fc_whole", args, "reply"), status: "completed" }, 0),
+			incomplete("max_output_tokens", { id: "resp_whole" }),
+		]);
+
+		expect(output.stopReason).toBe("toolUse");
+		expect(output.content).toEqual([expect.objectContaining({ type: "toolCall", arguments: JSON.parse(args) })]);
+	});
+
 	test.each([
 		{ name: "absent terminal content preserves streamed text", deltas: ["Hello", " world"], expected: "Hello world" },
 		{
