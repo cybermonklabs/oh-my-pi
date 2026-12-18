@@ -3,12 +3,7 @@ import * as path from "node:path";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { prompt } from "@oh-my-pi/pi-utils";
-import {
-	formatModelString,
-	getModelMatchPreferences,
-	resolveCliModel,
-	type ResolveCliModelResult,
-} from "../config/model-resolver";
+import { formatModelString } from "../config/model-resolver";
 import { PROVENANCE_LABELS, type Settings } from "../config/settings";
 import {
 	applyModelPreset,
@@ -26,6 +21,7 @@ import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { resolveTypedModelSelector, type TypedModelSelectorResolution } from "../session/retry-fallback-chains";
 import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { commandConsumed, errorMessage, usage } from "./helpers/parse";
@@ -55,20 +51,21 @@ export function refreshStatusLine(ctx: InteractiveModeContext): void {
  * Resolve a `/model` / `/switch` selector the way `omp bench` and `--model`
  * do: exact `provider/id`, fuzzy ids (`opus`), role aliases (`@smol`, `smol`),
  * and `:level` thinking suffixes. Unqualified selectors prefer the session's
- * `--models` scope, else the authenticated set, before the full catalog.
+ * `--models` scope, else the authenticated set, before the full catalog. A selector whose only
+ * match the session refuses is served by that selector's own fallback chain, with a
+ * `fallbackNotice` to show ({@link resolveTypedModelSelector}).
  */
 function resolveSessionModelSelector(
 	selector: string,
 	session: AgentSession,
 	settings: Settings,
-): ResolveCliModelResult {
+): TypedModelSelectorResolution {
 	const scoped = session.scopedModels.map(entry => entry.model);
-	return resolveCliModel({
-		cliModel: selector,
+	return resolveTypedModelSelector({
+		selector,
+		settings,
 		modelRegistry: session.modelRegistry,
 		availableModels: scoped.length > 0 ? scoped : undefined,
-		settings,
-		preferences: getModelMatchPreferences(settings),
 	});
 }
 
@@ -428,6 +425,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 						runtime,
 					);
 				}
+				if (resolved.fallbackNotice) await runtime.output(resolved.fallbackNotice);
 				try {
 					await runtime.session.setModel(match);
 					if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
@@ -476,6 +474,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const resolved = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
 			if (!resolved.model) return usage(`Unknown model: ${selector}`, runtime);
+			if (resolved.fallbackNotice) await runtime.output(resolved.fallbackNotice);
 			try {
 				await runtime.session.setModelTemporary(resolved.model, resolved.thinkingLevel);
 				await runtime.output(`Session-only model: ${formatModelString(resolved.model)}.`);
@@ -498,6 +497,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				runtime.ctx.showError(`Unknown model: ${selector}`);
 				return;
 			}
+			if (resolved.fallbackNotice) runtime.ctx.showStatus(resolved.fallbackNotice);
 			if (resolved.warning) runtime.ctx.showStatus(resolved.warning);
 			await runtime.ctx.switchSessionModel(resolved.model, resolved.thinkingLevel);
 		},
@@ -765,6 +765,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (!runtime.session.modelRegistry.hasConfiguredAuth(target.model)) {
 				return usage(`No API key for ${target.model.provider}/${target.model.id}`, runtime);
 			}
+			if (target.fallbackNotice) await runtime.output(target.fallbackNotice);
 			const targetLabel = `${into} (${target.model.provider}/${target.model.id})`;
 			if (restart) {
 				const from = args[0] ?? cfgPrewalkFrom.get(runtime.settings);
@@ -775,6 +776,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				if (!runtime.session.modelRegistry.hasConfiguredAuth(source.model)) {
 					return usage(`No API key for ${source.model.provider}/${source.model.id}`, runtime);
 				}
+				if (source.fallbackNotice) await runtime.output(source.fallbackNotice);
 				const result = await runtime.session.restartPrewalk(
 					source.model,
 					source.thinkingLevel,

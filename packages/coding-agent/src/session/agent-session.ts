@@ -154,10 +154,8 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
-	getModelMatchPreferences,
 	hasSameUpstreamRouting,
 	type ResolvedModelRoleValue,
-	resolveCliModel,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
 } from "../config/model-resolver";
@@ -572,7 +570,12 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import { areCandidatesOf, type ModelCandidates, type ServingModel } from "./retry-fallback-chains";
+import {
+	areCandidatesOf,
+	type ModelCandidates,
+	resolveTypedModelSelector,
+	type ServingModel,
+} from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -4863,16 +4866,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/** Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences. */
+	/**
+	 * Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences,
+	 * and, where the selector's only match is another provider's copy this session will not start on, the chain
+	 * of the selector ({@link resolveTypedModelSelector}), which the session says it armed instead.
+	 */
 	#resolvePrewalkTarget(selector: string): Prewalk | string {
 		const scoped = this.scopedModels.map(entry => entry.model);
-		const resolved = resolveCliModel({
-			cliModel: selector,
+		const resolved = resolveTypedModelSelector({
+			selector,
+			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			availableModels: scoped.length > 0 ? scoped : undefined,
-			settings: this.settings,
-			preferences: getModelMatchPreferences(this.settings),
 		});
+		if (resolved.fallbackNotice) this.emitNotice("warning", resolved.fallbackNotice, "prewalk");
 		const target = resolved.model;
 		if (!target) return resolved.error ?? `model "${selector}" not found`;
 		if (cfgDisabledProviders.get(this.settings).includes(target.provider)) {

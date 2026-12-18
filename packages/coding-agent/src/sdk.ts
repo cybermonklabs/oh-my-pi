@@ -84,7 +84,6 @@ import {
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	type RefusedMatch,
-	refusedSwapNote,
 	resolveAllowedModels,
 	resolveCliModel,
 	type ResolveCliModelResult,
@@ -260,6 +259,7 @@ import {
 	sessionImageDropRecord,
 } from "./session/provider-image-budget";
 import {
+	absentModelChainContext,
 	areCandidatesOf,
 	configuredRetryFallbackChainKey,
 	expandDefaultRetryFallbackChains,
@@ -268,6 +268,7 @@ import {
 	installRetryFallbackRole,
 	isRetryFallbackModelKey,
 	type ModelCandidates,
+	refusedSwapFallbackNotice,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -3610,11 +3611,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// A task spawn's model the catalog does not hold is read as the list of its own
 			// `retry.fallbackChains` entry: the first entry that names a model is the requested model. A
 			// subagent held to its named models (`exclusiveRetryFallbackRole`) takes no configured chain.
-			const absentChainContext: RetryFallbackResolutionContext = {
-				chains: cfgRetryFallbackChains.get(settings),
-				getModelRole: role => settings.getModelRole(role),
-				modelLookup: modelRegistry,
-			};
+			const absentChainContext = absentModelChainContext(settings, modelRegistry);
 			/**
 			 * A pattern of the deferred selection: one the session was given, or a candidate of a fallback chain
 			 * (`retryFallback`), with the part of the chain that asked for it (`via`).
@@ -3870,7 +3867,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// A candidate of the chain of a model the session refused to start on: the user asked for that model,
 				// so the session says which one it served instead rather than switching in silence.
 				if (refusedOrigin) {
-					modelFallbackMessage = `Model "${refusedOrigin.selector}" not started${refusedSwapNote(refusedOrigin.model)}; served by its retry.fallbackChains entry`;
+					modelFallbackMessage = refusedSwapFallbackNotice(refusedOrigin.selector, { model: refusedOrigin.model });
 				}
 				break;
 			}

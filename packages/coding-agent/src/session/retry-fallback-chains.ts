@@ -7,7 +7,18 @@ import {
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseModelString,
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import {
+	disabledProviderIds,
+	formatModelString,
+	formatModelStringWithRouting,
+	getModelMatchPreferences,
+	type ModelMatchPreferences,
+	parseModelPattern,
+	type RefusedMatch,
+	resolveCliModel,
+	type ResolveCliModelResult,
+	refusedSwapNote,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	AUTO_THINKING,
@@ -19,7 +30,7 @@ import {
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
-import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
+import { cfgRetryFallbackChains, cfgRetryModelFallback, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
 export type RetryFallbackChains = Record<string, string[]>;
@@ -216,6 +227,103 @@ export function expandDefaultRetryFallbackChains(
  */
 export function configuredRetryFallbackChainKey(configuredChains: RetryFallbackChains, chainKey: string): string {
 	return configuredChains[chainKey] === undefined && Array.isArray(configuredChains.default) ? "default" : chainKey;
+}
+
+/**
+ * The warning a session shows where it serves the chain of a selector whose only match it refused: the same text
+ * at startup (`sdk.ts`), on `/model` and `/switch`, and for a prewalk target.
+ */
+export function refusedSwapFallbackNotice(selector: string, refused: RefusedMatch): string {
+	return `Model "${selector}" not started${refusedSwapNote(refused.model, refused.via)}; served by its retry.fallbackChains entry`;
+}
+
+/**
+ * What {@link resolveTypedModelSelector} made of a selector a person typed: `resolveCliModel`'s result, with
+ * `fallbackNotice` where the chain of that selector served in place of a match the session refused.
+ */
+export type TypedModelSelectorResolution = ResolveCliModelResult & { fallbackNotice?: string };
+
+/**
+ * Resolves a selector a person typed at a live session: `/model`, `/switch`, a prewalk target. Role aliases, the
+ * session's `--models` scope and match preferences apply as for `--model` ({@link resolveCliModel}). Where the
+ * only match is another provider's copy the session will not start on (`refusedSwap`), the chain of the selector
+ * serves instead ({@link resolveRefusedSwapFallback}), with the notice startup shows: refusing there would skip
+ * the fallback chain of the model the person asked for. Only an empty or exhausted chain refuses.
+ */
+export function resolveTypedModelSelector(args: {
+	selector: string;
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+	availableModels?: Model[];
+	preferences?: ModelMatchPreferences;
+}): TypedModelSelectorResolution {
+	const { selector, settings, modelRegistry, availableModels } = args;
+	const preferences = args.preferences ?? getModelMatchPreferences(settings);
+	const resolved = resolveCliModel({ cliModel: selector, modelRegistry, availableModels, settings, preferences });
+	if (!resolved.refusedSwap) return resolved;
+	const trimmed = selector.trim();
+	const served = resolveRefusedSwapFallback({ selector: trimmed, settings, modelRegistry, preferences });
+	if (!served) return resolved;
+	return {
+		...resolved,
+		model: served.model,
+		thinkingLevel: served.thinkingLevel,
+		error: undefined,
+		fallbackNotice: refusedSwapFallbackNotice(trimmed, resolved.refusedSwap),
+	};
+}
+
+/**
+ * The context a selector the session cannot start on reads its chain in: the configured chains as written, the
+ * settings' roles, and `modelRegistry` for the models an entry names. Startup (`sdk.ts`) reads a spawn's model the
+ * catalog does not hold in it, and {@link resolveTypedModelSelector} a match refused as another provider's copy,
+ * so both resolve the same key for the same selector.
+ */
+export function absentModelChainContext(
+	settings: Settings,
+	modelRegistry: ModelRegistry,
+): RetryFallbackResolutionContext {
+	return {
+		chains: cfgRetryFallbackChains.get(settings),
+		getModelRole: role => settings.getModelRole(role),
+		modelLookup: modelRegistry,
+	};
+}
+
+/**
+ * The entry of `selector`'s own fallback chain a session serves where it refuses the only match of that selector
+ * (another provider's copy without credentials, {@link swapsToUncredentialedProvider}): the first entry that names
+ * a model with credentials, on a provider the settings do not disable, with the selector's own thinking level
+ * where the entry carries none. The chain key is resolved from the selector the user typed, as runtime fallback
+ * resolves it, never from the refused copy, whose provider is another. Undefined where `retry.modelFallback` is
+ * off, the selector has no chain, or no entry serves: the caller then refuses as before.
+ */
+function resolveRefusedSwapFallback(args: {
+	selector: string;
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+	preferences?: ModelMatchPreferences;
+}): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined {
+	const { selector, settings, modelRegistry, preferences } = args;
+	if (!cfgRetryModelFallback.get(settings)) return undefined;
+	const context = absentModelChainContext(settings, modelRegistry);
+	const chainKey = resolveRetryFallbackChainKey(context, selector, undefined, "default");
+	if (!chainKey) return undefined;
+	const level = parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true })?.thinkingLevel;
+	// Startup matches a chain's entries among the enabled providers' models (`sdk.ts`, `enabledProviderModels`).
+	const disabled = disabledProviderIds(settings);
+	const catalog =
+		disabled.size > 0
+			? modelRegistry.getAll().filter(model => !disabled.has(model.provider))
+			: modelRegistry.getAll();
+	for (const candidate of findRetryFallbackCandidates(context, chainKey, selector, undefined, {
+		allowMissingPrimary: true,
+	})) {
+		const resolved = parseModelPattern(candidate.raw, catalog, preferences);
+		if (!resolved.model || !modelRegistry.hasConfiguredAuth(resolved.model)) continue;
+		return { model: resolved.model, thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : level };
+	}
+	return undefined;
 }
 
 /** Resolves configured fallback chains, applying the default chain to named roles. */

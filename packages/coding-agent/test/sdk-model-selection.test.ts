@@ -38,6 +38,7 @@ import {
 	installRetryFallbackRole,
 	type RetryFallbackRole,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -51,7 +52,7 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgPrewalkEnabled, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 describe("createAgentSession deferred model pattern resolution", () => {
 	let tempDir: string;
@@ -916,6 +917,129 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					}
 				});
 				expect([started, message]).toEqual([entrySelector, undefined]);
+			});
+
+			// A selector a person types at a live session reads the same chain: `/model`, `/switch` and a
+			// prewalk target all resolve through `resolveTypedModelSelector`. `openai` is keyed and lists
+			// nothing, as above, so only the unkeyed aggregator copy matches the selector; the chain's entry
+			// is a keyed `anthropic` model, and the session starts on another one.
+			describe("typed at a live session", () => {
+				const claude = getBundledModels("anthropic").filter(model => model.id.startsWith("claude-"));
+				const [startModel, chainModel] = claude;
+				if (!startModel || !chainModel) throw new Error("Expected two bundled anthropic chat models");
+				const chainEntry = `anthropic/${chainModel.id}`;
+				const startSelector = `anthropic/${startModel.id}`;
+				/** A session started on `startSelector`, with `chain` configured for the refused selector. */
+				const withSession = <T>(
+					chain: string[],
+					extraSettings: Record<string, unknown>,
+					body: (context: { session: AgentSession; settings: Settings }) => Promise<T> | T,
+				) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						dropOpenai(modelRegistry);
+						const settings = Settings.isolated({
+							"retry.fallbackChains": { [flat.id]: chain },
+							...extraSettings,
+						});
+						const sessionManager = SessionManager.inMemory();
+						const { session } = await createAgentSession({
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager,
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+							modelPattern: startSelector,
+						});
+						try {
+							return await body({ session, settings });
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+				/** Runs `command` at that session, and reports the model, the armed prewalk target and the output. */
+				const runTyped = (command: string, chain: string[]) =>
+					withSession(chain, {}, async ({ session, settings }) => {
+						const output: string[] = [];
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: (text: string) => {
+								output.push(text);
+							},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						const prewalk = session.getPrewalkState()?.target;
+						return {
+							model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+							prewalk: prewalk ? `${prewalk.provider}/${prewalk.id}` : undefined,
+							output,
+						};
+					});
+
+				test("`/model` serves the chain and says the refused model was not started", async () => {
+					const { model, output } = await runTyped(`/model ${flat.id}`, [chainEntry]);
+					expect(model).toBe(chainEntry);
+					expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					expect(output[0]).toContain("served by its retry.fallbackChains entry");
+					expect(output[1]).toBe(`Model set to ${chainEntry}.`);
+				});
+
+				test("`/switch` serves the chain for the session only", async () => {
+					const { model, output } = await runTyped(`/switch ${flat.id}`, [chainEntry]);
+					expect(model).toBe(chainEntry);
+					expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					expect(output[1]).toBe(`Session-only model: ${chainEntry}.`);
+				});
+
+				test("a prewalk target arms the chain's entry", async () => {
+					const { prewalk, output } = await runTyped(`/prewalk ${flat.id}`, [chainEntry]);
+					expect(prewalk).toBe(chainEntry);
+					expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					expect(output[1]).toContain(`Prewalk on: switching to ${chainEntry}`);
+				});
+
+				test("a configured prewalk target arms the chain's entry", async () => {
+					// `prewalk.into` reaches the session's own resolution, not the slash command's; a fresh main
+					// session arms it (`resetForNewSession`).
+					const armed = await withSession(
+						[chainEntry],
+						{ "prewalk.into": flat.id, "prewalk.enabled": true },
+						async ({ session }) => {
+							await session.newSession();
+							const target = session.getPrewalkState()?.target;
+							return target ? `${target.provider}/${target.id}` : undefined;
+						},
+					);
+					expect(armed).toBe(chainEntry);
+				});
+
+				test("`/model` still refuses where the chain is empty", async () => {
+					// The control: with nothing to serve, the refusal stands and the session keeps its model.
+					const { model, output } = await runTyped(`/model ${flat.id}`, []);
+					expect(model).toBe(startSelector);
+					expect(output[0]).toContain(`Unknown model: ${flat.id}`);
+				});
 			});
 		});
 	});
