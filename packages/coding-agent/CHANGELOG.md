@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Closing a browser tab while its page commits a navigation, for example cancelling `browser.open` as the response arrives, usually no longer waits 750 ms for the tab to close
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
