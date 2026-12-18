@@ -5,6 +5,7 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { dbPath as configuredDbPath } from "../config";
 import { closeQuietly } from "../db";
 import type { MemoryInput, Metadata } from "../types";
+import { normalizeExpiry } from "../util/datetime";
 import { AnnotationStore } from "./annotations";
 import { BankManager } from "./banks";
 import { BeamMemory, initBeam } from "./beam/index";
@@ -300,7 +301,7 @@ function toRememberOptions(input: string | RememberInput, options: RememberFacad
 		source: options.source ?? memory?.source ?? "conversation",
 		importance: options.importance ?? memory?.importance ?? 0.5,
 		metadata: options.metadata ?? memory?.metadata ?? null,
-		valid_until: normalizeDate(options.valid_until ?? options.validUntil ?? memory?.valid_until),
+		valid_until: normalizeExpiry(options.valid_until ?? options.validUntil ?? memory?.valid_until),
 		scope: options.scope ?? memory?.scope ?? "session",
 		extractEntities:
 			options.extractEntities ??

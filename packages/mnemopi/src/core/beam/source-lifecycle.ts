@@ -2,23 +2,30 @@
  * The lifecycle rule for memory rows and the rows derived from them.
  *
  * A working or episodic memory is retired once it is superseded (`memory_edit invalidate`)
- * or its `valid_until` instant has passed. Instants are compared, not strings: a stored
- * `valid_until` keeps whatever spelling it was written with (`Z`, `-02:00`, …), and
- * `julianday()` reads every ISO-8601 offset form. A `valid_until` that does not parse
- * does not retire its row.
+ * or expired. The expiry policy is `normalizeExpiry`'s (util/datetime.ts): a null
+ * `valid_until` never expires; one that parses expires at its instant; a non-null one that
+ * does not parse counts as expired. Writers and the migration at open store every expiry as
+ * a UTC `toISOString` instant; the SQL here still compares instants with `julianday()`, and
+ * counts a value `julianday()` cannot read as expired, so a row an older client wrote after
+ * the bank opened follows the same policy, failing closed.
  *
  * A fact, or a memoria projection, is retired with its source: the row with its source id
- * in either tier, so a retired row in either tier hides it. `importFromDict` skips a row
- * whose id the other tier already holds; `remember` and sleep consolidation mint fresh ids
- * (a caller-given `remember` id is not checked against the episodic tier). A derived row
+ * in either tier, so a retired row in either tier hides it. `importFromDict` refuses an
+ * import that would give the two tiers one id; `remember` and sleep consolidation mint fresh
+ * ids (a caller-given `remember` id is not checked against the episodic tier). A derived row
  * whose source no longer exists stays: nothing contradicts it.
  */
 
 import type { BeamMemoryState } from "./types";
 
+/** SQL true while the expiry in `column` has not passed (null: never). Binds the current time once. */
+export function unexpiredSql(column: string): string {
+	return `(${column} IS NULL OR COALESCE(julianday(${column}) > julianday(?), 0))`;
+}
+
 /** SQL true when the memory row at `alias` is retired. Binds the current time once. */
 export function retiredRowSql(alias: string): string {
-	return `(${alias}.superseded_by IS NOT NULL OR (${alias}.valid_until IS NOT NULL AND julianday(${alias}.valid_until) <= julianday(?)))`;
+	return `(${alias}.superseded_by IS NOT NULL OR (${alias}.valid_until IS NOT NULL AND COALESCE(julianday(${alias}.valid_until) <= julianday(?), 1)))`;
 }
 
 /**

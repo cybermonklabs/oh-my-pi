@@ -132,6 +132,29 @@ describe("CLI usage and operation failure parity", () => {
 		expect(importIo.stdout).not.toContain("Imported 0 memories");
 	});
 
+	it("refuses a legacy export that holds one id in both tiers, exiting non-zero and writing nothing", async () => {
+		// A bank made before ids were kept unique across tiers: a retired working row and a live episode share an id.
+		const exportPath = join(root, "legacy.json");
+		writeFileSync(
+			exportPath,
+			JSON.stringify({
+				working_memory: [
+					{ id: "shared", content: "retired working row", superseded_by: "elsewhere", valid_until: "2000-01-01T00:00:00.000Z" },
+				],
+				episodic_memory: [{ id: "shared", content: "live episode", summary_of: "" }],
+			}),
+		);
+		const io = capture();
+		expect(await runCli(["import", exportPath], io.context(join(root, "restored")))).toBe(1);
+		expect(io.stdout).toBe("");
+		expect(io.stderr).toContain("nothing was written");
+		expect(io.stderr).toContain("shared: working_memory and episodic_memory in the import");
+
+		const exportIo = capture();
+		expect(await cmdExport([join(root, "after.json")], exportIo.context(join(root, "restored")))).toBe(0);
+		expect(exportIo.stdout).toContain("Exported 0 working, 0 episodic");
+	});
+
 	it("bank validation errors are user-facing", async () => {
 		for (const [args, expected, code] of [
 			[["bank", "create", "bad/name"], "Invalid bank name", 2],

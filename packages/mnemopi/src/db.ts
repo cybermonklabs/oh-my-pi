@@ -109,6 +109,19 @@ export function loadExtensions(db: Database, extensions: string | readonly strin
 }
 
 export function transaction<T>(db: Database, fn: () => T): T {
+	return runTransaction(db, fn, "BEGIN DEFERRED");
+}
+
+/**
+ * Like {@link transaction}, but takes the write lock first (`BEGIN IMMEDIATE`), so what `fn`
+ * reads stays true until it commits: no other connection commits in between. Inside a caller's
+ * transaction it runs in that transaction.
+ */
+export function immediateTransaction<T>(db: Database, fn: () => T): T {
+	return runTransaction(db, fn, "BEGIN IMMEDIATE");
+}
+
+function runTransaction<T>(db: Database, fn: () => T, begin: "BEGIN DEFERRED" | "BEGIN IMMEDIATE"): T {
 	const txDb = db as TxDatabase;
 	let state = txDb[TX_STATE];
 	if (state !== undefined && state.depth > 0) {
@@ -122,7 +135,7 @@ export function transaction<T>(db: Database, fn: () => T): T {
 	// Caller-owned Bun/SQLite transactions already batch these writes; do not
 	// commit or roll them back from this helper.
 	if (db.inTransaction) return fn();
-	db.exec("BEGIN DEFERRED");
+	db.exec(begin);
 	state = { depth: 1 };
 	txDb[TX_STATE] = state;
 	try {

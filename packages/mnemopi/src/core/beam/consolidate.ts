@@ -1,6 +1,7 @@
 import type { SQLQueryBindings } from "bun:sqlite";
 import { logger } from "@oh-my-pi/pi-utils";
 import { polyphonicRecallEnabled } from "../../config";
+import { normalizeExpiry } from "../../util/datetime";
 import { generateId, stableMemoryId } from "../../util/ids";
 import { aaakEncode } from "../aaak";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
@@ -512,7 +513,7 @@ export function consolidateToEpisodic(
 			importance,
 			json(metadata),
 			sourceWmIds.join(","),
-			options.validUntil ?? null,
+			normalizeExpiry(options.validUntil ?? null),
 			scope,
 			beam.authorId,
 			beam.authorType,

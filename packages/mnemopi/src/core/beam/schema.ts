@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { immediateTransaction } from "../../db";
+import { normalizeExpiry } from "../../util/datetime";
 
 type PragmaTableInfoRow = {
 	name: string;
@@ -423,4 +425,41 @@ export function initBeam(db: Database): void {
 		"CREATE INDEX IF NOT EXISTS idx_triples_object ON triples(object)",
 		"CREATE INDEX IF NOT EXISTS idx_triples_valid_from ON triples(valid_from)",
 	]);
+	normalizeStoredExpiries(db);
+}
+
+/** GLOB for the stored form `normalizeExpiry` writes: a UTC instant in `toISOString` form. */
+const UTC_EXPIRY_GLOB =
+	"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z";
+
+/**
+ * Rewrites each working and episodic `valid_until` that is not in the stored form, by
+ * `normalizeExpiry`'s policy: a value `Date.parse` reads becomes its UTC instant, a non-null
+ * value that does not parse (the empty string included) becomes an expired instant, null
+ * stays null. Older writers stored an expiry as given, so one written with an offset compared
+ * as a different instant, and an unparseable one compared as a string. It runs at every open,
+ * because an older client sharing the bank can still write such a value.
+ *
+ * A read outside any transaction decides whether anything needs fixing, so opening a bank with
+ * nothing to fix takes no write lock. The rewrite reads again inside a transaction that holds
+ * the write lock, and each update is a compare-and-set on the value it read: an expiry another
+ * connection changed in between (an invalidation, say) is never overwritten.
+ */
+function normalizeStoredExpiries(db: Database): void {
+	const pending = (table: string) =>
+		db
+			.query(`SELECT id, valid_until FROM ${table} WHERE valid_until IS NOT NULL AND valid_until NOT GLOB ?`)
+			.all(UTC_EXPIRY_GLOB) as { id: string; valid_until: unknown }[];
+	const changes = (rows: readonly { id: string; valid_until: unknown }[]) =>
+		rows.flatMap(row => {
+			const validUntil = normalizeExpiry(String(row.valid_until));
+			return validUntil === row.valid_until ? [] : [{ id: row.id, from: row.valid_until, to: validUntil }];
+		});
+	for (const table of ["working_memory", "episodic_memory"] as const) {
+		if (changes(pending(table)).length === 0) continue;
+		const update = db.prepare(`UPDATE ${table} SET valid_until = ? WHERE id = ? AND valid_until = ?`);
+		immediateTransaction(db, () => {
+			for (const change of changes(pending(table))) update.run(change.to, change.id, change.from as string);
+		});
+	}
 }

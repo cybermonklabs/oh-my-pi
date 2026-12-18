@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { dataDir as configuredDataDir, dbPath as configuredDbPath } from "./config";
 import { BankManager, ValueError } from "./core/banks";
 import { BeamMemory } from "./core/beam";
+import { ImportIdConflictError } from "./core/beam/store";
 import type { ImportStats, RecallResult } from "./core/beam/types";
 import { runDiagnostics } from "./diagnose";
 import { main as runMcpMain } from "./mcp-server";
@@ -129,7 +130,7 @@ function formatImportStats(stats: ImportStats): string {
 		`${asCount(episodic.inserted)} episodic`,
 		`${asCount(scratchpad.inserted)} scratchpad`,
 		`${asCount(consolidation.inserted)} consolidation`,
-		`${asCount(working.skipped) + asCount(episodic.skipped) + asCount(working.id_conflicts) + asCount(episodic.id_conflicts)} skipped`,
+		`${asCount(working.skipped) + asCount(episodic.skipped)} skipped`,
 		`${asCount(working.overwritten) + asCount(episodic.overwritten)} overwritten`,
 	].join(", ");
 }
@@ -167,7 +168,13 @@ export const cmdImport: CommandHandler = (args, context) => {
 	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
 		fail("Import file must contain a Mnemopi export object", 1);
 	return withMemory(context, memory => {
-		const stats = memory.importFromDict(parsed as Record<string, unknown>);
+		let stats: ImportStats;
+		try {
+			stats = memory.importFromDict(parsed as Record<string, unknown>);
+		} catch (error) {
+			if (error instanceof ImportIdConflictError) fail(error.message, 1);
+			throw error;
+		}
 		out(context, `Imported ${formatImportStats(stats)} from ${inputPath}`);
 		return 0;
 	});

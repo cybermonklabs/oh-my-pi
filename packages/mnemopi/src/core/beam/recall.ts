@@ -22,7 +22,7 @@ import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
 import { cosineSimilarity } from "../vector-math";
-import { retiredRowSql, sourceLiveParams, sourceLiveSql } from "./source-lifecycle";
+import { retiredRowSql, sourceLiveParams, sourceLiveSql, unexpiredSql } from "./source-lifecycle";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
 type DbValue = string | number | null | Uint8Array;
@@ -457,7 +457,8 @@ function buildWhere(
 	options: RecallOptionsInternal,
 ): { where: string; params: DbValue[] } {
 	const prefix = tableAlias.length === 0 ? "" : `${tableAlias}.`;
-	const clauses = [`(${prefix}valid_until IS NULL OR ${prefix}valid_until > ?)`, `${prefix}superseded_by IS NULL`];
+	// The same expiry rule as fact visibility and the cache check (source-lifecycle.ts).
+	const clauses = [unexpiredSql(`${prefix}valid_until`), `${prefix}superseded_by IS NULL`];
 	const params: DbValue[] = [nowIso()];
 	const channelId = options.channelId ?? null;
 	const authorId = options.authorId ?? null;
@@ -535,7 +536,7 @@ function ftsRows(
 				`SELECT f.id, f.rank FROM fts_working f
 				 WHERE f.fts_working MATCH ?
 				   AND EXISTS (SELECT 1 FROM working_memory w WHERE w.id = f.id AND w.superseded_by IS NULL
-				       AND (w.valid_until IS NULL OR w.valid_until > ?))
+				       AND ${unexpiredSql("w.valid_until")})
 				 ORDER BY f.rank, f.id LIMIT ?`,
 				[ftsQuery(query, useSynonyms), nowIso(), limit],
 			);
@@ -545,7 +546,7 @@ function ftsRows(
 			`SELECT f.rowid, f.rank FROM fts_episodes f
 			 WHERE f.fts_episodes MATCH ?
 			   AND EXISTS (SELECT 1 FROM episodic_memory e WHERE e.rowid = f.rowid AND e.superseded_by IS NULL
-			       AND (e.valid_until IS NULL OR e.valid_until > ?))
+			       AND ${unexpiredSql("e.valid_until")})
 			 ORDER BY f.rank, f.rowid LIMIT ?`,
 			[ftsQuery(query, useSynonyms), nowIso(), limit],
 		);

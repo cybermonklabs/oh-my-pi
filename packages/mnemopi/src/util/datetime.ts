@@ -45,6 +45,31 @@ export function toUtcIso(value: Date = new Date()): string {
 	return normalizeDateTimeUtc(value).toISOString();
 }
 
+/** The stored form of a non-null expiry that does not parse: an instant long past, so it counts as expired. */
+export const UNPARSEABLE_EXPIRY = "1970-01-01T00:00:00.000Z";
+
+/** An ISO-8601 date-time with no zone, which `Date.parse` would read as local time. */
+const ZONELESS_ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
+/**
+ * A memory expiry (`valid_until`) as stored. One policy for every path that writes or reads
+ * an expiry (remember, import, consolidation, the migration at open, recall, fact visibility):
+ * - null means no expiry: the memory stays live;
+ * - a value `Date.parse` reads is stored as its UTC instant in `toISOString` form
+ *   (`…T05:30:00.000Z`), so comparing two stored expiries as strings compares instants. An
+ *   ISO date-time with no zone is read as UTC, as SQLite's date functions read it;
+ * - a non-null value that does not parse, the empty string included, counts as expired, and
+ *   is stored as {@link UNPARSEABLE_EXPIRY}. No value that hid a memory before can revive it.
+ */
+export function normalizeExpiry(value: string | Date | null | undefined): string | null {
+	if (value === null || value === undefined) return null;
+	const ms =
+		value instanceof Date
+			? value.getTime()
+			: Date.parse(ZONELESS_ISO_DATE_TIME.test(value) ? `${value.replace(" ", "T")}Z` : value);
+	return Number.isNaN(ms) ? UNPARSEABLE_EXPIRY : new Date(ms).toISOString();
+}
+
 export function recencyDecay(
 	timestamp: string | Date | null | undefined,
 	halflifeHours = recencyHalflifeHours(),

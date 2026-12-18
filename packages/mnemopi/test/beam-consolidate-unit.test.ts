@@ -14,7 +14,7 @@ import {
 	sleepAllSessions,
 } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
 import { factRecall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
-import { importFromDict } from "@oh-my-pi/pi-mnemopi/core/beam/store";
+import { ImportIdConflictError, importFromDict } from "@oh-my-pi/pi-mnemopi/core/beam/store";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "@oh-my-pi/pi-mnemopi/core/entities";
 import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
@@ -486,10 +486,12 @@ describe("beam consolidation free functions", () => {
 		});
 
 		// A retired episode with the live source's id, and a live one with the retired source's.
-		const stats = importFromDict(beam, { episodic_memory: [episode("live-src", "x"), episode("retired-src", null)] });
+		expect(() =>
+			importFromDict(beam, { episodic_memory: [episode("live-src", "x"), episode("retired-src", null)] }),
+		).toThrow(ImportIdConflictError);
 		const live = ["live-src"];
 		expect(visibleLabels(beam)).toEqual({ IE: live, TR: live, MR: live, facts: live });
-		expect(stats.episodic_memory).toMatchObject({ inserted: 0, id_conflicts: 2 });
+		expect(beam.db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({ count: 0 });
 	});
 
 	it("skips pattern fact extraction for oversized raw transcripts", () => {
