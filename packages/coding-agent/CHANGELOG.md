@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- Fixed a background job's live widget keeping the output of every job it ever read: a long `task` job's widget kept each finished child job's output (up to 256 Ki characters per job) after the job list dropped it, also for a subagent on a worker thread, and any line, key or capture a widget kept kept the whole text it was read with
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

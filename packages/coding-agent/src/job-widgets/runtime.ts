@@ -97,7 +97,9 @@ export class SourceLineReader {
 			}
 		}
 		const raw = (this.#partial + text).replace(/\r\n?/g, "\n").split("\n");
-		this.#partial = (raw.pop() ?? "").slice(0, MAX_LINE_CHARS * 2);
+		// Kept until the next read: a piece of this read's text would keep all of it.
+		const partial = (raw.pop() ?? "").slice(0, MAX_LINE_CHARS * 2);
+		this.#partial = partial.length > 0 ? detached(partial) : "";
 		if ((flush || !chunk.open) && this.#partial.length > 0) {
 			raw.push(this.#partial);
 			this.#partial = "";
@@ -144,6 +146,36 @@ function emptySeries(): WidgetSeries {
 		ring: [],
 		updatedAt: 0,
 	};
+}
+
+/**
+ * A copy of `text` that holds none of the string it was cut from. JSC keeps a slice or a split piece as a
+ * view of its whole parent, so a kept line would keep all the text read with it: a finished job's whole
+ * output when one refresh read it. Every string a runtime keeps past a refresh goes through here; the
+ * UTF-16 round trip keeps each code unit, a lone surrogate at a cut included.
+ */
+function detached(text: string): string {
+	return Buffer.from(text, "utf16le").toString("utf16le");
+}
+
+/** A pipe's or redirected file's source id (`pipe:3` or `file:…`, or a child job's `bg_2:pipe:3`). */
+const STREAM_SOURCE = /(?:^|:)(?:pipe|file):/;
+
+/**
+ * Whether `candidate`'s last line wins over `best`'s as the fallback stage: a pipe or redirected file over
+ * the job's own output, then the more recently active, then the later-made source (every source one
+ * refresh reads shares its time), whether `best` is still offered or retired.
+ */
+function lastLineWins(
+	candidate: Pick<SourceStats, "id" | "lastActiveAt" | "order">,
+	best: Pick<SourceStats, "id" | "lastActiveAt" | "order"> | undefined,
+): boolean {
+	if (!best) return true;
+	const isStream = STREAM_SOURCE.test(candidate.id);
+	const bestIsStream = STREAM_SOURCE.test(best.id);
+	if (isStream !== bestIsStream) return isStream;
+	if (candidate.lastActiveAt !== best.lastActiveAt) return candidate.lastActiveAt > best.lastActiveAt;
+	return candidate.order > best.order;
 }
 
 function pushMatch(
@@ -291,6 +323,8 @@ interface SourceStats {
 	lastActiveAt: number;
 	/** Non-empty lines per refresh within the rate window. */
 	recent: { t: number; n: number }[];
+	/** When the runtime first read the source, as a sequence number: the last tie-break of the stage. */
+	order: number;
 }
 
 /** What the author reads about one source. */
@@ -330,6 +364,16 @@ export interface JobWidgetViewContext {
 export class JobWidgetRuntime {
 	readonly #readers = new Map<string, SourceLineReader>();
 	readonly #stats = new Map<string, SourceStats>();
+	/**
+	 * What the view still reads of sources the job no longer offers, once their stats are gone: their
+	 * lines (for `totalLines`), their lines within the rate window (merged per refresh time, oldest
+	 * first), and the newest last line among them (for the fallback stage).
+	 */
+	#goneLines = 0;
+	readonly #goneRecent: { t: number; n: number }[] = [];
+	#goneLast: Pick<SourceStats, "id" | "lastLine" | "lastActiveAt" | "order"> | undefined;
+	/** The `order` the next source read for the first time gets. */
+	#nextOrder = 0;
 	readonly #fields = new Map<string, FieldState>();
 	/** Per source id: the matcher of the rules reading it; `null` when none does. */
 	readonly #matchers = new Map<string, SourceMatcher | null>();
@@ -376,7 +420,7 @@ export class JobWidgetRuntime {
 
 	/** Non-empty lines read across every source. */
 	get totalLines(): number {
-		let total = 0;
+		let total = this.#goneLines;
 		for (const stats of this.#stats.values()) total += stats.lines;
 		return total;
 	}
@@ -449,6 +493,7 @@ export class JobWidgetRuntime {
 					tail: [],
 					lastActiveAt: 0,
 					recent: [],
+					order: this.#nextOrder++,
 				};
 				this.#stats.set(source.id, stats);
 			}
@@ -458,7 +503,47 @@ export class JobWidgetRuntime {
 			this.#recordLines(stats, lines, t);
 			this.#matchLines(source.id, lines, t);
 		}
+		// A source missing from this list never comes back: a task job offers a child job's sources only
+		// while the job manager keeps that job. Its reader holds the source, and with it all of the source's
+		// retained text (a TextTap keeps 256 Ki characters); its stats and matcher grow with every child the
+		// task ever ran. Forget all three; what the view reads of its stats moves to the `#gone*` aggregates.
+		if (this.#readers.size > sources.length) {
+			const offered = new Set(sources.map(source => source.id));
+			for (const id of this.#readers.keys()) {
+				if (offered.has(id)) continue;
+				this.#readers.delete(id);
+				const stats = this.#stats.get(id);
+				if (stats) this.#retire(stats);
+				this.#stats.delete(id);
+				this.#matchers.delete(id);
+			}
+		}
+		let stale = 0;
+		while (stale < this.#goneRecent.length && this.#goneRecent[stale].t < t - RATE_WINDOW_MS) stale += 1;
+		if (stale > 0) this.#goneRecent.splice(0, stale);
 		return changed;
+	}
+
+	/** Fold the stats of a source the job no longer offers into the `#gone*` aggregates. */
+	#retire(stats: SourceStats): void {
+		this.#goneLines += stats.lines;
+		if (stats.recent.length > 0) {
+			const merged = [...this.#goneRecent, ...stats.recent].sort((a, b) => a.t - b.t);
+			this.#goneRecent.length = 0;
+			for (const entry of merged) {
+				const last = this.#goneRecent.at(-1);
+				if (last?.t === entry.t) last.n += entry.n;
+				else this.#goneRecent.push({ t: entry.t, n: entry.n });
+			}
+		}
+		if (stats.lastLine && lastLineWins(stats, this.#goneLast)) {
+			this.#goneLast = {
+				id: stats.id,
+				lastLine: stats.lastLine,
+				lastActiveAt: stats.lastActiveAt,
+				order: stats.order,
+			};
+		}
 	}
 
 	#recordLines(stats: SourceStats, lines: readonly string[], t: number): void {
@@ -469,14 +554,14 @@ export class JobWidgetRuntime {
 			if (lines[index].trim().length === 0) continue;
 			fresh += 1;
 			if (stats.head.length < SAMPLE_HEAD_LINES) {
-				stats.head.push(lines[index]);
+				stats.head.push(detached(lines[index]));
 				tailFrom = index + 1;
 			}
 		}
 		if (fresh === 0) return;
 		const newest: string[] = [];
 		for (let index = lines.length - 1; index >= tailFrom && newest.length < SAMPLE_TAIL_LINES; index--) {
-			if (lines[index].trim().length > 0) newest.push(lines[index]);
+			if (lines[index].trim().length > 0) newest.push(detached(lines[index]));
 		}
 		if (newest.length > 0) {
 			stats.lastLine = newest[0];
@@ -537,6 +622,9 @@ export class JobWidgetRuntime {
 		/** Lines of `tools` scanned for tool-call markers so far. */
 		let scanned = 0;
 		let offset = 0;
+		/** The copy of the matched line a series keeps, made once per line for all its rules and captures. */
+		let keptIndex = -1;
+		let keptLine = "";
 		for (let hit = 0; hit < hits.rules.length; hit++) {
 			const pattern = hits.rules[hit];
 			const start = offset;
@@ -549,6 +637,10 @@ export class JobWidgetRuntime {
 				if (line.startsWith(TOOL_CALL_MARK)) continue;
 			}
 			if (matched.at(-1) !== lineIndex) matched.push(lineIndex);
+			if (keptIndex !== lineIndex) {
+				keptLine = detached(line);
+				keptIndex = lineIndex;
+			}
 			for (const rule of entry.rules[pattern]) {
 				if (tools && this.#toolCall !== undefined) {
 					const seen = this.#ruleTools.get(rule.index);
@@ -563,10 +655,10 @@ export class JobWidgetRuntime {
 					const captured = line.slice(spans[at], spans[at + 1]);
 					const value = capture.text ? Number.NaN : parseWidgetValue(captured) * rule.scale;
 					// A capture holding no number is kept as text, so a status word still reaches grids.
-					if (Number.isFinite(value)) this.#push(capture.field, key, value, undefined, line, t);
-					else this.#push(capture.field, key, undefined, captured.trim(), line, t);
+					if (Number.isFinite(value)) this.#push(capture.field, key, value, undefined, keptLine, t);
+					else this.#push(capture.field, key, undefined, detached(captured.trim()), keptLine, t);
 				}
-				if (rule.count !== undefined) this.#push(rule.count, key, undefined, undefined, line, t);
+				if (rule.count !== undefined) this.#push(rule.count, key, undefined, undefined, keptLine, t);
 			}
 		}
 		if (tools) for (; scanned < lines.length; scanned++) this.#scanToolCall(lines[scanned]);
@@ -585,7 +677,7 @@ export class JobWidgetRuntime {
 			if (next >= 0 && matched[next] === index) continue;
 			const line = lines[index].trim();
 			if (line.length === 0) continue;
-			this.#lastUnmatchedLine = truncate(line, MAX_STAGE_CHARS);
+			this.#lastUnmatchedLine = detached(truncate(line, MAX_STAGE_CHARS));
 			break;
 		}
 	}
@@ -594,7 +686,7 @@ export class JobWidgetRuntime {
 	#scanToolCall(line: string): void {
 		if (!line.startsWith(TOOL_CALL_MARK)) return;
 		const tool = line.slice(TOOL_CALL_MARK.length).split(" ", 1)[0];
-		this.#toolCall = tool || undefined;
+		this.#toolCall = tool ? detached(tool) : undefined;
 	}
 
 	#push(
@@ -615,7 +707,7 @@ export class JobWidgetRuntime {
 		let series = field.keys.get(key);
 		if (!series) {
 			series = emptySeries();
-			field.keys.set(key, series);
+			field.keys.set(detached(key), series);
 		}
 		pushMatch(series, value, text, line, t);
 		if (series !== field.all) pushMatch(field.all, value, text, line, t);
@@ -675,6 +767,7 @@ export class JobWidgetRuntime {
 		for (const stats of this.#stats.values()) {
 			for (const entry of stats.recent) if (entry.t >= now - RATE_WINDOW_MS) recent += entry.n;
 		}
+		for (const entry of this.#goneRecent) if (entry.t >= now - RATE_WINDOW_MS) recent += entry.n;
 		const perSecond = recent / (rateWindowMs(now, this.startTime) / 1000);
 		return [
 			{
@@ -698,19 +791,9 @@ export class JobWidgetRuntime {
 	 * own output.
 	 */
 	#lastLine(): string | undefined {
-		let best: SourceStats | undefined;
-		let bestIsStream = false;
+		let best: Pick<SourceStats, "id" | "lastLine" | "lastActiveAt" | "order"> | undefined = this.#goneLast;
 		for (const stats of this.#stats.values()) {
-			if (!stats.lastLine) continue;
-			const isStream = /(?:^|:)(?:pipe|file):/.test(stats.id);
-			if (
-				!best ||
-				(isStream && !bestIsStream) ||
-				(isStream === bestIsStream && stats.lastActiveAt >= best.lastActiveAt)
-			) {
-				best = stats;
-				bestIsStream = isStream;
-			}
+			if (stats.lastLine && lastLineWins(stats, best)) best = stats;
 		}
 		return best?.lastLine ? truncate(best.lastLine.trim(), MAX_STAGE_CHARS) : undefined;
 	}
