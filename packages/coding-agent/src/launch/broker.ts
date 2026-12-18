@@ -27,6 +27,7 @@ import {
 import type { DaemonReadySpec, DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
 import { daemonProcessDomain, hasLiveDaemonProjectPresence, pruneDeadDaemonRuntimeDirs } from "./presence";
 import {
+	DAEMON_BROKER_CONNECT_TIMEOUT_MS,
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
 	DAEMON_PTY_COLUMNS,
@@ -64,6 +65,13 @@ const RESTART_BACKOFF_BASE_MS = 1_000;
  * it, so the broker gives the scope up instead.
  */
 const ENDPOINT_CHECK_MS = 5_000;
+/**
+ * How long an accepted connection may wait before its first request. A client sends one as soon as
+ * it connects; a connection still silent after this is closed and no longer keeps the broker.
+ */
+const FIRST_REQUEST_TIMEOUT_MS = 10_000;
+/** How long shutdown waits for each daemon it stops to exit before killing it. */
+const SHUTDOWN_STOP_GRACE_MS = 2_000;
 /**
  * Cap on terminal (exited/failed) daemons surfaced by `list`. Active daemons
  * are always shown in full; older history is truncated so the response stays
@@ -602,6 +610,16 @@ function connectPort(host: string, port: number): Promise<boolean> {
 	return promise;
 }
 
+/** One accepted connection's state. */
+interface BrokerConnection {
+	/** Whether a request with the broker's token has arrived on it. */
+	authenticated: boolean;
+	/** Whether its first request was refused: nothing more is read from it. */
+	refused: boolean;
+	/** Closes the connection if no request has authenticated it in time. */
+	firstRequestTimer: NodeJS.Timeout;
+}
+
 class DaemonBroker {
 	readonly #projectDir: string;
 	readonly #runtimeDir: string;
@@ -610,6 +628,8 @@ class DaemonBroker {
 	readonly #idleGraceMs: number;
 	readonly #restartBackoffBaseMs: number;
 	readonly #endpointCheckMs: number;
+	readonly #firstRequestTimeoutMs: number;
+	readonly #shutdownStopGraceMs: number;
 	/** The runtime dir as it was before startup acquired anything in it; unset where no endpoint file is watched. */
 	readonly #runtimeDirIdentity: Stats | undefined;
 	#endpointTimer: NodeJS.Timeout | undefined;
@@ -623,7 +643,6 @@ class DaemonBroker {
 	 * profile lock) or keeps running untracked.
 	 */
 	readonly #startingNames = new Map<string, Promise<void>>();
-	readonly #clients = new Set<IpcConnection>();
 	readonly #leases = new Map<string, { record: ManagedDaemon; socket: IpcConnection }>();
 	readonly #socketLeases = new Map<IpcConnection, Set<string>>();
 	/** Pre-lease clients have no release operation: one implicit keeper per adopted record and live socket. */
@@ -632,6 +651,7 @@ class DaemonBroker {
 	readonly #completionSubscriptions = new Map<string, string | undefined>();
 	readonly #pendingCompletions = new Map<string, Map<string, DaemonCompletionNotification>>();
 	readonly #finished = Promise.withResolvers<void>();
+	/** Every connection accepted and still open, authenticated or not: the broker is idle only while this is empty. */
 	readonly #sockets = new Set<IpcConnection>();
 	/** Abortable `wait`/follow-`logs` requests, keyed by wire request id, so a client can cancel its own poll. */
 	readonly #inFlight = new Map<string, { socket: IpcConnection; controller: AbortController }>();
@@ -639,6 +659,12 @@ class DaemonBroker {
 	/** Startup's record recovery, which shutdown() waits for so it can retire what recovery adopted. */
 	#recovery: Promise<void> | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
+	/**
+	 * No idle shutdown before this (performance.now()): the end of the connect window of the client
+	 * that started this broker. Cleared once a client authenticates; that client's leaving then
+	 * starts only the ordinary grace.
+	 */
+	#firstIdleNotBefore = 0;
 	#shuttingDown = false;
 
 	constructor(
@@ -648,6 +674,8 @@ class DaemonBroker {
 		idleGraceMs: number,
 		restartBackoffBaseMs: number,
 		endpointCheckMs: number,
+		firstRequestTimeoutMs: number,
+		shutdownStopGraceMs: number,
 		runtimeDirIdentity: Stats | undefined,
 	) {
 		this.#projectDir = projectDir;
@@ -657,6 +685,8 @@ class DaemonBroker {
 		this.#idleGraceMs = idleGraceMs;
 		this.#restartBackoffBaseMs = restartBackoffBaseMs;
 		this.#endpointCheckMs = endpointCheckMs;
+		this.#firstRequestTimeoutMs = firstRequestTimeoutMs;
+		this.#shutdownStopGraceMs = shutdownStopGraceMs;
 		this.#runtimeDirIdentity = runtimeDirIdentity;
 	}
 
@@ -691,6 +721,11 @@ class DaemonBroker {
 	 */
 	async #listen(onListening?: () => void): Promise<void> {
 		if (this.#shuttingDown) return;
+		// The client that started this broker may reach it only now, slowed by load, and dials for its
+		// whole connect window: no idle shutdown before that window ends, whatever connects and leaves
+		// meanwhile without authenticating, until a client authenticates. Set before the bind: the
+		// native listener accepts, and a client can authenticate, before listen() resolves.
+		this.#firstIdleNotBefore = performance.now() + DAEMON_BROKER_CONNECT_TIMEOUT_MS;
 		const server = await IpcServer.listen(
 			this.#endpoint,
 			{ framing: "lines", maxFrameBytes: MAX_REQUEST_BYTES },
@@ -728,7 +763,8 @@ class DaemonBroker {
 		for (const record of this.#records.values()) {
 			const detached = record.spec.detached && !record.stopRequested && record.snapshot.pid !== undefined;
 			try {
-				if (!detached && !terminalState(record.snapshot.state)) await this.#stopRecord(record, 2_000);
+				if (!detached && !terminalState(record.snapshot.state))
+					await this.#stopRecord(record, this.#shutdownStopGraceMs);
 			} catch (error) {
 				failures.push(error);
 			}
@@ -751,7 +787,6 @@ class DaemonBroker {
 		this.#legacyLeases.clear();
 		for (const socket of this.#sockets) socket.destroy();
 		this.#sockets.clear();
-		this.#clients.clear();
 		try {
 			await this.#server?.close();
 		} catch (error) {
@@ -773,24 +808,29 @@ class DaemonBroker {
 			return;
 		}
 		this.#sockets.add(socket);
-		let authenticated = false;
+		// A connection is a client on its way in until its first request is read: it keeps the broker.
+		clearTimeout(this.#idleTimer);
+		this.#idleTimer = undefined;
+		const connection: BrokerConnection = {
+			authenticated: false,
+			refused: false,
+			// A connection holds the broker before its first request only this long: a peer that
+			// stopped, or a caller that abandoned its first request, does not keep it alive.
+			firstRequestTimer: setTimeout(() => {
+				if (!connection.authenticated) socket.destroy();
+			}, this.#firstRequestTimeoutMs),
+		};
 		// Oversized requests (> MAX_REQUEST_BYTES) close the connection natively.
 		socket.start(
 			line => {
-				void this.#handleLine(socket, line, () => {
-					if (authenticated) return;
-					authenticated = true;
-					this.#clients.add(socket);
-					clearTimeout(this.#idleTimer);
-					this.#idleTimer = undefined;
-				});
+				if (!connection.refused) void this.#handleLine(socket, line, connection);
 			},
 			() => {
+				clearTimeout(connection.firstRequestTimer);
 				this.#sockets.delete(socket);
-				if (!authenticated) return;
-				this.#clients.delete(socket);
-				this.#dropSocketLeases(socket);
 				this.#scheduleIdleShutdown();
+				if (!connection.authenticated) return;
+				this.#dropSocketLeases(socket);
 				for (const [owner, registration] of this.#ownerSockets) {
 					if (registration.socket === socket) this.#ownerSockets.delete(owner);
 				}
@@ -804,7 +844,7 @@ class DaemonBroker {
 		);
 	}
 
-	async #handleLine(socket: IpcConnection, line: string, onAuthenticated: () => void): Promise<void> {
+	async #handleLine(socket: IpcConnection, line: string, connection: BrokerConnection): Promise<void> {
 		let id = "unknown";
 		try {
 			const decoded: unknown = JSON.parse(line);
@@ -812,9 +852,17 @@ class DaemonBroker {
 			// reaching a broker that predates it) must fail the caller's request, not strand it
 			// until the client-side timeout.
 			if (isRecord(decoded) && typeof decoded.id === "string") id = decoded.id;
+			// Authenticate before validating the rest, so such a request still authenticates its
+			// connection and the connection keeps serving the operations this broker knows.
+			if (!isRecord(decoded) || decoded.token !== this.#token) {
+				throw new Error("Daemon broker authentication failed");
+			}
+			if (!connection.authenticated) {
+				connection.authenticated = true;
+				clearTimeout(connection.firstRequestTimer);
+				this.#firstIdleNotBefore = 0;
+			}
 			const request = parseDaemonWireRequest(decoded);
-			if (request.token !== this.#token) throw new Error("Daemon broker authentication failed");
-			onAuthenticated();
 			for (const owner of request.completionUnsubscribes ?? []) {
 				const subscriptionId = this.#completionSubscriptions.get(owner);
 				if (
@@ -911,6 +959,13 @@ class DaemonBroker {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			socket.send(JSON.stringify({ id, ok: false, error: message }));
+			// A connection whose first request was unreadable or refused will be refused every time
+			// (its client read the token once, at connect): read nothing more from it, and end it once
+			// the answer is written, or it keeps the broker for as long as that client lives.
+			if (!connection.authenticated) {
+				connection.refused = true;
+				socket.end();
+			}
 		}
 	}
 
@@ -2220,27 +2275,30 @@ class DaemonBroker {
 	}
 
 	#scheduleIdleShutdown(): void {
-		if (this.#shuttingDown || this.#clients.size > 0) return;
+		if (this.#shuttingDown || this.#sockets.size > 0) return;
 		clearTimeout(this.#idleTimer);
-		this.#idleTimer = setTimeout(() => {
-			this.#idleTimer = undefined;
-			void (async () => {
-				const livePersistent = [...this.#records.values()].some(
-					record =>
-						(record.spec.persist || record.leasePolicy !== undefined) && !terminalState(record.snapshot.state),
-				);
-				if (this.#clients.size > 0 || livePersistent) return;
-				if (await hasLiveDaemonProjectPresence(this.#runtimeDir)) {
-					this.#scheduleIdleShutdown();
-					return;
-				}
-				if (this.#clients.size === 0) await this.shutdown();
-			})().catch(error => {
-				logger.warn("Daemon broker idle shutdown failed", {
-					error: error instanceof Error ? error.message : String(error),
+		this.#idleTimer = setTimeout(
+			() => {
+				this.#idleTimer = undefined;
+				void (async () => {
+					const livePersistent = [...this.#records.values()].some(
+						record =>
+							(record.spec.persist || record.leasePolicy !== undefined) && !terminalState(record.snapshot.state),
+					);
+					if (this.#sockets.size > 0 || livePersistent) return;
+					if (await hasLiveDaemonProjectPresence(this.#runtimeDir)) {
+						this.#scheduleIdleShutdown();
+						return;
+					}
+					if (this.#sockets.size === 0) await this.shutdown();
+				})().catch(error => {
+					logger.warn("Daemon broker idle shutdown failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
 				});
-			});
-		}, this.#idleGraceMs);
+			},
+			Math.max(this.#idleGraceMs, this.#firstIdleNotBefore - performance.now()),
+		);
 	}
 
 	/**
@@ -2300,6 +2358,10 @@ export interface DaemonBrokerStartOptions {
 	restartBackoffBaseMs?: number;
 	/** How often the broker checks that its socket file and runtime dir are still the ones it started with. */
 	endpointCheckMs?: number;
+	/** How long an accepted connection may wait before its first request; tests shorten it. */
+	firstRequestTimeoutMs?: number;
+	/** How long shutdown waits for a stopped daemon to exit before killing it; tests lengthen it. */
+	shutdownStopGraceMs?: number;
 	/**
 	 * Called once the broker accepts connections. An embedding host connects its
 	 * clients after this; a client that connects earlier finds no endpoint and
@@ -2360,6 +2422,8 @@ export async function startDaemonBrokerFromEnvironment(options: DaemonBrokerStar
 			idleGraceMs,
 			restartBackoffBaseMs,
 			options.endpointCheckMs ?? ENDPOINT_CHECK_MS,
+			options.firstRequestTimeoutMs ?? FIRST_REQUEST_TIMEOUT_MS,
+			options.shutdownStopGraceMs ?? SHUTDOWN_STOP_GRACE_MS,
 			runtimeDirIdentity,
 		);
 		const cancelCleanup = postmortem.register("daemon-broker", () => broker.shutdown());

@@ -24,6 +24,13 @@ export const DAEMON_RUNTIME_DIR_ENV = "OMP_DAEMON_RUNTIME_DIR";
 /** Optional environment key overriding last-client shutdown grace. */
 export const DAEMON_IDLE_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
 
+/**
+ * How long a client that found no broker keeps dialling, starting a broker again while none
+ * answers. A broker keeps at least this long before its first idle shutdown, so the client that
+ * started it reaches it within this window.
+ */
+export const DAEMON_BROKER_CONNECT_TIMEOUT_MS = 10_000;
+
 /** Time for a disconnected browser consumer to reconnect and retake its leases. */
 export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
 

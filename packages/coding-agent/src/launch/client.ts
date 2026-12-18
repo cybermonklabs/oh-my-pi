@@ -2,10 +2,19 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { getGlobalDaemonRuntimeDir, isEexist, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import {
+	getGlobalDaemonRuntimeDir,
+	isEexist,
+	isEnoent,
+	isRecord,
+	logger,
+	postmortem,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { brokerEnvFromParent, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
 import {
+	DAEMON_BROKER_CONNECT_TIMEOUT_MS,
 	DAEMON_BROKER_WORKER_ARG,
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
@@ -18,8 +27,22 @@ import {
 	parseDaemonWireMessage,
 } from "./protocol";
 
-const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_RETRY_MS = 50;
+/**
+ * Start a broker again when nothing has answered this long since the last start: the started one
+ * exits at once when another broker still holds the scope lease (one that is shutting down).
+ */
+const RESPAWN_MS = 1_000;
+/**
+ * How long a connect waits for the broker to answer the ping on its first connection before it
+ * also dials again; each further unanswered connection doubles it (1 s, 2 s, 4 s). Every unanswered
+ * connection stays open until one is answered or the connect window ends, so a listener that never
+ * answers delays a successor by one wait, and a slow broker's answer still counts.
+ */
+const FIRST_ANSWER_MS = 1_000;
+/** Bounds of the delay between reconnects that keep failing; it doubles from the first to the second. */
+const RECONNECT_MIN_MS = 50;
+const RECONNECT_MAX_MS = 2_000;
 const TOKEN_FILE = "broker.token";
 /** Delay before replaying a completion its sink failed to handle, without dropping browser leases. */
 const COMPLETION_RETRY_MS = 2_000;
@@ -105,7 +128,7 @@ async function readOrCreateToken(runtimeDir: string): Promise<string> {
 function requestTimeoutMs(operation: DaemonOperation): number {
 	switch (operation.op) {
 		case "start":
-			return (operation.spec.ready?.timeoutMs ?? CONNECT_TIMEOUT_MS) + 5_000;
+			return (operation.spec.ready?.timeoutMs ?? DAEMON_BROKER_CONNECT_TIMEOUT_MS) + 5_000;
 		case "open":
 			return (operation.awaitReady === false ? 0 : (operation.spec.ready?.timeoutMs ?? 0)) + 30_000;
 		case "wait":
@@ -141,6 +164,10 @@ class SocketDaemonClient implements DaemonBrokerClient {
 	#connectPromise: Promise<void> | undefined;
 	#closed = false;
 	#completionReconnectTimer: NodeJS.Timeout | undefined;
+	/** Delay before the next reconnect; reset by a request the broker served. */
+	#reconnectDelayMs = RECONNECT_MIN_MS;
+	/** Wakes every wait of a connect in progress when the client closes. */
+	readonly #closeWaiters = new Set<() => void>();
 
 	constructor(projectDir: string, runtimeDir: string, token: string, options: DaemonBrokerClientOptions) {
 		this.projectDir = projectDir;
@@ -208,6 +235,8 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			}),
 		);
 		const result = await promise;
+		// A served request shows the connection works: only now does the reconnect delay start over.
+		this.#reconnectDelayMs = RECONNECT_MIN_MS;
 		for (const owner of completionUnsubscribes) {
 			if (!this.#completionSinks.has(owner)) this.#completionUnsubscribes.delete(owner);
 		}
@@ -228,6 +257,8 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#reconnectSinks.clear();
 		this.#abandonedOpens.clear();
 		this.#socket?.destroy();
+		for (const wake of this.#closeWaiters) wake();
+		this.#closeWaiters.clear();
 		this.#completionSinks.clear();
 		this.#preservedCompletionOwners.clear();
 		this.#completionReplays.clear();
@@ -292,7 +323,8 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#completionReconnectTimer = setTimeout(() => {
 			this.#completionReconnectTimer = undefined;
 			this.#publishCompletionOwners();
-		}, CONNECT_RETRY_MS);
+		}, this.#reconnectDelayMs);
+		this.#reconnectDelayMs = Math.min(this.#reconnectDelayMs * 2, RECONNECT_MAX_MS);
 		this.#completionReconnectTimer.unref();
 	}
 
@@ -324,35 +356,166 @@ class SocketDaemonClient implements DaemonBrokerClient {
 	async #connectOnce(): Promise<void> {
 		// The broker authenticates against the token file it read at startup. A
 		// replacement broker may have started from a different file, or a deleted
-		// runtime dir may need a fresh one before any broker can start.
-		this.#token = await readOrCreateToken(this.#runtimeDir);
-		try {
-			this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
-			return;
-		} catch {
-			// No live broker. Multiple clients may race to spawn; the broker's
-			// process-owned lease selects one winner before any candidate touches
-			// the socket.
-		}
-		this.#spawnBroker();
+		// runtime dir may need a fresh one before any broker can start. A close stops
+		// the wait for this read, not the read itself, which ends on its own.
+		this.#token = await this.#untilClosed(readOrCreateToken(this.#runtimeDir));
 		// The monotonic clock: a step of the wall clock neither holds the wait for
-		// the broker past CONNECT_TIMEOUT_MS nor ends it early.
-		const deadline = performance.now() + CONNECT_TIMEOUT_MS;
-		let lastError: Error | undefined;
-		while (performance.now() < deadline) {
-			try {
-				this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
-				return;
-			} catch (error) {
-				lastError = toError(error);
-				await Bun.sleep(CONNECT_RETRY_MS);
+		// the broker past DAEMON_BROKER_CONNECT_TIMEOUT_MS nor ends it early.
+		const started = performance.now();
+		const deadline = started + DAEMON_BROKER_CONNECT_TIMEOUT_MS;
+		// Every connection dialled and not yet taken. Each stays open until one is taken or the window
+		// ends, so a slow broker's answer still wins while a successor is tried.
+		const candidates = new Set<IpcConnection>();
+		// Answered candidates, in answer order. One that has closed since is skipped when taking one.
+		const answered: IpcConnection[] = [];
+		let refused: Error | undefined;
+		// Settles at each answer, refusal or candidate end, then is armed again.
+		let changed = Promise.withResolvers<void>();
+		const notify = (): void => {
+			const settled = changed;
+			changed = Promise.withResolvers<void>();
+			settled.resolve();
+		};
+		/**
+		 * Make the first answered candidate still open this client's connection, in the one
+		 * synchronous step that checks it is open, so no close made from JavaScript (a close callback,
+		 * the client's own close) lands between the check and the install. A peer close the native
+		 * side records meanwhile can: that connection then dies just after it was taken, as one can
+		 * at any later moment. True once one is installed; a candidate that died before the check is
+		 * skipped. A refusal counts only when no answered candidate is open: a broker that serves the
+		 * client wins over another's refusal.
+		 */
+		const adoptAnswered = (): boolean => {
+			for (;;) {
+				const socket = answered.shift();
+				if (!socket) break;
+				if (socket.closed) {
+					candidates.delete(socket);
+					continue;
+				}
+				this.#adopt(socket, candidates);
+				return true;
 			}
+			if (refused) throw refused;
+			return false;
+		};
+		/**
+		 * Adopt an answered candidate, or give up once `ms` pass or `ended` settles. The wait ends on
+		 * its timer: a timer can fire slightly before the clock reaches its time, so a wait cut to the
+		 * window's end can end just before it (the callers' deadline checks account for that).
+		 */
+		const adoptNext = async (ms: number, ended?: Promise<void>): Promise<boolean> => {
+			const deadlineAt = performance.now() + Math.max(0, ms);
+			for (;;) {
+				if (adoptAnswered()) return true;
+				const left = deadlineAt - performance.now();
+				if (left <= 0) return false;
+				const elapsed = Promise.withResolvers<boolean>();
+				const timer = setTimeout(() => elapsed.resolve(true), left);
+				try {
+					const waits = [changed.promise.then(() => false), elapsed.promise];
+					if (ended) waits.push(ended.then(() => true));
+					if (await this.#untilClosed(Promise.race(waits))) return adoptAnswered();
+				} finally {
+					clearTimeout(timer);
+				}
+			}
+		};
+		let spawnedAt: number | undefined;
+		let answerMs = FIRST_ANSWER_MS;
+		let lastError: Error | undefined;
+		try {
+			for (;;) {
+				if (performance.now() >= deadline) break;
+				this.#throwIfClosed();
+				let dialled: IpcConnection | undefined;
+				let ended: Promise<void> | undefined;
+				try {
+					dialled = await this.#untilClosed(
+						IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }),
+						late => late.destroy(),
+					);
+					const socket = dialled;
+					// Owned from here: the close check before the greeting and every exit's cleanup
+					// both see it.
+					candidates.add(socket);
+					this.#throwIfClosed();
+					ended = this.#greet(socket, () => {
+						candidates.delete(socket);
+						notify();
+					}).then(
+						() => {
+							answered.push(socket);
+							notify();
+						},
+						(error: unknown) => {
+							if (error instanceof DaemonBrokerRejectedError) refused = error;
+							else lastError = toError(error);
+							notify();
+						},
+					);
+				} catch (error) {
+					if (this.#closed) throw error;
+					lastError = toError(error);
+				}
+				if (dialled) {
+					// An answer on any open candidate, this candidate's end, or this attempt's share of the
+					// window; then dial again beside the candidates still open.
+					if (await adoptNext(Math.min(answerMs, deadline - performance.now()), ended)) return;
+					if (candidates.has(dialled)) answerMs *= 2;
+				}
+				// An answer that arrived while this pass dialled is read before anything else, also after a
+				// failed dial: a broker is started only while nothing has answered.
+				if (adoptAnswered()) return;
+				const now = performance.now();
+				if (now >= deadline) break;
+				this.#throwIfClosed();
+				// Start a broker when none listens, and again while nothing answers: the one started may
+				// have lost the scope lease to a broker that was shutting down. Multiple clients may race
+				// to spawn; the broker's process-owned lease selects one winner before any candidate
+				// touches the socket. Only while a dial can still follow the wait after the start.
+				const due = spawnedAt === undefined ? !dialled : now - spawnedAt >= RESPAWN_MS;
+				if (due && deadline - now > CONNECT_RETRY_MS) {
+					this.#spawnBroker();
+					spawnedAt = now;
+				}
+				if (await adoptNext(Math.min(CONNECT_RETRY_MS, deadline - performance.now()))) return;
+			}
+		} finally {
+			for (const socket of candidates) socket.destroy();
 		}
 		throw new Error(
-			`Failed to start daemon broker at ${this.#endpoint} after ${CONNECT_TIMEOUT_MS / 1000}s: ` +
+			`Failed to start daemon broker at ${this.#endpoint} after ${DAEMON_BROKER_CONNECT_TIMEOUT_MS / 1000}s: ` +
 				`${lastError?.message ?? "socket unavailable"}. Scope: ${this.#runtimeDir}. ` +
 				"Run `omp --smoke-test` to verify broker startup, or `omp ps` to inspect supervised processes.",
 		);
+	}
+
+	#throwIfClosed(): void {
+		if (this.#closed) throw new Error("Daemon broker client is closed");
+	}
+
+	/**
+	 * `work`'s outcome, or a rejection as soon as the client closes. A value `work` yields after the
+	 * close goes to `discard`.
+	 */
+	#untilClosed<T>(work: Promise<T>, discard?: (late: T) => void): Promise<T> {
+		const { promise, resolve, reject } = Promise.withResolvers<T>();
+		const wake = (): void => reject(new Error("Daemon broker client is closed"));
+		if (this.#closed) wake();
+		else this.#closeWaiters.add(wake);
+		work.then(
+			value => {
+				this.#closeWaiters.delete(wake);
+				if (this.#closed) discard?.(value);
+				else resolve(value);
+			},
+			(error: unknown) => {
+				this.#closeWaiters.delete(wake);
+				reject(error);
+			},
+		);
+		return promise;
 	}
 
 	#spawnBroker(): void {
@@ -373,18 +536,73 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		child.unref();
 	}
 
-	#bindSocket(socket: IpcConnection): void {
-		this.#socket = socket;
+	/**
+	 * Resolves once the broker answers a ping on `socket`. A broker that is shutting down, or that
+	 * closed the connection before reading it, has taken no request, so a close before that answer
+	 * is a failed dial and the caller dials again; a ping is safe to repeat, and every broker answers
+	 * one. A refused ping (another token) rejects with the broker's error. `onCandidateClosed` runs
+	 * when the connection closes before it became this client's connection.
+	 */
+	#greet(socket: IpcConnection, onCandidateClosed: () => void): Promise<void> {
+		const helloId = crypto.randomUUID();
+		const greeted = Promise.withResolvers<void>();
+		let greeting = true;
+		const fail = (error: Error): void => {
+			if (!greeting) return;
+			greeting = false;
+			greeted.reject(error);
+			socket.destroy();
+		};
 		socket.start(
-			line => this.#onLine(line),
+			line => {
+				if (greeting) {
+					let answer: unknown;
+					try {
+						answer = JSON.parse(line);
+					} catch {
+						answer = undefined;
+					}
+					if (isRecord(answer) && answer.id === helloId) {
+						if (answer.ok !== true) {
+							const reason =
+								typeof answer.error === "string" ? answer.error : "Daemon broker refused the client";
+							fail(new DaemonBrokerRejectedError(reason));
+							return;
+						}
+						greeting = false;
+						greeted.resolve();
+						return;
+					}
+				}
+				this.#onLine(line);
+			},
 			() => {
-				if (this.#socket !== socket) return;
+				fail(new Error("Daemon broker closed the connection before answering"));
+				if (this.#socket !== socket) {
+					onCandidateClosed();
+					return;
+				}
 				this.#socket = undefined;
 				this.#abandonedOpens.clear();
 				this.#rejectPending(new Error("Daemon broker connection closed"));
 				this.#scheduleReconnect();
 			},
 		);
+		socket.send(JSON.stringify({ id: helloId, token: this.#token, unitLeases: true, operation: { op: "ping" } }));
+		return greeted.promise;
+	}
+
+	/**
+	 * Make the answered `socket` this client's connection, unless the client closed meanwhile (the
+	 * socket then stays a candidate, which the caller closes), and close every other candidate in the
+	 * same step.
+	 */
+	#adopt(socket: IpcConnection, candidates: Set<IpcConnection>): void {
+		this.#throwIfClosed();
+		candidates.delete(socket);
+		this.#socket = socket;
+		for (const other of candidates) other.destroy();
+		candidates.clear();
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;
 		if (reconnected) {
