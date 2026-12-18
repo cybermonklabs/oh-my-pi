@@ -574,6 +574,7 @@ import { checkCodexBalance, readResetMarker, resetLockPath, withResetFence } fro
 import {
 	areCandidatesOf,
 	type ModelCandidates,
+	resolvePrewalkSelector,
 	resolveTypedModelSelector,
 	type ServingModel,
 	type TypedModelSelectorResolution,
@@ -4936,14 +4937,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences,
-	 * and, where the selector names no model this session may start on, the chain of the selector
-	 * ({@link resolveTypedModelSelector}). Its notice (`Prewalk.fallbackOf`) is the caller's to show once it commits
+	 * Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences, a list
+	 * entry by entry, and, where the selector names no model this session may start on, the chain of the selector
+	 * ({@link resolvePrewalkSelector}). Its notice (`Prewalk.fallbackOf`) is the caller's to show once it commits
 	 * the arm: a no-op or withdrawn arm shows nothing.
 	 */
 	#resolvePrewalkTarget(selector: string): Prewalk | string {
 		const scoped = this.scopedModels.map(entry => entry.model);
-		const resolved = resolveTypedModelSelector({
+		const resolved = resolvePrewalkSelector({
 			selector,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,

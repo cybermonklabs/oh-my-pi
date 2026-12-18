@@ -31,7 +31,11 @@ import {
 	concreteThinkingLevel,
 	resolveThinkingLevelForModel,
 } from "@oh-my-pi/pi-tui/thinking";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
+import {
+	normalizeModelPatternList,
+	resolveConfiguredModelPatterns,
+	resolveModelRoleValue,
+} from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 import { MODEL_CANDIDATES_ENTRY_TYPE, type ModelFallbackOf, type SessionEntry } from "./session-entries";
 import { cfgRetryFallbackChains, cfgRetryModelFallback, type RetrySettings } from "./settings";
@@ -345,6 +349,30 @@ export function resolveTypedModelSelector(args: {
 		roleLookup,
 	});
 	return served ? { ...resolved, ...served, error: undefined } : resolved;
+}
+
+/**
+ * Resolves a prewalk target (`--prewalk-into`, `prewalk.into`, `prewalk.autoTarget`, `/prewalk`), which may be a
+ * comma-separated list (`a,b`), entry by entry in order, each through {@link resolveTypedModelSelector}: the first
+ * entry that names a model with credentials arms; where none does, the first entry whose chain serves arms that
+ * chain's entry, with its notice. This is the order a role whose value is the same list resolves in (`resolveCliModel`
+ * prefers a model with credentials among all the role's patterns before its chain). With neither, the first entry's
+ * resolution stands, with its refusal. A launch target and a typed one both resolve here, so the two agree on a list
+ * as they do on one selector.
+ */
+export function resolvePrewalkSelector(
+	args: Parameters<typeof resolveTypedModelSelector>[0],
+): TypedModelSelectorResolution {
+	const entries = normalizeModelPatternList(args.selector);
+	if (entries.length <= 1) return resolveTypedModelSelector(args);
+	const resolutions = entries.map(selector => resolveTypedModelSelector({ ...args, selector }));
+	return (
+		resolutions.find(
+			resolved => resolved.model && !resolved.fallbackOf && args.modelRegistry.hasConfiguredAuth(resolved.model),
+		) ??
+		resolutions.find(resolved => resolved.model && resolved.fallbackOf) ??
+		resolutions[0]
+	);
 }
 
 /**

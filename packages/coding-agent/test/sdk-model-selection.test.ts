@@ -18,6 +18,7 @@ import {
 	getModelMatchPreferences,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelScope,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -1670,12 +1671,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 			});
 
-			// A launch prewalk target and a typed `/prewalk` decide a role the same way, by construction: the launch
-			// resolves its target through `resolveTypedModelSelector`, with the role as the launch read it. Each role
-			// shape goes through the launch (live, and deferred until extensions load) and through `/prewalk` at a
-			// session, for `@default`, bare `default` and `@review`; every pair must agree on the armed model and the
-			// kind of message. `openai` is keyed and lists its other models; the role's chain names keyed
-			// openai/gpt-4-turbo; the launch passes `--model openai/gpt-4`, which rewrites `default`.
+			// A launch prewalk target and a typed `/prewalk` decide a target the same way, by construction: both resolve
+			// it through `resolvePrewalkSelector` (a list entry by entry, each through `resolveTypedModelSelector`), the
+			// launch with the role as the launch read it. Each case goes through the launch (live, and deferred until
+			// extensions load) and through `/prewalk` at a session; every pair must agree on the armed model and the kind
+			// of message, and give the case's expected outcome. `openai` is keyed and lists its other models; the chain
+			// names keyed openai/gpt-4-turbo; the launch passes `--model openai/gpt-4`, which rewrites `default`.
 			describe("a role target decided the same at launch and typed", () => {
 				const gemini = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
 				if (!gemini) throw new Error("Expected a bundled google gemini model");
@@ -1784,26 +1785,39 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					preloadedCustomToolPaths: [],
 					toolNames: ["read"],
 				};
-				/** What `path` arms for `target` under `shape`, and the kind of message it gave. */
-				const decide = (shape: RoleShape, spelling: (typeof spellings)[number], path: Path) =>
+				/** A prewalk target and the settings it is decided under. */
+				interface PrewalkCase {
+					/** The row's first column. */
+					name: string;
+					target: string;
+					/** `modelRoles` as the launch reads them, before `--model` rewrites `default`. */
+					roles: Record<string, string>;
+					chains: Record<string, string[]>;
+					disabledProviders: string[];
+					keys: string[];
+					/** What every path must arm and the kind of message it must give, as `<armed>, <kind>`. */
+					expected: string;
+				}
+				/** What `path` arms for a case's target, and the kind of message it gave. */
+				const decide = (prewalkCase: PrewalkCase, path: Path) =>
 					withoutAmbientCredentials(async () => {
 						const authStorage = createInMemoryAuthStorage();
 						authStoragesToClose.push(authStorage);
 						const modelRegistry = registryWith(authStorage, {});
-						for (const provider of shape.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
-						const roles: Record<string, string> = { [spelling.role]: shape.value };
+						for (const provider of prewalkCase.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
+						const roles = { ...prewalkCase.roles };
 						// The deferred launch runs after `--model` rewrote `default`.
-						if (path === "deferred" && spelling.role === "default") roles.default = start;
+						if (path === "deferred" && roles.default !== undefined) roles.default = start;
 						const settings = Settings.isolated({
 							modelRoles: roles,
-							"retry.fallbackChains": { [spelling.role]: [chainEntry] },
-							disabledProviders: shape.disabledProviders,
+							"retry.fallbackChains": prewalkCase.chains,
+							disabledProviders: prewalkCase.disabledProviders,
 						});
 						const messages: string[] = [];
 						let options: Partial<Parameters<typeof createAgentSession>[0]>;
 						if (path === "launch") {
 							options = await buildCliSessionOptions(
-								parseArgs(["--model", start, "--prewalk-into", spelling.target]),
+								parseArgs(["--model", start, "--prewalk-into", prewalkCase.target]),
 								[],
 								SessionManager.inMemory(tempDir),
 								modelRegistry,
@@ -1811,18 +1825,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								warning => messages.push(warning),
 							);
 						} else if (path === "deferred") {
+							// What main.ts hands the deferred launch: the target's patterns, and its role as the launch read it.
 							const lookup = {
-								getModelRole: (name: string) =>
-									name === spelling.role ? shape.value : settings.getModelRole(name),
+								getModelRole: (name: string) => prewalkCase.roles[name] ?? settings.getModelRole(name),
 							};
-							const targetSelector = spelling.target === "default" ? shape.value : spelling.target;
+							const { target } = prewalkCase;
+							const targetSelector = target === "default" ? (prewalkCase.roles.default ?? target) : target;
 							const configured = resolveConfiguredModelPatterns(targetSelector, lookup);
+							const roleName = target === "default" ? "default" : resolveExplicitModelRole(target, lookup);
 							options = {
 								modelPattern: start,
 								deferredPrewalk: {
-									target: spelling.target,
+									target,
 									patterns: configured.length > 0 ? configured : [targetSelector],
-									role: { name: spelling.role, value: shape.value },
+									role:
+										roleName === undefined
+											? undefined
+											: { name: roleName, value: lookup.getModelRole(roleName) },
 								},
 							};
 						} else {
@@ -1839,7 +1858,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						});
 						try {
 							if (path === "typed") {
-								await executeAcpBuiltinSlashCommand(`/prewalk ${spelling.target}`, {
+								await executeAcpBuiltinSlashCommand(`/prewalk ${prewalkCase.target}`, {
 									session,
 									sessionManager: session.sessionManager,
 									settings,
@@ -1861,32 +1880,30 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							vi.restoreAllMocks();
 						}
 					});
-
-				test("every role shape arms the same model with the same kind of message on every path", async () => {
+				/**
+				 * Runs each case through the launch, the deferred launch and `/prewalk`, prints the table, and fails on a
+				 * launch path that disagrees with `/prewalk` or on any outcome other than the case's `expected`.
+				 */
+				const expectSameOnEveryPath = async (cases: PrewalkCase[]) => {
 					const rows: string[] = [];
 					const disagreements: string[] = [];
 					const unexpected: string[] = [];
-					for (const shape of shapes) {
-						const want =
-							shape.expected === "chain served" ? `${chainEntry}, chain served` : "none, provider disabled";
-						for (const spelling of spellings) {
-							const typed = await decide(shape, spelling, "typed");
-							if (`${typed.armed}, ${typed.kind}` !== want) {
-								unexpected.push(`${shape.name} / ${spelling.target} / typed: ${typed.armed}, ${typed.kind}`);
+					for (const prewalkCase of cases) {
+						const label = `${prewalkCase.name} / ${prewalkCase.target}`;
+						const typed = await decide(prewalkCase, "typed");
+						if (`${typed.armed}, ${typed.kind}` !== prewalkCase.expected) {
+							unexpected.push(`${label} / typed: ${typed.armed}, ${typed.kind}`);
+						}
+						for (const path of ["launch", "deferred"] as const) {
+							const launched = await decide(prewalkCase, path);
+							rows.push(
+								`| ${prewalkCase.name} | ${prewalkCase.target} | ${path} | ${launched.armed}, ${launched.kind} | ${typed.armed}, ${typed.kind} |`,
+							);
+							if (launched.armed !== typed.armed || launched.kind !== typed.kind) {
+								disagreements.push(`${label} / ${path}`);
 							}
-							for (const path of ["launch", "deferred"] as const) {
-								const launched = await decide(shape, spelling, path);
-								rows.push(
-									`| ${shape.name} | ${spelling.target} | ${path} | ${launched.armed}, ${launched.kind} | ${typed.armed}, ${typed.kind} |`,
-								);
-								if (launched.armed !== typed.armed || launched.kind !== typed.kind) {
-									disagreements.push(`${shape.name} / ${spelling.target} / ${path}`);
-								}
-								if (`${launched.armed}, ${launched.kind}` !== want) {
-									unexpected.push(
-										`${shape.name} / ${spelling.target} / ${path}: ${launched.armed}, ${launched.kind}`,
-									);
-								}
+							if (`${launched.armed}, ${launched.kind}` !== prewalkCase.expected) {
+								unexpected.push(`${label} / ${path}: ${launched.armed}, ${launched.kind}`);
 							}
 						}
 					}
@@ -1898,6 +1915,72 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						].join("\n"),
 					);
 					expect({ disagreements, unexpected }).toEqual({ disagreements: [], unexpected: [] });
+				};
+
+				test("every role shape arms the same model with the same kind of message on every path", async () => {
+					await expectSameOnEveryPath(
+						shapes.flatMap(shape =>
+							spellings.map(spelling => ({
+								name: shape.name,
+								target: spelling.target,
+								roles: { [spelling.role]: shape.value },
+								chains: { [spelling.role]: [chainEntry] },
+								disabledProviders: shape.disabledProviders,
+								keys: shape.keys,
+								expected:
+									shape.expected === "chain served"
+										? `${chainEntry}, chain served`
+										: "none, provider disabled",
+							})),
+						),
+					);
+				}, 600_000);
+
+				// A target that is a list (`a,b`) is read entry by entry, in the order a role with the same value is: the
+				// first entry that names a model with credentials arms, else the first entry whose chain serves; with
+				// neither, the first entry's refusal stands.
+				test("a list target arms its first model with credentials, else its first chain that serves, on every path", async () => {
+					const keyedOpenai = "openai/gpt-4o";
+					const list = (fields: Pick<PrewalkCase, "name" | "target" | "expected"> & Partial<PrewalkCase>) => ({
+						roles: {},
+						chains: {},
+						disabledProviders: [],
+						keys: [],
+						...fields,
+					});
+					await expectSameOnEveryPath([
+						// The control: one entry, a model with credentials.
+						list({ name: "one keyed model", target: keyedOpenai, expected: `${keyedOpenai}, none` }),
+						list({
+							name: "list: disabled keyed, then keyed",
+							target: `${keyed},${keyedOpenai}`,
+							disabledProviders: ["anthropic"],
+							keys: ["anthropic"],
+							expected: `${keyedOpenai}, none`,
+						}),
+						list({
+							name: "list: keyless, then keyed",
+							target: `${keyless},${keyedOpenai}`,
+							expected: `${keyedOpenai}, none`,
+						}),
+						list({
+							name: "list: keyless with a chain, then keyed",
+							target: `${keyless},${keyedOpenai}`,
+							chains: { [keyless]: [chainEntry] },
+							expected: `${keyedOpenai}, none`,
+						}),
+						list({
+							name: "list: refused copy with a chain, then keyless",
+							target: `${flat.id},${keyless}`,
+							chains: { [flat.id]: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+						}),
+						list({
+							name: "list: nothing serves",
+							target: `${keyless},openai/absent-model-xyz-42`,
+							expected: "none, no API key",
+						}),
+					]);
 				}, 600_000);
 			});
 

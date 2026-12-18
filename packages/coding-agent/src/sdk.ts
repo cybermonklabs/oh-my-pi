@@ -273,7 +273,7 @@ import {
 	registrySwapCredentials,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
-	resolveTypedModelSelector,
+	resolvePrewalkSelector,
 	roleChainContext,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
@@ -1431,10 +1431,11 @@ export interface PrewalkTargetRole {
  * Resolve prewalk with the same ordering before and after extension registration. The patterns are walked for
  * discovery only (a provider-qualified pattern the catalog lacks refreshes its provider, or defers the target until
  * extensions load); the target itself is then decided by the resolution a typed `/prewalk` target gets
- * ({@link resolveTypedModelSelector}), so the two paths agree on every target: a model with credentials arms; a
- * refused copy, a model without credentials or a role whose models cannot serve arms its chain's first usable entry,
- * with its notice as the first warning; otherwise prewalk is disabled with the typed path's reason. A role target
- * (`role`) is resolved with the role as the launch read it, not as settings `--model` rewrote name it.
+ * ({@link resolvePrewalkSelector}: a list entry by entry, each as `resolveTypedModelSelector` decides it), so the two
+ * paths agree on every target: a model with credentials arms; a refused copy, a model without credentials or a role
+ * whose models cannot serve arms its chain's first usable entry, with its notice as the first warning; otherwise
+ * prewalk is disabled with the typed path's reason. A role target (`role`) is resolved with the role as the launch
+ * read it, not as settings `--model` rewrote name it.
  */
 export async function resolvePrewalkTarget(
 	patterns: readonly string[],
@@ -1480,7 +1481,7 @@ export async function resolvePrewalkTarget(
 		if (usable(resolveCandidate(pattern))) break;
 	}
 
-	const resolved = resolveTypedModelSelector({
+	const resolved = resolvePrewalkSelector({
 		selector: target,
 		settings,
 		modelRegistry,

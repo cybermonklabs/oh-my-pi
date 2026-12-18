@@ -21,7 +21,11 @@ import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
-import { resolveTypedModelSelector, type TypedModelSelectorResolution } from "../session/retry-fallback-chains";
+import {
+	resolvePrewalkSelector,
+	resolveTypedModelSelector,
+	type TypedModelSelectorResolution,
+} from "../session/retry-fallback-chains";
 import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { commandConsumed, errorMessage, usage } from "./helpers/parse";
@@ -53,15 +57,17 @@ export function refreshStatusLine(ctx: InteractiveModeContext): void {
  * and `:level` thinking suffixes. Unqualified selectors prefer the session's
  * `--models` scope, else the authenticated set, before the full catalog. A selector that names no
  * model the session may start on is served by its own fallback chain, with a `fallbackOf` whose
- * notice to show and which the selection records ({@link resolveTypedModelSelector}).
+ * notice to show and which the selection records ({@link resolveTypedModelSelector}). A `/prewalk` target passes
+ * {@link resolvePrewalkSelector}, which resolves a list entry by entry, as a launch target does.
  */
 function resolveSessionModelSelector(
 	selector: string,
 	session: AgentSession,
 	settings: Settings,
+	resolve: typeof resolveTypedModelSelector = resolveTypedModelSelector,
 ): TypedModelSelectorResolution {
 	const scoped = session.scopedModels.map(entry => entry.model);
-	return resolveTypedModelSelector({
+	return resolve({
 		selector,
 		settings,
 		modelRegistry: session.modelRegistry,
@@ -767,7 +773,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return commandConsumed();
 			}
 			const into = (restart ? args[1] : args[0]) ?? cfgPrewalkInto.get(runtime.settings);
-			const target = resolveSessionModelSelector(into, runtime.session, runtime.settings);
+			const target = resolveSessionModelSelector(into, runtime.session, runtime.settings, resolvePrewalkSelector);
 			if (target.error || !target.model) {
 				return usage(target.error ?? `Model "${into}" not found`, runtime);
 			}
