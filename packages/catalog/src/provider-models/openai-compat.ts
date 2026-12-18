@@ -4345,6 +4345,15 @@ export interface LmStudioNativeModelMetadataOptions {
 	signal?: AbortSignal;
 }
 
+/**
+ * The bodies of LM Studio's native listings, `/api/v0/models` and `/api/v1/models`: each the answer's bytes, or null
+ * when that listing did not answer with a 2xx status or its read failed.
+ */
+export interface LmStudioNativeModelBodies {
+	v0: ArrayBuffer | null;
+	v1: ArrayBuffer | null;
+}
+
 const LM_STUDIO_NATIVE_METADATA_TIMEOUT_MS = 250;
 
 function toLmStudioNativeBaseUrl(baseUrl: string): string {
@@ -4429,51 +4438,82 @@ function getLmStudioNativeContextWindow(entry: Record<string, unknown>): number 
 }
 
 /**
+ * Reads the bodies of LM Studio's native listings. A caller that bounds the probe with `signal` keeps only these reads
+ * under its deadline and parses them after it ({@link parseLmStudioNativeModelMetadata}): the parse runs in event-loop
+ * slices and may wait for later turns, which must not count against the endpoint's answer.
+ */
+export async function fetchLmStudioNativeModelBodies(
+	baseUrl: string,
+	fetchImpl: FetchImpl = fetch,
+	options?: LmStudioNativeModelMetadataOptions,
+): Promise<LmStudioNativeModelBodies> {
+	const nativeBaseUrl = toLmStudioNativeBaseUrl(baseUrl);
+	const fetchBody = async (path: string): Promise<ArrayBuffer | null> => {
+		try {
+			const response = await fetchImpl(`${nativeBaseUrl}${path}`, {
+				method: "GET",
+				headers: { Accept: "application/json", ...options?.headers },
+				signal: options?.signal,
+			});
+			return response.ok ? await response.arrayBuffer() : null;
+		} catch {
+			return null;
+		}
+	};
+	// Builds without the v1 listing answer 404 there and keep v0 metadata alone.
+	const [v0, v1] = await Promise.all([fetchBody("/api/v0/models"), fetchBody("/api/v1/models")]);
+	return { v0, v1 };
+}
+
+/** Parses the native listings' bodies into metadata keyed by model id; null when neither listing has any. */
+export async function parseLmStudioNativeModelMetadata(
+	bodies: LmStudioNativeModelBodies,
+): Promise<Map<string, LmStudioNativeModelMetadata> | null> {
+	const parse = async (body: ArrayBuffer | null): Promise<unknown> => {
+		if (body === null) return null;
+		try {
+			return await parseJsonBytesInSlices(body);
+		} catch {
+			return null;
+		}
+	};
+	const v0 = await parse(bodies.v0);
+	const decisions = getLmStudioV1DecisionModels(await parse(bodies.v1));
+	if ((!isRecord(v0) || !Array.isArray(v0.data)) && decisions.size === 0) {
+		return null;
+	}
+	const metadata = new Map<string, LmStudioNativeModelMetadata>();
+	for (const entry of isRecord(v0) && Array.isArray(v0.data) ? v0.data : []) {
+		if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) {
+			continue;
+		}
+		const contextWindow = getLmStudioNativeContextWindow(entry);
+		metadata.set(entry.id, {
+			input: getLmStudioNativeInput(entry),
+			...(contextWindow === undefined ? {} : { contextWindow }),
+			...(getLmStudioModelType(entry) === "decision" ? { decision: true as const } : {}),
+		});
+	}
+	for (const [id, model] of decisions) {
+		metadata.set(id, model);
+	}
+	return metadata;
+}
+
+/**
  * Fetches LM Studio native model metadata used to mark VLM models as
- * image-capable and decision models as judges.
+ * image-capable and decision models as judges. With `options.signal` the caller's signal bounds the reads; without
+ * it, the probe's own timeout does.
  */
 export async function fetchLmStudioNativeModelMetadata(
 	baseUrl: string,
 	fetchImpl: FetchImpl = fetch,
 	options?: LmStudioNativeModelMetadataOptions,
 ): Promise<Map<string, LmStudioNativeModelMetadata> | null> {
-	const nativeBaseUrl = toLmStudioNativeBaseUrl(baseUrl);
-	const fetchJson = async (path: string, signal?: AbortSignal): Promise<unknown> => {
-		try {
-			const response = await fetchImpl(`${nativeBaseUrl}${path}`, {
-				method: "GET",
-				headers: { Accept: "application/json", ...options?.headers },
-				signal,
-			});
-			return response.ok ? await readJsonInSlices(response) : null;
-		} catch {
-			return null;
-		}
-	};
-	const fetchMetadata = async (signal?: AbortSignal): Promise<Map<string, LmStudioNativeModelMetadata> | null> => {
-		// Builds without the v1 listing answer 404 there and keep v0 metadata alone.
-		const [v0, v1] = await Promise.all([fetchJson("/api/v0/models", signal), fetchJson("/api/v1/models", signal)]);
-		const decisions = getLmStudioV1DecisionModels(v1);
-		if ((!isRecord(v0) || !Array.isArray(v0.data)) && decisions.size === 0) {
-			return null;
-		}
-		const metadata = new Map<string, LmStudioNativeModelMetadata>();
-		for (const entry of isRecord(v0) && Array.isArray(v0.data) ? v0.data : []) {
-			if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) {
-				continue;
-			}
-			const contextWindow = getLmStudioNativeContextWindow(entry);
-			metadata.set(entry.id, {
-				input: getLmStudioNativeInput(entry),
-				...(contextWindow === undefined ? {} : { contextWindow }),
-				...(getLmStudioModelType(entry) === "decision" ? { decision: true as const } : {}),
-			});
-		}
-		for (const [id, model] of decisions) {
-			metadata.set(id, model);
-		}
-		return metadata;
-	};
+	const fetchMetadata = async (signal?: AbortSignal) =>
+		parseLmStudioNativeModelMetadata(
+			await fetchLmStudioNativeModelBodies(baseUrl, fetchImpl, { headers: options?.headers, signal }),
+		);
 	if (options?.signal !== undefined) {
 		return fetchMetadata(options.signal);
 	}

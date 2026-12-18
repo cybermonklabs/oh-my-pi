@@ -29,10 +29,11 @@ import {
 import {
 	buildAnthropicDiscoveryHeaders,
 	fetchLiteLLMRichModels,
-	fetchLmStudioNativeModelMetadata,
+	fetchLmStudioNativeModelBodies,
 	isSelectableLiteLLMModelMode,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_TOKENS,
+	parseLmStudioNativeModelMetadata,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import {
@@ -44,7 +45,7 @@ import {
 } from "@oh-my-pi/pi-catalog/types";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { mapInSlices, nextSlice, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { mapInSlices, nextSlice, parseJsonBytesInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { ProviderDiscovery } from "./models-config-schema";
 
 // Default cap on `max_tokens` for auto-discovered models that do not advertise
@@ -534,7 +535,7 @@ async function discoverOllamaModelMetadata(
 ): Promise<OllamaDiscoveredModelMetadata | null> {
 	const showUrl = `${endpoint}/api/show`;
 	try {
-		const payload = await withTimeoutSignal(discoveryProbeTimeoutMs(endpoint, 150, customTimeoutMs), async signal => {
+		const body = await withTimeoutSignal(discoveryProbeTimeoutMs(endpoint, 150, customTimeoutMs), async signal => {
 			const response = await ctx.fetch(showUrl, {
 				method: "POST",
 				headers: { ...headers, "Content-Type": "application/json" },
@@ -544,8 +545,9 @@ async function discoverOllamaModelMetadata(
 			if (!response.ok) {
 				return null;
 			}
-			return (await readJsonInSlices(response)) as unknown;
+			return response.arrayBuffer();
 		});
+		const payload = body === null ? null : await parseJsonBytesInSlices(body);
 		if (!isRecord(payload)) {
 			return null;
 		}
@@ -588,7 +590,9 @@ export async function discoverOllamaModels(
 	const tagsUrl = `${endpoint}/api/tags`;
 	const headers = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
-	const payload = await withTimeoutSignal(discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs), async signal => {
+	// The deadline bounds the endpoint's answer, its bytes included; the sliced decode runs after it, so a turn the
+	// decode yields to other work cannot run the deadline out on an answer that came in time.
+	const body = await withTimeoutSignal(discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs), async signal => {
 		const response = await ctx.fetch(tagsUrl, {
 			headers,
 			signal,
@@ -596,8 +600,9 @@ export async function discoverOllamaModels(
 		if (!response.ok) {
 			throw new DiscoveryHttpError(response.status, tagsUrl);
 		}
-		return (await readJsonInSlices(response)) as { models?: Array<{ name?: string; model?: string }> };
+		return response.arrayBuffer();
 	});
+	const payload = (await parseJsonBytesInSlices(body)) as { models?: Array<{ name?: string; model?: string }> };
 	const entries = (payload.models ?? []).flatMap(item => {
 		const id = item.model || item.name;
 		return id ? [{ id, name: item.name || id }] : [];
@@ -640,7 +645,7 @@ async function discoverLlamaCppServerMetadata(
 ): Promise<LlamaCppDiscoveredServerMetadata | null> {
 	const propsUrl = `${toLlamaCppNativeBaseUrl(baseUrl)}/props`;
 	try {
-		const payload = await withTimeoutSignal(discoveryProbeTimeoutMs(baseUrl, 150, customTimeoutMs), async signal => {
+		const body = await withTimeoutSignal(discoveryProbeTimeoutMs(baseUrl, 150, customTimeoutMs), async signal => {
 			const response = await ctx.fetch(propsUrl, {
 				headers,
 				signal,
@@ -648,8 +653,9 @@ async function discoverLlamaCppServerMetadata(
 			if (!response.ok) {
 				return null;
 			}
-			return (await readJsonInSlices(response)) as unknown;
+			return response.arrayBuffer();
 		});
+		const payload = body === null ? null : await parseJsonBytesInSlices(body);
 		if (!isRecord(payload)) {
 			return null;
 		}
@@ -710,8 +716,8 @@ async function discoverLlamaCppModelsAt(
 				if (!response.ok) {
 					throw new DiscoveryHttpError(response.status, modelsUrl);
 				}
-				return (await readJsonInSlices(response)) as unknown;
-			}),
+				return response.arrayBuffer();
+			}).then(parseJsonBytesInSlices),
 			discoverLlamaCppServerMetadata(ctx, baseUrl, h, customTimeoutMs),
 		]);
 		return [payload, metadata] as const;
@@ -778,8 +784,10 @@ export async function discoverLlamaCppModelRuntimeMetadata(
 				if (!response.ok) {
 					return undefined;
 				}
-				return parseLlamaCppModelList(await readJsonInSlices(response));
-			}),
+				return response.arrayBuffer();
+			}).then(async body =>
+				body === undefined ? undefined : parseLlamaCppModelList(await parseJsonBytesInSlices(body)),
+			),
 			discoverLlamaCppServerMetadata(ctx, nativeBaseUrl, headers, customTimeoutMs),
 		]);
 		if (!entries) {
@@ -823,7 +831,7 @@ export async function discoverLlamaCppModelRuntimeMetadata(
  * (the architectural ceiling). When LM Studio JIT-loads it on first inference,
  * the running instance may serve a smaller `loaded_context_length` (user load
  * settings or context auto-fit). `getLmStudioNativeContextWindow` — invoked
- * inside `fetchLmStudioNativeModelMetadata` — prefers `loaded_context_length`
+ * by `parseLmStudioNativeModelMetadata` — prefers `loaded_context_length`
  * once `state === "loaded"`, so refreshing after selection swaps the stale
  * ceiling for the window the backend actually accepts (issue #9001). A later
  * unload re-probes back to `max_context_length`. This mirrors the llama.cpp
@@ -845,8 +853,8 @@ export async function discoverLmStudioModelRuntimeMetadata(
 	const baseHeaders: Record<string, string> = { ...model.headers };
 	const attempt = async (headers: Record<string, string>) => {
 		const metadata = await withTimeoutSignal(timeoutMs, signal =>
-			fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers, signal }),
-		);
+			fetchLmStudioNativeModelBodies(baseUrl, ctx.fetch, { headers, signal }),
+		).then(parseLmStudioNativeModelMetadata);
 		const entry = metadata?.get(model.id);
 		if (!entry) {
 			return undefined;
@@ -959,8 +967,8 @@ export async function discoverOpenAIModelsList(
 		const nativeMetadataPromise =
 			providerConfig.discovery.type === "lm-studio"
 				? withTimeoutSignal(timeoutMs, signal =>
-						fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers: h, signal }),
-					)
+						fetchLmStudioNativeModelBodies(baseUrl, ctx.fetch, { headers: h, signal }),
+					).then(parseLmStudioNativeModelMetadata)
 				: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
 			withTimeoutSignal(timeoutMs, async signal => {
@@ -971,32 +979,35 @@ export async function discoverOpenAIModelsList(
 				if (!res.ok) {
 					throw new DiscoveryHttpError(res.status, modelsUrl);
 				}
-				return (await readJsonInSlices(res)) as {
-					data?: Array<{
-						id?: string;
-						max_model_len?: unknown;
-						context_length?: unknown;
-						max_output_tokens?: unknown;
-						max_completion_tokens?: unknown;
-						max_tokens?: unknown;
-						limits?: unknown;
-						top_provider?: unknown;
-						input?: unknown;
-						input_modalities?: unknown;
-						output?: unknown;
-						output_modalities?: unknown;
-						architecture?: unknown;
-						mode?: unknown;
-						metadata?: unknown;
-						supported_reasoning_levels?: unknown;
-						default_reasoning_level?: unknown;
-						reasoning?: unknown;
-						reasoning_effort_map?: unknown;
-						reasoning_required?: unknown;
-						service_tiers?: unknown;
-					}>;
-				};
-			}),
+				return res.arrayBuffer();
+			}).then(
+				async body =>
+					(await parseJsonBytesInSlices(body)) as {
+						data?: Array<{
+							id?: string;
+							max_model_len?: unknown;
+							context_length?: unknown;
+							max_output_tokens?: unknown;
+							max_completion_tokens?: unknown;
+							max_tokens?: unknown;
+							limits?: unknown;
+							top_provider?: unknown;
+							input?: unknown;
+							input_modalities?: unknown;
+							output?: unknown;
+							output_modalities?: unknown;
+							architecture?: unknown;
+							mode?: unknown;
+							metadata?: unknown;
+							supported_reasoning_levels?: unknown;
+							default_reasoning_level?: unknown;
+							reasoning?: unknown;
+							reasoning_effort_map?: unknown;
+							reasoning_required?: unknown;
+							service_tiers?: unknown;
+						}>;
+					},
+			),
 			nativeMetadataPromise,
 		]);
 		return [payload, nativeMetadata] as const;
@@ -1267,21 +1278,24 @@ export async function discoverProxyModels(
 			if (!res.ok) {
 				throw new DiscoveryHttpError(res.status, modelsUrl);
 			}
-			return (await readJsonInSlices(res)) as {
-				data?: Array<{
-					id?: string;
-					name?: string;
-					supported_endpoint_types?: string[];
-					context_length?: number;
-					metadata?: unknown;
-					supported_reasoning_levels?: unknown;
-					default_reasoning_level?: unknown;
-					reasoning?: unknown;
-					reasoning_effort_map?: unknown;
-					reasoning_required?: unknown;
-				}>;
-			};
-		});
+			return res.arrayBuffer();
+		}).then(
+			async body =>
+				(await parseJsonBytesInSlices(body)) as {
+					data?: Array<{
+						id?: string;
+						name?: string;
+						supported_endpoint_types?: string[];
+						context_length?: number;
+						metadata?: unknown;
+						supported_reasoning_levels?: unknown;
+						default_reasoning_level?: unknown;
+						reasoning?: unknown;
+						reasoning_effort_map?: unknown;
+						reasoning_required?: unknown;
+					}>;
+				},
+		);
 	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
 	const payload = apiKey
 		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))

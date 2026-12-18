@@ -72,7 +72,10 @@ describe("createAgentSession deferred role alias on discoverable provider (#8863
 						baseUrl: "http://127.0.0.1:11434/v1",
 						api: "openai-completions",
 						auth: "none",
-						discovery: { type: "ollama" },
+						// The mock answers in-process at once: this tests role resolution, not the loopback probe's
+						// 250 ms deadline, which a slow event loop alone can run out (model-discovery.test.ts covers
+						// the deadline). Only a hung discovery reaches this one.
+						discovery: { type: "ollama", timeoutMs: 30_000 },
 					},
 				},
 			}),

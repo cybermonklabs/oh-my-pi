@@ -24,6 +24,7 @@ import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/ty
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import {
 	discoverLiteLLMModels,
+	discoverLmStudioModelRuntimeMetadata,
 	discoverOllamaModels,
 	discoverOpenAIModelsList,
 	discoveryProbeTimeoutMs,
@@ -34,7 +35,7 @@ import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { EVENT_LOOP_SLICE_MS } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { EVENT_LOOP_SLICE_MS, nextSlice, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
 
 withOfficialVendorEndpoints();
@@ -81,6 +82,9 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	afterEach(() => {
+		// A fake-clock test that fails before its own `finally` (a socket latch that never resolves) must not leave
+		// fake timers installed for the next test.
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 		resetSettingsForTest();
 		if (originalOllamaBaseUrl === undefined) {
@@ -1610,6 +1614,257 @@ describe("ModelRegistry runtime discovery", () => {
 		const available = registry.getAvailable().filter(m => m.provider === "ollama");
 		expect(available.length).toBe(2);
 		expect(await registry.getApiKey(available[0])).toBe(kNoAuth);
+	});
+
+	test("reads a configured loopback ollama that never answers as unavailable, with no models", async () => {
+		writeRawModelsJson({
+			ollama: {
+				baseUrl: "http://127.0.0.1:11434/v1",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "ollama" },
+			},
+		});
+		let tagsSignal: AbortSignal | undefined;
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:11434/api/tags") {
+				tagsSignal = init?.signal ?? undefined;
+				// No answer and no reaction to the abort, as a stalled runtime's fetch: only the deadline ends the wait.
+				return new Promise<Response>(() => {});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+
+		expect(getModelsForProvider(registry, "ollama")).toEqual([]);
+		const state = registry.getProviderDiscoveryState("ollama");
+		expect(state?.status).toBe("unavailable");
+		expect(state?.error).toBe("The operation timed out.");
+		expect(tagsSignal?.aborted).toBe(true);
+	});
+
+	test("reads a loopback ollama that answers after its 250 ms deadline as a timeout, and one that answers before it", async () => {
+		const discoverAnsweringAfter = async (ms: number): Promise<Model[]> => {
+			const tags = Promise.withResolvers<Response>();
+			const fetchMock: FetchImpl = async input => {
+				const url = String(input);
+				if (url === "http://127.0.0.1:11434/api/tags") return tags.promise;
+				if (url === "http://127.0.0.1:11434/api/show") return new Response("not found", { status: 404 });
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+			vi.useFakeTimers();
+			try {
+				const discovered = discoverOllamaModels(
+					{
+						provider: "ollama-test",
+						baseUrl: "http://127.0.0.1:11434",
+						api: "openai-completions",
+						discovery: { type: "ollama" },
+					},
+					{ fetch: fetchMock, getBearerApiKeyResolver: async () => undefined },
+				);
+				vi.advanceTimersByTime(ms);
+				tags.resolve(Response.json({ models: [{ name: "local" }] }));
+				return await discovered;
+			} finally {
+				vi.useRealTimers();
+			}
+		};
+
+		expect((await discoverAnsweringAfter(249)).map(model => model.id)).toEqual(["local"]);
+		await expect(discoverAnsweringAfter(250)).rejects.toThrow("The operation timed out.");
+	});
+
+	/**
+	 * Starts a held-loop test inside a slice of its own, as a sliced pass running beside discovery at startup leaves one.
+	 * A broken probe in an earlier test leaves its decode waiting on later turns of the event loop, and sharing those
+	 * turns made this test's outcome depend on the one before it. Each turn releases every waiting pass, and such a
+	 * decode ends within a few, so ten turns let it finish before this test's slice opens.
+	 */
+	const enterOwnSlice = async (): Promise<void> => {
+		for (let turn = 0; turn < 10; turn++) await nextSlice();
+		while (sliceExpired()) await nextSlice();
+	};
+
+	test("reads the models of a loopback ollama that answered in time though the event loop was then held past the deadline", async () => {
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:11434/api/tags") {
+				const answer = Response.json({ models: [{ name: "local" }] });
+				// The answer is in; then other work holds the event loop past the 250 ms deadline, in a slice another
+				// pass opened (below). Fake timers cannot stand in: the slicer reads the real clock to end a slice.
+				Bun.sleepSync(300);
+				return answer;
+			}
+			if (url === "http://127.0.0.1:11434/api/show") return new Response("not found", { status: 404 });
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+
+		await enterOwnSlice();
+		const models = await discoverOllamaModels(
+			{
+				provider: "ollama-test",
+				baseUrl: "http://127.0.0.1:11434",
+				api: "openai-completions",
+				discovery: { type: "ollama" },
+			},
+			{ fetch: fetchMock, getBearerApiKeyResolver: async () => undefined },
+		);
+		expect(models.map(model => model.id)).toEqual(["local"]);
+	});
+
+	describe("a loopback LM Studio whose native listing answered in time though the event loop was then held past the deadline", () => {
+		const vlmRow = {
+			id: "local-vlm",
+			type: "vlm",
+			capabilities: ["vision"],
+			state: "loaded",
+			loaded_context_length: 32768,
+		};
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9995/v1/models")
+				return Response.json({ data: [{ id: "local-vlm", input: ["text"] }] });
+			if (url === "http://127.0.0.1:9995/api/v0/models") {
+				const answer = Response.json({ data: [vlmRow] });
+				// As in the ollama case above: the answer is in, then the loop is held past the 250 ms deadline.
+				Bun.sleepSync(300);
+				return answer;
+			}
+			if (url === "http://127.0.0.1:9995/api/v1/models") return new Response("not found", { status: 404 });
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const ctx = { fetch: fetchMock, getBearerApiKeyResolver: async () => undefined };
+
+		test("keeps the loaded context window of a selected model", async () => {
+			await enterOwnSlice();
+			const metadata = await discoverLmStudioModelRuntimeMetadata(
+				{ provider: "lm-studio-test", id: "local-vlm", baseUrl: "http://127.0.0.1:9995/v1", maxTokens: 8192 },
+				ctx,
+			);
+			expect(metadata?.contextWindow).toBe(32768);
+		});
+
+		test("keeps the roster and its native metadata", async () => {
+			await enterOwnSlice();
+			const models = await discoverOpenAIModelsList(
+				{
+					provider: "lm-studio-test",
+					baseUrl: "http://127.0.0.1:9995",
+					api: "openai-completions",
+					discovery: { type: "lm-studio" },
+				},
+				ctx,
+			);
+			expect(models.map(model => [model.id, model.input])).toEqual([["local-vlm", ["text", "image"]]]);
+		});
+	});
+
+	test("reads a loopback ollama whose answer starts but never finishes as a timeout, whether or not its fetch sees the abort", async () => {
+		// A real loopback server: headers and part of the body, then the response stays open.
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode('{"models":['));
+						},
+					}),
+					{ headers: { "Content-Type": "application/json" } },
+				),
+		});
+		try {
+			const config = {
+				provider: "ollama-test",
+				baseUrl: `http://127.0.0.1:${server.port}`,
+				api: "openai-completions" as const,
+				discovery: { type: "ollama" as const },
+			};
+			const withSignal: FetchImpl = (input, init) => fetch(input, init);
+			const withoutSignal: FetchImpl = (input, init) => fetch(input, { ...init, signal: undefined });
+			for (const fetchImpl of [withSignal, withoutSignal]) {
+				await expect(
+					discoverOllamaModels(config, { fetch: fetchImpl, getBearerApiKeyResolver: async () => undefined }),
+				).rejects.toThrow("The operation timed out.");
+			}
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test("reads no runtime metadata from a loopback LM Studio whose native listing starts but never finishes, whether or not its fetch sees the abort", async () => {
+		// A real loopback server: the native listings send headers and part of a body, then stay open.
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode('{"data":['));
+						},
+					}),
+					{ headers: { "Content-Type": "application/json" } },
+				),
+		});
+		try {
+			const model = {
+				provider: "lm-studio-test",
+				id: "local-vlm",
+				baseUrl: `http://127.0.0.1:${server.port}/v1`,
+				maxTokens: 8192,
+			};
+			const ctx = (fetchImpl: FetchImpl) => ({ fetch: fetchImpl, getBearerApiKeyResolver: async () => undefined });
+
+			// With the signal: the deadline's abort reaches each listing's body read, which ends with it. The deadline is
+			// a fake timer advanced only once both listings' headers have arrived and their body reads started, so the arm
+			// holds for an answer of any speed.
+			const signals: (AbortSignal | undefined)[] = [];
+			const reads: Promise<string>[] = [];
+			const bothReading = Promise.withResolvers<void>();
+			const withSignal: FetchImpl = async (input, init) => {
+				signals.push(init?.signal ?? undefined);
+				const response = await fetch(input, init);
+				const readBody = response.arrayBuffer.bind(response);
+				// Watches the body read the probe starts, to see how it ends.
+				Object.defineProperty(response, "arrayBuffer", {
+					value: () => {
+						const body = readBody();
+						reads.push(
+							body.then(
+								() => "finished",
+								(error: unknown) => (error instanceof Error ? error.name : String(error)),
+							),
+						);
+						if (reads.length === 2) bothReading.resolve();
+						return body;
+					},
+				});
+				return response;
+			};
+			vi.useFakeTimers();
+			try {
+				const probe = discoverLmStudioModelRuntimeMetadata(model, ctx(withSignal));
+				await bothReading.promise;
+				vi.advanceTimersByTime(250);
+				expect(await probe).toBeUndefined();
+			} finally {
+				vi.useRealTimers();
+			}
+			expect(signals.map(signal => signal?.aborted)).toEqual([true, true]);
+			expect(await Promise.all(reads)).not.toContain("finished");
+
+			// Without it: the read never ends, and the deadline alone ends the probe with nothing read.
+			const withoutSignal: FetchImpl = (input, init) => fetch(input, { ...init, signal: undefined });
+			expect(await discoverLmStudioModelRuntimeMetadata(model, ctx(withoutSignal))).toBeUndefined();
+		} finally {
+			server.stop(true);
+		}
 	});
 
 	test("normalizes cached ollama completions rows to responses on load", () => {

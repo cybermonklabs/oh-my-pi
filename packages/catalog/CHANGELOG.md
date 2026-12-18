@@ -8,6 +8,7 @@
 - Added `writeModelCacheInSlices` and `fingerprintStaticModelsSteps`, which do the work of `writeModelCache` and `fingerprintStaticModels` in slices that return to the event loop, and `takeModelCacheRowTurn`, which orders one cache row's sliced read-merge-write passes in this process
 - Added `collapseVariantsSteps`, `collapseBuiltVariantsSteps` and `applyCatalogMetricsSteps`: the work of `collapseVariants`, `collapseBuiltVariants` and `applyCatalogMetrics` as steps, one per provider collapsed, logical model rebuilt or model scored
 - Added `readModelCacheSteps`, which reads a provider's cache row in one step and parses it in the next; `readModelCache` runs it to completion
+- Added `fetchLmStudioNativeModelBodies`, which reads the bodies of LM Studio's native model listings under a caller's signal, and `parseLmStudioNativeModelMetadata`, which parses them after it; `fetchLmStudioNativeModelMetadata` composes the two
 
 ### Fixed
 
