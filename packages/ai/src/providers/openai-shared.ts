@@ -4023,7 +4023,7 @@ export async function processResponsesStream<TApi extends Api>(
 			const response = terminalEvent.response;
 			const cutByOutputBound =
 				response?.status === "incomplete" && response.incomplete_details?.reason === "max_output_tokens";
-			if (cutByOutputBound) markIncompleteTerminalResponsesCalls(output, response?.output);
+			if (cutByOutputBound) applyTerminalResponsesCallStatuses(output, response?.output);
 			const shouldPromoteIncompleteToolUse = cutByOutputBound && hasExecutableIncompleteResponsesToolCalls(output);
 			if (cutByOutputBound) markUnfinishedResponsesToolCalls(output);
 			finalizePendingResponsesToolCalls(output);
@@ -4160,23 +4160,46 @@ function markIncompleteResponsesCall(item: object, toolCall: ToolCall, block: To
 }
 
 /**
- * Marks each call that the terminal response's `output` lists as `incomplete`, matched by call id,
- * so a host that skipped the call's `output_item.done` cannot promote it.
+ * Reads each call's status from the terminal response's `output`, matched by call id. A call listed
+ * `incomplete` is marked cut, so a host that skipped the call's `output_item.done` cannot promote it.
+ * A function call listed `completed` after a blank `.done` is finished when its arguments parse, as a
+ * `completed` `output_item.done` would finish it: its item's arguments if the item closed, else the
+ * listed ones. A blank `.done` alone stays unproven, and a call already marked cut stays cut.
  */
-function markIncompleteTerminalResponsesCalls(output: AssistantMessage, items: unknown): void {
+function applyTerminalResponsesCallStatuses(output: AssistantMessage, items: unknown): void {
 	if (!Array.isArray(items)) return;
-	const cutCallIds = new Set<string>();
+	const listed = new Map<string, Record<string, unknown>>();
 	for (const item of items) {
-		if (!isRecord(item) || item.status !== "incomplete" || typeof item.call_id !== "string") continue;
+		if (!isRecord(item) || typeof item.call_id !== "string") continue;
 		if (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "computer_call") {
-			cutCallIds.add(item.call_id);
+			listed.set(item.call_id, item);
 		}
 	}
-	if (cutCallIds.size === 0) return;
+	if (listed.size === 0) return;
 	for (const block of output.content) {
 		if (block.type !== "toolCall") continue;
 		const separator = block.id.indexOf("|");
-		if (cutCallIds.has(separator >= 0 ? block.id.slice(0, separator) : block.id)) markToolCallIncomplete(block);
+		const item = listed.get(separator >= 0 ? block.id.slice(0, separator) : block.id);
+		if (item?.status === "incomplete") {
+			markToolCallIncomplete(block);
+			continue;
+		}
+		const pending = block as ResponsesToolCallBlock & { [kStreamingArgumentsDone]?: boolean };
+		if (
+			item?.type !== "function_call" ||
+			item.status !== "completed" ||
+			pending[kStreamingArgumentsDone] !== false ||
+			isToolCallIncomplete(pending)
+		) {
+			continue;
+		}
+		// An item that never closed leaves the listed arguments as the only ones the response states.
+		if (pending[kStreamingPartialJson] !== undefined && typeof item.arguments === "string" && item.arguments.trim()) {
+			pending.arguments = parseToolCallArguments(item.arguments);
+		}
+		if (isRecord(pending.arguments) && "__parseError" in pending.arguments) continue;
+		clearStreamingPartialJson(pending);
+		pending[kStreamingArgumentsDone] = true;
 	}
 }
 

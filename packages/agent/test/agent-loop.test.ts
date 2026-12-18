@@ -7278,11 +7278,61 @@ describe("agentLoop passive additionalContext", () => {
 		expect(mock.calls).toHaveLength(9);
 		expect(messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "done" }] });
 	});
+	it.each([
+		{
+			name: "a tool call that runs",
+			between: [
+				{ content: [{ type: "toolCall", id: "echo-1", name: "echo", arguments: { value: "real" } }] },
+			] as MockResponse[],
+			followUps: [] as AgentMessage[],
+		},
+		{
+			name: "a follow-up",
+			between: [{ content: ["first task done"] }] as MockResponse[],
+			followUps: [createUserMessage("next task")],
+		},
+	])("restores the pause count and the shared no-progress budget after $name", async ({ between, followUps }) => {
+		const echoSchema = type({ value: "string" });
+		const echo: AgentTool<typeof echoSchema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: echoSchema,
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: params.value }] };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				...pairs(8, () => [silentPause]),
+				...between,
+				...pairs(8, () => [silentPause]),
+				{ content: ["done"] },
+			],
+		});
+		const queued = [...followUps];
+
+		await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [echo] },
+			{ model: mock.model, convertToLlm: identityConverter, getFollowUpMessages: async () => queued.splice(0) },
+			undefined,
+			mock.stream,
+		).result();
+
+		// Eight pauses spend the pause count and the budget; progress restores both, so eight more pauses
+		// still reach the answer.
+		expect(mock.calls).toHaveLength(18);
+	});
 	/**
-	 * Runs `responses` with every tool call blocked; from turn `softFrom` on, the host asks for a
-	 * `resolve` call under a requirement id that changes every turn.
+	 * Runs `responses`, then a final answer, with every tool call blocked; on turn `n` the host asks for
+	 * a `resolve` call under the id `requirementId(n)` returns, or asks for nothing when it returns
+	 * `undefined`.
 	 */
-	const runChangingSoftRequirement = async (responses: MockResponse[], softFrom: number) => {
+	const runSoftRequirement = async (
+		responses: MockResponse[],
+		requirementId: (turn: number) => string | undefined,
+	) => {
 		const mock = createMockModel({ responses: [...responses, { content: ["done"] }] });
 		let turn = 0;
 		let failure: unknown;
@@ -7295,10 +7345,8 @@ describe("agentLoop passive additionalContext", () => {
 					convertToLlm: identityConverter,
 					beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
 					getToolChoice: () => {
-						turn++;
-						return turn >= softFrom && turn <= responses.length
-							? { soft: true, id: `requirement-${turn % 2}`, toolName: "resolve", reminder: [] }
-							: undefined;
+						const id = requirementId(++turn);
+						return id === undefined ? undefined : { soft: true, id, toolName: "resolve", reminder: [] };
 					},
 				},
 				undefined,
@@ -7309,10 +7357,14 @@ describe("agentLoop passive additionalContext", () => {
 		}
 		return { mock, failure };
 	};
+	/** A requirement id that alternates between two values for the first `turns` turns. */
+	const alternatingIds = (turns: number) => (turn: number) => (turn <= turns ? `requirement-${turn % 2}` : undefined);
+	const textOnly: MockResponse = { content: ["Not yet; reading the files first."] };
+	const zeroWidthOnly: MockResponse = { content: ["\u200B"] };
 	it("ends soft escalations that change the requirement id on the shared no-progress budget", async () => {
-		const { mock, failure } = await runChangingSoftRequirement(
+		const { mock, failure } = await runSoftRequirement(
 			pairs(24, n => [blockedCall(n)]),
-			1,
+			alternatingIds(24),
 		);
 
 		// A new id restarts the requirement's own cap of three forced turns, not the shared budget: the
@@ -7322,14 +7374,72 @@ describe("agentLoop passive additionalContext", () => {
 		expect((failure as Error).message).toContain("continuations without progress");
 	});
 	it("refuses a soft escalation after blocked calls spent the shared no-progress budget", async () => {
-		const { mock, failure } = await runChangingSoftRequirement(
+		const { mock, failure } = await runSoftRequirement(
 			pairs(24, n => [blockedCall(n)]),
-			9,
+			turn => (turn >= 9 && turn <= 24 ? `requirement-${turn % 2}` : undefined),
 		);
 
 		// Eight blocked calls spend the budget, so the first reply that ignores the requirement ends the run.
 		expect(mock.calls).toHaveLength(9);
 		expect((failure as Error).message).toContain("continuations without progress");
+	});
+	it.each([
+		{ name: "text-only replies, alternating ids", responses: pairs(30, () => [textOnly]), ids: alternatingIds(30) },
+		{
+			name: "text-only replies, a new id every turn",
+			responses: pairs(30, () => [textOnly]),
+			ids: (turn: number) => (turn <= 30 ? `requirement-${turn}` : undefined),
+		},
+		{
+			name: "text-only replies and silent pauses in turn, alternating ids",
+			responses: pairs(15, () => [textOnly, silentPause]),
+			ids: alternatingIds(30),
+		},
+		{
+			name: "12 zero-width replies, alternating ids",
+			responses: pairs(12, () => [zeroWidthOnly]),
+			ids: alternatingIds(12),
+		},
+		{
+			name: "24 zero-width replies, alternating ids",
+			responses: pairs(24, () => [zeroWidthOnly]),
+			ids: alternatingIds(24),
+		},
+	])(
+		"does not restore the shared no-progress budget on a reply the soft gate rejects: $name",
+		async ({ responses, ids }) => {
+			const { mock, failure } = await runSoftRequirement(responses, ids);
+
+			// A rejected reply is no progress, whatever it shows: the first reply and eight forced turns.
+			expect(mock.calls).toHaveLength(9);
+			expect((failure as Error).message).toContain("continuations without progress");
+		},
+	);
+	it("ends text-only replies to a fixed soft requirement on its own cap", async () => {
+		const { mock, failure } = await runSoftRequirement(
+			pairs(12, () => [textOnly]),
+			turn => (turn <= 12 ? "requirement" : undefined),
+		);
+
+		// The first reply and three forced turns, then the requirement's own cap fails the run.
+		expect(mock.calls).toHaveLength(4);
+		expect((failure as Error).message).toContain("forced turns");
+	});
+	it("does not restart the cut-call continuation count on a pause of only zero-width text", async () => {
+		const { mock, messages } = await runBlocked([
+			cut(1),
+			cut(2),
+			cut(3),
+			{ content: ["\u200B\u200B"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+			cut(4),
+			cut(5),
+			cut(6),
+		]);
+
+		// Zero-width text takes no columns, so it is not progress the person sees: the run ends on the
+		// fourth cut, after the pause.
+		expect(mock.calls).toHaveLength(5);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
 	});
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });

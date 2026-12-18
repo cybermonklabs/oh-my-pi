@@ -480,6 +480,126 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.stopReason).toBe(stopReason);
 	});
 
+	// After a blank `.done`, only a `completed` item, from `output_item.done` or the terminal `output`,
+	// with arguments that parse finishes the call; explicit incompleteness always wins.
+	const sea = '{"text":"The sea."}';
+	const cutSea = '{"text":"The';
+	test.each([
+		{
+			name: "a statusless item with whole arguments, then a terminal completed listing",
+			item: { arguments: sea },
+			listed: "completed",
+			stopReason: "toolUse",
+		},
+		{
+			name: "a statusless item with whole arguments and no terminal listing",
+			item: { arguments: sea },
+			listed: undefined,
+			stopReason: "length",
+		},
+		{
+			name: "a statusless item with whole arguments, then a terminal incomplete listing",
+			item: { arguments: sea },
+			listed: "incomplete",
+			stopReason: "length",
+		},
+		{
+			name: "an incomplete item, then a terminal completed listing",
+			item: { arguments: sea, status: "incomplete" },
+			listed: "completed",
+			stopReason: "length",
+		},
+		{
+			name: "a statusless item with cut arguments, then a terminal completed listing",
+			item: { arguments: cutSea },
+			listed: "completed",
+			stopReason: "length",
+		},
+		{
+			name: "no item, then a terminal completed listing with whole arguments",
+			item: undefined,
+			listed: "completed",
+			stopReason: "toolUse",
+		},
+		{
+			name: "no item, then a terminal completed listing with cut arguments",
+			item: undefined,
+			listed: "completed",
+			listedArguments: cutSea,
+			stopReason: "length",
+		},
+	])("reads a blank arguments.done followed by $name", async ({ item, listed, listedArguments, stopReason }) => {
+		const call = { type: "function_call", id: "fc_blank", call_id: "call_blank", name: "reply", arguments: "" };
+		const output = makeOutput();
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...call, status: "in_progress" } },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_blank", arguments: "" },
+				...(item ? [{ type: "response.output_item.done", output_index: 0, item: { ...call, ...item } }] : []),
+				maxOutputIncomplete(listed ? [{ ...call, arguments: listedArguments ?? sea, status: listed }] : undefined),
+			]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+
+		expect(output.stopReason).toBe(stopReason);
+		if (stopReason === "toolUse")
+			expect(output.content).toEqual([expect.objectContaining({ arguments: { text: "The sea." } })]);
+	});
+
+	// The terminal status and the calls decide the stop reason; only a max-output cut can be promoted.
+	const screenshot = { type: "computer_call", id: "cu_1", call_id: "call_cu_1", pending_safety_checks: [] };
+	const wholeCall = { type: "function_call", id: "fc_1", call_id: "call_fc_1", name: "reply", arguments: sea };
+	test.each([
+		{
+			name: "a computer call with an action, cut at max output",
+			item: { ...screenshot, actions: [{ type: "screenshot" }] },
+			terminal: maxOutputIncomplete(),
+			stopReason: "toolUse",
+		},
+		{
+			name: "a computer call with no action, cut at max output",
+			item: { ...screenshot, actions: [] },
+			terminal: maxOutputIncomplete(),
+			stopReason: "length",
+		},
+		{
+			name: "a whole function call in a completed response",
+			item: wholeCall,
+			terminal: { type: "response.completed", response: { id: "resp_ok", status: "completed" } },
+			stopReason: "toolUse",
+		},
+		{
+			name: "a whole function call in a response cut for another reason",
+			item: wholeCall,
+			terminal: {
+				type: "response.incomplete",
+				response: { id: "resp_cut", status: "incomplete", incomplete_details: { reason: "max_tool_calls" } },
+			},
+			stopReason: "length",
+		},
+	])("decides the stop reason for $name", async ({ item, terminal, stopReason }) => {
+		const output = makeOutput();
+
+		await processResponsesStream(
+			makeStream([
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } },
+				...(item.type === "function_call"
+					? [{ type: "response.function_call_arguments.done", output_index: 0, item_id: item.id, arguments: sea }]
+					: []),
+				{ type: "response.output_item.done", output_index: 0, item: { ...item, status: "completed" } },
+				terminal,
+			]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+
+		expect(output.stopReason).toBe(stopReason);
+	});
+
 	// A blank `.done` finishes a call only when the buffered deltas already form complete JSON.
 	test.each([
 		{ name: "no deltas", deltas: [], stopReason: "length" },

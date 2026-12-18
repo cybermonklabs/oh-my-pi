@@ -1840,13 +1840,17 @@ async function runLoopBody(
 					hasMoreToolCalls = false;
 				}
 
-				// Visible text in a reply with no tool call is progress the person sees: the shared budget
+				// Visible output in a reply with no tool call is progress the person sees: the shared budget
 				// and the cut count start again. Pauses and DSML nudges keep their counts, since they follow
-				// exactly such replies.
+				// exactly such replies. A reply the soft gate rejects is no progress, whatever it shows, and
+				// text that takes no columns once whitespace is gone (zero-width characters) is not visible.
 				if (
 					toolCalls.length === 0 &&
+					!softNonCompliant &&
 					message.content.some(
-						block => block.type === "image" || (block.type === "text" && block.text.trim().length > 0),
+						block =>
+							block.type === "image" ||
+							(block.type === "text" && Bun.stringWidth(block.text.replace(/\s/g, "")) > 0),
 					)
 				) {
 					noProgressContinuations = 0;
