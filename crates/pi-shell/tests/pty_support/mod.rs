@@ -1748,7 +1748,10 @@ impl HeldStill {
 		let held = Self { target: -group };
 		let deadline = Instant::now() + TIMEOUT;
 		loop {
-			let running: Vec<i32> = members().into_iter().filter(|&p| !stopped(p)).collect();
+			let running: Vec<i32> = members()
+				.into_iter()
+				.filter(|&p| !stopped_or_gone(p))
+				.collect();
 			if running.is_empty() {
 				return Ok(held);
 			}
@@ -1775,7 +1778,7 @@ impl HeldStill {
 		}
 		let held = Self { target: pid };
 		let deadline = Instant::now() + TIMEOUT;
-		while !stopped(pid) {
+		while !stopped_or_gone(pid) {
 			if Instant::now() >= deadline {
 				return Err(io::Error::other(format!("{pid} not stopped after {TIMEOUT:?}")));
 			}
@@ -1795,7 +1798,7 @@ impl Drop for HeldStill {
 /// Whether process `pid` is stopped, out of any system call, or gone:
 /// every thread in state `T` or `t` (a zombie or dead one counts).
 #[cfg(target_os = "linux")]
-fn stopped(pid: i32) -> bool {
+fn stopped_or_gone(pid: i32) -> bool {
 	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return true;
 	};
@@ -1812,7 +1815,7 @@ fn stopped(pid: i32) -> bool {
 /// Whether process `pid` is stopped (`SSTOP`) with no thread running (one
 /// still in a system call runs until it returns), or gone.
 #[cfg(target_os = "macos")]
-fn stopped(pid: i32) -> bool {
+fn stopped_or_gone(pid: i32) -> bool {
 	/// `SSTOP` of `<sys/proc.h>`.
 	const SSTOP: u32 = 4;
 	bsd_info(pid).is_none_or(|info| info.pbi_status == SSTOP && running_threads(pid) == Some(0))
@@ -1820,7 +1823,7 @@ fn stopped(pid: i32) -> bool {
 
 /// Elsewhere no process state can be read: stopped once signalled.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const fn stopped(_pid: i32) -> bool {
+const fn stopped_or_gone(_pid: i32) -> bool {
 	true
 }
 
