@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
+import { createSelectorRouter, selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -132,5 +132,48 @@ describe("auth-gateway stdio, a selector whose only match is refused", () => {
 
 	it("offers nothing where the chain is empty", async () => {
 		expect(await candidatesWith([])).toEqual([]);
+	});
+});
+
+// `/v1/models` lists what the gateway routes: with the router's settings disabling anthropic (keyed, as openai is),
+// no anthropic model; the control, with nothing disabled, lists anthropic's models.
+describe("auth-gateway stdio, the model listing", () => {
+	const listed = (disabledProviders: string[]) =>
+		withoutAmbientCredentials(async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-gateway-listing-"));
+			const authStorage = createInMemoryAuthStorage();
+			const modelRegistry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			const router = createSelectorRouter(authStorage, Settings.isolated({ disabledProviders }), modelRegistry);
+			try {
+				authStorage.keys.setRuntime("anthropic", "anthropic-key");
+				authStorage.keys.setRuntime("openai", "openai-key");
+				const response = await router.route(new Request("http://127.0.0.1/v1/models"));
+				const body = (await response.json()) as { data: Array<{ id: string }> };
+				const providers = body.data.map(row => row.id.split("/")[0]);
+				return {
+					status: response.status,
+					anthropic: providers.filter(provider => provider === "anthropic").length,
+					openai: providers.filter(provider => provider === "openai").length,
+				};
+			} finally {
+				router.close();
+				authStorage.close();
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+	it("lists no model on a provider the router's settings disable", async () => {
+		const listing = await listed(["anthropic"]);
+		expect({ status: listing.status, anthropic: listing.anthropic }).toEqual({ status: 200, anthropic: 0 });
+		expect(listing.openai).toBeGreaterThan(0);
+	});
+
+	it("lists the provider's models where nothing is disabled", async () => {
+		const listing = await listed([]);
+		expect(listing.status).toBe(200);
+		expect(listing.anthropic).toBeGreaterThan(0);
+		expect(listing.openai).toBeGreaterThan(0);
 	});
 });

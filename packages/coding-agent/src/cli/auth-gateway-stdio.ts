@@ -99,10 +99,14 @@ export function createSelectorRouter(
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
 	const resolveModel = (id: string): Model<Api> | undefined => routed.get(id);
+	// `settings` is the router's own (its `disabledProviders` may differ from the registry's): `/v1/models` lists no
+	// model on a provider it disables, and `/v1/usage` and `/v1/credentials/check` leave that provider's accounts out,
+	// as `omp auth-gateway serve` does.
 	const router = createAuthGatewayRouter({
 		storage,
 		resolveModel,
-		listModels: () => registry.getAvailable(),
+		listModels: () => enabledProviderModels(registry.getAvailable(), disabledProviderIds(settings)),
+		excludeProviders: disabledProviderIds(settings),
 	});
 	const route = async (req: Request): Promise<Response> => {
 		// Unparseable bodies pass through for the route to reject in its own wire format.
