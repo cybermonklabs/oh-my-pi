@@ -665,6 +665,47 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 		expect(readFromRecord(s, compaction, memoryTranscriptReducer, query, now)).toEqual(full);
 	});
 
+	it("keeps in a record built on a previous record the tool results a record from every entry keeps", async () => {
+		await initSettings({ ...EVERY_TURN_SETTINGS, "hindsight.retainMode": "append" });
+		const s = SessionManager.inMemory("/work");
+		user(s, "question 1");
+		write(s, "/work/first.ts", "call-1");
+		writeResult(s, "call-1", "/work/out-1.ts");
+		reply(s, "answer 1");
+		user(s, "question 2");
+		reply(s, "answer 2");
+		user(s, "question 3");
+		reply(s, "answer 3");
+		// The first record's bound drops turn 1's result, which no reply of its window calls.
+		const first = s.appendCompaction("summary 1", undefined, user(s, "question 4"), 100);
+		reply(s, "answer 4");
+		// The second record's window: its call was cut off and has no result. The second bound drops nothing.
+		user(s, "question 5");
+		write(s, "/work/interrupted.ts", "call-2");
+		const kept = reply(s, "answer 5");
+		const second = s.appendCompaction("summary 2", undefined, kept, 100);
+		expect(JSON.parse(storedState(s, first)).toolResultsKept).toBeDefined();
+
+		// A memory operation reads the window's results by the record's kept results (`readMemoryTranscript`).
+		const query = {
+			scope: "bank-a",
+			append: { everyNTurns: RETAIN_EVERY_TURN.everyNTurns, options: APPEND_OPTIONS },
+			resolveAppendResults: true,
+		};
+		const now = Date.now();
+		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
+		// The window's call has no result in the whole session either: a resume from the record answers as the full read.
+		expect(readFromRecord(s, second, memoryTranscriptReducer, query, now)).toEqual(full);
+		const entries = s.getEntries();
+		const whole = memoryTranscriptReducer.init();
+		for (const entry of entries.slice(0, entries.findIndex(entry => entry.id === kept))) {
+			memoryTranscriptReducer.step(whole, entry, { onPath: true });
+		}
+		expect(JSON.parse(storedState(s, second))).toEqual(
+			JSON.parse(JSON.stringify(memoryTranscriptReducer.bound!(whole, now))),
+		);
+	});
+
 	it("refuses a record built under reducer version 2, and the session manager reads every entry", async () => {
 		await initSettings(EVERY_TURN_SETTINGS);
 		const s = SessionManager.inMemory("/work");

@@ -204,9 +204,9 @@ export interface MemoryTranscriptState {
 	toolResultsComplete: boolean;
 	/**
 	 * Set once a bound dropped a tool result ({@link trimToolResults}). `toolResults` then answers, by a call's newest
-	 * result or by having none, only the calls of replies at file orders from `reach` (the first-append reach a bound
-	 * kept, the largest of them) up to `until` (the first file order the first trimming bound did not fold). A first
-	 * append whose window holds any other call with no result here is refused ({@link FIRST_APPEND_PAST_KEPT_RESULTS}).
+	 * result or by having none, only the calls of replies at file orders from `reach` (the newest bound's first-append
+	 * reach) up to `until` (the first file order the newest bound did not fold). A first append whose window holds any
+	 * other call with no result here is refused ({@link FIRST_APPEND_PAST_KEPT_RESULTS}).
 	 */
 	toolResultsKept?: { reach: number; until: number };
 	claims: MemoryClaim[];
@@ -398,8 +398,10 @@ function toolCallsOf(entry: SessionEntry): string[] {
  * where it is a frame of the bounded journal (`framed`), or where a reply at or after `reach` calls `C`. `reach` is
  * the first-append reach at this bound, the oldest of the last `everyNTurns` user turns: the same index for every
  * scope without a position. Every other result is dropped, and the map is marked trimmed with the file orders whose
- * calls it still answers ({@link MemoryTranscriptState.toolResultsKept}). A later bound narrows that range, never
- * widens it: a result dropped before cannot come back.
+ * calls it still answers ({@link MemoryTranscriptState.toolResultsKept}). Once trimmed, every later bound marks it
+ * again with its own range: a reply at or after this bound's reach had its result kept by every earlier bound, whose
+ * reach was no later, and the results of replies an earlier bound had not folded were never dropped. So a record
+ * built on the previous record marks the range a record built from every entry marks.
  */
 function trimToolResults(
 	source: MemoryTranscriptState,
@@ -422,12 +424,12 @@ function trimToolResults(
 		Object.defineProperty(kept, call, { value: id, enumerable: true, writable: true, configurable: true });
 	}
 	bounded.toolResults = kept;
-	if (!dropped) return;
-	const reachOrder = reach < journal.length ? orders[reach]! : source.nextOrder;
 	const prior = source.toolResultsKept;
+	if (!dropped && !prior) return;
+	const reachOrder = reach < journal.length ? orders[reach]! : source.nextOrder;
 	bounded.toolResultsKept = {
 		reach: Math.max(prior?.reach ?? reachOrder, reachOrder),
-		until: prior?.until ?? source.nextOrder,
+		until: source.nextOrder,
 	};
 }
 
