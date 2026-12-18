@@ -2113,4 +2113,123 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(agentEnds).toEqual([true, true]);
 	});
+
+	/** Disposes the session while the aside's own wake turn, started after an Esc in its wait, holds its records mid-stream. */
+	async function disposeDuringOwnTurn(queueSteer: boolean): Promise<Harness> {
+		const { harness, releaseStream } = await holdOwnAsideTurn("stream", true);
+		const { session, agentEnds } = harness;
+		if (queueSteer) expect(await session.sendCustomMessage(card("QUEUED_STEER"))).toBe(false);
+		session.beginDispose();
+		// That turn still holds its records: disposal leaves the end held open for it to that turn's own end.
+		expect(agentEnds).toEqual([false]);
+		const aborted = session.abort();
+		releaseStream();
+		await aborted;
+		await session.dispose();
+		return harness;
+	}
+
+	it("leaves the end it held open to the aside's own turn when disposal stops that turn", async () => {
+		const { mock, agentEnds } = await disposeDuringOwnTurn(false);
+
+		expect(mock.calls).toHaveLength(2);
+		expect(agentEnds).toEqual([false, true]);
+	});
+
+	it("leaves the end it held open to the aside's own turn when disposal stops it with a steer queued", async () => {
+		const { mock, agentEnds } = await disposeDuringOwnTurn(true);
+
+		expect(mock.calls).toHaveLength(2);
+		expect(agentEnds).toEqual([false, true]);
+	});
+
+	it("leaves no end open once dispose completes before the aside's own turn has published its end", async () => {
+		const { harness, releaseStream } = await holdOwnAsideTurn("stream", true);
+		const { session, agentEnds } = harness;
+		// That turn's agent_end maintenance outlasts dispose's drains, so its own end never reaches subscribers.
+		const maintenance = Promise.withResolvers<void>();
+		const onAgentEndSpy = spyOn(session.goalRuntime, "onAgentEnd").mockImplementation(() => maintenance.promise);
+		try {
+			session.beginDispose();
+			expect(agentEnds).toEqual([false]);
+			const disposed = session.dispose({ drainTimeoutMs: 50 });
+			releaseStream();
+			await disposed;
+			expect(agentEnds).toEqual([false, true]);
+		} finally {
+			releaseStream();
+			maintenance.resolve();
+			onAgentEndSpy.mockRestore();
+		}
+	}, 30_000);
+
+	it("settles the end it held open once when disposal cancels a wake that has not started its turn", async () => {
+		let sent = false;
+		const harness = await createHarness(async () => {
+			if (sent) return;
+			sent = true;
+			await harness.session.sendCustomMessage(card("CARD_DISPOSED_IN_WAIT"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+		});
+		const { session, mock, agentEnds } = harness;
+		const yieldWait = holdWorkPoolYieldWait(session);
+		try {
+			const extensionTurn = session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			await yieldWait.reached;
+			expect(agentEnds).toEqual([false]);
+
+			// The wake holds its records but has claimed no turn: disposal cancels it.
+			session.beginDispose();
+			expect(agentEnds).toEqual([false, true]);
+			yieldWait.release();
+			await extensionTurn;
+			await session.dispose();
+		} finally {
+			yieldWait.release();
+			yieldWait.restore();
+		}
+
+		expect(mock.calls).toHaveLength(1);
+		expect(agentEnds).toEqual([false, true]);
+	});
+
+	it("settles the end held open for an admitted aside once when disposal comes during its normalization", async () => {
+		const normalizeStarted = Promise.withResolvers<void>();
+		const releaseNormalize = Promise.withResolvers<void>();
+		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (!images?.length) return images;
+			normalizeStarted.resolve();
+			await releaseNormalize.promise;
+			return images;
+		});
+		let admitted: Promise<boolean> | undefined;
+		const harness = await createHarness(async () => {
+			if (admitted) return;
+			admitted = harness.session
+				.sendCustomMessage(imageCard("CARD_ADMITTED_AT_DISPOSE"), { deliverAs: "aside", triggerTurn: true })
+				.catch(() => false);
+		});
+		const { session, mock, agentEnds } = harness;
+		try {
+			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			await normalizeStarted.promise;
+			await settle(session);
+			expect(agentEnds).toEqual([false]);
+
+			// The send has claimed no turn yet: disposal cancels it.
+			session.beginDispose();
+			expect(agentEnds).toEqual([false, true]);
+			releaseNormalize.resolve();
+			await admitted;
+			await session.dispose();
+		} finally {
+			releaseNormalize.resolve();
+			normalizeSpy.mockRestore();
+		}
+
+		expect(mock.calls).toHaveLength(1);
+		expect(agentEnds).toEqual([false, true]);
+	});
 });

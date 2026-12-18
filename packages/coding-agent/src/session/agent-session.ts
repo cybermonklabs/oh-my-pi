@@ -1974,6 +1974,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.debug("IRC wake turn dropped with its session");
 				return;
 			}
+			// Disposal cancels a turn this wake has not claimed yet: its records go into the
+			// transcript with no turn, as beginDispose() flushes the ones still queued.
+			if (this.#isDisposed) {
+				this.#recordWithoutTurn(records);
+				return;
+			}
 			// A transition that disconnected the agent has not reached its reset yet: leave the
 			// records queued, where it clears them on success and restores them on rollback. A
 			// pooled contract still owns this worker, so park them where its turns cannot flush
@@ -2310,9 +2316,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * end another live record owns.
 	 */
 	#settleCancelledContinuation(): void {
+		if (!this.#continuationAgentEnd || this.#ircContinuationOwed()) return;
+		this.#publishOpenContinuationTerminal();
+	}
+
+	/** Publishes the end an earlier run left open, if one is, as that run's terminal end. */
+	#publishOpenContinuationTerminal(): void {
 		const open = this.#continuationAgentEnd;
 		if (!open) return;
-		if (this.#ircContinuationOwed()) return;
 		this.#continuationAgentEnd = undefined;
 		this.#emit({ ...open, isTerminal: true });
 	}
@@ -2320,12 +2331,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether anything still owes this session the turn an open `agent_end` was left for, which is
 	 * the only question {@link #settleCancelledContinuation} may act on. Records a wake or a send
-	 * has already given to a turn count here: that turn's own end supersedes the open one
-	 * ({@link #settleAgentEnd}), and until it does nobody else may publish it — otherwise one
-	 * path's failure ends a run while the turn it was held open for is still streaming.
+	 * has already given to a turn count here, also once disposal has begun: that turn's own end
+	 * supersedes the open one ({@link #settleAgentEnd}), and until it does nobody else may publish
+	 * it — otherwise one path's failure ends a run while the turn it was held open for is still
+	 * streaming. Disposal cancels only the future work {@link #ircContinuationWillFollow} counts.
 	 */
 	#ircContinuationOwed(): boolean {
-		if (this.#isDisposed) return false;
 		return this.#recordsInTurn > 0 || this.#ircContinuationWillFollow();
 	}
 
@@ -6922,7 +6933,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Disposal is the one cancellation no resume follows: the records below are flushed into
 		// the transcript with no turn, and #resumeStrandedIrcAsides refuses from here on. Decide
 		// the end an earlier run left open for that turn now, while listeners are still attached,
-		// rather than leaving a subscriber waiting for a settle that can no longer come.
+		// rather than leaving a subscriber waiting for a settle that can no longer come. A turn
+		// that already holds records keeps that end until its own end supersedes it.
 		this.#settleCancelledContinuation();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#modelDiscoveryAbortController.abort();
@@ -7196,6 +7208,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("Active agent run still settling at dispose deadline", { error: String(error) });
 		}
+		// The agent has stopped, or is past the drain deadline, and forwarding detaches below: no
+		// turn can publish its own end from here, so none may be left open.
+		this.#publishOpenContinuationTerminal();
 		// Forwarding stays connected through the drain above so a tool that
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
@@ -10934,9 +10949,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
-	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
-	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
-	 *  are expected) must not assume dispatch happened just because this was awaited. */
+	 *  change racing the usage-aware preflight, or disposal before dispatch, can return before
+	 *  dispatch — callers that treat this as proof of agent work (e.g. suppressing a local
+	 *  prompt_result because agent events are expected) must not assume dispatch happened just
+	 *  because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean },
@@ -10960,6 +10976,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
+			// Disposal cancels a turn not claimed yet; the callers keep the message without one.
+			if (this.#isDisposed) return false;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
