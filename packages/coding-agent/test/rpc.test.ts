@@ -13,8 +13,8 @@ import {
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { type MessagesRequest, streamedAnswer, textOf } from "./helpers/anthropic-gateway";
 import { rejectionOf } from "./helpers/rejection";
-import { e2eApiKey } from "./utilities";
 
 type MessageEndEvent = Extract<AgentEvent, { type: "message_end" }>;
 
@@ -27,23 +27,79 @@ const isSessionMessageEntry = (entry: FileEntry): entry is SessionMessageEntry =
 const isCompactionEntry = (entry: FileEntry): entry is CompactionEntry => entry.type === "compaction";
 
 /**
- * RPC mode tests.
+ * A local server speaking the Anthropic Messages API: each `/v1/messages` request is recorded, and the `n`th is answered
+ * with a streamed `scripted reply <n>`. The RPC agent reaches it through the `models.yml` of its agent directory, so its
+ * whole provider path (request building, the HTTP call, SSE parsing) runs, with no key. The agent inherits the test's
+ * environment (`RpcClient`), so it carries the preload's `PI_TEST_RUNTIME=1`, and its model registry's online discovery
+ * is a stub that rejects (`ModelRegistry`'s test-runtime fetch): in a traced run of this file, every Internet-socket
+ * connect call went to this server.
  */
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
+class ScriptedAnthropicServer {
+	readonly requests: MessagesRequest[] = [];
+	readonly #server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: async request => {
+			if (new URL(request.url).pathname !== "/v1/messages") return new Response("not found", { status: 404 });
+			this.requests.push((await request.json()) as MessagesRequest);
+			const turn = this.requests.length;
+			return streamedAnswer(
+				turn,
+				{ type: "text", text: "" },
+				[{ type: "text_delta", text: `scripted reply ${turn}` }],
+				"end_turn",
+				{ inputTokens: 100 },
+			);
+		},
+	});
+
+	/** The `models.yml` that sends the built-in `anthropic` provider's every catalog model to this server. */
+	modelsYml(): string {
+		return `providers:\n  anthropic:\n    baseUrl: http://127.0.0.1:${this.#server.port}\n    api: anthropic-messages\n    auth: apiKey\n    apiKey: scripted-test-key\n`;
+	}
+
+	stop(): Promise<void> {
+		return this.#server.stop(true);
+	}
+}
+
+/**
+ * The agent inherits the test's environment (`RpcClient`), proxy variables included: the release's test preload keeps
+ * the lower-case ones, and a preload that sets a proxy for every test process sets both spellings. A proxy whose
+ * bypass list does not name loopback would take the agent's requests to {@link ScriptedAnthropicServer}, so the agent
+ * gets its own loopback bypass in both spellings.
+ */
+const LOOPBACK_DIRECT_ENV = { NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" };
+
+/**
+ * RPC mode tests, end to end: the agent process speaks RPC over stdio and calls {@link ScriptedAnthropicServer}.
+ */
+describe("RPC mode", () => {
 	let client: RpcClient;
 	let sessionDir: string;
+	let backend: ScriptedAnthropicServer;
 
 	beforeEach(() => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-test-${Snowflake.next()}`);
 		fs.mkdirSync(sessionDir, { recursive: true });
 		// A one-turn session fits in the default recent-history budget, which leaves the compaction test nothing to compact.
 		fs.writeFileSync(path.join(sessionDir, "config.yml"), "compaction:\n  keepRecentTokens: 1\n");
+		backend = new ScriptedAnthropicServer();
+		fs.writeFileSync(path.join(sessionDir, "models.yml"), backend.modelsYml());
 		client = new RpcClient({
 			// The package's own entry, as its `bin` names it: dist/cli.js exists only after `prepack`.
 			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
 			// Run in the test's own directory: a default export path, such as export_html's, lands in the cwd.
 			cwd: sessionDir,
-			env: { PI_CODING_AGENT_DIR: sessionDir },
+			// The developer's home and caches are not part of the contract, as in the Fireworks suite below.
+			env: {
+				HOME: path.join(sessionDir, "home"),
+				XDG_CONFIG_HOME: path.join(sessionDir, "config"),
+				XDG_DATA_HOME: path.join(sessionDir, "data"),
+				XDG_CACHE_HOME: path.join(sessionDir, "cache"),
+				PI_CODING_AGENT_DIR: sessionDir,
+				...LOOPBACK_DIRECT_ENV,
+			},
 			provider: "anthropic",
 			model: "claude-sonnet-4-5",
 		});
@@ -52,6 +108,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	afterEach(async () => {
 		// The agent runs in sessionDir: it exits before the directory goes.
 		await client.stop();
+		await backend.stop();
 		if (sessionDir && fs.existsSync(sessionDir)) {
 			removeSyncWithRetries(sessionDir);
 		}
@@ -214,7 +271,14 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 		const textContent = assistantMessage.message.content.find(
 			(content): content is TextContent => content.type === "text",
 		);
-		expect(textContent?.text).toContain(uniqueValue);
+		// The bash output reaches the request the agent sends for the prompt, and that request's reply is the assistant
+		// message.
+		const turn = backend.requests.findIndex(
+			request => (request.tools?.length ?? 0) > 0 && textOf(request.messages).includes("exact output of the echo"),
+		);
+		expect(turn).toBeGreaterThanOrEqual(0);
+		expect(textOf(backend.requests[turn].messages)).toContain(uniqueValue);
+		expect(textContent?.text).toBe(`scripted reply ${turn + 1}`);
 	}, 90000);
 
 	test("should set and get thinking level", async () => {
@@ -318,7 +382,54 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 
 		// Should have text now
 		text = await client.getLastAssistantText();
-		expect(text).toContain("test123");
+		// The last assistant text is the reply to the prompt's own request.
+		const turn = backend.requests.findIndex(
+			request => (request.tools?.length ?? 0) > 0 && textOf(request.messages).includes("Reply with just: test123"),
+		);
+		expect(turn).toBeGreaterThanOrEqual(0);
+		expect(text).toBe(`scripted reply ${turn + 1}`);
+	}, 90000);
+
+	test("should keep its model requests off a proxy it inherits", async () => {
+		// A proxy that records each request's first line and refuses it.
+		const proxied: string[] = [];
+		const proxy = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket, data) {
+					proxied.push(new TextDecoder().decode(data).split("\r\n", 1)[0] ?? "");
+					socket.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+					socket.end();
+				},
+			},
+		});
+		// The agent inherits this process's environment (RpcClient), as it would a developer's or a runner's proxy. Its
+		// inherited bypass list names no loopback host, so only the fixture's own bypass can keep the agent direct.
+		const values = {
+			http_proxy: `http://127.0.0.1:${proxy.port}`,
+			https_proxy: `http://127.0.0.1:${proxy.port}`,
+			HTTP_PROXY: `http://127.0.0.1:${proxy.port}`,
+			HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
+			NO_PROXY: "example.invalid",
+			no_proxy: "example.invalid",
+		};
+		const saved = Object.keys(values).map(name => [name, process.env[name]] as const);
+		Object.assign(process.env, values);
+		try {
+			await client.start();
+			await client.promptAndWait("Hello");
+		} finally {
+			for (const [name, value] of saved) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			proxy.stop(true);
+		}
+
+		expect(proxied).toEqual([]);
+		expect(backend.requests.length).toBeGreaterThan(0);
+		expect(await client.getLastAssistantText()).toBe(`scripted reply ${backend.requests.length}`);
 	}, 90000);
 });
 
