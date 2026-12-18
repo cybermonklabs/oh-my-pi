@@ -218,6 +218,39 @@ describe("AgentSession prewalk", () => {
 		expect(created.nudges[boundary]).not.toContain("prewalk-checklist");
 	});
 
+	it("/new hands back to a planning model that served a chain's fallback with that mark", async () => {
+		// The planning model was a selector's chain entry when the session started (`ModelChangeEntry.fallbackOf`): a
+		// handoff away and back keeps it that selector's fallback.
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const fallbackOf = {
+			selector: "openai/gpt-planted-refused-9",
+			chainKey: "openai/gpt-planted-refused-9",
+			notice: 'Model "openai/gpt-planted-refused-9" not started; served by its retry.fallbackChains entry',
+		};
+		sessionManager.appendModelChange("anthropic/claude-sonnet-4-5", undefined, true, fallbackOf);
+		const created = createLifecycleSession(
+			[toolCall("old-todo", "todo"), toolCall("old-write", "write"), { content: ["old done"] }],
+			{ sessionManager },
+		);
+		const onPlanning = created.session.servingModel?.isFallback;
+		await created.session.prompt("old task");
+		const onTarget = created.session.servingModel?.isFallback;
+		expect(await created.session.newSession()).toBe(true);
+		expect({
+			onPlanning,
+			onTarget,
+			handedBack: created.session.model?.id,
+			isFallback: created.session.servingModel?.isFallback,
+			recorded: created.session.sessionManager.getLastModelChange()?.fallbackOf,
+		}).toEqual({
+			onPlanning: true,
+			onTarget: false,
+			handedBack: created.primary.id,
+			isFallback: true,
+			recorded: fallbackOf,
+		});
+	});
+
 	it("resumes on the handoff target while retry-role lookup keeps the assigned role", async () => {
 		const created = createLifecycleSession([
 			toolCall("todo", "todo"),

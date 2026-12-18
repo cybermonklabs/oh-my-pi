@@ -38,6 +38,7 @@ import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
+import type { ModelFallbackOf } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { RefreshSkillsOptions } from "../session/session-tools";
 import type { ShakeMode } from "../session/shake-types";
@@ -667,8 +668,15 @@ export interface InteractiveModeContext {
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean; selectOnly?: SelectOnlyModelSelectorOptions }): void;
-	/** Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context. */
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
+	/**
+	 * Session-only switch to an already-resolved model (`/switch <selector>`); compacts first when over context.
+	 * `fallbackOf` records the selector the model stands in for, whose chain served it.
+	 */
+	switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): void;
 	showUserMessageSelector(startAt?: string): void;
 	showCopySelector(): void;

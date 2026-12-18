@@ -155,6 +155,7 @@ describe("plan-yolo approval autosave", () => {
 			sessionManager: { getCwd: () => cwd } as unknown as SessionManager,
 			settings,
 			model: () => undefined,
+			selectorFallback: () => undefined,
 			configuredThinkingLevel: () => undefined,
 			restoreThinkingLevel: () => {},
 			resolveDefaultPrewalk: () => undefined,

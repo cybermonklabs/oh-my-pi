@@ -122,6 +122,7 @@ import {
 	type LivePromptBuild,
 	type ModeChangeEntry,
 	type ModelChangeEntry,
+	type ModelFallbackOf,
 	type ModelUsageEntry,
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
@@ -10705,14 +10706,21 @@ export class SessionManager {
 	 * @param model Model in "provider/modelId" format
 	 * @param role Optional role (default: "default")
 	 * @param resolvedModelIsFallback Whether this transition selected a retry-fallback model
+	 * @param fallbackOf The selector `model` serves in place of (`ModelChangeEntry.fallbackOf`)
 	 */
-	appendModelChange(model: string, role?: string, resolvedModelIsFallback = false): string {
+	appendModelChange(
+		model: string,
+		role?: string,
+		resolvedModelIsFallback = false,
+		fallbackOf?: ModelFallbackOf,
+	): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),
 			model,
 			role,
 			resolvedModelIsFallback,
+			...(fallbackOf ? { fallbackOf } : {}),
 		};
 		this.#recordEntry(entry);
 		return entry.id;
@@ -11114,6 +11122,11 @@ export class SessionManager {
 	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
 		const facts = this.readReducer(branchFactsReducer);
 		return options?.skipEphemeral ? facts.assignedRole : facts.lastModelChangeRole;
+	}
+
+	/** The newest model change on the current branch, of any role; undefined when none was recorded. */
+	getLastModelChange(): ModelChangeEntry | undefined {
+		return this.readReducer(branchFactsReducer).lastModelChange;
 	}
 
 	/**

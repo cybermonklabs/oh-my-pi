@@ -26,7 +26,7 @@ import type { PlanProposalHandler } from "../tools/resolve";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { PlanYolo, Prewalk } from "./agent-session-types";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
-import { PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
+import { type ModelFallbackOf, PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { cfgPrewalkAuto } from "./settings";
 const PREWALK_CONTINUE_MESSAGE_TYPE = "prewalk-continue";
@@ -78,6 +78,8 @@ export interface PrewalkCoordinatorHost {
 	settings: Settings;
 	/** The session's requested model (not the temporary serving route), saved and restored across a hand-off. */
 	model(): Model | undefined;
+	/** The selector the session's requested model serves in place of, when it is a chain's fallback. */
+	selectorFallback(): ModelFallbackOf | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	resolveDefaultPrewalk(): Prewalk | undefined;
@@ -86,7 +88,12 @@ export interface PrewalkCoordinatorHost {
 	/** Judges a new task for `prewalk.auto`; undefined when there is nothing to judge. */
 	classifyAutoPrewalk(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
-	setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
+	/** Selects `model` for this session; `fallbackOf` records the selector it stands in for (`ModelFallbackOf`). */
+	setModelTemporary(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void>;
 	setActiveToolsByName(names: string[]): Promise<void>;
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
@@ -126,6 +133,8 @@ export interface PrewalkCoordinatorOptions {
 interface PrewalkHandoff {
 	source: Model;
 	sourceThinkingLevel: ConfiguredThinkingLevel | undefined;
+	/** The selector `source` stood in for, when it served a chain's fallback: the return keeps that mark. */
+	sourceFallbackOf: ModelFallbackOf | undefined;
 	target: Model;
 	targetThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Armed by `prewalk.auto`: the handoff belongs to one task, so the next task returns to `source`. */
@@ -134,7 +143,7 @@ interface PrewalkHandoff {
 
 /** The previous task's state; reading it does not retire any of it. */
 export interface AutoPrewalkStart {
-	restore?: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined };
+	restore?: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined; fallbackOf?: ModelFallbackOf };
 	retiresArm: boolean;
 	retiresPrevious: boolean;
 	selectionIsCurrent(): boolean;
@@ -241,7 +250,7 @@ export class PrewalkCoordinator {
 		}
 		// Like startup, inject guidance at the first completed turn, not into an empty transcript.
 		this.#prewalk = prewalk;
-		if (prewalk.notice) this.#host.emitNotice("warning", prewalk.notice, "prewalk");
+		if (prewalk.fallbackOf) this.#host.emitNotice("warning", prewalk.fallbackOf.notice, "prewalk");
 	}
 
 	/** Whether the session still sits on the model and effort `handoff` switched to. */
@@ -256,7 +265,7 @@ export class PrewalkCoordinator {
 
 	async #restoreSource(handoff: PrewalkHandoff): Promise<void> {
 		try {
-			await this.#host.setModelTemporary(handoff.source, handoff.sourceThinkingLevel);
+			await this.#host.setModelTemporary(handoff.source, handoff.sourceThinkingLevel, handoff.sourceFallbackOf);
 			// Temporary selection treats undefined as "keep/default"; restoration must preserve
 			// the original selector, including auto or an explicitly inherited effort.
 			this.#host.restoreThinkingLevel(handoff.sourceThinkingLevel);
@@ -320,7 +329,11 @@ export class PrewalkCoordinator {
 		return {
 			restore:
 				retireHandoff && this.#onHandoffTarget(handoff)
-					? { model: handoff.source, thinkingLevel: handoff.sourceThinkingLevel }
+					? {
+							model: handoff.source,
+							thinkingLevel: handoff.sourceThinkingLevel,
+							fallbackOf: handoff.sourceFallbackOf,
+						}
 					: undefined,
 			retiresArm,
 			retiresPrevious: retiresArm || retireHandoff,
@@ -420,7 +433,7 @@ export class PrewalkCoordinator {
 				if (this.#autoMode() !== "on" || this.#prewalk !== undefined || this.#isNoop(target)) return;
 				this.#autoArm = target;
 				this.#armPrewalk(target);
-				if (target.notice) this.#host.emitNotice("warning", target.notice, "prewalk");
+				if (target.fallbackOf) this.#host.emitNotice("warning", target.fallbackOf.notice, "prewalk");
 			},
 		};
 	}
@@ -486,13 +499,15 @@ export class PrewalkCoordinator {
 		}
 		const source = this.#host.model();
 		const sourceThinkingLevel = this.#host.configuredThinkingLevel();
+		const sourceFallbackOf = this.#host.selectorFallback();
 		const auto = this.#autoArm === prewalk;
-		await this.#host.setModelTemporary(target, prewalk.thinkingLevel);
+		await this.#host.setModelTemporary(target, prewalk.thinkingLevel, prewalk.fallbackOf);
 		this.#clearPrewalkState();
 		if (source) {
 			this.#handoff = {
 				source,
 				sourceThinkingLevel,
+				sourceFallbackOf,
 				target,
 				targetThinkingLevel: this.#host.configuredThinkingLevel(),
 				auto,
@@ -527,8 +542,11 @@ export class PrewalkCoordinator {
 		);
 	}
 
-	/** Arms a prewalk immediately for an explicit slash-command request; it takes over a matching auto arm. */
-	arm(target: Model, thinkingLevel?: ConfiguredThinkingLevel): boolean {
+	/**
+	 * Arms a prewalk immediately for an explicit slash-command request; it takes over a matching auto arm.
+	 * `fallbackOf` names the selector `target` stands in for, recorded with the model at the handoff.
+	 */
+	arm(target: Model, thinkingLevel?: ConfiguredThinkingLevel, fallbackOf?: ModelFallbackOf): boolean {
 		const active = this.#prewalk;
 		if (active) {
 			this.#host.emitNotice(
@@ -543,15 +561,14 @@ export class PrewalkCoordinator {
 			if (matches) this.#autoArm = undefined;
 			return matches;
 		}
-		const planMessage = this.#armPending(target, thinkingLevel);
+		const planMessage = this.#armPending({ target, thinkingLevel, fallbackOf });
 		if (!planMessage) return false;
 		this.#host.agent.steer(planMessage);
 		return true;
 	}
 
 	/** Arms an inactive prewalk; returns the plan nudge for the caller to deliver, or undefined for a no-op target. */
-	#armPending(target: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): AgentMessage | undefined {
-		const candidate = { target, thinkingLevel };
+	#armPending(candidate: Prewalk): AgentMessage | undefined {
 		if (this.#isNoop(candidate)) {
 			this.#disarmNoop(candidate);
 			return undefined;
@@ -586,13 +603,15 @@ export class PrewalkCoordinator {
 
 	/**
 	 * Restores the planning model and reuses or creates the requested one-shot handoff.
-	 * A different active arm rejects the restart before the current model changes.
+	 * A different active arm rejects the restart before the current model changes. `fallbackOf` names the selectors
+	 * the source and the target stand in for, where their chains served.
 	 */
 	async restart(
 		source: Model,
 		sourceThinkingLevel: ConfiguredThinkingLevel | undefined,
 		target: Model,
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
+		fallbackOf: { source?: ModelFallbackOf; target?: ModelFallbackOf } = {},
 	): Promise<PrewalkRestartResult> {
 		const active = this.#prewalk;
 		if (
@@ -601,12 +620,12 @@ export class PrewalkCoordinator {
 				active.target.id !== target.id ||
 				active.thinkingLevel !== targetThinkingLevel)
 		) {
-			this.arm(target, targetThinkingLevel);
+			this.arm(target, targetThinkingLevel, fallbackOf.target);
 			return "rejected";
 		}
 
-		await this.#host.setModelTemporary(source, sourceThinkingLevel);
-		if (!active) return this.arm(target, targetThinkingLevel) ? "armed" : "reset";
+		await this.#host.setModelTemporary(source, sourceThinkingLevel, fallbackOf.source);
+		if (!active) return this.arm(target, targetThinkingLevel, fallbackOf.target) ? "armed" : "reset";
 		if (this.#isNoop(active)) {
 			this.#scrubPlanNudge();
 			this.#disarmNoop(active);

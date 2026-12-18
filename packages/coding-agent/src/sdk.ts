@@ -286,7 +286,7 @@ import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, startSpotlightExperiment } from "./spotlight/session";
-import { type LivePromptBuild, MODEL_CANDIDATES_ENTRY_TYPE } from "./session/session-entries";
+import { type LivePromptBuild, MODEL_CANDIDATES_ENTRY_TYPE, type ModelFallbackOf } from "./session/session-entries";
 import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPXdevGuidance,
@@ -1495,10 +1495,10 @@ export async function resolvePrewalkTarget(
 	if (deferred) return { warnings: [], deferred: true };
 	if (!authenticated && !firstUnauthenticated) {
 		const served = resolveTypedModelSelector({ selector: target, settings, modelRegistry, preferences });
-		if (served.model && served.fallbackNotice) {
+		if (served.model && served.fallbackOf) {
 			return {
-				prewalk: { target: served.model, thinkingLevel: served.thinkingLevel },
-				warnings: [served.fallbackNotice],
+				prewalk: { target: served.model, thinkingLevel: served.thinkingLevel, fallbackOf: served.fallbackOf },
+				warnings: [served.fallbackOf.notice],
 				deferred: false,
 			};
 		}
@@ -2617,6 +2617,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	);
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
+	/** The selector the deferred selection's model serves in place of, recorded with the initial model change. */
+	let startupFallbackOf: ModelFallbackOf | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
 	// The candidates a list gave the requested model, kept in the transcript so a resume without the list has them, and
 	// a revive that passes the requested model it stored too (an explicit model other than that one drops them). They
@@ -3638,10 +3640,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				retryFallback: InitialRetryFallbackState | undefined;
 				via?: FallbackChainSource;
 				/**
-				 * The refused match whose chain this candidate comes from: the requested selector and the model the
-				 * session will not start on. Starting here is a fallback, and the session says so.
+				 * The refused match whose chain this candidate comes from: the requested selector, the model the session
+				 * will not start on, and the chain's key. Starting here is a fallback of that selector, and the session
+				 * says so and records it (`ModelChangeEntry.fallbackOf`).
 				 */
-				refusedOrigin?: { selector: string; model: Model };
+				refusedOrigin?: { selector: string; model: Model; chainKey: string };
 			};
 			/**
 			 * The candidates of `chainKey`'s chain after `selector`. A candidate's `via` names its entry as configured,
@@ -3703,7 +3706,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						?.thinkingLevel,
 				});
 				return refused
-					? candidates.map(candidate => ({ ...candidate, refusedOrigin: { selector, model: refused } }))
+					? candidates.map(candidate => ({ ...candidate, refusedOrigin: { selector, model: refused, chainKey } }))
 					: candidates;
 			};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
@@ -3883,9 +3886,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				settleDeferredModel(primary.model);
 				// A candidate of the chain of a model the session refused to start on: the user asked for that model,
-				// so the session says which one it served instead rather than switching in silence.
+				// so the session says which one it served instead rather than switching in silence, and records the
+				// model as that selector's fallback, which its recovery reads (`TurnRecovery.requestedSelectorFallback`).
 				if (refusedOrigin) {
 					modelFallbackMessage = chainServedNotice(refusedOrigin.selector, { model: refusedOrigin.model });
+					startupFallbackOf = {
+						selector: refusedOrigin.selector,
+						chainKey: refusedOrigin.chainKey,
+						notice: modelFallbackMessage,
+					};
 				}
 				break;
 			}
@@ -5668,10 +5677,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The retry role follows the explicit default entry, as the task executor records it,
 		// so chain lookup prefers the role's chain while resume still restores this model as the default.
 		const retryRole = options.modelRole ?? modelPatternRetryFallbackRole;
-		const recordInitialModelChange = (initialModel: string, resolvedModelIsFallback = false) => {
-			sessionManager.appendModelChange(initialModel, undefined, resolvedModelIsFallback);
+		// A model that serves a refused selector's chain (`startupFallbackOf`) is recorded as that selector's fallback, so
+		// the session's recovery marks it (`TurnRecovery.requestedSelectorFallback`) and a resume reads it back.
+		const recordInitialModelChange = (initialModel: string) => {
+			const isFallback = startupFallbackOf !== undefined;
+			sessionManager.appendModelChange(initialModel, undefined, isFallback, startupFallbackOf);
 			if (retryRole && retryRole !== "default")
-				sessionManager.appendModelChange(initialModel, retryRole, resolvedModelIsFallback);
+				sessionManager.appendModelChange(initialModel, retryRole, isFallback, startupFallbackOf);
 			// A list's candidates go with the requested model, so a resume without the list has them.
 			if (listCandidates && listCandidates !== restoredCandidates) {
 				sessionManager.appendCustomEntry(MODEL_CANDIDATES_ENTRY_TYPE, listCandidates);
@@ -5690,7 +5702,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.
-			if (model && options.modelRole) recordInitialModelChange(formatModelStringWithRouting(model));
+			if (model && (options.modelRole || startupFallbackOf))
+				recordInitialModelChange(formatModelStringWithRouting(model));
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
@@ -5701,7 +5714,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (model) {
 				// The model startup chose is the requested model, with its `@upstream` route: `model_change` entries
 				// record only the requested model (each reply records the route that answered it).
-				recordInitialModelChange(formatModelStringWithRouting(model), false);
+				recordInitialModelChange(formatModelStringWithRouting(model));
 			}
 			if (!autoThinking) {
 				// Do not write the `auto` selector before the first turn resolves; auto

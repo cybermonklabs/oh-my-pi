@@ -32,7 +32,7 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
-import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
+import { MODEL_CANDIDATES_ENTRY_TYPE, type ModelFallbackOf, type SessionEntry } from "./session-entries";
 import { cfgRetryFallbackChains, cfgRetryModelFallback, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
@@ -245,9 +245,11 @@ export function chainServedNotice(selector: string, refused: RefusedMatch | unde
 
 /**
  * What {@link resolveTypedModelSelector} made of a selector a person typed: `resolveCliModel`'s result, with
- * `fallbackNotice` where the chain of that selector served in place of a match the session refused.
+ * `fallbackOf` where the chain of that selector served: its `notice` is the text to show, and the caller records it
+ * with the model it selects (`ModelChangeEntry.fallbackOf`), so the session serves the model as that selector's
+ * fallback.
  */
-export type TypedModelSelectorResolution = ResolveCliModelResult & { fallbackNotice?: string };
+export type TypedModelSelectorResolution = ResolveCliModelResult & { fallbackOf?: ModelFallbackOf };
 
 /**
  * The credential questions a provider swap is judged by ({@link SwapCredentials}), asked of `modelRegistry`: the
@@ -314,7 +316,11 @@ export function resolveTypedModelSelector(args: {
 		model: served.model,
 		thinkingLevel: served.thinkingLevel,
 		error: undefined,
-		fallbackNotice: chainServedNotice(trimmed, chain.refused && { model: chain.refused }),
+		fallbackOf: {
+			selector: trimmed,
+			chainKey: chain.chainKey,
+			notice: chainServedNotice(trimmed, chain.refused && { model: chain.refused }),
+		},
 	};
 }
 

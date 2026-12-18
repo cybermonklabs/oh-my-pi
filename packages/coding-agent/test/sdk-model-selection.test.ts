@@ -822,7 +822,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			);
 			if (!keyedEntry) throw new Error("Expected a second bundled openai chat model");
 			const entrySelector = `openai/${keyedEntry.id}`;
-			const startWithChain = (chain: string[], modelPattern = flat.id) =>
+			/** A session started for `modelPattern` with `chain` configured for the refused selector, given to `body`. */
+			const onChain = <T>(
+				chain: string[],
+				body: (context: {
+					session: AgentSession;
+					modelRegistry: ModelRegistry;
+					message: string | undefined;
+				}) => Promise<T> | T,
+				modelPattern = flat.id,
+			) =>
 				withoutAmbientCredentials(async () => {
 					const authStorage = createInMemoryAuthStorage();
 					authStoragesToClose.push(authStorage);
@@ -849,15 +858,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						modelPattern,
 					});
 					try {
-						return {
-							started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
-							message: modelFallbackMessage,
-						};
+						return await body({ session, modelRegistry, message: modelFallbackMessage });
 					} finally {
 						await session.dispose();
 						vi.restoreAllMocks();
 					}
 				});
+			const startWithChain = (chain: string[], modelPattern = flat.id) =>
+				onChain(
+					chain,
+					({ session, message }) => ({
+						started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+						message,
+					}),
+					modelPattern,
+				);
 
 			test("starts on the first usable entry and says the refused model was not started", async () => {
 				// `openai` is keyed and lists its other models but not this id, so only the unkeyed kilo copy matches.
@@ -889,6 +904,63 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			test("still refuses where no entry has credentials", async () => {
 				const { started, message } = await startWithChain([unkeyedEntry]);
 				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
+			});
+
+			// The served entry is the selector's fallback, not the model the person asked for: the session's recovery
+			// marks it (`servingModel.isFallback`), announces it once as `retry_fallback_applied`, and asks for the
+			// selector again before each prompt.
+			test("marks the served entry as a fallback and announces it on the first run only", async () => {
+				const outcome = await onChain([entrySelector], async ({ session }) => {
+					const applied: Array<{ from: string; to: string; role: string }> = [];
+					session.subscribe(event => {
+						if (event.type === "retry_fallback_applied") {
+							applied.push({ from: event.from, to: event.to, role: event.role });
+						}
+					});
+					const before = session.servingModel?.isFallback;
+					const first = await promptModels(session, "first");
+					const second = await promptModels(session, "second");
+					return {
+						before,
+						after: session.servingModel?.isFallback,
+						first,
+						second,
+						applied,
+						recorded: session.sessionManager.getLastModelChange()?.fallbackOf?.selector,
+					};
+				});
+				expect(outcome).toEqual({
+					before: true,
+					after: true,
+					first: [entrySelector],
+					second: [entrySelector],
+					applied: [{ from: flat.id, to: entrySelector, role: flat.id }],
+					recorded: flat.id,
+				});
+			});
+
+			test("serves the requested selector again once its provider lists the model", async () => {
+				const outcome = await onChain([entrySelector], async ({ session, modelRegistry }) => {
+					const notices: string[] = [];
+					session.subscribe(event => {
+						if (event.type === "notice" && event.source === "model-router") notices.push(event.message);
+					});
+					const onFallback = await promptModels(session, "first");
+					// `openai` now lists the id the selector names.
+					const listed = { ...keyedEntry, id: bare, name: bare } as Model;
+					const all = modelRegistry.getAll.bind(modelRegistry);
+					const available = modelRegistry.getAvailable.bind(modelRegistry);
+					vi.spyOn(modelRegistry, "getAll").mockImplementation(kind => [...all(kind), listed]);
+					vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...available(kind), listed]);
+					const restored = await promptModels(session, "second");
+					return { onFallback, restored, isFallback: session.servingModel?.isFallback, notices };
+				});
+				expect(outcome).toEqual({
+					onFallback: [entrySelector],
+					restored: [flat.id],
+					isFallback: false,
+					notices: [expect.stringContaining(`Model "${flat.id}" is available again`)],
+				});
 			});
 
 			test("a role with its own chain still serves it, unchanged", async () => {
@@ -1125,6 +1197,48 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					expect(model).toBe(chainEntry);
 					expect(output[0]).toContain(`Model "${flat.id}" not started`);
 					expect(output[1]).toBe(`Session-only model: ${chainEntry}.`);
+				});
+
+				/** Runs `command`, then one prompt, and reports how the session marks and announces the model it serves. */
+				const servedAfter = (command: string) =>
+					withSession([chainEntry], {}, async ({ session, settings }) => {
+						const applied: Array<{ from: string; to: string; role: string }> = [];
+						session.subscribe(event => {
+							if (event.type === "retry_fallback_applied") {
+								applied.push({ from: event.from, to: event.to, role: event.role });
+							}
+						});
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: () => {},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						const isFallback = session.servingModel?.isFallback;
+						const requests = await promptModels(session);
+						return { isFallback, requests, applied };
+					});
+
+				for (const verb of ["/model", "/switch"]) {
+					test(`\`${verb}\` serves the chain's entry as the selector's fallback`, async () => {
+						expect(await servedAfter(`${verb} ${flat.id}`)).toEqual({
+							isFallback: true,
+							requests: [chainEntry],
+							applied: [{ from: flat.id, to: chainEntry, role: flat.id }],
+						});
+					});
+				}
+
+				test("`/model` to a model the catalog holds is no fallback", async () => {
+					// The control: the same session, a selector that names its model outright.
+					expect(await servedAfter(`/model ${chainEntry}`)).toEqual({
+						isFallback: false,
+						requests: [chainEntry],
+						applied: [],
+					});
 				});
 
 				test("a prewalk target arms the chain's entry", async () => {

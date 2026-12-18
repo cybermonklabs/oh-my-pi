@@ -220,7 +220,11 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
-import { GOAL_COMPLETED_CUSTOM_TYPE, TODO_HUD_STATE_CUSTOM_TYPE } from "../session/session-entries";
+import {
+	GOAL_COMPLETED_CUSTOM_TYPE,
+	type ModelFallbackOf,
+	TODO_HUD_STATE_CUSTOM_TYPE,
+} from "../session/session-entries";
 import {
 	createTodoHudStateData,
 	getTodoHudVisibility,
@@ -9855,8 +9859,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
-		return this.#selectorController.switchSessionModel(model, thinkingLevel);
+	switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void> {
+		return this.#selectorController.switchSessionModel(model, thinkingLevel, fallbackOf);
 	}
 
 	showPluginSelector(mode?: "install" | "uninstall"): void {

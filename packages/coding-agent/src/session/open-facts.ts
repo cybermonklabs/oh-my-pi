@@ -185,6 +185,8 @@ export interface BranchFactsAnswer {
 	credentialPins: Map<string, { hash: string; lastUsedAt: number }>;
 	/** `lastModelChangeRole`. */
 	lastModelChangeRole: string | undefined;
+	/** `SessionManager.getLastModelChange`. */
+	lastModelChange: ModelChangeEntry | undefined;
 	/** `lastModelChangeRole` with `skipEphemeral`. */
 	assignedRole: string | undefined;
 	/** `SessionManager.getSessionLocalModelChange`. */
@@ -278,6 +280,7 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 	read: state => ({
 		credentialPins: new Map(Object.entries(state.pins).map(([provider, pin]) => [provider, { ...pin }])),
 		lastModelChangeRole: state.modelChange && (state.modelChange.role ?? "default"),
+		lastModelChange: state.modelChange,
 		assignedRole: state.assignedRole,
 		sessionLocalModelChange:
 			state.modelChange?.role === "temporary" || state.modelChange?.role === PREWALK_MODEL_CHANGE_ROLE

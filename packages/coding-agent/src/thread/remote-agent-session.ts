@@ -106,7 +106,7 @@ import {
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
-import type { CustomEntry, SessionEntry } from "../session/session-entries";
+import type { CustomEntry, ModelFallbackOf, SessionEntry } from "../session/session-entries";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
 import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { SubagentParentInputs } from "../task/persisted-revive";
@@ -757,7 +757,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}

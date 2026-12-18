@@ -51,9 +51,9 @@ export function refreshStatusLine(ctx: InteractiveModeContext): void {
  * Resolve a `/model` / `/switch` selector the way `omp bench` and `--model`
  * do: exact `provider/id`, fuzzy ids (`opus`), role aliases (`@smol`, `smol`),
  * and `:level` thinking suffixes. Unqualified selectors prefer the session's
- * `--models` scope, else the authenticated set, before the full catalog. A selector whose only
- * match the session refuses is served by that selector's own fallback chain, with a
- * `fallbackNotice` to show ({@link resolveTypedModelSelector}).
+ * `--models` scope, else the authenticated set, before the full catalog. A selector that names no
+ * model the session may start on is served by its own fallback chain, with a `fallbackOf` whose
+ * notice to show and which the selection records ({@link resolveTypedModelSelector}).
  */
 function resolveSessionModelSelector(
 	selector: string,
@@ -425,9 +425,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 						runtime,
 					);
 				}
-				if (resolved.fallbackNotice) await runtime.output(resolved.fallbackNotice);
+				const { fallbackOf } = resolved;
+				if (fallbackOf) await runtime.output(fallbackOf.notice);
 				try {
-					await runtime.session.setModel(match);
+					await (fallbackOf
+						? runtime.session.setModel(match, undefined, { fallbackOf })
+						: runtime.session.setModel(match));
 					if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
 					await runtime.output(`Model set to ${match.provider}/${match.id}.`);
 					await runtime.notifyTitleChanged?.();
@@ -474,9 +477,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const resolved = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
 			if (!resolved.model) return usage(`Unknown model: ${selector}`, runtime);
-			if (resolved.fallbackNotice) await runtime.output(resolved.fallbackNotice);
+			const { fallbackOf } = resolved;
+			if (fallbackOf) await runtime.output(fallbackOf.notice);
 			try {
-				await runtime.session.setModelTemporary(resolved.model, resolved.thinkingLevel);
+				await (fallbackOf
+					? runtime.session.setModelTemporary(resolved.model, resolved.thinkingLevel, { fallbackOf })
+					: runtime.session.setModelTemporary(resolved.model, resolved.thinkingLevel));
 				await runtime.output(`Session-only model: ${formatModelString(resolved.model)}.`);
 				await runtime.notifyTitleChanged?.();
 				await runtime.notifyConfigChanged?.();
@@ -497,9 +503,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				runtime.ctx.showError(`Unknown model: ${selector}`);
 				return;
 			}
-			if (resolved.fallbackNotice) runtime.ctx.showStatus(resolved.fallbackNotice);
+			const { fallbackOf } = resolved;
+			if (fallbackOf) runtime.ctx.showStatus(fallbackOf.notice);
 			if (resolved.warning) runtime.ctx.showStatus(resolved.warning);
-			await runtime.ctx.switchSessionModel(resolved.model, resolved.thinkingLevel);
+			await (fallbackOf
+				? runtime.ctx.switchSessionModel(resolved.model, resolved.thinkingLevel, fallbackOf)
+				: runtime.ctx.switchSessionModel(resolved.model, resolved.thinkingLevel));
 		},
 	},
 	{
@@ -780,11 +789,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					source.thinkingLevel,
 					target.model,
 					target.thinkingLevel,
+					{ source: source.fallbackOf, target: target.fallbackOf },
 				);
 				if (result === "rejected") return commandConsumed();
 				// The notices follow the commit: a rejected restart changed nothing to explain.
-				if (source.fallbackNotice) await runtime.output(source.fallbackNotice);
-				if (result === "armed" && target.fallbackNotice) await runtime.output(target.fallbackNotice);
+				if (source.fallbackOf) await runtime.output(source.fallbackOf.notice);
+				if (result === "armed" && target.fallbackOf) await runtime.output(target.fallbackOf.notice);
 				const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
 				await runtime.output(
 					result === "armed"
@@ -793,10 +803,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				);
 				return commandConsumed();
 			}
-			const armed = runtime.session.armPrewalk(target.model, target.thinkingLevel);
+			const armed = runtime.session.armPrewalk(target.model, target.thinkingLevel, target.fallbackOf);
 			if (armed) {
 				// The notice follows the arm: a target the session already runs on arms nothing to explain.
-				if (target.fallbackNotice) await runtime.output(target.fallbackNotice);
+				if (target.fallbackOf) await runtime.output(target.fallbackOf.notice);
 				await runtime.output(
 					`Prewalk on: switching to ${target.model.provider}/${target.model.id} at the next edit/write (todo-gated).`,
 				);

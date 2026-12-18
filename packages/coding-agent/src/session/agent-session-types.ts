@@ -51,7 +51,7 @@ import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { ToolSession } from "../tools";
 import type { XdevState } from "../tools/xdev";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
-import type { LivePromptBuild } from "./session-entries";
+import type { LivePromptBuild, ModelFallbackOf } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
@@ -171,10 +171,10 @@ export interface Prewalk {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/**
-	 * Why `target` stands in for the selector that named it: that selector's chain served (`chainServedNotice`). The
-	 * caller that commits the arm shows it, after its own no-op checks.
+	 * The selector `target` stands in for: that selector's chain served. The caller that commits the arm shows its
+	 * notice, after its own no-op checks, and the handoff records it with the model (`ModelChangeEntry.fallbackOf`).
 	 */
-	notice?: string;
+	fallbackOf?: ModelFallbackOf;
 }
 
 /**

@@ -171,6 +171,24 @@ it("starts a spawn on the requested model's chain entry when its only match is r
 	expect([result.exitCode, requests]).toEqual([0, 1]);
 }, 30_000);
 
+it("reports a spawn served by its requested model's chain entry as a fallback", async () => {
+	const probe = createMockModel({ handler: () => ({}) });
+	const entry = `${probe.provider}/${probe.id}`;
+	const flat = flatOpenaiId();
+	const { result } = await withoutAmbientCredentials(() =>
+		runWithStartHook(undefined, {
+			modelOverride: [flat],
+			openaiKey: true,
+			settings: { "retry.fallbackChains": { [flat]: [entry] } },
+		}),
+	);
+	expect([result.exitCode, result.resolvedModelIsFallback, result.resolvedModel?.startsWith(entry)]).toEqual([
+		0,
+		true,
+		true,
+	]);
+}, 30_000);
+
 /**
  * The list `[UNRESOLVED, openai/<id>]` with `openai` keyed and no other provider keyed: the catalog lacks the first
  * model, whose `retry.fallbackChains` entry is empty, and the second matches only another provider's flat id, a

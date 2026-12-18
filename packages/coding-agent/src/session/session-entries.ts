@@ -162,6 +162,19 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	configured?: string | null;
 }
 
+/**
+ * The selector a model change serves in place of: it named no model the session may start on (another provider's
+ * copy without credentials, or a role whose models cannot serve), so the model is an entry of its fallback chain.
+ */
+export interface ModelFallbackOf {
+	/** The selector the session was asked for, as written. */
+	selector: string;
+	/** The `retry.fallbackChains` key, or role, whose entry serves it. */
+	chainKey: string;
+	/** What the session showed when it served the entry (`chainServedNotice`). */
+	notice: string;
+}
+
 export interface ModelChangeEntry extends SessionEntryBase {
 	type: "model_change";
 	/** Model in "provider/modelId" format */
@@ -170,6 +183,11 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	role?: string;
 	/** True when this transition selected a model other than the requested one: a retry-fallback model, or a model that replaced the requested one when the session started. */
 	resolvedModelIsFallback?: boolean;
+	/**
+	 * The selector `model` serves in place of, while this is the session's last model change. The session's turns on
+	 * `model` are that selector's fallback, and the session asks for the selector again once it names a model.
+	 */
+	fallbackOf?: ModelFallbackOf;
 }
 
 export interface ServiceTierChangeEntry extends SessionEntryBase {
