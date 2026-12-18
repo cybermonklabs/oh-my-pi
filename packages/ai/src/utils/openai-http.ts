@@ -74,6 +74,8 @@ export interface OpenAIStreamRequestInit {
 	fetch?: FetchImpl;
 	/** Override the default transport attempt budget for this request. */
 	maxAttempts?: number;
+	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
+	retryRateLimits?: boolean;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -123,6 +125,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			// An OpenAI `cyber_policy` refusal, even one a gateway relays as a 5xx, is
 			// never sent again: each copy adds to the organization's record.
 			shouldRetryResponse: async (response, bodyText) =>
+				!(init.retryRateLimits === false && response.status === 429) &&
 				getShouldRetryFromHeaders(response.headers) !== false &&
 				!(response.status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) &&
 				!isConcurrencyAdmissionRejection(response, bodyText) &&

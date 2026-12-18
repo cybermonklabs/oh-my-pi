@@ -73,6 +73,15 @@ export interface AuthGatewayRouteOptions {
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
 	 */
 	client?: AuthGatewayClientScope;
+	/**
+	 * `false`: a provider rate limit (HTTP 429) ends this request after one
+	 * attempt, with its retry hint kept in the error (see
+	 * `StreamOptions.retryRateLimits`). Set per request by the transport,
+	 * for a caller that answers an error by sending the request to another
+	 * model; a streamed reply, whose status is already 200 when the refusal
+	 * arrives, leaves it unset.
+	 */
+	retryRateLimits?: boolean;
 }
 
 /** The route options a request's credential lookups read. */
@@ -175,6 +184,22 @@ export async function resolveGatewayProviderKey(
 		type: "authentication_error",
 		message: `No credential available for provider ${provider}`,
 	};
+}
+
+/**
+ * Test the same credential decision as a gateway dispatch, without sending
+ * the model request. `sessionId` must be the one that dispatch will use.
+ */
+export async function gatewayCanServe(
+	storage: AuthStorage,
+	model: Model<Api>,
+	sessionId: string,
+	signal: AbortSignal,
+): Promise<boolean> {
+	signal.throwIfAborted();
+	const resolved = await resolveGatewayApiKey({ storage }, model, sessionId, signal, "stdio preflight");
+	signal.throwIfAborted();
+	return !("status" in resolved);
 }
 
 /**
