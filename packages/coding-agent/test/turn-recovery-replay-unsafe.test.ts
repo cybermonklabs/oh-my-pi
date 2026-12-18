@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, type SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -1474,5 +1474,32 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			]);
 			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(withOutput)).toBe(false);
 		});
+	});
+
+	it("claims an admitted prompt's turn after it waits out a busy agent, also when the session is disposed meanwhile", async () => {
+		let disposed = false;
+		let claims = 0;
+		const host: TurnRecoveryHost = {
+			...createHost(model, modelRegistry),
+			agent: {
+				state: { messages: [] },
+				prompt: () => {
+					claims++;
+					return claims === 1 ? Promise.reject(new AgentBusyError()) : Promise.resolve();
+				},
+				// The run it waits behind ends, and a listener of that end disposes the session.
+				waitForIdle: async () => {
+					disposed = true;
+				},
+			} as never,
+			isDisposed: () => disposed,
+		};
+		const recovery = new TurnRecovery(host);
+		let claimedLive = 0;
+
+		// A prompt admitted before the dispose still runs to a settled turn; only queued turns never start.
+		await recovery.promptAgentWithIdleRetry([], undefined, () => claimedLive++);
+		expect(disposed).toBe(true);
+		expect({ claims, claimedLive }).toEqual({ claims: 2, claimedLive: 1 });
 	});
 });
