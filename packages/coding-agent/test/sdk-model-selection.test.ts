@@ -1396,6 +1396,52 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					);
 					expect({ armed, asksAgainFor }).toEqual({ armed: chainEntry, asksAgainFor: flat.id });
 				});
+
+				// A role whose model is on a disabled provider keeps the refusal a typed role target keeps: its chain is
+				// not walked, and the warning names the disabled provider, as on 1043060344aa.
+				describe("a role target on a disabled provider", () => {
+					const google = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
+					if (!google) throw new Error("Expected a bundled google gemini model");
+					/** What `--model <startSelector> --prewalk-into <target>` arms, and its launch warnings. */
+					const launchDisabled = (target: string, role: string, disabledProviders: string[]) => {
+						const launchWarnings: string[] = [];
+						return launchWith(
+							{
+								modelRoles: { [role]: `google/${google.id}` },
+								"retry.fallbackChains": { [role]: [chainEntry] },
+								disabledProviders,
+							},
+							async ({ modelRegistry, settings }) =>
+								buildCliSessionOptions(
+									parseArgs(["--model", startSelector, "--prewalk-into", target]),
+									[],
+									SessionManager.inMemory(),
+									modelRegistry,
+									settings,
+									warning => launchWarnings.push(warning),
+								),
+						).then(({ armed }) => ({ armed, warnings: launchWarnings }));
+					};
+
+					for (const [target, role] of [
+						["@default", "default"],
+						["default", "default"],
+						["@review", "review"],
+					]) {
+						test(`\`--prewalk-into ${target}\` keeps prewalk disabled`, async () => {
+							expect(await launchDisabled(target, role, ["google"])).toEqual({
+								armed: undefined,
+								warnings: ['prewalk disabled — provider "google" is disabled'],
+							});
+						});
+					}
+
+					test("`--prewalk-into @review` serves the chain where nothing is disabled", async () => {
+						// The control: the role's google model has no credentials, so with google enabled the chain serves.
+						const { armed } = await launchDisabled("@review", "review", []);
+						expect(armed).toBe(chainEntry);
+					});
+				});
 			});
 
 			// `--model <refused selector>:<level>` (`omp -p` takes the same path): the generic not-found result carries no

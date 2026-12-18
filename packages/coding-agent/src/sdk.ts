@@ -1455,6 +1455,10 @@ export async function resolvePrewalkTarget(
 	let lastResolution: ResolveCliModelResult | undefined;
 	let deferred = false;
 	let disabledProvider: string | undefined;
+	// Whether the first pattern, in the role's order, that matched anything (a model, or another provider's copy
+	// refused) named a disabled provider: the complete role resolution then refuses as `resolveCliModel` does, unless
+	// some pattern names an enabled model.
+	let firstMatchDisabled: boolean | undefined;
 
 	// Each provider-qualified candidate gets its scoped discovery opportunity
 	// before advancing to the next candidate in the configured role chain.
@@ -1464,6 +1468,7 @@ export async function resolvePrewalkTarget(
 		lastResolution = candidate;
 		if (candidate.model && disabledProviders.has(candidate.model.provider)) {
 			disabledProvider = candidate.model.provider;
+			firstMatchDisabled ??= true;
 			continue;
 		}
 		if (candidate.model && modelRegistry.hasConfiguredAuth(candidate.model)) {
@@ -1471,13 +1476,16 @@ export async function resolvePrewalkTarget(
 			break;
 		}
 		if (candidate.model) {
+			firstMatchDisabled ??= false;
 			firstUnauthenticated ??= candidate;
 			continue;
 		}
+		if (candidate.refusedSwap) firstMatchDisabled ??= false;
 
 		const requestedProvider = parseModelString(pattern)?.provider.toLowerCase();
 		if (requestedProvider && disabledProviders.has(requestedProvider)) {
 			disabledProvider = requestedProvider;
+			firstMatchDisabled ??= true;
 			continue;
 		}
 		if (!requestedProvider) {
@@ -1498,19 +1506,28 @@ export async function resolvePrewalkTarget(
 		lastResolution = candidate;
 		if (candidate.model && disabledProviders.has(candidate.model.provider)) {
 			disabledProvider = candidate.model.provider;
+			firstMatchDisabled ??= true;
 			continue;
 		}
 		if (candidate.model && modelRegistry.hasConfiguredAuth(candidate.model)) {
 			authenticated = candidate;
 			break;
 		}
-		if (candidate.model) firstUnauthenticated ??= candidate;
+		if (candidate.model) {
+			firstMatchDisabled ??= false;
+			firstUnauthenticated ??= candidate;
+		} else if (candidate.refusedSwap) {
+			firstMatchDisabled ??= false;
+		}
 	}
 
 	if (deferred) return { warnings: [], deferred: true };
 	// No pattern names a model with credentials: a refused copy, a role whose models cannot serve, or a model without
-	// credentials arms its chain's first usable entry, as a typed target does; with none, the warnings below stand.
-	if (!authenticated) {
+	// credentials arms its chain's first usable entry, as a typed target does; with none, the warnings below stand. A
+	// role target whose resolution reached a disabled provider before any enabled model keeps that refusal, as a typed
+	// one does (`resolveTypedModelSelector` stops at `disabledProvider`): its chain is not walked.
+	const roleDisabled = role !== undefined && firstMatchDisabled === true && !firstUnauthenticated;
+	if (!authenticated && !roleDisabled) {
 		const served = role
 			? serveSelectorChain({
 					selector: target,
