@@ -1226,9 +1226,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				if (!startModel || !chainModel) throw new Error("Expected two bundled anthropic chat models");
 				const chainEntry = `anthropic/${chainModel.id}`;
 				const startSelector = `anthropic/${startModel.id}`;
-				/** The prewalk target a session armed, and its prewalk warnings. */
-				const launch = (
-					chain: string[],
+				/**
+				 * The prewalk target a session armed under `settingsValues`, its prewalk warnings, and the selector its
+				 * fallback asks for again (`Prewalk.fallbackOf.selector`).
+				 */
+				const launchWith = (
+					settingsValues: Record<string, unknown>,
 					start: (context: {
 						modelRegistry: ModelRegistry;
 						settings: Settings;
@@ -1239,7 +1242,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						authStoragesToClose.push(authStorage);
 						const modelRegistry = registryWith(authStorage, {});
 						authStorage.keys.setRuntime("anthropic", "anthropic-key");
-						const settings = Settings.isolated({ "retry.fallbackChains": { [flat.id]: chain } });
+						const settings = Settings.isolated(settingsValues);
 						const warnings: string[] = [];
 						const { session } = await createAgentSession({
 							...(await start({ modelRegistry, settings })),
@@ -1264,13 +1267,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							toolNames: ["read"],
 						});
 						try {
-							const target = session.getPrewalkState()?.target;
-							return { armed: target ? `${target.provider}/${target.id}` : undefined, warnings };
+							const state = session.getPrewalkState();
+							const target = state?.target;
+							return {
+								armed: target ? `${target.provider}/${target.id}` : undefined,
+								warnings,
+								asksAgainFor: state?.fallbackOf?.selector,
+							};
 						} finally {
 							await session.dispose();
 							vi.restoreAllMocks();
 						}
 					});
+				/** {@link launchWith}, with `chain` configured for the refused selector. */
+				const launch = (chain: string[], start: Parameters<typeof launchWith>[1]) =>
+					launchWith({ "retry.fallbackChains": { [flat.id]: chain } }, start);
 				const deferred = async () => ({
 					modelPattern: startSelector,
 					deferredPrewalk: { target: flat.id, patterns: [flat.id] },
@@ -1334,6 +1345,56 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					expect(await planYoloInto([])).toEqual({
 						error: expect.stringContaining(`Model "${flat.id}" not found`),
 					});
+				});
+
+				/**
+				 * The target `--model <startSelector> --prewalk-into <target>` arms, where `role` names the refused selector
+				 * and its chain names `chainEntry`: `--model` rewrites the session's `default`, so a `default` target must
+				 * be read as the launch read it. Reports the armed target and the selector the session asks for again.
+				 */
+				const launchRoleTarget = (target: string, role: string) =>
+					launchWith(
+						{ modelRoles: { [role]: flat.id }, "retry.fallbackChains": { [role]: [chainEntry] } },
+						async ({ modelRegistry, settings }) =>
+							buildCliSessionOptions(
+								parseArgs(["--model", startSelector, "--prewalk-into", target]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								settings,
+							),
+					).then(({ armed, asksAgainFor }) => ({ armed, asksAgainFor }));
+
+				for (const target of ["@default", "default"]) {
+					test(`\`--prewalk-into ${target}\` with \`--model\` arms the default role's chain entry`, async () => {
+						expect(await launchRoleTarget(target, "default")).toEqual({
+							armed: chainEntry,
+							asksAgainFor: flat.id,
+						});
+					});
+				}
+
+				test("`--prewalk-into @review` arms the review role's chain entry", async () => {
+					// The control: `--model` leaves `review` as it was, so the role reads the same either way.
+					expect(await launchRoleTarget("@review", "review")).toEqual({
+						armed: chainEntry,
+						asksAgainFor: "@review",
+					});
+				});
+
+				test("a deferred `@default` target arms the default role's chain entry as the launch read it", async () => {
+					const { armed, asksAgainFor } = await launchWith(
+						{ modelRoles: { default: startSelector }, "retry.fallbackChains": { default: [chainEntry] } },
+						async () => ({
+							modelPattern: startSelector,
+							deferredPrewalk: {
+								target: "@default",
+								patterns: [flat.id],
+								role: { name: "default", value: flat.id },
+							},
+						}),
+					);
+					expect({ armed, asksAgainFor }).toEqual({ armed: chainEntry, asksAgainFor: flat.id });
 				});
 			});
 

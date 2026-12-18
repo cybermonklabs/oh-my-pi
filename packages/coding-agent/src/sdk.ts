@@ -275,6 +275,7 @@ import {
 	resolveRetryFallbackChainKey,
 	resolveTypedModelSelector,
 	roleChainContext,
+	serveSelectorChain,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
@@ -786,8 +787,11 @@ export interface CreateAgentSessionOptions {
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
-	/** CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order. */
-	deferredPrewalk?: { target: string; patterns: string[] };
+	/**
+	 * CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order, and `role`
+	 * the target's role as the launch read it ({@link PrewalkTargetRole}).
+	 */
+	deferredPrewalk?: { target: string; patterns: string[]; role?: PrewalkTargetRole };
 	/** Host-owned display sink for non-fatal startup prewalk warnings. */
 	onPrewalkWarning?: (warning: string) => void;
 	/** Keep `prewalk.auto` away from the startup session (`--no-prewalk`); `/new` lifts it. */
@@ -1416,10 +1420,20 @@ export async function loadCliExtensionProviders(
 }
 
 /**
+ * A launch prewalk target's role, as the launch read it: `name`, and `value`, what the role named when the CLI was
+ * invoked (`--model` rewrites only the session's `default` afterwards).
+ */
+export interface PrewalkTargetRole {
+	name: string;
+	value: string | undefined;
+}
+
+/**
  * Resolve prewalk with the same ordering before and after extension registration. A target none of whose patterns
- * names a model, where the target's only match is another provider's copy without credentials or its role's models
- * cannot serve, arms its chain's first entry with credentials, as a typed target does
- * ({@link resolveTypedModelSelector}), and the notice it shows is the first warning.
+ * names a model with credentials, where the target's only match is another provider's copy without credentials, its
+ * model has no credentials, or its role's models cannot serve, arms its chain's first entry with credentials, as a
+ * typed target does ({@link resolveTypedModelSelector}), and the notice it shows is the first warning. A role target
+ * (`role`) reads the role's chain from the role as the launch read it, not from settings `--model` has rewritten.
  */
 export async function resolvePrewalkTarget(
 	patterns: readonly string[],
@@ -1430,7 +1444,8 @@ export async function resolvePrewalkTarget(
 	{
 		deferUnregistered = false,
 		beforeRefresh,
-	}: { deferUnregistered?: boolean; beforeRefresh?: () => Promise<void> } = {},
+		role,
+	}: { deferUnregistered?: boolean; beforeRefresh?: () => Promise<void>; role?: PrewalkTargetRole } = {},
 ): Promise<{ prewalk?: Prewalk; warnings: string[]; deferred: boolean }> {
 	const disabledProviders = disabledProviderIds(settings);
 	let refreshedProviders: Set<string> | undefined;
@@ -1496,8 +1511,20 @@ export async function resolvePrewalkTarget(
 	// No pattern names a model with credentials: a refused copy, a role whose models cannot serve, or a model without
 	// credentials arms its chain's first usable entry, as a typed target does; with none, the warnings below stand.
 	if (!authenticated) {
-		const served = resolveTypedModelSelector({ selector: target, settings, modelRegistry, preferences });
-		if (served.model && served.fallbackOf) {
+		const served = role
+			? serveSelectorChain({
+					selector: target,
+					role: { name: role.name, patterns },
+					keyless: firstUnauthenticated?.model,
+					settings,
+					modelRegistry,
+					preferences,
+					roleLookup: {
+						getModelRole: name => (name === role.name ? role.value : settings.getModelRole(name)),
+					},
+				})
+			: resolveTypedModelSelector({ selector: target, settings, modelRegistry, preferences });
+		if (served?.model && served.fallbackOf) {
 			return {
 				prewalk: { target: served.model, thinkingLevel: served.thinkingLevel, fallbackOf: served.fallbackOf },
 				warnings: [served.fallbackOf.notice],
@@ -4163,7 +4190,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		if (deferredPrewalk) {
-			const { target, patterns } = deferredPrewalk;
+			const { target, patterns, role } = deferredPrewalk;
 			const discoveryInFlight = runtimeDiscoveryPromise;
 			const selection = await resolvePrewalkTarget(
 				patterns,
@@ -4171,7 +4198,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelRegistry,
 				modelMatchPreferences,
 				settings,
-				{ beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined },
+				{ beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined, role },
 			);
 			prewalk = selection.prewalk;
 			deferredPrewalk = undefined;

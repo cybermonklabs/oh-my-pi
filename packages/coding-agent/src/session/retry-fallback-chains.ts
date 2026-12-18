@@ -2,6 +2,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
+import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import {
 	formatModelSelectorValue,
 	MAX_THINKING_SUFFIX_OPTIONS,
@@ -320,9 +321,8 @@ export function resolveTypedModelSelector(args: {
 	// and with no usable entry the caller's "No API key" stands.
 	const keyless = resolved.model && !modelRegistry.hasConfiguredAuth(resolved.model) ? resolved.model : undefined;
 	if (resolved.model && !keyless) return resolved;
-	const trimmed = selector.trim();
-	const chain = resolveUnservedSelectorChain({
-		selector: trimmed,
+	const served = serveSelectorChain({
+		selector,
 		role:
 			resolved.configuredRole !== undefined
 				? { name: resolved.configuredRole, patterns: resolved.configuredPatterns ?? [] }
@@ -332,15 +332,45 @@ export function resolveTypedModelSelector(args: {
 		modelRegistry,
 		preferences,
 	});
+	return served ? { ...resolved, ...served, error: undefined } : resolved;
+}
+
+/**
+ * The model a selector that names no model the session may start on is served by: the first usable entry of its
+ * chain ({@link resolveUnservedSelectorChain}), with its thinking level and `fallbackOf` (the selector, the chain's
+ * key, and the notice naming `selector` as typed). Undefined where no entry can serve: the caller's refusal stands.
+ * `roleLookup` answers what a role names where that is not what `settings` holds now (a launch's `default`, which
+ * `--model` rewrote); `fallbackOf.selector`, what the session asks for again before each prompt, is then the role's
+ * value as that lookup gives it, so the session returns to the model the person meant, not to `--model`'s.
+ */
+export function serveSelectorChain(args: {
+	selector: string;
+	role: { name: string; patterns: readonly string[] } | undefined;
+	keyless?: Model;
+	settings: Settings;
+	modelRegistry: UnservedChainRegistry;
+	preferences?: ModelMatchPreferences;
+	roleLookup?: ModelRoleLookup;
+}): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined; fallbackOf: ModelFallbackOf } | undefined {
+	const { role, keyless, settings, modelRegistry, preferences, roleLookup } = args;
+	const trimmed = args.selector.trim();
+	const chain = resolveUnservedSelectorChain({
+		selector: trimmed,
+		role,
+		keyless,
+		settings,
+		modelRegistry,
+		preferences,
+		roleLookup,
+	});
 	const served = chain?.entries[0];
-	if (!chain || !served) return resolved;
+	if (!chain || !served) return undefined;
+	const meant = role && roleLookup ? roleLookup.getModelRole(role.name) : undefined;
 	return {
-		...resolved,
 		model: served.model,
 		thinkingLevel: served.thinkingLevel,
-		error: undefined,
 		fallbackOf: {
-			selector: trimmed,
+			selector: meant !== undefined && meant !== settings.getModelRole(role?.name ?? "") ? meant : trimmed,
 			chainKey: chain.chainKey,
 			notice: chainServedNotice(
 				trimmed,
@@ -370,19 +400,21 @@ export function absentModelChainContext(
 /**
  * The context a role alias whose models cannot serve reads its role's chain in: the configured chains with the
  * default chain applied to the settings' roles and to `role`, as startup (`sdk.ts`) and
- * {@link resolveUnservedSelectorChain} both read it.
+ * {@link resolveUnservedSelectorChain} both read it. `roleLookup`, where given, answers what a role names in place of
+ * `settings` (a launch's `default` before `--model` rewrote it).
  */
 export function roleChainContext(
 	settings: Settings,
 	modelRegistry: RetryFallbackModelLookup,
 	role: string,
+	roleLookup: ModelRoleLookup = settings,
 ): RetryFallbackResolutionContext {
 	return {
 		chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
 			...Object.keys(settings.getModelRoles()),
 			role,
 		]),
-		getModelRole: name => settings.getModelRole(name),
+		getModelRole: name => roleLookup.getModelRole(name),
 		modelLookup: modelRegistry,
 	};
 }
@@ -419,8 +451,10 @@ export function resolveUnservedSelectorChain(args: {
 	settings: Settings;
 	modelRegistry: UnservedChainRegistry;
 	preferences?: ModelMatchPreferences;
+	/** What a role names, where that is not what `settings` holds now ({@link roleChainContext}). */
+	roleLookup?: ModelRoleLookup;
 }): UnservedSelectorChain | undefined {
-	const { selector, role, keyless, settings, modelRegistry, preferences } = args;
+	const { selector, role, keyless, settings, modelRegistry, preferences, roleLookup } = args;
 	if (!cfgRetryModelFallback.get(settings)) return undefined;
 	const { catalog, parse, credentials, usable } = unservedEntryFilter(settings, modelRegistry, preferences);
 	let context: RetryFallbackResolutionContext;
@@ -431,7 +465,7 @@ export function resolveUnservedSelectorChain(args: {
 	if (role) {
 		const [first] = role.patterns;
 		if (first === undefined) return undefined;
-		context = roleChainContext(settings, modelRegistry, role.name);
+		context = roleChainContext(settings, modelRegistry, role.name, roleLookup);
 		primary = first;
 		primaryModel = parse(first).model;
 		chainKey = resolveRetryFallbackChainKey(context, first, primaryModel, role.name);
