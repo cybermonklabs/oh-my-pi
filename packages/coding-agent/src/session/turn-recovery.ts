@@ -42,8 +42,6 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
-	getModelMatchPreferences,
-	parseModelPattern,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelOverride,
@@ -2923,12 +2921,13 @@ export class TurnRecovery {
 	 * What the session's own role (the role its last model change records, as `--model @review` records `review`)
 	 * names, as one model however `modelRoles` spells it: a `provider/id` as written; an alias (`@default`), a bare id
 	 * (`gpt-4o`) or, for a role left unset, the value it inherits (`smol` reads `default`), read as the session's
-	 * requested model where one of the role's patterns names that model, that is, where the role supplied it. The
-	 * role's chain key and its chain's first model are then read the same way for every spelling: its own
-	 * `retry.fallbackChains` key where it has one, an empty list stopping there, else the `default` chain. It is the
-	 * model startup started, also where several providers serve the role's bare id. A role whose patterns do not name
-	 * the requested model (a model chosen apart from the role, recorded under the implicit `default`) stays as written,
-	 * so an unparsed `default` value leaves the chain's first model to the current one, as before.
+	 * requested model where the role's patterns resolve to that model as startup resolves them
+	 * (`resolveModelOverride`), that is, where the role supplied it. The role's chain key and its chain's first model
+	 * are then read the same way for every spelling: its own `retry.fallbackChains` key where it has one, an empty
+	 * list stopping there, else the `default` chain. A role whose patterns resolve to another model, or to none (a
+	 * model chosen apart from the role, recorded under the implicit `default`), stays as written, so an unparsed
+	 * `default` value leaves the chain's first model to the current one, as before. A pattern that only matches the
+	 * requested model loosely (`gpt-4` for openai/gpt-4o, a bare id another provider serves first) does not count.
 	 */
 	#ownRoleSelector(role: string): string | undefined {
 		const configured = this.#roleSelector(role);
@@ -2944,14 +2943,12 @@ export class TurnRecovery {
 				: resolveExplicitModelRole(alias, this.#host.settings) !== undefined
 					? resolveConfiguredModelPatterns([alias], this.#host.settings)
 					: [];
-		const preferences = getModelMatchPreferences(this.#host.settings);
-		for (const pattern of patterns) {
-			const matched = parseModelPattern(pattern, [requested], preferences);
-			if (matched.model) {
-				return formatModelSelectorValue(formatModelStringWithRouting(requested), matched.thinkingLevel);
-			}
-		}
-		return configured;
+		const resolved = resolveModelOverride(patterns, this.#host.modelRegistry, this.#host.settings);
+		if (!resolved.model || !modelsAreEqual(resolved.model, requested)) return configured;
+		return formatModelSelectorValue(
+			formatModelStringWithRouting(requested),
+			resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+		);
 	}
 
 	/**

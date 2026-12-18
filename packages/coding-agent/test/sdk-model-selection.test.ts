@@ -2453,73 +2453,125 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}, 1_800_000);
 			});
 
-			// A model chosen apart from the session's role (`createAgentSession({ model })`, recorded under the implicit
-			// `default`) reads the `default` chain from the current model where `default` names another model by an alias:
-			// the chain's later entries stay after it. 43257e45 did so; cb49372f read the alias as the model it names
-			// (openai/gpt-4o), found the current model at the chain's end, and lost openai/gpt-4-turbo.
-			describe("a model chosen apart from its role", () => {
-				test("keeps the default chain's entries where default names another model by an alias", () =>
-					withoutAmbientCredentials(async () => {
-						const authStorage = createInMemoryAuthStorage();
-						authStoragesToClose.push(authStorage);
-						const modelRegistry = registryWith(authStorage, {});
-						authStorage.keys.setRuntime("anthropic", "anthropic-key");
-						const sonnet = "anthropic/claude-sonnet-4-5";
-						const settings = Settings.isolated({
-							modelRoles: { default: "@seed", seed: "openai/gpt-4o" },
-							"retry.fallbackChains": { default: ["openai/gpt-4-turbo", sonnet] },
-							"retry.enabled": true,
-							"retry.baseDelayMs": 1,
-							"retry.maxRetries": 1,
-						});
-						const { session } = await createAgentSession({
-							cwd: tempDir,
-							agentDir: tempDir,
-							model: modelRegistry.find("anthropic", "claude-sonnet-4-5"),
-							authStorage,
-							modelRegistry,
-							settings,
-							sessionManager: SessionManager.inMemory(tempDir),
-							disableExtensionDiscovery: true,
-							extensions: [],
-							skills: [],
-							contextFiles: [],
-							promptTemplates: [],
-							slashCommands: [],
-							enableMCP: false,
-							enableLsp: false,
-							skipPythonPreflight: true,
-							rules: [],
-							preloadedCustomToolPaths: [],
-							toolNames: ["read"],
-						});
-						try {
-							if (!schedulerClockMocked) {
-								mockSchedulerWaitWithClock();
-								schedulerClockMocked = true;
-							}
-							const requests: string[] = [];
-							const mock = createMockModel();
-							session.agent.streamFn = (model, context, streamOptions) => {
-								const requested = `${model.provider}/${model.id}`;
-								requests.push(requested);
-								mock.push(
-									requested === sonnet
-										? { throw: "overloaded_error: provider returned error 503" }
-										: { content: ["ok"] },
-								);
-								return mock.stream(model, context, streamOptions);
-							};
-							await session.prompt("hi");
-							await session.waitForIdle();
-							expect({
-								role: session.sessionManager.getLastModelChangeRole({ skipEphemeral: true }),
-								requests,
-							}).toEqual({ role: "default", requests: [sonnet, "openai/gpt-4-turbo"] });
-						} finally {
-							await session.dispose();
+			/**
+			 * A session started on `model` through `createAgentSession({ model })`, recorded under `modelRole` where given,
+			 * else under the implicit `default`; only `keys` have credentials. `model` answers 503 and every other model
+			 * answers: the role the session records and every request of one prompt.
+			 */
+			const walkAfter503 = (setup: {
+				keys: string[];
+				roles: Record<string, string>;
+				chains: Record<string, string[]>;
+				model: string;
+				modelRole?: string;
+			}) =>
+				withoutAmbientCredentials(async () => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, { keyOpenai: false });
+					for (const provider of setup.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
+					const settings = Settings.isolated({
+						modelRoles: setup.roles,
+						"retry.fallbackChains": setup.chains,
+						"retry.enabled": true,
+						"retry.baseDelayMs": 1,
+						"retry.maxRetries": 1,
+					});
+					const slash = setup.model.indexOf("/");
+					const { session } = await createAgentSession({
+						cwd: tempDir,
+						agentDir: tempDir,
+						model: modelRegistry.find(setup.model.slice(0, slash), setup.model.slice(slash + 1)),
+						modelRole: setup.modelRole,
+						authStorage,
+						modelRegistry,
+						settings,
+						sessionManager: SessionManager.inMemory(tempDir),
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						rules: [],
+						preloadedCustomToolPaths: [],
+						toolNames: ["read"],
+					});
+					try {
+						if (!schedulerClockMocked) {
+							mockSchedulerWaitWithClock();
+							schedulerClockMocked = true;
 						}
-					}));
+						const requests: string[] = [];
+						const mock = createMockModel();
+						session.agent.streamFn = (model, context, streamOptions) => {
+							const requested = `${model.provider}/${model.id}`;
+							requests.push(requested);
+							mock.push(
+								requested === setup.model
+									? { throw: "overloaded_error: provider returned error 503" }
+									: { content: ["ok"] },
+							);
+							return mock.stream(model, context, streamOptions);
+						};
+						await session.prompt("hi");
+						await session.waitForIdle();
+						return { role: session.sessionManager.getLastModelChangeRole({ skipEphemeral: true }), requests };
+					} finally {
+						await session.dispose();
+					}
+				});
+			const sonnet = "anthropic/claude-sonnet-4-5";
+			const gemini = "google/gemini-2.5-flash";
+			const everyProvider = ["openai", "anthropic", "google", "github-copilot", "azure"];
+
+			// A model chosen apart from the session's role (`createAgentSession({ model })`, recorded under the implicit
+			// `default`) is read as `default`'s only where `default` resolves to that model as startup resolves it. Else
+			// `default` stays as written, as at 43257e45, and the walk takes the chain the current model's own role keys.
+			describe("a model chosen apart from its role", () => {
+				// `default` names another model by an alias: the `default` chain is read from the current model, and its
+				// later entries stay after it. cb49372f read the alias as the model it names (openai/gpt-4o), found the
+				// current model at the chain's end, and lost openai/gpt-4-turbo.
+				test("keeps the default chain's entries where default names another model by an alias", async () => {
+					expect(
+						await walkAfter503({
+							keys: ["openai", "anthropic"],
+							roles: { default: "@seed", seed: "openai/gpt-4o" },
+							chains: { default: ["openai/gpt-4-turbo", sonnet] },
+							model: sonnet,
+						}),
+					).toEqual({ role: "default", requests: [sonnet, "openai/gpt-4-turbo"] });
+				});
+
+				// `default` matches the chosen model only loosely: a bare id that another keyed provider serves first
+				// (`gpt-4o` resolves to openai/gpt-4o, the session runs github-copilot/gpt-4o), or a substring (`gpt-4`
+				// resolves to openai/gpt-4, the session runs openai/gpt-4o). `default` did not supply the model, so the
+				// role naming it literally (`alt`) keys the walk, as at 43257e45. dbdf70ba read `default` as the chosen
+				// model (one candidate, `parseModelPattern`), and its role hint took the `default` chain instead.
+				test.each([
+					{
+						name: "a bare id another provider serves first",
+						model: "github-copilot/gpt-4o",
+						roles: { default: "gpt-4o", alt: "github-copilot/gpt-4o" },
+					},
+					{
+						name: "a substring of the chosen id",
+						model: "openai/gpt-4o",
+						roles: { default: "gpt-4", alt: "openai/gpt-4o" },
+					},
+				])("keeps the walk of the role naming the model where default is $name", async ({ model, roles }) => {
+					expect(
+						await walkAfter503({
+							keys: everyProvider,
+							roles,
+							chains: { default: [sonnet], alt: [gemini] },
+							model,
+						}),
+					).toEqual({ role: "default", requests: [model, gemini] });
+				});
 			});
 
 			// `--model <role>` at launch (main.ts) and `omp auth-gateway stdio` (`selectorCandidates`) read a role through
