@@ -308,6 +308,24 @@ export function markHandled<T>(promise: Promise<T>): Promise<T> {
 /** Headroom subtracted from the cell budget so an in-run deadline fires before the opaque whole-cell timeout. */
 export const CELL_BUDGET_SLACK_MS = 1_000;
 
+/**
+ * What a navigation in a run keeps back for its own report out of `remainingMs` of the run's budget: the slack, or
+ * half of what is left when that is less than twice the slack, so a navigation started late still gets half the time
+ * left rather than a 1 ms timeout.
+ */
+export function navigationReserveMs(remainingMs: number): number {
+	return Math.min(CELL_BUDGET_SLACK_MS, remainingMs / 2);
+}
+
+/**
+ * The run budget whose navigation, started at once, gets `navigationMs` as its own bound after
+ * {@link navigationReserveMs}: the inverse of it, for a caller (an open) that has already fixed the navigation's
+ * bound.
+ */
+export function runBudgetForNavigation(navigationMs: number): number {
+	return navigationMs + Math.min(CELL_BUDGET_SLACK_MS, navigationMs);
+}
+
 /** Default poll deadline for `wait(predicate)` before clamping to the cell budget. */
 export const DEFAULT_PREDICATE_TIMEOUT_MS = 30_000;
 

@@ -27,6 +27,7 @@ import { formatScreenshot, resizeImage } from "../../utils/image-resize";
 import { resolveToCwd } from "../path-utils";
 import {
 	bindRunFacade,
+	navigationReserveMs,
 	installBrowserWorkerRejectionGuard,
 	isBrowserRunOwnedRejection,
 	markBrowserRunRejection,
@@ -234,6 +235,8 @@ import {
 	waitForMainFrameDocument,
 } from "./navigation";
 
+import { queueRunTurn, type RealmTurn, runInsideTurn } from "./realm-turn";
+import { runClock } from "./run-clock";
 import { cloneSafe, RunOutput } from "./run-output";
 import { type UploadRoute, UploadStaging } from "./upload-files";
 import {
@@ -242,6 +245,7 @@ import {
 	ownsPage,
 	type ReadyInfo,
 	type RunErrorPayload,
+	runNotStartedMessage,
 	type ScreenshotResult,
 	type SessionSnapshot,
 	type ToolReply,
@@ -1494,6 +1498,13 @@ interface ActiveRun {
 	opCounter: number;
 	/** The run's code started, so input it sent may have reached the page. */
 	codeStarted: boolean;
+	/** The run's budget, and the reading of this thread's run clock (monotonic) at which it runs out. */
+	timeoutMs: number;
+	deadline: number;
+	/** How long the run waited behind another run for its turn at the realm, once it has its turn; 0 if it did not. */
+	turnWaitMs: number;
+	/** Settles once the run has finished its cleanup and the core takes the next run. */
+	finished: PromiseWithResolvers<void>;
 }
 
 /** Human-readable label for a screenshot op, used in op tracking + timeout errors. */
@@ -1520,6 +1531,14 @@ export function setBeforeRunRuntimeForTest(hook: ((core: WorkerCore) => Promise<
 	beforeRunRuntimeForTest = hook;
 }
 
+/** Test hook: awaited at the end of a run's cleanup in this realm, before the core takes its next run. */
+let beforeRunFinishedForTest: ((runId: string) => Promise<void>) | undefined;
+
+/** Test-only: set (or clear) {@link beforeRunFinishedForTest}, so a test can hold a run's cleanup open. */
+export function setBeforeRunFinishedForTest(hook: ((runId: string) => Promise<void>) | undefined): void {
+	beforeRunFinishedForTest = hook;
+}
+
 export class WorkerCore {
 	#transport: Transport;
 	#browser?: Browser;
@@ -1527,10 +1546,14 @@ export class WorkerCore {
 	#targetId?: string;
 	/** Last viewport read from the page; reported while a dialog or failure blocks a fresh read. */
 	#lastViewport?: ReadyInfo["viewport"];
+	/** The stop of a navigation whose goto reported its timeout before the stop finished; settles once it has. */
+	#navigationStop?: Promise<void>;
 	#elementCache = new Map<number, ElementHandle>();
 	#observedElements = new Map<number, ObservedElement>();
 	#elementCounter = 0;
 	#active: ActiveRun | null = null;
+	/** Runs that arrived while the previous run was finishing its cleanup, waiting for it, by id. */
+	#waiting = new Map<string, AbortController>();
 	#runtime: JsRuntime | null = null;
 	#unsub: () => void;
 	#isolated: boolean;
@@ -1719,14 +1742,17 @@ export class WorkerCore {
 			case "run":
 				await this.#run(msg);
 				return;
-			case "abort":
-				if (this.#active?.id === msg.id) {
+			case "abort": {
+				// The active run, or one still waiting for the previous run's cleanup.
+				const target = this.#active?.id === msg.id ? this.#active.ac : this.#waiting.get(msg.id);
+				if (target) {
 					const reason = msg.expectedCleanup
 						? postmortem.markExpectedCleanupError(new ToolAbortError())
 						: new ToolAbortError();
-					this.#active.ac.abort(reason);
+					target.abort(reason);
 				}
 				return;
+			}
 			case "tool-reply":
 				this.#deliverToolReply(msg.id, msg.reply);
 				return;
@@ -1998,30 +2024,72 @@ export class WorkerCore {
 		}
 	}
 
-	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
-		if (this.#crashed) {
-			const error = new RendererCrashedError(
+	/** Answers run `id` with why it cannot run on this tab now, if it cannot; true when it did. */
+	#refuseRun(id: string): boolean {
+		let error: Error | undefined;
+		if (this.#stopped) error = new ToolAbortError("Tab worker stopped");
+		else if (this.#crashed)
+			error = new RendererCrashedError(
 				"Browser tab's renderer had crashed before this run, so its code did not run",
 			);
-			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(error) });
-			return;
-		}
-		if (this.#debuggerDetached !== undefined) {
-			const error = new DebuggerDetachedError(this.#debuggerDetached, "before");
-			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(error) });
-			return;
-		}
-		if (this.#active) {
-			this.#transport.send({
-				type: "result",
-				id: msg.id,
-				ok: false,
-				error: errorPayload(new ToolError("Tab worker is busy")),
-			});
-			return;
-		}
-		const timeoutSignal = AbortSignal.timeout(msg.timeoutMs);
+		else if (this.#debuggerDetached !== undefined)
+			error = new DebuggerDetachedError(this.#debuggerDetached, "before");
+		if (!error) return false;
+		this.#transport.send({ type: "result", id, ok: false, error: errorPayload(error) });
+		return true;
+	}
+
+	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+		if (this.#refuseRun(msg.id)) return;
+		// The budget runs through a wait for the previous call's cleanup below. An inline core counts it from the
+		// supervisor's dispatch (`msg.deadline`, on the run clock of the thread both share), so a host that stalled
+		// before this run arrived does not give it a fresh budget. A core on its own thread counts it from arrival on
+		// its own monotonic clock: another thread's clock reading is not comparable to it, and the run was posted to
+		// this thread at dispatch, so no stall of the host's thread delays its arrival.
+		const clock = runClock();
+		const deadline = this.#isolated
+			? clock.now() + msg.timeoutMs
+			: Math.min(msg.deadline, clock.now() + msg.timeoutMs);
+		const timeoutSignal = clock.timeout(deadline - clock.now());
+		// Registered before any wait, so an abort for this run reaches it while it waits for the previous call.
 		const ac = new AbortController();
+		this.#waiting.set(msg.id, ac);
+		try {
+			const waitSignal = AbortSignal.any([timeoutSignal, ac.signal]);
+			for (let previous = this.#active; previous; previous = this.#active) {
+				if (!previous.signal.aborted) {
+					this.#transport.send({
+						type: "result",
+						id: msg.id,
+						ok: false,
+						error: errorPayload(new ToolError("Tab worker is busy")),
+					});
+					return;
+				}
+				// The previous call was cut off (its timeout, a cancel, or the supervisor's watchdog, which already told
+				// its caller to call again) and is finishing its cleanup: wait for it, within this call's own budget.
+				const done = previous.finished.promise;
+				const waited = await untilAborted(waitSignal, () => done).then(
+					() => true,
+					() => false,
+				);
+				if (!waited) {
+					const error = ac.signal.aborted
+						? ac.signal.reason instanceof ToolAbortError
+							? ac.signal.reason
+							: new ToolAbortError(undefined, { cause: ac.signal.reason })
+						: new ToolError(
+								runNotStartedMessage(msg.timeoutMs, "the previous call on this tab was still finishing"),
+							);
+					this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(error) });
+					return;
+				}
+				// The tab may have ended, crashed or lost its debugger while this run waited.
+				if (this.#refuseRun(msg.id)) return;
+			}
+		} finally {
+			this.#waiting.delete(msg.id);
+		}
 		const runAc = new AbortController();
 		const signal = AbortSignal.any([timeoutSignal, ac.signal, runAc.signal]);
 		const output = new RunOutput();
@@ -2041,6 +2109,10 @@ export class WorkerCore {
 			inflight: new Map(),
 			opCounter: 0,
 			codeStarted: false,
+			timeoutMs: msg.timeoutMs,
+			deadline,
+			finished: Promise.withResolvers<void>(),
+			turnWaitMs: 0,
 		};
 		this.#active = active;
 		this.#unanswered = active;
@@ -2049,16 +2121,63 @@ export class WorkerCore {
 		let failure: { error: unknown } | undefined;
 		let recoverTab = false;
 		let runPage: RunPageScope | undefined;
-		// Whether the run's code started and settled; code still running past its cancel or timeout is discarded.
-		let runStarted = false;
+		// The run's code: started once `runtime.run` is called, settled once that promise settles. Its cell evaluates
+		// only later (`active.codeStarted`), once compiled.
+		let running = undefined as Promise<unknown> | undefined;
 		let runSettled = false;
+		/** This run's turn at the realm, released once its code has finished or will not run. */
+		let turn: RealmTurn | undefined;
+		/** How long this run waited for its turn; part of its budget. */
+		let turnWaitMs = 0;
 		try {
 			throwIfAborted(signal);
-			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
+			try {
+				await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
+			} catch (error) {
+				// Stopping the wait does not stop the commands the reapply already sent.
+				if (!timeoutSignal.aborted) throw error;
+				throw new ToolError(
+					runNotStartedMessage(
+						msg.timeoutMs,
+						"omp was still reapplying the tab's emulation settings for it, which may still finish after this error",
+					),
+				);
+			}
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();
 			const tabApi = this.#createTabApi(msg.name, msg.timeoutMs, signal, msg.session, output, screenshots, active);
 			if (beforeRunRuntimeForTest) await beforeRunRuntimeForTest(this);
+			// An inline core shares omp's realm, where in-process runtimes take one run at a time: this run takes its
+			// turn with in-process tab runs and other inline cores' runs, within its own budget, rather than failing
+			// ("another same-realm JS runtime is running"). A run that code of the turn's holder started skips the queue
+			// (it would wait on its own caller) and meets that refusal at once. A core on its own thread has the queue
+			// to itself.
+			turn = queueRunTurn();
+			const turnAskedAt = clock.now();
+			const turnLost = Promise.withResolvers<never>();
+			const onTurnLost = (): void => {
+				turnLost.reject(
+					timeoutSignal.aborted
+						? new ToolError(
+								runNotStartedMessage(
+									msg.timeoutMs,
+									"it was still waiting for its turn at this process's JavaScript realm",
+								),
+							)
+						: signal.reason instanceof ToolAbortError
+							? signal.reason
+							: new ToolAbortError(undefined, { cause: signal.reason }),
+				);
+			};
+			if (signal.aborted) onTurnLost();
+			else signal.addEventListener("abort", onTurnLost, { once: true });
+			try {
+				await Promise.race([turn.ready, turnLost.promise]);
+			} finally {
+				signal.removeEventListener("abort", onTurnLost);
+			}
+			turnWaitMs = Math.round(clock.now() - turnAskedAt);
+			if (turn.waits) active.turnWaitMs = turnWaitMs;
 			const runtime = this.#ensureRuntime(msg.session);
 			runtime.setCwd(msg.session.cwd);
 			const onFloatingRejection = (reason: unknown): void => this.#recordFloatingRejection(active, reason);
@@ -2092,7 +2211,14 @@ export class WorkerCore {
 					signal.reason instanceof ToolAbortError
 						? signal.reason
 						: new ToolAbortError(undefined, { cause: signal.reason });
-				if (timeoutSignal.aborted) {
+				if (timeoutSignal.aborted && !active.codeStarted) {
+					// The turn came, but the cell was still being compiled: none of it evaluated, so the tab is as an
+					// earlier call left it.
+					const waited = turn?.waits
+						? ` after ${turnWaitMs}ms of waiting for its turn at this process's JavaScript realm`
+						: "";
+					rejectCancel(new ToolError(runNotStartedMessage(msg.timeoutMs, `it was still being compiled${waited}`)));
+				} else if (timeoutSignal.aborted) {
 					const stalled = describeInflight(active.inflight);
 					const dialog = this.#dialogs?.state();
 					const dialogNote = dialog?.open
@@ -2101,9 +2227,13 @@ export class WorkerCore {
 					const pageErrorCount = this.#consoleCapture.errorCountSince(runErrorStartSeq);
 					const pageErrorNote =
 						pageErrorCount > 0 ? `; ${pageErrorCount} page error(s) since run start — see tab.errors()` : "";
+					// The wait for this run's turn counted against its budget: say so, or a late turn reads as slow code.
+					const turnNote = turn?.waits
+						? `; ${turnWaitMs}ms of it went to waiting for the run's JavaScript turn before the cell started`
+						: "";
 					rejectCancel(
 						new ToolError(
-							`Browser code execution timed out after ${msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${dialogNote}${pageErrorNote}`,
+							`Browser code execution timed out after ${msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${turnNote}${dialogNote}${pageErrorNote}`,
 						),
 					);
 				} else {
@@ -2127,11 +2257,9 @@ export class WorkerCore {
 					active.rejectionOwner,
 					onFloatingRejection,
 					async () => {
-						const running = runtime.run(msg.code, `browser-run-${msg.id}.js`, hooks, {
-							runId: msg.id,
-							cwd: msg.session.cwd,
-						});
-						runStarted = true;
+						running = runInsideTurn(signal, () =>
+							runtime.run(msg.code, `browser-run-${msg.id}.js`, hooks, { runId: msg.id, cwd: msg.session.cwd }),
+						);
 						running.then(
 							() => {
 								runSettled = true;
@@ -2150,24 +2278,40 @@ export class WorkerCore {
 		} catch (error) {
 			failure = { error };
 		} finally {
-			// Code still running past its cancel or timeout holds the realm, which an inline worker shares with omp:
-			// drop its runtime so other runs can start (as `runInProcessTab` does); the next run gets a fresh one.
-			if (runStarted && !runSettled) {
+			if (running && !runSettled && active.codeStarted) {
+				// Code still running past its cancel or timeout holds the realm, which an inline worker shares with omp:
+				// drop its runtime so other runs can start (as `runInProcessTab` does); the next run gets a fresh one.
 				this.#runtime?.dispose();
 				this.#runtime = null;
+				// After the dispose, so the next run's turn finds the realm free.
+				turn?.release();
+			} else if (running && !runSettled) {
+				// Cut off while its cell was still being compiled: it will evaluate nothing (`onEvaluate` sees the
+				// aborted run), and the runtime keeps the tab's state from earlier calls. The compile still holds the
+				// realm, so the next run's turn waits for it to end; it is omp's own transform, not the caller's code.
+				const release = (): void => turn?.release();
+				running.then(release, release);
+			} else {
+				turn?.release();
 			}
 			runAc.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Browser run ended")));
 			await Bun.sleep(0);
 			// Detach first: the stop below fails the cancelled requests, and run handlers that see
 			// those events would touch the aborted run's facade.
 			runPage?.detach();
-			// A cancelled or timed-out run leaves no button or key pressed for the user's next move.
-			if (ac.signal.aborted || timeoutSignal.aborted) this.#releaseHeldInput();
+			// A cancelled or timed-out run leaves no button or key pressed for the user's next move. A run none of whose
+			// code evaluated (it ran out of budget or was cancelled while it waited for its turn or was compiled) leaves
+			// the tab as an earlier call left it.
+			if (active.codeStarted && (ac.signal.aborted || timeoutSignal.aborted)) this.#releaseHeldInput();
+			// A goto that timed out in this run reported before its navigation was stopped: finish that stop before
+			// the restore below and the tab's next message.
+			await this.#navigationStop;
 			// A cancelled run abandons its main-frame navigation: left loading, it still replaces the
 			// page later and holds up any interception restore below. Stopping is gated on
 			// that navigation because Page.stopLoading also cancels every fetch and subresource
 			// load in flight. A run that merely ended keeps an unawaited goto going.
-			if (ac.signal.aborted && this.#network?.hasPendingMainFrameNavigation()) await this.#stopLoading();
+			if (active.codeStarted && ac.signal.aborted && this.#network?.hasPendingMainFrameNavigation())
+				await this.#stopLoading();
 			try {
 				await runPage?.restoreInterception();
 			} catch (error) {
@@ -2182,7 +2326,11 @@ export class WorkerCore {
 				}
 			}
 			failure = this.#foldFloatingRejections(active, failure);
+			// Test hook: holds this run's cleanup open, with the run still the core's active one.
+			if (beforeRunFinishedForTest) await beforeRunFinishedForTest(msg.id);
 			if (this.#active?.id === msg.id) this.#active = null;
+			// A call that arrived during this cleanup (its caller was told to call again) may start now.
+			active.finished.resolve();
 		}
 		// A renderer crash or a debugger detach answers the run itself.
 		if (this.#unanswered !== active) return;
@@ -2269,7 +2417,16 @@ export class WorkerCore {
 			// and the cell must not run late either.
 			onEvaluate: () => {
 				throwIfAborted(active.signal);
+				// The deadline, not only its timer: a host that stalled past it may run the turn and the compile through
+				// before the overdue timer fires, and a cell past its budget must not start.
+				if (runClock().now() >= active.deadline) {
+					throw new ToolError(
+						runNotStartedMessage(active.timeoutMs, "its budget ran out just as it was to start"),
+					);
+				}
 				active.codeStarted = true;
+				// From here the run may touch the page: the supervisor's watchdog may then kill an inline tab.
+				this.#transport.send({ type: "code-started", runId: active.id });
 			},
 		};
 	}
@@ -2327,6 +2484,10 @@ export class WorkerCore {
 		// the finally (stops the watchdog's polling once the op settles either way).
 		const earlyAc = new AbortController();
 		try {
+			// A goto that timed out reports before its navigation is stopped; this op waits for that stop, or the
+			// abandoned load would stall it.
+			const stopping = this.#navigationStop;
+			if (stopping) await untilAborted(opSignal, stopping);
 			// A download this op starts before a pending `waitForDownload()` has enabled
 			// tracking would bypass it, so hold the op until tracking applies — within
 			// the op's own deadline, so a stalled enable surfaces as this op's timeout.
@@ -2477,6 +2638,22 @@ export class WorkerCore {
 		if (!webmcp) throw new ToolError("Tab worker WebMCP handling is not initialized");
 		const { budgetBound, quickOpMs, actionOpMs } = resolveOpTimeouts(timeoutMs);
 		const waitMs = (explicit?: number): number => resolveWaitTimeout(timeoutMs, explicit);
+		// A navigation's own deadline comes out of what is left of the run's budget when it starts, so a hung navigation
+		// fails named (and stopped) before the whole-cell timeout. The budget may have started before the cell did (a
+		// late delivery to an inline core, a wait for the realm turn), so the cell budget less the slack can outlast it.
+		// The reserve kept for the report is navigationReserveMs: the slack, or half of what is left when that is less
+		// than twice the slack, so a navigation started late still gets half the time left, not a 1 ms timeout. An open
+		// sizes its run's budget with runBudgetForNavigation, the inverse, so its navigation gets the bound it chose.
+		const navigationBound = (): number => {
+			const remainingMs = Math.floor(active.deadline - runClock().now());
+			return Math.max(1, Math.floor(remainingMs - navigationReserveMs(remainingMs)));
+		};
+		// A navigation that times out after the run waited for its JavaScript turn says so: the wait (behind another
+		// tab's code, or this tab's own unfinished compile), not the page, used up that much of the budget.
+		const realmWaitNote = (): string =>
+			active.turnWaitMs > 0
+				? `; the run waited ${active.turnWaitMs}ms for its JavaScript turn before the cell started`
+				: "";
 		const INF = Number.POSITIVE_INFINITY;
 		const op = <T>(
 			label: string,
@@ -2532,20 +2709,23 @@ export class WorkerCore {
 			goto: (url, opts) =>
 				op(`tab.goto(${JSON.stringify(url)})`, INF, async sig => {
 					this.#clearElementCache();
+					const bound = navigationBound();
 					try {
 						// Default to "load" because dev servers with HMR/WS never reach networkidle.
-						// budgetBound (not the full cell) so a hung navigation fails named and
+						// Bounded below the run's remaining budget so a hung navigation fails named and
 						// catchable inside the run instead of dying with the whole cell.
-						await navigateMainFrame(page, opts?.waitUntil ?? "load", budgetBound, sig, options =>
+						await navigateMainFrame(page, opts?.waitUntil ?? "load", bound, sig, options =>
 							page.goto(url, options),
 						);
 					} catch (err) {
 						if (isPuppeteerTimeout(err)) {
-							// Abandon the hung navigation NOW — a still-pending load stalls every
-							// later op on this page and cascades into more opaque timeouts.
-							await this.#stopLoading();
+							// Abandon the hung navigation, but report first: awaiting the stop's DevTools round trips here
+							// would let the run's own timeout, due after this one, win on a stalled host and cost an inline
+							// tab. Later ops on this page wait for the stop (#runOp), and the run's cleanup does too, so
+							// the still-pending load cannot stall them or cascade into more opaque timeouts.
+							this.#stopAbandonedNavigation();
 							throw new NavigationTimeoutError(
-								`tab.goto(${JSON.stringify(url)}) timed out after ${budgetBound}ms; pending navigation stopped — retry with a longer tool timeout or waitUntil:"domcontentloaded"`,
+								`tab.goto(${JSON.stringify(url)}) timed out after ${bound}ms${realmWaitNote()}; pending navigation stopped — retry with a longer tool timeout or waitUntil:"domcontentloaded"`,
 							);
 						}
 						throw err;
@@ -2868,17 +3048,17 @@ export class WorkerCore {
 			back: opts =>
 				op("tab.back()", INF, async sig => {
 					this.#clearElementCache();
-					return await traverseHistory(page, "back", opts?.waitUntil ?? "load", budgetBound, sig);
+					return await traverseHistory(page, "back", opts?.waitUntil ?? "load", navigationBound(), sig);
 				}),
 			forward: opts =>
 				op("tab.forward()", INF, async sig => {
 					this.#clearElementCache();
-					return await traverseHistory(page, "forward", opts?.waitUntil ?? "load", budgetBound, sig);
+					return await traverseHistory(page, "forward", opts?.waitUntil ?? "load", navigationBound(), sig);
 				}),
 			reload: opts =>
 				op("tab.reload()", INF, async sig => {
 					this.#clearElementCache();
-					return await reloadPage(page, opts?.waitUntil ?? "load", budgetBound, sig);
+					return await reloadPage(page, opts?.waitUntil ?? "load", navigationBound(), sig);
 				}),
 			pushState: url =>
 				op(`tab.pushState(${JSON.stringify(url)})`, actionOpMs, async sig => {
@@ -3637,6 +3817,14 @@ export class WorkerCore {
 		for (const handle of handles) void handle.dispose().catch(() => undefined);
 	}
 
+	/** Starts {@link #stopLoading} for an abandoned navigation, recorded in `#navigationStop` until it finishes. */
+	#stopAbandonedNavigation(): void {
+		const stop: Promise<void> = this.#stopLoading().finally(() => {
+			if (this.#navigationStop === stop) this.#navigationStop = undefined;
+		});
+		this.#navigationStop = stop;
+	}
+
 	/** Best-effort `Page.stopLoading` so an abandoned navigation cannot stall later ops. */
 	async #stopLoading(): Promise<void> {
 		try {
@@ -3659,7 +3847,10 @@ export class WorkerCore {
 	 */
 	terminate(): void {
 		this.#stop();
-		this.#active?.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Tab worker terminated")));
+		const terminated = postmortem.markExpectedCleanupError(new ToolAbortError("Tab worker terminated"));
+		this.#active?.ac.abort(terminated);
+		// Runs waiting for the active run's cleanup end now too, instead of at their own timeout.
+		for (const waiting of this.#waiting.values()) waiting.abort(terminated);
 		if (this.#browser?.connected) void this.#browser.disconnect();
 	}
 

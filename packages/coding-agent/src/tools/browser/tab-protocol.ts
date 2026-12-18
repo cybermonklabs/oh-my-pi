@@ -119,7 +119,19 @@ export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunEr
 
 export type WorkerInbound =
 	| { type: "init"; payload: WorkerInitPayload }
-	| { type: "run"; id: string; name: string; code: string; timeoutMs: number; session: SessionSnapshot }
+	| {
+			type: "run";
+			id: string;
+			name: string;
+			code: string;
+			timeoutMs: number;
+			/**
+			 * When the run's budget, counted from the supervisor's dispatch, runs out, on the supervisor thread's monotonic run
+			 * clock. Only an inline core (the same thread) reads it: a reading is not comparable across threads.
+			 */
+			deadline: number;
+			session: SessionSnapshot;
+	  }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */
@@ -182,6 +194,11 @@ export type WorkerOutbound =
 	| { type: "result"; id: string; ok: true; payload: RunResultOk }
 	| { type: "result"; id: string; ok: false; error: RunErrorPayload }
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }
+	/**
+	 * Run `runId`'s code starts evaluating: from here on the caller's code may have touched the page. Until then none of
+	 * it ran, though omp's own preparation for the run (resuming a frozen page, reapplying emulation) may have.
+	 */
+	| { type: "code-started"; runId: string }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }
 	| { type: "closed" };
 
@@ -189,4 +206,13 @@ export interface Transport {
 	send(msg: WorkerOutbound | WorkerInbound, transferList?: Transferable[]): void;
 	onMessage(handler: (msg: WorkerOutbound | WorkerInbound) => void): () => void;
 	close(): void;
+}
+
+/**
+ * The error text of a run that ran out of its `timeoutMs` budget before any of its code evaluated, for `why`. It does
+ * not begin like an execution timeout, so the supervisor keeps the tab: none of the caller's code ran. `why` says what
+ * omp itself may still have been doing on the tab for the run.
+ */
+export function runNotStartedMessage(timeoutMs: number, why: string): string {
+	return `Browser code did not start within its ${timeoutMs}ms budget: ${why}. None of its code ran; run the call again.`;
 }

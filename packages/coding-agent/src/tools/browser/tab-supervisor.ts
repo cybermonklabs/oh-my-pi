@@ -13,7 +13,7 @@ import { callSessionTool } from "../../eval/js/tool-bridge";
 import { webpExclusionForModel } from "@oh-my-pi/pi-tui/chat/image-loading";
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
-import { CELL_BUDGET_SLACK_MS } from "../run-scope";
+import { runBudgetForNavigation } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
@@ -28,6 +28,8 @@ import {
 	recordSharedTarget,
 	type SharedTargetScope,
 } from "./orphan-registry";
+import { heldTurn, withHeldTurn } from "./realm-turn";
+import { runClock } from "./run-clock";
 import { stopSharedBrowserIfUnreachable } from "./shared-daemon";
 import {
 	acquireBrowser,
@@ -45,6 +47,7 @@ import {
 	type ReadyInfo,
 	type RunErrorPayload,
 	type RunResultOk,
+	runNotStartedMessage,
 	type SessionSnapshot,
 	type Transferable,
 	type Transport,
@@ -91,6 +94,14 @@ export interface PendingRun {
 	closeAc?: AbortController;
 	/** A direct `tab.waitForDownload()` call: it holds the tab until a download finishes. */
 	waitsForDownload?: boolean;
+	/**
+	 * The realm turn held by the run whose code started this run (`heldTurn()` where it was dispatched), if any. Tool
+	 * calls this run's code makes carry it: a threaded tab worker's messages arrive outside the caller's async context,
+	 * and a run they start back in this realm must not queue behind its own caller.
+	 */
+	heldTurn?: AbortSignal;
+	/** The worker reported that this run's code began to evaluate: from then on it may have touched the page. */
+	codeStarted?: boolean;
 }
 
 interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
@@ -673,15 +684,18 @@ async function navigateOpenedTab(
 	startedAt: number,
 	created?: WorkerTabSession,
 ): Promise<string | undefined> {
-	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
+	// On the run clock, as the run below stamps its deadline: `startedAt` reads the same clock in production
+	// (`performance.now()`), and a test that moves the run clock moves both.
+	const remainingMs = opts.timeoutMs - (runClock().now() - startedAt);
 	const gotoMs = Math.max(1, Math.round(remainingMs - Math.min(OPEN_NAVIGATION_REPORT_MS, remainingMs / 2)));
 	try {
 		await runInTabWithSnapshot(
 			name,
 			{
 				code: `await tab.goto(${JSON.stringify(url)}, { waitUntil: ${JSON.stringify(opts.waitUntil ?? "load")} });`,
-				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
-				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
+				// tab.goto keeps navigationReserveMs back from what is left of the run's budget; this budget is the one
+				// that leaves it exactly `gotoMs`, so the open's own reserve stays for goto's report.
+				timeoutMs: runBudgetForNavigation(gotoMs),
 				signal: opts.signal,
 			},
 			{ cwd: getProjectDir() },
@@ -1003,6 +1017,7 @@ async function runInTabWithSnapshot(
 		toolCalls: new Map(),
 		closeAc,
 		waitsForDownload: opts.waitsForDownload,
+		heldTurn: heldTurn(),
 	};
 	// Register BEFORE the unfreeze await below. Settle-freeze guards on
 	// `pending` (and undoes a transition already in flight when it observes
@@ -1104,6 +1119,9 @@ async function runInTabWithSnapshot(
 				name,
 				code: opts.code,
 				timeoutMs: opts.timeoutMs,
+				// The budget counts from here, as the watchdog below does: a host that stalls before an inline worker gets
+				// the run must not give it a fresh budget. Only an inline core reads this (this thread's monotonic clock).
+				deadline: runClock().now() + opts.timeoutMs,
 				session: snapshot,
 			});
 		} catch (error) {
@@ -1118,7 +1136,23 @@ async function runInTabWithSnapshot(
 				promise,
 				opts.timeoutMs + GRACE_MS,
 				"Browser code execution hung past grace; tab killed",
-				async reason => await forceKillTab(tab, reason),
+				async reason => {
+					// An inline tab's run whose code never evaluated (it was waiting for its turn at the realm, being
+					// compiled, or still being prepared, when the host stalled past both deadlines) ran none of the
+					// caller's code: end the run and keep the tab. Its worker shares this thread, drops the run on the
+					// abort, and takes a retry once that run's cleanup is done.
+					if (tab.worker.mode === "inline" && !pending.codeStarted) {
+						safeSend(tab, { type: "abort", id });
+						throw new ToolError(
+							runNotStartedMessage(
+								opts.timeoutMs,
+								"omp was too busy to start it in time, though it may have resumed the page for it, and a reapply of the tab's emulation settings may still finish",
+							),
+						);
+					}
+					await forceKillTab(tab, reason);
+				},
+				runClock().setTimer,
 			);
 			if (result.recoverTab) {
 				const reattached = await recoverWorkerTab(
@@ -2023,6 +2057,11 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 		tab.info = msg.info;
 		return;
 	}
+	if (msg.type === "code-started") {
+		const pending = tab.pending.get(msg.runId);
+		if (pending) pending.codeStarted = true;
+		return;
+	}
 	if (msg.type === "tool-call") {
 		void dispatchToolCall(tab, msg);
 		return;
@@ -2052,14 +2091,16 @@ async function dispatchToolCall(
 	if (pending.signal?.aborted) onParentAbort();
 	else pending.signal?.addEventListener("abort", onParentAbort, { once: true });
 	try {
-		const value = await callSessionTool(msg.name, msg.args, {
-			session: pending.session,
-			signal: ctrl.signal,
-			emitStatus: () => {
-				// Status events from tool calls aren't piped back to user code yet; the worker
-				// already pushes its own helper status via the display channel.
-			},
-		});
+		const value = await withHeldTurn(pending.heldTurn, () =>
+			callSessionTool(msg.name, msg.args, {
+				session: pending.session,
+				signal: ctrl.signal,
+				emitStatus: () => {
+					// Status events from tool calls aren't piped back to user code yet; the worker
+					// already pushes its own helper status via the display channel.
+				},
+			}),
+		);
 		safeSend(tab, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
 		safeSend(tab, { type: "tool-reply", id: msg.id, reply: { ok: false, error: toWorkerErrorPayload(error) } });
@@ -2469,6 +2510,10 @@ async function raceWithTimeout<T>(
 	timeoutMs: number,
 	reason: string,
 	onTimeout?: (reason: string) => Promise<void>,
+	setTimer: (fn: () => void, ms: number) => () => void = (fn, ms) => {
+		const timer = setTimeout(fn, ms);
+		return () => clearTimeout(timer);
+	},
 ): Promise<T> {
 	// Manual timer rather than `AbortSignal.timeout()`: under the Bun test
 	// runner, a `Promise.race` with a never-settling bare member and an
@@ -2478,14 +2523,14 @@ async function raceWithTimeout<T>(
 	// plain `setTimeout` fires reliably under both the runner and plain
 	// execution (Bun 1.3.14).
 	const { promise: timeoutPromise, reject } = Promise.withResolvers<never>();
-	const timer = setTimeout(() => reject(new ToolError(reason)), timeoutMs);
+	const cancel = setTimer(() => reject(new ToolError(reason)), timeoutMs);
 	try {
 		return await Promise.race([promise, timeoutPromise]);
 	} catch (error) {
 		if (error instanceof ToolError && error.message === reason) await onTimeout?.(reason);
 		throw error;
 	} finally {
-		clearTimeout(timer);
+		cancel();
 	}
 }
 
