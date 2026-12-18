@@ -17,7 +17,11 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	registerPersistedSubagents,
+	waitForPersistedRosterRefresh,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -629,7 +633,7 @@ describe("a session this process is running is not a revivable transcript", () =
 	});
 
 	for (const alias of ["symlink", "hard link"] as const) {
-		it(`gives a held ref's name to a session that claims its journal through a ${alias}, at the next roster call`, async () => {
+		it(`gives a held ref's name to a session that claims its journal through a ${alias}, once the re-scan the next roster call starts has ended`, async () => {
 			using tempDir = TempDir.createSync("@omp-live-session-latch-claim-alias-");
 			const tree = await buildTree(tempDir);
 			await ensurePersistedRoster(registry, tree.rootFile);
@@ -653,20 +657,21 @@ describe("a session this process is running is not a revivable transcript", () =
 				sessionFile: aliasFile,
 			});
 			await ensurePersistedRoster(registry, tree.rootFile);
+			await waitForPersistedRosterRefresh(registry);
 			expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 			expect(revived).toEqual([]);
 		}, 30_000);
 	}
 
-	it("gives a held ref's name to a session that attaches after a roster call, at the call after the next writer change here", async () => {
+	it("gives a held ref's name to a session that attaches after a roster call, once a re-scan after the next writer change here has ended", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-attach-");
 		const tree = await buildTree(tempDir);
 		await ensurePersistedRoster(registry, tree.rootFile);
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
 		// A session start or a revive claims the journal before its session
-		// attaches, and a roster call in between has no live ref to bind. The
-		// attach changes no journal writer; the next writer that starts, stops
-		// or moves here makes the call after it scan, and that scan binds.
+		// attaches, and a re-scan that ends in between has no live ref to bind.
+		// The attach changes no journal writer; the next writer that starts,
+		// stops or moves here starts a re-scan, and that re-scan binds.
 		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
@@ -674,6 +679,7 @@ describe("a session this process is running is not a revivable transcript", () =
 		openManagers.push(manager);
 		manager.claimForWriting();
 		await ensurePersistedRoster(registry, tree.rootFile);
+		await waitForPersistedRosterRefresh(registry);
 		registry.register({
 			id: MAIN_AGENT_ID,
 			displayName: "Main",
@@ -689,6 +695,7 @@ describe("a session this process is running is not a revivable transcript", () =
 		openManagers.push(other);
 		other.claimForWriting();
 		await ensurePersistedRoster(registry, tree.rootFile);
+		await waitForPersistedRosterRefresh(registry);
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
 	}, 30_000);
@@ -708,6 +715,7 @@ describe("a session this process is running is not a revivable transcript", () =
 		openManagers.push(other);
 		other.claimForWriting();
 		await ensurePersistedRoster(registry, tree.rootFile);
+		await waitForPersistedRosterRefresh(registry);
 		// The journal is replaced at its path (same session, new inode), and a
 		// session claims it through a symlink.
 		const replacement = `${tree.laneFile}.tmp`;
@@ -730,6 +738,7 @@ describe("a session this process is running is not a revivable transcript", () =
 			sessionFile: aliasFile,
 		});
 		await ensurePersistedRoster(registry, tree.rootFile);
+		await waitForPersistedRosterRefresh(registry);
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
 	}, 30_000);
@@ -756,6 +765,7 @@ describe("a session this process is running is not a revivable transcript", () =
 			sessionFile: tree.rootFile,
 		});
 		await ensurePersistedRoster(registry, tree.rootFile);
+		await waitForPersistedRosterRefresh(registry);
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
 	}, 30_000);
@@ -791,6 +801,7 @@ describe("a session this process is running is not a revivable transcript", () =
 			registry.unregister("Lane");
 			if (after === "ends") {
 				await ensurePersistedRoster(registry, tree.rootFile);
+				await waitForPersistedRosterRefresh(registry);
 				expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null, sessionFile: tree.laneFile });
 				return;
 			}
@@ -808,6 +819,7 @@ describe("a session this process is running is not a revivable transcript", () =
 				sessionFile: tree.laneFile,
 			});
 			await ensurePersistedRoster(registry, tree.rootFile);
+			await waitForPersistedRosterRefresh(registry);
 			expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 			expect(revived).toEqual([]);
 		}, 30_000);
@@ -928,15 +940,16 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(revived).toEqual([]);
 	});
 
-	it("gives a held ref's name to a session that claims its journal at the next roster call", async () => {
+	it("gives a held ref's name to a session that claims its journal, once the re-scan the next roster call starts has ended", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-claim-");
 		const tree = await buildTree(tempDir);
 		await ensurePersistedRoster(registry, tree.rootFile);
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
 		// A session in this process claims `Lane`'s journal after the roster's
 		// last scan. The parked ref keeps its id and path, so nothing the latch
-		// compared changes; the next roster call must still give the name to
-		// the session running the journal, not offer the transcript as parked.
+		// compared changes; the re-scan the next roster call starts must still
+		// give the name to the session running the journal, not offer the
+		// transcript as parked.
 		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
@@ -951,8 +964,59 @@ describe("a session this process is running is not a revivable transcript", () =
 			sessionFile: tree.laneFile,
 		});
 		await ensurePersistedRoster(registry, tree.rootFile);
+		await waitForPersistedRosterRefresh(registry);
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
+	}, 30_000);
+
+	it("scans exactly once more for two writer changes during a background re-scan", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-coalesce-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		const open = async (name: string): Promise<SessionManager> => {
+			const file = await writeTranscript(tempDir.join("elsewhere"), name, tree.dir);
+			const manager = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			openManagers.push(manager);
+			return manager;
+		};
+		const first = await open("First");
+		const second = await open("Second");
+		const rootDir = tree.rootFile.slice(0, -".jsonl".length);
+		let listings = 0;
+		let changed = false;
+		const realListFilesSync = FileSessionStorage.prototype.listFilesSync;
+		const list = spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (
+			this: FileSessionStorage,
+			...args: Parameters<typeof realListFilesSync>
+		) {
+			if (args[0] === rootDir) {
+				listings++;
+				if (!changed) {
+					// Two writer changes while the background re-scan runs: a
+					// claim and its release.
+					changed = true;
+					second.claimForWriting()();
+				}
+			}
+			return Reflect.apply(realListFilesSync, this, args);
+		} as typeof realListFilesSync);
+		try {
+			// One writer change: the call answers at once and starts a re-scan.
+			first.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile);
+			await waitForPersistedRosterRefresh(registry);
+			expect(changed).toBe(true);
+			expect(listings).toBe(2);
+			// Nothing changed since that second scan started: no more scans.
+			await ensurePersistedRoster(registry, tree.rootFile);
+			await waitForPersistedRosterRefresh(registry);
+			expect(listings).toBe(2);
+		} finally {
+			list.mockRestore();
+		}
 	}, 30_000);
 
 	it("gives a held ref's name to a session that claims its journal during a roster rescan, in that roster call", async () => {
