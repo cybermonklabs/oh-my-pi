@@ -17,8 +17,8 @@ use std::{
 
 use crate::{
 	pty_support::{
-		Id, TIMEOUT, end_session, every_signal_at_its_default, process_id, wait_blocked,
-		wait_until_it_waits,
+		Id, TIMEOUT, end_session, every_signal_at_its_default, process_id, signal_group,
+		wait_blocked, wait_until_it_waits,
 	},
 	zsh_oracle,
 };
@@ -281,12 +281,14 @@ impl Run {
 	}
 
 	/// Run it and send it `sig` once `started` exists (the file the command
-	/// it waits for makes when it has started): to its process group when
-	/// `group` ([`Self::own_group`]), else to the shell alone. Then release
-	/// both marks of the signal having been sent, so a command waiting for
-	/// one goes on however late the signal is; and wait for the shell to
-	/// end. A shell that ends before the file exists fails the test;
-	/// nextest's own timeout bounds one that never makes it.
+	/// it waits for makes when it has started): to each process of its
+	/// process group when `group` ([`Self::own_group`]), each before the
+	/// processes that wait for it, as Linux's `kill` of a group gives it
+	/// and gVisor's does not (`pty_support::signal_group`); else to the
+	/// shell alone. Then release both marks of the signal having been sent,
+	/// so a command waiting for one goes on however late the signal is; and
+	/// wait for the shell to end. A shell that ends before the file exists
+	/// fails the test; nextest's own timeout bounds one that never makes it.
 	///
 	/// The marks: `started` with the extension `sent` (`$F.sent`), which a
 	/// command polls for; and the FIFO `started` with the extension `fifo`
@@ -364,9 +366,15 @@ impl Run {
 		} else if self.forks {
 			wait_until_it_waits(pid);
 		}
-		// SAFETY: kill takes integer ids; the child is not reaped yet.
-		let sent = unsafe { libc::kill(if group { -pid } else { pid }, sig) };
-		assert_eq!(sent, 0, "signal the shell: {}", std::io::Error::last_os_error());
+		if group {
+			if let Err(e) = signal_group(pid, sig) {
+				panic!("signal the shell's group: {e}");
+			}
+		} else {
+			// SAFETY: kill takes integer ids; the child is not reaped yet.
+			let sent = unsafe { libc::kill(pid, sig) };
+			assert_eq!(sent, 0, "signal the shell: {}", std::io::Error::last_os_error());
+		}
 		std::fs::File::create(started.with_extension("sent")).expect("mark the signal sent");
 		drop(fifo);
 		// The output first: a command that outlives the shell (the shell died

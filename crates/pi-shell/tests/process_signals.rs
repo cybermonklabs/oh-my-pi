@@ -5758,22 +5758,464 @@ fn a_cleanup_ends_the_session_of_an_unreaped_leader() {
 	assert!(!cat_lives, "the cleanup left the session's cat {cat} running");
 }
 
+/// A signal to a run's process group reaches each process of the group
+/// before every process that waits for it, and no process outside the
+/// group ([`Run::go_signalled`], `pty_support::signal_group`): a shell that
+/// waits for a command the signal kills has its own signal first, so it
+/// cannot reap the command before it, which bash takes as a death by a
+/// signal it never got, and goes on (on gVisor, whose `kill` of a group
+/// gives no such order). The shell, in a session of its own, starts `a`,
+/// which starts `a1` in the background and waits for `a2`; then `b`; then
+/// `g`, which moves to a process group of its own (Perl's `setpgrp`). Each
+/// opens the held FIFO, then writes its pid, then reads the FIFO, so each
+/// is blocked, none ending, while the order is read. The order is read from
+/// an [`pty_support::Os`] that records each pid in place of signalling it;
+/// then the session's sweep ends every process of the tree while the shell
+/// is unreaped, so its pid names that session alone
+/// (`pty_support::end_session`). Not the FIFO's end: a reader that opened
+/// the FIFO after the test let it go waits in `open` for ever (once in 200
+/// runs under gVisor as root), and macOS lost it, the shell still waiting
+/// 10 s later, 2 of 2 runs (CI run 50233241070).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_reaches_each_process_before_those_that_wait_for_it() {
+	use std::os::unix::process::CommandExt as _;
+	let dir = tempfile::tempdir().expect("a directory for the pid files");
+	let marks = dir.path().join("f");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell
+		.args([
+			"-c",
+			"/bin/sh -c '/bin/sh -c \"exec 3< \\\"\\$H\\\"; echo \\$\\$ > \\\"\\$F.t1\\\"; mv \
+			 \\\"\\$F.t1\\\" \\\"\\$F.a1\\\"; read x <&3\" & /bin/sh -c \"exec 3< \\\"\\$H\\\"; echo \
+			 \\$\\$ > \\\"\\$F.t2\\\"; mv \\\"\\$F.t2\\\" \\\"\\$F.a2\\\"; read x <&3\"; wait' & \
+			 echo $! > \"$F.ta\"; mv \"$F.ta\" \"$F.a\"; /bin/sh -c 'exec 3< \"$H\"; echo $$ > \
+			 \"$F.tb\"; mv \"$F.tb\" \"$F.b\"; read x <&3' & /usr/bin/perl -e 'setpgrp(0, 0); \
+			 open(my $h, \"<\", $ENV{H}) or die; open(my $o, \">\", \"$ENV{F}.tg\") or die; print $o \
+			 \"$$\\n\"; close($o); rename(\"$ENV{F}.tg\", \"$ENV{F}.g\") or die; <$h>' & until [ -e \
+			 \"$F.a1\" ] && [ -e \"$F.a2\" ] && [ -e \"$F.b\" ] && [ -e \"$F.g\" ]; do /bin/sleep \
+			 0.01; done; wait",
+		])
+		.env("F", &marks)
+		.env("H", &hold)
+		.stdout(std::process::Stdio::null());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let root = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(root).expect("the shell's start time");
+	let names = ["a", "a1", "a2", "b", "g"];
+	let deadline = Instant::now() + TIMEOUT;
+	while !names.iter().all(|n| marks.with_extension(n).exists()) {
+		assert!(
+			Instant::now() < deadline,
+			"the run's processes wrote no pid file within {TIMEOUT:?}"
+		);
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let [first, first_bg, first_fg, second, grouped] = names.map(|n| {
+		fs::read_to_string(marks.with_extension(n))
+			.expect("a pid file")
+			.trim()
+			.parse::<libc::pid_t>()
+			.expect("a pid")
+	});
+	/// Records each pid it is asked to signal, and signals none.
+	struct Recorder(Vec<i32>);
+	impl pty_support::Os for Recorder {
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.0.push(pid);
+			Ok(())
+		}
+	}
+	let mut recorder = Recorder(Vec::new());
+	let sent = pty_support::signal_group_with(root, libc::SIGINT, &mut recorder);
+	let order = recorder.0;
+	let (left, status) = swept_and_reaped(&mut shell, leader);
+	drop(held);
+	assert!(sent.is_ok(), "the group's signals failed: {sent:?}");
+	let at = |pid| order.iter().position(|&sent_to| sent_to == pid);
+	assert_eq!(
+		at(grouped),
+		None,
+		"process {grouped}, in a group of its own, was signalled: {order:?}"
+	);
+	for (parent, child) in [(root, first), (root, second), (first, first_bg), (first, first_fg)] {
+		assert!(
+			matches!((at(parent), at(child)), (Some(before), Some(after)) if before < after),
+			"process {parent} not signalled before its child {child}: {order:?}"
+		);
+	}
+	let mut once = order.clone();
+	once.sort_unstable();
+	once.dedup();
+	assert_eq!(once.len(), order.len(), "a process was signalled twice: {order:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "the shell ended by {status:?}");
+	assert!(left.is_ok(), "the run's cleanup failed: {left:?}");
+}
+
+/// End the session `leader` leads with its sweep (`pty_support::end_session`)
+/// while `child`, its leader, is unreaped, then reap the child: the sweep's
+/// result and the child's end. Where the sweep fails, the child is killed
+/// first (it is unreaped, so its pid is still its own), so a sweep that left
+/// it running fails the test at once rather than hanging in its wait.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn swept_and_reaped(
+	child: &mut std::process::Child,
+	leader: pty_support::Id,
+) -> (Result<(), String>, std::process::ExitStatus) {
+	let swept = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	if swept.is_err() {
+		let _ = child.kill();
+	}
+	(swept, child.wait().expect("reap the child"))
+}
+
+/// A `/bin/cat` in a session and process group of its own, reading the held
+/// FIFO `hold`: the child, its pid and its [`pty_support::Id`]. End it with
+/// [`swept_and_reaped`], not by the FIFO's end: a `cat` that opens the FIFO
+/// after the test let it go waits in `open` for a writer for ever (Jobs
+/// `infra-glint-r6-*`, where it hung at its first runs as root).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cat_of_its_own(hold: &Path) -> (std::process::Child, i32, pty_support::Id) {
+	use std::os::unix::process::CommandExt as _;
+	let mut cat = std::process::Command::new("/bin/cat");
+	cat.arg(hold).stdout(std::process::Stdio::null());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		cat.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let cat = cat.spawn().expect("start cat");
+	let pid = libc::pid_t::try_from(cat.id()).expect("a pid");
+	let id = pty_support::process_id(pid).expect("cat's start time");
+	(cat, pid, id)
+}
+
+/// A group signal that reaches no process, or fails, fails, naming what it
+/// could not do, where `kill(-pgid, sig)` fails with `ESRCH` or its error
+/// (`pty_support::signal_group`), each through an [`pty_support::Os`] the
+/// test gives: a group id that is no pid (0 or below), refused before
+/// anything is listed or signalled; a list of processes that cannot be read;
+/// a group none of whose processes is listed; and a `/bin/cat` leading a
+/// group of its own ([`cat_of_its_own`]) whose group, pin, state or parent
+/// cannot be read, or whose every signal fails (`EPERM`), each named with its
+/// pid and its error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_that_reaches_no_process_or_fails_is_an_error() {
+	/// Fails the test if asked to list or to signal.
+	struct Untouched;
+	impl pty_support::Os for Untouched {
+		fn list(&mut self) -> io::Result<Vec<i32>> {
+			panic!("an invalid group's processes were listed");
+		}
+
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			panic!("process {pid} was signalled for an invalid group");
+		}
+	}
+	/// Lists what it holds (`None`: a list that fails), and signals none.
+	struct Listing(Option<Vec<i32>>);
+	impl pty_support::Os for Listing {
+		fn list(&mut self) -> io::Result<Vec<i32>> {
+			self
+				.0
+				.clone()
+				.ok_or_else(|| io::Error::from_raw_os_error(libc::EACCES))
+		}
+
+		fn signal(&mut self, _: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			Ok(())
+		}
+	}
+	/// Fails one read (`what`) of process `pid` with `EIO`, and signals none.
+	struct Unreadable {
+		pid:  i32,
+		what: &'static str,
+	}
+	impl Unreadable {
+		fn fails(&self, pid: i32, what: &str) -> io::Result<()> {
+			if pid == self.pid && what == self.what {
+				Err(io::Error::from_raw_os_error(libc::EIO))
+			} else {
+				Ok(())
+			}
+		}
+	}
+	impl pty_support::Os for Unreadable {
+		fn group(&mut self, pid: i32) -> io::Result<Option<i32>> {
+			self.fails(pid, "group")?;
+			pty_support::Os::group(&mut pty_support::Kernel, pid)
+		}
+
+		fn pin(&mut self, pid: i32) -> io::Result<Option<pty_support::Pin>> {
+			self.fails(pid, "pin")?;
+			pty_support::Os::pin(&mut pty_support::Kernel, pid)
+		}
+
+		fn facts(&mut self, pid: i32) -> io::Result<pty_support::Facts> {
+			self.fails(pid, "state")?;
+			pty_support::Os::facts(&mut pty_support::Kernel, pid)
+		}
+
+		fn parent(&mut self, pid: i32) -> io::Result<i32> {
+			self.fails(pid, "parent")?;
+			pty_support::Os::parent(&mut pty_support::Kernel, pid)
+		}
+
+		fn signal(&mut self, _: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			Ok(())
+		}
+	}
+	/// Refuses every signal.
+	struct Refusing;
+	impl pty_support::Os for Refusing {
+		fn signal(&mut self, _: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			Err(io::Error::from_raw_os_error(libc::EPERM))
+		}
+	}
+	for pgid in [0, -1] {
+		let refused = pty_support::signal_group_with(pgid, libc::SIGINT, &mut Untouched);
+		assert!(
+			refused
+				.as_ref()
+				.is_err_and(|e| e.contains(&format!("no process group {pgid}"))),
+			"group {pgid}: {refused:?}"
+		);
+	}
+	let this = i32::try_from(std::process::id()).expect("a pid");
+	let unreadable = pty_support::signal_group_with(this, libc::SIGINT, &mut Listing(None));
+	let denied = io::Error::from_raw_os_error(libc::EACCES).to_string();
+	assert!(
+		unreadable.as_ref().is_err_and(|e| e.contains(&denied)),
+		"a group signal whose list failed: {unreadable:?}"
+	);
+	let empty = pty_support::signal_group_with(this, libc::SIGINT, &mut Listing(Some(Vec::new())));
+	assert!(empty.is_err(), "a group signal that reached no process: {empty:?}");
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
+	let mut wrong = Vec::new();
+	let io_error = io::Error::from_raw_os_error(libc::EIO).to_string();
+	for what in ["group", "pin", "state", "parent"] {
+		let failed = pty_support::signal_group_with(pid, libc::SIGINT, &mut Unreadable { pid, what });
+		let named = format!("{pid}");
+		if !failed
+			.as_ref()
+			.is_err_and(|e| e.contains(&named) && e.contains(&io_error))
+		{
+			wrong.push(format!("its {what} unread: {failed:?}"));
+		}
+	}
+	let failed = pty_support::signal_group_with(pid, libc::SIGINT, &mut Refusing);
+	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
+	drop(held);
+	let refusal = io::Error::from_raw_os_error(libc::EPERM).to_string();
+	if !failed
+		.as_ref()
+		.is_err_and(|e| e.contains(&pid.to_string()) && e.contains(&refusal))
+	{
+		wrong.push(format!("every send failed: {failed:?}"));
+	}
+	assert!(wrong.is_empty(), "process {pid}: {}", wrong.join("; "));
+	assert!(ended.is_ok(), "the sweep of cat's session failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// A member whose signal finds no process (`ESRCH`) while it still runs
+/// with the start time it was read with is signalled again through a new
+/// pin, and fails the group signal, named, if that finds no process too: on
+/// macOS a pin names the pid version, which a new program changes
+/// (`pty_support::Pin`), and the fixtures' commands publish their mark
+/// before they `exec` (`process_signals`' `blocks`). Each case through an
+/// [`pty_support::Os`] the test gives, for a `/bin/cat` leading a group of
+/// its own ([`cat_of_its_own`]): its first signal finds no process, then
+/// every one does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_signals_again_a_member_that_runs_on_after_its_signal_found_none() {
+	/// Answers `ESRCH` to the first `misses` signals, then records each.
+	struct Stale {
+		misses: usize,
+		asked:  usize,
+		sent:   Vec<i32>,
+	}
+	impl pty_support::Os for Stale {
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.asked += 1;
+			if self.asked <= self.misses {
+				return Err(io::Error::from_raw_os_error(libc::ESRCH));
+			}
+			self.sent.push(pid);
+			Ok(())
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
+	let mut once = Stale { misses: 1, asked: 0, sent: Vec::new() };
+	let again = pty_support::signal_group_with(pid, libc::SIGINT, &mut once);
+	let mut always = Stale { misses: usize::MAX, asked: 0, sent: Vec::new() };
+	let never = pty_support::signal_group_with(pid, libc::SIGINT, &mut always);
+	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
+	drop(held);
+	assert!(
+		again.is_ok() && once.sent == [pid],
+		"a stale pin, then a live one: {again:?}, sent to {:?}",
+		once.sent
+	);
+	assert!(
+		never
+			.as_ref()
+			.is_err_and(|e| e.contains(&pid.to_string()) && e.contains("found no process")),
+		"every signal found no process while cat ran: {never:?}"
+	);
+	assert!(ended.is_ok(), "the sweep of cat's session failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// A group signal lists the processes twice and signals a member either
+/// list has: one list can leave out a process that ran all along (XNU lists
+/// at most the processes it counted, plus 20, before it took its lock:
+/// `pty_support::list_processes`). Through an [`pty_support::Os`] the test
+/// gives, whose first list leaves out a `/bin/cat` leading a group of its
+/// own ([`cat_of_its_own`]) and whose second has it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_signals_a_member_either_of_its_two_lists_has() {
+	/// Lists without `left_out` first, then the whole list; records each
+	/// signal.
+	struct Missing {
+		left_out: i32,
+		lists:    usize,
+		sent:     Vec<i32>,
+	}
+	impl pty_support::Os for Missing {
+		fn list(&mut self) -> io::Result<Vec<i32>> {
+			self.lists += 1;
+			let mut all = pty_support::list_processes()?;
+			if self.lists == 1 {
+				all.retain(|&p| p != self.left_out);
+			}
+			Ok(all)
+		}
+
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.sent.push(pid);
+			Ok(())
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
+	let mut os = Missing { left_out: pid, lists: 0, sent: Vec::new() };
+	let sent = pty_support::signal_group_with(pid, libc::SIGINT, &mut os);
+	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
+	drop(held);
+	assert!(
+		sent.is_ok() && os.sent == [pid],
+		"cat, left out of the first list: {sent:?}, sent to {:?}",
+		os.sent
+	);
+	assert!(ended.is_ok(), "the sweep of cat's session failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// The contract a group signal keeps is narrower than `kill` of the group:
+/// it needs a live leader (`pty_support::signal_group`). A leader of a group
+/// of its own that has ended, unreaped, fails it, naming the leader, where
+/// `kill(-pgid, sig)` succeeds; the run's shell is that leader, and it is
+/// signalled only while it waits.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_needs_a_live_leader() {
+	use std::os::unix::process::CommandExt as _;
+	/// Records each signal, and sends none.
+	struct Recorder(Vec<i32>);
+	impl pty_support::Os for Recorder {
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.0.push(pid);
+			Ok(())
+		}
+	}
+	let mut leader = std::process::Command::new("/bin/sh");
+	leader.args(["-c", "exit 0"]);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		leader.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut leader = leader.spawn().expect("start the leader");
+	let pid = libc::pid_t::try_from(leader.id()).expect("a pid");
+	let deadline = Instant::now() + TIMEOUT;
+	// A zombie reads not live, and keeps its pid until it is reaped below.
+	while pty_support::live(pid) {
+		assert!(Instant::now() < deadline, "the leader {pid} still ran after {TIMEOUT:?}");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let mut os = Recorder(Vec::new());
+	let sent = pty_support::signal_group_with(pid, libc::SIGINT, &mut os);
+	let status = leader.wait().expect("reap the leader");
+	assert!(
+		sent
+			.as_ref()
+			.is_err_and(|e| e.contains(&format!("the leader {pid} was not signalled"))),
+		"a group whose leader had ended: {sent:?}, sent to {:?}",
+		os.0
+	);
+	assert!(status.success(), "the leader ended by {status:?}");
+}
+
+/// The order a group signal takes ([`pty_support::group_order`], members as
+/// a pid, its parent and its start time): the leader first, each process
+/// before its children, siblings newest first, and every member once, also
+/// those whose parent links make a cycle, as a pid taken again during the
+/// scan of the processes can (`11` and `12` here, each the other's parent,
+/// `13` the child of `12`), each of them after its parent but where that
+/// parent is one of the cycle's.
+#[test]
+fn a_group_signal_orders_every_member_parents_first() {
+	let members =
+		[(20, 10, 5), (12, 11, 3), (10, 1, 1), (21, 10, 6), (13, 12, 4), (11, 12, 2), (22, 20, 7)];
+	let order: Vec<i32> = pty_support::group_order(10, &members)
+		.into_iter()
+		.map(|i| members[i].0)
+		.collect();
+	let mut once = order.clone();
+	once.sort_unstable();
+	assert_eq!(once, [10, 11, 12, 13, 20, 21, 22], "each member once: {order:?}");
+	let at = |pid| order.iter().position(|&p| p == pid).unwrap_or(usize::MAX);
+	assert_eq!(order[0], 10, "the leader first: {order:?}");
+	for (parent, child) in [(10, 20), (10, 21), (20, 22), (12, 13)] {
+		assert!(at(parent) < at(child), "{parent} not before its child {child}: {order:?}");
+	}
+	assert!(at(21) < at(20), "the newer sibling 21 not first: {order:?}");
+}
+
 /// Run each case under obash and, where it exists, the real shell: both
 /// print the same and end the same.
 fn run_sent(cases: Vec<SentCase>) {
-	run_sent_raced(cases, &[]);
-}
-
-/// [`run_sent`], where the real shell may also print and end as `raced`
-/// says for the case of that script (its own timing picks one); obash
-/// prints and ends as the case says.
-fn run_sent_raced(cases: Vec<SentCase>, raced: &[(String, &[u8], End)]) {
-	assert!(
-		raced
-			.iter()
-			.all(|(row, ..)| cases.iter().any(|c| c.script == *row)),
-		"each raced row is a case"
-	);
 	for SentCase { shell, script, sig, group, stdout, end, waits } in cases {
 		let ours = sent(OsStr::new(env!("CARGO_BIN_EXE_obash")), shell, &script, sig, group, waits);
 		let shown = format!(
@@ -5787,17 +6229,11 @@ fn run_sent_raced(cases: Vec<SentCase>, raced: &[(String, &[u8], End)]) {
 		);
 		if let Some(real) = real(shell) {
 			let theirs = sent(real.as_os_str(), shell, &script, sig, group, waits);
-			let other = raced
-				.iter()
-				.find(|(row, ..)| *row == script)
-				.map(|&(_, out, end)| (out.to_vec(), Some(end)));
-			if other != Some((theirs.stdout.clone(), theirs.end())) {
-				assert_eq!(
-					(&ours.stdout, ours.end()),
-					(&theirs.stdout, theirs.end()),
-					"{shown}: {theirs:?}"
-				);
-			}
+			assert_eq!(
+				(&ours.stdout, ours.end()),
+				(&theirs.stdout, theirs.end()),
+				"{shown}: {theirs:?}"
+			);
 		}
 	}
 }
@@ -6044,16 +6480,24 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	// Shell code that makes `$F`, then runs on, never blocking, until the run
 	// has sent the signal.
 	let busy = ": > \"$F\"; until [ -e \"$F.sent\" ]; do :; done";
-	// The pipeline whose every stage dies of the `INT`: bash 5.2.21 goes on
-	// now and then (`after`), its stages' statuses `130 0` (the last stage's
-	// `/bin/sh` took no `INT`, and what it ran read its input to the end) or
-	// `130 130`: bash alone on gVisor under load, signalled as here once each
-	// process was blocked, 4 runs in 12,600 of this row, 5 in 10,000 with the
-	// last stage reading its input itself and the first waiting on a FIFO.
-	// bash's timing, not the run's; obash prints the golden.
+	// The pipeline whose every stage dies of the `INT`. The real bash 5.2.21
+	// under gVisor went on now and then (`after`), its stages' statuses
+	// `130 0` or `130 130`, when a group signal reached the processes in an
+	// order Linux's never gives: `130 130`, both stages reaped before the
+	// root's own `INT` came; `130 0`, the first stage's death ended the last
+	// stage's input, and its `cat` ended at the end of its input before its
+	// own `INT` came. Each came every time with the group signalled one
+	// process at a time 50 ms apart, the first stage free to die at its own
+	// signal, and the root last (`130 130`: the last stage first, 80 of 80;
+	// `130 0`: the first stage first, 80 of 80; natively and under gVisor,
+	// as root and as uid 1000). [`blocks`] lets the first stage die only once
+	// every process has been sent the signal, and [`Run::go_signalled`] sends
+	// it parents first: neither came in 10,000 runs of this row under gVisor
+	// (half as root, half as uid 1000) nor in 2,000 natively, with
+	// `echo after ${PIPESTATUS[*]}` to read the statuses (Jobs
+	// `infra-glint-r7-*`, `infra-glint-r8-*`).
 	let pipeline =
 		format!("trap 'echo x' EXIT; /bin/sh -c 'exec {}' | {last}; echo after", blocks("\"$F.a\""));
-	let raced = [(pipeline.clone(), &b"after\nx\n"[..], Exit(0))];
 	let cases = vec![
 		case(script.clone(), false, b"child-done\nafter\nx\n", Exit(0)),
 		case(script, true, b"child-int\nchild-done\nafter\nx\n", Exit(0)),
@@ -6339,7 +6783,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 			)
 		},
 	];
-	run_sent_raced(cases, &raced);
+	run_sent(cases);
 }
 
 /// A command that must die of an `INT` it never gets ends all the same, and
@@ -6402,9 +6846,13 @@ fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
 		waits: true,
 	};
 	let died = Signal(libc::SIGINT);
+	// The real bash goes on (`after`) here only when a group signal reaches
+	// the processes in an order Linux's never gives, as for the pipeline row
+	// of [`blocks`] beside it: with the root signalled last, 50 ms after the
+	// last stage, it printed `after 130 130` 80 of 80 times, and in 10,000
+	// runs under gVisor and 2,000 natively it never went on (Jobs
+	// `infra-glint-r7-*`, `infra-glint-r8-*`).
 	let pipeline = format!("trap 'echo x' EXIT; {} | {last}; echo after", dies_later(Some("$F.a")));
-	// bash's own timing, as for the row of `blocks` it stands beside.
-	let raced = [(pipeline.clone(), &b"after\nx\n"[..], Exit(0))];
 	let rows = [
 		(
 			"an external",
@@ -6445,13 +6893,8 @@ fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
 	];
 	let mut wrong = Vec::new();
 	for (row, case) in rows {
-		let alternative: Vec<_> = raced
-			.iter()
-			.filter(|(script, ..)| *script == case.script)
-			.cloned()
-			.collect();
 		let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			run_sent_raced(vec![case], &alternative);
+			run_sent(vec![case]);
 		}));
 		if let Err(payload) = run {
 			let text = payload
