@@ -554,6 +554,14 @@ export declare class Process {
    *
    * By default this waits 1000ms after polite termination before
    * hard-killing. Pass `graceful_ms < 0` to skip the graceful phase.
+   *
+   * The call can take longer than `graceful_ms` and `timeout_ms` together:
+   * before each signal it walks the process tree, and the hard signal also
+   * walks the tree of each process the polite signal reached that has left
+   * it; a walk can wait for processes to stop, up to about 5 s for each
+   * level of the tree. Each wait can also end one check past its bound.
+   * Resolves `false` when the tree was not seen gone by the end of the hard
+   * wait.
    */
   terminate(options?: ProcessTerminateOptions | undefined | null): Promise<boolean>
   /**
@@ -3349,10 +3357,16 @@ export interface ProcessTerminateOptions {
   /**
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
-   * graceful phase and hard-kill immediately.
+   * graceful phase and hard-kill immediately. The wait keeps this bound by
+   * the clock, and can end one check past it (in group mode, a scan of the
+   * process table).
    */
   gracefulMs?: number
-  /** Milliseconds to wait after hard-kill for the process tree to exit. */
+  /**
+   * Milliseconds to wait after hard-kill for the process tree to exit. The
+   * wait keeps this bound by the clock, and can end one check past it (in
+   * group mode, a scan of the process table).
+   */
   timeoutMs?: number
   /** Abort signal for cancelling termination while waiting. */
   signal?: unknown

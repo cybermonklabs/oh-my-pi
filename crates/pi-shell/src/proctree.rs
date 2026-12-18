@@ -556,6 +556,14 @@ mod platform {
 	/// its status. `None` when the answer may be wrong: `/proc` could not be
 	/// listed, or a process's stat file could not be read for a reason other
 	/// than the process having ended (out of descriptors, say).
+	///
+	/// Each process's group is first asked of the kernel (`getpgid`, one
+	/// system call), and only a process in `pgid`, or one whose group it does
+	/// not give, has its stat file read. In a debug test build, reading every
+	/// process's stat file made a scan of 23,600 processes take 1.1 s to 1.8 s
+	/// at a load of about 1,900 on 288 CPUs, and up to 3 s during a terminate;
+	/// asking for the group took 0.18 s to 0.25 s, most of it the listing of
+	/// `/proc`.
 	pub fn group_has_live_member(pgid: i32) -> Option<bool> {
 		let entries = list_proc(pgid).ok()?;
 		let mut complete = true;
@@ -571,6 +579,17 @@ mod platform {
 			else {
 				continue;
 			};
+			// SAFETY: getpgid takes a scalar and reads no caller memory.
+			let group = unsafe { libc::getpgid(pid) };
+			if group < 0 {
+				// Gone: it has ended. Any other refusal says nothing, and the
+				// stat file is read as before.
+				if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+					continue;
+				}
+			} else if group != pgid {
+				continue;
+			}
 			let stat = match read_stat(pid) {
 				Ok(stat) => stat,
 				Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
@@ -618,11 +637,16 @@ mod platform {
 		fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 	}
 
-	/// The entries of `/proc`. A test can make the listing fail for one group.
+	/// The entries of `/proc`. A test can make the listing fail for one group,
+	/// or each listing for one group slow.
 	fn list_proc(pgid: i32) -> std::io::Result<fs::ReadDir> {
 		#[cfg(test)]
 		if super::proc_read_fault::fails(pgid) {
 			return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+		}
+		#[cfg(test)]
+		if let Some(delay) = super::proc_read_fault::slow(pgid) {
+			std::thread::sleep(delay);
 		}
 		#[cfg(not(test))]
 		let _ = pgid;
@@ -1267,6 +1291,24 @@ impl Process {
 	/// that left the group (`setsid`, `setpgid`) is reached by neither; a
 	/// subreaper reaches it. Without `group`, a child forked during the grace
 	/// period by a process that then exited still outlives the termination.
+	///
+	/// Each wait ends at its bound by the clock, the time its checks take
+	/// counted: the call returns within `graceful_ms` and `timeout_ms`, plus
+	/// its walks, and up to one tick's checks past each bound. It walks the
+	/// tree before each wave, and the hard wave also walks the tree of each
+	/// process the polite wave signalled that still runs and has left the
+	/// root's tree. In group mode a tick's checks are a scan of the process
+	/// table, one `getpgid` per process (0.18 s to 0.25 s for 23,600 processes
+	/// at a load of about 1,900 on 288 CPUs, in a debug test build). The walks
+	/// of a tree whose processes stop at once took 0 ms to 13 ms there; their
+	/// own waits are bounded as said above. Each wait with a positive bound
+	/// looks at the group at least once, and in the hard wave each look that
+	/// finds a live member sends the group the KILL again: a first look that
+	/// finds the tree ended does so at once (that look is a scan, which can
+	/// use up the whole timeout), and when the bound passes before any look at
+	/// the group, one last look runs after it. A zero `timeout_ms` only looks.
+	/// `false` means the exit was not confirmed by the end of the hard wait: a
+	/// member that dies of the KILL just after the bound returns `false` too.
 	pub async fn terminate_tree(
 		&self,
 		group: bool,
@@ -2007,12 +2049,14 @@ mod wave_hook {
 }
 
 /// Lets a test make the listing of `/proc` fail for the group scan of one
-/// process group, or the read of one process's stat file fail.
+/// process group, make each group scan of one group slow, or make the read of
+/// one process's stat file fail.
 #[cfg(all(test, target_os = "linux"))]
 mod proc_read_fault {
 	use std::{
-		collections::HashSet,
+		collections::{HashMap, HashSet},
 		sync::{LazyLock, Mutex},
+		time::Duration,
 	};
 
 	static FAILING: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(Mutex::default);
@@ -2023,6 +2067,32 @@ mod proc_read_fault {
 
 	pub fn fails(pgid: i32) -> bool {
 		FAILING.lock().expect("faults").contains(&pgid)
+	}
+
+	static SLOW: LazyLock<Mutex<HashMap<i32, Duration>>> = LazyLock::new(Mutex::default);
+
+	/// Each group scan of `pgid` takes `delay` longer, as a scan of a large
+	/// process table on a loaded machine does (one that read every process's
+	/// stat file took 0.2 s to 3.0 s for about 24,000 processes at a load of
+	/// about 1,900 on 288 CPUs), until the returned guard is dropped: a later
+	/// test whose group gets the same id scans at full speed.
+	pub fn set_slow(pgid: i32, delay: Duration) -> Slow {
+		SLOW.lock().expect("faults").insert(pgid, delay);
+		Slow(pgid)
+	}
+
+	/// Keeps the scans of one group slow while it lives ([`set_slow`]).
+	#[must_use = "the scans are slow only while the guard lives"]
+	pub struct Slow(i32);
+
+	impl Drop for Slow {
+		fn drop(&mut self) {
+			SLOW.lock().expect("faults").remove(&self.0);
+		}
+	}
+
+	pub fn slow(pgid: i32) -> Option<Duration> {
+		SLOW.lock().expect("faults").get(&pgid).copied()
 	}
 
 	static STAT: LazyLock<Mutex<HashSet<i32>>> = LazyLock::new(Mutex::default);
@@ -2096,6 +2166,20 @@ fn tree_ended(root: &Process, descendants: &[Process]) -> bool {
 			.all(|process| process.status() != ProcessStatus::Running)
 }
 
+/// Waits until the root, the descendants and, with `group`, the group have
+/// ended: `Ok(true)` once they have, `Ok(false)` once `timeout` has passed.
+///
+/// The bound is kept by the clock, not by the sleeps: each tick's checks take
+/// time too, a scan of the process table for a group, and on a loaded machine
+/// with a large process table those scans took many times the sleeps (a 2 s
+/// bound held for 10 s to 57 s). The wait returns at most one tick's checks
+/// after its bound.
+///
+/// With `group` and a positive (or no) timeout, the wait looks at the group
+/// at least once, and each look that finds a live member sends it `resend`:
+/// when the bound passes before any look at the group (a first look that
+/// took the whole bound, a slow scheduler), one last look runs after it. A
+/// zero timeout only looks, and only when the tree has ended.
 async fn wait_for_exit(
 	root: &Process,
 	descendants: &[Process],
@@ -2103,9 +2187,25 @@ async fn wait_for_exit(
 	timeout: Option<Duration>,
 	ct: CancelToken,
 ) -> Result<bool> {
+	// A bound past what the clock can hold is no bound.
+	let deadline = timeout.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+	let remaining =
+		|| deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+	let positive = timeout.is_none_or(|limit| !limit.is_zero());
+	// Whether a look at the group has run (each one with its resend).
+	let mut looked = false;
 	ct.heartbeat()?;
-	if tree_ended(root, descendants) && group.is_none_or(|group| !group_alive(group.pgid)) {
-		return Ok(true);
+	if tree_ended(root, descendants) {
+		looked = true;
+		let Some(GroupWait { pgid, resend }) = group.filter(|group| group_alive(group.pgid)) else {
+			return Ok(true);
+		};
+		// A member is left. Send its signal again now, as each tick does: on a
+		// large process table this scan can take the whole bound, and the loop
+		// below would then run no tick.
+		if let Some(signal) = resend.filter(|_| positive) {
+			let _ = kill_process_group(pgid, signal);
+		}
 	}
 
 	// A lone process is awaited through the OS exit notification. Polling woke
@@ -2113,24 +2213,27 @@ async fn wait_for_exit(
 	// their whole life. Trees and groups still poll: their membership changes.
 	if descendants.is_empty()
 		&& group.is_none()
-		&& let Some(result) = wait_for_root_exit(root, timeout, &ct).await
+		&& let Some(result) = wait_for_root_exit(root, remaining(), &ct).await
 	{
 		return result;
 	}
 
 	let poll_interval = Duration::from_millis(50);
-	let mut elapsed = Duration::ZERO;
-	while timeout.is_none_or(|limit| elapsed < limit) {
-		let sleep_for =
-			timeout.map_or(poll_interval, |limit| limit.saturating_sub(elapsed).min(poll_interval));
-		if sleep_for.is_zero() {
+	loop {
+		let sleep_for = remaining().map_or(poll_interval, |rest| rest.min(poll_interval));
+		// The bound has passed. A positive one still gets its look at the
+		// group, as at the base, where each timeout took at least one tick.
+		let last = sleep_for.is_zero();
+		if last && (!positive || looked || group.is_none()) {
 			break;
 		}
 		ct.heartbeat()?;
-		tokio::time::sleep(sleep_for).await;
-		elapsed += sleep_for;
+		if !last {
+			tokio::time::sleep(sleep_for).await;
+		}
 
 		let group_left = group.filter(|group| group_alive(group.pgid));
+		looked = true;
 		if tree_ended(root, descendants) && group_left.is_none() {
 			return Ok(true);
 		}
@@ -2138,6 +2241,9 @@ async fn wait_for_exit(
 		// can be reused.
 		if let Some(GroupWait { pgid, resend: Some(signal) }) = group_left {
 			let _ = kill_process_group(pgid, signal);
+		}
+		if last {
+			break;
 		}
 	}
 
@@ -4010,7 +4116,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn terminate_in_group_mode_ends_a_member_that_joins_after_the_kill() {
-		ends_a_member_that_joins_after_the_kill(false).await;
+		ends_a_member_that_joins_after_the_kill(false, false).await;
 	}
 
 	/// The same with a member whose name is not UTF-8: the group wait's scan
@@ -4020,7 +4126,138 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn terminate_in_group_mode_ends_a_non_utf8_named_member_that_joins_after_the_kill() {
-		ends_a_member_that_joins_after_the_kill(true).await;
+		ends_a_member_that_joins_after_the_kill(true, false).await;
+	}
+
+	/// The same when the hard wait's first look finds the late member with a
+	/// scan that takes longer than the whole hard timeout (as one of a large
+	/// process table can): the KILL is still sent to the group again. The
+	/// root has ended before the wait, so that first look is a scan; with the
+	/// KILL sent again only on a tick after a sleep, a first look that used up
+	/// the bound left no tick, and the member ran on.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_in_group_mode_ends_a_late_member_its_hard_waits_first_slow_scan_finds() {
+		ends_a_member_that_joins_after_the_kill(false, true).await;
+	}
+
+	/// Spawns `sleep 1000` as the leader of a process group of its own and
+	/// pins it.
+	#[cfg(target_os = "linux")]
+	fn spawn_sleep_in_own_group() -> (std::process::Child, Process) {
+		use std::{os::unix::process::CommandExt, process::Command};
+
+		let child = Command::new("sleep")
+			.arg("1000")
+			.process_group(0)
+			.spawn()
+			.expect("spawn sleep");
+		let process =
+			Process::from_pid(i32::try_from(child.id()).expect("pid fits in i32")).expect("pin sleep");
+		(child, process)
+	}
+
+	/// Waits up to `patience` for `child` to end; its exit status, if it did.
+	#[cfg(target_os = "linux")]
+	fn ended_within(
+		child: &mut std::process::Child,
+		patience: std::time::Duration,
+	) -> Option<std::process::ExitStatus> {
+		let since = std::time::Instant::now();
+		loop {
+			if let Some(status) = child.try_wait().expect("poll the child") {
+				return Some(status);
+			}
+			if since.elapsed() >= patience {
+				return None;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	}
+
+	/// A hard wait with a positive timeout looks at the group at least once,
+	/// and sends the group its KILL again when a member is left, also when a
+	/// tracked process still reads as running at the first look and that
+	/// look uses the whole bound: here the root has ended, and the look reads
+	/// 100,000 ended handles before the one tracked process that still runs,
+	/// against a 1 ms bound, as a large tree or a stalled scheduler would. At
+	/// 9ae88b95 every positive timeout took one tick, and each tick looked at
+	/// the group; with only the deadline, a first look that used up the
+	/// bound ran no tick and never looked at the group, so an untracked
+	/// member that joined after the KILL ran on.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_positive_hard_wait_looks_at_the_group_when_its_first_look_uses_the_bound() {
+		use std::os::unix::process::ExitStatusExt;
+
+		let bound = std::time::Duration::from_millis(1);
+		let (mut root, root_process) = spawn_sleep_in_own_group();
+		let _root_group = GroupGuard(root_process.pid());
+		// SAFETY: kill takes scalars; the root is this process's own child.
+		unsafe { libc::kill(root_process.pid(), libc::SIGKILL) };
+		wait_until("the root ends", || thread_state(root_process.pid()) == Some('Z'));
+		let (mut tracked, tracked_process) = spawn_sleep_in_own_group();
+		let _tracked_group = GroupGuard(tracked_process.pid());
+		let (mut member, member_process) = spawn_sleep_in_own_group();
+		let _member_group = GroupGuard(member_process.pid());
+		let mut descendants = vec![root_process.clone(); 100_000];
+		descendants.push(tracked_process.clone());
+		let look = std::time::Instant::now();
+		let ended = tree_ended(&root_process, &descendants);
+		let look = look.elapsed();
+		assert!(!ended && look > bound, "the premise: a first look of {look:?} sees a running tree");
+
+		let exited = wait_for_exit(
+			&root_process,
+			&descendants,
+			Some(GroupWait { pgid: member_process.pid(), resend: Some(KILL_SIGNAL) }),
+			Some(bound),
+			CancelToken::default(),
+		)
+		.await
+		.expect("wait");
+		let member_status = ended_within(&mut member, std::time::Duration::from_secs(2));
+		let _ = member.kill();
+		let _ = reap(&mut member);
+		let _ = tracked.kill();
+		let _ = reap(&mut tracked);
+		let _ = reap(&mut root);
+		assert!(!exited, "a tracked process still runs: the tree is not gone");
+		assert_eq!(
+			member_status.and_then(|status| status.signal()),
+			Some(libc::SIGKILL),
+			"the group's member got no KILL: the wait never looked at the group"
+		);
+	}
+
+	/// A hard wait with a zero timeout only looks: it sends the group no
+	/// signal, as at 9ae88b95, though a member is left.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_zero_hard_wait_sends_the_group_no_signal() {
+		let (mut root, root_process) = spawn_sleep_in_own_group();
+		let _root_group = GroupGuard(root_process.pid());
+		// SAFETY: kill takes scalars; the root is this process's own child.
+		unsafe { libc::kill(root_process.pid(), libc::SIGKILL) };
+		wait_until("the root ends", || thread_state(root_process.pid()) == Some('Z'));
+		let (mut member, member_process) = spawn_sleep_in_own_group();
+		let _member_group = GroupGuard(member_process.pid());
+
+		let exited = wait_for_exit(
+			&root_process,
+			&[],
+			Some(GroupWait { pgid: member_process.pid(), resend: Some(KILL_SIGNAL) }),
+			Some(std::time::Duration::ZERO),
+			CancelToken::default(),
+		)
+		.await
+		.expect("wait");
+		let member_status = ended_within(&mut member, std::time::Duration::from_millis(500));
+		let _ = member.kill();
+		let _ = reap(&mut member);
+		let _ = reap(&mut root);
+		assert!(!exited, "the group holds a live member: it is not gone");
+		assert!(member_status.is_none(), "a zero timeout signalled the group: {member_status:?}");
 	}
 
 	/// The group scan counts a live member whose name is not UTF-8, here the
@@ -4038,9 +4275,13 @@ mod tests {
 	}
 
 	/// [`terminate_in_group_mode_ends_a_member_that_joins_after_the_kill`],
-	/// with the member named [`NON_UTF8_NAME`] when `non_utf8_name`.
+	/// with the member named [`NON_UTF8_NAME`] when `non_utf8_name`. With
+	/// `slow_scan`, each group scan takes 1 s, the hard timeout is 500 ms, the
+	/// root has ended before the hard wait starts, and the call's result is
+	/// not asserted (its bound passes before a scan can find the group empty):
+	/// the member must die of the KILL within 2 s of the call's return.
 	#[cfg(target_os = "linux")]
-	async fn ends_a_member_that_joins_after_the_kill(non_utf8_name: bool) {
+	async fn ends_a_member_that_joins_after_the_kill(non_utf8_name: bool, slow_scan: bool) {
 		use std::{os::unix::process::CommandExt, process::Command};
 
 		// The root ignores TERM, so the polite wave leaves it running and the
@@ -4085,17 +4326,37 @@ mod tests {
 					// child, has not exec'd, and the group is in this session.
 					let ok = unsafe { libc::setpgid(helper, root_pid) } == 0;
 					joined.store(ok, std::sync::atomic::Ordering::SeqCst);
+					if slow_scan {
+						// The root is this process's child and is not reaped
+						// before the call returns: it ends as a zombie.
+						wait_until("the root ends of the KILL", || thread_state(root_pid) == Some('Z'));
+					}
 				}),
 			);
 		}
 
+		let _slow =
+			slow_scan.then(|| proc_read_fault::set_slow(root_pid, std::time::Duration::from_secs(1)));
+		let timeout = if slow_scan { 500 } else { 3000 };
 		let exited = process
-			.terminate_tree(true, 100, 3000, CancelToken::default())
+			.terminate_tree(true, 100, timeout, CancelToken::default())
 			.await
 			.expect("terminate");
 		let mut status = 0;
-		// SAFETY: `status` is a valid out-pointer; WNOHANG returns at once.
-		let reaped = unsafe { libc::waitpid(helper, &raw mut status, libc::WNOHANG) } == helper;
+		// Without slow scans the wait has seen the group empty, so the member
+		// was reaped already; with them, its KILL may still be on its way.
+		let patience = std::time::Duration::from_secs(if slow_scan { 2 } else { 0 });
+		let since = std::time::Instant::now();
+		let reaped = loop {
+			// SAFETY: `status` is a valid out-pointer; WNOHANG returns at once.
+			if unsafe { libc::waitpid(helper, &raw mut status, libc::WNOHANG) } == helper {
+				break true;
+			}
+			if since.elapsed() >= patience {
+				break false;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		};
 		if !reaped {
 			// SAFETY: kill and waitpid take scalars and a valid out-pointer.
 			unsafe {
@@ -4108,7 +4369,7 @@ mod tests {
 			joined.load(std::sync::atomic::Ordering::SeqCst),
 			"the helper joined the group after the KILL"
 		);
-		assert!(exited, "the group must be gone");
+		assert!(slow_scan || exited, "the group must be gone");
 		assert!(
 			reaped && libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
 			"the member that joined after the group KILL outlived the termination",
@@ -4233,6 +4494,97 @@ mod tests {
 		assert!(
 			!outlived,
 			"the member outlived the termination: an unreadable group was read as empty"
+		);
+	}
+
+	/// How long each group scan takes in the two tests below, as a scan of a
+	/// large process table on a loaded machine does.
+	#[cfg(target_os = "linux")]
+	const SLOW_SCAN: std::time::Duration = std::time::Duration::from_millis(300);
+
+	/// How far past its grace period and its timeout a terminate call may
+	/// return: each of its two waits may end one group scan after its bound
+	/// ([`SLOW_SCAN`] here), and its two walks of a small idle tree take a few
+	/// milliseconds.
+	#[cfg(target_os = "linux")]
+	const TERMINATE_SLACK: std::time::Duration = std::time::Duration::from_millis(1000);
+
+	/// Spawns `script` under `/bin/sh` as the leader of a process group of
+	/// its own, and waits until its child runs `sleep`.
+	#[cfg(target_os = "linux")]
+	fn spawn_group_with_a_sleep(script: &str) -> (std::process::Child, Process) {
+		use std::{os::unix::process::CommandExt, process::Command};
+
+		let root = Command::new("/bin/sh")
+			.args(["-c", script])
+			.process_group(0)
+			.spawn()
+			.expect("spawn the root");
+		let process = Process::from_pid(i32::try_from(root.id()).expect("root pid fits in i32"))
+			.expect("pin the root");
+		wait_until("the child runs sleep", || {
+			process
+				.children()
+				.first()
+				.is_some_and(|child| comm(child.pid()) == "sleep")
+		});
+		(root, process)
+	}
+
+	/// In group mode, a call whose group ignores TERM returns within its
+	/// grace period and its timeout, and [`TERMINATE_SLACK`], however long
+	/// each scan of the group takes, and leaves no member running. The waits
+	/// counted only their 50 ms sleeps against their bounds, not the scan of
+	/// `/proc` after each: with 300 ms scans the 1 s grace period took 20
+	/// scans, 7 s, and on a loaded machine with about 24,000 processes a 2 s
+	/// grace period took 10 s to 57 s.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_in_group_mode_returns_within_its_bounds_while_scans_are_slow() {
+		let (mut root, process) = spawn_group_with_a_sleep("trap '' TERM; sleep 1000 & wait");
+		let _guard = GroupGuard(process.pid());
+		let _slow = proc_read_fault::set_slow(process.pid(), SLOW_SCAN);
+
+		let (graceful, timeout) = (1000_u16, 1000_u16);
+		let started = std::time::Instant::now();
+		let exited = process
+			.terminate_tree(true, graceful.into(), timeout.into(), CancelToken::default())
+			.await
+			.expect("terminate");
+		let took = started.elapsed();
+		let _ = reap(&mut root);
+		let left = live_group_members(process.pid());
+		assert!(exited, "the group must be gone");
+		assert!(left.is_empty(), "members of the group outlived the termination: {left:?}");
+		let bound = std::time::Duration::from_millis(u64::from(graceful) + u64::from(timeout))
+			+ TERMINATE_SLACK;
+		assert!(took < bound, "the call took {took:?}, past its bound {bound:?}");
+	}
+
+	/// The control: a group whose members die of TERM ends within the grace
+	/// period, with the same slow scans, and the call reports it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_in_group_mode_ends_within_the_grace_period_while_scans_are_slow() {
+		let (mut root, process) = spawn_group_with_a_sleep("sleep 1000 & wait");
+		let _guard = GroupGuard(process.pid());
+		let _slow = proc_read_fault::set_slow(process.pid(), SLOW_SCAN);
+
+		let graceful = 3000_u16;
+		let started = std::time::Instant::now();
+		let exited = process
+			.terminate_tree(true, graceful.into(), 1000, CancelToken::default())
+			.await
+			.expect("terminate");
+		let took = started.elapsed();
+		let _ = reap(&mut root);
+		let left = live_group_members(process.pid());
+		assert!(exited, "the group must be gone");
+		assert!(left.is_empty(), "members of the group outlived the termination: {left:?}");
+		let bound = std::time::Duration::from_millis(graceful.into());
+		assert!(
+			took < bound,
+			"the group took {took:?} to end of TERM, past the grace period {bound:?}"
 		);
 	}
 
