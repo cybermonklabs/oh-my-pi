@@ -36,6 +36,15 @@ describe("ovnfs search fast path", () => {
 	let gotFrame: () => void;
 	/** The client keeps its connection open; teardown closes it from this side. */
 	const conns = new Set<net.Socket>();
+	/** One test's dealings with the fake daemon: the writes its frames caused and the failures they met. */
+	interface DaemonLedger {
+		writes: Promise<void>[];
+		failures: string[];
+	}
+	/** The running test's ledger. A write or socket failure is charged to the test whose frame caused it. */
+	let ledger: DaemonLedger;
+	/** Every test's ledger, so a failure that arrives after its test ended still fails the file. */
+	const ledgers: DaemonLedger[] = [];
 
 	beforeAll(async () => {
 		root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pi-ovnfs-search-")));
@@ -45,20 +54,43 @@ describe("ovnfs search fast path", () => {
 		const socket = path.join(root, "admin.sock");
 		server = net.createServer(conn => {
 			conns.add(conn);
+			/** The test that sent this connection's latest frame. */
+			let owner = ledger;
+			/** Writes not yet finished; the connection closing finishes them. */
+			const unfinished = new Set<() => void>();
+			conn.on("error", err => owner.failures.push(`daemon socket: ${err.message}`));
+			conn.on("close", () => {
+				for (const finish of unfinished) finish();
+			});
+			const send = (what: string, value: object) => {
+				const charged = owner;
+				const done = Promise.withResolvers<void>();
+				const finish = () => {
+					unfinished.delete(finish);
+					done.resolve();
+				};
+				unfinished.add(finish);
+				charged.writes.push(done.promise);
+				conn.write(frame(value), err => {
+					if (err) charged.failures.push(`daemon ${what}: ${err.message}`);
+					finish();
+				});
+			};
 			let buffered = Buffer.alloc(0);
 			conn.on("data", (chunk: Buffer) => {
+				owner = ledger;
 				buffered = Buffer.concat([buffered, chunk]);
 				while (buffered.length >= 4 && buffered.length >= 4 + buffered.readUInt32LE(0)) {
 					const length = buffered.readUInt32LE(0);
 					const message = JSON.parse(buffered.subarray(4, 4 + length).toString("utf8"));
 					buffered = buffered.subarray(4 + length);
 					if (message.hello) {
-						conn.write(frame({ welcome: { version: 5, ops: ["grep", "glob"] } }));
+						send("welcome", { welcome: { version: 5, ops: ["grep", "glob"] } });
 						continue;
 					}
 					received.push(message);
 					gotFrame();
-					if (reply && "id" in message) conn.write(frame({ id: message.id, ...reply }));
+					if (reply && "id" in message) send(`reply to request ${message.id}`, { id: message.id, ...reply });
 				}
 			});
 		});
@@ -78,10 +110,14 @@ describe("ovnfs search fast path", () => {
 		received = [];
 		reply = undefined;
 		gotFrame = () => {};
+		ledger = { writes: [], failures: [] };
+		ledgers.push(ledger);
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		vi.restoreAllMocks();
+		await Promise.all(ledger.writes);
+		expect(ledger.failures.splice(0)).toEqual([]);
 	});
 	afterAll(async () => {
 		const closed = Promise.withResolvers<void>();
@@ -89,7 +125,79 @@ describe("ovnfs search fast path", () => {
 		for (const conn of conns) conn.destroy();
 		await closed.promise;
 		await removeWithRetries(root);
+		// Failures charged to a test after it ended.
+		expect(ledgers.flatMap(late => late.failures)).toEqual([]);
 	});
+
+	/**
+	 * Holds each search's `realpath` of the checkout `dir` until `release`, which lets every held search through in
+	 * one turn. A search joins the socket's shared connection in the turn its root resolves, so searches released
+	 * together have all joined before the connection's hello can reach the daemon.
+	 */
+	async function holdRoots() {
+		const realRealpath = fs.realpath;
+		const resolved = await realRealpath(dir);
+		const held: (() => void)[] = [];
+		let onHeld = () => {};
+		const spy = vi.spyOn(fs, "realpath").mockImplementation(((target: PathLike) => {
+			if (String(target) !== dir) return realRealpath(target);
+			const { promise, resolve } = Promise.withResolvers<string>();
+			held.push(() => resolve(resolved));
+			onHeld();
+			return promise;
+		}) as typeof fs.realpath);
+		return {
+			/** True once `count` searches are held; false when `search` settles first. */
+			async holding(count: number, search: Promise<unknown>): Promise<boolean> {
+				const settled = search.then(
+					() => false,
+					() => false,
+				);
+				while (held.length < count) {
+					const next = Promise.withResolvers<boolean>();
+					onHeld = () => next.resolve(true);
+					if (!(await Promise.race([next.promise, settled]))) return false;
+				}
+				return true;
+			},
+			release(): void {
+				spy.mockRestore();
+				for (const resolve of held.splice(0)) resolve();
+			},
+		};
+	}
+
+	/**
+	 * Holds the next timer armed for `ms` (a search's deadline) until `fire`, so the test decides when that deadline
+	 * passes relative to the socket's handshake. The search keeps its deadline's length; only when it elapses moves.
+	 */
+	function holdDeadline(ms: number) {
+		const realSetTimeout = globalThis.setTimeout;
+		let handler: (() => void) | undefined;
+		const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			callback: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay !== ms) return realSetTimeout(callback, delay, ...args);
+			spy.mockRestore();
+			handler = () => callback(...args);
+			// A real timer that never fires, so the search's clearTimeout still has a timer to clear.
+			const never = realSetTimeout(() => {}, 2 ** 31 - 1);
+			never.unref();
+			return never;
+		}) as unknown as typeof setTimeout);
+		return {
+			/** True once a search armed the held deadline. */
+			get held(): boolean {
+				return handler !== undefined;
+			},
+			/** The held deadline passes now. */
+			fire(): void {
+				handler?.();
+			},
+		};
+	}
 
 	it("maps grep options and the daemon reply", async () => {
 		const file = path.join(dir, "a.txt");
@@ -264,8 +372,21 @@ describe("ovnfs search fast path", () => {
 		const unwelcomedSocket = path.join(root, "unwelcomed.sock");
 		let helloReceived = Promise.withResolvers<net.Socket>();
 		const unwelcomedConns = new Set<net.Socket>();
+		// The daemon's side of a connection failing (a refused read, a write to a closed socket) fails the test with
+		// the step it happened in, instead of an unhandled socket error or a search waiting forever.
+		let phase = "first connection's hello";
+		const socketFailed = Promise.withResolvers<never>();
+		socketFailed.promise.catch(() => {});
+		const failSocket = (err: Error) =>
+			socketFailed.reject(new Error(`daemon socket failed during the ${phase}: ${err.message}`));
+		const unlessSocketFails = <T>(promise: Promise<T>) => Promise.race([promise, socketFailed.promise]);
+		const send = (conn: net.Socket, value: object) =>
+			conn.write(frame(value), err => {
+				if (err) failSocket(err);
+			});
 		const unwelcomedServer = net.createServer(conn => {
 			unwelcomedConns.add(conn);
+			conn.on("error", failSocket);
 			let buffered = Buffer.alloc(0);
 			conn.on("data", (chunk: Buffer) => {
 				buffered = Buffer.concat([buffered, chunk]);
@@ -277,7 +398,7 @@ describe("ovnfs search fast path", () => {
 						helloReceived.resolve(conn);
 						continue;
 					}
-					if (reply && "id" in message) conn.write(frame({ id: message.id, ...reply }));
+					if (reply && "id" in message) send(conn, { id: message.id, ...reply });
 				}
 			});
 		});
@@ -291,34 +412,74 @@ describe("ovnfs search fast path", () => {
 			await Bun.write(unwelcomedOvnfs, `#!/bin/sh\necho '${status}'\n`);
 			await fs.chmod(unwelcomedOvnfs, 0o755);
 
+			// Two callers wait on one pending connection: the first leaving (an abort) leaves the connection to the
+			// second, and once the second leaves too (its deadline), the unfinished connection is closed and forgotten.
+			const firstRoots = await holdRoots();
 			const firstController = new AbortController();
 			const firstAborted = grep(
 				{ pattern: "needle", path: dir, signal: firstController.signal },
 				null,
 				unwelcomedOvnfs,
 			);
-			const firstConn = await Promise.race([
-				helloReceived.promise,
-				firstAborted.then(
-					() => null,
-					() => null,
-				),
-			]);
+			expect(await firstRoots.holding(1, firstAborted)).toBe(true);
+			// The second caller's 50 ms deadline passes only when the test says, after the first caller has left: a
+			// hello slower than 50 ms would otherwise let the second caller leave first.
+			const deadline = holdDeadline(50);
+			// A connection closed under the second caller sends it to native search.
+			const nativeGlob = vi.spyOn(natives, "glob");
+			const timedOut = glob({ pattern: "*", path: dir, timeoutMs: 50 }, null, unwelcomedOvnfs);
+			let timedOutSettled = false;
+			timedOut.then(
+				() => {
+					timedOutSettled = true;
+				},
+				() => {
+					timedOutSettled = true;
+				},
+			);
+			expect(deadline.held).toBe(true);
+			expect(await firstRoots.holding(2, timedOut)).toBe(true);
+			firstRoots.release();
+			const firstConn = await unlessSocketFails(
+				Promise.race([
+					helloReceived.promise,
+					firstAborted.then(
+						() => null,
+						() => null,
+					),
+				]),
+			);
 			expect(firstConn).not.toBeNull();
 			const firstClosed = Promise.withResolvers<void>();
-			firstConn!.on("close", () => firstClosed.resolve());
-
-			// A second caller joins the pending connection; aborting the first caller preserves it for the second,
-			// and when the second caller times out with no waiters left, the unfinished connection is closed and forgotten.
-			const timedOut = glob({ pattern: "*", path: dir, timeoutMs: 50 }, null, unwelcomedOvnfs);
-			timedOut.catch(() => {});
+			let firstClosedSeen = false;
+			firstConn!.on("close", () => {
+				firstClosedSeen = true;
+				firstClosed.resolve();
+			});
+			phase = "first caller's abort, the second still waiting";
 			firstController.abort();
 			await expect(firstAborted).rejects.toMatchObject({ name: "AbortError", message: "Aborted: Signal" });
+			// A connection closed under the second caller hands it to the native fallback within microtasks, so one
+			// macrotask later the second caller still waiting on the socket means: it has not settled, has not entered
+			// native search, and the daemon has not seen its connection close.
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			expect(timedOutSettled).toBe(false);
+			expect(nativeGlob).not.toHaveBeenCalled();
+			expect(firstClosedSeen).toBe(false);
+			phase = "second caller's deadline, closing the connection nobody waits on";
+			deadline.fire();
 			await expect(timedOut).rejects.toThrow("Aborted: Timeout");
-			await firstClosed.promise;
+			// The timeout ended the socket wait; native search never ran.
+			expect(nativeGlob).not.toHaveBeenCalled();
+			await unlessSocketFails(firstClosed.promise);
 
 			// A later retry opens a fresh connection; one caller aborting preserves it for another waiting caller.
+			// Both callers wait on the connection before its hello arrives, so the abort below leaves one waiting.
 			helloReceived = Promise.withResolvers<net.Socket>();
+			phase = "second connection's hello";
+			const secondRoots = await holdRoots();
 			const secondController = new AbortController();
 			const secondAborted = grep(
 				{ pattern: "needle", path: dir, signal: secondController.signal },
@@ -327,16 +488,21 @@ describe("ovnfs search fast path", () => {
 			);
 			secondAborted.catch(() => {});
 			const survivor = grep({ pattern: "needle", path: dir }, null, unwelcomedOvnfs);
+			expect(await secondRoots.holding(2, Promise.race([secondAborted, survivor]))).toBe(true);
+			secondRoots.release();
 
-			const secondConn = await Promise.race([
-				helloReceived.promise,
-				survivor.then(
-					() => null,
-					() => null,
-				),
-			]);
+			const secondConn = await unlessSocketFails(
+				Promise.race([
+					helloReceived.promise,
+					survivor.then(
+						() => null,
+						() => null,
+					),
+				]),
+			);
 			expect(secondConn).not.toBeNull();
 			expect(secondConn).not.toBe(firstConn);
+			phase = "second connection's abort, the survivor still waiting";
 			secondController.abort();
 			await expect(secondAborted).rejects.toMatchObject({ name: "AbortError", message: "Aborted: Signal" });
 			reply = {
@@ -347,8 +513,9 @@ describe("ovnfs search fast path", () => {
 					files_searched: 1,
 				},
 			};
-			secondConn!.write(frame({ welcome: { version: 5, ops: ["grep", "glob"] } }));
-			const result = await survivor;
+			phase = "welcome to the survivor";
+			send(secondConn!, { welcome: { version: 5, ops: ["grep", "glob"] } });
+			const result = await unlessSocketFails(survivor);
 			expect(result.matches).toEqual([{ path: "a.txt", lineNumber: 1, line: "needle here" }]);
 		} finally {
 			const closed = Promise.withResolvers<void>();
