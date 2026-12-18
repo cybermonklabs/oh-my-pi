@@ -124,6 +124,7 @@
 
 ### Fixed
 
+- Closing a browser tab whose page commits a navigation as the close is sent (a cancelled `browser.open` whose response lands during the cancel does this) usually no longer waits out the tab release's 750 ms grace: Chrome drops a close that lands during the commit or just after it, so the tab worker now sends the close again every 100 ms until the page is gone, for at most 2 s, and stops when the worker is terminated
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.

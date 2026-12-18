@@ -2,7 +2,7 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, describe, expect, it, onTestFinished, spyOn, vi } from "bun:test";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -17,8 +17,11 @@ import {
 	removeUserDataDir,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
+import { closeOwnedPage, WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
 import { CLAUDE_TRACE_DEBUG_CERT, CLAUDE_TRACE_DEBUG_KEY } from "@oh-my-pi/pi-coding-agent/cli/claude-trace-cli";
 import type { Browser, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
@@ -102,6 +105,83 @@ describe("browser open options CDP helpers", () => {
 			"globalThis.fromFile = true;",
 			"globalThis.inline = true;",
 		]);
+	});
+
+	/**
+	 * A page that Chrome closes on close call number `landsOn` (every earlier one is dropped; 0: none lands), whose
+	 * pending closes all settle once it is gone, as puppeteer's do. `sent(n)` resolves once n closes were sent.
+	 */
+	function fakeClosablePage(landsOn: number) {
+		const gone = Promise.withResolvers<void>();
+		const waits = new Map<number, () => void>();
+		let calls = 0;
+		const page = {
+			close: () => {
+				if (++calls === landsOn) gone.resolve();
+				waits.get(calls)?.();
+				return gone.promise;
+			},
+		};
+		const sent = (n: number) => {
+			const reached = Promise.withResolvers<void>();
+			waits.set(n, reached.resolve);
+			return calls >= n ? Promise.resolve() : reached.promise;
+		};
+		return { page, sent, calls: () => calls };
+	}
+
+	it("sends a page's close again until Chrome takes one, also when the page committed before the close", async () => {
+		// The commit came during the worker's earlier teardown, so the first close and the next one are dropped and no
+		// commit happens during the close.
+		const { page, calls } = fakeClosablePage(3);
+		expect(await closeOwnedPage(page, { everyMs: 1, forMs: 4_000 })).toBe("closed");
+		expect(calls()).toBe(3);
+	}, 5_000);
+
+	it("stops sending a page's close once its worker is terminated, and leaves no timer", async () => {
+		vi.useFakeTimers();
+		try {
+			const timers = vi.getTimerCount();
+			const { page, sent, calls } = fakeClosablePage(0);
+			const terminated = new AbortController();
+			const closing = closeOwnedPage(page, { everyMs: 100, forMs: 60_000 }, terminated.signal);
+			vi.advanceTimersByTime(100);
+			await sent(2);
+			terminated.abort();
+			expect(await closing).toBe("terminated");
+			expect(vi.getTimerCount()).toBe(timers);
+			vi.advanceTimersByTime(10_000);
+			await Promise.resolve();
+			expect(calls()).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("sends no close for a worker terminated before its close starts", async () => {
+		// The supervisor can terminate the worker while its close awaits the teardown before the page close.
+		const { page, calls } = fakeClosablePage(0);
+		const terminated = new AbortController();
+		terminated.abort();
+		expect(await closeOwnedPage(page, { everyMs: 100, forMs: 60_000 }, terminated.signal)).toBe("terminated");
+		expect(calls()).toBe(0);
+	});
+
+	it("sends no further close for a worker terminated as a resend falls due", async () => {
+		vi.useFakeTimers();
+		try {
+			const { page, calls } = fakeClosablePage(0);
+			const terminated = new AbortController();
+			const closing = closeOwnedPage(page, { everyMs: 100, forMs: 60_000 }, terminated.signal);
+			// Registered after the close's own timer, so the fake clock fires it right after that timer and before the
+			// close resumes. Bun's real timers run the close's continuation in between; the order is kept as a guard.
+			setTimeout(() => terminated.abort(), 100);
+			vi.advanceTimersByTime(100);
+			expect(await closing).toBe("terminated");
+			expect(calls()).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	async function fakeDownloads(
@@ -587,34 +667,54 @@ await Promise.withResolvers().promise;`;
 		const requested = Promise.withResolvers<void>();
 		const answer = Promise.withResolvers<void>();
 		const server = Bun.serve({
+			hostname: "127.0.0.1",
 			port: 0,
-			async fetch() {
+			// Bun cuts a request idle for 10 s itself (ECONNRESET), which would end the navigation on a slow host.
+			idleTimeout: 0,
+			async fetch(request) {
+				// Only the page's own request shows that Chrome started navigating.
+				if (new URL(request.url).pathname !== "/") return new Response("", { status: 404 });
 				requested.resolve();
-				// Held until after the cancel, so the navigation is still pending then.
+				// Held until the test ends, so the cancel and the reopen below run before the server answers:
+				// neither may wait for the document.
 				await answer.promise;
 				return new Response("<title>late</title>", { headers: { "content-type": "text/html" } });
 			},
 		});
-		try {
-			const invoke = browserHost();
-			const name = `cancelled-${crypto.randomUUID()}`;
-			const controller = new AbortController();
-			const open = rejectionOf(invoke({ action: "open", name, url: server.url.href }, controller.signal));
-			await requested.promise;
-			const cancelled = getTab(name);
-			expect(cancelled?.state).toBe("alive");
-			controller.abort();
-			expect(await open).toBeInstanceOf(ToolAbortError);
-			// A cancelled run may only unwind once the pending document answers.
+		// Bun does not cancel a test body that timed out: after each await, the body returns once the cleanup below
+		// has run, and the cleanup aborts a reopen still pending.
+		let finished = false;
+		// A reopen the cleanup aborted fails only because the test ended.
+		const unlessFinished = (error: unknown): undefined => {
+			if (!finished) throw error;
+			return undefined;
+		};
+		const reopening = new AbortController();
+		// Also when the test times out, where a finally would not run: release the held request and stop the listener.
+		onTestFinished(async () => {
+			finished = true;
+			reopening.abort();
 			answer.resolve();
-			// Opens of one name run in order, so this one starts after the
-			// cancelled open finished unwinding, and finds no tab to reuse.
-			const reopened = await invoke({ action: "open", name });
-			expect(reopened.content).toEqual([expect.objectContaining({ text: expect.stringMatching(/^Opened tab /) })]);
-			expect(getTab(name)).not.toBe(cancelled);
-		} finally {
-			server.stop(true);
-		}
+			await server.stop(true);
+		});
+		const invoke = browserHost();
+		const name = `cancelled-${crypto.randomUUID()}`;
+		const controller = new AbortController();
+		const open = rejectionOf(invoke({ action: "open", name, url: server.url.href }, controller.signal));
+		await requested.promise;
+		if (finished) return;
+		const cancelled = getTab(name);
+		expect(cancelled?.state).toBe("alive");
+		controller.abort();
+		const cancelledOpen = await open;
+		if (finished) return;
+		expect(cancelledOpen).toBeInstanceOf(ToolAbortError);
+		// Opens of one name run in order, so this one starts after the
+		// cancelled open finished unwinding, and finds no tab to reuse.
+		const reopened = await invoke({ action: "open", name }, reopening.signal).catch(unlessFinished);
+		if (finished || reopened === undefined) return;
+		expect(reopened.content).toEqual([expect.objectContaining({ text: expect.stringMatching(/^Opened tab /) })]);
+		expect(getTab(name)).not.toBe(cancelled);
 	}, 20_000);
 
 	it("saves each tab's downloads into its own downloads directory, also after another tab closes", async () => {
@@ -858,4 +958,171 @@ await Promise.withResolvers().promise;`;
 		tempDirs.push(path.dirname(download.path));
 		expect(await Bun.file(download.path).text()).toBe("export payload");
 	});
+});
+
+/** Run every cleanup step, also after one fails, and report every step's error. */
+async function runEachCleanupStep(steps: Array<() => unknown>): Promise<void> {
+	const errors: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) throw new AggregateError(errors, "Several cleanup steps failed");
+}
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("tab worker close", () => {
+	it("stops resending its page's close when the worker is terminated before Chrome confirms the close", async () => {
+		// Bun does not cancel a test body that timed out: after each await, the body checks this flag, which the
+		// cleanup below sets, and disposes what it just acquired instead of going on.
+		let finished = false;
+		// A step the cleanup cut short (it closed the browser under the step) fails only because the test ended.
+		const unlessFinished = (error: unknown): undefined => {
+			if (!finished) throw error;
+			return undefined;
+		};
+		// What the cleanup below must end; set as each piece starts.
+		const started: {
+			launched?: Awaited<ReturnType<typeof launchHeadlessBrowser>>;
+			proxy?: { stop(closeActiveConnections?: boolean): Promise<void> };
+			core?: WorkerCore;
+		} = {};
+		// Registered before anything starts, and run by Bun also when the test times out, where a finally would not
+		// run. Every step is tried even when an earlier one fails. The hook has its own 30 s limit, apart from the
+		// test's 30 s, so a timed-out test can take 60 s in all. The limit is explicit because the steps can take
+		// longer than Bun's 5 s default (closing the browser alone can take 5 s and a 2.5 s kill); it also replaces
+		// bun test --timeout for this hook (120 s in CI).
+		onTestFinished(async () => {
+			finished = true;
+			vi.useRealTimers();
+			await runEachCleanupStep([
+				() => started.core?.terminate(),
+				() => started.proxy?.stop(true),
+				() => started.launched && closeLaunchedBrowser(started.launched.browser),
+				() => started.launched?.userDataDir && removeUserDataDir(started.launched.userDataDir),
+			]);
+		}, 30_000);
+		const launched = await launchHeadlessBrowser({ headless: true }).catch(unlessFinished);
+		if (finished || launched === undefined) {
+			// The launch settled after the test ended: close what it started.
+			if (launched) {
+				await closeLaunchedBrowser(launched.browser);
+				if (launched.userDataDir) await removeUserDataDir(launched.userDataDir);
+			}
+			return;
+		}
+		started.launched = launched;
+		const { browser, wsEndpoint } = launched;
+		// Between the worker and Chrome: answers each Target.closeTarget itself and drops it, so the page stays open and
+		// the worker's close is never confirmed, as when Chrome drops a close during a commit.
+		let closes = 0;
+		const closeWaits = new Map<number, () => void>();
+		const closeSent = (n: number) => {
+			const reached = Promise.withResolvers<void>();
+			closeWaits.set(n, reached.resolve);
+			return closes >= n ? Promise.resolve() : reached.promise;
+		};
+		const server = Bun.serve<{ upstream?: WebSocket; held: string[] }>({
+			// Only this test may reach the browser through the proxy.
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: (request, server) =>
+				server.upgrade(request, { data: { held: [] } }) ? undefined : new Response("", { status: 400 }),
+			websocket: {
+				open(ws) {
+					const upstream = new WebSocket(wsEndpoint);
+					upstream.onopen = () => {
+						for (const frame of ws.data.held.splice(0)) upstream.send(frame);
+					};
+					upstream.onmessage = event => ws.send(String(event.data));
+					upstream.onclose = () => ws.close();
+					ws.data.upstream = upstream;
+				},
+				message(ws, frame) {
+					const text = String(frame);
+					const message = JSON.parse(text) as { id: number; method?: string; sessionId?: string };
+					if (message.method === "Target.closeTarget") {
+						ws.send(JSON.stringify({ id: message.id, sessionId: message.sessionId, result: { success: true } }));
+						closeWaits.get(++closes)?.();
+						return;
+					}
+					const upstream = ws.data.upstream;
+					if (upstream?.readyState === WebSocket.OPEN) upstream.send(text);
+					else ws.data.held.push(text);
+				},
+				close(ws) {
+					ws.data.upstream?.close();
+				},
+			},
+		});
+		started.proxy = server;
+		const proxyPort = server.port;
+		const opened = await browser.newPage().catch(unlessFinished);
+		// The cleanup closed the browser, and with it this page.
+		if (finished || opened === undefined) return;
+		const target = opened.target();
+		if (!("_targetId" in target) || typeof target._targetId !== "string") throw new Error("Missing target ID");
+		const uploadDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-close-upload-test-")).catch(unlessFinished);
+		if (finished || uploadDir === undefined) {
+			// Made after the test ended, perhaps after the file's afterAll swept tempDirs: remove it here.
+			if (uploadDir) await fs.rm(uploadDir, { recursive: true, force: true });
+			return;
+		}
+		tempDirs.push(uploadDir);
+		const ready = Promise.withResolvers<WorkerOutbound>();
+		const closed = Promise.withResolvers<void>();
+		// How the worker's page close ended, as the worker reports it when the close is not confirmed.
+		const closeOutcomes: unknown[] = [];
+		let receive!: (message: WorkerInbound) => void;
+		const core = new WorkerCore(
+			{
+				send(message) {
+					if (message.type === "ready" || message.type === "init-failed") ready.resolve(message);
+					if (message.type === "log" && message.meta && "outcome" in message.meta)
+						closeOutcomes.push(message.meta.outcome);
+					if (message.type === "closed") closed.resolve();
+				},
+				onMessage(handler) {
+					receive = handler;
+					return () => {};
+				},
+				close() {},
+			},
+			false,
+		);
+		started.core = core;
+		receive({
+			type: "init",
+			payload: {
+				mode: "attach",
+				browserWSEndpoint: `ws://127.0.0.1:${proxyPort}/`,
+				safeDir: getPuppeteerDir(),
+				uploadDir,
+				page: { kind: "owned", targetId: target._targetId },
+			},
+		});
+		const readiness = await ready.promise;
+		// The cleanup ended the core, so a stalled init reports a failure the test has already timed out on.
+		if (finished) return;
+		expect(readiness.type).toBe("ready");
+		vi.useFakeTimers();
+		try {
+			receive({ type: "close" });
+			await closeSent(1);
+			vi.advanceTimersByTime(100);
+			await closeSent(2);
+			// The supervisor ends a worker whose close it waited on for its grace. The termination ends the resend;
+			// without it, only the disconnect that follows would fail the pending close.
+			core.terminate();
+			await closed.promise;
+			expect(closeOutcomes).toEqual(["terminated"]);
+			vi.advanceTimersByTime(10_000);
+			expect(closes).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	}, 30_000);
 });
