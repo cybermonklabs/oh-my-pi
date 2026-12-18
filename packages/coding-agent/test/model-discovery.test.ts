@@ -369,6 +369,51 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("anthropic", "anthropic/claude-sonnet-4-5")).toBeUndefined();
 	});
 
+	test.each([
+		{
+			name: "an Anthropic listing that names itself by its bare id",
+			provider: "anthropic",
+			listed: { id: "anthropic/claude-nodev-9", display_name: "claude-nodev-9" },
+			catalog: {},
+			expected: "claude-nodev-9",
+		},
+		{
+			name: "an Anthropic listing whose models.dev name is its bare id",
+			provider: "anthropic",
+			listed: { id: "anthropic/claude-nodev-9" },
+			catalog: { anthropic: { models: { "claude-nodev-9": { name: "claude-nodev-9", tool_call: true } } } },
+			expected: "claude-nodev-9",
+		},
+		{
+			name: "a github-copilot listing with no name and a models.dev entry",
+			provider: "github-copilot",
+			listed: { id: "github-copilot/claude-fable-5-pz3" },
+			catalog: {
+				"github-copilot": { models: { "claude-fable-5-pz3": { name: "MDev PZ3", tool_call: true } } },
+			},
+			expected: "MDev PZ3",
+		},
+	])("$name keeps the name it was given", async ({ provider, listed, catalog, expected }) => {
+		// A name the listing or models.dev gives is kept, also one equal to the bare id; only a row
+		// nothing names takes its listed id. github-copilot is not one of the providers whose
+		// prefixed rows 9ae88b95 renamed, so models.dev names it, as 9ae88b95's bare row was named.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ [provider]: { baseUrl: "https://gateway.example/v1", ...credentials } });
+		const bareId = listed.id.slice(provider.length + 1);
+		expect(getBundledModel(provider as never, bareId)).toBeUndefined();
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json(catalog);
+				if (url.host !== "gateway.example") return new Response("", { status: 404 });
+				return Response.json({ object: "list", data: [{ ...listed, object: "model" }] });
+			},
+		});
+		await registry.refreshProvider(provider, "online");
+		const model = registry.find(provider, bareId);
+		expect({ name: model?.name, wire: model?.requestModelId }).toEqual({ name: expected, wire: listed.id });
+	});
+
 	test("keeps the endpoint's prices and limits for a catalog model listed only prefixed", async () => {
 		// The prefixed row maps as the bare listing does: SambaNova's live prices and
 		// window are authoritative, and the bundled row still names it.

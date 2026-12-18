@@ -159,7 +159,7 @@ export function ollamaCloudModelManagerOptions(
 			for (const listing of listings) {
 				if (!listing) continue;
 				const { entry, metadata } = listing;
-				roster.add(listing.listedId, (id, listedId) => {
+				roster.add(listing.listedId, (id, listedId, unnamedName) => {
 					const reference = resolveReference(id);
 					const providerReference = getProviderReferences().get(id);
 					const capabilities = metadata?.capabilities;
@@ -188,7 +188,8 @@ export function ollamaCloudModelManagerOptions(
 							? (["text", "image"] as Array<"text" | "image">)
 							: (["text"] as Array<"text">)
 						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
-					const resolvedName = entry.name && entry.name !== listedId ? entry.name : (reference?.name ?? id);
+					const resolvedName =
+						entry.name && entry.name !== listedId ? entry.name : (reference?.name ?? unnamedName ?? id);
 					const row: ModelSpec<"ollama-chat"> = {
 						id,
 						name: resolvedName,

@@ -1863,6 +1863,13 @@ export interface Model<TApi extends Api = Api> {
 	 * or the catalog sets and which such a patch keeps.
 	 */
 	effortsUnlisted?: boolean;
+	/**
+	 * Discovery's record that the endpoint listed this row under its provider's own prefix and
+	 * that neither the listing nor the mapper named it, so it carries the listed id as its name.
+	 * The model manager lets a catalog or models.dev row's name replace that one; a provider whose
+	 * redirected roster 9ae88b95 renamed drops the record, so the listed id stands.
+	 */
+	unnamedListing?: boolean;
 	/** Intelligence score delivered by the model catalog. */
 	int?: number | null;
 	/** Catalog-estimated output speed in tokens per second. */

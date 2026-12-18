@@ -1058,6 +1058,7 @@ function mapUmansModelInfo(
 	raw: UmansModelInfo,
 	baseUrl: string,
 	reference: ModelSpec<"anthropic-messages"> | undefined,
+	unnamedName?: string,
 ): ModelSpec<"anthropic-messages"> | null {
 	if (!modelId) return null;
 	const capabilities = isRecord(raw.capabilities) ? raw.capabilities : {};
@@ -1066,7 +1067,7 @@ function mapUmansModelInfo(
 	return {
 		...reference,
 		id: modelId,
-		name: toModelName(raw.display_name, toModelName(raw.name, modelId)),
+		name: toModelName(raw.display_name, toModelName(raw.name, unnamedName ?? modelId)),
 		api: "anthropic-messages",
 		provider: "umans",
 		baseUrl,
@@ -1115,7 +1116,9 @@ async function fetchUmansModelsInfo(options: {
 	const roster = new ListingRoster<"anthropic-messages">("umans");
 	for (const [listedId, value] of Object.entries(payload)) {
 		if (!isRecord(value)) continue;
-		roster.add(listedId, id => mapUmansModelInfo(id, value, options.baseUrl, options.references.get(id)));
+		roster.add(listedId, (id, _listedId, unnamedName) =>
+			mapUmansModelInfo(id, value, options.baseUrl, options.references.get(id), unnamedName),
+		);
 	}
 	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
@@ -1685,6 +1688,7 @@ function mapDeepinfraModel(
 	entry: DeepinfraModelEntry,
 	baseUrl: string,
 	reference: ModelSpec<"openai-completions"> | undefined,
+	unnamedName?: string,
 ): ModelSpec<"openai-completions"> | null {
 	const id = typeof entry.id === "string" ? entry.id.trim() : "";
 	if (!id) {
@@ -1740,7 +1744,7 @@ function mapDeepinfraModel(
 	return {
 		...chatReference,
 		id,
-		name: reference?.name ?? id,
+		name: reference?.name ?? unnamedName ?? id,
 		api: "openai-completions",
 		provider: "deepinfra",
 		baseUrl,
@@ -1795,8 +1799,13 @@ async function fetchDeepinfraModels(options: {
 	const roster = new ListingRoster<"openai-completions">("deepinfra", "first");
 	for (const listed of payload.data) {
 		if (!isRecord(listed) || typeof listed.id !== "string") continue;
-		roster.add(listed.id.trim(), id =>
-			mapDeepinfraModel(id === listed.id ? listed : { ...listed, id }, options.baseUrl, options.references.get(id)),
+		roster.add(listed.id.trim(), (id, _listedId, unnamedName) =>
+			mapDeepinfraModel(
+				id === listed.id ? listed : { ...listed, id },
+				options.baseUrl,
+				options.references.get(id),
+				unnamedName,
+			),
 		);
 	}
 	return roster.rows();
@@ -2619,8 +2628,9 @@ function mapFireworksControlPlaneModel(
 	reference: ModelSpec<"openai-completions"> | undefined,
 	baseUrl: string,
 	cost: ModelSpec<"openai-completions">["cost"] | undefined,
+	unnamedName?: string,
 ): ModelSpec<"openai-completions"> {
-	const name = toModelName(record.displayName, reference?.name ?? publicModelId);
+	const name = toModelName(record.displayName, reference?.name ?? unnamedName ?? publicModelId);
 	const supportsImage = toBoolean(record.supportsImageInput) === true;
 	const supportsTools = toBoolean(record.supportsTools);
 	const contextWindow = toPositiveNumber(record.contextLength, reference?.contextWindow ?? null);
@@ -2724,13 +2734,14 @@ async function fetchFireworksServerlessModels(options: {
 			if (!wireName) continue;
 			const listedId = toFireworksPublicModelId(wireName);
 			if (!listedId) continue;
-			roster.add(listedId, publicModelId => {
+			roster.add(listedId, (publicModelId, _listedId, unnamedName) => {
 				const model = mapFireworksControlPlaneModel(
 					record,
 					publicModelId,
 					options.resolveReference(publicModelId),
 					options.baseUrl,
 					options.resolveCost(publicModelId),
+					unnamedName,
 				);
 				return options.redirected ? withEndpointDescription(entry, model, fireworksOwnFields(record)) : model;
 			});
