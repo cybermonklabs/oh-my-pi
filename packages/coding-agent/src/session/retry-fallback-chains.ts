@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
 	disabledProviderIds,
+	enabledProviderModels,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -18,6 +19,8 @@ import {
 	resolveCliModel,
 	type ResolveCliModelResult,
 	refusedSwapNote,
+	type SwapCredentials,
+	swapsToUncredentialedProvider,
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
@@ -244,11 +247,42 @@ export function refusedSwapFallbackNotice(selector: string, refused: RefusedMatc
 export type TypedModelSelectorResolution = ResolveCliModelResult & { fallbackNotice?: string };
 
 /**
+ * The credential questions a provider swap is judged by ({@link SwapCredentials}), asked of `modelRegistry`: the
+ * matched model's own provider, and the provider name the selector typed, in any case.
+ */
+export function registrySwapCredentials(
+	modelRegistry: Pick<ModelRegistry, "hasConfiguredAuth" | "hasConfiguredProviderNameAuth">,
+): SwapCredentials {
+	return {
+		model: model => modelRegistry.hasConfiguredAuth(model),
+		name: name => modelRegistry.hasConfiguredProviderNameAuth(name),
+	};
+}
+
+/**
+ * The match a session refuses to start `selector` on: its match among `models` (the enabled catalog), where that is
+ * another provider's copy without credentials ({@link swapsToUncredentialedProvider}). Startup (`sdk.ts`) and a
+ * typed selector ({@link resolveTypedModelSelector}) both ask this one question, so a selector is refused, and its
+ * chain read, the same way on both paths, whether or not the provider it names lists other models.
+ */
+export function refusedSwapMatch(
+	selector: string,
+	models: Model[],
+	preferences: ModelMatchPreferences | undefined,
+	credentials: SwapCredentials,
+): Model | undefined {
+	const match = parseModelPattern(selector, models, preferences).model;
+	return match && swapsToUncredentialedProvider(selector, match, credentials) ? match : undefined;
+}
+
+/**
  * Resolves a selector a person typed at a live session: `/model`, `/switch`, a prewalk target. Role aliases, the
  * session's `--models` scope and match preferences apply as for `--model` ({@link resolveCliModel}). Where the
- * only match is another provider's copy the session will not start on (`refusedSwap`), the chain of the selector
- * serves instead ({@link resolveRefusedSwapFallback}), with the notice startup shows: refusing there would skip
- * the fallback chain of the model the person asked for. Only an empty or exhausted chain refuses.
+ * selector names no model and its match among the enabled models is another provider's copy the session will not
+ * start on ({@link refusedSwapMatch}, the question startup asks), the chain of the selector serves instead
+ * ({@link resolveRefusedSwapFallback}), with the notice startup shows: refusing there would skip the fallback chain
+ * of the model the person asked for. Only an empty or exhausted chain refuses. A selector that names a disabled
+ * provider keeps its refusal.
  */
 export function resolveTypedModelSelector(args: {
 	selector: string;
@@ -260,8 +294,17 @@ export function resolveTypedModelSelector(args: {
 	const { selector, settings, modelRegistry, availableModels } = args;
 	const preferences = args.preferences ?? getModelMatchPreferences(settings);
 	const resolved = resolveCliModel({ cliModel: selector, modelRegistry, availableModels, settings, preferences });
-	if (!resolved.refusedSwap) return resolved;
+	if (resolved.model || resolved.disabledProvider !== undefined || resolved.configuredRole !== undefined) {
+		return resolved;
+	}
 	const trimmed = selector.trim();
+	const refused = refusedSwapMatch(
+		trimmed,
+		enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(settings)),
+		preferences,
+		registrySwapCredentials(modelRegistry),
+	);
+	if (!refused) return resolved;
 	const served = resolveRefusedSwapFallback({ selector: trimmed, settings, modelRegistry, preferences });
 	if (!served) return resolved;
 	return {
@@ -269,7 +312,7 @@ export function resolveTypedModelSelector(args: {
 		model: served.model,
 		thinkingLevel: served.thinkingLevel,
 		error: undefined,
-		fallbackNotice: refusedSwapFallbackNotice(trimmed, resolved.refusedSwap),
+		fallbackNotice: refusedSwapFallbackNotice(trimmed, { model: refused }),
 	};
 }
 
@@ -311,11 +354,7 @@ function resolveRefusedSwapFallback(args: {
 	if (!chainKey) return undefined;
 	const level = parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true })?.thinkingLevel;
 	// Startup matches a chain's entries among the enabled providers' models (`sdk.ts`, `enabledProviderModels`).
-	const disabled = disabledProviderIds(settings);
-	const catalog =
-		disabled.size > 0
-			? modelRegistry.getAll().filter(model => !disabled.has(model.provider))
-			: modelRegistry.getAll();
+	const catalog = enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(settings));
 	for (const candidate of findRetryFallbackCandidates(context, chainKey, selector, undefined, {
 		allowMissingPrimary: true,
 	})) {

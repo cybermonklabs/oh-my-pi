@@ -929,18 +929,22 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				if (!startModel || !chainModel) throw new Error("Expected two bundled anthropic chat models");
 				const chainEntry = `anthropic/${chainModel.id}`;
 				const startSelector = `anthropic/${startModel.id}`;
-				/** A session started on `startSelector`, with `chain` configured for the refused selector. */
+				/**
+				 * A session started on `startSelector`, with `chain` configured for the refused selector. `openai` lists
+				 * nothing unless `openaiListsOthers`: then it lists its other bundled models, but not the selector's id.
+				 */
 				const withSession = <T>(
 					chain: string[],
 					extraSettings: Record<string, unknown>,
 					body: (context: { session: AgentSession; settings: Settings }) => Promise<T> | T,
+					options: { openaiListsOthers?: boolean } = {},
 				) =>
 					withoutAmbientCredentials(async () => {
 						const authStorage = createInMemoryAuthStorage();
 						authStoragesToClose.push(authStorage);
 						const modelRegistry = registryWith(authStorage, {});
 						authStorage.keys.setRuntime("anthropic", "anthropic-key");
-						dropOpenai(modelRegistry);
+						if (!options.openaiListsOthers) dropOpenai(modelRegistry);
 						const settings = Settings.isolated({
 							"retry.fallbackChains": { [flat.id]: chain },
 							...extraSettings,
@@ -975,27 +979,32 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						}
 					});
 				/** Runs `command` at that session, and reports the model, the armed prewalk target and the output. */
-				const runTyped = (command: string, chain: string[]) =>
-					withSession(chain, {}, async ({ session, settings }) => {
-						const output: string[] = [];
-						await executeAcpBuiltinSlashCommand(command, {
-							session,
-							sessionManager: session.sessionManager,
-							settings,
-							cwd: tempDir,
-							output: (text: string) => {
-								output.push(text);
-							},
-							refreshCommands: () => {},
-							reloadPlugins: async () => {},
-						});
-						const prewalk = session.getPrewalkState()?.target;
-						return {
-							model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
-							prewalk: prewalk ? `${prewalk.provider}/${prewalk.id}` : undefined,
-							output,
-						};
-					});
+				const runTyped = (command: string, chain: string[], options: { openaiListsOthers?: boolean } = {}) =>
+					withSession(
+						chain,
+						{},
+						async ({ session, settings }) => {
+							const output: string[] = [];
+							await executeAcpBuiltinSlashCommand(command, {
+								session,
+								sessionManager: session.sessionManager,
+								settings,
+								cwd: tempDir,
+								output: (text: string) => {
+									output.push(text);
+								},
+								refreshCommands: () => {},
+								reloadPlugins: async () => {},
+							});
+							const prewalk = session.getPrewalkState()?.target;
+							return {
+								model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+								prewalk: prewalk ? `${prewalk.provider}/${prewalk.id}` : undefined,
+								output,
+							};
+						},
+						options,
+					);
 
 				test("`/model` serves the chain and says the refused model was not started", async () => {
 					const { model, output } = await runTyped(`/model ${flat.id}`, [chainEntry]);
@@ -1039,6 +1048,39 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					const { model, output } = await runTyped(`/model ${flat.id}`, []);
 					expect(model).toBe(startSelector);
 					expect(output[0]).toContain(`Unknown model: ${flat.id}`);
+				});
+
+				// The same selector where keyed `openai` lists its other models but not this id: `resolveCliModel` finds
+				// no `openai` model and no refused match, and startup refuses the same kilo copy and serves the chain, so
+				// the three typed paths ask startup's question and serve it too.
+				describe("where the keyed provider lists other models", () => {
+					const listsOthers = { openaiListsOthers: true };
+
+					test("`/model` serves the chain", async () => {
+						const { model, output } = await runTyped(`/model ${flat.id}`, [chainEntry], listsOthers);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain(`Model "${flat.id}" not started`);
+						expect(output[1]).toBe(`Model set to ${chainEntry}.`);
+					});
+
+					test("`/switch` serves the chain", async () => {
+						const { model, output } = await runTyped(`/switch ${flat.id}`, [chainEntry], listsOthers);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain(`Model "${flat.id}" not started`);
+						expect(output[1]).toBe(`Session-only model: ${chainEntry}.`);
+					});
+
+					test("`/prewalk` arms the chain's entry", async () => {
+						const { prewalk, output } = await runTyped(`/prewalk ${flat.id}`, [chainEntry], listsOthers);
+						expect(prewalk).toBe(chainEntry);
+						expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					});
+
+					test("`/model` still refuses where the chain is empty", async () => {
+						const { model, output } = await runTyped(`/model ${flat.id}`, [], listsOthers);
+						expect(model).toBe(startSelector);
+						expect(output[0]).toContain(`Unknown model: ${flat.id}`);
+					});
 				});
 			});
 		});

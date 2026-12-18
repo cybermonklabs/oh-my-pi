@@ -269,6 +269,8 @@ import {
 	isRetryFallbackModelKey,
 	type ModelCandidates,
 	refusedSwapFallbackNotice,
+	refusedSwapMatch,
+	registrySwapCredentials,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -2520,10 +2522,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// timeout per candidate (observed as a hang in `restoreSessionModel`). The real
 	// key is resolved lazily per request via ModelRegistry.resolver.
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
-	const swapCredentials = {
-		model: hasModelAuth,
-		name: (name: string): boolean => modelRegistry.hasConfiguredProviderNameAuth(name),
-	};
+	const swapCredentials = registrySwapCredentials(modelRegistry);
 
 	// Load and create secret obfuscator early so resumed session state and prompt warnings
 	// reflect actual loaded secrets, not just the setting toggle. Reassigned when
@@ -3653,11 +3652,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								: { kind: "role", role: chainKey, selector: candidate.raw },
 				}));
 			};
-			/** The match a selector is refused to start on: another provider's copy of it, without credentials. */
-			const refusedSwapFor = (selector: string): Model | undefined => {
-				const match = parseModelPattern(selector, allEnabledModels, matchPreferences).model;
-				return match && swapsToUncredentialedProvider(selector, match, swapCredentials) ? match : undefined;
-			};
+			/**
+			 * The match a selector is refused to start on: another provider's copy of it, without credentials. A typed
+			 * selector asks the same question (`resolveTypedModelSelector`).
+			 */
+			const refusedSwapFor = (selector: string): Model | undefined =>
+				refusedSwapMatch(selector, allEnabledModels, matchPreferences, swapCredentials);
 			/**
 			 * The chain key of a selector the session cannot start on: a spawn's model the catalog does not hold
 			 * (`chainFallback`), or, on any session, one whose only match is refused as another provider's copy. The
@@ -3666,8 +3666,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const absentModelChainKey = (selector: string): string | undefined => {
 				if (options.exclusiveRetryFallbackRole !== undefined) return undefined;
 				if (!cfgRetryModelFallback.get(settings)) return undefined;
-				const match = parseModelPattern(selector, allEnabledModels, matchPreferences).model;
-				if (match ? !swapsToUncredentialedProvider(selector, match, swapCredentials) : !chainFallback) {
+				if (
+					!refusedSwapFor(selector) &&
+					(!chainFallback || parseModelPattern(selector, allEnabledModels, matchPreferences).model)
+				) {
 					return undefined;
 				}
 				return resolveRetryFallbackChainKey(absentChainContext, selector, undefined, "default");
