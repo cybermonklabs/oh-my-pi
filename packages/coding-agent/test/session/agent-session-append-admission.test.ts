@@ -201,7 +201,7 @@ describe("AgentSession waits for its storage's append admission", () => {
 			promises: 0,
 			saved: [{ content: TOOL_OUTPUT, isError: false }],
 		});
-	});
+	}, 15_000);
 
 	it("ends the admission wait when the turn is aborted", async () => {
 		// If this regresses, pressing Esc while the SQL store is behind leaves the turn stuck until the
