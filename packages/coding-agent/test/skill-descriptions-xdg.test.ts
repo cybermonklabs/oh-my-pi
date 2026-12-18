@@ -22,7 +22,13 @@ import type { AuthStorage } from "../src/session/auth-storage";
 import { CostCapError, type CostGateApi } from "../src/session/cost-gate";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-const ENV_KEYS = ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_DATA_HOME"] as const;
+const ENV_KEYS = [
+	"PI_CONFIG_DIR",
+	"PI_CODING_AGENT_DIR",
+	"XDG_DATA_HOME",
+	"OMP_CONFIG_ROOT",
+	"OMP_DOWNLOAD_ROOT",
+] as const;
 
 describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"skill description cache under XDG",
@@ -48,6 +54,9 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			await fs.promises.mkdir(agentDir, { recursive: true });
 			process.env.PI_CONFIG_DIR = ".omp";
 			delete process.env.PI_CODING_AGENT_DIR;
+			// The default agent dir derives from that temp home, not the test process's own config root.
+			delete process.env.OMP_CONFIG_ROOT;
+			delete process.env.OMP_DOWNLOAD_ROOT;
 			__resetProfileSnapshotForTests();
 		});
 
