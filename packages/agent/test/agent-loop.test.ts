@@ -7184,6 +7184,69 @@ describe("agentLoop passive additionalContext", () => {
 		expect(mock.calls).toHaveLength(8);
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
 	});
+	const blockedCall = (n: number, text?: string): MockResponse => ({
+		content: [
+			...(text ? [text] : []),
+			{ type: "toolCall", id: `blocked-${n}`, name: "reply", arguments: { text: "The sea." } },
+		],
+	});
+	const textPause: MockResponse = {
+		content: ["Still reading the files."],
+		stopReason: "stop",
+		stopDetails: { type: "pause_turn" },
+	};
+	/** Runs `responses` with every tool call blocked by `beforeToolCall`. */
+	const runBlocked = async (responses: MockResponse[]) => {
+		const mock = createMockModel({ responses: [...responses, { content: ["done"] }] });
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+			},
+			undefined,
+			mock.stream,
+		).result();
+		return { mock, messages };
+	};
+	const pairs = (count: number, pair: (n: number) => MockResponse[]): MockResponse[] =>
+		Array.from({ length: count }, (_, i) => pair(i + 1)).flat();
+	it("ends silent pauses that alternate with blocked calls on the shared no-progress budget", async () => {
+		const { mock } = await runBlocked([cut(1), cut(2), cut(3), ...pairs(12, n => [silentPause, blockedCall(n)])]);
+
+		// Three cut continuations, then pauses and blocked calls in turn, until eight continuations
+		// without progress have been spent.
+		expect(mock.calls).toHaveLength(9);
+	});
+	it("ends cuts that alternate with visible text and a blocked call", async () => {
+		const { mock, messages } = await runBlocked(pairs(12, n => [cut(n), blockedCall(n, "Writing it now.")]));
+
+		// Text beside a call that never starts is no progress: the run ends on the fourth cut.
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+	it("ends cuts that alternate with pauses with visible text on the pause cap", async () => {
+		const { mock } = await runBlocked(pairs(12, n => [cut(n), textPause]));
+
+		// Each text pause restarts the cut count, but a cut no longer restarts the pause count: the
+		// ninth pause is refused.
+		expect(mock.calls).toHaveLength(18);
+	});
+	it("ends a run of blocked calls on the shared no-progress budget", async () => {
+		const { mock } = await runBlocked(pairs(12, n => [blockedCall(n)]));
+
+		// The first reply and eight continuations without progress.
+		expect(mock.calls).toHaveLength(9);
+	});
+	it("lets a run of eight silent pauses finish", async () => {
+		const { mock, messages } = await runBlocked(pairs(8, () => [silentPause]));
+
+		// A chain of hosted web searches pauses with no visible text; eight in a row still reach the answer.
+		expect(mock.calls).toHaveLength(9);
+		expect(messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "done" }] });
+	});
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {
