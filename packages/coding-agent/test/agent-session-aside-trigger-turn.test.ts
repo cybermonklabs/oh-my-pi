@@ -2452,24 +2452,36 @@ describe("AgentSession triggerTurn aside", () => {
 		return () => spy.mockRestore();
 	}
 
-	it("gives a triggerTurn aside admitted before disposal its one turn when disposal begins in its first preparation", async () => {
-		const { session, mock, agentEnds } = await createHarness();
-		const restore = interruptFirstPreparation(session, () => session.beginDispose());
-		try {
-			const sent = await session.sendCustomMessage(card("CARD_DISPOSED_IN_PREPARATION"), {
-				deliverAs: "aside",
-				triggerTurn: true,
-			});
-			expect(sent).toBe(true);
-			await session.dispose();
-		} finally {
-			restore();
-		}
+	// Only a send that asked for a turn finishes it through disposal: an aside sent without `triggerTurn` that starts a
+	// turn only because the session was idle gets none once disposal begins in its preparation.
+	for (const triggerTurn of [true, false]) {
+		const name = triggerTurn
+			? "gives an aside sent with triggerTurn its one turn when disposal begins in its first preparation"
+			: "starts no turn for an aside sent without triggerTurn when disposal begins in its first preparation";
+		it(name, async () => {
+			const { session, mock, agentEnds } = await createHarness();
+			const restore = interruptFirstPreparation(session, () => session.beginDispose());
+			try {
+				const sent = await session.sendCustomMessage(card("CARD_DISPOSED_IN_PREPARATION"), {
+					deliverAs: "aside",
+					triggerTurn,
+				});
+				expect(sent).toBe(triggerTurn);
+				await session.dispose();
+			} finally {
+				restore();
+			}
 
-		expect(mock.calls).toHaveLength(1);
-		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_DISPOSED_IN_PREPARATION");
-		expect(agentEnds).toEqual([true]);
-	});
+			if (triggerTurn) {
+				expect(mock.calls).toHaveLength(1);
+				expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_DISPOSED_IN_PREPARATION");
+				expect(agentEnds).toEqual([true]);
+			} else {
+				expect(mock.calls).toHaveLength(0);
+				expect(agentEnds).toEqual([]);
+			}
+		});
+	}
 
 	it("starts no turn for a triggerTurn aside whose first preparation an Esc stops while disposal begins in it", async () => {
 		const { session, mock } = await createHarness();

@@ -12480,7 +12480,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * A prompt dropped before dispatch also resolves `true` unless `throwOnDrop`
 	 * is set. RPC sets it and reports the drop from the {@link PromptDroppedError}
-	 * rejection. A prompt made after {@link beginDispose} is such a drop.
+	 * rejection. A prompt made after {@link beginDispose} is such a drop, and so is one admitted before it whose first
+	 * turn preparation the dispose begins during.
 	 *
 	 * A steer with {@link PromptOptions.idleSteer} that finds the session idle
 	 * starts no turn: it is held for the next run, as {@link steer} with
@@ -13754,8 +13755,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * `signal` cancels awaited setup (the MCP discovery wait, memory auto-recall and the handlers) for both direct and
 	 * queued turns.
-	 * `origin` decides the disposal contract: a direct prompt admitted before {@link beginDispose}
-	 * still runs to a settled turn, while a queued turn never starts on a disposed session.
+	 * `origin` decides the disposal contract: a direct preparation that begins on a disposing session commits, for a
+	 * prompt or send admitted before {@link beginDispose} (`prompt()` and `sendCustomMessage()` refuse one made after
+	 * it), while a queued turn never starts on a disposed session. A direct preparation a dispose begins during does not
+	 * commit: its caller prepares again or drops the prompt.
 	 * `reason: "wake"` prepares a run that a message starts, not a prompt, or that `agent.continue()` starts with no
 	 * governing preparation ({@link #continueAgent}): it builds no memory recall, gives the handlers an empty `prompt`
 	 * on the base system prompt, and applies their system prompt without their messages.
@@ -14210,7 +14213,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// settings, skill or MCP refresh that ended during the steps above can switch the model or rebuild the base
 			// prompt: the handlers then run again, for the model and the prompt the run goes out with. So does a dispose
 			// that began during these steps: the prompt was admitted before it and still runs, on a preparation made on the
-			// disposing session.
+			// disposing session. A dispose that began during the first preparation is not redone: that preparation does not
+			// commit, and the prompt is dropped, handed back as any dropped prompt is.
 			if (this.#preparationOutdated(preparedModel, preparedBase, preparedDisposing)) {
 				preparation = await logger.time("prompt:prepareAgentStart", () =>
 					this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
@@ -15481,11 +15485,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  preparation a run outlasts goes to that run as an aside; with `callerKeepsMessage` the
 	 *  caller keeps it in both cases instead. The stop the dispatched turn ended with goes to
 	 *  `outcome.routeStop`: the `no_route` stop of a `fail-closed` usage refusal too, with which the turn's route hook
-	 *  ends its run (the message is recorded, as in any run its route hook ends). */
+	 *  ends its run (the message is recorded, as in any run its route hook ends). `admittedTurn` says the send asked for
+	 *  this turn (`triggerTurn`) before disposal began: only such a send still gets it when a dispose begins during its
+	 *  preparation. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
 		outcome: PromptDispatchOutcome,
-		options?: { acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
+		options: { admittedTurn: boolean; acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		// The send that started this may go unawaited (an extension's `sendMessage`), so hold waitForIdle() as an IRC
@@ -15534,10 +15540,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const modelBeforePreparation = this.model;
 			const disposingBeforePreparation = this.#isDisposed;
 			let preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
-			// Every caller's send was admitted before disposal (sendCustomMessage refuses one made after it). A preparation
-			// does not survive a dispose that begins during it, so prepare the send again on the disposing session, where it
-			// still runs. An Esc or a session change during the preparation still ends it, and a failed one throws.
+			// A send that asked for its turn was admitted before disposal (sendCustomMessage refuses one made after it). A
+			// preparation does not survive a dispose that begins during it, so prepare that send again on the disposing
+			// session, where it still runs. An aside sent without `triggerTurn` gets no turn then. An Esc or a session change
+			// during the preparation still ends it, and a failed one throws.
 			if (
+				options.admittedTurn &&
 				!disposingBeforePreparation &&
 				this.#isDisposed &&
 				!setupAbort.signal.aborted &&
@@ -15784,8 +15792,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 	): Promise<boolean> {
 		// Disposal rejects new work at once ({@link beginDispose}). A send that could start a turn is new work: refuse
-		// it here, before any admission, so the direct dispatch below only ever runs a send admitted before disposal,
-		// which still gets its one turn.
+		// it here, before any admission. A send admitted before disposal that asked for a turn still gets it, except one
+		// still waiting out a history replacement when disposal begins: that wait drops it with no turn (below).
 		if (this.#isDisposed && (options?.triggerTurn === true || options?.deliverAs === "aside")) return false;
 		// A `triggerTurn` aside is promised a turn from this point on, but its record only becomes
 		// visible to #flushPendingAgentEnd once the awaits ahead land it in a queue, a fold or a
@@ -15870,7 +15878,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A transition (/new, /clear, a switch) aborts long before it replaces the transcript, so let it
 			// settle first: only then does the session generation tell an abort from a session change.
 			if (this.isSessionTransitioning) await this.waitForSessionTransition();
-			// A session change or disposal during the wait drops the message with the transcript it was sent to.
+			// A session change or disposal during the wait drops the message with the transcript it was sent to, with no
+			// turn: an aside or another message sent with `triggerTurn` that was admitted before the disposal too.
 			if (
 				this.#isDisposed ||
 				(this.#sessionGeneration !== sessionGeneration && (await this.#sessionGenerationChanged(sessionGeneration)))
@@ -15963,6 +15972,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return false;
 				}
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
+					admittedTurn: true,
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				});
 				return outcome.sessionClaimed;
@@ -16040,6 +16050,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			custody.handOff();
 			try {
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
+					admittedTurn: options.triggerTurn === true,
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 					callerKeepsMessage: true,
 				});
@@ -16074,7 +16085,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
+				admittedTurn: true,
+			});
 			return outcome.sessionClaimed;
 		}
 
