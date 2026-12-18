@@ -124,6 +124,7 @@
 
 ### Fixed
 
+- Fixed a background job's live widget keeping the output of every job it ever read: a long `task` job's widget kept each finished child job's output (up to 256 Ki characters per job) after the job list dropped it, also for a subagent on a worker thread, and any line, key or capture a widget kept kept the whole text it was read with
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.
