@@ -155,6 +155,7 @@ import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
 	hasSameUpstreamRouting,
+	normalizeModelPatternList,
 	type ResolvedModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
@@ -575,6 +576,7 @@ import {
 	type ModelCandidates,
 	resolveTypedModelSelector,
 	type ServingModel,
+	type TypedModelSelectorResolution,
 } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
@@ -4882,21 +4884,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Asks again for the selector the requested model serves in place of (`TurnRecovery.requestedSelectorFallback`):
 	 * once it names a model with credentials the session may start on, that model becomes the requested model, under
 	 * the role the fallback was recorded with, and the session says so. A runtime fallback returns to its requested
-	 * model the same way, by asking for it first on each run (`TurnRecovery.routeCandidates`).
+	 * model the same way, by asking for it first on each run (`TurnRecovery.routeCandidates`). A selector that is a
+	 * list (a role's value as a launch captured it, `a, b`) is asked for as a list: its first pattern that names such a
+	 * model, in order.
 	 */
 	async #restoreSelectorFallback(): Promise<void> {
 		const current = this.#recovery.requestedSelectorFallback();
 		if (!current) return;
 		const { fallbackOf, role } = current;
 		const scoped = this.scopedModels.map(entry => entry.model);
-		const resolved = resolveTypedModelSelector({
-			selector: fallbackOf.selector,
-			settings: this.settings,
-			modelRegistry: this.#modelRegistry,
-			availableModels: scoped.length > 0 ? scoped : undefined,
-		});
-		const restored = resolved.model;
-		if (!restored || resolved.fallbackOf || !this.#modelRegistry.hasConfiguredAuth(restored)) return;
+		let resolved: TypedModelSelectorResolution | undefined;
+		for (const pattern of normalizeModelPatternList(fallbackOf.selector)) {
+			const candidate = resolveTypedModelSelector({
+				selector: pattern,
+				settings: this.settings,
+				modelRegistry: this.#modelRegistry,
+				availableModels: scoped.length > 0 ? scoped : undefined,
+			});
+			if (candidate.model && !candidate.fallbackOf && this.#modelRegistry.hasConfiguredAuth(candidate.model)) {
+				resolved = candidate;
+				break;
+			}
+		}
+		const restored = resolved?.model;
+		if (!resolved || !restored) return;
 		const served = this.#requestedModel;
 		try {
 			if (role === PREWALK_MODEL_CHANGE_ROLE || role === "temporary") {

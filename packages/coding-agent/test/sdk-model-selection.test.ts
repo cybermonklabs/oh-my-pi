@@ -1442,6 +1442,119 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						expect(armed).toBe(chainEntry);
 					});
 				});
+
+				// A `default` role that is a list, captured at launch: its chain serves while none of its models can, and
+				// the session returns to the list's first model once it can, asked for as a list, not as one selector.
+				describe("a captured role list", () => {
+					const listValue = "anthropic/claude-sonnet-4-5,anthropic/review-original-absent-42";
+					const openaiStart = getBundledModels("openai").find(
+						model => model.id.startsWith("gpt-") && model.id !== "gpt-4" && !/[:@]/.test(model.id),
+					);
+					if (!openaiStart) throw new Error("Expected a bundled openai chat model");
+					const startOpenai = `openai/${openaiStart.id}`;
+					/**
+					 * `--model <openai> --prewalk-into <target>`, `default` the list, its chain `[openai/gpt-4]`, anthropic
+					 * without credentials: one prompt that writes a file (the handoff), then anthropic gets credentials, then
+					 * one more prompt. Reports each prompt's requests and the second answer's attribution.
+					 */
+					const handOffThenCredentials = (target: string, defaultValue = listValue) =>
+						withoutAmbientCredentials(async () => {
+							const authStorage = createInMemoryAuthStorage();
+							authStoragesToClose.push(authStorage);
+							const modelRegistry = registryWith(authStorage, {});
+							const settings = Settings.isolated({
+								modelRoles: { default: defaultValue },
+								"retry.fallbackChains": { default: ["openai/gpt-4"] },
+							});
+							const options = await buildCliSessionOptions(
+								parseArgs(["--model", startOpenai, "--prewalk-into", target]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								settings,
+								() => {},
+							);
+							const { session } = await createAgentSession({
+								...options,
+								cwd: tempDir,
+								agentDir: tempDir,
+								authStorage,
+								modelRegistry,
+								settings,
+								sessionManager: SessionManager.inMemory(),
+								disableExtensionDiscovery: true,
+								extensions: [],
+								skills: [],
+								contextFiles: [],
+								promptTemplates: [],
+								slashCommands: [],
+								enableMCP: false,
+								enableLsp: false,
+								skipPythonPreflight: true,
+								rules: [],
+								preloadedCustomToolPaths: [],
+								toolNames: ["read", "write"],
+							});
+							try {
+								if (!schedulerClockMocked) {
+									mockSchedulerWaitWithClock();
+									schedulerClockMocked = true;
+								}
+								const requests: string[] = [];
+								let wrote = false;
+								const mock = createMockModel();
+								session.agent.streamFn = (model, context, streamOptions) => {
+									requests.push(`${model.provider}/${model.id}`);
+									mock.push(
+										wrote
+											? { content: ["done"] }
+											: {
+													content: [
+														{
+															type: "toolCall",
+															id: "write-1",
+															name: "write",
+															arguments: { path: "notes.txt", content: "notes\n" },
+														},
+													],
+													stopReason: "toolUse",
+												},
+									);
+									wrote = true;
+									return mock.stream(model, context, streamOptions);
+								};
+								await session.prompt("Write the notes");
+								await session.waitForIdle();
+								const first = requests.splice(0);
+								authStorage.keys.setRuntime("anthropic", "anthropic-key");
+								await session.prompt("Continue");
+								await session.waitForIdle();
+								return { first, second: requests.splice(0), isFallback: session.servingModel?.isFallback };
+							} finally {
+								await session.dispose();
+								vi.restoreAllMocks();
+							}
+						});
+
+					for (const target of ["@default", "default"]) {
+						test(`\`--prewalk-into ${target}\` returns to the list's first model once it has credentials`, async () => {
+							expect(await handOffThenCredentials(target)).toEqual({
+								first: [startOpenai, "openai/gpt-4"],
+								second: ["anthropic/claude-sonnet-4-5"],
+								isFallback: false,
+							});
+						});
+					}
+
+					test("`--prewalk-into @default` naming one model returns to it once it has credentials", async () => {
+						// The control: a `default` of one model, saved and asked for as one selector, returned before too.
+						expect(await handOffThenCredentials("@default", "anthropic/claude-sonnet-4-5")).toEqual({
+							first: [startOpenai, "openai/gpt-4"],
+							second: ["anthropic/claude-sonnet-4-5"],
+							isFallback: false,
+						});
+					});
+				});
 			});
 
 			// `--model <refused selector>:<level>` (`omp -p` takes the same path): the generic not-found result carries no
