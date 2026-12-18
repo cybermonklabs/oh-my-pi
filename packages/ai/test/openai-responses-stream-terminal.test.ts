@@ -480,8 +480,8 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.stopReason).toBe(stopReason);
 	});
 
-	// After a blank `.done`, only a `completed` item, from `output_item.done` or the terminal `output`,
-	// with arguments that parse finishes the call; explicit incompleteness always wins.
+	// After a blank `.done`, only the call's own `completed` item with arguments that parse finishes the
+	// call. The terminal listing never does: it can only mark a call cut.
 	const sea = '{"text":"The sea."}';
 	const cutSea = '{"text":"The';
 	test.each([
@@ -489,46 +489,39 @@ describe("processResponsesStream: terminal events", () => {
 			name: "a statusless item with whole arguments, then a terminal completed listing",
 			item: { arguments: sea },
 			listed: "completed",
-			stopReason: "toolUse",
 		},
 		{
 			name: "a statusless item with whole arguments and no terminal listing",
 			item: { arguments: sea },
 			listed: undefined,
-			stopReason: "length",
 		},
 		{
 			name: "a statusless item with whole arguments, then a terminal incomplete listing",
 			item: { arguments: sea },
 			listed: "incomplete",
-			stopReason: "length",
 		},
 		{
 			name: "an incomplete item, then a terminal completed listing",
 			item: { arguments: sea, status: "incomplete" },
 			listed: "completed",
-			stopReason: "length",
 		},
 		{
 			name: "a statusless item with cut arguments, then a terminal completed listing",
 			item: { arguments: cutSea },
 			listed: "completed",
-			stopReason: "length",
 		},
 		{
 			name: "no item, then a terminal completed listing with whole arguments",
 			item: undefined,
 			listed: "completed",
-			stopReason: "toolUse",
 		},
 		{
 			name: "no item, then a terminal completed listing with cut arguments",
 			item: undefined,
 			listed: "completed",
 			listedArguments: cutSea,
-			stopReason: "length",
 		},
-	])("reads a blank arguments.done followed by $name", async ({ item, listed, listedArguments, stopReason }) => {
+	])("reads a blank arguments.done followed by $name", async ({ item, listed, listedArguments }) => {
 		const call = { type: "function_call", id: "fc_blank", call_id: "call_blank", name: "reply", arguments: "" };
 		const output = makeOutput();
 
@@ -544,13 +537,11 @@ describe("processResponsesStream: terminal events", () => {
 			makeModel(),
 		);
 
-		expect(output.stopReason).toBe(stopReason);
-		if (stopReason === "toolUse")
-			expect(output.content).toEqual([expect.objectContaining({ arguments: { text: "The sea." } })]);
+		expect(output.stopReason).toBe("length");
 	});
 
-	// Two items can share a call id. The terminal `output` speaks for a call through its own item, and
-	// through the call id alone only when one listed item and one streamed call carry it.
+	// Two items can share a call id. A terminal `output` entry with a call's call id or item id, listed
+	// `incomplete` or `in_progress`, marks the call cut; no entry finishes a call or gives it arguments.
 	const cutItem = { type: "function_call", id: "fc_cut", call_id: "call_shared", name: "reply", arguments: "" };
 	const listedCut = { ...cutItem, arguments: cutSea, status: "incomplete" };
 	const listedWhole = (callId: string, id?: string) => ({
@@ -565,28 +556,33 @@ describe("processResponsesStream: terminal events", () => {
 			name: "a completed sibling of the same call id listed after it",
 			sibling: "call_shared",
 			listing: [listedCut, listedWhole("call_shared", "fc_whole")],
+			statuses: ["incomplete", "incomplete"],
 		},
 		{
 			name: "a completed sibling of the same call id listed before it",
 			sibling: "call_shared",
 			listing: [listedWhole("call_shared", "fc_whole"), listedCut],
+			statuses: ["incomplete", "incomplete"],
 		},
 		{
 			name: "a completed sibling of another call id",
 			sibling: "call_whole",
 			listing: [listedCut, listedWhole("call_whole", "fc_whole")],
+			statuses: ["incomplete", "completed"],
 		},
 		{
 			name: "a sibling of the same call id and one completed listing with no item id",
 			sibling: "call_shared",
 			listing: [listedWhole("call_shared")],
+			statuses: ["incomplete", "completed"],
 		},
 		{
 			name: "no sibling, a completed listing with no item id and one with another item id",
 			sibling: undefined,
 			listing: [listedWhole("call_shared"), listedWhole("call_shared", "fc_other")],
+			statuses: ["incomplete"],
 		},
-	])("keeps a cut call at length with $name", async ({ sibling, listing }) => {
+	])("keeps a cut call at length with $name", async ({ sibling, listing, statuses }) => {
 		const whole = { ...cutItem, id: "fc_whole", call_id: sibling ?? "" };
 		const output = makeOutput();
 
@@ -624,18 +620,17 @@ describe("processResponsesStream: terminal events", () => {
 			makeModel(),
 		);
 
-		// The cut call keeps its own arguments, and only it is reported cut.
+		// The cut call keeps its own arguments. Its sibling is reported cut only when an entry with the
+		// sibling's call id is listed incomplete.
 		expect(output.stopReason).toBe("length");
 		expect(output.content).toEqual([
 			expect.objectContaining({ arguments: expect.objectContaining({ __parseError: expect.anything() }) }),
 			...(sibling ? [expect.objectContaining({ arguments: { text: "The sea." } })] : []),
 		]);
-		const statuses = (encodeResponse(output, "gpt-test").output as Array<{ status?: string }>).map(
-			item => item.status,
-		);
-		expect(statuses).toEqual(sibling ? ["incomplete", "completed"] : ["incomplete"]);
+		const encoded = encodeResponse(output, "gpt-test").output as Array<{ status?: string }>;
+		expect(encoded.map(item => item.status)).toEqual([...statuses]);
 	});
-	test("promotes a call closed by a blank arguments.done through its own completed listing beside a sibling of its call id", async () => {
+	test("keeps a call closed by a blank arguments.done at length though its own listing says completed, beside a sibling of its call id", async () => {
 		const blank = { ...cutItem, id: "fc_blank" };
 		const whole = { ...cutItem, id: "fc_whole" };
 		const output = makeOutput();
@@ -661,10 +656,10 @@ describe("processResponsesStream: terminal events", () => {
 			makeModel(),
 		);
 
-		// Each call takes the arguments of its own listed item.
-		expect(output.stopReason).toBe("toolUse");
+		// The listed arguments never reach the call closed by a blank `.done`.
+		expect(output.stopReason).toBe("length");
 		expect(output.content).toEqual([
-			expect.objectContaining({ arguments: { text: "The bay." } }),
+			expect.objectContaining({ arguments: {} }),
 			expect.objectContaining({ arguments: { text: "The sea." } }),
 		]);
 	});
@@ -1556,6 +1551,298 @@ describe("processResponsesStream: terminal events", () => {
 
 		expect(output.content).toEqual([expect.objectContaining({ type: "text", text: "Search complete" })]);
 		expect(output.stopDetails).toBeUndefined();
+	});
+});
+
+// A turn the output bound cut (`max_output_tokens`) ends toolUse only when (U) no event can have reached
+// the wrong call, (F) each call's own stream events prove it finished, and (D) nothing marks it cut. The
+// terminal listing can only mark a call cut: it never finishes a call or gives it arguments.
+describe("processResponsesStream: the max-output cut decision", () => {
+	type Key = { index?: number; id?: string };
+	const first = '{"text":"first"}';
+	const second = '{"text":"second"}';
+	const cutSecond = '{"text":"sec';
+	type Call = { type: "function_call"; id?: string; call_id: string; name: string; arguments: string };
+	const call = (callId: string, id?: string): Call => ({
+		type: "function_call",
+		...(id === undefined ? {} : { id }),
+		call_id: callId,
+		name: "reply",
+		arguments: "",
+	});
+	const keyOf = ({ index, id }: Key) => ({
+		...(index === undefined ? {} : { output_index: index }),
+		...(id === undefined ? {} : { item_id: id }),
+	});
+	const added = (item: Call, index?: number) => ({
+		type: "response.output_item.added",
+		...(index === undefined ? {} : { output_index: index }),
+		item: { ...item, status: "in_progress" },
+	});
+	const delta = (key: Key, text: string) => ({
+		type: "response.function_call_arguments.delta",
+		...keyOf(key),
+		delta: text,
+	});
+	const argsDone = (key: Key, args: string) => ({
+		type: "response.function_call_arguments.done",
+		...keyOf(key),
+		arguments: args,
+	});
+	const itemDone = (item: Call, index: number, fields: Record<string, unknown>) => ({
+		type: "response.output_item.done",
+		output_index: index,
+		item: { ...item, ...fields },
+	});
+	const listed = (item: Call, args: string, status?: string) => ({
+		...item,
+		arguments: args,
+		...(status === undefined ? {} : { status }),
+	});
+	/** A call at `index` that its own deltas and non-blank `.done` finish. */
+	const finishedAt = (item: Call, index: number, args = first) => [
+		added(item, index),
+		delta({ index, id: item.id }, args),
+		argsDone({ index, id: item.id }, args),
+	];
+	/** A call at `index` cut inside its arguments and closed by a blank `.done`. */
+	const cutAt = (item: Call, index: number) => [
+		added(item, index),
+		delta({ index, id: item.id }, cutSecond),
+		argsDone({ index, id: item.id }, ""),
+	];
+	const decode = async (events: readonly unknown[]) => {
+		const output = makeOutput();
+		await processResponsesStream(
+			makeStream([...events]),
+			output,
+			{ push: () => {}, end: () => {} } as never,
+			makeModel(),
+		);
+		return output;
+	};
+	const a = call("call_a", "fc_a");
+	const b = call("call_b", "fc_b");
+	const same = call("call_shared", "fc_same");
+	/** Two calls sharing call id and item id at output indexes 0 and 1: the first cut, the second whole. */
+	const sharedPair = [...cutAt(same, 0), ...finishedAt(same, 1, second)];
+
+	test.each([
+		{
+			name: "two calls share an item id and send no output index, so the first call's .done reaches the second (R2)",
+			events: [
+				added(call("call_a", "fc_dup")),
+				delta({ id: "fc_dup" }, first),
+				added(call("call_b", "fc_dup")),
+				argsDone({ id: "fc_dup" }, first),
+				delta({ id: "fc_dup" }, cutSecond),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "two open calls share an output index, so the first call's .done reaches the second",
+			events: [
+				added(a, 0),
+				delta({ index: 0 }, first),
+				added(b, 0),
+				argsDone({ index: 0 }, first),
+				delta({ index: 0 }, cutSecond),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "events that name no call, so the second call's .done reaches the first",
+			events: [
+				added(call("call_a")),
+				added(call("call_b")),
+				delta({}, cutSecond),
+				delta({}, first),
+				argsDone({}, first),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "two calls that share a call id under distinct item ids, both finished",
+			events: [
+				...finishedAt(call("call_shared", "fc_1"), 0),
+				...finishedAt(call("call_shared", "fc_2"), 1, second),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "two calls that share an item id under distinct call ids, both finished",
+			events: [
+				...finishedAt(call("call_a", "fc_dup"), 0),
+				...finishedAt(call("call_b", "fc_dup"), 1, second),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "two calls that share call id and item id, the cut one not listed (Gemini 8b)",
+			events: [
+				...sharedPair,
+				itemDone(same, 1, { arguments: second, status: "completed" }),
+				maxOutputIncomplete([listed(same, second, "completed")]),
+			],
+		},
+		{
+			name: "two calls that share call id and item id, the cut one listed in_progress (Gemini 8c)",
+			events: [
+				...sharedPair,
+				itemDone(same, 1, { arguments: second, status: "completed" }),
+				maxOutputIncomplete([listed(same, second, "completed"), listed(same, cutSecond, "in_progress")]),
+			],
+		},
+		{
+			name: "two calls that share call id and item id, the whole one never closing its item (reviewer input 2)",
+			events: [...sharedPair, maxOutputIncomplete([listed(same, second, "completed")])],
+		},
+		{
+			name: "a cut call whose item id two entries share, listed completed and in_progress (Gemini 10)",
+			events: [
+				...cutAt(a, 0),
+				maxOutputIncomplete([listed(a, second, "completed"), listed(a, cutSecond, "in_progress")]),
+			],
+		},
+		{
+			name: "a cut call whose item id two entries share, both listed completed (reviewer input 1)",
+			events: [
+				...cutAt(a, 0),
+				maxOutputIncomplete([listed(a, second, "completed"), listed(a, cutSecond, "completed")]),
+			],
+		},
+		{
+			name: "a finished call listed in_progress",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(a, first, "in_progress")])],
+		},
+		{
+			name: "a call closed by a gateway's .done {} that the listing marks incomplete under a fresh item id",
+			events: [
+				added(a, 0),
+				argsDone({ index: 0, id: "fc_a" }, "{}"),
+				maxOutputIncomplete([listed(call("call_a", "fc_listed"), "{}", "incomplete")]),
+			],
+		},
+		{
+			name: "a finished call that an entry with its item id and another call id lists incomplete",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(call("call_other", "fc_a"), first, "incomplete")])],
+		},
+	])("ends a max-output turn at length: $name", async ({ events }) => {
+		const output = await decode(events);
+
+		expect(output.stopReason).toBe("length");
+	});
+
+	// Each control fails when U or D reaches too far, or when F stops reading the call's own evidence.
+	test.each([
+		{
+			name: "a finished call, no listing",
+			events: [...finishedAt(a, 0), maxOutputIncomplete()],
+			args: [first],
+		},
+		{
+			name: "a finished call, an empty listing",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([])],
+			args: [first],
+		},
+		{
+			name: "a finished call listed completed",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(a, first, "completed")])],
+			args: [first],
+		},
+		{
+			name: "a finished call listed with no status",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(a, first)])],
+			args: [first],
+		},
+		{
+			name: "a finished call beside an incomplete entry that shares no id with it",
+			events: [
+				...finishedAt(a, 0),
+				maxOutputIncomplete([
+					listed(a, first, "completed"),
+					listed(call("call_z", "fc_z"), cutSecond, "incomplete"),
+				]),
+			],
+			args: [first],
+		},
+		{
+			name: "a finished call listed completed with other arguments, which it does not take",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(a, second, "completed")])],
+			args: [first],
+		},
+		{
+			name: "a blank .done after complete deltas",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				argsDone({ index: 0, id: "fc_a" }, ""),
+				maxOutputIncomplete(),
+			],
+			args: [first],
+		},
+		{
+			name: "a blank .done, then the call's own completed item",
+			events: [
+				added(a, 0),
+				argsDone({ index: 0, id: "fc_a" }, ""),
+				itemDone(a, 0, { arguments: first, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+			args: [first],
+		},
+		{
+			name: "strict-complete deltas and no .done",
+			events: [added(a, 0), delta({ index: 0, id: "fc_a" }, first), maxOutputIncomplete()],
+			args: [first],
+		},
+		{
+			name: "two finished calls with distinct ids",
+			events: [...finishedAt(a, 0), ...finishedAt(b, 1, second), maxOutputIncomplete()],
+			args: [first, second],
+		},
+		{
+			name: "two finished calls whose item ids are their call id and fc_ with their call id",
+			events: [
+				...finishedAt(call("call_x", "call_x"), 0),
+				...finishedAt(call("call_y", "fc_call_y"), 1, second),
+				maxOutputIncomplete(),
+			],
+			args: [first, second],
+		},
+		{
+			name: "two finished calls with no item id, told apart by output index",
+			events: [...finishedAt(call("call_a"), 0), ...finishedAt(call("call_b"), 1, second), maxOutputIncomplete()],
+			args: [first, second],
+		},
+		{
+			name: "one finished call whose events name no call",
+			events: [added(call("call_a")), delta({}, first), argsDone({}, first), maxOutputIncomplete()],
+			args: [first],
+		},
+	])("ends a max-output turn at toolUse: $name", async ({ events, args }) => {
+		const output = await decode(events);
+
+		expect(output.stopReason).toBe("toolUse");
+		expect(output.content.flatMap(block => (block.type === "toolCall" ? [block.arguments] : []))).toEqual(
+			args.map(text => JSON.parse(text)),
+		);
+	});
+
+	test("sends every call of a turn kept at length for shared identity as incomplete through the Responses gateway encoder", async () => {
+		const { upstream, client, frames } = await throughGateway([
+			...finishedAt(call("call_shared", "fc_1"), 0),
+			...finishedAt(call("call_shared", "fc_2"), 1, second),
+			maxOutputIncomplete(),
+		]);
+
+		// No call is cut, so the encoder sends every call of the `length` turn incomplete.
+		expect(upstream.stopReason).toBe("length");
+		expect(client.stopReason).toBe("length");
+		const itemStatuses = frames
+			.filter(frame => frame.type === "response.output_item.done")
+			.map(frame => (frame.item as { status?: string }).status);
+		expect(itemStatuses).toEqual(["incomplete", "incomplete"]);
 	});
 });
 

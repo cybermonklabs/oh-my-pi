@@ -146,17 +146,16 @@ import {
 	escapeReplayedControlTokens,
 	finalizeCustomToolCallInputDone,
 	finalizeMessageText,
-	finalizePendingResponsesToolCalls,
 	isOpenAIResponsesStalePreviousResponseError,
 	finalizeReasoningThinking,
 	finalizeToolCallArgumentsDone,
 	getOpenAIPromptCacheKey,
-	hasExecutableIncompleteResponsesToolCalls,
 	mapOpenAIResponsesStopReason,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
 	promoteResponsesToolUseStopReason,
+	ResponsesCutRecorder,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 } from "./openai-shared";
@@ -786,6 +785,8 @@ class CodexStreamRuntime {
 	canSafelyReplayWebsocketOverSse = true;
 	whitespaceToolCallArgumentsDelta?: CodexWhitespaceToolCallArgumentsDeltaState;
 	whitespaceLoopRetries = 0;
+	/** The evidence each tool call's own events give for a max-output cut. */
+	cutRecorder = new ResponsesCutRecorder();
 
 	constructor(initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -814,6 +815,7 @@ class CodexStreamRuntime {
 		this.nativeOutputItems.length = 0;
 		this.nativeOutputEntries.length = 0;
 		this.pendingSummaryDeltas.clear();
+		this.cutRecorder = new ResponsesCutRecorder();
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -846,6 +848,16 @@ class CodexStreamRuntime {
 				: undefined;
 		if (outputIndex !== undefined) return this.openItemsByOutputIndex.get(outputIndex) ?? null;
 		return this.currentEntry;
+	}
+	/**
+	 * Records a tool-call event that named no item: it reached {@link currentEntry}, which may be another
+	 * call than the one the event belongs to.
+	 */
+	noteKeylessToolCallEvent(rawEvent: Record<string, unknown>): void {
+		const keyed =
+			(typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0) ||
+			(typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index));
+		if (!keyed) this.cutRecorder.routedWithoutKey();
 	}
 	queueSummaryDelta(entry: CodexOpenItem | null | undefined, delta: string): void {
 		if (entry?.block?.type !== "thinking" || delta.length === 0) return;
@@ -942,6 +954,7 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
 		if (entry.item.type !== "function_call" || entry.block?.type !== "toolCall") return undefined;
+		this.noteKeylessToolCallEvent(rawEvent);
 		accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
 		return undefined;
 	}
@@ -949,8 +962,11 @@ class CodexStreamRuntime {
 	handleToolCallArgumentsDone(rawEvent: Record<string, unknown>): void {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
+		this.noteKeylessToolCallEvent(rawEvent);
 		const args = (rawEvent as { arguments?: string }).arguments;
-		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
+		if (typeof args !== "string") return;
+		this.cutRecorder.argumentsDone(entry.block, args);
+		finalizeToolCallArgumentsDone(entry.block, args);
 	}
 
 	handleCustomToolCallInputDelta(
@@ -965,6 +981,7 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
 		if (entry.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return undefined;
+		this.noteKeylessToolCallEvent(rawEvent);
 		accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
 		return undefined;
 	}
@@ -972,8 +989,11 @@ class CodexStreamRuntime {
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>): void {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
+		this.noteKeylessToolCallEvent(rawEvent);
 		const input = (rawEvent as { input?: string }).input;
-		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input);
+		if (typeof input !== "string") return;
+		this.cutRecorder.argumentsDone(entry.block, input);
+		finalizeCustomToolCallInputDone(entry.block, input);
 	}
 }
 
@@ -2174,6 +2194,9 @@ class CodexStreamProcessor {
 			this.runtime.currentEntry = entry;
 			if (itemId) this.runtime.openItems.set(itemId, entry);
 			if (outputIndex !== undefined) this.runtime.openItemsByOutputIndex.set(outputIndex, entry);
+			if (this.runtime.currentBlock?.type === "toolCall") {
+				this.runtime.cutRecorder.open(this.runtime.currentBlock, item, outputIndex);
+			}
 			if (!this.runtime.currentBlock) return firstTokenTime;
 			stream.push({
 				type: getOutputBlockStartEventType(this.runtime.currentBlock),
@@ -2456,7 +2479,9 @@ class CodexStreamProcessor {
 		// function/custom tool items omit `id`; in that case `output_index` still
 		// routes `output_item.done` to the block that received `output_item.added`.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
-		const entry = (itemId ? runtime.openItems.get(itemId) : null) ?? runtime.openItemForEvent(rawEvent);
+		const byItemId = itemId ? runtime.openItems.get(itemId) : undefined;
+		const entry = byItemId ?? runtime.openItemForEvent(rawEvent);
+		if (!byItemId && entry?.block?.type === "toolCall") runtime.noteKeylessToolCallEvent(rawEvent);
 		const nativeOutputItem = item as unknown as Record<string, unknown>;
 		if (entry) entry.nativeOutputItem = nativeOutputItem;
 		else runtime.nativeOutputItems.push(nativeOutputItem);
@@ -2526,6 +2551,7 @@ class CodexStreamProcessor {
 			}
 			// Detach so a late/duplicate arguments.delta cannot append to the
 			// finished block or trip the whitespace-loop guard against it.
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
@@ -2549,6 +2575,7 @@ class CodexStreamProcessor {
 				output.content.push(toolCall);
 				resolvedContentIndex = output.content.length - 1;
 			}
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex: resolvedContentIndex, toolCall, partial: output });
@@ -2571,6 +2598,7 @@ class CodexStreamProcessor {
 				if (item.namespace) block.namespace = item.namespace;
 				clearStreamingPartialJson(block);
 			}
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
@@ -2639,11 +2667,12 @@ class CodexStreamProcessor {
 			}
 		}
 
-		const shouldPromoteIncompleteToolUse =
-			status === "incomplete" &&
-			incompleteReason === "max_output_tokens" &&
-			hasExecutableIncompleteResponsesToolCalls(output);
-		finalizePendingResponsesToolCalls(output);
+		const listing = response && "output" in response ? response.output : undefined;
+		const cutToolUse = runtime.cutRecorder.settle(
+			output,
+			listing,
+			status === "incomplete" ? incompleteReason : undefined,
+		);
 
 		calculateCost(model, output.usage, output.timestamp);
 		output.serviceTier = applyCodexServiceTierPricing(
@@ -2656,7 +2685,7 @@ class CodexStreamProcessor {
 		promoteResponsesToolUseStopReason(
 			output,
 			endTurn === true ? true : endTurn === false ? false : undefined,
-			shouldPromoteIncompleteToolUse,
+			cutToolUse,
 		);
 	}
 

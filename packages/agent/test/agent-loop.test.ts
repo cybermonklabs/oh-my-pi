@@ -7655,6 +7655,140 @@ describe("agentLoop passive additionalContext", () => {
 			expect(result.messages.find(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
 		},
 	);
+	describe("the max-output cut decision over Responses", () => {
+		type Key = { index?: number; id?: string };
+		type EchoCall = { type: "function_call"; id?: string; call_id: string; name: "echo"; arguments: string };
+		const first = '{"value":"first"}';
+		const second = '{"value":"second"}';
+		const cutSecond = '{"value":"sec';
+		const echoCall = (callId: string, id?: string): EchoCall => ({
+			type: "function_call",
+			...(id === undefined ? {} : { id }),
+			call_id: callId,
+			name: "echo",
+			arguments: "",
+		});
+		const keyOf = ({ index, id }: Key) => ({
+			...(index === undefined ? {} : { output_index: index }),
+			...(id === undefined ? {} : { item_id: id }),
+		});
+		const added = (item: EchoCall, index?: number) => ({
+			type: "response.output_item.added",
+			...(index === undefined ? {} : { output_index: index }),
+			item,
+		});
+		const delta = (key: Key, text: string) => ({
+			type: "response.function_call_arguments.delta",
+			...keyOf(key),
+			delta: text,
+		});
+		const argsDone = (key: Key, args: string) => ({
+			type: "response.function_call_arguments.done",
+			...keyOf(key),
+			arguments: args,
+		});
+		const listed = (item: EchoCall, args: string, status: string) => ({ ...item, arguments: args, status });
+		const finishedAt = (item: EchoCall, index: number, args: string) => [
+			added(item, index),
+			delta({ index, id: item.id }, args),
+			argsDone({ index, id: item.id }, args),
+		];
+		const cutAt = (item: EchoCall, index: number) => [
+			added(item, index),
+			delta({ index, id: item.id }, cutSecond),
+			argsDone({ index, id: item.id }, ""),
+		];
+		const same = echoCall("call_shared", "fc_same");
+		const sharedPair = [...cutAt(same, 0), ...finishedAt(same, 1, second)];
+		const sharedWholeDone = {
+			type: "response.output_item.done",
+			output_index: 1,
+			item: { ...same, arguments: second, status: "completed" },
+		};
+
+		it.each([
+			{
+				name: "two calls sharing an item id and no output index, the first call's .done reaching the second (R2)",
+				turn: [
+					added(echoCall("call_a", "fc_dup")),
+					delta({ id: "fc_dup" }, first),
+					added(echoCall("call_b", "fc_dup")),
+					argsDone({ id: "fc_dup" }, first),
+					delta({ id: "fc_dup" }, cutSecond),
+					maxOutputCut(),
+				],
+			},
+			{
+				name: "events that name no call, the second call's .done reaching the first",
+				turn: [
+					added(echoCall("call_a")),
+					added(echoCall("call_b")),
+					delta({}, cutSecond),
+					delta({}, first),
+					argsDone({}, first),
+					maxOutputCut(),
+				],
+			},
+			{
+				name: "two calls sharing call id and item id, the cut one not listed (Gemini 8b)",
+				turn: [...sharedPair, sharedWholeDone, maxOutputCut([listed(same, second, "completed")])],
+			},
+			{
+				name: "two calls sharing call id and item id, the cut one listed in_progress (Gemini 8c)",
+				turn: [
+					...sharedPair,
+					sharedWholeDone,
+					maxOutputCut([listed(same, second, "completed"), listed(same, cutSecond, "in_progress")]),
+				],
+			},
+			{
+				name: "two calls sharing call id and item id, the whole one never closing its item (reviewer input 2)",
+				turn: [...sharedPair, maxOutputCut([listed(same, second, "completed")])],
+			},
+			{
+				name: "a cut call whose item id two entries share, completed and in_progress (Gemini 10)",
+				turn: [
+					...cutAt(echoCall("call_a", "fc_1"), 0),
+					maxOutputCut([
+						listed(echoCall("call_a", "fc_1"), second, "completed"),
+						listed(echoCall("call_a", "fc_1"), cutSecond, "in_progress"),
+					]),
+				],
+			},
+			{
+				name: "a cut call whose item id two completed entries share (reviewer input 1)",
+				turn: [
+					...cutAt(echoCall("call_a", "fc_1"), 0),
+					maxOutputCut([
+						listed(echoCall("call_a", "fc_1"), second, "completed"),
+						listed(echoCall("call_a", "fc_1"), cutSecond, "completed"),
+					]),
+				],
+			},
+		])("runs no call of a max-output turn with $name", async ({ turn }) => {
+			const executed: string[] = [];
+
+			const result = await runResponsesLoopback([turn], [makeEchoTool(executed)]);
+
+			expect(executed).toEqual([]);
+			expect(result.requests).toBe(2);
+			expect(result.messages.find(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
+		});
+
+		it("runs each finished call of a max-output turn with its own arguments", async () => {
+			const executed: string[] = [];
+			const turn = [
+				...finishedAt(echoCall("call_a", "fc_a"), 0, first),
+				...finishedAt(echoCall("call_b", "fc_b"), 1, second),
+				maxOutputCut([listed(echoCall("call_a", "fc_a"), second, "completed")]),
+			];
+
+			const result = await runResponsesLoopback([turn], [makeEchoTool(executed)]);
+
+			expect(executed).toEqual(["first", "second"]);
+			expect(result.messages.find(m => m.role === "assistant")).toMatchObject({ stopReason: "toolUse" });
+		});
+	});
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {

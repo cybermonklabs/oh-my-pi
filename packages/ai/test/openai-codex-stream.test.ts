@@ -1089,6 +1089,98 @@ describe("openai-codex streaming", () => {
 		expect(result.stopReason).toBe("toolUse");
 	});
 
+	// Codex decides a max-output cut with the generic decoder's rule: no two calls share an identity, each
+	// call's own events prove it finished, and nothing marks it cut.
+	const codexCall = (callId: string, id?: string) => ({
+		type: "function_call",
+		...(id === undefined ? {} : { id }),
+		call_id: callId,
+		name: "read",
+		arguments: "",
+	});
+	const codexCut = (output?: unknown[]) => ({
+		type: "response.incomplete",
+		response: {
+			id: "resp_cut",
+			status: "incomplete",
+			incomplete_details: { reason: "max_output_tokens" },
+			usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			...(output === undefined ? {} : { output }),
+		},
+	});
+	const readArgs = '{"path":"a.txt"}';
+	const otherArgs = '{"path":"b.txt"}';
+	it.each([
+		{
+			name: "a call its own non-blank .done finished",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: readArgs },
+				codexCut(),
+			],
+			stopReason: "toolUse",
+		},
+		{
+			name: "a call a blank .done closed, then its own completed item",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: "" },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "completed" },
+				},
+				codexCut(),
+			],
+			stopReason: "toolUse",
+		},
+		{
+			name: "a call a blank .done closed after cut deltas",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
+				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_a", delta: '{"path":"a' },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: "" },
+				codexCut([{ ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "completed" }]),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "a finished call the terminal output lists incomplete",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_a") },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: readArgs },
+				codexCut([{ ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "incomplete" }]),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "two finished calls that share an item id",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: codexCall("call_a", "fc_dup") },
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_dup", arguments: readArgs },
+				{ type: "response.output_item.added", output_index: 1, item: codexCall("call_b", "fc_dup") },
+				{ type: "response.function_call_arguments.done", output_index: 1, item_id: "fc_dup", arguments: otherArgs },
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "two calls whose events name no call, the first call's .done reaching the second",
+			events: [
+				{ type: "response.output_item.added", item: codexCall("call_a") },
+				{ type: "response.function_call_arguments.delta", delta: readArgs },
+				{ type: "response.output_item.added", item: codexCall("call_b") },
+				{ type: "response.function_call_arguments.done", arguments: readArgs },
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+	])("decides a Codex max-output cut: $name", async ({ events, stopReason }) => {
+		const { result } = await runCodexSseEvents([...events]);
+
+		expect(result.stopReason).toBe(stopReason);
+	});
+
 	it("preserves streamed reasoning when the done item has no summary text", async () => {
 		const token = createCodexTestToken();
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
