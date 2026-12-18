@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { nextSlice, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { Api, FetchImpl, ModelSpec, Provider } from "../types";
 import { discoveryFetch } from "../utils";
+import { ListingRoster } from "./own-prefix";
 
 const MODELS_PATH = "/models";
 
@@ -91,6 +92,11 @@ export interface OpenAICompatibleModelMapperContext<TApi extends Api> {
 	api: TApi;
 	provider: Provider;
 	baseUrl: string;
+	/**
+	 * The id the endpoint listed for this entry. It differs from the entry's id when the
+	 * listing carries the provider's own prefix: the mapper then sees the bare id.
+	 */
+	listedId: string;
 }
 
 /**
@@ -133,6 +139,8 @@ export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
 		defaults: ModelSpec<TApi>,
 		context: OpenAICompatibleModelMapperContext<TApi>,
 	) => ModelSpec<TApi> | null;
+	/** The endpoint's list is the provider's roster (`ModelManagerConfig.redirected`); see `ListingRoster`. */
+	roster?: boolean;
 }
 
 /**
@@ -197,41 +205,39 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		return null;
 	}
 
-	const context: OpenAICompatibleModelMapperContext<TApi> = {
+	const context: Omit<OpenAICompatibleModelMapperContext<TApi>, "listedId"> = {
 		api: options.api,
 		provider: options.provider,
 		baseUrl,
 	};
 
-	const deduped = new Map<string, ModelSpec<TApi>>();
-	for (const entry of entries) {
+	const roster = new ListingRoster<TApi>(options.provider, "last", options.roster === true);
+	for (const listed of entries) {
 		while (sliceExpired()) await nextSlice();
-		const defaults: ModelSpec<TApi> = {
-			id: entry.id,
-			name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : entry.id,
-			api: options.api,
-			provider: options.provider,
-			baseUrl,
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: null,
-			maxTokens: null,
-		};
+		roster.add(listed.id, (id, listedId) => {
+			const entry = id === listed.id ? listed : { ...listed, id };
+			const defaults: ModelSpec<TApi> = {
+				id: entry.id,
+				name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : entry.id,
+				api: options.api,
+				provider: options.provider,
+				baseUrl,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: null,
+				maxTokens: null,
+			};
 
-		// `mapModel` returning null skips the entry (documented contract); only a
-		// missing mapper falls back to the defaults.
-		const mapped = options.mapModel ? options.mapModel(entry, defaults, context) : defaults;
-		if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) {
-			continue;
-		}
-		if (options.filterModel && !options.filterModel(entry, mapped)) {
-			continue;
-		}
-		deduped.set(mapped.id, mapped);
+			// `mapModel` returning null skips the entry (documented contract); only a
+			// missing mapper falls back to the defaults.
+			const mapped = options.mapModel ? options.mapModel(entry, defaults, { ...context, listedId }) : defaults;
+			if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) return null;
+			return options.filterModel && !options.filterModel(entry, mapped) ? null : mapped;
+		});
 	}
 
-	return Array.from(deduped.values()).sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function normalizeBaseUrl(baseUrl: string): string {

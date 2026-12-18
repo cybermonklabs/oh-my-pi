@@ -18,7 +18,7 @@
 
 ### Fixed
 
-- Built-in provider discovery now uses its configured endpoint, keeps proxy model lists within the provider's own model families, and isolates those cached lists from the vendor endpoint
+- Built-in provider discovery now uses its configured endpoint, keeps proxy model lists within the provider's own model families, and isolates those cached lists from the vendor endpoint; a model listed under the provider's own prefix (`anthropic/claude-opus-5-5`) appears under its bare id, sent under the listed id
 - Provider model resolution no longer holds the event loop while it builds, merges, fingerprints or writes a large catalog: it gives the loop a turn after each 10 ms slice of its work, plus at most one step ([#17121](https://github.com/can1357/oh-my-pi/issues/17121))
 - Model discovery decodes and parses each fetched model list and model metadata response, and maps an OpenAI-compatible endpoint's rows, in slices, so two responses that arrive together no longer hold timers for both parses
 - Provider model resolution reads each cache row and parses it in separate slices, and collapses variants and fills catalog metrics in slices; a corrupt row is deleted only if no write replaced it since it was read
@@ -28,6 +28,14 @@
 - The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name; their cache namespaces follow the configured endpoint
 - `keepsThinkingWireMode` covers `bedrock-converse-stream`: a discovered Bedrock row with an advertised ladder keeps its catalog thinking mode and lock and ignores a listed `none`, as the built-in `amazon-bedrock` rows do. Claude keeps budget or adaptive thinking instead of taking `effort` mode, which Bedrock sends as the GPT models' `reasoning.effort`, and a model the catalog marks as always thinking (such as `minimax.minimax-m2` or `moonshot.kimi-k2-thinking`) sends its lowest tier on a thinking-off request instead of nothing
 - The Gemini 2.5 thinking budgets apply to every provider on the `google-generative-ai` and `google-vertex` APIs, and the Gemini 3.7+ Flash and Gemini 4 Argon ladder without `minimal` to every provider on those and `google-gemini-cli`, not only to the built-in `google`, `google-vertex` and `opencode-zen`; no bundled row changes
+- Discovered models are sent only under ids the endpoint lists: an effort variant or an alias's target goes out bare when it is listed bare and under the provider's prefix when it is listed only that way; an effort whose variant the endpoint does not list is not offered (a model left with no effort does not reason), an alias whose target it does not list is not offered (at an endpoint whose list is the provider's roster, an alias listed without its target is offered and sent under its own listed id), and a proxy offers an authored seed row (Command Code `typesafe/jev`, OpenCode Zen `jev-1.13`) only when it lists it
+- An authored runner (the Decisions judge, a speech model) is sent as its endpoint lists it now, also when the shared catalog is unreachable and the runner comes from the cache
+- An OpenAI-compatible proxy that lists `gpt-6-luna` or `openai/gpt-6-luna` offers the Decisions judge even without a listing for its local selector. Offline resolution preserves the listed target.
+- An API-scoped proxy list applies only to seed models sent there. Judges still served at the vendor keep their vendor URL and wire ID, including after a cache read. When the scope changes, a cached seed still sent to the same endpoint stays offered without a refresh.
+- Built-in managers treat empty or whitespace-only base URLs as unset. Command Code and OpenAI fetch their vendor model lists, OpenCode Zen keeps its vendor judges, and blank URLs use the same cache as omitted URLs.
+- A model a provider maps from another provider's catalog row (yolo-auto and nanogpt `gpt-5.6-sol-fast`, from Cursor's) is offered and sent under its own listed id instead of that provider's wire ids
+- GMI Cloud retains all five reasoning efforts for `arcee-ai/Trinity-Large`. GMI, Fireworks, LiteLLM and Ollama Cloud can borrow a model's reasoning capabilities without sending requests to another provider's effort-specific model ids.
+- Command Code's discovered models are read back at startup when its base URL is configured without `/v1`
 
 ## [18.18.6] - 2026-11-09
 

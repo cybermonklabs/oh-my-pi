@@ -565,13 +565,19 @@ describe("OpenCode provider discovery", () => {
 			cost: { input: 0.042, output: 0 },
 		});
 
+		// A proxy serves the seed only when it lists it, rebased onto the configured base.
+		const proxyListing: FetchImpl = async () => Response.json({ data: [{ id: "gpt-5.6-sol" }, { id: "jev-1.13" }] });
 		const proxied = opencodeZenModelManagerOptions({
 			apiKey: "user_test",
 			baseUrl: "https://proxy.example/zen/v1",
-			fetch: fetchMock,
+			fetch: proxyListing,
 		});
 		const proxiedModels = ((await proxied.fetchDynamicModels?.()) ?? []).map(spec => buildModel(spec));
-		expect(proxiedModels.find(model => model.id === "jev-1.13")?.baseUrl).toBe("https://proxy.example/zen");
+		expect(proxiedModels.find(model => model.id === "jev-1.13")).toMatchObject({
+			baseUrl: "https://proxy.example/zen",
+			kind: "judge",
+		});
+		expect(proxiedModels.find(model => model.id === "jev-1.13-free")).toBeUndefined();
 	});
 
 	test("keeps one Zen System One jev row when the models route also lists it", async () => {

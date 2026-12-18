@@ -280,6 +280,7 @@ export interface ModelPatch {
  *   transport metadata must not be re-merged (see `#mergeCustomModelSteps`).
  */
 type ModelTransportPolicy = "merge" | "replace";
+
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
 	const result = { ...base };
 	if (patch.name !== undefined) result.name = patch.name;
@@ -287,6 +288,15 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
+	}
+	// A configured capability that enables reasoning (`reasoning: true`, or `thinking` without
+	// `reasoning`) replaces discovery's verdict that the endpoint lists none of the row's effort
+	// routes. A `trustExplicitThinkingOnly` that the provider config or the catalog set is not
+	// that verdict: it stays in the merged compat.
+	const enablesReasoning = patch.reasoning === true || (patch.reasoning === undefined && patch.thinking !== undefined);
+	if (base.effortsUnlisted && enablesReasoning) {
+		delete result.effortsUnlisted;
+		result.reasoning = true;
 	}
 	if (patch.reasoning !== undefined) {
 		result.reasoning = patch.reasoning;

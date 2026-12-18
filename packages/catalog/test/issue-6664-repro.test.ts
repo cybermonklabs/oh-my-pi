@@ -44,6 +44,22 @@ function copilotFetch() {
 	);
 }
 
+/** A Copilot row with a 400K window and no billed tiers: it synthesizes no `-1m` sibling. */
+function untieredEntry(id: string, name: string) {
+	const { billing: _billing, ...entry } = tieredEntry(id, name);
+	return {
+		...entry,
+		capabilities: {
+			...entry.capabilities,
+			limits: { max_context_window_tokens: 400_000, max_output_tokens: 64_000 },
+		},
+	};
+}
+
+function host(...data: object[]) {
+	return githubCopilotModelManagerOptions({ apiKey: "copilot-test-key", fetch: async () => Response.json({ data }) });
+}
+
 describe("#6664 github-copilot reference-less Claude model", () => {
 	it("derives reasoning + adaptive efforts and synthesizes the 1M sibling", async () => {
 		const options = githubCopilotModelManagerOptions({ apiKey: "copilot-test-key", fetch: copilotFetch() });
@@ -115,5 +131,35 @@ describe("#6664 github-copilot reference-less Claude model", () => {
 		expect(base?.reasoning).toBe(false);
 		if (!base) throw new Error("missing base spec");
 		expect(buildModel(base).thinking).toBeUndefined();
+	});
+
+	it("sends a 1M sibling under the id its base was listed under", async () => {
+		const opus = "claude-opus-5";
+		const listed = `github-copilot/${opus}`;
+		const wire = async (...data: object[]) => {
+			const specs = await host(...data).fetchDynamicModels?.();
+			return [opus, `${opus}-1m`].map(id => specs?.find(spec => spec.id === id)?.requestModelId);
+		};
+		expect(await wire(tieredEntry(listed, "Claude Opus 5"))).toEqual([listed, listed]);
+		// Control: a bare listing sends its own id for both rows.
+		expect(await wire(tieredEntry(opus, "Claude Opus 5"))).toEqual([undefined, opus]);
+	});
+
+	it("keeps only the sibling of the listing discovery keeps when a model is listed both ways", async () => {
+		const opus = "claude-opus-5";
+		const listed = `github-copilot/${opus}`;
+		const ids = async (...data: object[]) =>
+			(await host(...data).fetchDynamicModels?.())?.map(spec => spec.id).sort();
+		// The bare listing wins in either order; a long tier only the prefixed listing reports adds no sibling.
+		for (const data of [
+			[tieredEntry(listed, "Claude Opus 5"), untieredEntry(opus, "Claude Opus 5")],
+			[untieredEntry(opus, "Claude Opus 5"), tieredEntry(listed, "Claude Opus 5")],
+		]) {
+			expect(await ids(...data)).toEqual([opus]);
+		}
+		expect(await ids(untieredEntry(listed, "Claude Opus 5"), tieredEntry(opus, "Claude Opus 5"))).toEqual([
+			opus,
+			`${opus}-1m`,
+		]);
 	});
 });

@@ -10,10 +10,12 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariantsSteps } from "./compat/collapse";
+import { seedModels } from "./compat/providers";
 import { applyCatalogMetricsSteps, CatalogMetricsIndex } from "./identity/metrics";
 import { readModelCacheSteps, takeModelCacheRowTurn, writeModelCacheInSlices } from "./model-cache";
 import { type GeneratedProvider, getBundledModels } from "./models";
 import { TimeBasedCostShape } from "./pricing";
+import { toModelSpec } from "./provider-models/bundled-references";
 import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
@@ -119,6 +121,14 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	alwaysRefetchDynamicModels?: boolean;
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
+	/**
+	 * Ids offered only when the endpoint lists them: authored seeds whose API is routed to
+	 * the redirected endpoint (`listedOnlySeedIds`). After the static, cache and
+	 * dynamic merge such a row stays only when this cycle's listing holds it or, with no
+	 * successful fetch, a cached row written while its requests went to that endpoint does
+	 * (`incompatibleSeedIds`); the static catalog alone never keeps it.
+	 */
+	listedOnlyModelIds?: ReadonlySet<string>;
 	/**
 	 * Trusted, provider-wide request headers that can be safely re-derived at
 	 * cache-read time. The cache never persists their values. Models whose live
@@ -316,6 +326,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			? new Set(staticModels.map(model => model.id))
 			: undefined;
 	const dynamicModelsAuthoritative = options.dynamicModelsAuthoritative ?? false;
+	const listingTag = listedModelCacheTag(options.providerId, options.listedOnlyModelIds);
 	const mergeAuthority: DynamicMergeAuthority = {
 		input: options.dynamicInputAuthoritative ?? false,
 		reasoning: options.dynamicReasoningAuthoritative ?? false,
@@ -333,10 +344,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	);
 	// Endpoint-migration policy is cache identity: adding an id must invalidate
 	// matching-static-catalog caches written by the prior resolver.
-	const staticFingerprint =
+	const staticPolicyFingerprint =
 		cacheDropIds && cacheDropIds.length > 0
 			? `${staticCatalogFingerprint}:drop:${Bun.hash(cacheDropIds.join("\0")).toString(36)}`
 			: staticCatalogFingerprint;
+	// The listing tag records where seeds were sent, not the static catalog: a snapshot from
+	// another API scope still matches it (`readCacheState`), and `incompatibleSeeds` names the
+	// seeds it leaves unproven.
+	const staticFingerprint = staticPolicyFingerprint + listingTag;
 	const dynamicFetcher = options.fetchDynamicModels;
 	const hasDynamicFetcher = typeof dynamicFetcher === "function";
 	const hasModelsDevFetcher = options.modelsDev !== undefined;
@@ -353,9 +368,17 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			restorableHeaderFallback,
 			options.restoreCachedHeaders,
 		);
-		const usableCachedModels = restoredCache.models.filter(model => !restoredCache.unresolvedModelIds.has(model.id));
+		const incompatibleSeeds = incompatibleSeedIds(
+			options.providerId,
+			options.listedOnlyModelIds,
+			cache?.staticFingerprint,
+		);
+		const usableCachedModels = restoredCache.models.filter(
+			model => !restoredCache.unresolvedModelIds.has(model.id) && !incompatibleSeeds?.has(model.id),
+		);
 		const cacheHasUnresolvedHeaders = restoredCache.unresolvedModelIds.size > 0;
-		const cacheFingerprintMatches = cache?.staticFingerprint === staticFingerprint && staticFingerprint.length > 0;
+		const cacheFingerprintMatches =
+			cache !== null && withoutListedModelCacheTag(cache.staticFingerprint) === staticPolicyFingerprint;
 		// A matching cache was written against this static catalog under the same
 		// additive policy, so its same-id rows are live discovery merged over the
 		// bundled rows, never shared-catalog overrides (#17481). Strip them only on
@@ -370,6 +393,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		const hasUsableFreshCache =
 			(cache?.fresh ?? false) &&
 			!cacheHasUnresolvedHeaders &&
+			!incompatibleSeeds &&
 			!cacheNeedsModelMigration &&
 			(!dynamicModelsAuthoritative || cacheFingerprintMatches);
 		const hasAuthoritativeCache = ((cache?.authoritative ?? false) && hasUsableFreshCache) || !hasRemoteFetcher;
@@ -379,6 +403,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			restoredCache,
 			usableCachedModels,
 			cacheHasUnresolvedHeaders,
+			incompatibleSeeds,
 			cacheFingerprintMatches,
 			cacheAdditiveStaticModelIds,
 			hasUsableFreshCache,
@@ -386,7 +411,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		};
 	};
 	const startCacheState = await readCacheState();
-	const { restoredCache, cacheHasUnresolvedHeaders, hasUsableFreshCache, hasAuthoritativeCache } = startCacheState;
+	const { restoredCache, cacheHasUnresolvedHeaders, incompatibleSeeds, hasUsableFreshCache, hasAuthoritativeCache } =
+		startCacheState;
 	let {
 		cache,
 		isAuthoritativeDynamicCache,
@@ -410,7 +436,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		cache?.fresh &&
 		hasAuthoritativeCache &&
 		cacheFingerprintMatches &&
-		!cacheHasUnresolvedHeaders
+		!cacheHasUnresolvedHeaders &&
+		!incompatibleSeeds
 	) {
 		const source: ModelResolutionSource = restoredCache.models.length > 0 ? "cache" : "bundled";
 		const models = await runInSlices(collapseBuiltVariantsSteps(restoredCache.models));
@@ -509,14 +536,22 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				dynamicModels,
 				mergeAuthority,
 				fetchedDynamicModels?.explicitKindModels,
+				true,
 			);
+	// A listed-only row (a seed at a redirected endpoint) stays only when this cycle's listing,
+	// or with no successful fetch the cache, holds it; a static or shared-catalog row does not.
+	const offeredModels = withoutUnlistedModels(
+		mergedModels,
+		dynamicFetchSucceeded ? dynamicModels : preparedCacheModels,
+		options.listedOnlyModelIds,
+	);
 	const models = await runInSlices(
 		collapseBuiltVariantsSteps(
 			authoritativeDynamicFetchSucceeded
-				? retainModelIds(mergedModels, dynamicModels, options.dynamicKindsAuthoritative)
+				? retainModelIds(offeredModels, dynamicModels, options.dynamicKindsAuthoritative)
 				: retainedRoster
-					? retainModelIds(mergedModels, usableCachedModels, options.dynamicKindsAuthoritative)
-					: mergedModels,
+					? retainModelIds(offeredModels, usableCachedModels, options.dynamicKindsAuthoritative)
+					: offeredModels,
 		),
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
@@ -568,8 +603,13 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				options.restoreCachedHeaders,
 			);
+			const latestIncompatibleSeeds = incompatibleSeedIds(
+				options.providerId,
+				options.listedOnlyModelIds,
+				(latestCache ?? cache)?.staticFingerprint,
+			);
 			const latestUsableCacheModels = latestRestoredCache.models.filter(
-				model => !latestRestoredCache.unresolvedModelIds.has(model.id),
+				model => !latestRestoredCache.unresolvedModelIds.has(model.id) && !latestIncompatibleSeeds?.has(model.id),
 			);
 			const retainsLatestRoster = isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0;
 			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
@@ -590,11 +630,16 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				modelsDevModels,
 				mergeAuthority,
 			);
+			const offeredFallbackModels = withoutUnlistedModels(
+				mergedFallbackModels,
+				preparedLatestCacheModels,
+				options.listedOnlyModelIds,
+			);
 			const fallbackSnapshotModels = await runInSlices(
 				collapseBuiltVariantsSteps(
 					retainsLatestRoster
-						? retainModelIds(mergedFallbackModels, latestUsableCacheModels, options.dynamicKindsAuthoritative)
-						: mergedFallbackModels,
+						? retainModelIds(offeredFallbackModels, latestUsableCacheModels, options.dynamicKindsAuthoritative)
+						: offeredFallbackModels,
 				),
 			);
 			if (
@@ -774,12 +819,18 @@ interface DynamicMergeAuthority {
 	readonly staticNames: ReadonlyMap<string, string> | undefined;
 }
 
-/** Each same-id merge rebuilds the model, so each one is a slice unit. */
+/**
+ * `dynamicModels` laid over `baseModels`. `takesWireIds` says the dynamic rows
+ * name the ids the provider's endpoint listed (a discovery result, or a cached
+ * one), so an authored runner they keep takes its wire ids from them. Each
+ * same-id merge rebuilds the model, so each one is a slice unit.
+ */
 async function mergeDynamicModels<TApi extends Api>(
 	baseModels: readonly Model<TApi>[],
 	dynamicModels: readonly Model<TApi>[],
 	authority: DynamicMergeAuthority,
 	explicitKindModels?: ReadonlySet<Model<TApi>>,
+	takesWireIds = false,
 ): Promise<Model<TApi>[]> {
 	// Empty-side fast paths: `mergeDynamicModels(base, [])` is the common shape
 	// after we've already merged the first pair, and `(...)` with no base
@@ -798,11 +849,44 @@ async function mergeDynamicModels<TApi extends Api>(
 		}
 		// A policy-derived kind on a chat row is not permission to replace an
 		// authored runner. Only a kind present before materialization can do so.
-		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) continue;
+		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) {
+			// The runner keeps its route and fields, but it is sent under the ids the
+			// endpoint listed: the discovered row's wire id and routed effort ids, which
+			// replace a cached runner's earlier ones in either direction.
+			if (takesWireIds) merged.set(dynamicModel.id, sentAsListed(existingModel, dynamicModel));
+			continue;
+		}
 		while (sliceExpired()) await nextSlice();
 		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
 	}
 	return Array.from(merged.values());
+}
+
+/**
+ * `runner` sent under the wire ids of `listed`, the row its endpoint listed: its
+ * own id or an alias's target, and each routed effort id when `listed` carries
+ * routes. `runner` itself when they already match.
+ */
+function sentAsListed<TApi extends Api>(runner: Model<TApi>, listed: Model<TApi>): Model<TApi> {
+	const requestModelId = listed.requestModelId === runner.id ? undefined : listed.requestModelId;
+	const routing = listed.thinking?.effortRouting;
+	const runnerRouting = runner.thinking?.effortRouting;
+	const wireChanged = (runner.requestModelId ?? runner.id) !== (requestModelId ?? runner.id);
+	const routingChanged =
+		routing !== undefined &&
+		runner.thinking !== undefined &&
+		(Object.keys(routing).length !== Object.keys(runnerRouting ?? {}).length ||
+			Object.entries(routing).some(
+				([effort, wireId]) => runnerRouting?.[effort as keyof typeof routing] !== wireId,
+			));
+	if (!wireChanged && !routingChanged) return runner;
+	// Rebuilt from spec stage, so the sparse authored compat stays sparse.
+	const spec = toModelSpec(runner);
+	return buildModel({
+		...spec,
+		requestModelId,
+		...(routingChanged && spec.thinking && { thinking: { ...spec.thinking, effortRouting: routing } }),
+	});
 }
 
 /**
@@ -817,7 +901,9 @@ async function mergeCachedModels<TApi extends Api>(
 	cacheModels: readonly Model<TApi>[],
 	options: { authority: DynamicMergeAuthority; matchesStatic: boolean },
 ): Promise<Model<TApi>[]> {
-	if (!options.matchesStatic) return mergeDynamicModels(staticModels, cacheModels, options.authority);
+	if (!options.matchesStatic) {
+		return mergeDynamicModels(staticModels, cacheModels, options.authority, undefined, true);
+	}
 	const merged = new Map<string, Model<TApi>>(staticModels.map(model => [model.id, model]));
 	for (const cachedModel of cacheModels) merged.set(cachedModel.id, cachedModel);
 	return Array.from(merged.values());
@@ -831,6 +917,85 @@ function retainModelIds<TApi extends Api>(
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
 	return models.filter(model => (!allKinds && modelKind(model) !== "chat") || retainedIds.has(model.id));
+}
+
+/**
+ * `models` without each row `listedOnlyIds` names that `listedModels`, the endpoint's
+ * listing or the cached snapshot of one, does not hold.
+ */
+function withoutUnlistedModels<TApi extends Api>(
+	models: readonly Model<TApi>[],
+	listedModels: readonly Model<TApi>[],
+	listedOnlyIds: ReadonlySet<string> | undefined,
+): readonly Model<TApi>[] {
+	if (!listedOnlyIds?.size || models.length === 0) return models;
+	const listedIds = new Set(listedModels.map(model => model.id));
+	return models.filter(model => !listedOnlyIds.has(model.id) || listedIds.has(model.id));
+}
+
+const LISTED_MODEL_CACHE_TAG = ":listed:";
+
+/** The listing tag's prefix for these seeds, the list whose indices a scoped tag counts. */
+function seedListingTagPrefix(seeds: readonly ModelSpec<Api>[]): string {
+	return `${LISTED_MODEL_CACHE_TAG}${Bun.hash(seeds.map(seed => seed.id).join("\0")).toString(36)}`;
+}
+
+/**
+ * The cache tag of a snapshot written under the listing gate, at an endpoint redirected away from
+ * the provider's own (where `required` is defined, also when empty). It records the seeds whose
+ * requests went to that endpoint, so that its listing gated them: every seed, or the indices of
+ * those an API-scoped override sent there. An untagged snapshot predates the gate.
+ */
+export function listedModelCacheTag(provider: string, required: ReadonlySet<string> | undefined): string {
+	if (!required) return "";
+	const seeds = seedModels(provider);
+	const prefix = seedListingTagPrefix(seeds);
+	if (seeds.every(seed => required.has(seed.id))) return prefix;
+	const sent = seeds.flatMap((seed, index) => (required.has(seed.id) ? [index.toString(36)] : []));
+	return `${prefix}:${sent.join(".")}`;
+}
+
+/** `fingerprint` without its listing tag: the static catalog and merge policy it was written against. */
+export function withoutListedModelCacheTag(fingerprint: string): string {
+	const at = fingerprint.indexOf(LISTED_MODEL_CACHE_TAG);
+	return at < 0 ? fingerprint : fingerprint.slice(0, at);
+}
+
+/** The seeds a snapshot's listing tag records as sent to its endpoint; undefined without a record of these seeds. */
+function taggedSeedIds(seeds: readonly ModelSpec<Api>[], fingerprint: string): ReadonlySet<string> | undefined {
+	const prefix = seedListingTagPrefix(seeds);
+	const at = fingerprint.indexOf(LISTED_MODEL_CACHE_TAG);
+	if (at < 0 || !fingerprint.startsWith(prefix, at)) return undefined;
+	const indices = fingerprint.slice(at + prefix.length);
+	if (indices === "") return new Set(seeds.map(seed => seed.id));
+	if (!indices.startsWith(":")) return undefined;
+	const ids = new Set<string>();
+	if (indices === ":") return ids;
+	for (const index of indices.slice(1).split(".")) {
+		const seed = /^[0-9a-z]+$/.test(index) ? seeds[Number.parseInt(index, 36)] : undefined;
+		if (!seed) return undefined;
+		ids.add(seed.id);
+	}
+	return ids;
+}
+
+/**
+ * The seeds whose cached rows prove nothing where their requests go now. A seed whose requests
+ * still go where the snapshot's tag records keeps its row, also after an API-scope change. One
+ * the change moved does not: a vendor row does not show that the endpoint lists the seed, and an
+ * endpoint row does not show how the vendor serves it. A snapshot with no record of the current
+ * seeds (untagged, or tagged for another seed list) proves no seed's listing.
+ */
+export function incompatibleSeedIds(
+	provider: string,
+	required: ReadonlySet<string> | undefined,
+	fingerprint: string | undefined,
+): ReadonlySet<string> | undefined {
+	if (!required || fingerprint === undefined) return undefined;
+	const seeds = seedModels(provider);
+	const sent = taggedSeedIds(seeds, fingerprint);
+	const moved = seeds.filter(seed => !sent || sent.has(seed.id) !== required.has(seed.id));
+	return moved.length ? new Set(moved.map(seed => seed.id)) : undefined;
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;
@@ -907,14 +1072,26 @@ function mergeDynamicModel<TApi extends Api>(
 			: endpointChanged || authority.input
 				? dynamicModel.input.includes("image")
 				: existingModel.input.includes("image") || dynamicModel.input.includes("image");
-	// Providers with authoritative reasoning metadata must not regain a
-	// stale bundled dial after explicitly reporting no reasoning. Others
-	// retain the additive fallback for discovery that omits capabilities.
+	// A live row that trusts only its own thinking (e.g. CoralBricks' advertised
+	// ladder, or a row whose every effort variant its endpoint does not list) must
+	// not inherit the fallback's dial. Cached rows lose an explicit
+	// `thinking: undefined` to JSON, so the spread alone would.
+	const liveCompat = dynamicModel.compatConfig;
+	const trustsOwnThinking =
+		dynamicModel.effortsUnlisted === true ||
+		(liveCompat !== undefined &&
+			"trustExplicitThinkingOnly" in liveCompat &&
+			liveCompat.trustExplicitThinkingOnly === true);
+	// Providers with authoritative reasoning metadata, and a row that trusts only its
+	// own thinking, must not regain a stale bundled dial after explicitly reporting no
+	// reasoning. A described row keeps the fallback's reasoning unless its endpoint
+	// stated none. Others retain the additive fallback for discovery that omits capabilities.
 	const reasoning =
-		authority.reasoning === "described"
-			? dynamicModel.endpointDescription?.reasoning !== false && (existingModel.reasoning || dynamicModel.reasoning)
-			: authority.reasoning
-				? dynamicModel.reasoning
+		authority.reasoning === true || trustsOwnThinking
+			? dynamicModel.reasoning
+			: authority.reasoning === "described"
+				? dynamicModel.endpointDescription?.reasoning !== false &&
+					(existingModel.reasoning || dynamicModel.reasoning)
 				: existingModel.reasoning || dynamicModel.reasoning;
 	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
 	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
@@ -936,14 +1113,6 @@ function mergeDynamicModel<TApi extends Api>(
 	// the effort dial once the id is pinned to Responses (#12901).
 	const compat =
 		dynamicModel.compatConfig ?? (dynamicModel.api === existingModel.api ? existingModel.compatConfig : undefined);
-	// A live row that trusts only its own thinking (e.g. CoralBricks' advertised
-	// ladder) must not inherit the fallback's dial. Cached rows lose an
-	// explicit `thinking: undefined` to JSON, so the spread alone would.
-	const liveCompat = dynamicModel.compatConfig;
-	const trustsOwnThinking =
-		liveCompat !== undefined &&
-		"trustExplicitThinkingOnly" in liveCompat &&
-		liveCompat.trustExplicitThinkingOnly === true;
 	// A ladder an endpoint lists without a word on the lock keeps the fallback's
 	// lock. Its word is `reasoning_required`, `mandatory: true` or, on a row
 	// that sends it as the off-switch, a listed `none`; withAdvertisedEfforts

@@ -1880,6 +1880,91 @@ describe("ModelRegistry", () => {
 		});
 	});
 
+	describe("a blank baseUrl in models config means unset", () => {
+		const credentials = { ["api" + "Key"]: "TEST_KEY" };
+		const providerRoot = "https://proxy.example.invalid/v1";
+		const ownRoot = "https://own.example.invalid/v1";
+		const blanks = [
+			{ blank: "   ", kind: "whitespace" },
+			{ blank: "", kind: "empty" },
+		];
+
+		/** The config error, and the roots of the two custom models `load` may define for `provider`. */
+		function load(providers: Record<string, unknown>, provider: string) {
+			writeRawModelsJson(providers);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			return {
+				error: registry.getError()?.message,
+				blank: registry.find(provider, "blank-url-model")?.baseUrl,
+				own: registry.find(provider, "own-url-model")?.baseUrl,
+			};
+		}
+
+		test.each(["openai", "blank-url-custom"].flatMap(provider => blanks.map(blank => ({ provider, ...blank }))))(
+			"a custom model's $kind baseUrl under $provider takes the provider's, and a set one still wins",
+			({ provider, blank }) => {
+				const models = [
+					{ id: "blank-url-model", baseUrl: blank },
+					{ id: "own-url-model", baseUrl: ownRoot },
+				];
+				const entry = { baseUrl: providerRoot, ...credentials, api: "openai-completions", models };
+				expect(load({ [provider]: entry }, provider)).toEqual({
+					error: undefined,
+					blank: providerRoot,
+					own: ownRoot,
+				});
+			},
+		);
+
+		test.each(["openai", "blank-url-custom"].flatMap(provider => blanks.map(blank => ({ provider, ...blank }))))(
+			"a $kind provider baseUrl under $provider fails with models as an omitted one does",
+			({ provider, blank }) => {
+				const entry = { ...credentials, api: "openai-completions", models: [{ id: "blank-url-model" }] };
+				const omitted = load({ [provider]: entry }, provider).error;
+				expect(omitted).toContain(`Provider ${provider}: "baseUrl" is required when defining custom models.`);
+				expect(load({ [provider]: { ...entry, baseUrl: blank } }, provider).error).toBe(omitted);
+			},
+		);
+
+		test.each(["openai", "blank-url-custom"].flatMap(provider => blanks.map(blank => ({ provider, ...blank }))))(
+			"an override-only $provider entry with only a $kind baseUrl fails as an empty one does",
+			({ provider, blank }) => {
+				const empty = load({ [provider]: {} }, provider).error;
+				expect(empty).toContain(`Provider ${provider}: must specify "baseUrl"`);
+				expect(load({ [provider]: { baseUrl: blank } }, provider).error).toBe(empty);
+			},
+		);
+
+		test("an empty built-in provider baseUrl loads and keeps the vendor root", () => {
+			writeRawModelsJson({ openai: { baseUrl: "", ...credentials } });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			expect({ error: registry.getError()?.message, root: registry.find("openai", "gpt-4o")?.baseUrl }).toEqual({
+				error: undefined,
+				root: "https://api.openai.com/v1",
+			});
+		});
+
+		test("a padded baseUrl is trimmed on a built-in provider, a custom provider and a custom model", () => {
+			// A trailing space would reach every request as `%20` before the appended path.
+			writeRawModelsJson({
+				minimax: { baseUrl: ` ${providerRoot} `, ...credentials },
+				"blank-url-custom": {
+					baseUrl: ` ${providerRoot}\t`,
+					...credentials,
+					api: "openai-completions",
+					models: [{ id: "blank-url-model" }, { id: "own-url-model", baseUrl: `\n${ownRoot} ` }],
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			expect({
+				error: registry.getError()?.message,
+				minimax: registry.find("minimax", "MiniMax-M2")?.baseUrl,
+				custom: registry.find("blank-url-custom", "blank-url-model")?.baseUrl,
+				model: registry.find("blank-url-custom", "own-url-model")?.baseUrl,
+			}).toEqual({ error: undefined, minimax: providerRoot, custom: providerRoot, model: ownRoot });
+		});
+	});
+
 	describe("thinking metadata normalization", () => {
 		const customThinking: ThinkingConfig = {
 			mode: "anthropic-adaptive",

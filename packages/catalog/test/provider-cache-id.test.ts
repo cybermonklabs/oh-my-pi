@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { PROVIDER_DESCRIPTORS, resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
+import {
+	isCredentialScopedModelCacheProvider,
+	PROVIDER_DESCRIPTORS,
+	resolveModelCacheProviderId,
+} from "@oh-my-pi/pi-catalog/provider-models";
 import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 
 test("lightweight cache resolver matches every descriptor default", () => {
@@ -27,6 +31,23 @@ test("lightweight cache resolver matches scoped descriptor inputs", () => {
 		const options = descriptor.createModelManagerOptions(config);
 		expect(resolveModelCacheProviderId(providerId, config)).toBe(options.cacheProviderId ?? providerId);
 	}
+});
+
+test("a manager that pins its cache id writes the key the startup read names at any endpoint", () => {
+	// The registry reads a provider's startup cache at resolveModelCacheProviderId(provider,
+	// { baseUrl }) with the configured base URL, which may lack the `/v1` a manager appends.
+	// Credential-scoped providers key by their credential too, which startup does not read.
+	const mismatches: string[] = [];
+	for (const descriptor of PROVIDER_DESCRIPTORS) {
+		if (isCredentialScopedModelCacheProvider(descriptor.providerId)) continue;
+		for (const baseUrl of [undefined, "https://gateway.example", "https://gateway.example/v1"]) {
+			const written = descriptor.createModelManagerOptions({ baseUrl }).cacheProviderId;
+			if (written === undefined) continue;
+			const read = resolveModelCacheProviderId(descriptor.providerId, { baseUrl });
+			if (written !== read) mismatches.push(`${descriptor.providerId} at ${baseUrl}: ${written} != ${read}`);
+		}
+	}
+	expect(mismatches).toEqual([]);
 });
 
 test("LiteLLM cache scope isolates credentials on the same proxy", () => {

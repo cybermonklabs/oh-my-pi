@@ -776,6 +776,11 @@ const streamOpenAIResponsesOnce = (
 				});
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
+			// A model with no root of its own takes OpenAI's. One whose root is set but blank resolved
+			// to nothing here, after every provider-specific rule: a request on it would be relative.
+			if (baseUrl !== undefined && !baseUrl.trim()) {
+				throw new AIError.ConfigurationError("OpenAI request setup did not resolve a base URL");
+			}
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
