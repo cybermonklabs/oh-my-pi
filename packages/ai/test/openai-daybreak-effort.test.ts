@@ -67,3 +67,10 @@ test.each([
 		for (const effort of GPT_56_EFFORTS) expect(reasoning(model, effort)?.effort).toBe(effort);
 	}
 });
+
+test("a pro alias whose row does not reason sends no reasoning mode", () => {
+	const pro = getBundledModel<"openai-responses">("openai", "gpt-5.6-sol-pro");
+	const silent: Model<"openai-responses"> = { ...pro, reasoning: false, thinking: undefined };
+	expect(buildParams(pro, context, undefined, undefined).params.reasoning).toMatchObject({ mode: "pro" });
+	expect(buildParams(silent, context, undefined, undefined).params.reasoning).toBeUndefined();
+});

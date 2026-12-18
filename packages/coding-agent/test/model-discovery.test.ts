@@ -889,6 +889,21 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(providerIds(registry, "openai-codex").length).toBeGreaterThan(0);
 	});
 
+	test("a removed override gives back the endpoint's own value after an offline restart", async () => {
+		const gw = provider(GW, "openai-models-list");
+		writeRawModelsJson({ gw: { ...gw, modelOverrides: { "listed-model": { contextWindow: 50_000 } } } });
+		const fetch = routes({
+			[`${GW}/v1/models`]: { data: [{ id: "listed-model", context_length: 90_000, max_tokens: 900 }] },
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gw", "online");
+		const overridden = registry.find("gw", "listed-model");
+		expect([overridden?.contextWindow, overridden?.maxTokens]).toEqual([50_000, 900]);
+		rewriteModelsJson({ gw });
+		const restored = newRegistry(offline).find("gw", "listed-model");
+		expect([restored?.contextWindow, restored?.maxTokens]).toEqual([90_000, 900]);
+	});
+
 	test("configured discovery suppresses built-in special OAuth discovery", async () => {
 		await setOAuth("openai-codex", "fresh-openai-codex");
 		writeRawModelsJson({ "openai-codex": provider("http://127.0.0.1:4893", "openai-models-list") });

@@ -4080,10 +4080,8 @@ export class ModelRegistry {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
-				const models = this.#applyProviderModelOverrides(
-					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext()),
-				);
+				// The cache keeps the endpoint's own rows; user overrides apply to what is served.
+				const models = await discoverModelsByProviderType(requestConfig, this.#discoveryContext());
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
 			} catch (error) {
