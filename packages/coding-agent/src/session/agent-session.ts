@@ -1273,10 +1273,13 @@ interface BranchPromptCacheObservation {
 /**
  * A branch view folded up to `scanned`. The session manager extends its
  * memoized view in place on append and hands out a new array otherwise, so a
- * later read of the same array folds only the appended entries.
+ * later read of the same array folds only the appended entries. The view is
+ * held only weakly: a move into another session file (a branch into a new
+ * session) need not read this scan again, and the left view holds every entry
+ * of the branch it left.
  */
 interface BranchPromptCacheScan {
-	branch: readonly SessionEntry[];
+	view: WeakRef<readonly SessionEntry[]>;
 	scanned: number;
 	/** Newest system prompt digest recorded in the scanned entries. */
 	digest: string | undefined;
@@ -1287,9 +1290,11 @@ interface BranchPromptCacheScan {
 	reported: { provider: string; model: string; ttlMs: number } | undefined;
 }
 
-/** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
-function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
-	const { branch } = scan;
+/**
+ * Folds `branch`, the view `scan` holds, from `scan.scanned` on into what the newest reply that read or wrote the
+ * prompt cache left.
+ */
+function scanBranchPromptCache(scan: BranchPromptCacheScan, branch: readonly SessionEntry[]): void {
 	for (let index = scan.scanned; index < branch.length; index++) {
 		const entry = branch[index]!;
 		const digest = promptDigestOfEntry(entry);
@@ -4387,7 +4392,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#appendOnlyResponses = new AppendOnlyResponses(
 			this.sessionManager,
-			() => this.#tools.appendOnlyPrompt.epoch,
+			this.#tools.appendOnlyPrompt,
 			(model, tools) => this.agent.normalizeNativeTools(model, tools),
 		);
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
@@ -4825,6 +4830,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextUsage: options => this.getContextUsage(options),
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			observedPromptCacheEntry: () => this.observedPromptCacheEntry(),
+			retainsAppendOnlyPrefix: () => this.#appendOnlyResponses.retainsPrefix(),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
 			generateHandoffDocument: (customInstructions, options) =>
@@ -9838,11 +9844,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.markPrimaryCallDispatched();
 	}
 
-	/** Keeps the first system prompt dispatched on each append-only model. */
-	recordDispatchedSystemPrompt(model: Model, context: Context): void {
-		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
-	}
-
 	openAIResponsesPrefix(model: Model, context: Context): OpenAIResponsesPrefixStore | undefined {
 		return isAppendOnlyModel(model) ? this.#appendOnlyResponses.store(model, context) : undefined;
 	}
@@ -10084,9 +10085,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#branchPromptCacheObservation(): BranchPromptCacheObservation | undefined {
 		const branch = this.sessionManager.getBranchView();
 		let scan = this.#branchPromptCacheScan;
-		if (scan?.branch !== branch) {
+		if (scan?.view.deref() !== branch) {
 			scan = {
-				branch,
+				view: new WeakRef(branch),
 				scanned: 0,
 				digest: undefined,
 				toolsDigest: undefined,
@@ -10095,7 +10096,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			this.#branchPromptCacheScan = scan;
 		}
-		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
+		if (scan.scanned < branch.length) scanBranchPromptCache(scan, branch);
 		return scan.observation;
 	}
 

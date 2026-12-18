@@ -587,21 +587,36 @@ cold revive retains that policy. Eval's spawn guidance is still gated by the rec
 depth; a wildcard does not override it. Older records without `spawns` still deny spawning even below that limit.
 
 An append-only model uses a different `system-prompt` record. It stores `{ modelKey, digest, blocks }` when the
-session first sends the leading developer items to that model. A restart or a switch back to that model uses those
-blocks even if the cache entry expired or the prompt settings changed. If the session store masked the blocks,
-the request uses the stored markers. If there is no usable record, the session sends and records its current build.
+provider first accepts a full main request to that model, one that keeps no prefix included, from the leading
+developer items that request actually sent. When a payload hook changed those items, the record also stores the
+items as built before the hook in `built`.
+A restart or a switch back to that model uses those blocks even if the cache entry expired or the prompt settings
+changed. If the session store masked the blocks, the request uses the stored markers. If there is no usable record,
+the session sends its current build and records the items the accepted request sent.
 
 On these models, the session does not hold prompt settings changes. The next request sends one hidden
 `system-prompt-change` message listing the new text of each changed section and naming any removed sections.
-The session compares the current build with the recorded blocks and all later changes for that model. It compares
+The session compares the current build with the recorded build (`built`, else `blocks`) and all later changes for that model. It compares
 the text in the form the session store keeps. Compaction ends this record and the next request sends the current
-prompt as its leading items. Other models continue to use the restore and hold rules in the table.
+prompt as its leading items. Between uses the session holds no record's entry, data or blocks: it keeps each
+current-epoch record's position in the branch it scanned, holds that branch only weakly, and reads the record's list
+from its entry at each use. So a record's blocks leave memory once its entry goes cold (a compaction moves the record
+before its cut, or a tree move takes it off the active branch), or once the session's entries no longer include it (a
+branch into a new session, a new or switched session), whatever model serves and whichever prune runs. A record still
+cold when used (as after Retry moves the leaf back past a compaction, before the next context build) is read back
+through the cold store at each use: repeat uses of a record the store's cache holds (its 8 most recently read records,
+up to 16 MiB in total) return the same frozen record's list, and a larger record is parsed again at each use, with
+equal values and possibly a different array identity. Other models continue to use the restore and hold rules in the
+table.
 
 An `openai-responses-prefix` custom entry records the first accepted `tools`, `reasoning` and `text.format`
-for an append-only Responses model. Its `modelKey` identifies the model and endpoint. Its `epoch` is empty
-until the first compaction or reset, and then holds the id of that entry. The record includes the tool names
-and which declared tools are no longer available. A strict-schema fallback replaces the recorded `tools` with
-the same declarations without `strict`.
+for an append-only Responses model; a request whose tools carry MCP credentials, or that forces a named tool on a
+host without named tool choice, keeps no prefix and writes no entry of this kind. Its `modelKey` identifies the model and
+endpoint. Its `epoch` is empty until the first compaction or reset, and then holds the id of that entry. The record
+includes the tool names and which declared tools are no longer available. A strict-schema fallback replaces the
+recorded `tools` with the same declarations without `strict`. The session reads these records as it reads the
+append-only `system-prompt` records, by their positions in a branch it holds only weakly, so it keeps none of them in
+memory once its entries no longer include them.
 
 A hidden `additional-tools` custom message records new declarations at their position in the conversation.
 Its details hold the `modelKey`, `epoch` and `tools`. The session first sends a newly added tool in an

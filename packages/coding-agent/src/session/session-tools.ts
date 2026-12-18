@@ -1979,10 +1979,12 @@ export class SessionTools {
 	/**
 	 * Newest valid prompt record a branch view stores for each digest, and how much of it was scanned (as
 	 * {@link #recordedDigestScan}). Holds entries, not their prompts: cold records keep their blocks in the store.
-	 * A branch change replaces this scan; terminal session disposal drops it.
+	 * A branch change replaces this scan; terminal session disposal drops it. Holds the view only weakly: a move into
+	 * another session file that commits no rebuild (a branch into a new session) reads this scan no more, and the left
+	 * view holds every entry of the branch it left, the append-only prompt records included.
 	 */
 	#storedPromptScan:
-		| { branch: readonly SessionEntry[]; scanned: number; entries: Map<string, SessionEntry> }
+		| { view: WeakRef<readonly SessionEntry[]>; scanned: number; entries: Map<string, SessionEntry> }
 		| undefined;
 	#storedToolDefinitionsScans = new WeakMap<readonly SessionEntry[], { scanned: number; tools: Map<string, Tool> }>();
 	/**
@@ -4664,8 +4666,8 @@ export class SessionTools {
 	#storedPromptEntry(digest: string): SessionEntry | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
 		let scan = this.#storedPromptScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, entries: new Map() };
+		if (scan?.view.deref() !== branch) {
+			scan = { view: new WeakRef(branch), scanned: 0, entries: new Map() };
 			this.#storedPromptScan = scan;
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
