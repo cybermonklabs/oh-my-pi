@@ -750,7 +750,7 @@ interface PersistedRosterLatch {
 	 * release also moves the writer generation, the entry changing makes the
 	 * latch old, not stale, and the re-scan that follows offers its
 	 * transcript as parked. A lookup that misses the name meanwhile waits for
-	 * that re-scan ({@link waitForPersistedRosterRefresh}). While that ref
+	 * that re-scan ({@link lookOnceMore}). While that ref
 	 * still exists (a session that switched to another journal), or another
 	 * ref holds the name, the change is stale as for any other entry.
 	 */
@@ -993,16 +993,100 @@ export async function ensurePersistedRoster(
 /**
  * Waits for every background roster re-scan running now to end, so the next
  * {@link ensurePersistedRoster} call answers from what it found; resolves
- * `false` at once when none runs. A lookup that misses a name after a roster
- * call waits here and looks once more: an agent here that just ended is
- * absent until the re-scan its end started offers it as parked. With no
- * re-scan running, the miss stands. Tests use it the same way.
+ * `false` at once when none runs. For tests: a lookup waits through
+ * {@link lookOnceMore}, for its own root only.
  */
 export async function waitForPersistedRosterRefresh(registry: AgentRegistryApi): Promise<boolean> {
 	const running = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterRefreshes];
 	if (!running || running.size === 0) return false;
 	await Promise.all(running);
 	return true;
+}
+
+/** Longest a missed roster lookup waits for the re-scans that would answer it. */
+const LOOKUP_WAIT_DEFAULT_MS = 30_000;
+let lookupWaitMs = LOOKUP_WAIT_DEFAULT_MS;
+
+/** Sets how long a missed roster lookup waits ({@link lookOnceMore}); `undefined` restores the default. */
+export function setRosterLookupWaitForTests(ms: number | undefined): void {
+	lookupWaitMs = ms ?? LOOKUP_WAIT_DEFAULT_MS;
+}
+
+/** The roster a lookup answers from: the caller's session file and the storage its tree is in. */
+export interface RosterLookupScope {
+	sessionFile?: string | null;
+	storage?: SessionStorage;
+}
+
+/**
+ * Look for what a roster lookup needs. When it is missing, wait until the
+ * caller root's settled roster covers every journal writer change from before
+ * this lookup began, then look once more. With the roster already covering
+ * them, the miss stands at once.
+ *
+ * `look` answers `undefined` only when the thing is missing from a search that
+ * covered where it lives. A ref proves a search only for its own paths: the
+ * ref, its transcript, and the output beside that transcript. An agent here
+ * that just ended is absent until a re-scan that read the writer state after
+ * its end offers it as parked, and a nested agent's output dir is listed only
+ * through a ref, so a miss before such a re-scan settles is not an honest
+ * one. A re-scan already running may have read that state before the end: the
+ * wait is that re-scan and, when it does not cover the lookup, at most one
+ * more, which a roster call starts. A re-scan that never settles is waited
+ * for at most {@link LOOKUP_WAIT_DEFAULT_MS}.
+ */
+export async function lookOnceMore<T>(
+	registry: AgentRegistryApi,
+	look: () => T | undefined | Promise<T | undefined>,
+	scope: RosterLookupScope,
+): Promise<T | undefined> {
+	const since = sessionWriterClaimGeneration();
+	const deadline = performance.now() + lookupWaitMs;
+	const found = await look();
+	if (found !== undefined || !scope.sessionFile) return found;
+	if (!(await waitForRosterCovering(registry, scope.sessionFile, scope.storage, since, deadline))) return found;
+	return look();
+}
+
+/**
+ * Wait until the roster of `sessionFile`'s root has settled on a scan that
+ * read the writer generation at `since` or later: the re-scan running now, and
+ * at most one more, which the roster call here starts when the settled latch
+ * is still old. Resolves whether it waited; stops at `deadline`.
+ */
+async function waitForRosterCovering(
+	registry: AgentRegistryApi,
+	sessionFile: string,
+	storage: SessionStorage | undefined,
+	since: number,
+	deadline: number,
+): Promise<boolean> {
+	let waited = false;
+	for (let round = 0; round < 2; round++) {
+		const root = await ensurePersistedRoster(registry, sessionFile, storage);
+		const latch = root
+			? (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root)
+			: undefined;
+		if (!latch?.settled || latch.claimGeneration >= since || !latch.refresh) return waited;
+		waited = true;
+		if (!(await settlesBefore(latch.refresh, deadline))) return waited;
+	}
+	return waited;
+}
+
+/** Whether `promise` settles before `deadline` (`performance.now()` time). */
+async function settlesBefore(promise: Promise<void>, deadline: number): Promise<boolean> {
+	const remaining = deadline - performance.now();
+	if (remaining <= 0) return false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timedOut = new Promise<false>(resolve => {
+		timer = setTimeout(() => resolve(false), remaining);
+	});
+	try {
+		return await Promise.race([promise.then(() => true as const), timedOut]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 /**

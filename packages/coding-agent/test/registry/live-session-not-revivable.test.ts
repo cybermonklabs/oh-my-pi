@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
@@ -21,6 +23,7 @@ import {
 import {
 	ensurePersistedRoster,
 	registerPersistedSubagents,
+	setRosterLookupWaitForTests,
 	waitForPersistedRosterRefresh,
 } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -54,7 +57,9 @@ function gatedStorage() {
 	let gate: Promise<void> = Promise.resolve();
 	let open = () => {};
 	let failNext = false;
+	let onLoad = () => {};
 	storage.load = async () => {
+		onLoad();
 		await gate;
 		if (failNext) {
 			failNext = false;
@@ -74,7 +79,21 @@ function gatedStorage() {
 		failNextLoad(): void {
 			failNext = true;
 		},
+		/** Resolves when a scan next loads a directory: it has started. */
+		nextLoad(): Promise<void> {
+			const loaded = Promise.withResolvers<void>();
+			onLoad = () => {
+				onLoad = () => {};
+				loaded.resolve();
+			};
+			return loaded.promise;
+		},
 	};
+}
+
+/** `promise`'s value, or `"held"` when it has not settled within `ms`. */
+function unlessHeld<T>(promise: Promise<T>, ms = 5_000): Promise<T | "held"> {
+	return Promise.race([promise, Bun.sleep(ms).then(() => "held" as const)]);
 }
 
 /** Counts the listings of `rootFile`'s artifacts directory: one per roster scan of that root. */
@@ -1468,6 +1487,371 @@ describe("a session this process is running is not a revivable transcript", () =
 		// Back on root A, the name means root A's transcript in that call.
 		await ensurePersistedRoster(registry, rootA);
 		expect(registry.get("Lane")?.sessionFile).toBe(laneA);
+		await waitForPersistedRosterRefresh(registry);
+	}, 30_000);
+
+	/**
+	 * Run `id` here (claim its journal, attach a session under its own id),
+	 * let the re-scan that follows meet it running, then end it: close its
+	 * journal and unregister it.
+	 */
+	async function runThenEnd(rootFile: string, id: string, file: string, storage: SessionStorage): Promise<void> {
+		await ensurePersistedRoster(registry, rootFile, storage);
+		const manager = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		expect(registry.attachSession(id, makeFakeSession().session, file)).toBe(true);
+		await ensurePersistedRoster(registry, rootFile, storage);
+		await waitForPersistedRosterRefresh(registry);
+		await manager.close();
+		expect(registry.unregister(id)).toBe(true);
+	}
+
+	/** A root whose subagent `Lead` has a child `Lead.Helper`, whose published output sits beside its transcript. */
+	async function buildNestedTree(tempDir: TempDir) {
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const leadFile = await writeTranscript(path.join(dir, "root"), "Lead", dir);
+		const leadDir = path.join(dir, "root", "Lead");
+		const helperFile = await writeTranscript(leadDir, "Lead.Helper", dir);
+		const helperOutput = path.join(leadDir, "Lead.Helper.md");
+		fs.writeFileSync(helperOutput, "helper output\n");
+		fs.writeFileSync(path.join(leadDir, "Lead.Helper.json"), JSON.stringify({ count: 3 }));
+		return { dir, rootFile, leadFile, leadDir, helperFile, helperOutput };
+	}
+
+	it("reads a nested agent's published output at once while the re-scan its parent's end started is held", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-nested-");
+		resetRegisteredArtifactDirsForTests();
+		const tree = await buildNestedTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		expect(registry.get("Lead.Helper")).toMatchObject({ status: "parked", sessionFile: tree.helperFile });
+		// Lead runs here and ends: its dir is listed only through its ref,
+		// which the held re-scan has not restored.
+		await runThenEnd(tree.rootFile, "Lead", tree.leadFile, gated.storage);
+		gated.hold();
+		const context = { sessionFile: tree.rootFile, storage: gated.storage };
+		const router = InternalUrlRouter.instance();
+		try {
+			const located = await unlessHeld(router.locate("agent://Lead.Helper", context));
+			const resolved = await unlessHeld(router.resolve("agent://Lead.Helper", context));
+			const field = await unlessHeld(router.resolve("agent://Lead.Helper/count", context));
+			expect(registry.get("Lead")).toBeUndefined();
+			expect(located).toBe(tree.helperOutput);
+			expect(resolved === "held" ? resolved : resolved.content).toContain("helper output");
+			expect(field === "held" ? field : JSON.parse(field.content)).toBe(3);
+		} finally {
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("reads a deeper nested agent's published output at once while the re-scan its parent's end started is held", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-deeper-");
+		resetRegisteredArtifactDirsForTests();
+		const tree = await buildNestedTree(tempDir);
+		const helperDir = path.join(tree.leadDir, "Lead.Helper");
+		await writeTranscript(helperDir, "Lead.Helper.Sub", tree.dir);
+		const subOutput = path.join(helperDir, "Lead.Helper.Sub.md");
+		fs.writeFileSync(subOutput, "sub output\n");
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		expect(registry.get("Lead.Helper.Sub")).toMatchObject({ status: "parked" });
+		// Lead runs here; its child Lead.Helper runs and ends.
+		const lead = await SessionManager.open(tree.leadFile, tree.leadDir, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(lead);
+		lead.claimForWriting();
+		expect(registry.attachSession("Lead", makeFakeSession().session, tree.leadFile)).toBe(true);
+		await runThenEnd(tree.rootFile, "Lead.Helper", tree.helperFile, gated.storage);
+		gated.hold();
+		const context = { sessionFile: tree.rootFile, storage: gated.storage };
+		try {
+			const located = await unlessHeld(InternalUrlRouter.instance().locate("agent://Lead.Helper.Sub", context));
+			expect(registry.get("Lead.Helper")).toBeUndefined();
+			expect(located).toBe(subOutput);
+		} finally {
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("waits once for a fresh nested agent that just ended, then reads its output", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-fresh-");
+		resetRegisteredArtifactDirsForTests();
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		fs.mkdirSync(path.join(dir, "root"), { recursive: true });
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, rootFile, gated.storage);
+		// Lead and its child start new here and end back to back.
+		const leadFile = await writeTranscript(path.join(dir, "root"), "Lead", dir);
+		const leadDir = path.join(dir, "root", "Lead");
+		const helperFile = await writeTranscript(leadDir, "Lead.Helper", dir);
+		const helperOutput = path.join(leadDir, "Lead.Helper.md");
+		fs.writeFileSync(helperOutput, "helper output\n");
+		const managers: SessionManager[] = [];
+		for (const [id, file, parentId] of [
+			["Lead", leadFile, MAIN_AGENT_ID],
+			["Lead.Helper", helperFile, "Lead"],
+		] as const) {
+			const manager = await SessionManager.open(file, path.dirname(file), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			manager.claimForWriting();
+			managers.push(manager);
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId,
+				session: makeFakeSession().session,
+				sessionFile: file,
+			});
+		}
+		await ensurePersistedRoster(registry, rootFile, gated.storage);
+		await waitForPersistedRosterRefresh(registry);
+		for (const manager of managers) await manager.close();
+		expect(registry.unregister("Lead.Helper")).toBe(true);
+		expect(registry.unregister("Lead")).toBe(true);
+		// No ref proves Lead.Helper's dir was searched: the read waits for the
+		// held re-scan, then finds the output.
+		gated.hold();
+		const started = gated.nextLoad();
+		const reading = InternalUrlRouter.instance().locate("agent://Lead.Helper", {
+			sessionFile: rootFile,
+			storage: gated.storage,
+		});
+		try {
+			await started;
+			expect(await unlessHeld(reading, 100)).toBe("held");
+		} finally {
+			gated.release();
+		}
+		expect(await reading).toBe(helperOutput);
+	}, 30_000);
+
+	it("answers a registered agent with no output from its progress at once while a re-scan is held", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-progress-");
+		resetRegisteredArtifactDirsForTests();
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const other = await unrelatedWriter(tempDir, "Other", tree.dir);
+		openManagers.push(other);
+		gated.hold();
+		other.claimForWriting();
+		// The re-scan this call starts is held; the read below goes through a
+		// storage that holds nothing, so only a wait for that re-scan holds it.
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const context = { sessionFile: tree.rootFile, storage: new FileSessionStorage() };
+		try {
+			// Lane is parked with no published output: its own dir was searched.
+			const resolved = await unlessHeld(InternalUrlRouter.instance().resolve("agent://Lane", context));
+			expect(resolved).not.toBe("held");
+			expect(resolved === "held" ? resolved : resolved.notes?.[0]).toBe(
+				"No published output; progress from session file (read-only) (parked)",
+			);
+		} finally {
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("serves history://Worker from Worker's transcript, not worker's, while the re-scan Worker's end started is held", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-history-case-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const lowerFile = await writeTranscript(path.join(dir, "root"), "worker", dir);
+		const workerFile = await writeTranscript(path.join(dir, "root"), "Worker", dir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, rootFile, gated.storage);
+		expect(registry.get("worker")?.sessionFile).toBe(lowerFile);
+		await runThenEnd(rootFile, "Worker", workerFile, gated.storage);
+		gated.hold();
+		const started = gated.nextLoad();
+		const locating = InternalUrlRouter.instance().locate("history://Worker", {
+			sessionFile: rootFile,
+			storage: gated.storage,
+		});
+		try {
+			await started;
+			await Bun.sleep(20);
+		} finally {
+			gated.release();
+		}
+		expect(await locating).toBe(workerFile);
+	}, 30_000);
+
+	it("answers a miss at once when the settled roster already covers the lookup, while another root's re-scan is held", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-covered-");
+		const dir = tempDir.path();
+		// Two roots with no name in common, so neither's scan touches the
+		// other's refs.
+		const rootA = await writeTranscript(path.join(dir, "a"), "root", dir);
+		await writeTranscript(path.join(dir, "a", "root"), "Ann", dir);
+		const rootB = await writeTranscript(path.join(dir, "b"), "root", dir);
+		await writeTranscript(path.join(dir, "b", "root"), "Bea", dir);
+		const storageA = new FileSessionStorage();
+		const gatedB = gatedStorage();
+		await ensurePersistedRoster(registry, rootA, storageA);
+		await ensurePersistedRoster(registry, rootB, gatedB.storage);
+		const other = await unrelatedWriter(tempDir, "Other", dir);
+		openManagers.push(other);
+		other.claimForWriting();
+		// Root A's roster settles on a scan after that writer change; root B's
+		// re-scan for it is then held.
+		await ensurePersistedRoster(registry, rootA, storageA);
+		await waitForPersistedRosterRefresh(registry);
+		gatedB.hold();
+		await ensurePersistedRoster(registry, rootB, gatedB.storage);
+		try {
+			const result = await unlessHeld(
+				executeSend(
+					{ registry, senderId: "Worker", sessionFileHint: rootA, storage: storageA },
+					{ to: "Ghost", message: "ping" },
+				),
+			);
+			expect(result).not.toBe("held");
+			expect(result === "held" ? result : result.isError).toBe(true);
+		} finally {
+			gatedB.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("answers a miss after its wait bound when the re-scan it waits for never settles", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-never-settles-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const other = await unrelatedWriter(tempDir, "Other", tree.dir);
+		openManagers.push(other);
+		setRosterLookupWaitForTests(300);
+		gated.hold();
+		other.claimForWriting();
+		try {
+			// The re-scan the send's roster call starts is held for as long as
+			// the send runs: a filesystem that never answers.
+			const result = await unlessHeld(
+				executeSend(
+					{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+					{ to: "Ghost", message: "ping" },
+				),
+			);
+			expect(result).not.toBe("held");
+			expect(result === "held" ? result : result.isError).toBe(true);
+		} finally {
+			setRosterLookupWaitForTests(undefined);
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("delivers to an agent that ended after the running re-scan's second pass met it running", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-second-pass-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const w7File = await writeTranscript(path.join(dir, "root"), "W7", dir);
+		// `Zed` sorts after W7, and its child dir is loaded after W7 is checked.
+		await writeTranscript(path.join(dir, "root"), "Zed", dir);
+		const zedDir = path.join(dir, "root", "Zed");
+		await writeTranscript(zedDir, "Zed.Child", dir);
+		const forced = await unrelatedWriter(tempDir, "Forced", dir);
+		const started = await unrelatedWriter(tempDir, "Started", dir);
+		openManagers.push(forced, started);
+		const storage: SessionStorage = new FileSessionStorage();
+		let armed = false;
+		let zedLoads = 0;
+		const reached = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		storage.load = async scope => {
+			if (!armed || !scope?.dirs?.includes(zedDir)) return;
+			zedLoads++;
+			// A writer change during the first pass: the re-scan scans once more.
+			if (zedLoads === 1) forced.claimForWriting();
+			// The second pass has checked W7, and met it running.
+			if (zedLoads === 2) {
+				reached.resolve();
+				await held.promise;
+			}
+		};
+		await ensurePersistedRoster(registry, rootFile, storage);
+		// W7 is revived, and a re-scan meets it running.
+		const w7 = await SessionManager.open(w7File, path.dirname(w7File), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		w7.claimForWriting();
+		expect(registry.attachSession("W7", makeFakeSession().session, w7File)).toBe(true);
+		await ensurePersistedRoster(registry, rootFile, storage);
+		await waitForPersistedRosterRefresh(registry);
+		// A writer change starts the re-scan whose second pass is held.
+		armed = true;
+		started.claimForWriting();
+		await ensurePersistedRoster(registry, rootFile, storage);
+		await reached.promise;
+		// W7 ends, and a peer sends to it at once. The send checks the recipient,
+		// the roster call checks W7's entry, then the send looks it up: on that
+		// third lookup it has missed and waits.
+		await w7.close();
+		expect(registry.unregister("W7")).toBe(true);
+		const get = registry.get.bind(registry);
+		const missed = Promise.withResolvers<void>();
+		let lookups = 0;
+		const lookup = spyOn(registry, "get").mockImplementation(id => {
+			if (id === "W7" && ++lookups === 3) missed.resolve();
+			return get(id);
+		});
+		try {
+			const sending = executeSend(
+				{ registry, senderId: "Worker", sessionFileHint: rootFile, storage },
+				{ to: "W7", message: "ping" },
+			);
+			await missed.promise;
+			await Bun.sleep(0);
+			held.resolve();
+			const result = await unlessHeld(sending);
+			expect(result === "held" ? result : result.isError).toBeFalsy();
+			expect(revived).toEqual(["W7"]);
+		} finally {
+			lookup.mockRestore();
+			held.resolve();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("answers an absent id as absent at once, and after a re-scan that failed", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-miss-absent-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const context = { sessionFile: tree.rootFile, storage: gated.storage };
+		const send = () =>
+			executeSend(
+				{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+				{ to: "Ghost", message: "ping" },
+			);
+		// No re-scan runs: the miss stands at once.
+		const first = await unlessHeld(send());
+		expect(first === "held" ? first : first.isError).toBe(true);
+		await expect(InternalUrlRouter.instance().resolve("history://Ghost", context)).rejects.toThrow(
+			"Unknown agent: Ghost",
+		);
+		// A writer change starts a re-scan that fails; the send waits for it and
+		// answers absent.
+		const other = await unrelatedWriter(tempDir, "Other", tree.dir);
+		openManagers.push(other);
+		gated.failNextLoad();
+		other.claimForWriting();
+		const second = await unlessHeld(send());
+		expect(second === "held" ? second : second.isError).toBe(true);
 		await waitForPersistedRosterRefresh(registry);
 	}, 30_000);
 

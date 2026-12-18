@@ -25,7 +25,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
-import { ensurePersistedRoster, waitForPersistedRosterRefresh } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
 import { executeSend, isIrcEnabled } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
@@ -380,21 +380,36 @@ export class AgentProtocolHandler implements ProtocolHandler {
 
 	/**
 	 * Scan the caller's output dirs for `<id>.md` ({@link #findOutput}), or
-	 * `undefined` with no dir to scan. An agent here that just ended is absent
-	 * until the re-scan its end started registers it, and its dir with it: when
-	 * the output is missing and no ref holds the id, wait for that re-scan and
-	 * look once more. A registered agent with no output yet answers with its
-	 * progress, so its read never waits.
+	 * `undefined` with no dir to scan. A subagent's output sits beside its
+	 * transcript, so the dir of the target's own `sub` ref is searched last (a
+	 * nested agent's dir is otherwise listed only through its parent's ref,
+	 * which an ended parent loses until a re-scan restores it). A ref then
+	 * proves its output was looked for, and a registered agent with no output
+	 * answers with its progress at once. Only with no output and no ref does
+	 * the read wait for the running re-scan and look once more
+	 * ({@link lookOnceMore}). A main ref's transcript sits in the sessions
+	 * dir, never an output dir, and a seance reads only its source's tree.
 	 */
 	async #scanFor(context: ResolveContext | undefined, id: string): Promise<OutputScan | undefined> {
-		const dirs = await this.#outputDirs(context);
-		const scan = dirs.length > 0 ? await this.#findOutput(dirs, id) : undefined;
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		if (scan?.foundPath || registry.get(id) || !(await waitForPersistedRosterRefresh(AgentRegistry.global()))) {
-			return scan;
-		}
-		const retried = await this.#outputDirs(context);
-		return retried.length > 0 ? await this.#findOutput(retried, id) : undefined;
+		const seance = Boolean(context?.session?.seanceSourceArtifactsDir);
+		let scan: OutputScan | undefined;
+		const scope = { sessionFile: context?.sessionFile, storage: context?.storage };
+		await lookOnceMore(
+			AgentRegistry.global(),
+			async () => {
+				const dirs = await this.#outputDirs(context);
+				const ref = seance ? undefined : registry.get(id);
+				if (ref?.kind === "sub" && ref.sessionFile) {
+					const ownDir = path.dirname(ref.sessionFile);
+					if (!dirs.includes(ownDir)) dirs.push(ownDir);
+				}
+				scan = dirs.length > 0 ? await this.#findOutput(dirs, id) : undefined;
+				return scan?.foundPath !== undefined || ref !== undefined || seance ? true : undefined;
+			},
+			scope,
+		);
+		return scan;
 	}
 
 	/**
