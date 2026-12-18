@@ -200,6 +200,13 @@ pub fn recv_would_block(reads: u32) {
 	imp::RECV_WOULD_BLOCK.set(reads);
 }
 
+/// Whether `e` says a macOS socket pair's drain found bytes queued but the
+/// receive lock held by a child (`Drain::recv_queued`): the pipe is busy, not
+/// empty. Never on other systems.
+pub fn busy(e: &io::Error) -> bool {
+	e.kind() == io::ErrorKind::ResourceBusy
+}
+
 #[cfg(unix)]
 mod imp {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
@@ -226,12 +233,13 @@ mod imp {
 	pub struct Timer(pub(super) TimerImp);
 
 	/// macOS, a socket pair's drain: how many times a read that says
-	/// `WouldBlock` with bytes queued is made again at once
-	/// ([`Drain::recv_queued`]).
+	/// `WouldBlock` with bytes queued is made again at once before it says
+	/// the socket is busy ([`Drain::recv_queued`]).
 	#[cfg(target_os = "macos")]
-	const LOCK_SPINS: u32 = 64;
-	/// macOS, a socket pair's drain: how long after its spins such a read is
-	/// made again every millisecond before it says `WouldBlock`.
+	const LOCK_SPINS: u32 = 16;
+	/// macOS, a socket pair's drain at the feed's drop: how long a busy socket
+	/// is read again, every millisecond, before the bytes it still holds are
+	/// left to the children ([`Drain::take_now`]).
 	#[cfg(target_os = "macos")]
 	const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -300,22 +308,23 @@ mod imp {
 			(&self.file).read(buf)
 		}
 
-		/// macOS, a socket pair: a `recv` with `MSG_DONTWAIT`, made again
-		/// while it says `WouldBlock` with bytes queued, so no read, live or at
-		/// the feed's drop, takes queued bytes for none. XNU answers
+		/// macOS, a socket pair: a `recv` with `MSG_DONTWAIT`. XNU answers
 		/// `EWOULDBLOCK` with bytes queued while a child holds the receive
-		/// buffer's lock to copy bytes out: `sblock` does not wait for it
-		/// under `MSG_DONTWAIT` (`SBLOCKWAIT`, `bsd/kern/uipc_socket.c` 1843,
-		/// 3410 in xnu-12377.121.6). A reader asleep holds no lock (3484); one
-		/// copying holds it only for the copy. So the read is made again at
-		/// once [`LOCK_SPINS`] times, then every millisecond until
-		/// [`LOCK_WAIT`] has passed, and only then says `WouldBlock`, with the
-		/// bytes still queued for the children. A `WouldBlock` with nothing
-		/// queued comes back at once.
+		/// buffer's lock to copy bytes out: `sblock` does not wait for it under
+		/// `MSG_DONTWAIT` (`SBLOCKWAIT`, `bsd/kern/uipc_socket.c` 1843, 3410 in
+		/// xnu-12377.121.6). A reader asleep in a plain read holds no lock
+		/// (3484), one copying holds it for the copy, but one asleep in a
+		/// `MSG_WAITALL` read keeps it (3780-3818), stopped or not. So while
+		/// the read says `WouldBlock` with bytes queued it is made again at
+		/// once, [`LOCK_SPINS`] times, and then says the socket is busy
+		/// (`ResourceBusy`, [`busy`](super::busy)): never `WouldBlock`, which
+		/// means empty. It does not wait: the caller parks a live read on a timer
+		/// (`Feed::park_busy`) and the drop waits a bounded time
+		/// ([`Self::take_now`]). A `WouldBlock` with nothing queued comes back
+		/// at once.
 		#[cfg(target_os = "macos")]
 		fn recv_queued(&self, buf: &mut [u8]) -> io::Result<usize> {
 			let mut spins = 0;
-			let mut waiting: Option<std::time::Instant> = None;
 			loop {
 				#[cfg(test)]
 				let hooked = RECV_WOULD_BLOCK.get() > 0;
@@ -344,14 +353,8 @@ mod imp {
 						if spins < LOCK_SPINS {
 							spins += 1;
 							std::thread::yield_now();
-						} else if waiting
-							.get_or_insert_with(std::time::Instant::now)
-							.elapsed()
-							< LOCK_WAIT
-						{
-							std::thread::sleep(std::time::Duration::from_millis(1));
 						} else {
-							return Err(e);
+							return Err(io::ErrorKind::ResourceBusy.into());
 						}
 					},
 					got => return got,
@@ -363,7 +366,8 @@ mod imp {
 		/// `WouldBlock` while it holds nothing and a writer may still write,
 		/// `Ok(0)` at end of file. macOS: `WouldBlock` whenever it holds
 		/// nothing, end of file too, as the read that would report it takes
-		/// it from the children ([`reclaim`]).
+		/// it from the children ([`reclaim`]); a socket pair that holds bytes
+		/// a child's read keeps locked says it is busy ([`busy`](super::busy)).
 		pub fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
 			#[cfg(target_os = "macos")]
 			if self.available() == 0 {
@@ -413,13 +417,18 @@ mod imp {
 			usize::try_from(n).unwrap_or(0)
 		}
 
-		/// Append what the pipe holds now to `back`, without waiting; how
-		/// many bytes that was. macOS: it reads only while the pipe holds
-		/// bytes, so it never makes the read that reports a FIFO's end of file
-		/// and takes it from the children ([`reclaim`]); a socket pair's read
-		/// waits out a child's hold of its lock ([`Self::recv_queued`]).
+		/// Append what the pipe holds now to `back`; how many bytes that was.
+		/// macOS: it reads only while the pipe holds bytes, so it never makes
+		/// the read that reports a FIFO's end of file and takes it from the
+		/// children ([`reclaim`]). A busy socket pair ([`busy`](super::busy)) is
+		/// read again every millisecond for up to [`LOCK_WAIT`] in all; the bytes
+		/// it still holds then are left to the children that share it: the child
+		/// whose read holds the lock gets them, and any it leaves go with the
+		/// socket's last close.
 		fn take_now(&self, back: &mut Vec<u8>, buf: &mut [u8]) -> usize {
 			let mut took = 0;
+			#[cfg(target_os = "macos")]
+			let mut held: Option<std::time::Instant> = None;
 			loop {
 				#[cfg(target_os = "macos")]
 				if self.available() == 0 {
@@ -431,6 +440,13 @@ mod imp {
 						took += n;
 					},
 					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+					#[cfg(target_os = "macos")]
+					Err(e)
+						if super::busy(&e)
+							&& held.get_or_insert_with(std::time::Instant::now).elapsed() < LOCK_WAIT =>
+					{
+						std::thread::sleep(std::time::Duration::from_millis(1));
+					},
 					_ => return took,
 				}
 			}

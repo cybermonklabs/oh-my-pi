@@ -238,7 +238,8 @@ impl Shared {
 	/// pipe by it, [`Reach`]); a feed made already keeps its kind, in both
 	/// directions. An extra fd of a child that an earlier child (or this one,
 	/// whose stdin is set up first) inherited from the same object is the
-	/// socket pair, and a path opens it only while bytes are queued. A stdin
+	/// socket pair, which a path no longer opens once it has ended with
+	/// nothing queued (see [`Feed`]). A stdin
 	/// fed from an object an earlier child got as an extra fd is the FIFO,
 	/// with its many-readers limit: after `exec 3< <(p)`, a background
 	/// external gets fd 3 as an extra fd (every open fd above 2 without

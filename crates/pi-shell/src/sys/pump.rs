@@ -196,6 +196,14 @@ const KICK_FIRST: std::time::Duration = std::time::Duration::from_millis(1);
 #[cfg(target_os = "macos")]
 const KICKS: u32 = 11;
 
+/// macOS: how long a live read of a busy socket pair waits before it reads
+/// again first ([`Feed::park_busy`]); each later wait is twice as long.
+#[cfg(target_os = "macos")]
+const BUSY_FIRST: std::time::Duration = std::time::Duration::from_millis(1);
+/// macOS: the longest wait between two reads of a busy socket pair.
+#[cfg(target_os = "macos")]
+const BUSY_MOST: std::time::Duration = std::time::Duration::from_millis(64);
+
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
 	/// Tests: how long the thread runs late between arming a kick's timer
@@ -667,9 +675,17 @@ pub enum Reach {
 /// after any reader that dropped its lock has taken it again
 /// (`unp_disconnect`, `bsd/kern/uipc_usrreq.c` 1640-1739, `UNP_DONTDISCONNECT`
 /// 241-251) and leaves `SS_CANTRCVMORE` set for good: every reader gets the
-/// end of file, however many there are, and no kick is made. The shell's own
-/// reads (the drain) wait out a child that holds the socket's receive lock
-/// while it copies bytes out, up to 1 s ([`os::Drain`]).
+/// end of file, however many there are, and no kick is made.
+///
+/// The shell's own reads of a socket pair (the drain) can find bytes queued
+/// and the receive lock held by a child's read: a plain read holds it while
+/// it copies bytes out, and a `MSG_WAITALL` read keeps it while it sleeps,
+/// stopped or not (`bsd/kern/uipc_socket.c` 3780-3818). The socket is then
+/// busy, not empty ([`os::busy`]). A live read waits for the queued bytes,
+/// which come first, for as long as the lock is held: it returns pending and
+/// reads again on a timer ([`Feed::park_busy`]), holding neither a thread nor
+/// the feed's lock. The feed's drop reads a busy socket again for up to 1 s
+/// (`os::Drain::take_now`).
 ///
 /// Known limits of a socket pair feed, on macOS only:
 /// - The children see a socket: `[ -S /dev/stdin ]` holds, `[ -p /dev/stdin ]`
@@ -693,6 +709,13 @@ pub enum Reach {
 ///   returns, so a spawn on another thread in between can carry our write end
 ///   into its program, which then holds the stream open; every macOS `io::pipe`
 ///   and the `n<>` socket pair already have this window.
+/// - Bytes still queued when the feed is dropped, after the drop's 1 s wait for
+///   a busy socket, are not given back to the engine object: they stay with the
+///   children that share the socket. The child whose read holds the lock gets
+///   them; any no child reads go with the socket's last close.
+/// - A live read of a busy socket waits as long as a child's read holds the
+///   lock: a stopped child asleep in a `MSG_WAITALL` read keeps the shell's
+///   read of the same engine object waiting until it runs again.
 pub struct Feed {
 	/// The child's end.
 	read:   fs::File,
@@ -729,12 +752,24 @@ struct FeedState {
 	/// macOS: how many kicks the feed has made.
 	#[cfg(target_os = "macos")]
 	kicked:  u32,
+	/// macOS: while a live read waits for a busy socket pair
+	/// ([`Feed::park_busy`]), the timer that wakes it and the wait it was
+	/// armed for.
+	#[cfg(target_os = "macos")]
+	busy:    Option<Busy>,
 }
 
 /// macOS: a feed's next kick ([`Feed::kick`]): its timer and the wait it
 /// was armed for.
 #[cfg(target_os = "macos")]
 struct Kick {
+	timer: os::Timer,
+	every: std::time::Duration,
+}
+
+/// macOS: a live read's wait for a busy socket pair ([`Feed::park_busy`]).
+#[cfg(target_os = "macos")]
+struct Busy {
 	timer: os::Timer,
 	every: std::time::Duration,
 }
@@ -762,6 +797,8 @@ impl Feed {
 				kick: None,
 				#[cfg(target_os = "macos")]
 				kicked: 0,
+				#[cfg(target_os = "macos")]
+				busy: None,
 			}),
 			wakers,
 			waker,
@@ -916,6 +953,59 @@ impl Feed {
 	const fn drain_open(st: &FeedState) -> bool {
 		!cfg!(target_os = "macos") || st.pipe.is_some()
 	}
+
+	/// A live read found the socket pair busy: bytes queued, a child's read
+	/// holding the receive lock ([`os::busy`]). The read is pending, not
+	/// empty: a timer wakes `cx` to read again, first after [`BUSY_FIRST`],
+	/// then twice as long each time, at most every [`BUSY_MOST`], for as long
+	/// as the socket stays busy. No thread waits and the feed's lock is let go
+	/// on return, so other holders poll the pump meanwhile. Where the timer
+	/// cannot be armed, `cx` is woken at once.
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(clippy::needless_pass_by_ref_mut, reason = "only a macOS socket pair is ever busy")
+	)]
+	fn park_busy(st: &mut FeedState, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+		#[cfg(target_os = "macos")]
+		{
+			let busy = st
+				.busy
+				.get_or_insert_with(|| Busy { timer: os::Timer::after(BUSY_FIRST), every: BUSY_FIRST });
+			loop {
+				match busy.timer.poll_due(cx) {
+					Poll::Pending => return Poll::Pending,
+					Poll::Ready(Ok(())) => {
+						busy.every = (busy.every * 2).min(BUSY_MOST);
+						busy.timer = os::Timer::after(busy.every);
+					},
+					Poll::Ready(Err(_)) => break,
+				}
+			}
+		}
+		#[cfg(not(target_os = "macos"))]
+		let _ = st;
+		cx.waker().wake_by_ref();
+		Poll::Pending
+	}
+
+	/// A read that found the socket pair not busy: the next busy wait starts
+	/// again at [`BUSY_FIRST`].
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(
+			clippy::needless_pass_by_ref_mut,
+			clippy::missing_const_for_fn,
+			reason = "only a macOS socket pair is ever busy"
+		)
+	)]
+	fn unpark(st: &mut FeedState) {
+		#[cfg(target_os = "macos")]
+		{
+			st.busy = None;
+		}
+		#[cfg(not(target_os = "macos"))]
+		let _ = st;
+	}
 }
 
 impl FeedRead for Feed {
@@ -943,14 +1033,21 @@ impl FeedRead for Feed {
 			return next(cx, buf);
 		}
 		// What the pipe holds, without a readiness wait: a read that finds the
-		// feed empty goes on to `next`, whose own wait wakes it.
+		// feed empty goes on to `next`, whose own wait wakes it. A busy socket
+		// pair holds bytes that come first: the read waits for them
+		// ([`Self::park_busy`]), however long a child's read keeps them.
 		if Self::drain_open(&st) {
 			match drain.read_now(buf) {
+				Err(e) if os::busy(&e) => return Self::park_busy(&mut st, cx),
 				Ok(0) => {},
-				Ok(n) => return Poll::Ready(Ok(n)),
+				Ok(n) => {
+					Self::unpark(&mut st);
+					return Poll::Ready(Ok(n));
+				},
 				Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
 				Err(e) => return Poll::Ready(Err(e)),
 			}
+			Self::unpark(&mut st);
 		}
 		if st.chunk.pending().is_empty() {
 			// The pump holds nothing: the object's next bytes are its own, read
@@ -967,6 +1064,7 @@ impl FeedRead for Feed {
 			return next(cx, buf);
 		}
 		match drain.poll_read(cx, buf) {
+			Poll::Ready(Err(e)) if os::busy(&e) => Self::park_busy(&mut st, cx),
 			Poll::Ready(Ok(0)) | Poll::Pending => Poll::Pending,
 			read => read,
 		}
@@ -2108,11 +2206,11 @@ mod tests {
 	// Failure mode (macOS): at the feed's drop, a socket pair whose reads kept
 	// saying `WouldBlock` with bytes queued past a fixed count of retries was
 	// given up on, and the queued bytes closed with it. Here 80 reads say
-	// `WouldBlock`: more than the 64 made at once, so 16 more come at 1 ms
-	// intervals, a hold well inside the 1 s bound even where a 1 ms sleep
-	// takes several (with 200, 5 of 20 runs on the macOS runner passed the
-	// bound, platform checks run 50363678801). The bytes must come back, then
-	// the engine pipe's next.
+	// `WouldBlock`: more than a read's 16 at once, so the drop reads the busy
+	// socket again at 1 ms intervals, a hold well inside its 1 s wait (with 200
+	// and round 11's spins, 5 of 20 runs on the macOS runner passed the wait,
+	// platform checks run 50363678801). The bytes must come back, then the
+	// engine pipe's next.
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn a_socket_feeds_drop_waits_out_a_lock_held_past_its_spins() {
@@ -2123,30 +2221,110 @@ mod tests {
 		assert_eq!(read_through(&read, 6), b"abcdef", "the queued bytes came back first");
 	}
 
-	// The bound (macOS): a socket pair whose reads say `WouldBlock` with bytes
-	// queued for ever (a hold that never ends) is read again for 1 s and then
-	// says `WouldBlock`, not sooner and not much later, with the bytes still
-	// queued; once the hold ends, the next read takes them.
+	// Failure mode (macOS): a live read of a socket pair whose bytes a child's
+	// read keeps locked past a fixed wait took the socket for empty and gave
+	// the engine pipe's later bytes first (`def` before `abc`), after holding
+	// its thread for the wait. Here every read says `WouldBlock` with `abc`
+	// queued and `def` in the engine pipe: the read must say pending within
+	// 500 ms, give nothing yet, wake its waker on a timer, and once the hold
+	// ends give `abc`, then `def`.
 	#[cfg(target_os = "macos")]
 	#[test]
-	fn a_socket_feeds_read_says_wouldblock_after_its_bound_with_the_bytes_still_queued() {
-		use std::time::{Duration, Instant};
-		let (_read, _write, feed) = fed_abc_then_def(Reach::Inherited);
-		let drain = feed.drain.as_ref().expect("a drain");
+	fn a_live_read_of_a_busy_socket_feed_waits_and_takes_the_queued_bytes_first() {
+		use std::{
+			sync::atomic::Ordering,
+			time::{Duration, Instant},
+		};
+		let (read, _write, _feed) = fed_abc_then_def(Reach::Inherited);
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(Arc::clone(&woken));
+		let mut cx = Context::from_waker(&waker);
 		let mut buf = [0u8; 16];
 		os::recv_would_block(u32::MAX);
 		let started = Instant::now();
-		let got = drain.read_now(&mut buf).map_err(|e| e.kind());
+		let first = read
+			.poll_read(&mut cx, &mut buf)
+			.map_ok(|n| buf[..n].to_vec());
+		let took = started.elapsed();
+		let mut wakes = 0;
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while wakes < 3 && Instant::now() < deadline {
+			if woken.0.swap(false, Ordering::SeqCst) {
+				wakes += 1;
+				assert!(
+					read.poll_read(&mut cx, &mut buf).is_pending(),
+					"a read while the socket stays busy"
+				);
+			}
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		os::recv_would_block(0);
+		assert!(first.is_pending(), "the first read of the busy socket: {first:?}");
+		assert!(took < Duration::from_millis(500), "the first read held its thread {took:?}");
+		assert_eq!(wakes, 3, "the timer woke the waiting read");
+		assert_eq!(read_through(&read, 6), b"abcdef", "the queued bytes came first");
+	}
+
+	// Failure mode (macOS): a live read of a busy socket pair waited on the
+	// polling thread with the feed's lock held, so another holder's poll of
+	// the pump waited as long. Here the read finds the socket busy (every read
+	// says `WouldBlock` with bytes queued) while another thread, 50 ms on,
+	// polls the feed: that poll must end within 500 ms, as must the read.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_read_waiting_for_a_busy_socket_feed_holds_no_lock() {
+		use std::time::{Duration, Instant};
+		let (read, _write, feed) = fed_abc_then_def(Reach::Inherited);
+		let other = Arc::clone(&feed);
+		let poller = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(50));
+			let started = Instant::now();
+			other.poll(&Context::from_waker(Waker::noop()), &mut WaitKey::default());
+			started.elapsed()
+		});
+		let mut noop = Context::from_waker(Waker::noop());
+		let mut buf = [0u8; 16];
+		os::recv_would_block(u32::MAX);
+		let started = Instant::now();
+		let got = read
+			.poll_read(&mut noop, &mut buf)
+			.map_ok(|n| buf[..n].to_vec());
 		let took = started.elapsed();
 		os::recv_would_block(0);
-		assert_eq!(got, Err(io::ErrorKind::WouldBlock));
+		let polled = poller.join().expect("the other holder's poll");
+		assert!(got.is_pending(), "the read of the busy socket: {got:?}");
+		assert!(took < Duration::from_millis(500), "the read took {took:?}");
+		assert!(polled < Duration::from_millis(500), "the other holder's poll waited {polled:?}");
+	}
+
+	// A known limit, pinned (macOS): bytes a busy socket pair still holds
+	// when the feed is dropped, after the drop's 1 s wait, stay with the
+	// children that share the socket; they do not come back to the engine
+	// object. Here every read says `WouldBlock` with `abc` queued: the drop
+	// waits about 1 s (not under 900 ms, not over 5 s), the engine pipe then
+	// gives `def` alone, and a child's end gives `abc` and end of file.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_socket_feeds_drop_leaves_bytes_held_past_its_wait_to_the_children() {
+		use std::{
+			io::Read as _,
+			time::{Duration, Instant},
+		};
+		let (read, _write, feed) = fed_abc_then_def(Reach::Inherited);
+		let mut child = feed.child_end().expect("the child's end");
+		os::recv_would_block(u32::MAX);
+		let started = Instant::now();
+		drop(feed);
+		let took = started.elapsed();
+		os::recv_would_block(0);
 		assert!(
-			took >= Duration::from_secs(1) && took < Duration::from_secs(5),
-			"gave up after {took:?}"
+			took >= Duration::from_millis(900) && took < Duration::from_secs(5),
+			"the drop waited {took:?}"
 		);
-		assert_eq!(drain.available(), 3, "the bytes stayed queued");
-		assert_eq!(drain.read_now(&mut buf).expect("the queued bytes"), 3);
-		assert_eq!(&buf[..3], b"abc");
+		assert_eq!(read_through(&read, 3), b"def", "the engine pipe's own bytes");
+		let mut kept = Vec::new();
+		child.read_to_end(&mut kept).expect("the child's end");
+		assert_eq!(kept, b"abc", "the queued bytes stayed with the children");
 	}
 
 	/// macOS: run `/bin/sh -c script` with `stdin` and its stderr on its
