@@ -1471,6 +1471,7 @@ fn connect_remote(
 				relative_paths: opts.relative_paths > 0,
 				af_hint: opts.af_hint,
 				env: &[],
+				connect_deadline: None,
 				logger,
 			};
 			Ok((transport::spawn_shell(&io.child, &cfg, Arc::clone(&io.cancel))?, None))
@@ -1481,6 +1482,9 @@ fn connect_remote(
 					.at("main.c", 1981));
 			}
 			let contimeout = (opts.connect_timeout > 0).then(|| Duration::from_secs(opts.connect_timeout as u64));
+			// Over a remote shell, `--contimeout` bounds the shell's spawn and
+			// the daemon's greeting, as upstream's does: the clock starts here.
+			let connect_deadline = contimeout.map(|t| Instant::now() + t);
 			let mut conn = if ops.daemon_over_shell {
 				if host.starts_with('-') {
 					return Err(RsyncError::new(RERR_SYNTAX, "Invalid remote host: hostnames may not start with '-'.")
@@ -1504,6 +1508,7 @@ fn connect_remote(
 					relative_paths: opts.relative_paths > 0,
 					af_hint: opts.af_hint,
 					env: &port_env,
+					connect_deadline,
 					logger,
 				};
 				transport::spawn_shell(&io.child, &cfg, Arc::clone(&io.cancel))?
@@ -1522,7 +1527,11 @@ fn connect_remote(
 				};
 				transport::connect_tcp(&tcfg, &io.child, Arc::clone(&io.cancel))?
 			};
-			let deadline = if ops.daemon_over_shell { contimeout.map(|t| Instant::now() + t) } else { None };
+			let deadline = if ops.daemon_over_shell {
+				connect_deadline
+			} else {
+				None
+			};
 			let password = opts.password_file.as_deref().map(|p| io.resolve(p));
 			let early = opts.early_input_file.as_deref().map(|p| io.resolve(p));
 			let snapshot = opts.clone();

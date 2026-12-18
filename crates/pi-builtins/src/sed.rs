@@ -7993,7 +7993,7 @@ fn re_or_saved_re<'a>(
 }
 
 #[cfg(unix)]
-fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
+fn shell_command(cmd: &str, host: &Host) -> io::Result<crate::host::CancellableTool> {
 	let mut c = ProcessCommand::new("sh");
 	c.arg("-c").arg(cmd);
 	// `output()` captures the child's stdio instead of inheriting the TUI's.
@@ -8001,7 +8001,7 @@ fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
 	c.env_clear().envs(host.env());
 	// On Linux `sh` gets the OOM adjustment of tool processes.
 	crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
-	Ok(c)
+	Ok(crate::host::CancellableTool { command: c, cancel: host.cancel_flag() })
 }
 
 #[cfg(windows)]
@@ -9491,6 +9491,63 @@ mod tests {
 			let err = capture.err();
 			assert_ne!(status, 0, "{err}");
 			assert!(err.contains(&format!("failed to execute shell command: {error}")), "{err}");
+		}
+	}
+
+	/// Failure mode: `s///e` reports "failed to execute shell command: Text
+	/// file busy" for an `sh` the kernel refuses as busy (a child another
+	/// session forked as the shell wrote it still holds a copy of the write
+	/// descriptor), where the shell runs once the holder lets go, here at the
+	/// spawn's first wait. A kernel that runs a held program (gVisor) runs it
+	/// at once.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn builtin_execute_substitution_runs_a_busy_shell_once_its_holder_lets_go() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let sh = dir.path().join("sh");
+		crate::testprog::write(&sh, "#!/bin/sh\necho shell ran\n");
+		let (mut host, capture) = Host::for_test("sed", "run true\n", "/");
+		host.set_test_var("PATH", dir.path().to_str().unwrap());
+		crate::testprog::let_go_at_busy_wait(crate::testprog::Holder::new(&sh));
+		let status = Sed { matches: test_matches(&["s/^run //e"]) }.run(&mut host);
+		let waited = crate::testprog::take_busy_waits();
+		assert_eq!((status, capture.out().as_str(), capture.err().as_str()), (0, "shell ran\n", ""));
+		assert_eq!(waited, if refused { vec![1] } else { vec![] }, "refused: {refused}");
+	}
+
+	/// Failure mode: `timeout N sed 's/…/…/e'`, cancelled while sed waits for
+	/// a busy `sh`, waits on and then runs the user's command after the
+	/// deadline. Here the cancel comes at the first wait and the holder lets
+	/// go right after it: the shell must not run. A kernel that runs a held
+	/// program (gVisor) runs it at once.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn builtin_execute_substitution_cancelled_while_its_shell_is_busy_runs_no_shell() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let sh = dir.path().join("sh");
+		crate::testprog::write(&sh, "#!/bin/sh\n: > \"$0.ran\"\necho shell ran\n");
+		let (mut host, _capture) = Host::for_test("sed", "run true\n", "/");
+		host.set_test_var("PATH", dir.path().to_str().unwrap());
+		let cancel = host.cancel_flag_for_test();
+		crate::testprog::at_first_busy_wait(move || {
+			cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+		});
+		crate::testprog::let_go_at_busy_wait(crate::testprog::Holder::new(&sh));
+		let status = Sed { matches: test_matches(&["s/^run //e"]) }.run(&mut host);
+		let waited = crate::testprog::take_busy_waits();
+		let ran = dir.path().join("sh.ran").exists();
+		if refused {
+			assert_eq!(
+				(status != 0, waited, ran),
+				(true, vec![1], false),
+				"(failed, waits, the shell ran) after the cancel"
+			);
+		} else {
+			assert_eq!((waited, ran), (vec![], true));
 		}
 	}
 

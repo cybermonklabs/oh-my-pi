@@ -99,7 +99,14 @@ pub(crate) fn connect_tcp(
 			);
 			logger.rprintf(LogCode::Info, line.as_bytes());
 		}
-		return sock_exec(&prog, shell.as_deref(), env, cancel, logger);
+		// rsync starts the connect program with no `--contimeout` (its alarm
+		// bounds only a direct connect), and so does the first try here; the
+		// timeout bounds only the waits for a program the kernel refuses as
+		// busy, which rsync, which does not wait, needs no bound for.
+		let deadline = cfg
+			.connect_timeout
+			.map(|t| crate::host::Deadline::retries(Instant::now() + t));
+		return sock_exec(&prog, shell.as_deref(), env, cancel, deadline, logger);
 	}
 	if logger.levels().debug(Debug::Connect) >= 1 {
 		let line = format!("opening tcp connection to {} port {}\n", cfg.host, cfg.port);
@@ -532,12 +539,15 @@ fn expand_connect_prog(prog: &str, host: &str) -> String {
 
 /// Runs `prog` through the shell with its stdin/stdout on our connection: a
 /// loopback TCP socket pair on unix (so a `rsync --daemon` helper sees a real
-/// TCP peer, as with upstream), pipes on Windows.
+/// TCP peer, as with upstream), pipes on Windows. A program the kernel
+/// refuses as busy is waited for until `cancel` is set; no try after a wait
+/// starts past `deadline`.
 fn sock_exec(
 	prog: &str,
 	shell: Option<&str>,
 	env: &ChildEnv,
 	cancel: Arc<AtomicBool>,
+	deadline: Option<crate::host::Deadline>,
 	logger: &Logger,
 ) -> Result<Connection, RsyncError> {
 	let role = logger.role();
@@ -572,13 +582,14 @@ fn sock_exec(
 		let theirs_out = theirs.try_clone().map_err(|err| fork_error(&err))?;
 		cmd.stdin(std::process::Stdio::from(OwnedFd::from(theirs)));
 		cmd.stdout(std::process::Stdio::from(OwnedFd::from(theirs_out)));
-		let spawned = cmd.spawn();
+		let spawned = crate::host::spawn_tool(&cancel, deadline, || cmd.spawn());
 		drop(cmd);
 		let ctl = ConnCtl::default();
 		let child = match spawned {
-			Ok(child) => {
-				Some(super::ChildGuard::new(env, child, Arc::clone(&cancel), false, role))
-			}
+			Ok(child) => Some(super::ChildGuard::new(env, child, Arc::clone(&cancel), false, role)),
+			Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+				return Err(RsyncError::cancelled());
+			},
 			// The program could not start: upstream's helper exits at once and
 			// the client sees the connection close.
 			Err(_) => None,
@@ -589,7 +600,13 @@ fn sock_exec(
 	#[cfg(windows)]
 	{
 		let ctl = ConnCtl::default();
-		super::spawn_piped(env, cmd, true, &cancel, &ctl, false, role).map_err(|err| fork_error(&err))
+		super::spawn_piped(env, cmd, true, &cancel, deadline, &ctl, false, role).map_err(|err| {
+			if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+				RsyncError::cancelled()
+			} else {
+				fork_error(&err)
+			}
+		})
 	}
 }
 
@@ -826,6 +843,39 @@ mod tests {
 		let (mut host, _) = crate::host::Host::for_test("rsync", "", std::env::temp_dir());
 		host.set_test_var("PATH", "/usr/bin:/bin");
 		let mut conn = connect_tcp(&cfg, &host.child_env(), Arc::new(AtomicBool::new(false))).unwrap();
+		conn.writer.write_all(b"ping\n").unwrap();
+		let mut got = [0u8; 22];
+		conn.reader.read_exact(&mut got).unwrap();
+		assert_eq!(&got, b"host=example.org\nping\n");
+		conn.finish().unwrap();
+	}
+
+	/// Failure mode: `RSYNC_CONNECT_PROG` with a `--contimeout` already gone
+	/// is refused, where rsync starts the connect program whatever the
+	/// timeout (its alarm bounds only a direct connect). The program must
+	/// start and talk.
+	#[cfg(unix)]
+	#[test]
+	fn connect_prog_starts_past_its_contimeout_as_rsync_does() {
+		let (logger, _) = quiet_logger();
+		let env = |key: &str| match key {
+			"RSYNC_CONNECT_PROG" => Some("printf 'host=%s\\n' %H; cat".to_owned()),
+			_ => None,
+		};
+		let cfg = TcpConfig {
+			host:            "example.org",
+			port:            873,
+			bind_address:    None,
+			af_hint:         0,
+			sockopts:        None,
+			connect_timeout: Some(Duration::ZERO),
+			getenv:          &env,
+			logger:          &logger,
+		};
+		let (mut host, _) = crate::host::Host::for_test("rsync", "", std::env::temp_dir());
+		host.set_test_var("PATH", "/usr/bin:/bin");
+		let mut conn =
+			connect_tcp(&cfg, &host.child_env(), Arc::new(AtomicBool::new(false))).unwrap();
 		conn.writer.write_all(b"ping\n").unwrap();
 		let mut got = [0u8; 22];
 		conn.reader.read_exact(&mut got).unwrap();

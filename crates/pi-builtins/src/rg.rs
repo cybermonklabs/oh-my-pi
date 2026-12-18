@@ -1403,9 +1403,16 @@ struct Decompressor {
 }
 
 impl Decompressor {
-	/// Spawns `command` with piped output and, when `piped_stdin`, a piped stdin to feed.
-	/// On Linux the decompressor gets the OOM adjustment of tool processes.
-	fn spawn(mut command: std::process::Command, piped_stdin: bool) -> io::Result<Self> {
+	/// Spawns `command` with piped output and, when `piped_stdin`, a piped stdin
+	/// to feed. On Linux the decompressor gets the OOM adjustment of tool
+	/// processes. A decompressor the kernel refuses as busy is tried again after
+	/// waits on the runtime's timers ([`crate::host::spawn_tool_async`]): a
+	/// dropped search starts nothing more, and none starts once `halt` is set.
+	async fn spawn(
+		mut command: std::process::Command,
+		piped_stdin: bool,
+		halt: &AtomicBool,
+	) -> io::Result<Self> {
 		crate::host::tool_process(&mut command, None, crate::host::ToolEnv::Inherited);
 		let mut command = tokio::process::Command::from(command);
 		command
@@ -1413,7 +1420,8 @@ impl Decompressor {
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
 			.kill_on_drop(true);
-		let mut child = command.spawn()?;
+		let mut child =
+			crate::host::spawn_tool_async(|| halt.load(Ordering::Relaxed), || command.spawn()).await?;
 		let stdout = child.stdout.take();
 		let mut stderr = child.stderr.take().ok_or_else(|| io::Error::other("decompressor stderr missing"))?;
 		let stderr = Aborting::spawn(async move {
@@ -1610,6 +1618,15 @@ impl Drop for HaltOnDrop {
 	}
 }
 
+/// A spawned task, aborted when dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
 fn check_halt(halt: &AtomicBool) -> io::Result<()> {
 	if halt.load(Ordering::Relaxed) {
 		Err(io::Error::other("search halted"))
@@ -1679,7 +1696,7 @@ async fn search_path<M: Matcher + Send + Sync + 'static, W: Write>(
 	if let Some((session, root)) = beneath {
 		let rel = walk_rel(&shared.root, path)?;
 		let (file, _) = session.open_file_beneath(root, rel).await?;
-		let input = fed_input(command, stdio::Source::listed(file));
+		let input = fed_input(command, stdio::Source::listed(file), halt).await;
 		return process_input(&shared.matcher, scratch, input, Some(halt), display, opts, stats, out)
 			.await;
 	}
@@ -1689,26 +1706,48 @@ async fn search_path<M: Matcher + Send + Sync + 'static, W: Write>(
 		// provider file's bytes are streamed into the child's stdin instead.
 		Some(mut command) if fs.is_native_local(path) => {
 			command.arg(path);
-			match Decompressor::spawn(command, false) {
-				Ok(child) => Input::Child(child),
-				Err(_) => Input::Source(stdio::Source::open(fs, path).await?),
-			}
+			decompressed_or_raw(fs, path, command, halt).await?
 		},
-		Some(command) => fed_input(Some(command), stdio::Source::open(fs, path).await?),
+		Some(command) => fed_input(Some(command), stdio::Source::open(fs, path).await?, halt).await,
 		None => Input::Source(stdio::Source::open(fs, path).await?),
 	};
 	process_input(&shared.matcher, scratch, input, Some(halt), display, opts, stats, out).await
 }
 
+/// The output of `command`, a decompressor naming the file at `path`; the
+/// file's undecoded bytes where it cannot start, but nothing once `halt` is
+/// set: a halted search (a decompressor spawn that saw the halt) opens no
+/// file, and its spawn's `Interrupted` is the result.
+async fn decompressed_or_raw<'a>(
+	fs: &pi_vfs::Fs,
+	path: &Path,
+	command: std::process::Command,
+	halt: &AtomicBool,
+) -> io::Result<Input<'a>> {
+	match Decompressor::spawn(command, false, halt).await {
+		Ok(child) => Ok(Input::Child(child)),
+		Err(error) if halt.load(Ordering::Relaxed) => Err(error),
+		Err(_) => Ok(Input::Source(stdio::Source::open(fs, path).await?)),
+	}
+}
+
 /// `source` streamed into `command`, a decompressor reading its stdin; the
-/// undecoded bytes when there is no command or it cannot start.
-fn fed_input<'a>(command: Option<std::process::Command>, source: stdio::Source) -> Input<'a> {
-	match command.map(|command| Decompressor::spawn(command, true)) {
-		Some(Ok(mut child)) => {
+/// undecoded bytes when there is no command or it cannot start (nor starts:
+/// `halt` set while it waits for a busy program).
+async fn fed_input<'a>(
+	command: Option<std::process::Command>,
+	source: stdio::Source,
+	halt: &AtomicBool,
+) -> Input<'a> {
+	let Some(command) = command else {
+		return Input::Source(source);
+	};
+	match Decompressor::spawn(command, true, halt).await {
+		Ok(mut child) => {
 			child.feed(source);
 			Input::Child(child)
 		},
-		_ => Input::Source(source),
+		Err(_) => Input::Source(source),
 	}
 }
 
@@ -2232,15 +2271,15 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 					None,
 				)
 				.await;
-				// Its own task, so dropping this body (cancellation) raises the
-				// halt flag the search checks between reads.
+				// Its own task, aborted when this body is dropped (cancellation),
+				// as the walk's workers are: no read or wait of a cancelled
+				// search goes on. The halt flag stops its reads as well.
 				let path = resolved.clone();
-				let found = match tokio::spawn(async move {
+				let mut task = AbortOnDrop(tokio::spawn(async move {
 					let mut worker = shared.worker();
 					shared.search(&mut worker, &path).await
-				})
-				.await
-				{
+				}));
+				let found = match (&mut task.0).await {
 					Ok(found) => found,
 					Err(join) => std::panic::resume_unwind(join.into_panic()),
 				};
@@ -2405,12 +2444,123 @@ mod tests {
 			"read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; \
 			 /bin/cat /proc/self/oom_score_adj; :",
 		]);
-		let mut child = Decompressor::spawn(command, false).unwrap();
+		let mut child = Decompressor::spawn(command, false, &AtomicBool::new(false))
+			.await
+			.unwrap();
 		let mut output = Vec::new();
 		child.stdout.as_mut().unwrap().read_to_end(&mut output).await.unwrap();
 		child.close(true).await.unwrap();
 		assert_eq!(std::fs::read_to_string(score).unwrap(), before);
 		assert_eq!(output, b"1000\n1000\n");
+	}
+
+	/// Failure mode: a decompressor the kernel refuses as busy (a child
+	/// another session forked as the shell wrote it still holds a copy of
+	/// the write descriptor) does not start, and rg searches the undecoded
+	/// bytes, where it starts once the holder lets go, here at the spawn's
+	/// first wait. A kernel that runs a held program (gVisor) runs it at once.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_busy_decompressor_starts_once_its_holder_lets_go() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("gzip");
+		crate::testprog::write(&program, "#!/bin/sh\necho decompressed\n");
+		crate::testprog::let_go_at_busy_wait(crate::testprog::Holder::new(&program));
+		let spawned =
+			Decompressor::spawn(std::process::Command::new(&program), false, &AtomicBool::new(false))
+				.await;
+		let waited = crate::testprog::take_busy_waits();
+		let mut child = spawned.unwrap();
+		let mut output = Vec::new();
+		child
+			.stdout
+			.as_mut()
+			.unwrap()
+			.read_to_end(&mut output)
+			.await
+			.unwrap();
+		child.close(true).await.unwrap();
+		assert_eq!(output, b"decompressed\n");
+		assert_eq!(waited, if refused { vec![1] } else { vec![] }, "refused: {refused}");
+	}
+
+	/// Failure mode: a search halted (cancelled) while its decompressor spawn
+	/// waits for a busy program still starts the decompressor once the
+	/// holder lets go. Here the halt comes at the first wait and the holder
+	/// lets go right after it: the decompressor must not run. A kernel that
+	/// runs a held program (gVisor) runs it at once.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_halted_search_starts_no_busy_decompressor() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("gzip");
+		crate::testprog::write(&program, "#!/bin/sh\n: > \"$0.ran\"\n");
+		let halt = Arc::new(AtomicBool::new(false));
+		let raised = Arc::clone(&halt);
+		crate::testprog::at_first_busy_wait(move || raised.store(true, Ordering::Relaxed));
+		crate::testprog::let_go_at_busy_wait(crate::testprog::Holder::new(&program));
+		let spawned = Decompressor::spawn(std::process::Command::new(&program), false, &halt).await;
+		let waited = crate::testprog::take_busy_waits();
+		let started = match spawned {
+			Ok(mut child) => {
+				child.close(true).await.unwrap();
+				Some(dir.path().join("gzip.ran").exists())
+			},
+			Err(error) => {
+				assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+				None
+			},
+		};
+		let ran = dir.path().join("gzip.ran").exists();
+		if refused {
+			assert_eq!(
+				(waited, started, ran),
+				(vec![1], None, false),
+				"the decompressor ran after the halt"
+			);
+		} else {
+			assert_eq!((waited, started), (vec![], Some(true)));
+		}
+	}
+
+	/// Failure mode: a search halted while its decompressor's spawn is in
+	/// flight (an abort does not stop a poll already running) takes the
+	/// spawn's `Interrupted` for a decompressor that cannot start and opens
+	/// the file's undecoded bytes instead. Here the halt comes at the
+	/// spawn's first wait, so its next look sees it and it returns
+	/// `Interrupted`; the file does not exist, so opening it would fail with
+	/// `NotFound`: the result must be the `Interrupted`, and no open. A
+	/// kernel that runs a held program (gVisor) runs the decompressor.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_halted_search_opens_no_undecoded_file() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("gzip");
+		crate::testprog::write(&program, "#!/bin/sh\nexit 0\n");
+		let halt = Arc::new(AtomicBool::new(false));
+		let raised = Arc::clone(&halt);
+		crate::testprog::at_first_busy_wait(move || raised.store(true, Ordering::Relaxed));
+		let _holder = crate::testprog::Holder::new(&program);
+		let (host, _) = Host::for_test_async("rg", Vec::new(), dir.path());
+		let missing = dir.path().join("missing.gz");
+		let mut command = std::process::Command::new(&program);
+		command.arg(&missing);
+		let input = decompressed_or_raw(&host.vfs(), &missing, command, &halt).await;
+		let waited = crate::testprog::take_busy_waits();
+		match input {
+			Err(error) if refused => {
+				assert_eq!((error.kind(), waited), (io::ErrorKind::Interrupted, vec![1]), "{error}");
+			},
+			Ok(Input::Child(mut child)) if !refused => child.close(true).await.unwrap(),
+			Err(error) => panic!("{error} (refused: {refused})"),
+			Ok(_) => panic!("the undecoded file was searched (refused: {refused})"),
+		}
 	}
 
 	/// Set in the process [`with_gzip_on_path`] starts: the tree to search.
@@ -2470,6 +2620,54 @@ mod tests {
 		let err = capture.err();
 		assert_eq!((code, err.as_str()), (0, ""), "{:?}", gzip_of(&tree));
 		assert_eq!(capture.out(), "plain needle\n", "{:?}", gzip_of(&tree));
+	}
+
+	/// Failure mode: dropping an `rg --search-zip` of a file (the shell
+	/// cancels the command) while its decompressor spawn waits for a busy
+	/// `gzip` leaves that wait running in a task of its own, which wakes up
+	/// to 512 ms later. Here the command is dropped when its last wait
+	/// (512 ms) starts, and the test then waits past that wait's end: no
+	/// wait of 512 ms may run out. On a kernel that runs a held program
+	/// (gVisor) the search ends at once with the decompressed text.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_dropped_search_of_a_file_leaves_no_busy_wait_running() {
+		let Some(tree) = gzip_tree() else {
+			let tree = plain_gz_with_gzip("#!/bin/sh\necho decompressed needle\n");
+			on_gzip_path("a_dropped_search_of_a_file_leaves_no_busy_wait_running", tree.path());
+			return;
+		};
+		crate::testprog::watch_busy_waits();
+		// This process's PATH is the tree's `bin`, so the probe is its gzip.
+		let gzip = tree.join("bin/gzip");
+		let holder = crate::testprog::Holder::new(&gzip);
+		let ran = std::process::Command::new(&gzip)
+			.stdin(std::process::Stdio::null())
+			.output();
+		if !ran.as_ref().is_err_and(crate::host::is_busy) {
+			drop(holder);
+			let (code, capture) =
+				run_async_util::<Rg>(&["--search-zip", "needle", "sample.gz"], "", &tree).await;
+			assert_eq!(
+				(code, capture.out().as_str()),
+				(0, "decompressed needle\n"),
+				"{}",
+				capture.err()
+			);
+			return;
+		}
+		let last = Arc::new(tokio::sync::Notify::new());
+		let started = Arc::clone(&last);
+		crate::testprog::at_busy_wait_of(512, move || started.notify_one());
+		tokio::select! {
+			(code, capture) = run_async_util::<Rg>(&["--search-zip", "needle", "sample.gz"], "", &tree) => {
+				panic!("the search ended while gzip was busy: {code} {:?}", capture.err());
+			},
+			() = last.notified() => {},
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+		let woke = crate::testprog::take_busy_wakes();
+		assert_eq!(woke, [1, 2, 4, 8, 16, 32, 64, 128, 256], "a wait outlived the dropped search");
 	}
 
 	async fn run(args: &[&str], stdin: &str) -> (i32, String, String) {

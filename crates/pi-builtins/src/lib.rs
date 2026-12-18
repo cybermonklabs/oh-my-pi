@@ -16,6 +16,8 @@ mod file_backup;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
 mod host;
+#[cfg(unix)]
+pub use host::BUSY_WAITS_MS;
 #[cfg(target_os = "linux")]
 pub use host::prefer_oom_kill;
 #[cfg(unix)]

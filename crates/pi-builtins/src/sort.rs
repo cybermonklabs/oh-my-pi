@@ -23,8 +23,11 @@ use crate::host::ChildEnv;
 /// on the command's stderr instead of the host process's.
 #[derive(Clone)]
 pub struct Compressor {
-	prog: String,
-	env:  ChildEnv,
+	prog:   String,
+	env:    ChildEnv,
+	/// The command's cancel flag: a compressor that waits for a busy program
+	/// starts nothing once it is set.
+	cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Compressor {
@@ -47,11 +50,9 @@ impl Compressor {
 		}
 		// On Linux the compressor gets the OOM adjustment of tool processes.
 		crate::host::tool_process(&mut command, None, crate::host::ToolEnv::Cleared);
-		let mut child = command
-			.spawn()
-			.map_err(|err| SortError::CompressProgExecutionFailed {
-				prog:  self.prog.clone(),
-				error: err,
+		let mut child =
+			crate::host::spawn_tool(&self.cancel, None, || command.spawn()).map_err(|err| {
+				SortError::CompressProgExecutionFailed { prog: self.prog.clone(), error: err }
 			})?;
 		// Piped by `ChildEnv::command`, so this is always present.
 		let stderr = child.stderr.take().expect("compressor stderr is piped");
@@ -1734,8 +1735,8 @@ pub fn ext_sort(
 			crate::host::tool_process(&mut probe, None, crate::host::ToolEnv::Cleared)
 				.stdin(std::process::Stdio::null())
 				.stdout(std::process::Stdio::null())
-				.stderr(std::process::Stdio::null())
-				.spawn()
+				.stderr(std::process::Stdio::null());
+			crate::host::spawn_tool(&settings.cancel, None, || probe.spawn())
 		});
 		match probe {
 			Ok(mut child) => {
@@ -5845,7 +5846,11 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 
 	settings.compress = matches
 		.get_one::<String>(options::COMPRESS_PROG)
-		.map(|prog| Compressor { prog: prog.clone(), env: host.child_env() });
+		.map(|prog| Compressor {
+			prog:   prog.clone(),
+			env:    host.child_env(),
+			cancel: host.cancel_flag(),
+		});
 
 	if let Some(n_merge) = matches.get_one::<String>(options::BATCH_SIZE) {
 		match n_merge.parse::<usize>() {

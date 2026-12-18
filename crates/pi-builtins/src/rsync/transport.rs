@@ -966,6 +966,10 @@ pub(crate) struct ShellConfig<'a> {
 	/// Extra environment for the shell (upstream exports `RSYNC_PORT` for a
 	/// daemon over the shell).
 	pub env:               &'a [(String, String)],
+	/// The `--contimeout` deadline of a daemon over the remote shell, which
+	/// bounds its spawn and greeting: no try to start the shell, the first
+	/// included, starts past it.
+	pub connect_deadline:  Option<std::time::Instant>,
 	pub logger:            &'a Logger,
 }
 
@@ -1200,8 +1204,22 @@ pub(crate) fn spawn_shell(
 	let blocking = cfg.blocking_io || rsh_like;
 
 	let ctl = ConnCtl::default();
-	let mut conn = spawn_piped(env, cmd, blocking, &cancel, &ctl, true, role)
-		.map_err(|err| exec_error(&err))?;
+	let deadline = cfg.connect_deadline.map(crate::host::Deadline::every_try);
+	let mut conn =
+		spawn_piped(env, cmd, blocking, &cancel, deadline, &ctl, true, role).map_err(|err| {
+			if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+				RsyncError::cancelled()
+			} else if crate::host::is_deadline_passed(&err) {
+				// What rsync reports once its `--contimeout` alarm fires.
+				RsyncError::new(
+					crate::rsync::exit::RERR_CONTIMEOUT,
+					format!("[{}] connection timed out -- exiting", role.name()),
+				)
+				.at("io.c", 173)
+			} else {
+				exec_error(&err)
+			}
+		})?;
 
 	if !secluded.is_empty() {
 		if levels.debug(Debug::Cmd) >= 1 {
@@ -1218,12 +1236,16 @@ pub(crate) fn spawn_shell(
 }
 
 /// Spawns `cmd` with its stdin/stdout connected to us: Unix-domain socket
-/// pairs on unix (like upstream's `fd_pair`), pipes on Windows.
+/// pairs on unix (like upstream's `fd_pair`), pipes on Windows. A program the
+/// kernel refuses as busy is waited for until `cancel` is set; no try starts
+/// past `deadline` ([`crate::host::spawn_tool`]).
+#[allow(clippy::too_many_arguments, reason = "each is a distinct setting of the launch")]
 fn spawn_piped(
 	env: &ChildEnv,
 	mut cmd: std::process::Command,
 	blocking: bool,
 	cancel: &Arc<AtomicBool>,
+	deadline: Option<crate::host::Deadline>,
 	ctl: &ConnCtl,
 	report: bool,
 	role: Role,
@@ -1242,7 +1264,7 @@ fn spawn_piped(
 		no_sigpipe(std::os::fd::AsFd::as_fd(&ours_to));
 		cmd.stdin(std::process::Stdio::from(OwnedFd::from(theirs_in)));
 		cmd.stdout(std::process::Stdio::from(OwnedFd::from(theirs_out)));
-		let child = cmd.spawn();
+		let child = crate::host::spawn_tool(cancel, deadline, || cmd.spawn());
 		drop(cmd);
 		let child = child?;
 		let (reader, _, probe) = sock_halves(Sock::Unix(ours_from), cancel, ctl);
@@ -1260,7 +1282,7 @@ fn spawn_piped(
 		let _ = blocking;
 		cmd.stdin(std::process::Stdio::piped());
 		cmd.stdout(std::process::Stdio::piped());
-		let mut child = cmd.spawn()?;
+		let mut child = crate::host::spawn_tool(cancel, deadline, || cmd.spawn())?;
 		drop(cmd);
 		let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
 			let _ = child.kill();
@@ -1586,6 +1608,7 @@ mod tests {
 				relative_paths: false,
 				af_hint: 0,
 				env: &[],
+				connect_deadline: None,
 				logger,
 			}
 		}
@@ -1748,6 +1771,38 @@ mod tests {
 			end_lingering();
 			assert!(alive, "the child forked during the write ran on while the script ran");
 			assert_eq!(got, Ok(Some(3)));
+		}
+
+		/// Failure mode: a daemon over a remote shell whose `--contimeout` is
+		/// gone before the shell's spawn still starts the shell, where rsync's
+		/// alarm, set before its fork, ends the run with its timeout error.
+		/// The shell must not run, and the error must be rsync's.
+		#[test]
+		fn a_remote_shell_past_its_contimeout_is_not_started() {
+			let dir = tempfile::tempdir().unwrap();
+			let rsh = script(dir.path(), "fake-rsh", ": > \"$0.ran\"\ncat >/dev/null\n");
+			let logger = logger();
+			let mut cfg = base_cfg(&rsh, &logger);
+			cfg.daemon = true;
+			cfg.connect_deadline = Some(
+				Instant::now()
+					.checked_sub(Duration::from_millis(1))
+					.expect("a past instant"),
+			);
+			let cancel = Arc::new(AtomicBool::new(false));
+			let err = spawn_shell(&child_env(dir.path()), &cfg, cancel)
+				.err()
+				.expect("the shell started");
+			assert_eq!(
+				(err.code, err.site),
+				(crate::rsync::exit::RERR_CONTIMEOUT, Some(("io.c", 173)))
+			);
+			assert!(
+				err.message
+					.unwrap()
+					.ends_with("connection timed out -- exiting")
+			);
+			assert!(!dir.path().join("fake-rsh.ran").exists(), "the shell ran");
 		}
 
 		#[test]

@@ -2584,6 +2584,232 @@ pub(crate) fn tool_process<'a>(
 	command
 }
 
+/// The waits, in milliseconds, before each new try of a spawn whose program
+/// the kernel refused as busy (`ETXTBSY`): 1023 ms in all.
+///
+/// Linux refuses to run a program while a process holds it open for writing.
+/// A host runs its shell sessions as threads of one process: while one
+/// session writes a program (a redirection to `run.sh` opens it in this
+/// process), a child another session forks holds a copy of the write
+/// descriptor until its own exec, and running the program fails with "Text
+/// file busy". bash never meets this race: each of its sessions is a process
+/// of its own, which no other session's fork copies. The copy lives only from
+/// that fork to that child's exec, so the first short waits outlast it, and
+/// the doubling waits cover a child a loaded host leaves unscheduled for a
+/// while. A program someone really keeps open for writing still fails after
+/// the last wait, with the error bash reports at once. pi-shell's spawns and
+/// the programs utilities start wait the same.
+#[cfg(unix)]
+pub const BUSY_WAITS_MS: [u64; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+
+/// Whether `error` is the kernel's refusal to run a program that a process
+/// holds open for writing (`ETXTBSY`).
+pub(crate) fn is_busy(error: &io::Error) -> bool {
+	#[cfg(unix)]
+	return error.raw_os_error() == Some(libc::ETXTBSY);
+	#[cfg(not(unix))]
+	{
+		let _ = error;
+		false
+	}
+}
+
+/// The wait before the next try of a tool spawn that ended in `tried`: the
+/// next of `waits` while the kernel refused the program as busy; `None`
+/// once the spawn did anything else, or the waits ran out.
+#[cfg(unix)]
+fn next_busy_wait<T>(
+	tried: &io::Result<T>,
+	waits: &mut std::slice::Iter<'static, u64>,
+) -> Option<u64> {
+	match tried {
+		Err(error) if is_busy(error) => waits.next().copied(),
+		_ => None,
+	}
+}
+
+/// When a tool spawn stops trying (rsync's `--contimeout`): no try starts
+/// past `at`. The first try is held to it too, or starts whatever the time
+/// ([`Deadline::retries`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Deadline {
+	at:        Instant,
+	first_try: bool,
+}
+
+impl Deadline {
+	/// No try starts past `at`, the first included: rsync bounds a remote
+	/// shell's launch with `--contimeout` (its alarm starts before the
+	/// shell's fork).
+	pub(crate) const fn every_try(at: Instant) -> Self {
+		Self { at, first_try: true }
+	}
+
+	/// The first try starts whatever the time; no try after a wait starts
+	/// past `at`: rsync starts `RSYNC_CONNECT_PROG` with no `--contimeout`
+	/// (the alarm bounds only a direct connect), so only the waits this
+	/// spawn adds are bounded.
+	pub(crate) const fn retries(at: Instant) -> Self {
+		Self { at, first_try: false }
+	}
+
+	/// Whether a try, the first or a later one, may not start now.
+	fn refuses(self, first: bool) -> bool {
+		(self.first_try || !first) && Instant::now() > self.at
+	}
+}
+
+/// The error of a tool spawn whose deadline came before its first try:
+/// nothing started ([`is_deadline_passed`]).
+#[derive(Debug)]
+struct DeadlinePassed;
+
+impl std::fmt::Display for DeadlinePassed {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("the deadline passed before the program could start")
+	}
+}
+
+impl std::error::Error for DeadlinePassed {}
+
+/// Whether `error` is that of a tool spawn whose deadline came before its
+/// first try ([`spawn_tool`]).
+pub(crate) fn is_deadline_passed(error: &io::Error) -> bool {
+	error
+		.get_ref()
+		.is_some_and(|inner| inner.is::<DeadlinePassed>())
+}
+
+/// The spawn of a program a utility starts (a [`tool_process`] command, or
+/// its output): `spawn` again after each wait of [`BUSY_WAITS_MS`] while the
+/// kernel refuses the program as busy. Linux and FreeBSD refuse a program
+/// held open for writing; macOS (whose exec check for it is compiled out)
+/// and gVisor run it, so no wait comes there; Windows tries once.
+///
+/// Nothing starts once `cancel` is set: each try reads it first, a wait ends
+/// as soon as it is set, and a try that fails once it is set, the last try
+/// included, fails with the error of a cancelled command (`Interrupted`); a
+/// try already started that succeeds keeps its child. No try starts past
+/// `deadline`: the clock is read right before each try, a wait that would
+/// end past it is not made, and the spawn then fails with
+/// [`is_deadline_passed`]'s error before the first try, or with the last
+/// busy error after one. The waits are sleeps of this thread; a synchronous
+/// utility runs on a blocking thread, so they hold up no task. An async
+/// utility uses [`spawn_tool_async`].
+pub(crate) fn spawn_tool<T>(
+	cancel: &AtomicBool,
+	deadline: Option<Deadline>,
+	mut spawn: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+	#[cfg(unix)]
+	let mut waits = BUSY_WAITS_MS.iter();
+	#[cfg_attr(not(unix), allow(unused_mut, reason = "only a Unix wait sets it"))]
+	let mut busy: Option<io::Error> = None;
+	loop {
+		#[cfg(all(test, unix))]
+		crate::testprog::at_busy_try();
+		if cancel.load(Ordering::Relaxed) {
+			return Err(cancelled_command());
+		}
+		if deadline.is_some_and(|deadline| deadline.refuses(busy.is_none())) {
+			return Err(
+				busy.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, DeadlinePassed)),
+			);
+		}
+		let tried = spawn();
+		#[cfg(unix)]
+		if let Some(ms) = next_busy_wait(&tried, &mut waits)
+			&& busy_sleep(ms, cancel, deadline.map(|deadline| deadline.at))
+		{
+			busy = tried.err();
+			continue;
+		}
+		return given_up(tried, cancel.load(Ordering::Relaxed));
+	}
+}
+
+/// The result of a tool spawn that tries no more: `tried`, or the error of a
+/// cancelled command where it failed and the command is `cancelled`.
+fn given_up<T>(tried: io::Result<T>, cancelled: bool) -> io::Result<T> {
+	match tried {
+		Err(_) if cancelled => Err(cancelled_command()),
+		tried => tried,
+	}
+}
+
+/// A program a utility starts, with the cancel flag of the command that
+/// starts it: its output is that of [`spawn_tool`].
+#[cfg(unix)]
+pub(crate) struct CancellableTool {
+	pub(crate) command: std::process::Command,
+	pub(crate) cancel:  Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl CancellableTool {
+	/// The program's output, once [`spawn_tool`] starts it.
+	pub(crate) fn output(&mut self) -> io::Result<std::process::Output> {
+		spawn_tool(&self.cancel, None, || self.command.output())
+	}
+}
+
+/// [`spawn_tool`] for an async utility: each wait is a timer of the runtime,
+/// so no thread sleeps, and dropping the future starts nothing more. Nothing
+/// starts once `halted` says so: each try asks it first, and a spawn that
+/// fails once it says so fails as a cancelled command.
+#[cfg(any(unix, windows))]
+pub(crate) async fn spawn_tool_async<T>(
+	halted: impl Fn() -> bool,
+	mut spawn: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+	#[cfg(unix)]
+	let mut waits = BUSY_WAITS_MS.iter();
+	loop {
+		if halted() {
+			return Err(cancelled_command());
+		}
+		let tried = spawn();
+		#[cfg(unix)]
+		if let Some(ms) = next_busy_wait(&tried, &mut waits) {
+			#[cfg(test)]
+			crate::testprog::at_busy_wait(ms);
+			tokio::time::sleep(Duration::from_millis(ms)).await;
+			#[cfg(test)]
+			crate::testprog::at_busy_woke(ms);
+			continue;
+		}
+		return given_up(tried, halted());
+	}
+}
+
+/// How long a wait of [`spawn_tool`] sleeps before it reads the cancel flag
+/// again.
+#[cfg(unix)]
+const BUSY_WAIT_SLICE: Duration = Duration::from_millis(5);
+
+/// A wait of [`spawn_tool`] of `ms` milliseconds, which ends as soon as
+/// `cancel` is set: whether the spawn may try again. False, without
+/// waiting, where the wait would end past `deadline`; a thread that wakes
+/// late is held back by the clock read before the next try. In tests, the
+/// wait first calls the test's hook ([`crate::testprog::at_busy_wait`]).
+#[cfg(unix)]
+fn busy_sleep(ms: u64, cancel: &AtomicBool, deadline: Option<Instant>) -> bool {
+	let end = Instant::now() + Duration::from_millis(ms);
+	if deadline.is_some_and(|deadline| end > deadline) {
+		return false;
+	}
+	#[cfg(test)]
+	crate::testprog::at_busy_wait(ms);
+	while !cancel.load(Ordering::Relaxed) {
+		let left = end.saturating_duration_since(Instant::now());
+		if left.is_zero() {
+			break;
+		}
+		std::thread::sleep(left.min(BUSY_WAIT_SLICE));
+	}
+	true
+}
+
 /// What the child of a tool process execs ([`tool_process`]), prepared
 /// before the fork so that the child only makes system calls.
 #[cfg(target_os = "linux")]
@@ -4098,6 +4324,274 @@ mod testing {
 	#[cfg(target_os = "linux")]
 	fn tool_output(command: &mut std::process::Command) -> io::Result<std::process::Output> {
 		super::tool_process(command, None, super::ToolEnv::Cleared).output()
+	}
+
+	/// Failure mode: a program a utility starts (`sed`'s shell, `sort`'s
+	/// compressor, `rsync`'s remote shell, `rg`'s decompressor) fails with
+	/// "Text file busy" while a child another session forked as the shell
+	/// wrote the program still holds a copy of the write descriptor: bash,
+	/// a process per session, never meets that. The holder here lets go at
+	/// the spawn's first wait; a kernel that runs a held program (gVisor)
+	/// runs it at once, without a wait.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_busy_tool_program_runs_once_its_holder_lets_go() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("held");
+		crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
+		crate::testprog::let_go_at_busy_wait(crate::testprog::Holder::new(&program));
+		let (host, _) = Host::for_test("oom-score", "", dir.path());
+		let mut command = host.child_env().command(&program).unwrap();
+		super::tool_process(&mut command, None, super::ToolEnv::Cleared);
+		let ran = super::spawn_tool(&AtomicBool::new(false), None, || command.output());
+		let waited = crate::testprog::take_busy_waits();
+		assert_eq!(
+			ran.map(|output| output.status.code())
+				.map_err(|error| error.to_string()),
+			Ok(Some(7))
+		);
+		assert_eq!(waited, if refused { vec![1] } else { vec![] }, "refused: {refused}");
+	}
+
+	/// Failure mode: a tool program someone keeps open for writing runs, or
+	/// its spawn waits without bound, where it fails with `ETXTBSY` as bash
+	/// fails at once, after each wait of `BUSY_WAITS_MS` (counted, in
+	/// order). A kernel that runs a held program (gVisor) runs it at once.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_that_stays_busy_fails_after_the_waits() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("held");
+		crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
+		let holder = crate::testprog::Holder::new(&program);
+		let (host, _) = Host::for_test("oom-score", "", dir.path());
+		let mut command = host.child_env().command(&program).unwrap();
+		super::tool_process(&mut command, None, super::ToolEnv::Cleared);
+		let ran = super::spawn_tool(&AtomicBool::new(false), None, || command.output());
+		let waited = crate::testprog::take_busy_waits();
+		drop(holder);
+		if refused {
+			assert_eq!(ran.err().and_then(|error| error.raw_os_error()), Some(libc::ETXTBSY));
+			assert_eq!(waited, super::BUSY_WAITS_MS);
+		} else {
+			assert_eq!(
+				ran.map(|output| output.status.code())
+					.map_err(|error| error.to_string()),
+				Ok(Some(7))
+			);
+			assert_eq!(waited, Vec::<u64>::new());
+		}
+	}
+
+	/// Failure mode: a command cancelled while its tool spawn waits for a
+	/// busy program (`timeout`, an abort) waits on, and then starts the
+	/// program after the cancel. Here the cancel comes at the first wait,
+	/// and the holder lets go right after it: the program must not run. A
+	/// kernel that runs a held program (gVisor) runs it at once.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_spawn_cancelled_while_it_waits_starts_nothing() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("held");
+		crate::testprog::write(&program, "#!/bin/sh\n: > \"$0.ran\"\nexit 7\n");
+		let cancel = Arc::new(AtomicBool::new(false));
+		let raised = Arc::clone(&cancel);
+		crate::testprog::at_first_busy_wait(move || {
+			raised.store(true, std::sync::atomic::Ordering::Relaxed);
+		});
+		crate::testprog::let_go_at_busy_wait(crate::testprog::Holder::new(&program));
+		let (host, _) = Host::for_test("oom-score", "", dir.path());
+		let mut command = host.child_env().command(&program).unwrap();
+		super::tool_process(&mut command, None, super::ToolEnv::Cleared);
+		let ran = super::spawn_tool(&cancel, None, || command.output());
+		let waited = crate::testprog::take_busy_waits();
+		let started = dir.path().join("held.ran").exists();
+		if refused {
+			assert_eq!(ran.err().map(|error| error.kind()), Some(io::ErrorKind::Interrupted));
+			assert_eq!((waited, started), (vec![1], false), "the program ran after the cancel");
+		} else {
+			assert_eq!(ran.map(|output| output.status.code()).ok(), Some(Some(7)));
+			assert_eq!((waited, started), (vec![], true));
+		}
+	}
+
+	/// Failure mode: a tool spawn with a deadline (`rsync --contimeout`)
+	/// waits for a busy program past it. A deadline already gone leaves no
+	/// wait: the spawn fails with `ETXTBSY` after its one try. A kernel that
+	/// runs a held program (gVisor) runs it at once.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_spawn_waits_for_a_busy_program_no_later_than_its_deadline() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("held");
+		crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
+		let holder = crate::testprog::Holder::new(&program);
+		let (host, _) = Host::for_test("oom-score", "", dir.path());
+		let mut command = host.child_env().command(&program).unwrap();
+		super::tool_process(&mut command, None, super::ToolEnv::Cleared);
+		let ran = super::spawn_tool(
+			&AtomicBool::new(false),
+			Some(super::Deadline::retries(std::time::Instant::now())),
+			|| command.output(),
+		);
+		let waited = crate::testprog::take_busy_waits();
+		drop(holder);
+		if refused {
+			assert_eq!(ran.err().and_then(|error| error.raw_os_error()), Some(libc::ETXTBSY));
+		} else {
+			assert_eq!(ran.map(|output| output.status.code()).ok(), Some(Some(7)));
+		}
+		assert_eq!(waited, Vec::<u64>::new());
+	}
+
+	/// Failure mode: a tool spawn whose wait for a busy program ends past
+	/// its deadline (`rsync --contimeout`: the thread woke late) tries
+	/// again, and starts the program after the deadline. Here the first try
+	/// reports the program busy at once, its first wait is admitted (the
+	/// deadline is 500 ms away) and then sleeps 600 ms, and the next try would
+	/// start the program: the spawn must fail with the busy error after one
+	/// try. The tries are stand-ins that take no time, so how loaded the host
+	/// is does not decide whether the first wait is admitted.
+	#[cfg(unix)]
+	#[test]
+	fn a_tool_spawn_whose_wait_overruns_its_deadline_starts_nothing() {
+		crate::testprog::watch_busy_waits();
+		crate::testprog::at_first_busy_wait(|| {
+			std::thread::sleep(std::time::Duration::from_millis(600));
+		});
+		let mut tries = 0;
+		let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+		let ran = super::spawn_tool(
+			&AtomicBool::new(false),
+			Some(super::Deadline::every_try(deadline)),
+			|| {
+				tries += 1;
+				if tries == 1 {
+					Err(io::Error::from_raw_os_error(libc::ETXTBSY))
+				} else {
+					Ok("started")
+				}
+			},
+		);
+		let waited = crate::testprog::take_busy_waits();
+		assert_eq!(ran.err().and_then(|error| error.raw_os_error()), Some(libc::ETXTBSY));
+		assert_eq!((waited, tries), (vec![1], 1), "a try started after the deadline");
+	}
+
+	/// Failure mode: a tool spawn cancelled during the try after which it
+	/// gives up (its last wait used, or a wait its deadline refuses) reports
+	/// the busy error, not the cancel. Here the try itself raises the cancel
+	/// and the deadline is already gone: the spawn must report the cancel
+	/// (`Interrupted`). A kernel that runs a held program (gVisor) runs it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_spawn_cancelled_in_its_last_try_reports_the_cancel() {
+		crate::testprog::watch_busy_waits();
+		let dir = tempfile::tempdir().unwrap();
+		let refused = crate::testprog::busy_exec_refused(dir.path());
+		let program = dir.path().join("held");
+		crate::testprog::write(&program, "#!/bin/sh\nexit 7\n");
+		let holder = crate::testprog::Holder::new(&program);
+		let (host, _) = Host::for_test("oom-score", "", dir.path());
+		let mut command = host.child_env().command(&program).unwrap();
+		super::tool_process(&mut command, None, super::ToolEnv::Cleared);
+		let cancel = AtomicBool::new(false);
+		let ran = super::spawn_tool(
+			&cancel,
+			Some(super::Deadline::retries(std::time::Instant::now())),
+			|| {
+				cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+				command.output()
+			},
+		);
+		let waited = crate::testprog::take_busy_waits();
+		drop(holder);
+		if refused {
+			assert_eq!(ran.err().map(|error| error.kind()), Some(io::ErrorKind::Interrupted));
+		} else {
+			assert_eq!(ran.map(|output| output.status.code()).ok(), Some(Some(7)));
+		}
+		assert_eq!(waited, Vec::<u64>::new());
+	}
+
+	/// Failure mode: a tool spawn whose deadline (`rsync --contimeout` over a
+	/// remote shell) is gone before its first try still starts the program,
+	/// past the deadline, where rsync's alarm, set before the shell's fork,
+	/// would have ended the run. The try is a stand-in that counts itself:
+	/// none may start, and the spawn fails with the deadline's error.
+	#[test]
+	fn a_tool_spawn_past_its_deadline_starts_nothing() {
+		let past = std::time::Instant::now()
+			.checked_sub(std::time::Duration::from_millis(1))
+			.unwrap();
+		let mut tries = 0;
+		let ran =
+			super::spawn_tool(&AtomicBool::new(false), Some(super::Deadline::every_try(past)), || {
+				tries += 1;
+				Ok("started")
+			});
+		let error = ran.expect_err("a try started past the deadline");
+		assert_eq!(
+			(error.kind(), super::is_deadline_passed(&error), tries),
+			(io::ErrorKind::TimedOut, true, 0)
+		);
+	}
+
+	/// Failure mode: a tool spawn whose deadline bounds only its retries
+	/// (`RSYNC_CONNECT_PROG`, whose launch rsync does not time) refuses its
+	/// first try once the deadline is gone. The first try must start.
+	#[test]
+	fn a_tool_spawn_bounded_in_its_retries_makes_its_first_try_past_the_deadline() {
+		let past = std::time::Instant::now()
+			.checked_sub(std::time::Duration::from_millis(1))
+			.unwrap();
+		let mut tries = 0;
+		let ran =
+			super::spawn_tool(&AtomicBool::new(false), Some(super::Deadline::retries(past)), || {
+				tries += 1;
+				Ok("started")
+			});
+		assert_eq!((ran.ok(), tries), (Some("started"), 1));
+	}
+
+	/// Failure mode: a tool spawn whose wait ended in time starts its next
+	/// try after the deadline, when the deadline passes between the wait's
+	/// end and the try. Here the first try reports the program busy at once,
+	/// its 1 ms wait ends well before the deadline (500 ms away), and the
+	/// thread is then held 600 ms before the second try: that try must not
+	/// start, and the spawn fails with the busy error.
+	#[cfg(unix)]
+	#[test]
+	fn a_tool_spawn_whose_retry_comes_after_its_deadline_starts_nothing() {
+		crate::testprog::watch_busy_waits();
+		crate::testprog::before_busy_try(1, || {
+			std::thread::sleep(std::time::Duration::from_millis(600));
+		});
+		let mut tries = 0;
+		let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+		let ran = super::spawn_tool(
+			&AtomicBool::new(false),
+			Some(super::Deadline::every_try(deadline)),
+			|| {
+				tries += 1;
+				if tries == 1 {
+					Err(io::Error::from_raw_os_error(libc::ETXTBSY))
+				} else {
+					Ok("started")
+				}
+			},
+		);
+		let waited = crate::testprog::take_busy_waits();
+		assert_eq!(ran.err().and_then(|error| error.raw_os_error()), Some(libc::ETXTBSY));
+		assert_eq!((waited, tries), (vec![1], 1), "a try started after the deadline");
 	}
 
 	/// An executable file `name` in `dir` holding `body`.

@@ -396,16 +396,10 @@ impl fmt::Debug for NativeSpawner {
 	}
 }
 
-/// The waits, in milliseconds, before each new try of a spawn whose program
-/// the kernel refused as busy (`ETXTBSY`): 1023 ms in all.
-///
-/// The copy of a write descriptor that makes a program busy lives only from
-/// another session's fork to that child's exec, so the first short waits
-/// outlast it, and the doubling waits cover a child a loaded host leaves
-/// unscheduled for a while. A program someone really keeps open for writing
-/// still fails after the last wait, with the error bash reports at once.
+// The waits before each new try of a spawn whose program the kernel refused
+// as busy: the ones the programs builtins start wait too, kept in one place.
 #[cfg(unix)]
-const BUSY_WAITS_MS: [u64; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+use pi_builtins::BUSY_WAITS_MS;
 
 /// The first try of a spawn ([`NativeSpawner::start`]).
 pub(crate) enum Started {
