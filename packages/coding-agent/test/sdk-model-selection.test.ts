@@ -963,9 +963,17 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 			});
 
-			test("a role with its own chain still serves it, unchanged", async () => {
-				// The control: a refused role model already reached its role's chain, through `configuredRole`.
-				const { started, message } = await withoutAmbientCredentials(async () => {
+			/** A session started for `@review`, the role set to `role` with `chain` as its own chain, given to `body`. */
+			const onRole = <T>(
+				role: string,
+				chain: string[],
+				body: (context: {
+					session: AgentSession;
+					modelRegistry: ModelRegistry;
+					message: string | undefined;
+				}) => Promise<T> | T,
+			) =>
+				withoutAmbientCredentials(async () => {
 					const authStorage = createInMemoryAuthStorage();
 					authStoragesToClose.push(authStorage);
 					const modelRegistry = registryWith(authStorage, {});
@@ -975,8 +983,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						authStorage,
 						modelRegistry,
 						settings: Settings.isolated({
-							modelRoles: { review: flat.id },
-							"retry.fallbackChains": { review: [entrySelector] },
+							modelRoles: { review: role },
+							"retry.fallbackChains": { review: chain },
 						}),
 						sessionManager: SessionManager.inMemory(),
 						disableExtensionDiscovery: true,
@@ -994,15 +1002,70 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						modelPattern: "@review",
 					});
 					try {
-						return {
-							started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
-							message: modelFallbackMessage,
-						};
+						return await body({ session, modelRegistry, message: modelFallbackMessage });
 					} finally {
 						await session.dispose();
+						vi.restoreAllMocks();
 					}
 				});
-				expect([started, message]).toEqual([entrySelector, undefined]);
+
+			// 84bc4f23's control "a role with its own chain still serves it, unchanged": a role whose model is refused
+			// still serves its chain, now as the role selector's fallback, like every other path.
+			test("a role whose model is refused serves its chain as the role selector's fallback", async () => {
+				const outcome = await onRole(flat.id, [entrySelector], async ({ session, message }) => {
+					const applied: Array<{ from: string; to: string; role: string }> = [];
+					session.subscribe(event => {
+						if (event.type === "retry_fallback_applied") {
+							applied.push({ from: event.from, to: event.to, role: event.role });
+						}
+					});
+					const started = session.model ? `${session.model.provider}/${session.model.id}` : undefined;
+					const isFallback = session.servingModel?.isFallback;
+					const first = await promptModels(session, "first");
+					const second = await promptModels(session, "second");
+					return {
+						started,
+						message,
+						isFallback,
+						recorded: session.sessionManager.getLastModelChange()?.fallbackOf?.selector,
+						first,
+						second,
+						applied,
+					};
+				});
+				expect(outcome).toEqual({
+					started: entrySelector,
+					message: expect.stringContaining('Model "@review" not started ('),
+					isFallback: true,
+					recorded: "@review",
+					first: [entrySelector],
+					second: [entrySelector],
+					applied: [{ from: "@review", to: entrySelector, role: "review" }],
+				});
+			});
+
+			test("a refused role returns to its model once its provider lists it", async () => {
+				const outcome = await onRole(flat.id, [entrySelector], async ({ session, modelRegistry }) => {
+					const onFallback = await promptModels(session, "first");
+					const listed = { ...keyedEntry, id: bare, name: bare } as Model;
+					const all = modelRegistry.getAll.bind(modelRegistry);
+					const available = modelRegistry.getAvailable.bind(modelRegistry);
+					vi.spyOn(modelRegistry, "getAll").mockImplementation(kind => [...all(kind), listed]);
+					vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...available(kind), listed]);
+					const restored = await promptModels(session, "second");
+					return { onFallback, restored, isFallback: session.servingModel?.isFallback };
+				});
+				expect(outcome).toEqual({ onFallback: [entrySelector], restored: [flat.id], isFallback: false });
+			});
+
+			test("a role whose model is not refused keeps its chain as its own candidates, unmarked", async () => {
+				// The control: the role's model is one the catalog lacks, no other provider's copy.
+				const outcome = await onRole("openai/gpt-planted-unserved-9", [entrySelector], ({ session, message }) => ({
+					started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+					message,
+					isFallback: session.servingModel?.isFallback,
+				}));
+				expect(outcome).toEqual({ started: entrySelector, message: undefined, isFallback: false });
 			});
 
 			// `--prewalk-into` and `prewalk.into` at launch reach `resolvePrewalkTarget` (main.ts, and sdk.ts for a

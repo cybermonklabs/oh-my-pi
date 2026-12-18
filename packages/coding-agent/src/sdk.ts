@@ -3750,9 +3750,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							originalSelector,
 							originalThinkingLevel: parsedOriginal?.thinkingLevel,
 						};
+						const candidates = chainPatterns(
+							fallbackContext,
+							chainKey,
+							originalSelector,
+							originalModel,
+							retryFallback,
+						);
+						// A role none of whose models the session may start on, and one of them only another provider's copy
+						// without credentials, serves its chain as that role selector's fallback, as a typed role alias does
+						// (`resolveUnservedSelectorChain`): marked, with the notice. A role whose models are absent or only
+						// lack a key keeps its chain as its own candidates, as before.
+						const refusedRole = resolved.model
+							? undefined
+							: resolved.configuredPatterns.map(refusedSwapFor).find(match => match !== undefined);
 						return [
 							...primaryPatterns,
-							...chainPatterns(fallbackContext, chainKey, originalSelector, originalModel, retryFallback),
+							...(refusedRole
+								? candidates.map(candidate => ({
+										...candidate,
+										refusedOrigin: { selector: trimmedSelector, model: refusedRole, chainKey },
+									}))
+								: candidates),
 						];
 					}
 					if (resolved.model) {
