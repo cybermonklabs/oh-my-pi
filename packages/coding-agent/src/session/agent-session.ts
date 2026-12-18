@@ -2271,7 +2271,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the core loop is idle its claimed inputs have been restored, so promote
 		// forced follow-ups before deciding whether this end is terminal.
 		if (this.#forcedQueuedMessageDeliveryCount > 0) this.#promoteForcedFollowUps();
-		const canDrain = this.#unsubscribeAgent !== undefined;
+		// A disposed session starts no turn (#scheduleAgentContinue refuses it), so a message it
+		// leaves queued is no continuation, as #ircContinuationWillFollow rules for IRC records.
+		const canDrain = !this.#isDisposed && this.#unsubscribeAgent !== undefined;
 		const queuedContinuation =
 			canDrain &&
 			!this.#queuedMessageDrainBlocked &&

@@ -2067,4 +2067,50 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(JSON.stringify(mock.calls[2]!.context.messages)).toContain("CARD_SUCCESSOR");
 		expect(agentEnds).toEqual([false, false, true]);
 	});
+
+	it("publishes a disposed session's last end terminal although a steer stays queued", async () => {
+		const { session, mock, agentEnds } = await createHarness(undefined, [
+			{ content: ["Acknowledged."], usage: { input: 10, output: 5 } },
+		]);
+		// The first turn spends the goal's budget, so later ends await the goal ledger (see holdOwnAsideTurn).
+		await session.goalRuntime.createGoal({ objective: "Ship it", tokenBudget: 1 });
+		await session.prompt("FIRST_TURN");
+		expect(session.getGoalModeState()?.goal.status).toBe("budget-limited");
+		const wakeStreamReached = Promise.withResolvers<void>();
+		const releaseWakeStream = Promise.withResolvers<void>();
+		mock.push(async () => {
+			wakeStreamReached.resolve();
+			await releaseWakeStream.promise;
+			return { content: ["Woken."] };
+		});
+		const yieldWait = holdWorkPoolYieldWait(session);
+		try {
+			expect(
+				await session.deliverIrcMessage({
+					id: "dispose-note",
+					from: "DisposePeer",
+					to: "DisposeRecipient",
+					body: "WAKE_NOTE",
+					ts: Date.now(),
+				}),
+			).toBe("woken");
+			await yieldWait.reached;
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			yieldWait.release();
+			await wakeStreamReached.promise;
+		} finally {
+			yieldWait.release();
+			yieldWait.restore();
+		}
+		expect(await session.sendCustomMessage(card("QUEUED_STEER"))).toBe(false);
+		session.beginDispose();
+		const aborted = session.abort();
+		releaseWakeStream.resolve();
+		await aborted;
+		await session.dispose();
+
+		// No turn takes the steer once the session is disposed, so the stopped wake's end is the last.
+		expect(mock.calls).toHaveLength(2);
+		expect(agentEnds).toEqual([true, true]);
+	});
 });
