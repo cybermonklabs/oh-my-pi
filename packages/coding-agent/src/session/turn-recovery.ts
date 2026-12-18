@@ -3374,11 +3374,12 @@ export class TurnRecovery {
 		const key = `${sessionId}\0${entryId}`;
 		if (this.#selectorFallbackAnnounced === key) {
 			// A later run of the same fallback keeps the route its first run made, with its `served`; one whose route
-			// state a move cleared takes it again, already announced.
+			// state a move cleared takes it again, already announced, served as far as the transcript records its first
+			// answer: a move before that answer left none, and the fallback's first answer reports and records it.
 			if (this.#routedFallback?.selectorOf !== sessionId) {
 				this.#routedFallback = {
 					role: fallbackOf.chainKey,
-					served: true,
+					served: this.#host.sessionManager.readReducer(branchFactsReducer).afterLastModelChange.served,
 					selectorOf: sessionId,
 					changeId: entryId,
 				};

@@ -17,6 +17,7 @@ import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-c
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 /**
  * A selector's fallback, `/model <selector>` serving the selector's `retry.fallbackChains` entry because the selector
@@ -56,7 +57,7 @@ describe("a selector's fallback", () => {
 	 * 404) with `anthropic` and `openai` keyed and `openai` listing nothing, the chain configured for the selector, and
 	 * `retry.fallbackNotice` on.
 	 */
-	const sessionBase = () => {
+	const sessionBase = (chain = [chainEntry], extraSettings: Record<string, unknown> = {}) => {
 		const authStorage = createInMemoryAuthStorage();
 		authStoragesToClose.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "anthropic-key");
@@ -73,8 +74,9 @@ describe("a selector's fallback", () => {
 			all(kind).filter(model => model.provider !== "openai"),
 		);
 		const settings = Settings.isolated({
-			"retry.fallbackChains": { [flat.id]: [chainEntry] },
+			"retry.fallbackChains": { [flat.id]: chain },
 			"retry.fallbackNotice": true,
+			...extraSettings,
 		});
 		return {
 			settings,
@@ -436,6 +438,115 @@ describe("a selector's fallback", () => {
 		test("announces the fallback once after the resume when the selection was made after the earlier request", async () => {
 			// The control: the same requests and resume, the selection made between the requests.
 			expect(await resumedAfterSelection(false)).toEqual(announcedOnceAfterResume());
+		});
+	});
+
+	describe("returned to after a runtime move, then resumed", () => {
+		const secondModel = getBundledModels("anthropic").filter(model => model.id.startsWith("claude-"))[2];
+		if (!secondModel) throw new Error("Expected a third bundled anthropic chat model");
+		const secondEntry = `anthropic/${secondModel.id}`;
+		/**
+		 * A file-backed session switched to the selector's fallback (chain: the entry, then a second entry), with retries
+		 * on. The first prompt's request to the entry fails with a 503 (`moved`) and the second entry answers; the
+		 * entry's cooldown is cleared and the second prompt returns to the entry, which answers. Then a resume and one
+		 * more prompt. Reports the fallback events before and after the resume and the models each part asked.
+		 */
+		const resumedAfterReturn = (moved: boolean) =>
+			withoutAmbientCredentials(async () => {
+				mockSchedulerWaitWithClock();
+				const { settings, options } = sessionBase([chainEntry, secondEntry], {
+					"retry.enabled": true,
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 1,
+				});
+				const storage = new FileSessionStorage();
+				const sessionDir = path.join(tempDir, "sessions");
+				const manager = SessionManager.create(tempDir, sessionDir, storage, { suppressBreadcrumb: true });
+				const first = (
+					await createAgentSession({ ...options, sessionManager: manager, modelPattern: startSelector })
+				).session;
+				const before: string[] = [];
+				const countEvents = (session: AgentSession, into: string[]) =>
+					session.subscribe(event => {
+						if (event.type === "retry_fallback_applied" || event.type === "retry_fallback_succeeded") {
+							into.push(
+								`${event.type === "retry_fallback_applied" ? "applied" : "succeeded"} ${event.type === "retry_fallback_applied" ? event.to : event.model}`,
+							);
+						}
+					});
+				let file: string | undefined;
+				const beforeRequests: string[] = [];
+				try {
+					countEvents(first, before);
+					await selectFallback(first, settings);
+					let failNext = moved;
+					first.agent.streamFn = (model, context, streamOptions) => {
+						const selector = `${model.provider}/${model.id}`;
+						beforeRequests.push(selector);
+						const fail = failNext && selector === chainEntry;
+						if (fail) failNext = false;
+						return createMockModel({
+							provider: model.provider,
+							id: model.id,
+							handler: () =>
+								fail ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
+						}).stream(model, context, streamOptions);
+					};
+					await first.prompt("first");
+					await first.waitForIdle();
+					options.modelRegistry.clearSuppressedSelectors();
+					await first.prompt("second");
+					await first.waitForIdle();
+					await manager.flush();
+					file = manager.getSessionFile();
+				} finally {
+					await first.dispose();
+				}
+				if (!file) throw new Error("Expected a session file to resume");
+				const reopened = await SessionManager.open(file, path.join(sessionDir, "resumed"), storage, {
+					throwIfMissing: true,
+					suppressBreadcrumb: true,
+				});
+				const resumed = (await createAgentSession({ ...options, sessionManager: reopened })).session;
+				try {
+					const after: string[] = [];
+					countEvents(resumed, after);
+					options.modelRegistry.clearSuppressedSelectors();
+					const afterRequests = await prompt(resumed, "after the resume");
+					return { beforeRequests, before, afterRequests, after };
+				} finally {
+					await resumed.dispose();
+				}
+			});
+
+		// If this regresses, the return to the entry after the runtime move takes the fallback as already served: its
+		// first answer sends no `retry_fallback_succeeded` and records no `selector-fallback-served` entry, so the
+		// resumed session announces the fallback again.
+		test("records the fallback's first answer on its return, and a resume announces nothing again", async () => {
+			const outcome = await resumedAfterReturn(true);
+			expect(outcome.beforeRequests).toEqual([chainEntry, secondEntry, chainEntry]);
+			expect(outcome.before.filter(event => event.startsWith("succeeded"))).toEqual([
+				expect.stringMatching(new RegExp(`^succeeded ${secondEntry}`)),
+				expect.stringMatching(new RegExp(`^succeeded ${chainEntry}`)),
+			]);
+			expect({ afterRequests: outcome.afterRequests, after: outcome.after }).toEqual({
+				afterRequests: [chainEntry],
+				after: [],
+			});
+		});
+
+		test("announces nothing again after a resume where the entry answered without a move", async () => {
+			// The control: both prompts answered by the entry, no runtime move and no return.
+			const outcome = await resumedAfterReturn(false);
+			expect(outcome.beforeRequests).toEqual([chainEntry, chainEntry]);
+			expect(outcome.before).toEqual([
+				`applied ${chainEntry}`,
+				expect.stringMatching(new RegExp(`^succeeded ${chainEntry}`)),
+			]);
+			expect({ afterRequests: outcome.afterRequests, after: outcome.after }).toEqual({
+				afterRequests: [chainEntry],
+				after: [],
+			});
 		});
 	});
 });
