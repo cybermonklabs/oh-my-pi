@@ -192,6 +192,14 @@ pub fn arming_takes(time: std::time::Duration) {
 	imp::ARM_TAKES.set(time);
 }
 
+/// Test hook: how many of this thread's next reads through a socket pair's
+/// drain say `WouldBlock` whatever the socket holds, as a read that a child's
+/// read raced would.
+#[cfg(all(test, target_os = "macos"))]
+pub fn recv_would_block(reads: u32) {
+	imp::RECV_WOULD_BLOCK.set(reads);
+}
+
 #[cfg(unix)]
 mod imp {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
@@ -217,20 +225,26 @@ mod imp {
 	/// A one-shot timer.
 	pub struct Timer(pub(super) TimerImp);
 
-	/// A feed's private read description of its pipe: non-blocking, the
-	/// shell's alone (the children's description stays blocking, as
-	/// `O_NONBLOCK` belongs to the description), close-on-exec. The shell's
-	/// own reads of the engine object take what the pipe holds through it, and
-	/// [`reclaim`] empties the pipe through it without waiting for end of file.
+	/// A feed's read side for the shell: the shell's own reads of the engine
+	/// object take what the pipe holds through it, and [`reclaim`] empties the
+	/// pipe through it without waiting for end of file.
+	///
+	/// - Linux, and a macOS FIFO: a private read description of the pipe,
+	///   non-blocking and the shell's alone (the children's description stays
+	///   blocking, as `O_NONBLOCK` belongs to the description), close-on-exec.
+	/// - macOS, a socket pair (a feed a child inherits, see `feed_pipe`): a
+	///   duplicate of the children's end, whose description stays blocking; each
+	///   read is a `recv` with `MSG_DONTWAIT`, which does not wait whatever the
+	///   description says.
 	pub struct Drain {
 		/// Declared first: forgotten by the readiness thread before the
 		/// descriptor closes.
 		watch: Mutex<Option<ready::Watch>>,
 		file:  fs::File,
-		/// macOS: the FIFO's name, for [`Self::kick`]; removed when the drain
-		/// is dropped.
+		/// macOS: the FIFO's name, for [`Self::kick`], removed when the drain
+		/// is dropped; `None` for a socket pair.
 		#[cfg(target_os = "macos")]
-		name:  crate::sys::fifo_pair::FifoName,
+		name:  Option<crate::sys::fifo_pair::FifoName>,
 	}
 
 	impl Drain {
@@ -261,8 +275,34 @@ mod imp {
 		/// file.
 		pub fn poll_read(&self, cx: &Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 			let mut watch = self.watch.lock();
-			let file = &self.file;
-			poll_io(cx, file.as_raw_fd(), ready::READ, &mut watch, || (&*file).read(buf))
+			let fd = self.file.as_raw_fd();
+			poll_io(cx, fd, ready::READ, &mut watch, || self.read_once(buf))
+		}
+
+		/// One read of the pipe through the drain, without waiting: a `recv`
+		/// with `MSG_DONTWAIT` on a macOS socket pair, a read of the drain's
+		/// own non-blocking description otherwise.
+		fn read_once(&self, buf: &mut [u8]) -> io::Result<usize> {
+			#[cfg(target_os = "macos")]
+			if self.name.is_none() {
+				#[cfg(test)]
+				if RECV_WOULD_BLOCK.get() > 0 {
+					RECV_WOULD_BLOCK.set(RECV_WOULD_BLOCK.get() - 1);
+					return Err(io::ErrorKind::WouldBlock.into());
+				}
+				// SAFETY: a descriptor we own and a buffer of `buf.len()` bytes
+				// that lives across the call.
+				let n = unsafe {
+					libc::recv(
+						self.file.as_raw_fd(),
+						buf.as_mut_ptr().cast(),
+						buf.len(),
+						libc::MSG_DONTWAIT,
+					)
+				};
+				return usize::try_from(n).map_err(|_| io::Error::last_os_error());
+			}
+			(&self.file).read(buf)
 		}
 
 		/// Read what the pipe holds now, without a readiness wait:
@@ -276,7 +316,7 @@ mod imp {
 				return Err(io::ErrorKind::WouldBlock.into());
 			}
 			loop {
-				match (&self.file).read(buf) {
+				match self.read_once(buf) {
 					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
 					read => return read,
 				}
@@ -285,16 +325,27 @@ mod imp {
 
 		/// macOS: open the FIFO for writing and close it again
 		/// ([`FifoName::kick`](crate::sys::fifo_pair::FifoName::kick)), so a
-		/// reader asleep in it is woken at end of file once more.
+		/// reader asleep in it is woken at end of file once more; nothing for
+		/// a socket pair.
 		#[cfg(target_os = "macos")]
 		pub fn kick(&self) -> io::Result<()> {
-			self.name.kick()
+			self
+				.name
+				.as_ref()
+				.map_or(Ok(()), crate::sys::fifo_pair::FifoName::kick)
+		}
+
+		/// macOS: whether the pipe is a FIFO, whose readers the feed kicks
+		/// after its close (`Feed::kick`); a socket pair needs none.
+		#[cfg(target_os = "macos")]
+		pub const fn kicks(&self) -> bool {
+			self.name.is_some()
 		}
 
 		/// Tests: one read of the pipe through the drain, whatever it holds.
 		#[cfg(all(test, target_os = "macos"))]
 		pub fn read_raw(&self, buf: &mut [u8]) -> io::Result<usize> {
-			(&self.file).read(buf)
+			self.read_once(buf)
 		}
 
 		/// How many bytes the pipe holds now.
@@ -309,22 +360,36 @@ mod imp {
 		}
 
 		/// Append what the pipe holds now to `back`, without waiting; how
-		/// many bytes that was. macOS: it reads only while the pipe holds
-		/// bytes, so it never makes the read that reports end of file and
-		/// takes it from the children ([`reclaim`]).
+		/// many bytes that was. A read that says `WouldBlock` while the pipe
+		/// still holds bytes (`FIONREAD`) is made again, a few times, so the
+		/// bytes come back rather than close with the pipe. macOS: it reads
+		/// only while the pipe holds bytes, so it never makes the read that
+		/// reports a FIFO's end of file and takes it from the children
+		/// ([`reclaim`]).
 		fn take_now(&self, back: &mut Vec<u8>, buf: &mut [u8]) -> usize {
+			const RETRIES: u32 = 64;
 			let mut took = 0;
+			let mut retries = 0;
 			loop {
 				#[cfg(target_os = "macos")]
 				if self.available() == 0 {
 					return took;
 				}
-				match (&self.file).read(buf) {
+				match self.read_once(buf) {
 					Ok(n) if n > 0 => {
 						back.extend_from_slice(&buf[..n]);
 						took += n;
+						retries = 0;
 					},
 					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+					Err(e)
+						if e.kind() == io::ErrorKind::WouldBlock
+							&& retries < RETRIES
+							&& self.available() > 0 =>
+					{
+						retries += 1;
+						std::thread::yield_now();
+					},
 					_ => return took,
 				}
 			}
@@ -382,26 +447,56 @@ mod imp {
 	}
 
 	/// A feed's pipe: our write end, the children's read end and, where one
-	/// can be made, the feed's private read description ([`Drain`]).
+	/// can be made, the feed's [`Drain`]. `reach` says how the children reach
+	/// the read end.
 	///
 	/// - Linux: an anonymous pipe; the drain is the children's end opened again
 	///   ([`Drain::of`]).
-	/// - macOS: `/dev/fd/N` shares the description, so the pipe is a FIFO made
-	///   in a private directory under the temporary directory and opened four
-	///   times (`fifo_descriptions`): the pump writes through the shell's write
-	///   description, the children read the externals' read one, the drain is
-	///   the shell's read one, and the externals' write one is closed. The drain
-	///   keeps the FIFO's name, so the feed can open it for writing again
-	///   ([`Drain::kick`]); the FIFO and its directory go with the drain. Where
-	///   it cannot be made, an anonymous pipe without a drain.
-	pub fn feed_pipe() -> io::Result<(OsPipe, fs::File, Option<Drain>)> {
+	/// - macOS, a feed the children inherit ([`Reach::Inherited`]): a connected
+	///   `AF_UNIX` stream socket pair. Our write end is its only reference to
+	///   our socket, so its close is the socket's last close, which ends the
+	///   stream for every reader (`unp_disconnect`, `bsd/kern/uipc_usrreq.c`
+	///   1640-1739 in xnu-12377.121.6: it waits out a reader that dropped its
+	///   lock, `UNP_DONTDISCONNECT`, 241-251, and nothing clears a socket's
+	///   `SS_CANTRCVMORE`). Never `shutdown`, which wakes readers without that
+	///   wait (`unp_shutdown`, 2223-2237). The drain is a duplicate of the
+	///   children's end ([`Drain`]).
+	/// - macOS, a feed the children open by path ([`Reach::Path`], a process
+	///   substitution's `/dev/fd/N`): a socket at end of file with nothing
+	///   queued cannot be opened by path (`soo_stat`, `bsd/kern/sys_socket.c`
+	///   373-392, takes away its read permission, which the open of `/dev/fd/N`
+	///   checks), so the pipe is a FIFO made in a private directory under the
+	///   temporary directory and opened four times (`fifo_descriptions`): the
+	///   pump writes through the shell's write description, the children read
+	///   the externals' read one, the drain is the shell's read one, and the
+	///   externals' write one is closed. The drain keeps the FIFO's name, so the
+	///   feed can open it for writing again ([`Drain::kick`]); the FIFO and its
+	///   directory go with the drain. Where neither can be made, an anonymous
+	///   pipe without a drain.
+	///
+	/// [`Reach::Inherited`]: crate::sys::pump::Reach::Inherited
+	/// [`Reach::Path`]: crate::sys::pump::Reach::Path
+	pub fn feed_pipe(
+		reach: crate::sys::pump::Reach,
+	) -> io::Result<(OsPipe, fs::File, Option<Drain>)> {
+		#[cfg(target_os = "macos")]
+		if reach == crate::sys::pump::Reach::Inherited
+			&& let Ok((ours, theirs)) = std::os::unix::net::UnixStream::pair()
+		{
+			let theirs = fs::File::from(OwnedFd::from(theirs));
+			let ours = OsPipe(UnixEnd::new(OwnedFd::from(ours))?);
+			let drain = Drain { watch: Mutex::new(None), file: theirs.try_clone()?, name: None };
+			return Ok((ours, theirs, Some(drain)));
+		}
+		#[cfg(not(target_os = "macos"))]
+		let _ = reach;
 		#[cfg(target_os = "macos")]
 		if let Ok(([ours_read, ours_write, theirs_read, theirs_write], name)) =
 			crate::sys::fifo_pair::fifo_descriptions(&std::env::temp_dir())
 		{
 			drop(theirs_write);
 			let ours = OsPipe(UnixEnd::new(OwnedFd::from(ours_write))?);
-			let drain = Drain { watch: Mutex::new(None), file: ours_read, name };
+			let drain = Drain { watch: Mutex::new(None), file: ours_read, name: Some(name) };
 			return Ok((ours, theirs_read, Some(drain)));
 		}
 		let (ours, read) = pipe(true)?;
@@ -594,18 +689,19 @@ mod imp {
 	/// a copy of the write end until its exec). Without one, the child's end
 	/// `read` is read to end of file.
 	///
-	/// macOS: the pipe is a FIFO, and XNU gives its end of file to one read
-	/// and then takes it back (`fifo_read` clears `SS_CANTRCVMORE` after a
-	/// read that returned nothing), so a drain read at end of file would
-	/// leave a child already blocked in its read waiting for an end of file
-	/// that no writer will bring again (`cat` reading a feed whose shell died
-	/// waited for ever). The drain empties the pipe while our write end is
-	/// still open, where a read of an empty pipe says `WouldBlock`, and the
-	/// write end closes last: its end of file goes to the children. A pipe
-	/// whose write end the pump closed already is not read at all: the pump
-	/// closed it only once it was empty (`Feed`'s `emptied`). The feed's
-	/// kicks (`Feed::kick`) end with the feed: a reader a child left behind
-	/// that misses the end of file of a close made here is not woken again.
+	/// macOS, a FIFO: XNU gives its end of file to one read and then takes it
+	/// back (`fifo_read` clears `SS_CANTRCVMORE` after a read that returned
+	/// nothing), so a drain read at end of file would leave a child already
+	/// blocked in its read waiting for an end of file that no writer will
+	/// bring again (`cat` reading a feed whose shell died waited for ever).
+	/// The drain empties the pipe while our write end is still open, where a
+	/// read of an empty pipe says `WouldBlock`, and the write end closes last:
+	/// its end of file goes to the children. A pipe whose write end the pump
+	/// closed already is not read at all: the pump closed it only once it was
+	/// empty (`Feed`'s `emptied`). The feed's kicks (`Feed::kick`) end with
+	/// the feed: a reader a child left behind that misses the end of file of a
+	/// close made here is not woken again. A socket pair follows the same
+	/// order; the close of our write end, its last, ends it for every reader.
 	pub fn reclaim(
 		pipe: Option<OsPipe>,
 		mut read: &fs::File,
@@ -695,6 +791,9 @@ mod imp {
 		/// [`super::arming_takes`].
 		pub static ARM_TAKES: std::cell::Cell<std::time::Duration> =
 			const { std::cell::Cell::new(std::time::Duration::ZERO) };
+		/// [`super::recv_would_block`].
+		#[cfg(target_os = "macos")]
+		pub static RECV_WOULD_BLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 	}
 
 	pub struct TimerImp {
@@ -1221,7 +1320,9 @@ mod imp {
 
 	/// A feed's pipe: our write end and the children's read end; no drain
 	/// (see [`Drain`]).
-	pub fn feed_pipe() -> io::Result<(OsPipe, fs::File, Option<Drain>)> {
+	pub fn feed_pipe(
+		_reach: crate::sys::pump::Reach,
+	) -> io::Result<(OsPipe, fs::File, Option<Drain>)> {
 		let (ours, read) = pipe(true)?;
 		Ok((ours, read, None))
 	}

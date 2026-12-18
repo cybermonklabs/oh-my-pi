@@ -278,3 +278,32 @@ fn the_shell_reads_the_bytes_an_externals_feed_holds() {
 	}
 	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+// Failure mode (macOS): many externals asleep in their reads of one shared
+// stdin, and the shell's close of the feed's write end gives the end of file
+// to only some of them; the rest sleep for ever and the `wait` never
+// returns. On the FIFO feed, with its kicks, 16 readers left some asleep in
+// 13 of 15 rounds and 24 readers in 15 of 15 (platform checks run
+// 50241835866). Every `cat` here inherits the group's stdin, a process
+// substitution whose producer ends 2 s on, once the readers are asleep; the
+// group prints `all` once `wait` has seen every `cat` exit. Three rounds of
+// each count, each bounded by `first_line`.
+#[test]
+fn every_reader_of_a_shared_stdin_gets_its_end_of_file() {
+	let mut wrong = Vec::new();
+	for (name, shell) in shells() {
+		for readers in [16, 24] {
+			let script = format!(
+				"{{ i=0; while [ $i -lt {readers} ]; do cat >/dev/null & i=$((i + 1)); done; wait; \
+				 echo all; }} < <(sleep 2)"
+			);
+			for round in 1..=3 {
+				match first_line(&shell, &script) {
+					Ok(line) if line == "all" => {},
+					got => wrong.push(format!("{name} {readers} readers, round {round}: {got:?}")),
+				}
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
