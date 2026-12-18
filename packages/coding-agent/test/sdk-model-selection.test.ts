@@ -1548,6 +1548,71 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					});
 				});
 
+				/**
+				 * Runs `command`, then one prompt held open while the person selects `startSelector`; reports how the answer
+				 * the held run gave is attributed, and the fallback events.
+				 */
+				const modelChangedMidRun = (command: string) =>
+					withSession([chainEntry], {}, async ({ session, settings }) => {
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: () => {},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						const events: string[] = [];
+						session.subscribe(event => {
+							if (event.type === "retry_fallback_applied" || event.type === "retry_fallback_succeeded") {
+								events.push(event.type);
+							}
+						});
+						const started = Promise.withResolvers<void>();
+						const release = Promise.withResolvers<void>();
+						const mock = createMockModel({
+							handler: async () => {
+								started.resolve();
+								await release.promise;
+								return { content: ["answered on the entry"] };
+							},
+						});
+						session.agent.streamFn = mock.stream;
+						const start = session.model;
+						const pending = session.prompt("Work");
+						try {
+							await started.promise;
+							await session.setModel(startModel);
+						} finally {
+							release.resolve();
+						}
+						await pending;
+						await session.waitForIdle();
+						return {
+							servedOn: session.servingModel?.modelIdentity,
+							isFallback: session.servingModel?.isFallback,
+							start: start ? `${start.provider}/${start.id}` : undefined,
+							events,
+						};
+					});
+
+				test("a change of model while a selector's fallback answers keeps that answer the fallback's", async () => {
+					const outcome = await modelChangedMidRun(`/model ${flat.id}`);
+					expect(outcome).toEqual({
+						servedOn: chainEntry,
+						isFallback: true,
+						start: chainEntry,
+						events: ["retry_fallback_applied", "retry_fallback_succeeded"],
+					});
+				});
+
+				test("a change of model while a named model answers leaves that answer no fallback's", async () => {
+					// The control: the same held run on a model named outright.
+					const outcome = await modelChangedMidRun(`/model ${chainEntry}`);
+					expect(outcome).toEqual({ servedOn: chainEntry, isFallback: false, start: chainEntry, events: [] });
+				});
+
 				test("a prewalk target arms the chain's entry", async () => {
 					const { prewalk, output } = await runTyped(`/prewalk ${flat.id}`, [chainEntry]);
 					expect(prewalk).toBe(chainEntry);

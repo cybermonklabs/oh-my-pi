@@ -637,10 +637,11 @@ export interface RetryFallbackStateSnapshot {
 	fallbackRoutedFor: string | undefined;
 	/**
 	 * The fallback route the session served on and the run's kept fallback, as the same objects: a turn the fallback
-	 * served meanwhile stays served, so its one `retry_fallback_succeeded` does not go out again.
+	 * served meanwhile stays served, so its one `retry_fallback_succeeded` does not go out again. `selectorOf` is set,
+	 * to the session id, where the route is the requested model serving a selector's fallback.
 	 */
-	routedFallback: { role: string; served: boolean } | undefined;
-	runFallback: { routed: { role: string; served: boolean }; sessionId: string } | undefined;
+	routedFallback: { role: string; served: boolean; selectorOf?: string } | undefined;
+	runFallback: { routed: { role: string; served: boolean; selectorOf?: string }; sessionId: string } | undefined;
 	servingChange:
 		| { fromSelector: string; fromIdentity: string; reason: string | undefined; sessionId: string }
 		| undefined;
@@ -876,11 +877,11 @@ export class TurnRecovery {
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
 	/**
-	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`): the
-	 * chain key that names it, and whether a turn on it has settled (gates the one-shot
-	 * `retry_fallback_succeeded`).
+	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`), or on a requested
+	 * model that serves a selector's fallback (`selectorOf`, the session id): the chain key that names it, and whether
+	 * a turn on it has settled (gates the one-shot `retry_fallback_succeeded`).
 	 */
-	#routedFallback: { role: string; served: boolean } | undefined;
+	#routedFallback: { role: string; served: boolean; selectorOf?: string } | undefined;
 	/**
 	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from (the requested
 	 * model only until the next walk, which may go back to it once its cooldown ends), and each route it held
@@ -975,7 +976,7 @@ export class TurnRecovery {
 	 * state already follows the new requested model. The next run's route ({@link onRouteInstalled},
 	 * {@link onRouteKept}) and a change between runs end it. Anchored like {@link #lastServed}.
 	 */
-	#runFallback: { routed: { role: string; served: boolean }; sessionId: string } | undefined;
+	#runFallback: { routed: { role: string; served: boolean; selectorOf?: string }; sessionId: string } | undefined;
 	/**
 	 * The model change whose selector fallback ({@link requestedSelectorFallback}) the session announced as
 	 * `retry_fallback_applied`, by session id and entry id: it is announced once per change and transcript, as a
@@ -3319,16 +3320,23 @@ export class TurnRecovery {
 	 * Announces, once per model change and transcript, that `route` serves a selector's fallback: the session's
 	 * `retry_fallback_applied` from the selector it was asked for, under the chain that served it, with the notice the
 	 * session showed as the reason, and the fallback's first answer reports `retry_fallback_succeeded`, as a runtime
-	 * fallback's does.
+	 * fallback's does. Each run on it owns the route as a runtime fallback's run does (`selectorOf`): a change of the
+	 * requested model while the run is in flight keeps that run's attribution ({@link onRequestedModelChanged}).
 	 */
 	async #announceSelectorFallback(
 		{ fallbackOf, entryId }: { fallbackOf: ModelFallbackOf; entryId: string },
 		route: Model,
 	): Promise<void> {
-		const key = `${this.#host.sessionManager.getSessionId()}\0${entryId}`;
-		if (this.#selectorFallbackAnnounced === key) return;
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const key = `${sessionId}\0${entryId}`;
+		const announced = this.#selectorFallbackAnnounced === key;
+		// A later run of the same fallback keeps the route its first run made, with its `served`; one whose route state
+		// a move cleared takes it again, already served once announced.
+		if (!announced || this.#routedFallback?.selectorOf !== sessionId) {
+			this.#routedFallback = { role: fallbackOf.chainKey, served: announced, selectorOf: sessionId };
+		}
+		if (announced) return;
 		this.#selectorFallbackAnnounced = key;
-		this.#routedFallback = { role: fallbackOf.chainKey, served: false };
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: fallbackOf.selector,
@@ -3347,7 +3355,10 @@ export class TurnRecovery {
 	onRequestedModelChanged(runInFlight: boolean): void {
 		if (!runInFlight) {
 			this.#runFallback = undefined;
-		} else if (this.#fallbackRouted && this.#routedFallback) {
+		} else if (
+			this.#routedFallback &&
+			(this.#fallbackRouted || this.#routedFallback.selectorOf === this.#host.sessionManager.getSessionId())
+		) {
 			this.#runFallback = { routed: this.#routedFallback, sessionId: this.#host.sessionManager.getSessionId() };
 		}
 		this.#fallbackRoutedFor = undefined;
