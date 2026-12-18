@@ -9264,14 +9264,22 @@ export class SessionManager {
 	 *
 	 * The discarded entry stays off-branch, preserving its billed usage. Its
 	 * marker records the final `errorMessage`, which a retry cap may set after
-	 * the original entry was written.
+	 * the original entry was written. A caller that keeps every part of the
+	 * turn off the branch (a refused reply's text) passes
+	 * `recordErrorMessage: false`.
 	 */
-	async discardEntryDurably(entryId: string, rowsAfter: readonly SessionEntry[] = []): Promise<void> {
+	async discardEntryDurably(
+		entryId: string,
+		rowsAfter: readonly SessionEntry[] = [],
+		options: { recordErrorMessage?: boolean } = {},
+	): Promise<void> {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
 		const errorMessage =
-			entry.type === "message" && entry.message.role === "assistant" ? entry.message.errorMessage : undefined;
+			options.recordErrorMessage !== false && entry.type === "message" && entry.message.role === "assistant"
+				? entry.message.errorMessage
+				: undefined;
 		this.branchWithSummary(entry.parentId, "", {
 			kind: DISCARDED_ENTRY_BRANCH_MARKER,
 			discardedEntryId: entryId,
