@@ -51,10 +51,16 @@ async function openTabs(browser: Browser, openBackground: (url: string) => Promi
 	const human = await browser.newPage();
 	await human.goto(`${origin}/human`);
 	await human.bringToFront();
-	await openBackground(`${origin}/target`);
-	const target = await (await browser.waitForTarget(t => t.url() === `${origin}/target`)).page();
+	const url = `${origin}/target`;
+	await openBackground(url);
+	const target = await (await browser.waitForTarget(t => t.url() === url)).page();
 	if (!target) throw new Error("Missing background page");
-	await target.waitForFunction("document.readyState === 'complete'");
+	// The target reports its URL once the navigation starts, while the tab still holds its initial about:blank, which
+	// already reads complete. Wait for the served page itself, whose title and URL omp matches. Polled on an
+	// interval: rAF polling would never fire in the hidden tab.
+	await target.waitForFunction(`location.href === ${JSON.stringify(url)} && document.readyState === "complete"`, {
+		polling: 50,
+	});
 	expect(await target.evaluate(() => document.visibilityState)).toBe("hidden");
 	return target;
 }
