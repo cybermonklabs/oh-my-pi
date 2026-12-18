@@ -1400,8 +1400,22 @@ export async function resolveRepoRoot(repoRoot: string | undefined): Promise<str
 	return (await git(["rev-parse", "--show-toplevel"], process.cwd())).trim();
 }
 
+/**
+ * The latest `v*` tag below `head`, or "" when there is none (git describe's "No names found" or "No tags can
+ * describe", with no error before it). Any other failure throws, naming git's error: describe walks the history,
+ * and a commit it cannot read (a partial clone that lacks one) prints "error: Could not read" and then the same "No
+ * tags can describe", which must not read as "no version tag": that falls back to another baseline.
+ */
 async function latestTag(repoRoot: string, head: string): Promise<string> {
-	return ((await gitMaybe(["describe", "--tags", "--abbrev=0", "--match", "v*", head], repoRoot)) ?? "").trim();
+	const run = await runGit(
+		gitArgs(["describe", "--tags", "--abbrev=0", "--match", "v*", head]),
+		repoRoot,
+		hardenedGitEnv(process.env),
+	);
+	if (run.exitCode === 0) return run.stdout.toString("utf8").trim();
+	const noTag = /^fatal: (No names found|No tags can describe)/m.test(run.stderr);
+	if (noTag && !/^error:/m.test(run.stderr)) return "";
+	throw new Error(`git describe --tags --abbrev=0 --match v* ${head} exited ${run.exitCode}: ${run.stderr.trim()}`);
 }
 
 async function changelogBaselineCommit(repoRoot: string): Promise<string | undefined> {
@@ -1461,15 +1475,22 @@ async function gitMaybe(args: readonly string[], cwd: string): Promise<string | 
 }
 
 /**
- * The tree entry of `changelogPath` at `revision`, or undefined when there is no such commit or its tree has no such
- * path. A tree this clone lacks throws (a partial clone with `--filter=tree:0`; git fetches nothing within a verify):
- * absent and missing are different answers, and a read must not turn the second into the first. A commit is always
- * here, since no partial-clone filter leaves commits out.
+ * The tree entry of `changelogPath` at `revision` (a commit, or a tag of a commit or of a tree), or undefined when
+ * there is no such revision, it names neither a commit nor a tree, or its tree has no such path. An object this clone
+ * lacks throws (a partial clone with `--filter=tree:0`; git fetches nothing within a verify): absent and missing are
+ * different answers, and a read must not turn the second into the first.
  */
 async function entryAt(repoRoot: string, revision: string, changelogPath: string): Promise<TreeEntry | undefined> {
-	const commit = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
-	if (!commit) return undefined;
-	const entry = (await git(["ls-tree", "-z", commit, "--", changelogPath], repoRoot)).split("\0")[0] ?? "";
+	let treeish = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
+	if (!treeish) {
+		// Not a commit: a tag of a tree is a release snapshot too. `^{}` peels each tag, reading every object on the
+		// way, so a missing one throws; then the object's type decides.
+		if (!(await gitMaybe(["rev-parse", "--verify", "--quiet", revision], repoRoot))?.trim()) return undefined;
+		const peeled = (await git(["rev-parse", "--verify", `${revision}^{}`], repoRoot)).trim();
+		if ((await git(["cat-file", "-t", peeled], repoRoot)).trim() !== "tree") return undefined;
+		treeish = peeled;
+	}
+	const entry = (await git(["ls-tree", "-z", treeish, "--", changelogPath], repoRoot)).split("\0")[0] ?? "";
 	const tab = entry.indexOf("\t");
 	if (tab === -1) return undefined;
 	const [mode = "", type = "", object = ""] = entry.slice(0, tab).split(" ");
@@ -2580,15 +2601,22 @@ export async function verifyCompose(options: {
 
 /** {@link verifyCompose}'s checks, run with no object fetched ({@link fetchless}). */
 async function composeVerification(options: Parameters<typeof verifyCompose>[0]): Promise<ComposeVerification> {
-	const repoRoot = await resolveRepoRoot(options.repoRoot);
-	// git before 2.45 has no --no-lazy-fetch: stop before the first read, naming the option.
-	try {
-		await git(["version"], repoRoot);
-	} catch (error) {
+	// git before 2.45 has no --no-lazy-fetch: stop before the first git call, naming the option. Any other failure
+	// (a --repo-root that does not exist) is git's own.
+	const version = await runGit(
+		gitArgs(["version"]),
+		options.repoRoot ? path.resolve(options.repoRoot) : process.cwd(),
+		hardenedGitEnv(process.env),
+	);
+	if (version.exitCode !== 0) {
+		const detail = `git version exited ${version.exitCode}: ${version.stderr.trim()}`;
 		throw new Error(
-			`--verify-compose runs every git call as git --no-lazy-fetch, which needs git 2.45 or later: ${error instanceof Error ? error.message : String(error)}`,
+			version.stderr.includes("--no-lazy-fetch")
+				? `--verify-compose runs every git call as git --no-lazy-fetch, which needs git 2.45 or later: ${detail}`
+				: detail,
 		);
 	}
+	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const commitOf = async (revision: string, option: string) => {
 		const commit = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${revision}^{commit}`], repoRoot))?.trim();
 		if (!commit) throw new Error(`${option} ${revision}: not a commit in ${repoRoot}`);

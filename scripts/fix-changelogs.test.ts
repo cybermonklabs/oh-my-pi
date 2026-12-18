@@ -16,6 +16,7 @@ import {
 	splitArchiveFooter,
 	verifyCompose,
 } from "./fix-changelogs";
+import type { ComposeVerification } from "./fix-changelogs";
 
 describe("collectPromotableAddedItemLines", () => {
 	it("keeps new changelog item additions while ignoring moves and edits", () => {
@@ -3416,19 +3417,21 @@ describe("--verify-compose fetches no object", () => {
 		const fixture = await baselineClone();
 		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
 		const savedPath = process.env.PATH;
+		const release = path.join(shims, "release");
+		let first: Promise<ComposeVerification> | undefined;
 		try {
 			const realGit = Bun.which("git");
-			const release = path.join(shims, "release");
 			const held = await fs.realpath(fixture.clone);
-			// Each git call in the partial clone waits until the release file exists; every other call runs at once.
+			// Each git call in the partial clone waits until the release file exists, for at most 60 s; every other
+			// call runs at once. The finally block releases the gate before cleanup, whatever happened.
 			await Bun.write(
 				path.join(shims, "git"),
-				`#!/bin/sh\nif [ "$(pwd -P)" = "${held}" ]; then\n\twhile [ ! -e "${release}" ]; do sleep 0.05; done\nfi\nexec "${realGit}" "$@"\n`,
+				`#!/bin/sh\nif [ "$(pwd -P)" = "${held}" ]; then\n\tn=0\n\twhile [ ! -e "${release}" ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done\nfi\nexec "${realGit}" "$@"\n`,
 			);
 			await fs.chmod(path.join(shims, "git"), 0o755);
 			process.env.PATH = `${shims}:${savedPath}`;
 			const step = { kind: "plain", layoutOnly: false } as const;
-			const first = verifyCompose({ repoRoot: fixture.clone, merge: fixture.merge, step });
+			first = verifyCompose({ repoRoot: fixture.clone, merge: fixture.merge, step });
 
 			const second = await verifyCompose({ repoRoot: fixture.repoRoot, merge: fixture.merge, step });
 			await Bun.write(release, "");
@@ -3442,6 +3445,8 @@ describe("--verify-compose fetches no object", () => {
 			expect(await fixture.packs()).toEqual(fixture.before);
 			expect(await fixture.absent()).toBe(true);
 		} finally {
+			await Bun.write(release, "");
+			await first?.catch(() => undefined);
 			process.env.PATH = savedPath;
 			for (const directory of [fixture.repoRoot, fixture.clone, shims]) {
 				await fs.rm(directory, { recursive: true, force: true });
@@ -3449,17 +3454,23 @@ describe("--verify-compose fetches no object", () => {
 		}
 	});
 
-	it("on a git without --no-lazy-fetch, says the verify needs git 2.45 or later, also with --repo-root (Claude's shim)", async () => {
-		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+	/** A git that answers `--no-lazy-fetch` as git before 2.45 does, in a directory of its own. */
+	async function oldGit(): Promise<string> {
 		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
+		await Bun.write(
+			path.join(shims, "git"),
+			`#!/bin/sh\nif [ "$1" = "--no-lazy-fetch" ]; then echo "unknown option: --no-lazy-fetch" >&2; exit 129; fi\nexec "${Bun.which("git")}" "$@"\n`,
+		);
+		await fs.chmod(path.join(shims, "git"), 0o755);
+		return shims;
+	}
+	const needs245 = "--verify-compose runs every git call as git --no-lazy-fetch, which needs git 2.45 or later";
+
+	it("on a git without --no-lazy-fetch, says the verify needs git 2.45 or later, with --repo-root (Claude's shim)", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		const shims = await oldGit();
 		try {
 			const merge = (await fixtureGit(repoRoot)("rev-parse", "HEAD")).text().trim();
-			// As git before 2.45 answers the option.
-			await Bun.write(
-				path.join(shims, "git"),
-				`#!/bin/sh\nif [ "$1" = "--no-lazy-fetch" ]; then echo "unknown option: --no-lazy-fetch" >&2; exit 129; fi\nexec "${Bun.which("git")}" "$@"\n`,
-			);
-			await fs.chmod(path.join(shims, "git"), 0o755);
 
 			const run = await runFixer(repoRoot, { PATH: `${shims}:${process.env.PATH}` }, [
 				"--verify-compose",
@@ -3468,12 +3479,94 @@ describe("--verify-compose fetches no object", () => {
 			]);
 
 			expect(run.exitCode).toBe(1);
-			expect(run.stderr).toContain(
-				"--verify-compose runs every git call as git --no-lazy-fetch, which needs git 2.45 or later",
-			);
+			expect(run.stderr).toContain(needs245);
 			expect(run.stderr).toContain("unknown option: --no-lazy-fetch");
 		} finally {
 			for (const directory of [repoRoot, shims]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("on a git without --no-lazy-fetch, says the verify needs git 2.45 or later in the guard's form, run in the clone with no --repo-root", async () => {
+		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
+		const shims = await oldGit();
+		try {
+			const merge = (await fixtureGit(repoRoot)("rev-parse", "HEAD")).text().trim();
+
+			const run =
+				await $`${process.execPath} ${path.join(import.meta.dir, "fix-changelogs.ts")} --verify-compose ${merge} --plain`
+					.cwd(repoRoot)
+					.env({ ...process.env, PATH: `${shims}:${process.env.PATH}`, OMP_REPO: FORK_REPO })
+					.quiet()
+					.nothrow();
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr.toString()).toContain(needs245);
+		} finally {
+			for (const directory of [repoRoot, shims]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("says nothing of git 2.45 when the check fails for another reason: a --repo-root that does not exist (the control)", async () => {
+		const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "clog-gone-"));
+		try {
+			const run = await runFixer(path.join(scratch, "no-such-checkout"), {}, [
+				"--verify-compose",
+				"HEAD",
+				"--plain",
+			]);
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).not.toContain("2.45");
+			expect(run.stderr).toContain("ENOENT");
+		} finally {
+			await fs.rm(scratch, { recursive: true, force: true });
+		}
+	});
+
+	it("--check in a partial clone that lacks a commit git describe walks stops naming describe's error, not passing on the pin's baseline (GPT's case)", async () => {
+		const plain = fooChangelog(["Fixed", ["- A."]]);
+		const withLate = plain.replace("- Old.", "- Old.\n- Late.");
+		// P, the pin: `- Late.` in the released section. Then v1.0.0 without it, an intermediate commit, and the merge,
+		// which adds `- Late.` back: from v1.0.0 the plain run moves it to [Unreleased]; from the pin it moves nothing.
+		const repoRoot = await changelogRepo(FOO, withLate);
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-partial-"));
+		try {
+			const source = fixtureGit(repoRoot);
+			await source("tag", "-d", "v1.0.0");
+			const pin = (await source("rev-parse", "HEAD")).text().trim();
+			await source("update-ref", "refs/clog", pin);
+			// A branch, so that a clone has the pin as a ref tip.
+			await source("branch", "pin", pin);
+			await Bun.write(path.join(repoRoot, FOO), plain);
+			await source("commit", "-qam", "1.0.0");
+			await source("tag", "v1.0.0");
+			await Bun.write(path.join(repoRoot, "README.md"), "readme\n");
+			await source("add", "README.md");
+			await source("commit", "-qm", "an intermediate commit");
+			const intermediate = (await source("rev-parse", "HEAD")).text().trim();
+			await Bun.write(path.join(repoRoot, FOO), withLate);
+			await source("commit", "-qam", "a late bullet in the released section");
+			const merge = (await source("rev-parse", "HEAD")).text().trim();
+			// The control: in the full clone the baseline is v1.0.0 (the pin is older), so --check fails on the merge.
+			const full = await runCheck(repoRoot);
+			expect(full.exitCode).toBe(1);
+			await source("config", "uploadpack.allowFilter", "true");
+			const git = fixtureGit(clone);
+			// Only trees, the ref tips and the checkout's blobs come; the intermediate commit does not.
+			await git("clone", "--quiet", "--filter=object:type=tree", `file://${repoRoot}`, ".");
+			for (const revision of [merge, "v1.0.0", pin]) await git("cat-file", "blob", `${revision}:${FOO}`);
+			await git("update-ref", "refs/clog", pin);
+			await git("remote", "set-url", "origin", path.join(clone, "no-such-remote"));
+			const absent = await fixtureGit(clone, { GIT_NO_LAZY_FETCH: "1" })("cat-file", "-e", intermediate).nothrow();
+			expect(absent.exitCode).not.toBe(0);
+
+			const partial = await runRelease(clone, "--check");
+
+			expect(partial.stdout).not.toContain("already clean");
+			expect(partial.exitCode).toBe(1);
+			expect(partial.stderr).toContain("git describe");
+		} finally {
+			for (const directory of [repoRoot, clone]) await fs.rm(directory, { recursive: true, force: true });
 		}
 	});
 });
@@ -3503,6 +3596,28 @@ describe("--recover reads a tag's changelog, also in a partial clone (Claude's c
 			expect(partial.exitCode).toBe(1);
 		} finally {
 			for (const directory of [repoRoot, clone]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("--recover --check reads a version tag of a tree as a release snapshot (GPT's tree tag)", async () => {
+		const tagged =
+			"# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2025-01-01\n\n### Fixed\n\n- Old.\n- Released fix.\n";
+		const head =
+			"# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Released fix.\n\n## [1.0.0] - 2025-01-01\n\n### Fixed\n\n- Old.\n";
+		const repoRoot = await changelogRepo(FOO, tagged);
+		try {
+			const git = fixtureGit(repoRoot);
+			await git("tag", "-d", "v1.0.0");
+			await git("tag", "-a", "v1.0.0", "-m", "1.0.0, a tree", "HEAD^{tree}");
+			await Bun.write(path.join(repoRoot, FOO), head);
+			await git("commit", "-qam", "the released bullet copied back into [Unreleased]");
+
+			const run = await runRelease(repoRoot, "--recover", "--check");
+
+			expect(run.stdout).toContain("1 dropped released duplicate(s)");
+			expect(run.exitCode).toBe(1);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
 	});
 
