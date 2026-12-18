@@ -957,14 +957,16 @@ export async function waitForPersistedRosterRefresh(registry: AgentRegistryApi):
 }
 
 /**
- * Scan `root` into a new latch, behind any other root's in-flight scan. The
- * tail always stores a settled wrapper, so a failed scan settles it and the
- * next root still proceeds. The caller sets the latch's `pending`.
+ * Scan `root` into a new latch, behind any other root's in-flight scan and,
+ * when given, behind `after`. The tail always stores a settled wrapper, so a
+ * failed scan settles it and the next root still proceeds. The caller sets
+ * the latch's `pending`.
  */
 function scanRoot(
 	registry: AgentRegistryApi,
 	root: string,
 	storage: SessionStorage,
+	after?: Promise<void>,
 ): { latch: PersistedRosterLatch; scan: Promise<void> } {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	const latch: PersistedRosterLatch = {
@@ -975,7 +977,8 @@ function scanRoot(
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
 	};
-	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
+	const queued = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
+	const tail = after ? Promise.all([queued, after]) : queued;
 	const scanOptions = { hydrateHistory: false, owned: latch.owned, suppressed: latch.suppressed, storage };
 	const scan = tail.then(async () => {
 		latch.claimGeneration = sessionWriterClaimGeneration();
@@ -1002,9 +1005,11 @@ function scanRoot(
  * Re-scan `root` in the background for a settled latch whose roster only a
  * journal writer change made old: the latch keeps answering meanwhile, and
  * the latch the scan fills replaces it when the scan ends, unless a call has
- * dropped it since. One re-scan at a time per latch; a writer change while it
- * runs makes it scan once more ({@link scanRoot}). A failure keeps the old
- * latch, and a later call starts another.
+ * dropped it since. The scan starts in a later event-loop turn, so the call
+ * that started it returns before the scan's first slice runs. One re-scan at
+ * a time per latch; a writer change while it runs makes it scan once more
+ * ({@link scanRoot}). A failure keeps the old latch, and a later call starts
+ * another.
  */
 function refreshInBackground(
 	registry: AgentRegistryApi,
@@ -1014,7 +1019,7 @@ function refreshInBackground(
 	storage: SessionStorage,
 ): void {
 	if (old.refresh) return;
-	const { latch, scan } = scanRoot(registry, root, storage);
+	const { latch, scan } = scanRoot(registry, root, storage, Bun.sleep(0));
 	latch.pending = scan.then(
 		() => {
 			latch.settled = true;
