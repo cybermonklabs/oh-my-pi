@@ -1050,22 +1050,32 @@ export function isAccountPolicyError(error: unknown, api?: Api): boolean {
  */
 const heldModelCalls = new WeakSet<object>();
 
-/** One streaming model call, across its awaits and timers: whether a guard held it. */
-const modelCallScope = new AsyncLocalStorage<{ held: boolean }>();
+/** One model call, across its awaits and timers: the model it calls, and whether a guard held it. */
+interface ModelCallState {
+	readonly provider: string;
+	readonly model: string;
+	held: boolean;
+}
+
+const modelCallScope = new AsyncLocalStorage<ModelCallState>();
 
 /**
- * Runs one streaming model call (`guardModelCall`): a guard's hold met anywhere inside it marks the failed reply the
- * call ends with ({@link markReplyOfHeldModelCall}), whichever transport builds that reply.
+ * Runs one model call to `model` (`guardModelCall`, `guardModelRequest`), its guard reads included: a hold of that
+ * model met anywhere inside it marks the failed reply the call ends with ({@link markReplyOfHeldModelCall}), whichever
+ * transport builds that reply. A hold of another model (a nested call, a tool's call inside the stream) marks only
+ * the call it holds, which runs in its own scope.
  */
-export function runModelCall<T>(fn: () => T): T {
-	return modelCallScope.run({ held: false }, fn);
+export function runModelCall<T>(model: { provider: string; id: string }, fn: () => T): T {
+	return modelCallScope.run({ provider: model.provider, model: model.id, held: false }, fn);
 }
 
 /** Records `failure` as the failure of a model call a guard held: no request went out for it. */
 export function markHeldModelCall(failure: object): void {
 	heldModelCalls.add(failure);
 	const call = modelCallScope.getStore();
-	if (call) call.held = true;
+	if (!call) return;
+	const held = failure as { provider?: unknown; model?: unknown };
+	if (held.provider === call.provider && held.model === call.model) call.held = true;
 }
 
 /**

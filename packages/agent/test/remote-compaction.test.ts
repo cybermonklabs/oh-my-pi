@@ -2902,6 +2902,58 @@ describe("compact() remote compaction failure handling", () => {
 		expect(completeSpy).not.toHaveBeenCalled();
 	});
 
+	// The refusal can also arrive in the V2 stream itself, after an HTTP 200: a `response.failed` event, or an `error`
+	// event with a retryable status, whose code is `cyber_policy` and whose message is not OpenAI's sentence. The
+	// failure carries the code, so compact() ends there: no retry of V2, no V1. Another code falls back to V1 as before.
+	test.each([
+		{
+			label: "a response.failed event refusing with cyber_policy",
+			failure: {
+				type: "response.failed",
+				response: { error: { code: "cyber_policy", message: "Request rejected." } },
+			},
+			paths: ["/v1/responses"],
+			refusal: true,
+		},
+		{
+			label: "an error event at 503 refusing with cyber_policy",
+			failure: { type: "error", status: 503, code: "cyber_policy", message: "Request rejected." },
+			paths: ["/v1/responses"],
+			refusal: true,
+		},
+		{
+			label: "a response.failed event with another code (control)",
+			failure: {
+				type: "response.failed",
+				response: { error: { code: "other_error", message: "Request rejected." } },
+			},
+			paths: ["/v1/responses", "/v1/responses/compact"],
+			refusal: false,
+		},
+	])("ends compact() on $label only when it refuses", async ({ failure, paths, refusal }) => {
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteStreamingV2Enabled: true };
+		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: true } });
+		const requestedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			requestedUrls.push(String(input));
+			if (String(input).endsWith("/responses/compact")) {
+				return Response.json({ error: { code: "other_error", message: "V1 failed too" } }, { status: 400 });
+			}
+			return sseResponse([
+				{ type: "response.created", response: { id: "resp_v2", status: "in_progress" } },
+				failure,
+			]);
+		};
+
+		const error = await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock }).catch(
+			(caught: unknown) => caught,
+		);
+
+		expect(requestedUrls.map(url => new URL(url).pathname)).toEqual([...paths]);
+		expect(AIError.isCyberPolicyRefusal(error)).toBe(refusal);
+	});
+
 	// A call a model-call guard held sent nothing, whatever its reason names: compact() goes on as for any native
 	// failure (V1 after V2), and only a provider's own refusal ends it.
 	test("treats a held V2 call whose reason names cyber_policy as no refusal", async () => {

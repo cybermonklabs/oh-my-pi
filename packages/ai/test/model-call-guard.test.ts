@@ -208,6 +208,63 @@ describe("model-call guard", () => {
 			expect(AIError.isCyberPolicyRefusal(reply)).toBe(!holdAtSend);
 		});
 
+		// A hold marks only the call it holds: a transport whose call makes a nested model call, held at its first
+		// read, and then meets the provider's own refusal, ends on that refusal, not on a held reply. The control
+		// makes no nested call.
+		it.each([
+			["after a nested call held at its first read", true],
+			["with no nested call (control)", false],
+		])("keeps the outer call's own provider refusal %s", async (_name, nested) => {
+			const api = "test-model-call-guard-nested" as Api;
+			const outer = { api, provider: "nested-outer", id: "gpt-5.5" } as Model<Api>;
+			const child = createMockModel({ id: "child-model", handler: { content: ["hi"] } });
+			removals.push(
+				addModelCallGuard({ refuse: model => (model.id === child.id ? "held: child cools" : undefined) }),
+			);
+			let childReply: AssistantMessage | undefined;
+			registerCustomApi(
+				api,
+				() => {
+					const events = new AssistantMessageEventStream();
+					void (async () => {
+						if (nested) childReply = await streamSimple(child, context).result();
+						const refusal = {
+							role: "assistant",
+							content: [],
+							api,
+							provider: outer.provider,
+							model: outer.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: "400 Request rejected. (code=cyber_policy)",
+							timestamp: 0,
+						} satisfies AssistantMessage;
+						events.push({ type: "error", reason: "error", error: refusal });
+					})();
+					return events;
+				},
+				MOCK_API_SOURCE,
+			);
+
+			const reply = await streamSimple(outer, context).result();
+
+			if (nested) {
+				expect(child.calls).toHaveLength(0);
+				expect(childReply && AIError.isHeldModelCall(childReply)).toBe(true);
+			}
+			expect({ held: AIError.isHeldModelCall(reply), refusal: AIError.isCyberPolicyRefusal(reply) }).toEqual({
+				held: false,
+				refusal: true,
+			});
+		});
+
 		// Control: the same text from a provider is a refusal, so the rows above can fail.
 		it("while the same text from a provider is a refusal (control)", async () => {
 			const model = createMockModel({ id: "gpt-5.5", handler: { stopReason: "error", errorMessage: reason } });

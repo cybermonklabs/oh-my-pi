@@ -3853,8 +3853,14 @@ class CodexWebSocketConnection {
 						return this.#handleSteerEvent(frame) ?? true;
 					}
 					// The native lane refuses the submission and ends the response.
-					if (frame.type === "error" && frame.code === AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE) {
-						this.#refuseSteerWaiters(frame.code, typeof frame.message === "string" ? frame.message : undefined);
+					if (
+						frame.type === "error" &&
+						AIError.responseErrorCode(frame) === AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE
+					) {
+						this.#refuseSteerWaiters(
+							AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
+							typeof frame.message === "string" ? frame.message : undefined,
+						);
 					}
 					return false;
 				},
@@ -4034,7 +4040,7 @@ class CodexWebSocketConnection {
 		}
 		if (event.type === "response.steer.failed") {
 			const error = asRecord(event.error);
-			const code = typeof error?.code === "string" ? error.code : undefined;
+			const code = AIError.responseErrorCode(event);
 			const message = typeof error?.message === "string" ? error.message : undefined;
 			if (id && this.#acceptedSteers.has(id)) {
 				this.#failedSteers.add(id);

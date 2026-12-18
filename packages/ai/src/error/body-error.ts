@@ -42,6 +42,7 @@
  */
 import { ProviderHttpError } from "./classes";
 import { attach, create, Flag, isCyberPolicyRefusal } from "./flags";
+import { responseErrorCode } from "./http-body";
 import { isOpaqueStatusBody } from "./rate-limit";
 import { ProviderResponseError } from "./provider";
 
@@ -200,7 +201,10 @@ function readInBandSignal(frame: unknown): InBandSignal | undefined {
 			error = inner as Record<string, unknown>;
 		}
 	}
-	const code = normalizeCodeToken(error?.code ?? root.code) ?? normalizeCodeToken(error?.type ?? root.type);
+	// The code through the shared body reader (every wrapping, OpenAI's sentence), then a numeric or type code.
+	const code =
+		normalizeCodeToken(responseErrorCode(root) ?? error?.code ?? root.code) ??
+		normalizeCodeToken(error?.type ?? root.type);
 	if (code !== undefined && NON_RETRYABLE_CODE_PATTERN.test(code)) return undefined;
 	// A flat retryable code/type is itself an in-band failure: Responses-API
 	// `error` events expose `{ type: "rate_limit_error" }` with no `error` member,

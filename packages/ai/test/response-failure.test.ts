@@ -166,6 +166,10 @@ describe("a Responses stream failure's code", () => {
 			{ type: "response.failed", response: { error: { code: "cyber_policy", message: "Request rejected." } } },
 		],
 		["an error event", { type: "error", code: "cyber_policy", message: "Request rejected." }],
+		[
+			"a double-wrapped error event (an Azure-compatible gate)",
+			{ type: "error", error: { error: { code: "cyber_policy", message: "Request rejected." } } },
+		],
 	])("is the thrown error's code for %s", (_name, event) => {
 		const error = failure(event);
 		expect((error as { code?: string }).code).toBe("cyber_policy");
@@ -187,12 +191,15 @@ describe("a Responses stream failure's code", () => {
 		expect(AIError.retriable(AIError.classify(error))).toBe(!refusal);
 	});
 
-	// Control: another code is no refusal.
+	// Control: another code is no refusal, in either wrapping.
 	it("names another code too, which is no refusal (control)", () => {
 		const error = failure({
 			type: "response.failed",
 			response: { error: { code: "server_error", message: "boom" } },
 		});
 		expect(isCyberPolicyRefusal(error)).toBe(false);
+		const wrapped = failure({ type: "error", error: { error: { code: "other_error", message: "boom" } } });
+		expect((wrapped as { code?: string }).code).toBe("other_error");
+		expect(isCyberPolicyRefusal(wrapped)).toBe(false);
 	});
 });

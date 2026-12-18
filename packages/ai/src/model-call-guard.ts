@@ -117,24 +117,27 @@ function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventSt
 
 /**
  * Runs the streaming `call` unless a guard that sees it holds `model`, and reports the call's final
- * message to those guards before the caller's consumer sees the final event. The call runs in its own
- * model-call scope (`runModelCall`): a guard that holds it at a later read (a transport's send) marks
- * the failed reply it ends with as held, whichever transport builds that reply.
+ * message to those guards before the caller's consumer sees the final event. The whole call, its first
+ * guard read included, runs in its own model-call scope (`runModelCall`): a guard that holds `model` at
+ * any read marks the failed reply the call ends with as held, whichever transport builds that reply, and
+ * marks no other call (a caller this call is nested in, say).
  */
 export function guardModelCall(
 	model: Model<Api>,
 	call: () => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	if (guards.size === 0) return runModelCall(call);
-	const entries = applicable();
-	const reason = refusal(entries, model);
-	if (reason !== undefined) return refusedCall(model, reason);
-	const events = runModelCall(call);
-	events.result().then(
-		message => report(entries, model, message),
-		error => report(entries, model, error),
-	);
-	return events;
+	return runModelCall(model, () => {
+		if (guards.size === 0) return call();
+		const entries = applicable();
+		const reason = refusal(entries, model);
+		if (reason !== undefined) return refusedCall(model, reason);
+		const events = call();
+		events.result().then(
+			message => report(entries, model, message),
+			error => report(entries, model, error),
+		);
+		return events;
+	});
 }
 
 /**
@@ -194,17 +197,19 @@ export function guardedRequestUrl<U extends string | URL>(model: Model<Api>, url
 /**
  * Runs `request` unless a guard that sees it holds `model` (then rejects with
  * {@link ModelCallRefusedError}), and reports an error it throws to those guards before the caller
- * sees it.
+ * sees it. It runs in its own model-call scope, so its hold marks no call it is nested in.
  */
-export async function guardModelRequest<T>(model: Model<Api>, request: () => Promise<T>): Promise<T> {
-	if (guards.size === 0) return request();
-	const entries = applicable();
-	const reason = refusal(entries, model);
-	if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
-	try {
-		return await request();
-	} catch (error) {
-		report(entries, model, error);
-		throw error;
-	}
+export function guardModelRequest<T>(model: Model<Api>, request: () => Promise<T>): Promise<T> {
+	return runModelCall(model, async () => {
+		if (guards.size === 0) return request();
+		const entries = applicable();
+		const reason = refusal(entries, model);
+		if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
+		try {
+			return await request();
+		} catch (error) {
+			report(entries, model, error);
+			throw error;
+		}
+	});
 }

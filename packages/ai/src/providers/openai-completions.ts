@@ -778,8 +778,11 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 
 	const parsed = AIError.OpenAIHttpError.parseEnvelope(chunk, undefined);
 	const detail = parsed.detail ?? "Provider returned an in-band OpenAI completions stream error";
+	// The code, nested or flat (`{ code, message }`), through the shared body reader; it rides as the error's `code`
+	// field, where the shared classifiers read it.
+	const code = AIError.responseErrorCode(chunk) ?? parsed.code;
 	if (!structuredError) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
 
 	const typeValue = Reflect.get(error, "type");
@@ -789,10 +792,9 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 		parseOpenAICompletionsErrorStatus(codeValue) ??
 		(type ? OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE[type.toUpperCase()] : undefined);
 	if (status === undefined) {
-		// The code rides as the error's `code` field, where the shared classifiers read it.
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code: parsed.code });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
-	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
+	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code });
 }
 
 const streamOpenAICompletionsOnce = (

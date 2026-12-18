@@ -60,13 +60,28 @@ function usableCode(value: unknown): string | undefined {
 }
 
 /**
+ * The error object a body or stream frame carries: its `error`, else a Responses event's `response.error` (or
+ * `response.status_details.error`), each unwrapped from at most two more `error` wrappings (an Azure-compatible gate
+ * double-wraps `{ error: { error: { code, message } } }`). Bounded, so a deep payload cannot extend the read.
+ */
+function bodyError(parsed: Record<string, unknown>): unknown {
+	const response = isRecord(parsed.response) ? parsed.response : undefined;
+	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
+	let error: unknown = parsed.error ?? response?.error ?? statusDetails?.error;
+	for (let depth = 0; depth < 2 && isRecord(error) && isRecord(error.error); depth++) error = error.error;
+	return error;
+}
+
+/**
  * What a provider response body says about a failure, whatever the HTTP status: a reply that failed at HTTP 200
  * (`status: "failed"`, or an `error` object) is one, with or without a code. `body` is the raw response text or
- * its parsed JSON. Every provider path that turns a response into an error decides here, so none reads the body
- * its own way: the code is the error's (`error.code`), else the body's own (`code`), and the error carries it on
- * so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. OpenAI can name
- * its refusal by its sentence alone: the error's message is read by the shared message classifier, and a refusal
- * is `cyber_policy` whatever other code the body names. The message itself never leaves this reader.
+ * its parsed JSON, or a parsed stream frame. Every provider path that turns a response or a frame into an error
+ * decides here, so none reads the body its own way (`scripts/error-code-census.ts` finds every site and
+ * `test/error-code-census.test.ts` holds each to this reader): the code is the error's (`error.code`, also nested
+ * as {@link bodyError} reads it), else the body's own (`code`, as a flat frame carries it), and the error carries
+ * it on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. OpenAI can
+ * name its refusal by its sentence alone: the error's message is read by the shared message classifier, and a
+ * refusal is `cyber_policy` whatever other code the body names. The message itself never leaves this reader.
  */
 export function responseFailure(body: unknown): ResponseFailure | undefined {
 	let parsed: unknown = body;
@@ -78,8 +93,8 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 		}
 	}
 	if (!isRecord(parsed)) return undefined;
-	const error = parsed.error;
-	const message = isRecord(error) ? error.message : error;
+	const error = bodyError(parsed);
+	const message = isRecord(error) ? error.message : (error ?? parsed.message);
 	const refused = typeof message === "string" && isCyberPolicyRefusal(message);
 	const code = refused
 		? "cyber_policy"
