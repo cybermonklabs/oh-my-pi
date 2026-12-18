@@ -18,7 +18,6 @@ import {
 	getModelMatchPreferences,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
-	resolveExplicitModelRole,
 	resolveModelScope,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -1389,14 +1388,37 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				test("a deferred `@default` target arms the default role's chain entry as the launch read it", async () => {
 					const { armed, asksAgainFor } = await launchWith(
 						{ modelRoles: { default: startSelector }, "retry.fallbackChains": { default: [chainEntry] } },
-						async () => ({
+						async ({ settings }) => ({
 							modelPattern: startSelector,
 							deferredPrewalk: {
 								target: "@default",
 								patterns: [flat.id],
-								role: { name: "default", value: flat.id },
+								roleLookup: {
+									getModelRole: (role: string) => (role === "default" ? flat.id : settings.getModelRole(role)),
+								},
 							},
 						}),
+					);
+					expect({ armed, asksAgainFor }).toEqual({ armed: chainEntry, asksAgainFor: flat.id });
+				});
+
+				// A role that names the default role (`review = @default`) reads `default` as the launch read it too, and
+				// the session asks again for that, not for `@review`, which the settings `--model` rewrote now expand to
+				// `--model`'s model.
+				test("`--prewalk-into @review`, where review names `@default`, arms and asks again for the default role as the launch read it", async () => {
+					const { armed, asksAgainFor } = await launchWith(
+						{
+							modelRoles: { review: "@default", default: flat.id },
+							"retry.fallbackChains": { review: [chainEntry] },
+						},
+						async ({ modelRegistry, settings }) =>
+							buildCliSessionOptions(
+								parseArgs(["--model", startSelector, "--prewalk-into", "@review"]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								settings,
+							),
 					);
 					expect({ armed, asksAgainFor }).toEqual({ armed: chainEntry, asksAgainFor: flat.id });
 				});
@@ -1836,23 +1858,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								warning => messages.push(warning),
 							);
 						} else if (path === "deferred") {
-							// What main.ts hands the deferred launch: the target's patterns, and its role as the launch read it.
-							const lookup = {
-								getModelRole: (name: string) => prewalkCase.roles[name] ?? settings.getModelRole(name),
+							// What main.ts hands the deferred launch: the target's patterns, and the roles as the launch read
+							// them (`default` before `--model` rewrote it, every other role live).
+							const roleLookup = {
+								getModelRole: (name: string) =>
+									name === "default" ? prewalkCase.roles.default : settings.getModelRole(name),
 							};
 							const { target } = prewalkCase;
 							const targetSelector = target === "default" ? (prewalkCase.roles.default ?? target) : target;
-							const configured = resolveConfiguredModelPatterns(targetSelector, lookup);
-							const roleName = target === "default" ? "default" : resolveExplicitModelRole(target, lookup);
+							const configured = resolveConfiguredModelPatterns(targetSelector, roleLookup);
 							options = {
 								modelPattern: start,
 								deferredPrewalk: {
 									target,
 									patterns: configured.length > 0 ? configured : [targetSelector],
-									role:
-										roleName === undefined
-											? undefined
-											: { name: roleName, value: lookup.getModelRole(roleName) },
+									roleLookup,
 								},
 							};
 						} else {
@@ -1990,6 +2010,44 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							name: "list: nothing serves",
 							target: `${keyless},openai/absent-model-xyz-42`,
 							expected: "none, no API key",
+						}),
+					]);
+				}, 600_000);
+
+				// A role the target reaches through another role (`review = @default`) or by inheritance (an unset `smol`
+				// reads `default`) reads `default` as the launch read it, as the outer role does: `--model openai/gpt-4`
+				// rewrote it only in the settings. A typed `/prewalk` reads the settings, where nothing rewrote it.
+				test("a role that names or inherits the default role reads it as the launch read it, on every path", async () => {
+					const keyedOpenai = "openai/gpt-4o";
+					const roleCase = (
+						fields: Pick<PrewalkCase, "name" | "target" | "roles" | "expected"> & Partial<PrewalkCase>,
+					): PrewalkCase => ({ chains: {}, disabledProviders: [], keys: [], ...fields });
+					await expectSameOnEveryPath([
+						roleCase({
+							name: "nested: review names @default, a keyed model",
+							target: "@review",
+							roles: { review: "@default", default: keyedOpenai },
+							expected: `${keyedOpenai}, none`,
+						}),
+						roleCase({
+							name: "nested: review names @default, a model without credentials",
+							target: "@review",
+							roles: { review: "@default", default: keyless },
+							chains: { review: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+						}),
+						roleCase({
+							name: "inherited: smol unset, default a keyed model",
+							target: "@smol",
+							roles: { default: keyedOpenai },
+							expected: `${keyedOpenai}, none`,
+						}),
+						roleCase({
+							name: "inherited: smol unset, default a model without credentials",
+							target: "@smol",
+							roles: { default: keyless },
+							chains: { smol: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
 						}),
 					]);
 				}, 600_000);

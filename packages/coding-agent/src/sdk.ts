@@ -94,6 +94,7 @@ import {
 	sessionModelDiscoveryProviders,
 	swapsToUncredentialedProvider,
 } from "./config/model-resolver";
+import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { buildServiceTierByFamily } from "./config/service-tier";
@@ -787,10 +788,11 @@ export interface CreateAgentSessionOptions {
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
 	/**
-	 * CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order, and `role`
-	 * the target's role as the launch read it ({@link PrewalkTargetRole}).
+	 * CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order, and
+	 * `roleLookup` answers what each role names as the launch read it (before `--model` rewrote `default`), also for a
+	 * role the target names through another role or inherits from `default`.
 	 */
-	deferredPrewalk?: { target: string; patterns: string[]; role?: PrewalkTargetRole };
+	deferredPrewalk?: { target: string; patterns: string[]; roleLookup?: ModelRoleLookup };
 	/** Host-owned display sink for non-fatal startup prewalk warnings. */
 	onPrewalkWarning?: (warning: string) => void;
 	/** Keep `prewalk.auto` away from the startup session (`--no-prewalk`); `/new` lifts it. */
@@ -1419,23 +1421,15 @@ export async function loadCliExtensionProviders(
 }
 
 /**
- * A launch prewalk target's role, as the launch read it: `name`, and `value`, what the role named when the CLI was
- * invoked (`--model` rewrites only the session's `default` afterwards).
- */
-export interface PrewalkTargetRole {
-	name: string;
-	value: string | undefined;
-}
-
-/**
  * Resolve prewalk with the same ordering before and after extension registration. The patterns are walked for
  * discovery only (a provider-qualified pattern the catalog lacks refreshes its provider, or defers the target until
  * extensions load); the target itself is then decided by the resolution a typed `/prewalk` target gets
  * ({@link resolvePrewalkSelector}: a list entry by entry, each as `resolveTypedModelSelector` decides it), so the two
  * paths agree on every target: a model with credentials arms; a refused copy, a model without credentials or a role
  * whose models cannot serve arms its chain's first usable entry, with its notice as the first warning; otherwise
- * prewalk is disabled with the typed path's reason. A role target (`role`) is resolved with the role as the launch
- * read it, not as settings `--model` rewrote name it.
+ * prewalk is disabled with the typed path's reason. `roleLookup` is the roles as the launch read them, not as the
+ * settings `--model` rewrote name them: every role the target reaches, through nested aliases (`review = @default`)
+ * and inheritance (an unset `smol` reads `default`), is read from it.
  */
 export async function resolvePrewalkTarget(
 	patterns: readonly string[],
@@ -1446,8 +1440,8 @@ export async function resolvePrewalkTarget(
 	{
 		deferUnregistered = false,
 		beforeRefresh,
-		role,
-	}: { deferUnregistered?: boolean; beforeRefresh?: () => Promise<void>; role?: PrewalkTargetRole } = {},
+		roleLookup,
+	}: { deferUnregistered?: boolean; beforeRefresh?: () => Promise<void>; roleLookup?: ModelRoleLookup } = {},
 ): Promise<{ prewalk?: Prewalk; warnings: string[]; deferred: boolean }> {
 	const disabledProviders = disabledProviderIds(settings);
 	let refreshedProviders: Set<string> | undefined;
@@ -1486,9 +1480,7 @@ export async function resolvePrewalkTarget(
 		settings,
 		modelRegistry,
 		preferences,
-		roleLookup: role && {
-			getModelRole: name => (name === role.name ? role.value : settings.getModelRole(name)),
-		},
+		roleLookup,
 	});
 	if (resolved.model && resolved.fallbackOf) {
 		return {
@@ -4150,7 +4142,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		if (deferredPrewalk) {
-			const { target, patterns, role } = deferredPrewalk;
+			const { target, patterns, roleLookup } = deferredPrewalk;
 			const discoveryInFlight = runtimeDiscoveryPromise;
 			const selection = await resolvePrewalkTarget(
 				patterns,
@@ -4158,7 +4150,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelRegistry,
 				modelMatchPreferences,
 				settings,
-				{ beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined, role },
+				{ beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined, roleLookup },
 			);
 			prewalk = selection.prewalk;
 			deferredPrewalk = undefined;

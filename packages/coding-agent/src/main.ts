@@ -56,7 +56,6 @@ import {
 	getModelMatchPreferences,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
-	resolveExplicitModelRole,
 	resolveModelRoleValue,
 	resolveModelScope,
 	type ScopedModel,
@@ -1990,25 +1989,20 @@ export async function buildSessionOptions(
 		// Keep every role candidate so a later authenticated fallback can still arm prewalk.
 		const configuredPatterns = resolveConfiguredModelPatterns(targetSelector, roleLookup);
 		const targetPatterns = configuredPatterns.length > 0 ? configuredPatterns : [targetSelector];
-		// A role target keeps that lookup through the chain step too, also once deferred: its chain is the role's as
-		// the launch read it, not as the settings `--model` rewrote name it.
-		const targetRoleName = target.trim() === "default" ? "default" : resolveExplicitModelRole(target, roleLookup);
-		const targetRole =
-			targetRoleName !== undefined
-				? { name: targetRoleName, value: roleLookup.getModelRole(targetRoleName) }
-				: undefined;
 
+		// The target, and every role it reaches (nested, inherited, and its chain), is read through `roleLookup`, also
+		// once deferred: the roles as the launch read them, not as the settings `--model` rewrote name them.
 		const selection = await resolvePrewalkTarget(
 			targetPatterns,
 			target,
 			modelRegistry,
 			modelMatchPreferences,
 			activeSettings,
-			{ deferUnregistered: true, role: targetRole },
+			{ deferUnregistered: true, roleLookup },
 		);
 		if (selection.deferred) {
 			// Preserve role fallback order until extensions have registered their providers.
-			options.deferredPrewalk = { target, patterns: targetPatterns, role: targetRole };
+			options.deferredPrewalk = { target, patterns: targetPatterns, roleLookup };
 		} else {
 			options.prewalk = selection.prewalk;
 			for (const warning of selection.warnings) warn(warning);

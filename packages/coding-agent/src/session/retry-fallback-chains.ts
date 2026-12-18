@@ -385,7 +385,9 @@ export function resolvePrewalkSelector(
  * key, and the notice naming `selector` as typed). Undefined where no entry can serve: the caller's refusal stands.
  * `roleLookup` answers what a role names where that is not what `settings` holds now (a launch's `default`, which
  * `--model` rewrote); `fallbackOf.selector`, what the session asks for again before each prompt, is then the role's
- * value as that lookup gives it, so the session returns to the model the person meant, not to `--model`'s.
+ * patterns as that lookup expands them (`role.patterns`), where the settings now expand the selector to others,
+ * also through a nested role (`review = @default`) or an inherited one (an unset `smol`): the session returns to the
+ * model the person meant, not to `--model`'s.
  */
 function serveSelectorChain(args: {
 	selector: string;
@@ -409,12 +411,13 @@ function serveSelectorChain(args: {
 	});
 	const served = chain?.entries[0];
 	if (!chain || !served) return undefined;
-	const meant = role && roleLookup ? roleLookup.getModelRole(role.name) : undefined;
+	const live = role && roleLookup ? resolveConfiguredModelPatterns([trimmed], settings) : undefined;
+	const meant = role && live && role.patterns.join(",") !== live.join(",") ? role.patterns.join(",") : undefined;
 	return {
 		model: served.model,
 		thinkingLevel: served.thinkingLevel,
 		fallbackOf: {
-			selector: meant !== undefined && meant !== settings.getModelRole(role?.name ?? "") ? meant : trimmed,
+			selector: meant ?? trimmed,
 			chainKey: chain.chainKey,
 			notice: chainServedNotice(
 				trimmed,
