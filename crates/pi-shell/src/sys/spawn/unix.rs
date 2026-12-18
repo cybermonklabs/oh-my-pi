@@ -688,14 +688,17 @@ impl Handover {
 		(before > 0).then_some(Self { tty, before })
 	}
 
-	/// After a spawn that failed once its child made `given_to`, a group the
-	/// child led and of which nothing can still run (the child failed before
-	/// its exec, or the shell ended the whole group), the terminal's
-	/// foreground group: give the terminal back to the group that had it
-	/// before, where `given_to` still has it. No job is registered for such
-	/// a group, so nothing else would give it back, and the shell's next
-	/// read of the terminal would get `EIO`. The callers pass no group the
-	/// child joined and none a program it could not end still runs in.
+	/// After a spawn that failed once its child made `given_to` the
+	/// terminal's foreground group: give the terminal back to the group that
+	/// had it before, where `given_to` still has it. `given_to` is a group of
+	/// which nothing the shell may signal can still run: a group the child
+	/// led, where the child failed before its exec or the launcher's kill of
+	/// the group took; or the job's group, led or joined, where `started()`'s
+	/// kill of it took. A kill takes once it reached one member, so a member
+	/// running under another user id survives it and loses the terminal. No
+	/// job is registered for the failed spawn, so nothing else would give the
+	/// terminal back, and the shell's next read of it would get `EIO`. The
+	/// callers pass no group a program whose kill was refused still runs in.
 	/// Whether the group is empty yet is not asked: a killed process stays
 	/// in it as a zombie until it is reaped, maybe by another thread or by
 	/// `init`, and nothing would ask again. A group that took the terminal
@@ -1187,9 +1190,10 @@ fn started(
 		// Without a waiter nobody would observe the exit: undo the spawn
 		// (the child is unreaped, so its scope is still ours), and the
 		// job's handover of its terminal where the kill took: it reached
-		// every process of the job's group, also of a group the job joined
-		// (whose registered members it ends too). A refused kill leaves the
-		// terminal with the group, whose other processes may still run.
+		// every process of the job's group the shell may signal, also of a
+		// group the job joined (whose registered members it ends too); a
+		// member under another user id survives it. A refused kill leaves
+		// the terminal with the group, whose other processes may still run.
 		let killed = scope.signal(Signal::Kill).is_ok();
 		shared.state.reap(pid);
 		if killed && let Some(handover) = handover {

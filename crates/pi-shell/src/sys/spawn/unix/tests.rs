@@ -3697,6 +3697,44 @@ fn a_pre_exec_that_fails_after_its_terminal_handover_gives_the_terminal_back() {
 	);
 }
 
+/// Failure mode: on the fork path (off Linux) the child cannot make its
+/// close-on-exec copy of the terminal (`F_DUPFD_CLOEXEC` fails: here the
+/// floor is above the descriptor limit, `EINVAL`), and its give-back uses
+/// the failed copy (`-1`): the terminal stays with the dead child's group.
+/// The child falls back to the terminal's own descriptor.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pre_exec_that_cannot_copy_the_terminal_still_gives_it_back() {
+	use std::os::unix::process::CommandExt as _;
+
+	if !alone("a_pre_exec_that_cannot_copy_the_terminal_still_gives_it_back") {
+		return;
+	}
+	let (_master, slave, ours) = controlling_pty();
+	let tty = slave.as_raw_fd();
+	let mut cmd = std::process::Command::new("/bin/true");
+	cmd.process_group(0);
+	// SAFETY: hand_over_in_child is async-signal-safe with a `rest` that
+	// is, as `pre_exec` requires.
+	unsafe {
+		cmd.pre_exec(move || {
+			super::hand_over_in_child(tty, libc::c_int::MAX, Some(ours), || {
+				Err(io::Error::from_raw_os_error(libc::EIO))
+			})
+		});
+	}
+	let spawned = cmd.spawn().map(drop).map_err(|e| e.raw_os_error());
+	let after = foreground(tty);
+	if after != ours {
+		let _ = crate::sys::tty::set_foreground(tty, ours);
+	}
+	assert_eq!(
+		(spawned, after),
+		(Err(Some(libc::EIO)), ours),
+		"the spawn's error, and the terminal's foreground group (ours: {ours})"
+	);
+}
+
 /// Failure mode: on the fork path (off Linux) a redirection of the job
 /// (`/nonexistent 10>/dev/null`) replaces, in the child, the descriptor of
 /// the terminal it took, before a later step fails: the child's give-back
@@ -4586,7 +4624,7 @@ mod refused_calls {
 		let Under { result, mask, launcher_ended } = spawned;
 		let err = io::Error::from(result.expect_err("spawned"));
 		assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
-		assert!(err.to_string().contains("could not be ended"), "{err}");
+		assert!(err.to_string().contains("was not confirmed ended"), "{err}");
 		assert!(vfork::program_ran(&err), "{err}");
 		assert_eq!(mask, THREAD_MASK, "the spawning thread's mask");
 		assert!(launcher_ended, "the launcher did not reap the program and end");

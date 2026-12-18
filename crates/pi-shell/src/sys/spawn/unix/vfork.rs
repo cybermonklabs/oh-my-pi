@@ -187,7 +187,8 @@ pub(super) enum Stage {
 	Child(Step),
 	/// After the program exec'd, the launcher could not unblock its
 	/// signals: it ended the program, which may have run, or (`unended`)
-	/// could not confirm that the program ended, and reaps it once it exits.
+	/// could not confirm that the program ended (its kill or its wait was
+	/// refused), and reaps it once it exits.
 	Ran { unended: Option<c_int> },
 }
 
@@ -216,9 +217,11 @@ impl Failure {
 
 	/// The group the child made, as the leader of a group of its own, its
 	/// terminal's foreground group (`tcsetpgrp`) before the spawn failed,
-	/// where nothing of that group can still run: the child failed before
-	/// its exec, or the launcher sent the whole group `SIGKILL` after it
-	/// (whether or not its wait for the program was then allowed). `None`
+	/// where nothing of that group the launcher may signal can still run:
+	/// the child failed before its exec, or the launcher's `SIGKILL` to the
+	/// whole group took (whether or not its wait for the program was then
+	/// allowed). A kill takes once it reached one member: a member running
+	/// under another user id survives it, and loses the terminal. `None`
 	/// where it made no handover, joined another group, or the launcher's
 	/// kill was refused.
 	pub(super) const fn handed(&self) -> Option<c_int> {
@@ -267,8 +270,8 @@ impl fmt::Display for Ran {
 			None => write!(f, "{error}; its program had started and was ended"),
 			Some(pid) => write!(
 				f,
-				"{error}; its program (pid {pid}) had started, could not be ended and is reaped once \
-				 it exits"
+				"{error}; its program (pid {pid}) had started, was not confirmed ended (its kill or \
+				 its wait was refused) and is reaped once it exits"
 			),
 		}
 	}

@@ -1800,6 +1800,7 @@ pub(crate) mod seam {
 	/// Refuse this thread's blocks of its signals ([`super::SignalsBlocked`])
 	/// from now on, as a syscall filter's refusal does (`on`), or not: the
 	/// kernel then changes no mask and returns no old one.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux tests refuse"))]
 	pub(crate) fn refuse_blocks(on: bool) {
 		BLOCK_REFUSED.with(|refused| refused.set(on));
 	}
