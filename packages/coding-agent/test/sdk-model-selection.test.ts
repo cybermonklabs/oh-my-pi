@@ -1847,7 +1847,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					aliasPaths?: boolean;
 					/** After the prewalk handoff, `provider` gains credentials, and the next request must go to `model`. */
 					returnsTo?: { provider: string; model: string };
+					/**
+					 * `--model <target>` once each `failing` model answers 429, and again once each answers 503: its
+					 * requests, in order, must be `requests` (the order a literal `provider/id` role with the same chains
+					 * walks).
+					 */
+					failover?: { failing: string[]; requests: string[] };
 				}
+				/** The two runtime failures a failover row runs, as a provider's error reads. */
+				const runtimeFailures = [
+					{ status: 429, error: "429 rate_limit_error: rate limit exceeded" },
+					{ status: 503, error: "overloaded_error: provider returned error 503" },
+				] as const;
 				/** A case's credentials and settings; `rewriteDefault` reads `default` as `--model openai/gpt-4` rewrote it. */
 				const caseSetup = (prewalkCase: PrewalkCase, rewriteDefault: boolean) => {
 					const authStorage = createInMemoryAuthStorage();
@@ -1860,6 +1871,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						modelRoles: roles,
 						"retry.fallbackChains": prewalkCase.chains,
 						disabledProviders: prewalkCase.disabledProviders,
+						...(prewalkCase.failover
+							? { "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 }
+							: {}),
 					});
 					return { authStorage, modelRegistry, settings };
 				};
@@ -1982,8 +1996,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							vi.restoreAllMocks();
 						}
 					});
-				/** The model `--model <target>`'s first request goes to; `none` where the launch stops. */
-				const servedAtLaunch = (prewalkCase: PrewalkCase) =>
+				/**
+				 * The model `--model <target>`'s first request goes to (`none` where the launch stops); with `failure`, every
+				 * request of the prompt, in order, while each `failing` model answers with `failure`.
+				 */
+				const servedAtLaunch = (prewalkCase: PrewalkCase, failure?: { failing: string[]; error: string }) =>
 					withoutAmbientCredentials(async () => {
 						const { authStorage, modelRegistry, settings } = caseSetup(prewalkCase, false);
 						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
@@ -2012,19 +2029,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							settings,
 							sessionManager: SessionManager.inMemory(tempDir),
 						});
+						if (failure && !schedulerClockMocked) {
+							mockSchedulerWaitWithClock();
+							schedulerClockMocked = true;
+						}
+						const requests: string[] = [];
 						try {
-							const requests: string[] = [];
 							const mock = createMockModel();
 							session.agent.streamFn = (model, context, streamOptions) => {
-								requests.push(`${model.provider}/${model.id}`);
-								mock.push({ content: ["ok"] });
+								const requested = `${model.provider}/${model.id}`;
+								requests.push(requested);
+								mock.push(
+									failure?.failing.includes(requested) ? { throw: failure.error } : { content: ["ok"] },
+								);
 								return mock.stream(model, context, streamOptions);
 							};
 							await session.prompt("hi");
 							await session.waitForIdle();
-							return requests[0] ?? "no request";
+							return failure ? requests.join(" → ") : (requests[0] ?? "no request");
 						} catch (error) {
-							return `error: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+							const reason = `error: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+							return failure ? [...requests, reason].join(" → ") : reason;
 						} finally {
 							await session.dispose();
 						}
@@ -2047,9 +2072,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					const rows: string[] = [];
 					const disagreements: string[] = [];
 					const unexpected: string[] = [];
-					const check = (label: string, path: string, outcome: string, typed: string, expected: string) => {
-						rows.push(`| ${label.replaceAll(" / ", " | ")} | ${path} | ${outcome} | ${typed} |`);
-						if (outcome !== typed) disagreements.push(`${label} / ${path}`);
+					/** `typed` undefined: a path with no `/prewalk` counterpart, held to `expected` only. */
+					const check = (
+						label: string,
+						path: string,
+						outcome: string,
+						typed: string | undefined,
+						expected: string,
+					) => {
+						rows.push(`| ${label.replaceAll(" / ", " | ")} | ${path} | ${outcome} | ${typed ?? "—"} |`);
+						if (typed !== undefined && outcome !== typed) disagreements.push(`${label} / ${path}`);
 						if (outcome !== expected) unexpected.push(`${label} / ${path}: ${outcome}`);
 					};
 					for (const prewalkCase of cases) {
@@ -2078,6 +2110,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							const [expectedModel = "none"] = prewalkCase.expected.split(", ");
 							check(label, "--model", await servedAtLaunch(prewalkCase), typedModel, expectedModel);
 							check(label, "gateway", await gatewayServes(prewalkCase), typedModel, expectedModel);
+						}
+						if (prewalkCase.failover) {
+							const { failing, requests } = prewalkCase.failover;
+							for (const { status, error } of runtimeFailures) {
+								const walked = await servedAtLaunch(prewalkCase, { failing, error });
+								check(label, `--model, after ${status}`, walked, undefined, requests.join(" → "));
+							}
 						}
 					}
 					console.log(
@@ -2189,6 +2228,36 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								expected: `${chainEntry}, chain served`,
 								aliasPaths: target === "@default",
 								returnsTo: { provider: "anthropic", model: "anthropic/claude-sonnet-4-5" },
+							}),
+						),
+						// A runtime failure (429, 503) of a role's model that has credentials: the role's own chain, then the
+						// model's, as a literal `provider/id` role walks them (the last row, the control), also where the role
+						// names the model by an alias, by a bare id, or by inheritance.
+						...(
+							[
+								[
+									"failover: review names @default, a keyed model",
+									"@review",
+									{ review: "@default", default: keyedOpenai },
+								],
+								["failover: review names a keyed model by bare id", "@review", { review: "gpt-4o" }],
+								["failover: smol unset, default a keyed model", "@smol", { default: keyedOpenai }],
+								[
+									"failover: review names a keyed model as provider/id (control)",
+									"@review",
+									{ review: keyedOpenai },
+								],
+							] as const
+						).map(([name, target, roles]) =>
+							row({
+								name,
+								target,
+								roles: { ...roles },
+								chains: { [target.slice(1)]: [keyed], [keyedOpenai]: [chainEntry] },
+								keys: ["anthropic"],
+								expected: `${keyedOpenai}, none`,
+								aliasPaths: true,
+								failover: { failing: [keyedOpenai, keyed], requests: [keyedOpenai, keyed, chainEntry] },
 							}),
 						),
 					]);
