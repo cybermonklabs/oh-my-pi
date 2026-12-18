@@ -1071,6 +1071,21 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether a reply follows the entry `entryId` on the current branch: a run served after that model change, so its
+	 * first run's announcement is in the transcript's past (a resume reads it back, {@link #announceSelectorFallback}).
+	 * Reads the branch from its end back to the entry.
+	 */
+	#answeredSince(entryId: string): boolean {
+		const branch = this.#host.sessionManager.getBranchView?.() ?? [];
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.id === entryId) return false;
+			if (entry.type === "message" && entry.message.role === "assistant") return true;
+		}
+		return false;
+	}
+
+	/**
 	 * Whether the route serving now is the requested model, and that model serves a selector's fallback. A session
 	 * manager that cannot say what its last model change was (a test host) records none.
 	 */
@@ -3321,7 +3336,10 @@ export class TurnRecovery {
 	 * `retry_fallback_applied` from the selector it was asked for, under the chain that served it, with the notice the
 	 * session showed as the reason, and the fallback's first answer reports `retry_fallback_succeeded`, as a runtime
 	 * fallback's does. Each run on it owns the route as a runtime fallback's run does (`selectorOf`): a change of the
-	 * requested model while the run is in flight keeps that run's attribution ({@link onRequestedModelChanged}).
+	 * requested model while the run is in flight keeps that run's attribution ({@link onRequestedModelChanged}). The
+	 * transcript tells a resumed session it already announced the change: a reply follows the change entry
+	 * ({@link #answeredSince}), so the event, the `retry.fallbackNotice` notice and the first answer's success do not
+	 * repeat.
 	 */
 	async #announceSelectorFallback(
 		{ fallbackOf, entryId }: { fallbackOf: ModelFallbackOf; entryId: string },
@@ -3329,9 +3347,11 @@ export class TurnRecovery {
 	): Promise<void> {
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const key = `${sessionId}\0${entryId}`;
+		if (this.#selectorFallbackAnnounced !== key && this.#answeredSince(entryId))
+			this.#selectorFallbackAnnounced = key;
 		const announced = this.#selectorFallbackAnnounced === key;
 		// A later run of the same fallback keeps the route its first run made, with its `served`; one whose route state
-		// a move cleared takes it again, already served once announced.
+		// a move cleared, or a resume, takes it again, already served once announced.
 		if (!announced || this.#routedFallback?.selectorOf !== sessionId) {
 			this.#routedFallback = { role: fallbackOf.chainKey, served: announced, selectorOf: sessionId };
 		}

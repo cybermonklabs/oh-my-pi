@@ -33,6 +33,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	getRetryFallbackRole,
 	installRetryFallbackRole,
@@ -1978,6 +1979,124 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				test("with `retry.fallbackNotice` on, a model named outright gets no fallback notice", async () => {
 					// The control: `/model` to a model named outright is no move a fallback caused.
 					expect(await fallbackNoticesAfter(`/model ${chainEntry}`)).toEqual([]);
+				});
+
+				/**
+				 * `/model <command target>`, two prompts, a resume of the transcript, two more prompts, `retry.fallbackNotice`
+				 * on: the model-facing notices on the branch, and the `retry_fallback_applied` events before and after the
+				 * resume.
+				 */
+				const acrossResume = (commandTarget: string) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						dropOpenai(modelRegistry);
+						const settings = Settings.isolated({
+							"retry.fallbackChains": { [flat.id]: [chainEntry] },
+							"retry.fallbackNotice": true,
+						});
+						const storage = new FileSessionStorage();
+						const sessionDir = path.join(tempDir, `resume-${Snowflake.next()}`);
+						const base = {
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+						};
+						const appliedIn = (session: AgentSession) => {
+							const applied: string[] = [];
+							session.subscribe(event => {
+								if (event.type === "retry_fallback_applied") applied.push(`${event.from} -> ${event.to}`);
+							});
+							return applied;
+						};
+						const manager = SessionManager.create(tempDir, sessionDir, storage, { suppressBreadcrumb: true });
+						const first = (
+							await createAgentSession({ ...base, sessionManager: manager, modelPattern: startSelector })
+						).session;
+						let file: string | undefined;
+						const appliedBefore = appliedIn(first);
+						try {
+							await executeAcpBuiltinSlashCommand(`/model ${commandTarget}`, {
+								session: first,
+								sessionManager: first.sessionManager,
+								settings,
+								cwd: tempDir,
+								output: () => {},
+								refreshCommands: () => {},
+								reloadPlugins: async () => {},
+							});
+							await promptModels(first, "first");
+							await promptModels(first, "second");
+							await manager.flush();
+							file = manager.getSessionFile();
+						} finally {
+							await first.dispose();
+						}
+						if (!file) throw new Error("Expected a session file to resume");
+						const reopened = await SessionManager.open(file, path.join(sessionDir, "resumed"), storage, {
+							throwIfMissing: true,
+							suppressBreadcrumb: true,
+						});
+						const resumed = (await createAgentSession({ ...base, sessionManager: reopened })).session;
+						const appliedAfter = appliedIn(resumed);
+						try {
+							const requests = [
+								...(await promptModels(resumed, "third")),
+								...(await promptModels(resumed, "fourth")),
+							];
+							return {
+								notices: reopened
+									.getBranch()
+									.filter(
+										entry =>
+											entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE,
+									).length,
+								appliedBefore: appliedBefore.length,
+								appliedAfter: appliedAfter.length,
+								requests,
+								isFallback: resumed.servingModel?.isFallback,
+							};
+						} finally {
+							await resumed.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+
+				test("a resumed session announces a selector's fallback no second time", async () => {
+					expect(await acrossResume(flat.id)).toEqual({
+						notices: 1,
+						appliedBefore: 1,
+						appliedAfter: 0,
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session on a model named outright announces nothing", async () => {
+					// The control: no selector fallback, so no notice and no event on either side of the resume.
+					expect(await acrossResume(chainEntry)).toEqual({
+						notices: 0,
+						appliedBefore: 0,
+						appliedAfter: 0,
+						requests: [chainEntry, chainEntry],
+						isFallback: false,
+					});
 				});
 
 				test("a prewalk target arms the chain's entry", async () => {
