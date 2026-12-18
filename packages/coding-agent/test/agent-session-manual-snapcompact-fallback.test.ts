@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -184,9 +185,10 @@ describe("AgentSession manual compaction method fallback", () => {
 
 	/**
 	 * A two-turn session on a vision model with `methodOrder: [snapcompact, soft]`: the session is cheaper as text
-	 * than as frames, so snapcompact fails and soft compaction runs. `answer` is the hook's reply for a preparation.
+	 * than as frames, so snapcompact fails and soft compaction runs. `answer` is the hook's reply for a preparation;
+	 * it gets the session's settings too.
 	 */
-	async function createFallbackHarness(answer: (preparation: CompactionPreparation) => unknown) {
+	async function createFallbackHarness(answer: (preparation: CompactionPreparation, settings: Settings) => unknown) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-6");
 		if (!model) throw new Error("Expected bundled model anthropic/claude-sonnet-4-6");
 		authStorage = await AuthStorage.create(":memory:");
@@ -214,20 +216,21 @@ describe("AgentSession manual compaction method fallback", () => {
 		sessionManager.appendMessage({ role: "user", content: "second request", timestamp: Date.now() });
 		sessionManager.appendMessage(assistant("second answer"));
 		const strategies: (string | undefined)[] = [];
+		const settings = Settings.isolated({
+			"compaction.methodOrder": ["snapcompact", "soft"],
+			"compaction.keepRecentTokens": 1,
+		});
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager,
-			settings: Settings.isolated({
-				"compaction.methodOrder": ["snapcompact", "soft"],
-				"compaction.keepRecentTokens": 1,
-			}),
+			settings,
 			modelRegistry: new ModelRegistry(authStorage),
 			extensionRunner: {
 				hasHandlers: (type: string) => type === "session_before_compact",
 				emit: async (event: { type: string; preparation?: CompactionPreparation }) => {
 					if (event.type !== "session_before_compact" || !event.preparation) return undefined;
 					strategies.push(event.preparation.settings.strategy);
-					return answer(event.preparation);
+					return answer(event.preparation, settings);
 				},
 				emitBeforeAgentStart: async () => undefined,
 			} as never,
@@ -266,5 +269,22 @@ describe("AgentSession manual compaction method fallback", () => {
 		expect(harness.strategies).toEqual(["snapcompact", "context-full"]);
 		expect(harness.summarize).not.toHaveBeenCalled();
 		expect(harness.sessionManager.getBranch().find(entry => entry.type === "compaction")).toBeUndefined();
+	});
+
+	it("tries the order the command started with, so a method is asked about once when the order changes", async () => {
+		// The first hook round puts handoff (which a manual command does not run) ahead of the order: an order read
+		// again by each fallback round would land on snapcompact a second time.
+		const harness = await createFallbackHarness((preparation, settings) => {
+			if (preparation.settings.strategy === "snapcompact") {
+				cfgCompactionMethodOrder.override(settings, ["handoff", "snapcompact", "soft"]);
+			}
+			return undefined;
+		});
+
+		const result = await harness.session.compact();
+
+		expect(harness.strategies).toEqual(["snapcompact", "context-full"]);
+		expect(result.summary).toBe("llm summary");
+		expect(harness.summarize).toHaveBeenCalledTimes(1);
 	});
 });

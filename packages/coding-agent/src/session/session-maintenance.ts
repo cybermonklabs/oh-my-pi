@@ -1564,7 +1564,8 @@ export class SessionMaintenance {
 	 * Manually compact the session context. The whole command (each method it falls back to, their summary
 	 * candidate walks and the handoff side request) is one refusal operation (`refusal-scope.ts`): after OpenAI
 	 * refuses the context with `cyber_policy`, no later method sends it to an OpenAI or unknown-family route.
-	 * A nested fallback frame (`methodOffset` > 0) joins its command's operation.
+	 * A nested fallback frame (`methodOffset` > 0) joins its command's operation, and walks the method order the
+	 * command resolved (`methodOrder`), so a settings change during the command neither repeats a method nor skips one.
 	 */
 	compact(
 		customInstructions?: string,
@@ -1572,8 +1573,10 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		methodOrder?: readonly CompactionMethod[],
 	): Promise<CompactionResult> {
-		const run = () => this.#compactFrom(customInstructions, options, methodOffset, retryController, onCommitted);
+		const run = () =>
+			this.#compactFrom(customInstructions, options, methodOffset, retryController, onCommitted, methodOrder);
 		// The command's entry opens its scope; a method fallback frame (`methodOffset` > 0) runs inside it.
 		return methodOffset === 0 ? runInRefusalScope(run) : run();
 	}
@@ -1587,6 +1590,7 @@ export class SessionMaintenance {
 	 * the owning frame the moment the entry lands, so a late rejection (a
 	 * `session_compact` hook or `onComplete` throwing after the append) still
 	 * resumes the interrupted turn exactly as the direct path does.
+	 * @param methodOrder Internal: the order the command's first frame resolved, which its fallback frames walk.
 	 */
 	async #compactFrom(
 		customInstructions?: string,
@@ -1594,6 +1598,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		methodOrder?: readonly CompactionMethod[],
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		if (
@@ -1709,11 +1714,12 @@ export class SessionMaintenance {
 			// A reader that cannot replay the active model's native payload rules out the remote method; its
 			// native lanes run before a configured endpoint, so an endpoint does not make it portable.
 			const readerModel = options?.readerModel;
-			methods = resolveCompactionMethodOrder(
-				compactMode?.overrides.methodOrder ?? compactionSettings.methodOrder,
-			).filter(
-				method => method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
-			);
+			methods = methodOrder
+				? [...methodOrder]
+				: resolveCompactionMethodOrder(compactMode?.overrides.methodOrder ?? compactionSettings.methodOrder).filter(
+						method =>
+							method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
+					);
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const runsManually = (method: CompactionMethod): boolean => {
 				switch (method) {
@@ -1776,6 +1782,7 @@ export class SessionMaintenance {
 						selectedMethodIndex + 1,
 						compactionAbortController,
 						markCommitted,
+						methods,
 					),
 				);
 			}
@@ -2067,6 +2074,7 @@ export class SessionMaintenance {
 							selectedMethodIndex + 1,
 							compactionAbortController,
 							markCommitted,
+							methods,
 						),
 					);
 				} catch (fallbackError) {
