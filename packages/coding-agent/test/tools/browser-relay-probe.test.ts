@@ -1,6 +1,17 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as net from "node:net";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import type { Browser } from "puppeteer-core";
+import {
+	answerCdp,
+	findFreeCdpPort,
+	listRelayTargets,
+	pickElectronTarget,
+	probeCdp,
+	setProbeClockForTest,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { acquireBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { driveProbeClock, ManualProbeClock, RequestCounter } from "./manual-probe-clock";
 import {
 	relayExtensionNotice,
 	UPDATE_RELAY_EXTENSION,
@@ -33,12 +44,203 @@ const LEGACY_EXTENSION_HELLO = {
 	attachedTabIds: [],
 } as const;
 
+describe("a relay that accepts connections and answers no request", () => {
+	let clock: ManualProbeClock;
+	let requests: RequestCounter;
+	let stuck: Bun.Server<undefined>;
+	let url: string;
+
+	beforeEach(() => {
+		clock = new ManualProbeClock();
+		requests = new RequestCounter();
+		setProbeClockForTest(clock);
+		stuck = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				requests.hit();
+				return new Promise<Response>(() => {});
+			},
+		});
+		url = `http://127.0.0.1:${stuck.port}`;
+	});
+
+	afterEach(() => {
+		setProbeClockForTest(undefined);
+		stuck.stop(true);
+	});
+
+	const settled = <T>(work: Promise<T>): Promise<{ value?: T; error?: unknown }> =>
+		driveProbeClock(
+			clock,
+			requests,
+			work.then(
+				value => ({ value }),
+				(error: unknown) => ({ error }),
+			),
+		);
+
+	it("makes the extension wait report it unanswered, not unreachable, once the whole answer window passed", async () => {
+		expect(await settled(waitForRelayExtension(url))).toEqual({ value: "unanswered" });
+		expect(clock.now()).toBe(10_000);
+	});
+
+	it("gives the open a notice that the extension version went unread, instead of no notice", async () => {
+		const { value } = await settled(relayExtensionNotice(url));
+		expect(value).toBe(
+			`The browser relay at ${url} did not answer within 10s when omp read its extension's version, so this open did not check whether the OMP Browser Relay extension is out of date.`,
+		);
+	});
+
+	it("fails a target listing as unanswered, not as a failed GET /json", async () => {
+		const { error } = await settled(listRelayTargets(url));
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toBe(
+			`omp browser relay at ${url} did not answer GET /json within 10s: it is busy or stuck.`,
+		);
+	});
+
+	it("fails a relay page pick as unanswered instead of picking without the relay's page list", async () => {
+		const browser = {
+			targets: () => {
+				throw new Error("the pick enumerated targets without the relay's page list");
+			},
+		} as unknown as Browser;
+		const { error } = await settled(pickElectronTarget(browser, { relayJson: url }));
+		expect((error as Error).message).toBe(
+			`omp browser relay at ${url} did not answer GET /json within 10s: it is busy or stuck.`,
+		);
+	});
+
+	it("fails acquiring the relay browser with its own error, not 'not reachable'", async () => {
+		const { error } = await settled(acquireBrowser({ kind: "relay", cdpUrl: url }, { cwd: process.cwd() }));
+		expect((error as Error).message).toBe(
+			`omp browser relay at ${url} did not answer within 10s: it is busy or stuck. If it stays this way, stop the process holding the port and retry.`,
+		);
+	});
+});
+
+describe("a probe whose dial fails on this side", () => {
+	afterEach(() => setProbeClockForTest(undefined));
+
+	it("fails the extension wait with the local error (EMFILE), never reporting the relay unreachable", async () => {
+		const clock = new ManualProbeClock();
+		const dials = new RequestCounter();
+		setProbeClockForTest(clock);
+		// This process is out of file descriptors: every dial fails before it reaches any relay.
+		const connect = spyOn(Bun, "connect").mockImplementation((async () => {
+			// Counted after the failed dial has been taken in, so the clock moves on only then.
+			setTimeout(() => dials.hit(), 0);
+			throw Object.assign(new Error("Failed to connect"), { code: "EMFILE" });
+		}) as never);
+		try {
+			const outcome = await driveProbeClock(
+				clock,
+				dials,
+				waitForRelayExtension("http://127.0.0.1:9").then(
+					value => ({ value }),
+					(error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+				),
+			);
+			expect(outcome).toEqual({
+				error: "Could not reach http://127.0.0.1:9/json/version within 10s: EMFILE. That is no answer from the endpoint, so nothing was started or stopped on it.",
+			});
+		} finally {
+			connect.mockRestore();
+		}
+	});
+});
+
+describe("a window that ran out while this process was stalled", () => {
+	afterEach(() => setProbeClockForTest(undefined));
+
+	it("sends one more probe and reads its answer instead of reporting the relay unanswered", async () => {
+		const clock = new ManualProbeClock();
+		setProbeClockForTest(clock);
+		const firstArrived = Promise.withResolvers<void>();
+		let requests = 0;
+		// The first request is held for good; any later one is answered at once.
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			fetch: () => {
+				if (++requests === 1) {
+					firstArrived.resolve();
+					return new Promise<Response>(() => {});
+				}
+				return Response.json({ Browser: "Chrome/1" });
+			},
+		});
+		try {
+			const answering = answerCdp(`http://127.0.0.1:${server.port}/json/version`, {
+				probeTimeoutMs: 1_500,
+				readBody: false,
+			});
+			await firstArrived.promise;
+			// This process does not run for 13 s: its 1.5 s retry timer fires past the 10 s window.
+			clock.stall(13_000);
+			expect(await answering).toEqual({ kind: "response", response: { status: 200, body: "" } });
+			expect(requests).toBe(2);
+		} finally {
+			await server.stop(true);
+		}
+	});
+});
+
+describe("a peer that resets every request", () => {
+	let server: net.Server;
+	let port: number;
+	let requests: RequestCounter;
+
+	beforeEach(async () => {
+		requests = new RequestCounter();
+		// Accepts each connection, reads the request, and resets it with no answer.
+		server = net.createServer(socket => {
+			socket.on("data", () => {
+				requests.hit();
+				socket.resetAndDestroy();
+			});
+			socket.on("error", () => {});
+		});
+		const listening = Promise.withResolvers<void>();
+		server.listen(0, "127.0.0.1", () => listening.resolve());
+		await listening.promise;
+		port = (server.address() as net.AddressInfo).port;
+	});
+
+	afterEach(async () => {
+		setProbeClockForTest(undefined);
+		const closed = Promise.withResolvers<void>();
+		server.close(() => closed.resolve());
+		await closed.promise;
+	});
+
+	it("gives a probe that was reset no reading of the endpoint, not a refusal", async () => {
+		expect(await probeCdp(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 5_000, readBody: false })).toEqual({
+			kind: "dropped",
+		});
+	});
+
+	it("reads a window of resets as unanswered, after the whole window, never as nothing listening", async () => {
+		const clock = new ManualProbeClock();
+		setProbeClockForTest(clock);
+		const answer = await driveProbeClock(
+			clock,
+			requests,
+			answerCdp(`http://127.0.0.1:${port}/json/version`, { probeTimeoutMs: 1_500, readBody: false }),
+		);
+		expect({ answer, at: clock.now() }).toEqual({ answer: { kind: "unanswered" }, at: 10_000 });
+	});
+});
+
 describe("waitForRelayExtension", () => {
 	let relay: RelayServer | undefined;
 	let fake: Bun.Server<undefined> | undefined;
 	let extension: WebSocket | undefined;
 
 	afterEach(() => {
+		setProbeClockForTest(undefined);
 		extension?.close();
 		relay?.stop();
 		fake?.stop(true);
@@ -52,6 +254,39 @@ describe("waitForRelayExtension", () => {
 		const started = performance.now();
 		expect(await waitForRelayExtension(`http://127.0.0.1:${port}`)).toBe("unreachable");
 		expect(performance.now() - started).toBeLessThan(2_000);
+	});
+
+	it("reads a relay that answers every probe past the probe bound instead of reporting nothing serves", async () => {
+		// The answer window never runs out: only the late answer, read on a probe kept open past its 2 s bound,
+		// can end the probe, however loaded the machine. A probe dropped at its bound fails the test.
+		setProbeClockForTest(new ManualProbeClock());
+		fake = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async () => {
+				// Real time on purpose: the answer comes past the 2 s bound at which the old probe gave up.
+				await Bun.sleep(2_500);
+				return Response.json({
+					ompRelayVersion: VERSION,
+					ompRelayDiscardedTabsProtocol: String(DISCARDED_TABS_PROTOCOL_VERSION),
+					ompExtensionDiscardedTabsProtocol: String(DISCARDED_TABS_PROTOCOL_VERSION),
+				});
+			},
+		});
+		expect(await waitForRelayExtension(`http://127.0.0.1:${fake.port}`)).toBe("ready");
+	}, 30_000);
+
+	it("rejects with the abort at once while a probe is unanswered, without waiting to send the next one", async () => {
+		fake = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			fetch: () => new Promise<Response>(() => {}),
+		});
+		const started = performance.now();
+		await expect(waitForRelayExtension(`http://127.0.0.1:${fake.port}`, AbortSignal.timeout(100))).rejects.toThrow();
+		// The next probe is due 2 s after the first; the abort must not wait for it.
+		expect(performance.now() - started).toBeLessThan(1_900);
 	});
 
 	it("fails fast when the relay outlived the dial window without ever seeing an extension", async () => {

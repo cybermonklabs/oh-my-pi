@@ -12,13 +12,14 @@
  * the global broker lease before probing, then adopt that external server
  * without attempting another bind.
  */
+import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { daemonClientForGlobal } from "../../../launch/client";
-import { describeQuietly, stopQuietly, waitReady } from "../../../launch/ensure";
-import { ompDaemonSpecEnv, resolveWorkerSpawnCmd } from "../../../subprocess/worker-client";
+import { type DaemonBrokerClient, daemonClientForGlobal } from "../../../launch/client";
+import { stopQuietly, waitReady } from "../../../launch/ensure";
+import { ompDaemonSpecEnv, resolveWorkerSpawnCmd, type WorkerSpawnCommand } from "../../../subprocess/worker-client";
 import { throwIfAborted } from "../../tool-errors";
-import { probeCdpResponse, probeCdpStatus } from "../attach";
+import { answerCdp } from "../attach";
 import { DEFAULT_RELAY_URL } from "./kind";
 import { relayCdpClientsOf, relayVersionOf } from "./probe";
 import { isOlderOmpVersion } from "./protocol";
@@ -46,10 +47,25 @@ const PROBE_TIMEOUT_MS = 1_500;
 /** probe→describe→start rounds; bounds cross-process races and wedged-relay replacement. */
 const ENSURE_ATTEMPTS = 3;
 
-/** True when the relay HTTP server answers /json/version at all (200 = extension connected, 503 = waiting for it). */
-export async function probeRelayServer(cdpUrl: string): Promise<boolean> {
-	const status = await probeCdpStatus(`${cdpUrl}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS });
-	return status === 503 || (status !== null && status >= 200 && status < 300);
+/**
+ * Whether a relay HTTP server answers /json/version at `cdpUrl`: `serving` on
+ * 200 (extension connected) or 503 (waiting for it); `absent` when nothing, or
+ * something that is not a relay, answers; `unanswered` when something may hold
+ * the endpoint but no probe was answered within the {@link answerCdp} window,
+ * which shows neither that a relay serves nor that the port is free.
+ */
+export async function probeRelayServer(
+	cdpUrl: string,
+	signal?: AbortSignal,
+): Promise<"serving" | "absent" | "unanswered"> {
+	const answer = await answerCdp(`${cdpUrl}/json/version`, {
+		probeTimeoutMs: PROBE_TIMEOUT_MS,
+		readBody: false,
+		signal,
+	});
+	if (answer.kind !== "response") return answer.kind;
+	const { status } = answer.response;
+	return status === 503 || (status >= 200 && status < 300) ? "serving" : "absent";
 }
 
 /** Auto-start is only safe for endpoints this machine can own. */
@@ -66,7 +82,9 @@ export function isLoopbackRelayUrl(cdpUrl: string): boolean {
  * Ensure a relay server answers at `cdpUrl`, starting the broker-owned daemon
  * when nothing is serving. Returns true once the HTTP endpoint responds — the
  * extension handshake (503 → 200) is the caller's wait. False when the relay
- * could not be started (broker unavailable or start rounds exhausted).
+ * could not be started (broker unavailable or start rounds exhausted), or when
+ * something the broker does not run holds the port and answered no probe: a
+ * start there would only lose the bind.
  */
 export async function ensureRelayDaemon(opts: { cdpUrl: string; signal?: AbortSignal }): Promise<boolean> {
 	const port = relayPort(opts.cdpUrl);
@@ -77,21 +95,42 @@ export async function ensureRelayDaemon(opts: { cdpUrl: string; signal?: AbortSi
 	const client = await daemonClientForGlobal(RELAY_BROKER_SCOPE);
 	throwIfAborted(opts.signal);
 	await client.request({ op: "ping" }, opts.signal);
-	if (await probeRelayServer(opts.cdpUrl)) return true;
-	const spawn = resolveWorkerSpawnCmd("browser-relay");
+	let spawn: WorkerSpawnCommand | undefined;
 	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
 		throwIfAborted(opts.signal);
+		// The broker launch this round's probe can judge: one that was already ready when the probe began.
+		const before = await describeLaunch(client, name, opts.signal);
 		// A manual serve or concurrent global-broker start may have won the
 		// port since the last round; adopt it instead of fighting the bind.
-		if (await probeRelayServer(opts.cdpUrl)) return true;
-		const existing = await describeQuietly(client, name, "Browser relay", opts.signal);
-		if (existing && existing.state !== "exited" && existing.state !== "failed") {
-			if (existing.readyAt === undefined) await waitReady(client, name, "Browser relay", opts.signal);
-			if (await probeRelayServer(opts.cdpUrl)) return true;
-			// Live record but nothing listening: replace the wedged daemon.
-			await stopQuietly(client, name, "Browser relay", opts.signal);
+		const presence = await probeRelayServer(opts.cdpUrl, opts.signal);
+		if (presence === "serving") return true;
+		const current = await describeLaunch(client, name, opts.signal);
+		if (current && isLiveRelay(current.daemon)) {
+			const probed =
+				before !== undefined &&
+				isLiveRelay(before.daemon) &&
+				before.daemon.readyAt !== undefined &&
+				isSameLaunch(before, current);
+			if (!probed) {
+				// Not ready when probed, or launched again during the probe (a replacement, or `omp ps restart`,
+				// which keeps the record's id): the probe said nothing about this launch. Wait for its ready line
+				// and probe it in the next round.
+				if (current.daemon.readyAt === undefined) await waitReady(client, name, "Browser relay", opts.signal);
+				continue;
+			}
+			// A refusal from a ready relay may be a listener still being set up: one more look before replacing it.
+			if (presence === "absent" && (await probeRelayServer(opts.cdpUrl, opts.signal)) === "serving") return true;
+			// This ready launch served nothing (refused twice, or answered nothing for a whole window): replace
+			// it, and only it; the broker refuses the stop if the record was launched again since.
+			await stopQuietly(client, name, "Browser relay", opts.signal, launchFence(current));
 			continue;
 		}
+		if (presence === "unanswered") {
+			// The broker's relay was live when the probe began and has ended since: the silence may have been its.
+			if (before && isLiveRelay(before.daemon)) continue;
+			return false;
+		}
+		spawn ??= resolveWorkerSpawnCmd("browser-relay");
 		try {
 			const started = await client.request(
 				{
@@ -112,8 +151,13 @@ export async function ensureRelayDaemon(opts: { cdpUrl: string; signal?: AbortSi
 				opts.signal,
 			);
 			if (started.op !== "start") continue;
-			if (await probeRelayServer(opts.cdpUrl)) return true;
-			await stopQuietly(client, name, "Browser relay", opts.signal);
+			if ((await probeRelayServer(opts.cdpUrl, opts.signal)) === "serving") return true;
+			// One refusal decides here: the start returned after the relay's ready line, which it prints only once
+			// it has bound the port, so nothing listening now means this launch is not serving. Stop this launch only.
+			await stopQuietly(client, name, "Browser relay", opts.signal, {
+				id: started.daemon.id,
+				startedAt: started.daemon.startedAt,
+			});
 		} catch (error) {
 			throwIfAborted(opts.signal);
 			// Lost a cross-process start race; the next round adopts the winner.
@@ -126,6 +170,44 @@ export async function ensureRelayDaemon(opts: { cdpUrl: string; signal?: AbortSi
 	return false;
 }
 
+function isLiveRelay(snapshot: DaemonSnapshot | undefined): snapshot is DaemonSnapshot {
+	return snapshot !== undefined && snapshot.state !== "exited" && snapshot.state !== "failed";
+}
+
+/** One launch of the relay's broker record: the record keeps its id across launches; `generation` counts them. */
+interface RelayLaunch {
+	daemon: DaemonSnapshot;
+	generation?: number;
+}
+
+/** The broker's record for `name` with its launch generation; undefined when the broker could not describe it. */
+async function describeLaunch(
+	client: DaemonBrokerClient,
+	name: string,
+	signal: AbortSignal | undefined,
+): Promise<RelayLaunch | undefined> {
+	try {
+		const described = await client.request({ op: "describe", name }, signal);
+		return described.op === "describe" ? { daemon: described.daemon, generation: described.generation } : undefined;
+	} catch (error) {
+		throwIfAborted(signal);
+		logger.debug("Browser relay describe failed", {
+			name,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
+
+function isSameLaunch(a: RelayLaunch, b: RelayLaunch): boolean {
+	return a.daemon.id === b.daemon.id && a.daemon.startedAt === b.daemon.startedAt && a.generation === b.generation;
+}
+
+/** A stop the broker carries out only while this launch is still the record's current one. */
+function launchFence(launch: RelayLaunch): { id: string; startedAt?: number; generation?: number } {
+	return { id: launch.daemon.id, startedAt: launch.daemon.startedAt, generation: launch.generation };
+}
+
 /**
  * Replace the broker-owned relay at `cdpUrl` with one from this OMP version
  * when it comes from an older one; with `idleOnly`, only while it reports no
@@ -134,7 +216,9 @@ export async function ensureRelayDaemon(opts: { cdpUrl: string; signal?: AbortSi
  * or stopped it to replace it. False when a relay the broker does not run
  * serves there (a manually started relay is left alone), the relay comes from
  * a newer OMP (a concurrently running newer omp owns it), an `idleOnly` relay
- * has a client or does not report its clients, or the old relay did not stop.
+ * has a client or does not report its clients, the old relay did not stop, or
+ * the relay answered no probe within the answer window: what it is stays
+ * unknown, so nothing is stopped or started over it.
  */
 export async function restartRelayDaemon(opts: {
 	cdpUrl: string;
@@ -145,13 +229,17 @@ export async function restartRelayDaemon(opts: {
 	if (port === null) return false;
 	const name = relayDaemonName(port);
 	const client = await daemonClientForGlobal(RELAY_BROKER_SCOPE);
-	const existing = await describeQuietly(client, name, "Browser relay", opts.signal);
+	const described = await describeLaunch(client, name, opts.signal);
+	const existing = described?.daemon;
 	if (!existing || existing.state === "exited" || existing.state === "failed") {
 		// Another omp may have stopped the old relay and not yet registered its
 		// replacement; start or adopt it unless a relay the broker does not run serves.
-		const serving = await probeRelayServer(opts.cdpUrl);
-		throwIfAborted(opts.signal);
-		if (serving) return (await relayStatusAt(opts.cdpUrl, opts.signal))?.version === VERSION;
+		const presence = await probeRelayServer(opts.cdpUrl, opts.signal);
+		if (presence === "unanswered") return false;
+		if (presence === "serving") {
+			const status = await relayStatusAt(opts.cdpUrl, opts.signal);
+			return status !== null && status !== "unanswered" && status.version === VERSION;
+		}
 		// Returns true even if the start fails: the caller's next wait then reports
 		// the relay unreachable, which is accurate, rather than out of date.
 		await ensureRelayDaemon(opts);
@@ -160,7 +248,13 @@ export async function restartRelayDaemon(opts: {
 	// Another omp of this version may have replaced it since the caller's probe,
 	// possibly with a relay that has not printed its ready line yet.
 	if (existing.readyAt === undefined) await waitReady(client, name, "Browser relay", opts.signal);
+	// The launch the status read below judges; a stop fenced to it is refused if the record is launched again.
+	const judged = (await describeLaunch(client, name, opts.signal)) ?? {
+		daemon: existing,
+		generation: described?.generation,
+	};
 	const status = await relayStatusAt(opts.cdpUrl, opts.signal);
+	if (status === "unanswered") return false;
 	if (status?.version === VERSION) return true;
 	// A newer omp running alongside this one owns a newer relay; replacing it
 	// would only make the two versions take turns killing each other's relay.
@@ -169,8 +263,8 @@ export async function restartRelayDaemon(opts: {
 	// probe keeps the relay. One connecting during the stop request itself loses
 	// its connection, as on any relay restart.
 	if (opts.idleOnly && status?.cdpClients !== 0) return false;
-	// Stops only the generation judged outdated, not one another omp started since.
-	const stopped = await stopQuietly(client, name, "Browser relay", opts.signal, existing.id);
+	// Stops only the launch judged outdated, not one another omp (or `omp ps restart`) started since.
+	const stopped = await stopQuietly(client, name, "Browser relay", opts.signal, launchFence(judged));
 	if (stopped?.state === "exited" || stopped?.state === "failed") {
 		// As above: a failed start surfaces as unreachable on the caller's wait.
 		await ensureRelayDaemon(opts);
@@ -184,17 +278,22 @@ export async function restartRelayDaemon(opts: {
 /**
  * The OMP version (empty for a relay too old to report one) and connected CDP
  * client count the relay at `cdpUrl` reports on `/json/version`, ready or
- * waiting for its extension; null when nothing parseable answers.
+ * waiting for its extension; null when nothing, or nothing parseable, answers;
+ * `unanswered` when no probe was answered within the answer window.
  */
 async function relayStatusAt(
 	cdpUrl: string,
 	signal: AbortSignal | undefined,
-): Promise<{ version: string; cdpClients: number | null } | null> {
-	const response = await probeCdpResponse(`${cdpUrl}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS, signal });
-	throwIfAborted(signal);
-	if (!response) return null;
+): Promise<{ version: string; cdpClients: number | null } | null | "unanswered"> {
+	const answer = await answerCdp(`${cdpUrl}/json/version`, {
+		probeTimeoutMs: PROBE_TIMEOUT_MS,
+		readBody: true,
+		signal,
+	});
+	if (answer.kind === "unanswered") return "unanswered";
+	if (answer.kind === "absent") return null;
 	try {
-		const parsed: unknown = JSON.parse(response.body);
+		const parsed: unknown = JSON.parse(answer.response.body);
 		return typeof parsed === "object" && parsed !== null
 			? { version: relayVersionOf(parsed), cdpClients: relayCdpClientsOf(parsed) }
 			: null;

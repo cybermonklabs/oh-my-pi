@@ -4,7 +4,14 @@ import type { Subprocess } from "bun";
 import type { Browser, CDPSession } from "puppeteer-core";
 import { ToolAbortError } from "../tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { findFreeCdpPort, findReusableCdp, gracefulKillTreeOnce, resolveSpawnArgs, waitForCdp } from "./attach";
+import {
+	CDP_ANSWER_WINDOW_MS,
+	findFreeCdpPort,
+	findReusableCdp,
+	gracefulKillTreeOnce,
+	resolveSpawnArgs,
+	waitForCdp,
+} from "./attach";
 import type { CmuxKind } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
@@ -294,6 +301,11 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		if (outcome === "unreachable") {
 			throw new ToolError(
 				`omp browser relay is not reachable at ${cdpUrl}. Start it with \`omp browser-relay\` (or check the endpoint), and make sure the OMP Browser Relay extension is loaded in Chrome.`,
+			);
+		}
+		if (outcome === "unanswered") {
+			throw new ToolError(
+				`omp browser relay at ${cdpUrl} did not answer within ${CDP_ANSWER_WINDOW_MS / 1000}s: it is busy or stuck. If it stays this way, stop the process holding the port and retry.`,
 			);
 		}
 		if (outcome === "no-extension") {

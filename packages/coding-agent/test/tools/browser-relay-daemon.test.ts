@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -118,7 +118,7 @@ process.stdout.write(String(await probeRelayServer(url)));`,
 			]);
 			expect(stderr).toBe("");
 			expect(exitCode).toBe(0);
-			expect(stdout).toBe("true");
+			expect(stdout).toBe("serving");
 			expect(relayHits).toBe(1);
 			expect(proxyHits).toBe(0);
 		} finally {
@@ -186,7 +186,7 @@ try {
 		const first = spawnConsumer(firstProject, "profile-a", firstMarker);
 		try {
 			await waitForConsumerReady(first, firstMarker, 15_000);
-			expect(await probeRelayServer(cdpUrl)).toBeTrue();
+			expect(await probeRelayServer(cdpUrl)).toBe("serving");
 
 			const second = spawnConsumer(secondProject, "profile-b", secondMarker);
 			try {
@@ -194,10 +194,10 @@ try {
 				await stopConsumer(first);
 				// The global broker's real idle clock must pass while the second client remains connected.
 				await Bun.sleep(500);
-				expect(await probeRelayServer(cdpUrl)).toBeTrue();
+				expect(await probeRelayServer(cdpUrl)).toBe("serving");
 
 				await stopConsumer(second);
-				expect(await waitUntil(async () => !(await probeRelayServer(cdpUrl)), 5_000)).toBeTrue();
+				expect(await waitUntil(async () => (await probeRelayServer(cdpUrl)) === "absent", 5_000)).toBeTrue();
 			} finally {
 				await terminateConsumer(second);
 			}
@@ -262,7 +262,7 @@ try {
 				new Response(child.stderr).text(),
 			]);
 			expect(exitCode, stderr).toBe(0);
-			expect(JSON.parse(stdout)).toEqual({ started: [true, true], serving: [true, true] });
+			expect(JSON.parse(stdout)).toEqual({ started: [true, true], serving: ["serving", "serving"] });
 		} finally {
 			if (child.exitCode === null) child.kill();
 			await child.exited;
@@ -284,6 +284,7 @@ try {
 			`const [port, delayMs, version] = process.argv.slice(2);
 await Bun.sleep(Number(delayMs ?? 0));
 Bun.serve({ hostname: "127.0.0.1", port: Number(port), fetch: () => Response.json({ Browser: "Chrome/1", ompRelayVersion: version }) });
+${RECORD_STAND_IN_PID}
 console.log(\`omp browser relay listening on http://127.0.0.1:\${port}\`);
 `,
 		);
@@ -302,7 +303,7 @@ const versionAt = async (port: string) => {
 	return typeof body === "object" && body !== null && "ompRelayVersion" in body ? body.ompRelayVersion : null;
 };
 const manual = Bun.spawn([process.execPath, standIn, manualPort], { stdout: "pipe" });
-let manualOverRecord: { kill(): void } | undefined;
+let manualOverRecord: ReturnType<typeof Bun.spawn> | undefined;
 try {
 	const client = await daemonClientForGlobal("browser-relay");
 	const start = (args: string[]) =>
@@ -379,8 +380,10 @@ try {
 		}),
 	);
 } finally {
-	manual.kill();
-	manualOverRecord?.kill();
+	// A child script with a live subprocess does not exit; the parent kills any stand-in left (a timed-out test).
+	${REAP_STAND_IN}
+	await reapStandIn(manual);
+	await reapStandIn(manualOverRecord);
 	await closeDaemonClients();
 }`,
 			{
@@ -408,6 +411,559 @@ try {
 		});
 	}, 60_000);
 
+	it("reads a relay that answers every probe 2 s late, past the probe bound, and leaves it serving: a manually started one, a newer broker-owned one and a current broker-owned one", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-slow-"));
+		const [manualPort, newerPort, currentPort] = await distinctFreePorts(3);
+		const standIn = await writeSlowStandIn(home);
+		const result = await runWithIsolatedBroker(
+			home,
+			`import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { ensureRelayDaemon, restartRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+import { setProbeClockForTest } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/attach.ts"))};
+import { ManualProbeClock } from ${JSON.stringify(path.resolve(import.meta.dir, "manual-probe-clock.ts"))};
+// The answer window never runs out here: only the 2 s-late answer, read on a probe kept open past its bound,
+// can end each probe, however loaded the machine. A probe dropped at its bound would fail the test.
+setProbeClockForTest(new ManualProbeClock());
+const [manualPort, newerPort, currentPort, standIn] = [Bun.env.OMP_TEST_MANUAL_PORT!, Bun.env.OMP_TEST_NEWER_PORT!, Bun.env.OMP_TEST_CURRENT_PORT!, Bun.env.OMP_TEST_STAND_IN!];
+const urlOf = (port: string) => \`http://127.0.0.1:\${port}\`;
+// Started by hand; it answers every request 2 s late, past the 1.5 s probe bound.
+const manual = Bun.spawn([process.execPath, standIn, manualPort, "", "slow"], { stdout: "pipe" });
+try {
+	const client = await daemonClientForGlobal("browser-relay");
+	const request = client.request.bind(client);
+	const starts: string[] = [];
+	client.request = (operation, signal) => {
+		if (operation.op === "start") starts.push(operation.spec.name);
+		return request(operation, signal);
+	};
+	const describeAt = (port: string) =>
+		request({ op: "describe", name: \`omp.browser.relay.\${port}\` }).then(response => response.daemon ?? null, () => null);
+	// Broker-owned stand-ins that also answer every request 2 s late.
+	const startOwned = (port: string, version: string) =>
+		request({
+			op: "start",
+			spec: {
+				name: \`omp.browser.relay.\${port}\`,
+				application: process.execPath,
+				args: [standIn, port, version, "slow"],
+				env: {},
+				cwd: process.cwd(),
+				pty: false,
+				ready: { log: "browser relay listening", timeoutMs: 15_000 },
+				restart: "no",
+				persist: false,
+				detached: false,
+			},
+		});
+	await manual.stdout.getReader().read();
+	await Promise.all([startOwned(newerPort, "999.0.0"), startOwned(currentPort, VERSION)]);
+	const [newerPid, currentPid] = [(await describeAt(newerPort))?.pid, (await describeAt(currentPort))?.pid];
+	// Each call only reads its relay, so their 2 s answers are waited out side by side.
+	const [manualRestarted, manualEnsured, newerRestarted, currentEnsured] = await Promise.all([
+		restartRelayDaemon({ cdpUrl: urlOf(manualPort) }),
+		ensureRelayDaemon({ cdpUrl: urlOf(manualPort) }),
+		restartRelayDaemon({ cdpUrl: urlOf(newerPort) }),
+		ensureRelayDaemon({ cdpUrl: urlOf(currentPort) }),
+	]);
+	const manualRecord = await describeAt(manualPort);
+	const newerKept = newerPid !== undefined && (await describeAt(newerPort))?.pid === newerPid;
+	const currentKept = currentPid !== undefined && (await describeAt(currentPort))?.pid === currentPid;
+	process.stdout.write(
+		JSON.stringify({ manualRestarted, manualEnsured, manualRecord, newerRestarted, newerKept, currentEnsured, currentKept, starts }),
+	);
+} finally {
+	${REAP_STAND_IN}
+	await reapStandIn(manual);
+	await closeDaemonClients();
+}`,
+			{
+				OMP_TEST_MANUAL_PORT: String(manualPort),
+				OMP_TEST_NEWER_PORT: String(newerPort),
+				OMP_TEST_CURRENT_PORT: String(currentPort),
+				OMP_TEST_STAND_IN: standIn,
+			},
+		);
+		expect(result).toEqual({
+			manualRestarted: false,
+			manualEnsured: true,
+			manualRecord: null,
+			newerRestarted: false,
+			newerKept: true,
+			currentEnsured: true,
+			currentKept: true,
+			starts: [],
+		});
+	}, 60_000);
+
+	it("neither replaces nor starts over a manually started relay that answers no probe within the answer window", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-unanswered-"));
+		const [port] = await distinctFreePorts(1);
+		const standIn = await writeSlowStandIn(home);
+		const result = await runWithIsolatedBroker(
+			home,
+			`import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { setProbeClockForTest } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/attach.ts"))};
+import { ensureRelayDaemon, restartRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+import { countConnections, driveProbeClock, ManualProbeClock, RequestCounter } from ${JSON.stringify(path.resolve(import.meta.dir, "manual-probe-clock.ts"))};
+const [port, standIn] = [Bun.env.OMP_TEST_PORT!, Bun.env.OMP_TEST_STAND_IN!];
+const cdpUrl = \`http://127.0.0.1:\${port}\`;
+const clock = new ManualProbeClock();
+const requests = new RequestCounter();
+const reportSocket = \`\${Bun.env.HOME}/reports.sock\`;
+const reports = countConnections(requests, reportSocket);
+setProbeClockForTest(clock);
+// Started by hand; it accepts connections and answers no request.
+const stuck = Bun.spawn([process.execPath, standIn, port, "", "never", reportSocket], { stdout: "pipe", stderr: "pipe" });
+try {
+	const client = await daemonClientForGlobal("browser-relay");
+	const starts: string[] = [];
+	const request = client.request.bind(client);
+	client.request = (operation, signal) => {
+		if (operation.op === "start") starts.push(operation.spec.name);
+		return request(operation, signal);
+	};
+	if ((await stuck.stdout.getReader().read()).done) throw new Error(\`the stand-in relay exited before it listened: \${await new Response(stuck.stderr).text()}\`);
+	const restarted = await driveProbeClock(clock, requests, restartRelayDaemon({ cdpUrl }));
+	const restartGaveUpAt = clock.now();
+	const ensured = await driveProbeClock(clock, requests, ensureRelayDaemon({ cdpUrl }));
+	const record = await request({ op: "describe", name: \`omp.browser.relay.\${port}\` }).then(response => response.daemon ?? null, () => null);
+	process.stdout.write(
+		JSON.stringify({
+			restarted,
+			restartGaveUpAt,
+			ensured,
+			ensureGaveUpAt: clock.now(),
+			starts,
+			record,
+			// Names how the relay ended, should it have, instead of a bare false.
+			stuckRunning: stuck.exitCode === null || \`exited \${stuck.exitCode} \${stuck.signalCode}: \${await new Response(stuck.stderr).text()}\`,
+		}),
+	);
+} finally {
+	${REAP_STAND_IN}
+	await reapStandIn(stuck);
+	reports.stop();
+	await closeDaemonClients();
+}`,
+			{ OMP_TEST_PORT: String(port), OMP_TEST_STAND_IN: standIn },
+		);
+		// Each call gave up only once a whole 10 s answer window had passed on the controlled clock.
+		expect(result).toEqual({
+			restarted: false,
+			restartGaveUpAt: 10_000,
+			ensured: false,
+			ensureGaveUpAt: 20_000,
+			starts: [],
+			record: null,
+			stuckRunning: true,
+		});
+	}, 60_000);
+
+	it("replaces a broker-owned relay that answers no probe within the answer window, and only after it", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-wedged-"));
+		const [port] = await distinctFreePorts(1);
+		const standIn = await writeSlowStandIn(home);
+		const result = await runWithIsolatedBroker(
+			home,
+			`import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { setProbeClockForTest } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/attach.ts"))};
+import { ensureRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+import { countConnections, driveProbeClock, ManualProbeClock, RequestCounter } from ${JSON.stringify(path.resolve(import.meta.dir, "manual-probe-clock.ts"))};
+const [port, standIn] = [Bun.env.OMP_TEST_PORT!, Bun.env.OMP_TEST_STAND_IN!];
+const name = \`omp.browser.relay.\${port}\`;
+const cdpUrl = \`http://127.0.0.1:\${port}\`;
+const clock = new ManualProbeClock();
+const requests = new RequestCounter();
+const reportSocket = \`\${Bun.env.HOME}/reports.sock\`;
+const reports = countConnections(requests, reportSocket);
+setProbeClockForTest(clock);
+try {
+	const client = await daemonClientForGlobal("browser-relay");
+	// A broker-owned relay of this version that printed its ready line, accepts connections and answers no request.
+	await client.request({
+		op: "start",
+		spec: {
+			name,
+			application: process.execPath,
+			args: [standIn, port, VERSION, "never", reportSocket],
+			env: {},
+			cwd: process.cwd(),
+			pty: false,
+			ready: { log: "browser relay listening", timeoutMs: 15_000 },
+			restart: "no",
+			persist: false,
+			detached: false,
+		},
+	});
+	const wedgedId = (await client.request({ op: "describe", name })).daemon?.id;
+	const wedgedPid = (await client.request({ op: "describe", name })).daemon?.pid;
+	const request = client.request.bind(client);
+	const stops: Array<{ at: number; fencedToWedged: boolean }> = [];
+	client.request = (operation, signal) => {
+		if (operation.op === "stop") stops.push({ at: clock.now(), fencedToWedged: operation.id !== undefined && operation.id === wedgedId });
+		return request(operation, signal);
+	};
+	const ensured = await driveProbeClock(clock, requests, ensureRelayDaemon({ cdpUrl }));
+	const current = (await request({ op: "describe", name })).daemon;
+	const body: unknown = await (await fetch(\`\${cdpUrl}/json/version\`)).json();
+	process.stdout.write(
+		JSON.stringify({
+			ensured,
+			stops,
+			replaced: current?.pid !== wedgedPid && current?.state === "ready",
+			versionIsCurrent: typeof body === "object" && body !== null && "ompRelayVersion" in body && body.ompRelayVersion === VERSION,
+		}),
+	);
+} finally {
+	reports.stop();
+	await closeDaemonClients();
+}`,
+			{ OMP_TEST_PORT: String(port), OMP_TEST_STAND_IN: standIn },
+		);
+		// One stop, once the whole 10 s window had passed on the controlled clock, and fenced to the wedged relay's id.
+		expect(result).toEqual({
+			ensured: true,
+			stops: [{ at: 10_000, fencedToWedged: true }],
+			replaced: true,
+			versionIsCurrent: true,
+		});
+	}, 60_000);
+
+	it("adopts a relay another omp made ready between its refused probe and its describe, instead of stopping it", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-bound-since-"));
+		const [port] = await distinctFreePorts(1);
+		const standIn = await writeSlowStandIn(home);
+		const result = await runWithIsolatedBroker(
+			home,
+			`import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { ensureRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+const [port, standIn] = [Bun.env.OMP_TEST_PORT!, Bun.env.OMP_TEST_STAND_IN!];
+const name = \`omp.browser.relay.\${port}\`;
+try {
+	const client = await daemonClientForGlobal("browser-relay");
+	const request = client.request.bind(client);
+	const operations: string[] = [];
+	let racedPid: number | undefined;
+	let describes = 0;
+	client.request = async (operation, signal) => {
+		// The second describe is the one after this omp's refused probe (the first one comes before the probe).
+		if (operation.op === "describe" && ++describes === 2) {
+			// Another omp's relay binds and prints its ready line after this one's probe was refused.
+			await request({
+				op: "start",
+				spec: {
+					name,
+					application: process.execPath,
+					args: [standIn, port, VERSION, "now"],
+					env: {},
+					cwd: process.cwd(),
+					pty: false,
+					ready: { log: "browser relay listening", timeoutMs: 15_000 },
+					restart: "no",
+					persist: false,
+					detached: false,
+				},
+			});
+			racedPid = (await request({ op: "describe", name })).daemon?.pid;
+		}
+		if (operation.op === "start" || operation.op === "stop") operations.push(operation.op);
+		return request(operation, signal);
+	};
+	const ensured = await ensureRelayDaemon({ cdpUrl: \`http://127.0.0.1:\${port}\` });
+	const current = (await request({ op: "describe", name })).daemon;
+	process.stdout.write(
+		JSON.stringify({ ensured, raced: racedPid !== undefined, operations, kept: current?.pid === racedPid, state: current?.state }),
+	);
+} finally {
+	await closeDaemonClients();
+}`,
+			{ OMP_TEST_PORT: String(port), OMP_TEST_STAND_IN: standIn },
+		);
+		expect(result).toEqual({ ensured: true, raced: true, operations: [], kept: true, state: "ready" });
+	}, 60_000);
+
+	it("does not stop a healthy replacement another omp made ready while its probe of the wedged relay went unanswered", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-replaced-during-probe-"));
+		const [port] = await distinctFreePorts(1);
+		const standIn = await writeSlowStandIn(home);
+		const result = await runWithIsolatedBroker(
+			home,
+			`import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { setProbeClockForTest } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/attach.ts"))};
+import { ensureRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+import { countConnections, driveProbeClock, ManualProbeClock, RequestCounter } from ${JSON.stringify(path.resolve(import.meta.dir, "manual-probe-clock.ts"))};
+const [port, standIn] = [Bun.env.OMP_TEST_PORT!, Bun.env.OMP_TEST_STAND_IN!];
+const name = \`omp.browser.relay.\${port}\`;
+const cdpUrl = \`http://127.0.0.1:\${port}\`;
+const clock = new ManualProbeClock();
+const requests = new RequestCounter();
+const reportSocket = \`\${Bun.env.HOME}/reports.sock\`;
+const reports = countConnections(requests, reportSocket);
+setProbeClockForTest(clock);
+const spec = (args: string[]) => ({
+	name,
+	application: process.execPath,
+	args: [standIn, port, VERSION, ...args],
+	env: {},
+	cwd: process.cwd(),
+	pty: false,
+	ready: { log: "browser relay listening", timeoutMs: 15_000 },
+	restart: "no" as const,
+	persist: false,
+	detached: false,
+});
+try {
+	const client = await daemonClientForGlobal("browser-relay");
+	const request = client.request.bind(client);
+	// A broker-owned relay of this version that printed its ready line, accepts connections and answers no request.
+	await request({ op: "start", spec: spec(["never", reportSocket]) });
+	const wedged = (await request({ op: "describe", name })).daemon;
+	let replacementPid: number | undefined;
+	const ensureStops: Array<string | null> = [];
+	client.request = async (operation, signal) => {
+		// Once this omp's probe has reached the wedged relay, another omp replaces it with one that answers at once.
+		if (operation.op === "describe" && requests.count > 0 && replacementPid === undefined) {
+			await request({ op: "stop", name, timeoutMs: 5_000, id: wedged.id });
+			await request({ op: "start", spec: spec(["now"]) });
+			replacementPid = (await request({ op: "describe", name })).daemon?.pid;
+		}
+		if (operation.op === "stop") ensureStops.push(operation.id ?? null);
+		return request(operation, signal);
+	};
+	const ensured = await driveProbeClock(clock, requests, ensureRelayDaemon({ cdpUrl }));
+	const current = (await request({ op: "describe", name })).daemon;
+	process.stdout.write(
+		JSON.stringify({
+			ensured,
+			replaced: replacementPid !== undefined,
+			ensureStops,
+			replacementKept: current?.pid === replacementPid && current?.state === "ready",
+		}),
+	);
+} finally {
+	reports.stop();
+	await closeDaemonClients();
+}`,
+			{ OMP_TEST_PORT: String(port), OMP_TEST_STAND_IN: standIn },
+		);
+		expect(result).toEqual({ ensured: true, replaced: true, ensureStops: [], replacementKept: true });
+	}, 60_000);
+
+	it("stops a relay `omp ps restart` relaunched during its probe only after a whole window of its own, fenced to that launch", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-restarted-during-probe-"));
+		const [port] = await distinctFreePorts(1);
+		const standIn = await writeSlowStandIn(home);
+		const result = await runWithIsolatedBroker(
+			home,
+			`import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { setProbeClockForTest } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/attach.ts"))};
+import { ensureRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+import { countConnections, driveProbeClock, ManualProbeClock, RequestCounter } from ${JSON.stringify(path.resolve(import.meta.dir, "manual-probe-clock.ts"))};
+const [port, standIn] = [Bun.env.OMP_TEST_PORT!, Bun.env.OMP_TEST_STAND_IN!];
+const name = \`omp.browser.relay.\${port}\`;
+const clock = new ManualProbeClock();
+const requests = new RequestCounter();
+const reportSocket = \`\${Bun.env.HOME}/reports.sock\`;
+const reports = countConnections(requests, reportSocket);
+setProbeClockForTest(clock);
+try {
+	const client = await daemonClientForGlobal("browser-relay");
+	const request = client.request.bind(client);
+	// A broker-owned relay of this version that printed its ready line, accepts connections and answers no request.
+	await request({
+		op: "start",
+		spec: {
+			name,
+			application: process.execPath,
+			args: [standIn, port, VERSION, "never", reportSocket],
+			env: {},
+			cwd: process.cwd(),
+			pty: false,
+			ready: { log: "browser relay listening", timeoutMs: 15_000 },
+			restart: "no",
+			persist: false,
+			detached: false,
+		},
+	});
+	const first = await request({ op: "describe", name });
+	let restarted: { at: number; startedAt?: number; generation?: number; sameId: boolean } | undefined;
+	const stops: Array<{ at: number; id?: string; startedAt?: number; generation?: number }> = [];
+	client.request = async (operation, signal) => {
+		// Once this omp's probe has reached the relay, someone runs \`omp ps restart\` on it: the record keeps its id,
+		// and a new launch of the same relay comes up.
+		if (operation.op === "describe" && requests.count > 0 && restarted === undefined) {
+			const at = clock.now();
+			await request({ op: "restart", name });
+			const second = await request({ op: "describe", name });
+			if (second.op === "describe") {
+				restarted = { at, startedAt: second.daemon.startedAt, generation: second.generation, sameId: first.op === "describe" && second.daemon.id === first.daemon.id };
+			}
+		}
+		if (operation.op === "stop") {
+			stops.push({ at: clock.now(), id: operation.id, startedAt: operation.startedAt, generation: operation.generation });
+		}
+		return request(operation, signal);
+	};
+	const ensured = await driveProbeClock(clock, requests, ensureRelayDaemon({ cdpUrl: \`http://127.0.0.1:\${port}\` }));
+	process.stdout.write(
+		JSON.stringify({
+			ensured,
+			restartKeptTheId: restarted?.sameId === true,
+			// The first stop names the relaunched launch, and came only after that launch went a whole window unanswered.
+			firstStopFencedToTheRelaunch:
+				stops[0] !== undefined &&
+				stops[0].startedAt === restarted?.startedAt &&
+				stops[0].generation === restarted?.generation,
+			firstStopAfterAWholeWindow: stops[0] !== undefined && restarted !== undefined && stops[0].at - restarted.at >= 10_000,
+		}),
+	);
+} finally {
+	reports.stop();
+	await closeDaemonClients();
+}`,
+			{ OMP_TEST_PORT: String(port), OMP_TEST_STAND_IN: standIn },
+		);
+		expect(result).toEqual({
+			ensured: true,
+			restartKeptTheId: true,
+			firstStopFencedToTheRelaunch: true,
+			firstStopAfterAWholeWindow: true,
+		});
+	}, 60_000);
+
+	it("stops a relay it started that answers nothing only by that relay's id", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-started-wedged-"));
+		const [port] = await distinctFreePorts(1);
+		// The worker host the relay is started through: in relay mode it binds, prints its ready line and answers nothing.
+		const host = path.join(home, "host.ts");
+		await Bun.write(
+			host,
+			`import { declareWorkerHostEntry } from ${JSON.stringify(path.resolve(import.meta.dir, "../../../utils/src/worker-host.ts"))};
+import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { setProbeClockForTest } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/attach.ts"))};
+import { ensureRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+import { countConnections, driveProbeClock, ManualProbeClock, RequestCounter } from ${JSON.stringify(path.resolve(import.meta.dir, "manual-probe-clock.ts"))};
+const reportSocket = import.meta.dir + "/reports.sock";
+if (process.argv[2] === "browser-relay") {
+	const port = Number(process.argv[process.argv.indexOf("--port") + 1]);
+	Bun.serve({
+		hostname: "127.0.0.1",
+		port,
+		// Bun closes an idle request after 10 s by default: a relay that answers nothing must keep the connection.
+		idleTimeout: 0,
+		fetch: async () => {
+			await Bun.connect({ unix: reportSocket, socket: { open: s => void s.end(), data() {}, error() {}, close() {}, connectError() {} } }).catch(() => {});
+			return new Promise<Response>(() => {});
+		},
+	});
+	${RECORD_STAND_IN_PID}
+	console.log(\`omp browser relay listening on http://127.0.0.1:\${port}\`);
+} else {
+	const cdpUrl = \`http://127.0.0.1:\${Bun.env.OMP_TEST_PORT!}\`;
+	const clock = new ManualProbeClock();
+	const requests = new RequestCounter();
+	const reports = countConnections(requests, reportSocket);
+	setProbeClockForTest(clock);
+	try {
+		// Start the broker before declaring this script the worker host: it cannot serve as the broker.
+		const client = await daemonClientForGlobal("browser-relay");
+		await client.request({ op: "ping" });
+		declareWorkerHostEntry();
+		const request = client.request.bind(client);
+		const startedIds: string[] = [];
+		const stopIds: Array<string | null> = [];
+		client.request = async (operation, signal) => {
+			if (operation.op === "start") {
+				// The probe before each start was refused (nothing listened yet) and reached no relay: count it as seen.
+				requests.count = clock.scheduled;
+				const started = await request(operation, signal);
+				if (started.op === "start") startedIds.push(started.daemon.id);
+				return started;
+			}
+			if (operation.op === "stop") stopIds.push(operation.id ?? null);
+			return request(operation, signal);
+		};
+		const ensured = await driveProbeClock(clock, requests, ensureRelayDaemon({ cdpUrl }));
+		process.stdout.write(
+			JSON.stringify({
+				ensured,
+				started: startedIds.length > 0,
+				// How many rounds run depends on how soon a stopped relay frees its port; every stop must name a
+				// relay this ensure started, never go out by name alone.
+				everyStopFencedToAStart: stopIds.length > 0 && stopIds.every(id => id !== null && startedIds.includes(id)),
+			}),
+		);
+	} finally {
+		reports.stop();
+		await closeDaemonClients();
+	}
+}
+`,
+		);
+		const result = await runWithIsolatedBroker(home, { file: host }, { OMP_TEST_PORT: String(port) });
+		expect(result).toEqual({ ensured: false, started: true, everyStopFencedToAStart: true });
+	}, 60_000);
+
+	it("starts a relay on a closed port without waiting out the answer window, from a restart and from an ensure", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-closed-"));
+		const [restartPort, ensurePort] = await distinctFreePorts(2);
+		const result = await runWithIsolatedBroker(
+			home,
+			`import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { closeDaemonClients, daemonClientForGlobal } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/launch/client.ts"))};
+import { ensureRelayDaemon, restartRelayDaemon } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/relay/daemon.ts"))};
+import { setProbeClockForTest } from ${JSON.stringify(path.resolve(import.meta.dir, "../../src/tools/browser/attach.ts"))};
+import { ManualProbeClock } from ${JSON.stringify(path.resolve(import.meta.dir, "manual-probe-clock.ts"))};
+const [restartPort, ensurePort] = [Bun.env.OMP_TEST_RESTART_PORT!, Bun.env.OMP_TEST_ENSURE_PORT!];
+// The answer window and its retry waits never move here: a refused connection must decide without them, so a start
+// that waited for either would never come, and the test would time out, however loaded the machine.
+const clock = new ManualProbeClock();
+setProbeClockForTest(clock);
+try {
+	const client = await daemonClientForGlobal("browser-relay");
+	const startedAt = new Map<string, number>();
+	const request = client.request.bind(client);
+	client.request = (operation, signal) => {
+		if (operation.op === "start" && !startedAt.has(operation.spec.name)) startedAt.set(operation.spec.name, clock.now());
+		return request(operation, signal);
+	};
+	const versionAt = async (port: string) => {
+		const body: unknown = await (await fetch(\`http://127.0.0.1:\${port}/json/version\`)).json();
+		return typeof body === "object" && body !== null && "ompRelayVersion" in body ? body.ompRelayVersion : null;
+	};
+	const restarted = await restartRelayDaemon({ cdpUrl: \`http://127.0.0.1:\${restartPort}\` });
+	const ensured = await ensureRelayDaemon({ cdpUrl: \`http://127.0.0.1:\${ensurePort}\` });
+	process.stdout.write(
+		JSON.stringify({
+			restarted,
+			restartStartedAt: startedAt.get(\`omp.browser.relay.\${restartPort}\`) ?? null,
+			restartedVersionIsCurrent: (await versionAt(restartPort)) === VERSION,
+			ensured,
+			ensureStartedAt: startedAt.get(\`omp.browser.relay.\${ensurePort}\`) ?? null,
+			ensuredVersionIsCurrent: (await versionAt(ensurePort)) === VERSION,
+		}),
+	);
+} finally {
+	await closeDaemonClients();
+}`,
+			{ OMP_TEST_RESTART_PORT: String(restartPort), OMP_TEST_ENSURE_PORT: String(ensurePort) },
+		);
+		// Both starts went out with no probe-clock time passed: no window or retry wait was waited out.
+		expect(result).toEqual({
+			restarted: true,
+			restartStartedAt: 0,
+			restartedVersionIsCurrent: true,
+			ensured: true,
+			ensureStartedAt: 0,
+			ensuredVersionIsCurrent: true,
+		});
+	}, 60_000);
+
 	it("replaces a compatible older broker-owned relay only while no CDP client uses it and it reports its clients", async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-idle-restart-"));
 		const ownedPort = await findFreeCdpPort();
@@ -424,6 +980,7 @@ Bun.serve({
 	fetch: () =>
 		Response.json({ Browser: "Chrome/1", ompRelayVersion: version, ...(clients ? { ompRelayCdpClients: Number(clients) } : {}) }),
 });
+${RECORD_STAND_IN_PID}
 console.log(\`omp browser relay listening on http://127.0.0.1:\${port}\`);
 `,
 		);
@@ -488,7 +1045,8 @@ try {
 		}),
 	);
 } finally {
-	manual.kill();
+	${REAP_STAND_IN}
+	await reapStandIn(manual);
 	await closeDaemonClients();
 }`,
 			{
@@ -514,6 +1072,7 @@ try {
 			standIn,
 			`const port = Number(process.argv[2]);
 Bun.serve({ hostname: "127.0.0.1", port, fetch: () => Response.json({ Browser: "Chrome/1" }) });
+${RECORD_STAND_IN_PID}
 console.log(\`omp browser relay listening on http://127.0.0.1:\${port}\`);
 `,
 		);
@@ -658,6 +1217,7 @@ Bun.serve({
 			ompRelayCdpClients: 0,
 		}),
 });
+${RECORD_STAND_IN_PID}
 console.log(\`omp browser relay listening on http://127.0.0.1:\${port}\`);
 `,
 		);
@@ -794,6 +1354,98 @@ try {
 	}, 60_000);
 });
 
+/** `count` free loopback ports, all different: the finder releases its probe listener, so it can hand back a port twice. */
+async function distinctFreePorts(count: number): Promise<number[]> {
+	const ports: number[] = [];
+	while (ports.length < count) {
+		const port = await findFreeCdpPort();
+		if (!ports.includes(port)) ports.push(port);
+	}
+	return ports;
+}
+
+/**
+ * Writes a stand-in relay to `home` and returns its path. Arguments: port, the OMP version it reports (none when
+ * empty), when it answers, and for `never` a Unix socket it connects to on each request ({@link countConnections}).
+ * `slow` answers every request 2 s late, past the 1.5 s probe bound, `never` answers none, and any other mode answers
+ * at once. It prints the relay's ready line once bound. The 2 s are real time on purpose: that test is about a real
+ * socket timeout in another process; the `never` tests move the answer window on a controlled clock instead.
+ */
+async function writeSlowStandIn(home: string): Promise<string> {
+	const standIn = path.join(home, "slow-stand-in-relay.ts");
+	await Bun.write(
+		standIn,
+		`const [port, version, mode, reportSocket] = process.argv.slice(2);
+Bun.serve({
+	hostname: "127.0.0.1",
+	port: Number(port),
+	// Bun closes an idle request after 10 s by default: a relay that answers nothing must keep the connection.
+	idleTimeout: 0,
+	fetch: async () => {
+		if (mode === "never") {
+			if (reportSocket) {
+				await Bun.connect({
+					unix: reportSocket,
+					socket: { open: s => void s.end(), data() {}, error() {}, close() {}, connectError() {} },
+				}).catch(() => {});
+			}
+			return new Promise<Response>(() => {});
+		}
+		if (mode === "slow") await Bun.sleep(2_000);
+		return Response.json({ Browser: "Chrome/1", ...(version ? { ompRelayVersion: version } : {}) });
+	},
+});
+${RECORD_STAND_IN_PID}
+console.log(\`omp browser relay listening on http://127.0.0.1:\${port}\`);
+`,
+	);
+	return standIn;
+}
+
+/** Where a stand-in relay script records its pid, next to the script in its test's HOME. */
+const STAND_IN_PIDS = "stand-in-pids";
+/** A stand-in's first line: records its pid, so the parent test kills it even when the child script never cleaned up. */
+const RECORD_STAND_IN_PID = `await Bun.write(import.meta.dir + "/${STAND_IN_PIDS}/" + process.pid, "");`;
+/**
+ * For a child script: ends a stand-in it started by hand, waits for it to exit, and removes its pid marker, so the
+ * parent never signals that number once the system may have given it to another process.
+ */
+const REAP_STAND_IN = `async function reapStandIn(child: { pid: number; kill(): void; exited: Promise<number> } | undefined): Promise<void> {
+	if (!child) return;
+	child.kill();
+	await child.exited;
+	await Bun.file(\`\${Bun.env.HOME}/${STAND_IN_PIDS}/\${child.pid}\`).delete().catch(() => {});
+}`;
+/** HOMEs of child scripts still running or not cleaned up, with the child running there. */
+const running = new Map<string, Bun.Subprocess>();
+
+/**
+ * Kills, by exact pid, every stand-in relay that recorded itself under `home` and is still that stand-in: its command
+ * line names a script under `home`. A recorded number the system has since given to another process is left alone,
+ * and so is every number where the command line cannot be read.
+ */
+async function killStandIns(home: string): Promise<void> {
+	const pids = await fs.readdir(path.join(home, STAND_IN_PIDS)).catch(() => [] as string[]);
+	for (const pid of pids) {
+		const cmdline = await fs.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
+		if (!cmdline.includes(home)) continue;
+		try {
+			process.kill(Number(pid), "SIGKILL");
+		} catch {
+			// already gone
+		}
+	}
+}
+
+// A test that timed out leaves its child script and the stand-ins it started running: end them here.
+afterEach(async () => {
+	for (const [home, child] of running) {
+		if (child.exitCode === null) child.kill("SIGKILL");
+		await killStandIns(home);
+	}
+	running.clear();
+});
+
 /** Runs `script` (source, or a script file) in a child bun with an isolated HOME and global broker; returns its JSON stdout. */
 async function runWithIsolatedBroker(
 	home: string,
@@ -817,6 +1469,7 @@ async function runWithIsolatedBroker(
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+	running.set(home, child);
 	try {
 		const [exitCode, stdout, stderr] = await Promise.all([
 			child.exited,
@@ -828,6 +1481,9 @@ async function runWithIsolatedBroker(
 	} finally {
 		if (child.exitCode === null) child.kill();
 		await child.exited;
+		// The parent, not the child script, ends the stand-ins it started by hand.
+		await killStandIns(home);
+		running.delete(home);
 		await waitForIsolatedBrokerExit(globalRuntimeDir);
 		await fs.rm(home, { recursive: true, force: true });
 	}

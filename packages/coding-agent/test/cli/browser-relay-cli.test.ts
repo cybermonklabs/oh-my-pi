@@ -3,9 +3,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { runBrowserRelayCommand } from "@oh-my-pi/pi-coding-agent/cli/browser-relay-cli";
 import { relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { findFreeCdpPort, setProbeClockForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { relayExtensionNotice } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import { driveProbeClock, ManualProbeClock, RequestCounter } from "../tools/manual-probe-clock";
 
 /**
  * Run an installed `background.js` as Chrome would, against the relay on `port`, with `manifest` as what
@@ -97,5 +98,76 @@ describe("omp browser-relay install", () => {
 		expect(await relayExtensionNotice(`http://127.0.0.1:${port}`)).toContain(
 			`installed by omp 18.6.1; this is omp ${VERSION}`,
 		);
+	});
+});
+
+describe("omp browser-relay serve", () => {
+	let fake: Bun.Server<undefined> | undefined;
+
+	afterEach(() => {
+		setProbeClockForTest(undefined);
+		fake?.stop(true);
+		fake = undefined;
+		mock.restore();
+	});
+
+	it("reports a relay on the port as running when it answers every probe past the probe bound", async () => {
+		const port = await findFreeCdpPort();
+		// The answer window never runs out: only the late answer, read on a probe kept open past its 1.5 s bound,
+		// can end the probe, however loaded the machine. A probe dropped at its bound fails the test.
+		setProbeClockForTest(new ManualProbeClock());
+		fake = Bun.serve({
+			hostname: "127.0.0.1",
+			port,
+			fetch: async () => {
+				// Real time on purpose: the answer comes past the 1.5 s bound at which the old probe gave up.
+				await Bun.sleep(2_000);
+				return new Response("waiting for the extension", { status: 503 });
+			},
+		});
+		const logged: string[] = [];
+		spyOn(console, "log").mockImplementation((message: string) => void logged.push(message));
+		spyOn(console, "error").mockImplementation((message: string) => void logged.push(message));
+		spyOn(process, "exit").mockImplementation(code => {
+			throw new Error(`exited with ${code}`);
+		});
+		await runBrowserRelayCommand({ action: "serve", port });
+		expect(logged).toEqual([`omp browser relay already running on http://127.0.0.1:${port}; nothing to do.`]);
+		// Past the 10 s answer window: a regression to "unanswered" fails on the mocked exit, not on a test timeout
+		// that would restore the mock before the command's real exit ends the whole run.
+	}, 30_000);
+
+	it("exits 1 saying the port's holder did not answer, not that it is no relay, when nothing on it answers", async () => {
+		const clock = new ManualProbeClock();
+		const requests = new RequestCounter();
+		setProbeClockForTest(clock);
+		const port = await findFreeCdpPort();
+		fake = Bun.serve({
+			hostname: "127.0.0.1",
+			port,
+			fetch: () => {
+				requests.hit();
+				return new Promise<Response>(() => {});
+			},
+		});
+		const logged: string[] = [];
+		spyOn(console, "log").mockImplementation((message: string) => void logged.push(message));
+		spyOn(console, "error").mockImplementation((message: string) => void logged.push(message));
+		spyOn(process, "exit").mockImplementation(code => {
+			throw new Error(`exited with ${code}`);
+		});
+		const failure = await driveProbeClock(
+			clock,
+			requests,
+			runBrowserRelayCommand({ action: "serve", port }).then(
+				() => null,
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			),
+		);
+		expect(failure).toBe("exited with 1");
+		expect(logged).toEqual([
+			`Port ${port} is in use, but nothing on it answered within 10s; if it is an omp browser relay, it is busy or stuck.`,
+		]);
+		expect(clock.now()).toBe(10_000);
 	});
 });

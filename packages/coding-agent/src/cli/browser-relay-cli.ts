@@ -8,6 +8,7 @@ import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { probeRelayServer } from "../tools/browser/relay/daemon";
 import { defaultRelayExtensionDir, writeRelayExtension } from "../tools/browser/relay/extension-files";
 import { DEFAULT_RELAY_URL } from "../tools/browser/relay/kind";
+import { CDP_ANSWER_WINDOW_MS } from "../tools/browser/attach";
 import { type RelayServer, startRelayServer } from "../tools/browser/relay/server";
 
 export const BROWSER_RELAY_ACTIONS = ["serve", "install"] as const;
@@ -67,11 +68,16 @@ async function runServe(args: BrowserRelayCommandArgs): Promise<void> {
 		// The port is machine-global while relays can be started by any project's
 		// broker (or by hand): losing the bind to a live relay is success.
 		if (err instanceof Error && "code" in err && err.code === "EADDRINUSE") {
-			if (await probeRelayServer(`http://127.0.0.1:${args.port}`)) {
+			const presence = await probeRelayServer(`http://127.0.0.1:${args.port}`);
+			if (presence === "serving") {
 				console.log(`omp browser relay already running on http://127.0.0.1:${args.port}; nothing to do.`);
 				return;
 			}
-			console.error(`Port ${args.port} is in use by something that is not an omp browser relay.`);
+			console.error(
+				presence === "unanswered"
+					? `Port ${args.port} is in use, but nothing on it answered within ${CDP_ANSWER_WINDOW_MS / 1000}s; if it is an omp browser relay, it is busy or stuck.`
+					: `Port ${args.port} is in use by something that is not an omp browser relay.`,
+			);
 			process.exit(1);
 		}
 		throw err;

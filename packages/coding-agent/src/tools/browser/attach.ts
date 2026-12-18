@@ -42,16 +42,48 @@ export interface CdpProbeResponse {
 	body: string;
 }
 
-interface RawGetOptions {
-	timeoutMs: number;
+/**
+ * What one loopback probe learned. `absent` is a definite answer that nothing
+ * listens there: the connection was refused (or the URL is malformed).
+ * `foreign` is a peer that answered with bytes that cannot begin an HTTP
+ * status line: something that is not an HTTP server holds the port.
+ * `timeout` is no answer within the bound, which proves nothing: the server
+ * may be busy, or this process may not have run the answer's callback in
+ * time. `dropped` is a peer that accepted the connection and then closed or
+ * reset it before an answer: the request reached it, but what it is stays
+ * unknown. `failed` is a dial that failed on this side (`code`), such as this
+ * process running out of file descriptors (EMFILE) or local addresses
+ * (EADDRNOTAVAIL): no request reached the endpoint. `aborted`: the caller's
+ * signal fired first.
+ */
+export type CdpProbeOutcome =
+	| { kind: "response"; response: CdpProbeResponse }
+	| { kind: "absent" }
+	| { kind: "foreign" }
+	| { kind: "timeout" }
+	| { kind: "dropped" }
+	| { kind: "failed"; code: string }
+	| { kind: "aborted" };
+
+export interface CdpProbeOptions {
+	/** Give up with `timeout` after this long; without it only an answer, a close or `signal` ends the probe. */
+	timeoutMs?: number;
 	signal?: AbortSignal;
 	/** Resolve after the body arrives (Content-Length or peer close) instead of on the status line. */
 	readBody: boolean;
+	/** Called once the connection is open and the request is on its way: the endpoint was reached. */
+	onOpen?: () => void;
 }
 
+const ABSENT: CdpProbeOutcome = { kind: "absent" };
+const FOREIGN: CdpProbeOutcome = { kind: "foreign" };
+const DROPPED: CdpProbeOutcome = { kind: "dropped" };
+const TIMED_OUT: CdpProbeOutcome = { kind: "timeout" };
+const ABORTED: CdpProbeOutcome = { kind: "aborted" };
+
 /**
- * Loopback HTTP/1.1 GET that never routes through a proxy. Resolves null when
- * the endpoint is unreachable, aborted, malformed, or slow past `timeoutMs`.
+ * Loopback HTTP/1.1 GET that never routes through a proxy, resolving to what
+ * it learned ({@link CdpProbeOutcome}).
  *
  * Chrome's DevTools endpoint listens on loopback and speaks plain HTTP/1.1.
  * Both `fetch` and Bun's `node:http` honor `HTTP_PROXY`/`HTTPS_PROXY` and
@@ -60,20 +92,21 @@ interface RawGetOptions {
  * dead and the CDP readiness checks tear it down (issue #8567). Talking to the
  * socket over raw TCP sidesteps proxy env entirely.
  */
-async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeResponse | null> {
+export async function probeCdp(url: string, opts: CdpProbeOptions): Promise<CdpProbeOutcome> {
 	let target: URL;
 	try {
 		target = new URL(url);
 	} catch {
-		return null;
+		return ABSENT;
 	}
-	if (opts.signal?.aborted) return null;
+	if (opts.signal?.aborted) return ABORTED;
 	const port = target.port ? Number(target.port) : 80;
 	const requestPath = `${target.pathname}${target.search}` || "/";
-	const { promise, resolve } = Promise.withResolvers<CdpProbeResponse | null>();
+	const { promise, resolve } = Promise.withResolvers<CdpProbeOutcome>();
 	let socket: Socket<undefined> | undefined;
 	let settled = false;
-	const finish = (response: CdpProbeResponse | null) => {
+	let opened = false;
+	const finish = (outcome: CdpProbeOutcome) => {
 		if (settled) return;
 		settled = true;
 		clearTimeout(timer);
@@ -83,10 +116,11 @@ async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeRes
 		} catch {
 			// socket already torn down
 		}
-		resolve(response);
+		resolve(outcome);
 	};
-	const onAbort = () => finish(null);
-	const timer = setTimeout(() => finish(null), opts.timeoutMs);
+	const answer = (response: CdpProbeResponse) => finish({ kind: "response", response });
+	const onAbort = () => finish(ABORTED);
+	const timer = opts.timeoutMs === undefined ? undefined : setTimeout(() => finish(TIMED_OUT), opts.timeoutMs);
 	opts.signal?.addEventListener("abort", onAbort, { once: true });
 	let buffered = "";
 	let status: number | null = null;
@@ -100,16 +134,22 @@ async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeRes
 			port,
 			socket: {
 				open(s) {
+					opened = true;
 					s.write(`GET ${requestPath} HTTP/1.1\r\nHost: ${target.hostname}:${port}\r\nConnection: close\r\n\r\n`);
+					opts.onOpen?.();
 				},
 				data(_s, chunk) {
 					buffered += chunk.toString("latin1");
 					if (status === null) {
 						const match = /^HTTP\/\d(?:\.\d)? (\d{3})/.exec(buffered);
-						if (!match) return;
+						if (!match) {
+							// A peer whose first bytes cannot begin an HTTP status line is answering, just not in HTTP.
+							if (!"HTTP/".startsWith(buffered.slice(0, 5))) finish(FOREIGN);
+							return;
+						}
 						status = Number(match[1]);
 						if (!opts.readBody) {
-							finish({ status, body: "" });
+							answer({ status, body: "" });
 							return;
 						}
 					}
@@ -120,34 +160,199 @@ async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeRes
 						contentLength = lengthHeader ? Number(lengthHeader[1]) : null;
 					}
 					if (contentLength !== null && bodySoFar().length >= contentLength) {
-						finish({ status, body: bodySoFar().slice(0, contentLength) });
+						answer({ status, body: bodySoFar().slice(0, contentLength) });
 					}
 				},
-				error() {
-					finish(null);
+				error(_s, error) {
+					// On an open connection (a reset, most often) the peer was reached and gave no answer.
+					finish(opened ? DROPPED : dialOutcome(error));
 				},
 				close() {
 					// Without Content-Length the peer's close delimits the body.
-					finish(status !== null && headerEnd !== -1 ? { status, body: bodySoFar() } : null);
+					if (status !== null && headerEnd !== -1) answer({ status, body: bodySoFar() });
+					else if (opened) finish(DROPPED);
 				},
 			},
 		});
-	} catch {
-		finish(null);
+		// Settled while connecting (timeout or abort): `finish` had no socket to close.
+		if (settled) socket.end();
+	} catch (error) {
+		finish(dialOutcome(error));
 	}
 	return promise;
+}
+
+/** A dial that never opened: only a refusal is the endpoint's answer; any other error is this side's. */
+function dialOutcome(error: unknown): CdpProbeOutcome {
+	const code = (error as { code?: unknown } | null)?.code;
+	if (code === "ECONNREFUSED") return ABSENT;
+	return { kind: "failed", code: typeof code === "string" ? code : String(error) };
+}
+
+/**
+ * How long a loopback endpoint may take to give its first answer before it
+ * counts as not answering ({@link answerCdp}). A probe unanswered within its
+ * bound proves nothing (a busy server, or this process running the answer's
+ * callback late), so nothing is treated as absent, started over, stopped or
+ * replaced on one; a refused connection still decides at once. Several probe
+ * bounds long, so one stall does not decide, and well inside a relay's 15 s
+ * start window.
+ */
+export const CDP_ANSWER_WINDOW_MS = 10_000;
+
+/** What {@link answerCdp} learned. */
+export type CdpAnswer =
+	| { kind: "response"; response: CdpProbeResponse }
+	/** Nothing listens there (refused), or something that is not an HTTP server holds the port. */
+	| { kind: "absent" }
+	/** A probe reached the endpoint and none was answered within the window: neither a server nor a free port is shown. */
+	| { kind: "unanswered" };
+
+/** The time source of {@link answerCdp}'s window and waits. */
+export interface ProbeClock {
+	now(): number;
+	setTimeout(callback: () => void, ms: number): unknown;
+	clearTimeout(handle: unknown): void;
+}
+
+const WALL_CLOCK: ProbeClock = {
+	now: () => Date.now(),
+	setTimeout: (callback, ms) => setTimeout(callback, ms),
+	clearTimeout: handle => clearTimeout(handle as NodeJS.Timeout),
+};
+let probeClock = WALL_CLOCK;
+
+/** Test seam: run {@link answerCdp}'s window and waits on `clock`, or on wall time again when undefined. */
+export function setProbeClockForTest(clock: ProbeClock | undefined): void {
+	probeClock = clock ?? WALL_CLOCK;
+}
+
+/**
+ * GET `url` from a loopback endpoint until it gives a definite answer. A probe
+ * unanswered `probeTimeoutMs` after it was sent stays open, and another is sent
+ * beside it, each next one after twice the previous wait (so 1.5, 2 or 3 s is a
+ * retry interval, not a socket timeout; a 10 s window sends at most three, a
+ * 12 s one with a 1.5 s bound four, and the stall rule below one more); the
+ * first definite answer on any of them wins, so a server that
+ * answers every request late is still read, and a request lost while this
+ * process stalled is sent again. A definite answer is a response, a refusal or
+ * bytes that are not HTTP (both `absent`); a peer that closes or resets the
+ * connection before an answer decides nothing. With `until: "ok"` only a 2xx
+ * response ends the window early, so a negative answer on one probe never
+ * closes another that may still answer: two refusals end it as `absent` while
+ * no reached probe is still open, and at the window's end a non-2xx answer
+ * seen on any probe is the result (`response`, status 0 for bytes that are
+ * not HTTP), never read as silence.
+ *
+ * When `windowMs` (default {@link CDP_ANSWER_WINDOW_MS}) passes with no
+ * definite answer, the endpoint is `unanswered`, but only if some probe
+ * reached it (its connection opened); when the window ran out while this
+ * process was stalled (a retry timer fired more than one bound late), one
+ * more probe is sent and given one bound first, so a stall here is not read as
+ * silence there. Throws a ToolError when no probe reached the endpoint (local
+ * dial errors such as EMFILE, or dials still pending): that is neither an
+ * answer nor silence from the endpoint, so no caller may start or stop
+ * anything on it. Throws when `signal` aborts.
+ */
+export async function answerCdp(
+	url: string,
+	opts: { probeTimeoutMs: number; readBody: boolean; signal?: AbortSignal; windowMs?: number; until?: "ok" },
+): Promise<CdpAnswer> {
+	throwIfAborted(opts.signal);
+	const clock = probeClock;
+	const windowMs = opts.windowMs ?? CDP_ANSWER_WINDOW_MS;
+	const untilOk = opts.until === "ok";
+	let deadline = clock.now() + windowMs;
+	let extended = false;
+	// Ends every probe still open once one answers, the window ends, or the caller aborts.
+	const done = new AbortController();
+	const settled = Promise.withResolvers<CdpAnswer | null>();
+	const onAbort = () => settled.resolve(null);
+	opts.signal?.addEventListener("abort", onAbort, { once: true });
+	let timer: unknown;
+	let reached = false;
+	let openReached = 0;
+	let refusals = 0;
+	let negative: CdpProbeResponse | undefined;
+	const localErrors: string[] = [];
+	const onOutcome = (outcome: CdpProbeOutcome) => {
+		if (outcome.kind === "failed") localErrors.push(outcome.code);
+		if (!untilOk) {
+			if (outcome.kind === "response") settled.resolve(outcome);
+			else if (outcome.kind === "absent" || outcome.kind === "foreign") settled.resolve({ kind: "absent" });
+			return;
+		}
+		if (outcome.kind === "response" && outcome.response.status >= 200 && outcome.response.status < 300) {
+			settled.resolve(outcome);
+		} else if (outcome.kind === "response") {
+			negative = outcome.response;
+		} else if (outcome.kind === "foreign") {
+			negative = { status: 0, body: "" };
+		} else if (outcome.kind === "absent") {
+			refusals++;
+		}
+		if (refusals >= 2 && openReached === 0 && !negative) settled.resolve({ kind: "absent" });
+	};
+	try {
+		for (let wait = opts.probeTimeoutMs; ; wait *= 2) {
+			let opened = false;
+			// No timer of its own: the window, a decision or the caller's abort ends it (`done` closes it).
+			void probeCdp(url, {
+				signal: done.signal,
+				readBody: opts.readBody,
+				onOpen: () => {
+					opened = true;
+					reached = true;
+					openReached++;
+				},
+			}).then(outcome => {
+				if (opened) openReached--;
+				onOutcome(outcome);
+			}, settled.reject);
+			const next = Promise.withResolvers<null>();
+			const delay = Math.max(0, Math.min(wait, deadline - clock.now()));
+			const fireAt = clock.now() + delay;
+			timer = clock.setTimeout(() => next.resolve(null), delay);
+			const answer = await Promise.race([settled.promise, next.promise]);
+			clock.clearTimeout(timer);
+			throwIfAborted(opts.signal);
+			if (answer) return answer;
+			if (clock.now() >= deadline) {
+				if (!extended && clock.now() - fireAt > opts.probeTimeoutMs) {
+					// This process was not running for most of the window: give the endpoint one bound of ours.
+					extended = true;
+					deadline = clock.now() + opts.probeTimeoutMs;
+					wait = opts.probeTimeoutMs / 2;
+					continue;
+				}
+				if (negative) return { kind: "response", response: negative };
+				if (reached) return { kind: "unanswered" };
+				if (refusals >= 2) return { kind: "absent" };
+				throw new ToolError(
+					`Could not reach ${url} within ${Math.round(windowMs / 1000)}s: ${
+						localErrors.length > 0 ? [...new Set(localErrors)].join(", ") : "no connection opened"
+					}. That is no answer from the endpoint, so nothing was started or stopped on it.`,
+				);
+			}
+		}
+	} finally {
+		clock.clearTimeout(timer);
+		done.abort();
+		opts.signal?.removeEventListener("abort", onAbort);
+	}
 }
 
 /**
  * Proxy-proof loopback probe resolving to the response status code, or null
  * when the endpoint is unreachable, aborted, malformed, or slow past `timeoutMs`.
+ * {@link probeCdp} tells those apart.
  */
 export async function probeCdpStatus(
 	url: string,
 	opts: { timeoutMs: number; signal?: AbortSignal },
 ): Promise<number | null> {
-	const response = await rawHttpGet(url, { ...opts, readBody: false });
-	return response?.status ?? null;
+	const outcome = await probeCdp(url, { ...opts, readBody: false });
+	return outcome.kind === "response" ? outcome.response.status : null;
 }
 
 /**
@@ -155,11 +360,12 @@ export async function probeCdpStatus(
  * whose non-2xx answer carries state, like the relay's 503). Null on the same
  * conditions as {@link probeCdpStatus}.
  */
-export function probeCdpResponse(
+export async function probeCdpResponse(
 	url: string,
 	opts: { timeoutMs: number; signal?: AbortSignal },
 ): Promise<CdpProbeResponse | null> {
-	return rawHttpGet(url, { ...opts, readBody: true });
+	const outcome = await probeCdp(url, { ...opts, readBody: true });
+	return outcome.kind === "response" ? outcome.response : null;
 }
 
 /** Poll `${cdpUrl}/json/version` until it responds with 200, with abort + timeout support. */
@@ -606,21 +812,30 @@ export async function waitForMainFrame(
 		}
 	}
 }
+
+/**
+ * The relay's `/json` entries; null when the relay answered with no listing
+ * (refused, a non-2xx status, or a body that is not a list), `unanswered` when
+ * it gave no answer within `windowMs` ({@link answerCdp}).
+ */
 async function fetchRelayEntries(
 	relayJson: string,
 	signal?: AbortSignal,
-	timeoutMs = RELAY_JSON_TIMEOUT_MS,
-): Promise<RelayJsonEntry[] | null> {
+	windowMs = CDP_ANSWER_WINDOW_MS,
+): Promise<RelayJsonEntry[] | null | "unanswered"> {
+	const answer = await answerCdp(`${relayJson.replace(/\/$/, "")}/json`, {
+		probeTimeoutMs: Math.min(RELAY_JSON_TIMEOUT_MS, windowMs),
+		windowMs,
+		readBody: true,
+		signal,
+	});
+	if (answer.kind !== "response") return answer.kind === "unanswered" ? "unanswered" : null;
+	const res = answer.response;
+	if (res.status < 200 || res.status >= 300) return null;
 	try {
-		const res = await probeCdpResponse(`${relayJson.replace(/\/$/, "")}/json`, {
-			timeoutMs,
-			signal,
-		});
-		if (!res || res.status < 200 || res.status >= 300) return null;
 		const body: unknown = JSON.parse(Buffer.from(res.body, "latin1").toString("utf8"));
 		return Array.isArray(body) ? (body as RelayJsonEntry[]) : null;
 	} catch {
-		throwIfAborted(signal);
 		return null;
 	}
 }
@@ -675,6 +890,11 @@ export function describeRelayTargets(targets: readonly RelayTarget[]): string {
 /** The pages of the user's Chrome the relay at `relayJson` can adopt. */
 export async function listRelayTargets(relayJson: string, signal?: AbortSignal): Promise<RelayTarget[]> {
 	const entries = await fetchRelayEntries(relayJson, signal);
+	if (entries === "unanswered") {
+		throw new ToolError(
+			`omp browser relay at ${relayJson} did not answer GET /json within ${CDP_ANSWER_WINDOW_MS / 1000}s: it is busy or stuck.`,
+		);
+	}
 	if (!entries) throw new ToolError(`omp browser relay at ${relayJson} did not list its pages (GET /json failed).`);
 	return relayTargets(entries);
 }
@@ -711,7 +931,13 @@ function selectRelayEntry(entries: RelayJsonEntry[], options: PickTargetOptions)
 export async function pickElectronTarget(browser: Browser, options: PickTargetOptions = {}): Promise<Page> {
 	throwIfAborted(options.signal);
 	if (options.relayJson) {
-		let entries = await fetchRelayEntries(options.relayJson, options.signal);
+		const first = await fetchRelayEntries(options.relayJson, options.signal);
+		if (first === "unanswered") {
+			throw new ToolError(
+				`omp browser relay at ${options.relayJson} did not answer GET /json within ${CDP_ANSWER_WINDOW_MS / 1000}s: it is busy or stuck.`,
+			);
+		}
+		let entries = first;
 		const matcher = options.matcher;
 		const settleDeadline = Date.now() + RELAY_MATCH_SETTLE_MS;
 		// Without page metadata, target enumeration below decides at once, as before.
@@ -728,7 +954,9 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 				Math.max(1, settleDeadline - Date.now()),
 			);
 			throwIfAborted(options.signal);
-			entries = polled ?? entries;
+			// A poll answered with no listing, or unanswered, keeps the listing already read; one that reached no
+			// relay at all (every dial failed on this side) throws, as the first read does.
+			if (polled !== null && polled !== "unanswered") entries = polled;
 		}
 		if (entries) {
 			const pageEntries = entries.filter(e => e.type === "page");

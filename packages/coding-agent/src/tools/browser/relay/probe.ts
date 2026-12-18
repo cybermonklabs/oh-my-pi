@@ -14,8 +14,7 @@
  *   whole window every call.
  */
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { throwIfAborted } from "../../tool-errors";
-import { probeCdpResponse } from "../attach";
+import { answerCdp, CDP_ANSWER_WINDOW_MS, type CdpAnswer } from "../attach";
 import type { RelayUnavailableInfo } from "./server";
 import { DISCARDED_TABS_PROTOCOL_VERSION, isOlderOmpVersion } from "./protocol";
 
@@ -33,6 +32,8 @@ export type RelayWaitOutcome =
 	| "ready"
 	/** Nothing (or something that is not a relay) is serving the endpoint. */
 	| "unreachable"
+	/** Something holds the endpoint but no probe was answered within {@link CDP_ANSWER_WINDOW_MS}. */
+	| "unanswered"
 	/** The relay is serving but no extension connected within the dial window. */
 	| "no-extension"
 	/** An extension connected earlier but has stayed away past the redial window (e.g. Chrome quit). */
@@ -115,17 +116,18 @@ function readyOutcome(body: string): RelayWaitOutcome {
  * immediately when nothing serves the endpoint, once one dial window has
  * passed since a previously connected extension went away (service-worker
  * revival), or as soon as the server has been up a full dial window without
- * ever seeing one.
+ * ever seeing one. Each poll waits for an answer as {@link answerCdp} does,
+ * and a relay that gives none within its window is "unanswered".
  */
 export async function waitForRelayExtension(cdpUrl: string, signal?: AbortSignal): Promise<RelayWaitOutcome> {
 	const probeUrl = `${cdpUrl}/json/version`;
 	let deadline = Date.now() + EXTENSION_DIAL_WINDOW_MS;
 	let staleRelay = false;
 	for (;;) {
-		throwIfAborted(signal);
-		const response = await probeCdpResponse(probeUrl, { timeoutMs: PROBE_TIMEOUT_MS, signal });
-		throwIfAborted(signal);
-		if (response === null) return "unreachable";
+		const answer = await answerCdp(probeUrl, { probeTimeoutMs: PROBE_TIMEOUT_MS, readBody: true, signal });
+		if (answer.kind === "unanswered") return "unanswered";
+		if (answer.kind === "absent") return "unreachable";
+		const { response } = answer;
 		if (response.status >= 200 && response.status < 300) return readyOutcome(response.body);
 		if (response.status !== 503) return "unreachable";
 		const info = parseUnavailableInfo(response.body);
@@ -153,11 +155,24 @@ export const UPDATE_RELAY_EXTENSION = "Run `omp browser-relay install` and reloa
  * installed by an older omp, or null. The extension still speaks the relay
  * protocol, so the open goes ahead; relay fixes shipped since that install
  * stay inactive until the user reinstalls it. A relay too old to report the
- * extension's version gets no notice: it cannot tell.
+ * extension's version gets no notice: it cannot tell. A relay that does not
+ * answer the read within the answer window gets a notice that says so, since
+ * its extension was not checked. Null when `signal` aborts the read.
  */
 export async function relayExtensionNotice(cdpUrl: string, signal?: AbortSignal): Promise<string | null> {
-	const response = await probeCdpResponse(`${cdpUrl}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS, signal });
-	if (response === null || response.status < 200 || response.status >= 300) return null;
+	let answer: CdpAnswer;
+	try {
+		answer = await answerCdp(`${cdpUrl}/json/version`, { probeTimeoutMs: PROBE_TIMEOUT_MS, readBody: true, signal });
+	} catch (error) {
+		if (signal?.aborted) return null;
+		throw error;
+	}
+	if (answer.kind === "unanswered") {
+		return `The browser relay at ${cdpUrl} did not answer within ${CDP_ANSWER_WINDOW_MS / 1000}s when omp read its extension's version, so this open did not check whether the OMP Browser Relay extension is out of date.`;
+	}
+	if (answer.kind === "absent") return null;
+	const { response } = answer;
+	if (response.status < 200 || response.status >= 300) return null;
 	let installedBy: unknown;
 	try {
 		const parsed: unknown = JSON.parse(response.body);
