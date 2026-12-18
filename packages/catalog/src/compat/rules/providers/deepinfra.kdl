@@ -3,6 +3,8 @@
 provider "deepinfra" {
 	default-model "deepseek-ai/DeepSeek-V4-Flash-0731"
 	env "DEEPINFRA_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.deepinfra.com"
 	dynamic-models-authoritative #true
 	discovery label="DeepInfra" allow-unauthenticated=#true
 	kind-apis {

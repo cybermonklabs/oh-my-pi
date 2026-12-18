@@ -352,6 +352,48 @@ function openAIEndpoint(provider: string, baseUrl: string): OpenAIEndpoint {
 	return endpoint;
 }
 
+/** Hostname of `baseUrl` without a trailing root dot, and whether it is HTTPS; `undefined` when it does not parse. */
+function parseHost(baseUrl: string | undefined): { hostname: string; https: boolean } | undefined {
+	if (!baseUrl) return undefined;
+	try {
+		const url = new URL(baseUrl);
+		return { hostname: url.hostname.replace(/\.$/, ""), https: url.protocol === "https:" };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Azure's own domain. A resource name under it can carry another host class's URL marker (`copilot-api.`, `dashscope`). */
+function isAzureHostname(hostname: string | undefined): boolean {
+	return hostname === "azure.com" || hostname?.endsWith(".azure.com") === true;
+}
+
+/**
+ * Kimi's tool-turn placeholders — `"."` content and `"."` `reasoning_content`
+ * on a tool-call turn that has neither — hold at the hosts omp knows: a URL that
+ * matches a known host
+ * class other than Azure OpenAI's (a proxy that names such a host in its URL
+ * counts as that host, as everywhere in `hosts.ts`), or an HTTPS host the
+ * provider lists in `endpoint-hosts`. Every other address — a gateway, a proxy
+ * naming no known host, any Azure address — gets the empty turn, both fields
+ * `""`: Kimi on Azure AI Foundry accepts it, and copies a `"."` it is given
+ * into its next reply. Synthetic reasoning stays allowed there, so the
+ * encoder handles such a turn as at Fireworks but for the filler.
+ * The provider's bundled base URL does not count: `gen:models` bakes these
+ * flags while it rewrites `models.json`, so a provider new to that file would
+ * bake differently on its first and second run.
+ */
+function kimiTakesToolTurnPlaceholders(endpoint: OpenAIEndpoint, baseUrl: string, axes: ResolvedAxes): boolean {
+	const parsed = parseHost(baseUrl);
+	if (isAzureHostname(parsed?.hostname)) return false;
+	for (const host in endpoint.hosts.url) {
+		if (host !== "azureOpenAI" && endpoint.hosts.url[host as KnownHost]) return true;
+	}
+	// The rule compiler validates `endpoint-hosts` as an array of strings.
+	const declared = axes.catalog.endpointHosts as readonly string[] | undefined;
+	return parsed?.https === true && declared?.includes(parsed.hostname) === true;
+}
+
 interface OpenAIDetection {
 	facts: IdentityFacts;
 	endpoint: OpenAIEndpoint;
@@ -369,11 +411,14 @@ interface OpenAIDetection {
 	isLocalOpenAICompatBackend: boolean;
 	isLocalServingBackend: boolean;
 	isOpenRouter: boolean;
+	/** A Kimi model at a host that takes its tool-turn placeholders ({@link kimiTakesToolTurnPlaceholders}). */
+	isKimiPlaceholderHost: boolean;
 }
 
 function detectOpenAI(
 	spec: ModelSpec<"openai-completions" | "openrouter">,
 	facts: IdentityFacts,
+	axes: ResolvedAxes,
 	reasoningCapable: boolean,
 ): OpenAIDetection {
 	const provider = spec.provider;
@@ -406,6 +451,7 @@ function detectOpenAI(
 		isLocalOpenAICompatBackend,
 		isLocalServingBackend: isLocalOpenAICompatBackend || endpoint.loopback,
 		isOpenRouter: endpoint.hosts.model.openrouter,
+		isKimiPlaceholderHost: facts.is("kimi") && kimiTakesToolTurnPlaceholders(endpoint, spec.baseUrl, axes),
 	};
 }
 
@@ -533,7 +579,8 @@ function detectOpenAICompat(
 					? "qwen-chat-template"
 					: isQwen && (isFireworks || endpoint.hosts.url.venice)
 						? "openai"
-						: endpoint.hosts.url.alibabaDashscope || isQwen
+						: (endpoint.hosts.url.alibabaDashscope && !isAzureHostname(parseHost(spec.baseUrl)?.hostname)) ||
+							  isQwen
 							? "qwen"
 							: "openai";
 
@@ -580,16 +627,17 @@ function detectOpenAICompat(
 			d.isXiaomiMimo ||
 			(d.isOpenRouter && reasoningCapable),
 		requiresReasoningContentForAllAssistantTurns:
-			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
-		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
+			!facts.is("kimi") && ((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
+		allowsSyntheticReasoningContentForToolCalls:
+			facts.is("kimi") || ((!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo),
 		// Keep the typed sparse override key present for DeepSeek proxy replay.
-		syntheticReasoningContentFallback: undefined,
+		syntheticReasoningContentFallback: facts.is("kimi") && !d.isKimiPlaceholderHost ? "" : undefined,
 		replayReasoningContent: d.isLocalOpenAICompatBackend,
 		qwenPreserveThinking:
 			(thinkingFormat === "qwen" || thinkingFormat === "qwen-chat-template") && d.isLocalOpenAICompatBackend,
 		// Template effort support is a reviewed backend × model contract in KDL.
 		qwenTemplateReasoningEffort: false,
-		requiresAssistantContentForToolCalls: facts.is("kimi") || d.isDirectDeepseekReasoning,
+		requiresAssistantContentForToolCalls: facts.is("kimi") ? d.isKimiPlaceholderHost : d.isDirectDeepseekReasoning,
 		cacheControlFormat: d.isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
 		supportsPromptCacheBreakpoints,
 		promptCacheBreakpointTtl: supportsPromptCacheBreakpoints ? "30m" : undefined,
@@ -725,7 +773,7 @@ function resolveOpenAICompletionsPolicy(
 	axes: ResolvedAxes,
 ): ResolvedOpenAICompat {
 	const reasoningCapable = compatReasoning(spec, axes);
-	const d = detectOpenAI(spec, facts, reasoningCapable);
+	const d = detectOpenAI(spec, facts, axes, reasoningCapable);
 	const compat = detectOpenAICompat(spec, d, reasoningCapable);
 	applyWireAxes(compat, axes.wire, "openai-completions");
 	applyCompatOverrides(compat, spec.compat);

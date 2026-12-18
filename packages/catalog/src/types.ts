@@ -415,8 +415,9 @@ export interface OpenAICompat {
 	/**
 	 * Value emitted for the reasoning field on tool-call turns when the provider
 	 * requires it (`requiresReasoningContentForToolCalls`) but no reasoning was
-	 * captured. Default: "". Some upstreams validate the exact value — the droid
-	 * proxy's DeepSeek family requires a single space.
+	 * captured. Default: "" where the provider rejects synthetic placeholders,
+	 * "." where it accepts them. Some upstreams validate the exact value — the
+	 * droid proxy's DeepSeek family requires a single space.
 	 */
 	syntheticReasoningContentFallback?: string;
 	/**

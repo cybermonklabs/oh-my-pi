@@ -4,6 +4,8 @@
 provider "refuseless" {
 	default-model "glm-5.3-abliterated"
 	env "REFUSELESS_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.refuseless.com"
 	dynamic-models-authoritative #true
 	// The live row is the deployment truth; an omitted output cap falls to
 	// `max-tokens-fallback` below, not to another host's same-id limit.

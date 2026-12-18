@@ -3110,7 +3110,8 @@ export function convertMessages(
 			//      where nonEmptyThinkingBlocks may have filtered out empty-text blocks)
 			//   2. For providers that require the field but returned no reasoning at all
 			//      (e.g. proxy-stripped reasoning_content), emit an empty string
-			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit "."
+			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit their
+			//      filler: "." unless `syntheticReasoningContentFallback` sets one
 			// DeepSeek V4 rejects synthetic "." placeholders — it validates the exact value —
 			// so the allowsSyntheticReasoningContentForToolCalls flag controls tier 3.
 			const canUseSyntheticReasoningContent =
@@ -3170,7 +3171,7 @@ export function convertMessages(
 			// Tier 3: For providers that accept synthetic placeholders (Kimi, OpenRouter).
 			if (toolCalls.length > 0 && canUseSyntheticReasoningContent && !hasReasoningField) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				assistantMsg[reasoningField] = ".";
+				assistantMsg[reasoningField] = compat.syntheticReasoningContentFallback ?? ".";
 				hasReasoningField = true;
 			}
 			let toolCallIdRewritten = false;
