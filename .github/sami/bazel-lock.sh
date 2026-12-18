@@ -23,7 +23,15 @@
 #       lock=unknown and a warning, and the release builds the lock as committed.
 #
 # The fixed environment: env -i with bun and bazelisk on PATH, a HOME of its own
-# (no ~/.bazelrc, no ~/.cargo), and USER (Bazel will not start without it). The
+# (no ~/.cargo, and a ~/.bazelrc with one line at most: `common --distdir=` the
+# directory BAZEL_DISTDIR names, when the job sets it: .github/sami/bazel.sh's
+# fork copies of the rules_rust archives, which the generator's evaluation of
+# crate_universe reads for rust_host_tools rather than static.rust-lang.org; a
+# distdir changes where a file comes from, never which file, so the lock does
+# not depend on it), USER (Bazel will not start without it), and
+# USE_BAZEL_VERSION when the job sets it (.github/sami/bazel.sh: the Bazel the
+# fork's copy gave, which bazelisk runs without a download; Bazel itself never
+# reads it, so the lock does not record it). The
 # lock records eight environment variables (CARGO_BAZEL_* and REPIN; .bazelrc
 # sets two of them with --repo_env), so a check that inherits a job's
 # environment can read a current lock as stale. sami-build's step and
@@ -42,9 +50,16 @@ run() { # <tree> <log> [generator arguments]: prints "<exit> <seconds>"
 	# One HOME for every run of a job (the caller exports BAZEL_LOCK_HOME), so a second run reuses
 	# Bazel, its server and the cargo registry the first one fetched.
 	[ -n "${BAZEL_LOCK_HOME:-}" ] || { echo "bazel-lock: BAZEL_LOCK_HOME is not set" >"$log"; echo "125 0"; return; }
+	mkdir -p "$BAZEL_LOCK_HOME"
+	if [ -n "${BAZEL_DISTDIR:-}" ] && [ -d "$BAZEL_DISTDIR" ]; then
+		echo "common --distdir=$BAZEL_DISTDIR" >"$BAZEL_LOCK_HOME/.bazelrc"
+	else
+		rm -f -- "$BAZEL_LOCK_HOME/.bazelrc"
+	fi
 	s=$(date +%s)
 	(cd "$tree" && timeout -k 30 1500 env -i PATH="$(dirname "$bun"):$(dirname "$bazelisk"):/usr/bin:/bin" \
-		HOME="$BAZEL_LOCK_HOME" USER="${USER:-runner}" LANG=C.UTF-8 "$bun" scripts/gen-bazel-lock.ts "$@" </dev/null) >"$log" 2>&1
+		HOME="$BAZEL_LOCK_HOME" USER="${USER:-runner}" LANG=C.UTF-8 ${USE_BAZEL_VERSION:+USE_BAZEL_VERSION="$USE_BAZEL_VERSION"} \
+		"$bun" scripts/gen-bazel-lock.ts "$@" </dev/null) >"$log" 2>&1
 	r=$?
 	echo "$r $(($(date +%s) - s))"
 }

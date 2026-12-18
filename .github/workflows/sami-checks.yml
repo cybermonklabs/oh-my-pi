@@ -8,7 +8,7 @@
 #     later, so sami itself is not tested again).
 #   - A dispatch tests any pushed commit, given as a full 40-character id:
 #       gh workflow run sami-checks.yml --repo cybermonklabs/oh-my-pi --ref <branch with this file> \
-#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|builtins-lint|bazel-lock] [-f previous=<run id>]
+#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|builtins-lint|bazel-lock] [-f previous=<run id>] [-f outage=upstream|all]
 #     `rows` selects the rows the run runs: all (the default), or a comma list of the summary's row
 #     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-ca,
 #     checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root, gv-lib4-uid1000,
@@ -26,7 +26,7 @@
 #     every row, and no control, whatever an input says.
 #     `silent` is the summary's control: the named job (for example set-root-2) uploads nothing,
 #     and the summary must then read its units and its row UNKNOWN. `silent=macos-bash` instead
-#     makes the macOS legs skip their bash 5 install, and the macOS row must read UNKNOWN.
+#     makes the macOS legs skip their bash 5.3 build, and the macOS row must read UNKNOWN.
 #     `plant` is the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control:
 #     that job first adds a fault to the tree (sc.py PLANTS: a doc comment with a broken intra-doc
 #     link, an empty CHANGELOG heading, a function rustfmt would space out at the end of each cargo
@@ -40,6 +40,11 @@
 #     seen at this cut): a run id. Empty, the default, takes the newest completed run on a push of
 #     release-candidate before this one, of another commit. A run with no sc-report to read (none,
 #     or one past its 30 days) makes first seen read UNKNOWN, and the summary says why.
+#     `outage` is the control of the pinned downloads (.github/sami/outage.sh, run at the start of
+#     every job that downloads, in this file and in the workflows it calls): upstream sends every
+#     outside host a pin names but GitHub's to 0.0.0.0, so each row must stay green from the fork's
+#     copies (the release ci-sources); all blocks the hosts GitHub serves those copies from too, so
+#     each pinned download must fail by name. The step fails when a host it blocks still answers.
 #   GitHub dispatches only a workflow it has seen run, and this file is not on the default branch
 #   (main); the pushes of release-candidate run it.
 #
@@ -234,7 +239,7 @@ on:
         default: "all"
         type: string
       silent:
-        description: "Control: a job name (for example set-root-2) that uploads nothing, or macos-bash (the macOS legs skip their bash 5 install)"
+        description: "Control: a job name (for example set-root-2) that uploads nothing, or macos-bash (the macOS legs skip their bash 5.3 build)"
         required: false
         default: ""
         type: string
@@ -250,6 +255,11 @@ on:
         type: string
       previous:
         description: "The run whose sc-report the summary compares this run's failures with (first seen at this cut): a run id, or empty for the newest completed push of release-candidate before this run"
+        required: false
+        default: ""
+        type: string
+      outage:
+        description: "Control: upstream (every outside host of a pinned download is unreachable, the fork's copies answer) or all (the fork's copies too), in every job that downloads (.github/sami/outage.sh); empty for none"
         required: false
         default: ""
         type: string
@@ -271,7 +281,6 @@ defaults:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
-  NEXTEST_VERSION: "0.9.151"
   SC: ${{ github.workspace }}/sc
   SC_TREE: ${{ github.workspace }}/tree
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -311,6 +320,8 @@ jobs:
       # The Rust gate jobs' build seed (build, auto or off) and whether the cold control runs.
       seed: ${{ steps.plan.outputs.seed }}
       seed_control: ${{ steps.plan.outputs.seed_control }}
+      # The outage control (input outage): upstream, all, or empty.
+      outage: ${{ steps.outage.outputs.outage }}
     steps:
       # .github/workflows: the plan reads each job's needs: from sami-checks.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -349,6 +360,15 @@ jobs:
           SC_INPUT_SEED: ${{ inputs.seed }}
           SC_CUT: ${{ steps.cut.outputs.cut }}
         run: python3 tool/.github/sami-checks/sc.py plan | tee -a "$GITHUB_OUTPUT"
+      - name: Outage control (input outage)
+        id: outage
+        env:
+          SC_INPUT_OUTAGE: ${{ inputs.outage }}
+        run: |
+          case "$SC_INPUT_OUTAGE" in
+          '' | upstream | all) echo "outage=$SC_INPUT_OUTAGE" | tee -a "$GITHUB_OUTPUT" ;;
+          *) echo "::error::the input outage is upstream, all or empty, not [$SC_INPUT_OUTAGE]"; exit 1 ;;
+          esac
 
   tools:
     # zsh 5.9, rsync 3.5.1 and jj 0.46.0 from pinned sources; no tree code runs here.
@@ -357,6 +377,10 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'tools')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The download budget (fetch-verified.sh) holds every source's start allowance of its three pins
+    # (zsh with three URLs, rsync with two, jj with one: 630 s) and a minute more.
+    env:
+      FETCH_VERIFIED_JOB_SECONDS: "720"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -366,6 +390,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - name: Build
         run: bash tool/.github/sami-checks/tools.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -381,6 +410,10 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'build')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    # 12 pinned downloads (toolchain, nextest, Bazel and its Rust archives): a budget that holds each
+    # one's 90 s fork floor and its upstream fetch, well inside the job's timeout.
+    env:
+      FETCH_VERIFIED_JOB_SECONDS: "3600"
     # The listing step's outcome: rust-test-macos runs only on a success. The archive upload's
     # outcome: the jobs that need only the archive (set, builtins, workspace, gvisor) run on its
     # success, so a failed listing step fails this job and still lets them run.
@@ -395,6 +428,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -404,11 +442,11 @@ jobs:
         run: |
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          bash tool/.github/sami/rust-toolchain.sh "$ch"
+      - name: cargo-nextest 0.9.151
+        run: bash tool/.github/sami/nextest.sh
+      - name: Bazel (the tree's .bazelversion)
+        run: bash tool/.github/sami/bazel.sh "$SC_TREE"
       # The Bazel half of the listing step below (rust-test-early-listings.sh bazel): cargo
       # metadata, the query of each rust_test's crate root, and a Linux Bazel build of the
       # rust_tests no cargo test target is. It needs no cargo build, so it runs in the
@@ -480,6 +518,8 @@ jobs:
       addon-sha256: ${{ steps.addon.outputs.sha256 }}
       addon-commit: ${{ steps.addon.outputs.commit }}
     env:
+      # Five pins' start allowances (750 s) and a minute more (fetch-verified.sh).
+      FETCH_VERIFIED_JOB_SECONDS: "840"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-natives
       OMP_NATIVE_BUILD_BACKEND: cargo
     steps:
@@ -491,6 +531,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -500,8 +545,7 @@ jobs:
         run: |
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          bash tool/.github/sami/rust-toolchain.sh "$ch"
       - name: bun 1.4.5
         run: bash tool/.github/sami-checks/bun.sh
       - name: bun install
@@ -603,7 +647,15 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for nextest.sh and outage.sh.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -617,9 +669,8 @@ jobs:
         with:
           name: sc-archive
           path: ${{ github.workspace }}/sc/archive
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: cargo-nextest 0.9.151
+        run: bash tool/.github/sami/nextest.sh
       - name: Host
         run: bash tool/.github/sami-checks/host.sh "$SC/tools/sc-tools.tgz"
       - name: Tests
@@ -651,7 +702,15 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for nextest.sh and outage.sh.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -665,9 +724,8 @@ jobs:
         with:
           name: sc-archive
           path: ${{ github.workspace }}/sc/archive
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: cargo-nextest 0.9.151
+        run: bash tool/.github/sami/nextest.sh
       - name: Host
         run: bash tool/.github/sami-checks/host.sh "$SC/tools/sc-tools.tgz"
       - name: Tests
@@ -696,6 +754,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -714,6 +777,8 @@ jobs:
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: The Chrome the tree's puppeteer-core pins
         run: bash tool/.github/sami-checks/bun.sh chrome
+      - name: The Chrome build utils/browsers.test.ts downloads, served from 127.0.0.1
+        run: bash tool/.github/sami-checks/bun.sh browser-mirror
       - name: WebMCP probe (the runner's Chrome and the pinned one; a diagnostic)
         continue-on-error: true
         run: bash tool/.github/sami-checks/ts.sh webmcp-probe
@@ -752,6 +817,11 @@ jobs:
           path: tree
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - name: bun 1.4.5
         run: bash tool/.github/sami-checks/bun.sh
       - name: bun install
@@ -789,6 +859,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -821,6 +896,9 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'seed-linux') && needs.plan.outputs.seed == 'build' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 90
+    # Bazel and its 6 Rust archives: room for each one's 90 s fork floor and its upstream fetch.
+    env:
+      FETCH_VERIFIED_JOB_SECONDS: "1800"
     # The archive's sha256, which every reader checks the bytes it downloads against.
     outputs:
       sha256: ${{ steps.seed.outputs.sha256 }}
@@ -837,11 +915,18 @@ jobs:
           sparse-checkout: |
             .github/sami
             .github/actions
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      - name: Bazel (the tree's .bazelversion)
+        run: bash tool/.github/sami/bazel.sh "$SC_TREE"
       - id: bazel
         uses: ./tool/.github/actions/bazel-cache
       - name: Build the seed
@@ -867,6 +952,8 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'seed-macos') && needs.plan.outputs.seed == 'build' }}
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      FETCH_VERIFIED_JOB_SECONDS: "1800"
     outputs:
       sha256: ${{ steps.seed.outputs.sha256 }}
     steps:
@@ -879,11 +966,18 @@ jobs:
           sparse-checkout: |
             .github/sami
             .github/actions
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      - name: Bazel (the tree's .bazelversion)
+        run: bash tool/.github/sami/bazel.sh "$SC_TREE"
       - id: bazel
         uses: ./tool/.github/actions/bazel-cache
       - name: Build the seed
@@ -925,6 +1019,7 @@ jobs:
       addon-file: ${{ needs.natives.outputs.addon-file }}
       addon-sha256: ${{ needs.natives.outputs.addon-sha256 }}
       addon-commit: ${{ needs.natives.outputs.addon-commit }}
+      outage: ${{ needs.plan.outputs.outage }}
 
   rust-test-macos:
     # sami-rust-test.yml's rust_test_macos (job: macos): the tests only macOS can run, found by
@@ -947,6 +1042,7 @@ jobs:
       commit: ${{ needs.plan.outputs.commit }}
       seed: ${{ needs.plan.outputs.seed }}
       seed-sha256: ${{ needs.seed-macos.outputs.sha256 }}
+      outage: ${{ needs.plan.outputs.outage }}
 
   rust-test-drift:
     # rust_test's Bazel listings (artifact rust-test-listings) against the early ones the build job
@@ -1020,6 +1116,7 @@ jobs:
       addon-file: ${{ needs.natives.outputs.addon-file }}
       addon-sha256: ${{ needs.natives.outputs.addon-sha256 }}
       addon-commit: ${{ needs.natives.outputs.addon-commit }}
+      outage: ${{ needs.plan.outputs.outage }}
 
   rust-test-compare:
     # The seeded run's per-test results against the cold control's: the same tests with the same
@@ -1119,8 +1216,10 @@ jobs:
       partitions: ${{ needs.plan.outputs.platform_partitions }}
       retries: ${{ needs.plan.outputs.platform_retries }}
       # The control `silent=macos-bash`: the macOS legs skip the Homebrew bash install, and their
-      # check stops them, so the macOS row must read UNKNOWN.
+      # check stops them (that install is now the bash 5.3.20 source build that replaced it), so the
+      # macOS row must read UNKNOWN.
       skip_bash_install: ${{ needs.plan.outputs.silent == 'macos-bash' }}
+      outage: ${{ needs.plan.outputs.outage }}
 
   clippy:
     name: clippy
@@ -1131,6 +1230,8 @@ jobs:
     # Clippy compiles the candidate's crates, their tests and their dependencies cold, as the build
     # job does: no cache (the workflow's cache-mode none).
     env:
+      # Five pins' start allowances (750 s) and a minute more (fetch-verified.sh).
+      FETCH_VERIFIED_JOB_SECONDS: "840"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-clippy
       SC_CLIPPY_CRATES: ${{ needs.plan.outputs.clippy_crates }}
     steps:
@@ -1138,7 +1239,15 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for rust-toolchain.sh and outage.sh.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1148,8 +1257,7 @@ jobs:
         run: |
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal -c clippy --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          bash tool/.github/sami/rust-toolchain.sh "$ch" clippy
       - name: Clippy, then its control
         run: bash tool/.github/sami-checks/clippy.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1169,6 +1277,7 @@ jobs:
       silent: ${{ needs.plan.outputs.silent }}
       matrix: ${{ needs.plan.outputs.gvisor }}
       set_shards: ${{ needs.plan.outputs.gv_set_shards }}
+      outage: ${{ needs.plan.outputs.outage }}
 
   summary:
     name: summary
@@ -1383,12 +1492,23 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'docs')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      # Four pins' start allowances (600 s) and a minute more (fetch-verified.sh).
+      FETCH_VERIFIED_JOB_SECONDS: "660"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for rust-toolchain.sh and outage.sh.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1398,8 +1518,7 @@ jobs:
         run: |
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          bash tool/.github/sami/rust-toolchain.sh "$ch"
       - name: cargo doc -p pi-shell
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
@@ -1428,6 +1547,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1461,6 +1585,9 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'rustfmt')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # Five pins' start allowances (750 s) and a minute more (fetch-verified.sh).
+      FETCH_VERIFIED_JOB_SECONDS: "840"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1469,6 +1596,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1480,8 +1612,7 @@ jobs:
         run: |
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal -c rustfmt --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          bash tool/.github/sami/rust-toolchain.sh "$ch" rustfmt
       - name: cargo fmt --check, each workspace
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
@@ -1502,12 +1633,23 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'membench')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # Four pins' start allowances (600 s) and a minute more (fetch-verified.sh).
+      FETCH_VERIFIED_JOB_SECONDS: "660"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for rust-toolchain.sh and outage.sh.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1517,8 +1659,7 @@ jobs:
         run: |
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          bash tool/.github/sami/rust-toolchain.sh "$ch"
       - name: cargo bench -p pi-shell --bench memory, built and run once
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
@@ -1542,12 +1683,23 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'builtins-lint')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      # Six pins' start allowances (900 s) and a minute more (fetch-verified.sh).
+      FETCH_VERIFIED_JOB_SECONDS: "960"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/sami for rust-toolchain.sh and outage.sh.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1559,8 +1711,7 @@ jobs:
         run: |
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
           [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
-          rustup toolchain install "$ch" --profile minimal -c clippy -c rustfmt --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          bash tool/.github/sami/rust-toolchain.sh "$ch" clippy rustfmt
       - name: clippy and cargo fmt --check of pi-builtins, its opt-outs lifted
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
@@ -1581,6 +1732,10 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'bazel-lock')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # bun, Bazel (two URLs) and its 6 Rust archives: their start allowances (1260 s) and a minute
+    # more (fetch-verified.sh); the lock check itself takes under a minute.
+    env:
+      FETCH_VERIFIED_JOB_SECONDS: "1320"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1589,6 +1744,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: needs.plan.outputs.outage != ''
+        env:
+          SC_OUTAGE: ${{ needs.plan.outputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$SC_OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -1596,6 +1756,8 @@ jobs:
           persist-credentials: false
       - name: bun 1.4.5
         run: bash tool/.github/sami-checks/bun.sh
+      - name: Bazel (the tree's .bazelversion)
+        run: bash tool/.github/sami/bazel.sh "$SC_TREE"
       - name: gen-bazel-lock --check
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}

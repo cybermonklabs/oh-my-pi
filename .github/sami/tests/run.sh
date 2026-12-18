@@ -61,6 +61,29 @@ tmpdir_sh="${RUST_TEST_TMPDIR_SH:-$repo/.github/sami/rust-test-tmpdir.sh}"
 only="${1:-}"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
+# No case may write the job's own step files: each case points GITHUB_ENV, GITHUB_PATH and
+# GITHUB_OUTPUT at files of its own. For the whole run these stand-ins take the job's place, and
+# case HX fails when anything wrote one (RT3 wrote RUSTUP_DIST_SERVER, a path under this run's
+# scratch directory, to rust_test_macos's GITHUB_ENV in run 50216459839, and its next step's
+# `rustup toolchain install` read that path: "no release found for 'nightly-2026-11-08'").
+job_files="$scratch/job-files"
+mkdir -p "$job_files"
+: >"$job_files/env"
+: >"$job_files/path"
+: >"$job_files/output"
+export GITHUB_ENV="$job_files/env" GITHUB_PATH="$job_files/path" GITHUB_OUTPUT="$job_files/output"
+# fetch-verified.sh reads each pin's byte count from a sizes file and, in GitHub Actions, shares a
+# download budget through $RUNNER_TEMP: here each case's pinned file is listed in a sizes file of
+# this run (pin_size), no case shares the job's budget unless it sets its own, and a source gets one
+# try (the stub cases count each source asked once; fetch_net's real curl cases get four).
+export FETCH_VERIFIED_SIZES="$scratch/pin-sizes.txt" FETCH_VERIFIED_JOB_SECONDS=0 FETCH_VERIFIED_TRIES=1
+: >"$FETCH_VERIFIED_SIZES"
+# pin_size <file>: list <file>'s sha256 and byte count in this run's sizes file.
+pin_size() {
+	local s
+	if command -v sha256sum >/dev/null; then s="$(sha256sum "$1" | cut -d' ' -f1)"; else s="$(shasum -a 256 "$1" | cut -d' ' -f1)"; fi
+	echo "$s $(wc -c <"$1" | tr -d ' ')" >>"$FETCH_VERIFIED_SIZES"
+}
 pass=0
 fail=0
 skip=0
@@ -755,10 +778,11 @@ verdict() {
 	if [ "$ok" = 1 ]; then
 		pass=$((pass + 1))
 		printf 'PASS %-44s exit=%s\n' "$name" "$rc"
+		printf '%s\n' "$out" | grep -E '^measured:' | sed 's/^/    | /'
 	else
 		fail=$((fail + 1))
 		printf 'FAIL %-44s exit=%s (want %s, msg /%s/%s)\n' "$name" "$rc" "$want" "$msg" "${NOT_MSG:+, not /$NOT_MSG/}"
-		printf '%s\n' "$out" | grep -E '::error|::notice|stub:|Known|printed' | sed 's/^/    | /'
+		printf '%s\n' "$out" | grep -E '::error|::warning|::notice|stub:|Known|printed|^measured:' | sed 's/^/    | /'
 	fi
 }
 
@@ -1403,7 +1427,7 @@ esac
 EOF
 	chmod +x "$w/bin/bazelisk"
 	out="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" RUNNER_TEMP="$w/tmp" OMP_BAZEL_RC=/dev/null GITHUB_OUTPUT="$w/github-output" bash "$repo/.github/sami/rust-test-macos-inventory.sh" "$w/linux" "$w/inventory.txt" 2>&1; echo "--- inventory"; cat "$w/inventory.txt" 2>/dev/null; echo "--- outputs"; cat "$w/github-output" 2>/dev/null)"
-	rc="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" RUNNER_TEMP="$w/tmp" OMP_BAZEL_RC=/dev/null bash "$repo/.github/sami/rust-test-macos-inventory.sh" "$w/linux" "$w/inventory2.txt" >/dev/null 2>&1; echo $?)"
+	rc="$(cd "$w/repo" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" RUNNER_TEMP="$w/tmp" OMP_BAZEL_RC=/dev/null GITHUB_OUTPUT="$w/github-output2" bash "$repo/.github/sami/rust-test-macos-inventory.sh" "$w/linux" "$w/inventory2.txt" >/dev/null 2>&1; echo $?)"
 	verdict "$name" "$want" "$rc" "$msg" "$out"
 }
 T1=//crates/pi-shell:pi-shell_test
@@ -1457,6 +1481,7 @@ fetch() {
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
 	w="$(mktemp -d "$scratch/fetch.XXXXXX")"
 	printf 'pinned bytes\n' >"$w/pinned"
+	pin_size "$w/pinned"
 	local sha
 	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
 	: >"$w/answers"
@@ -1509,20 +1534,52 @@ fetch F9-every-source-fails 1 '::error title=Tarball::no source gave out.tar.gz 
 BAD_SHA=1 fetch F5-not-a-sha256 1 'is not a sha256' https://a/t=ok
 
 # fetch_net <name> <want exit> <message regex> <most seconds> <fork mode> <upstream mode>...:
-# fetch-verified.sh with the real curl against a local HTTP server (python3), each source given
-# a 3 s budget (FETCH_VERIFIED_FORK_BUDGET, FETCH_VERIFIED_BUDGET; FETCH_NET_BUDGET sets both).
-# A mode is ok (the pinned bytes), busy (503 with Retry-After: 600) or stall (headers and 4
-# bytes, then nothing for 600 s; the server marks the file `mark` once the 4 bytes are sent). The
-# fork's URL and each https://up.test/<mode>/<n> are sent to that server by a curl wrapper that
-# keeps every other argument and records its process id in `curl.pids` before it becomes curl.
-# Every curl started must be gone once the fetch ends. The case fails when the run takes more
-# than <most seconds>; the harness stops it at 45 s in any case, so a source that holds the
-# fetch past its budget cannot hold the harness.
+# fetch-verified.sh with the real curl against a local HTTP server (python3). The pinned file is
+# 28 bytes, and its count is in this run's sizes file. Each source is given a floor of 3 s
+# (FETCH_VERIFIED_FORK_BUDGET, FETCH_VERIFIED_BUDGET; FETCH_NET_BUDGET sets both) and a limit of
+# its floor plus the 28 bytes at 2 bytes a second (FETCH_VERIFIED_MIN_RATE; FETCH_NET_RATE sets
+# it), and past its floor keeps its turn while it brings a byte a window (FETCH_VERIFIED_WINDOW
+# 1 s and FETCH_VERIFIED_MIN_BYTES 1; FETCH_NET_WINDOW and FETCH_NET_MIN set them). A mode is ok
+# (the pinned bytes), busy (503 with Retry-After: 600), stall (headers and 4 bytes, then nothing
+# for 600 s; the server marks the file `mark` once the 4 bytes are sent), slow (the 28 pinned
+# bytes one every 0.2 s, 5.6 s in all: slower than the floor, in time for its limit), trickle (a
+# byte every 1.5 s, for ever), trickle-nolen (the same with no Content-Length), slowstart (a byte
+# a second for 4 s, then the other 24 at once), retry (on its first request 20 of the 28 bytes and
+# then the connection closed, as a dropped transfer; on each later one the 28 bytes one every
+# 0.3 s), refill (on its first request 12 bytes, 1.5 s, then the connection closed; on each later
+# one the same 12 bytes at once, 2.5 s with nothing, then the other 16: a retry that is back at
+# the first try's size when the watchdog next looks), syncstall (a byte every 0.5 s until the
+# watchdog's trace, FETCH_VERIFIED_TRACE, shows its first sample past the floor; then
+# one more byte at once, then nothing for 600 s: the stall falls just after a sample, so the
+# window after it still holds a byte and the next holds none; the server writes the time the stall
+# began to `stalled`), lateretry (503 at once on its first request; on each later one a byte at
+# once, 2.2 s with nothing, four more 0.5 s apart, then the other 23), droplate (on its first
+# request 4 bytes, 1 s, then the connection closed; on each later one the pinned bytes), busyslow
+# (503 after 1.5 s, on every request) or dropdribble (on its first request 4 bytes and the
+# connection closed; on each later one a byte every 0.5 s, for ever). The server writes the time
+# of each request to `requests`. The fork's URL
+# and each https://up.test/<mode>/<n> are sent to that server by a curl wrapper that keeps every
+# other argument and records its process id in `curl.pids` before it becomes curl. Every curl
+# started must be gone once the fetch ends. The case fails when the run takes more than <most
+# seconds>; the harness stops it at 45 s in any case, so a source that holds the fetch past its
+# budget cannot hold the harness.
 #   FETCH_NET_TERM_AT_MARK=1: once the stalled transfer is under way (the server's mark), the
 #     fetch's shell gets SIGTERM, as a cancelled step's does; its children and theirs are noted
 #     first and must be gone after it ends, within 5 s of the signal.
 #   FETCH_NET_WANT_RC=<n>: the exit must be exactly <n>, not merely nonzero.
 #   FETCH_NET_ENV=<name=value>: one more variable for fetch-verified.sh.
+#   FETCH_NET_LEAST=<seconds>: the run must take at least that long (a slow source was waited for).
+#   FETCH_NET_RETRY_DELAY=<seconds>: the delay between tries (FETCH_VERIFIED_RETRY_DELAY).
+#   FETCH_NET_SCRIPT=<file>: the fetch-verified.sh to run (a mutant, for a control).
+#   FETCH_NET_RECOVER=<seconds>: the next source must be asked at most that long after the stall
+#     began (the server's clock for both); with FETCH_NET_EXPECT_SLOW=1, the control: it must be
+#     asked later. The case prints the measured time (`measured:`), passing or failing.
+#   FETCH_NET_LATE_SLEEP=<seconds>:<more>: the fetch's `sleep <seconds>` sleeps <more> seconds
+#     longer (a `sleep` first on its PATH), as a runner that wakes late does: `sleep 1` is the
+#     watchdog's poll, and `sleep <the retry delay>` the wait between tries.
+#   FETCH_NET_FORK_ASKED=<n>: the fork's copy must be asked exactly <n> times.
+#   FETCH_NET_ALIGN=1: the fetch starts just after a whole second of the clock, so its whole-second
+#     clock (bash's SECONDS) ticks with the case's events and not at a random point among them.
 fetch_net() {
 	local name="$1" want="$2" msg="$3" most="$4" fork="$5" w rc port i url urls=() pid t0 took
 	shift 5
@@ -1533,21 +1590,106 @@ fetch_net() {
 	fi
 	w="$(mktemp -d "$scratch/fetchnet.XXXXXX")"
 	printf 'pinned bytes for the server\n' >"$w/pinned"
+	pin_size "$w/pinned"
 	: >"$w/curl.pids"
 	local sha
 	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
 	cat >"$w/server.py" <<'EOF'
-import http.server, socketserver, sys, time
+import http.server, os, socket, socketserver, sys, time
 pinned = open(sys.argv[1], "rb").read()
 mark = sys.argv[2]
+where = sys.argv[3]
+floor = float(sys.argv[4])
+hits = {}
+def first_sample_past_floor():
+    try:
+        for line in open(where + "/trace"):
+            f = line.split()
+            if f and float(f[0]) >= floor:
+                return True
+    except OSError:
+        pass
+    return False
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        open(where + "/requests", "a").write("%.3f %s\n" % (time.time(), self.path))
+        hits[self.path] = hits.get(self.path, 0) + 1
         mode = self.path.split("/")[1]
         if mode == "ok":
             self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers(); self.wfile.write(pinned)
         elif mode == "busy":
             self.send_response(503); self.send_header("Retry-After", "600"); self.send_header("Content-Length", "0"); self.end_headers()
+        elif mode == "slow":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            for i in range(len(pinned)):
+                self.wfile.write(pinned[i:i + 1]); self.wfile.flush(); time.sleep(0.2)
+        elif mode in ("trickle", "trickle-nolen"):
+            self.send_response(200)
+            if mode == "trickle":
+                self.send_header("Content-Length", str(len(pinned)))
+            self.end_headers()
+            for i in range(600):
+                self.wfile.write(b"t"); self.wfile.flush(); time.sleep(1.5)
+        elif mode == "refill":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            self.wfile.write(pinned[:12]); self.wfile.flush()
+            if hits[self.path] == 1:
+                time.sleep(1.5)
+                self.connection.shutdown(socket.SHUT_RDWR); self.connection.close()
+                return
+            time.sleep(2.5)
+            self.wfile.write(pinned[12:]); self.wfile.flush()
+        elif mode == "slowstart":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            for i in range(4):
+                self.wfile.write(pinned[i:i + 1]); self.wfile.flush(); time.sleep(1)
+            self.wfile.write(pinned[4:]); self.wfile.flush()
+        elif mode == "retry":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            if hits[self.path] == 1:
+                self.wfile.write(pinned[:20]); self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR); self.connection.close()
+                return
+            for i in range(len(pinned)):
+                self.wfile.write(pinned[i:i + 1]); self.wfile.flush(); time.sleep(0.3)
+        elif mode == "syncstall":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            i, last = 0, 0.0
+            while not first_sample_past_floor() and i < len(pinned) - 2:
+                if time.time() - last >= 0.5:
+                    self.wfile.write(pinned[i:i + 1]); self.wfile.flush(); i += 1; last = time.time()
+                time.sleep(0.02)
+            self.wfile.write(pinned[i:i + 1]); self.wfile.flush()
+            open(where + "/stalled", "w").write("%.3f\n" % time.time())
+            time.sleep(600)
+        elif mode == "lateretry":
+            if hits[self.path] == 1:
+                self.send_response(503); self.send_header("Content-Length", "0"); self.end_headers()
+                return
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            self.wfile.write(pinned[:1]); self.wfile.flush(); time.sleep(2.2)
+            for i in range(1, 5):
+                self.wfile.write(pinned[i:i + 1]); self.wfile.flush(); time.sleep(0.5)
+            self.wfile.write(pinned[5:]); self.wfile.flush()
+        elif mode == "droplate":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            if hits[self.path] == 1:
+                self.wfile.write(pinned[:4]); self.wfile.flush(); time.sleep(1)
+                self.connection.shutdown(socket.SHUT_RDWR); self.connection.close()
+                return
+            self.wfile.write(pinned)
+        elif mode == "busyslow":
+            time.sleep(1.5)
+            self.send_response(503); self.send_header("Content-Length", "0"); self.end_headers()
+        elif mode == "dropdribble":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers()
+            if hits[self.path] == 1:
+                self.wfile.write(pinned[:4]); self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR); self.connection.close()
+                return
+            for i in range(600):
+                self.wfile.write(b"d"); self.wfile.flush(); time.sleep(0.5)
         else:
             self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers(); self.wfile.write(pinned[:4]); self.wfile.flush()
             open(mark, "a").write(self.path + "\n")
@@ -1558,9 +1700,11 @@ s = S(("127.0.0.1", 0), H)
 print(s.server_address[1], flush=True)
 s.serve_forever()
 EOF
-	python3 "$w/server.py" "$w/pinned" "$w/mark" >"$w/port" 2>"$w/server.err" &
+	python3 "$w/server.py" "$w/pinned" "$w/mark" "$w" "${FETCH_NET_BUDGET:-3}" >"$w/port" 2>"$w/server.err" &
 	local server=$!
-	for i in $(seq 1 50); do port="$(cat "$w/port" 2>/dev/null)"; [ -n "$port" ] && break; sleep 0.1; done
+	# Up to 15 s for python3 to start and print its port. This guards no assertion (no port fails the
+	# case, exit 96, either way); at 5 s, 2 of 6 cases failed so on a box at a load of 1,400 to 1,700.
+	for i in $(seq 1 150); do port="$(cat "$w/port" 2>/dev/null)"; [ -n "$port" ] && break; sleep 0.1; done
 	if [ -z "$port" ]; then
 		kill "$server" 2>/dev/null
 		verdict "$name" "$want" 96 "$msg" "fetch_net: the server gave no port: $(cat "$w/server.err")"
@@ -1580,11 +1724,26 @@ done
 exec curl "\${args[@]}"
 EOF
 	chmod +x "$w/curl"
+	local path="$PATH" real_sleep
+	if [ -n "${FETCH_NET_LATE_SLEEP:-}" ]; then
+		real_sleep="$(command -v sleep)"
+		mkdir -p "$w/bin"
+		cat >"$w/bin/sleep" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "${FETCH_NET_LATE_SLEEP%%:*}" ]; then exec "$real_sleep" "\$((\$1 + ${FETCH_NET_LATE_SLEEP#*:}))"; fi
+exec "$real_sleep" "\$@"
+EOF
+		chmod +x "$w/bin/sleep"
+		path="$w/bin:$PATH"
+	fi
 	i=0
 	for url in "$@"; do i=$((i + 1)); urls+=("https://up.test/$url/$i"); done
+	[ -z "${FETCH_NET_ALIGN:-}" ] || python3 -c 'import time; time.sleep(1.02 - time.time() % 1)'
 	t0=$SECONDS
-	env ${FETCH_NET_ENV:+"$FETCH_NET_ENV"} FETCH_VERIFIED_FORK_BUDGET="${FETCH_NET_BUDGET:-3}" FETCH_VERIFIED_BUDGET="${FETCH_NET_BUDGET:-3}" FETCH_VERIFIED_CURL="$w/curl" \
-		bash "$repo/.github/sami/fetch-verified.sh" "Tarball" "$w/out.tar.gz" "$sha" "${urls[@]}" >"$w/out" 2>&1 &
+	env PATH="$path" ${FETCH_NET_ENV:+"$FETCH_NET_ENV"} FETCH_VERIFIED_FORK_BUDGET="${FETCH_NET_BUDGET:-3}" FETCH_VERIFIED_BUDGET="${FETCH_NET_BUDGET:-3}" FETCH_VERIFIED_CURL="$w/curl" \
+		FETCH_VERIFIED_WINDOW="${FETCH_NET_WINDOW:-1}" FETCH_VERIFIED_MIN_BYTES="${FETCH_NET_MIN:-1}" FETCH_VERIFIED_MIN_RATE="${FETCH_NET_RATE:-2}" \
+		FETCH_VERIFIED_RETRY_DELAY="${FETCH_NET_RETRY_DELAY:-10}" FETCH_VERIFIED_TRIES="${FETCH_NET_TRIES:-4}" FETCH_VERIFIED_TRACE="$w/trace" \
+		bash "${FETCH_NET_SCRIPT:-$repo/.github/sami/fetch-verified.sh}" "Tarball" "$w/out.tar.gz" "$sha" "${urls[@]}" >"$w/out" 2>&1 &
 	pid=$!
 	local kids="" k t_term="" after="" bad=0
 	if [ -n "${FETCH_NET_TERM_AT_MARK:-}" ]; then
@@ -1621,19 +1780,125 @@ EOF
 	if [ "$rc" != 0 ] && [ -e "$w/out.tar.gz" ]; then echo "::notice::a failed fetch left a file at the destination ($(wc -c <"$w/out.tar.gz" | tr -d ' ') bytes)" >>"$w/out"; bad=1; fi
 	if [ -n "${FETCH_NET_WANT_RC:-}" ] && [ "$rc" != "$FETCH_NET_WANT_RC" ]; then echo "::notice::exit $rc, not $FETCH_NET_WANT_RC" >>"$w/out"; bad=1; fi
 	if [ "$took" -gt "$most" ]; then echo "::notice::took ${took} s, more than ${most} s" >>"$w/out"; bad=1; fi
+	if [ -n "${FETCH_NET_LEAST:-}" ] && [ "$took" -lt "$FETCH_NET_LEAST" ]; then echo "::notice::took ${took} s, less than ${FETCH_NET_LEAST} s" >>"$w/out"; bad=1; fi
 	if [ -n "$after" ] && [ "$after" -gt 5 ]; then echo "::notice::ended ${after} s after SIGTERM, more than 5 s" >>"$w/out"; bad=1; fi
+	if [ -n "${FETCH_NET_FORK_ASKED:-}" ]; then
+		local asked
+		asked="$(awk -v p="/$fork/fork" '$2 == p { n++ } END { print n + 0 }' "$w/requests" 2>/dev/null)"
+		echo "measured: the fork's copy asked ${asked:-0} times" >>"$w/out"
+		[ "${asked:-0}" = "$FETCH_NET_FORK_ASKED" ] || bad=1
+	fi
+	if [ -n "${FETCH_NET_RECOVER:-}" ]; then
+		local gap
+		gap="$(awk -v s="$(cat "$w/stalled" 2>/dev/null)" 's != "" && $1 > s { printf "%.1f", $1 - s; exit }' "$w/requests")"
+		if [ -z "$gap" ]; then
+			echo "::notice::no source was asked after the stall began" >>"$w/out"; bad=1
+		elif awk -v g="$gap" -v m="$FETCH_NET_RECOVER" 'BEGIN { exit !(g > m) }'; then
+			echo "measured: the next source asked ${gap} s after the stall began, later than ${FETCH_NET_RECOVER} s" >>"$w/out"
+			[ -n "${FETCH_NET_EXPECT_SLOW:-}" ] || bad=1
+		else
+			echo "measured: the next source asked ${gap} s after the stall began, within ${FETCH_NET_RECOVER} s" >>"$w/out"
+			[ -z "${FETCH_NET_EXPECT_SLOW:-}" ] || bad=1
+		fi
+		echo "measured: watchdog samples (seconds, bytes, bytes in the window): $(tr '\n' ';' <"$w/trace" 2>/dev/null)" >>"$w/out"
+	fi
 	if [ "$bad" = 1 ]; then if [ "$want" = 0 ]; then rc=93; else rc=0; fi; fi
 	verdict "$name" "$want" "$rc" "$msg" "$(cat "$w/out")
 took: ${took} s${after:+, ${after} s after SIGTERM}"
 }
-# F10: the fork's copy answers 503 with Retry-After: 600, which curl honours; its budget moves the
-# fetch on to the next source. F11: a source that stalls mid-body is abandoned at its budget (the
-# fork's copy and the first upstream URL both stall; the second gives the bytes). F12: every
-# source stalls, and the fetch still ends, with the named error, inside the sum of the budgets.
+# F10: the fork's copy answers 503 (with a Retry-After of 600 s, which fetch-verified.sh does not
+# read); it brought no byte, and a retry 10 s later would start past its floor, so the fetch moves
+# on to the next source at once, the fork asked once. F11: a source that stalls mid-body is
+# abandoned at its floor (the fork's copy and the first upstream URL both stall; the second gives
+# the bytes). F12: every source stalls, and the fetch still ends, with the named error, inside the
+# sum of the floors. F15: a source slower than the floor but in time for its limit keeps its turn
+# past the floor and gives the bytes (it takes more than 5 s); F16, its control: the same source
+# with the bound at the floor (the fixed budget before) is abandoned at its limit.
+# F17: a source that is slow past the floor and then stalls is abandoned at the first window that
+# holds no byte. Its windows are 8 s and its floor 12 s (so its limit, 12 + 28 s, outlasts even the
+# mutant's last sample), and the stall falls just after a sample (syncstall), so the window after
+# the stall still holds a byte and the next has none: the next source is asked two windows after
+# the stall, 16 s plus the watchdog's polling, and one window late is 24 s; the bound is 20 s, half
+# a window from each (with 5 s windows, three macOS rounds had left 1.9 s to spare). F17m, its
+# control: the same case with mutant C, a watchdog exactly one window late (each window measured
+# from the sample before last), must ask later.
+# F18: a source that answers but trickles below the floor rate (a byte every 1.5 s, windows of 2 s
+# that must hold 3 bytes) is dropped at its floor, and the fallback gives the bytes. F20: a trickle
+# above the floor rate (a byte a window, of 3 s: the watchdog counts whole seconds, so a window it
+# measures is 2 to 4 s, and a 2 s window could miss a byte 1.5 s apart) but too slow to deliver
+# its pinned size holds its limit, its floor plus the pinned size at 4 bytes a second, 10 s, and
+# no more; then the fallback gives the bytes. F21: a slow start, then a fast body, is kept: four
+# windows of a byte each, then the rest, gives the bytes (a projection from one window dropped it
+# at its floor). F22: a healthy
+# retry is kept: the first try's 20 bytes and dropped connection, the retry 3 s later rewriting
+# the file from its start, are no window of negative bytes (a byte mark kept across the retry
+# dropped it at its next window).
 # A case that takes longer than its most seconds fails, whatever its exit.
-fetch_net F10-fork-busy-with-a-long-retry-after-moves-on 0 'out[.]tar[.]gz from https://up[.]test/ok/1$' 15 busy ok
-fetch_net F11-a-stalled-source-is-abandoned-at-its-budget 0 'gave up on https://up[.]test/stall/1 after 3 s' 20 stall stall ok
+FETCH_NET_FORK_ASKED=1 fetch_net F10-fork-busy-with-a-long-retry-after-moves-on 0 'out[.]tar[.]gz from https://up[.]test/ok/1$' 15 busy ok
+fetch_net F11-a-stalled-source-is-abandoned-at-its-floor 0 'gave up on https://up[.]test/stall/1 after [34] s: its floor of 3 s, then 0 bytes in its last 1 s' 20 stall stall ok
 fetch_net F12-every-source-stalls-and-the-fetch-still-ends 1 '::error title=Tarball::no source gave out[.]tar[.]gz with sha256' 20 stall stall
+FETCH_NET_LEAST=5 fetch_net F15-a-slow-working-source-keeps-its-turn-past-the-floor 0 'out[.]tar[.]gz from https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]*$' 15 slow
+FETCH_NET_ENV=FETCH_VERIFIED_BOUND=3 fetch_net F16-the-same-source-under-a-fixed-budget-fails 0 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after [34] s: its limit of 3 s$' 15 slow ok
+FETCH_NET_BUDGET=12 FETCH_NET_RATE=1 FETCH_NET_WINDOW=8 FETCH_NET_RECOVER=20 fetch_net F17-a-stall-is-dropped-at-the-first-empty-window 0 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after [0-9]+ s: its floor of 12 s, then 0 bytes in its last 8 s, fewer than 1$' 38 syncstall ok
+# mutant_c <file>: fetch-verified.sh with mutant C (each window's bytes counted from the sample
+# before last, a watchdog one window late) written to <file>; it fails when the code it changes
+# is no longer there, so the control cannot silently run the unmutated script.
+mutant_c() {
+	sed -e 's/got=\$((now - mark))/got=$((now - ${prev:-0}))/' -e 's/mark=\$now next=\$((t + window))/prev=$mark mark=$now next=$((t + window))/' \
+		"$repo/.github/sami/fetch-verified.sh" >"$1"
+	[ "$(diff "$repo/.github/sami/fetch-verified.sh" "$1" | grep -c '^>')" = 2 ]
+}
+if [ -z "$only" ] || [[ F17m-a-watchdog-one-window-late-fails-f17 =~ $only ]]; then
+	if mutant_c "$scratch/fetch-verified.mutant-c.sh"; then
+		FETCH_NET_SCRIPT="$scratch/fetch-verified.mutant-c.sh" FETCH_NET_EXPECT_SLOW=1 FETCH_NET_BUDGET=12 FETCH_NET_RATE=1 FETCH_NET_WINDOW=8 FETCH_NET_RECOVER=20 \
+			fetch_net F17m-a-watchdog-one-window-late-fails-f17 0 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after [0-9]+ s: its floor of 12 s, then 0 bytes in its last 8 s, fewer than 1$' 44 syncstall ok
+	else
+		verdict F17m-a-watchdog-one-window-late-fails-f17 0 96 '' "UNKNOWN: mutant C no longer applies to fetch-verified.sh"
+	fi
+fi
+FETCH_NET_WINDOW=2 FETCH_NET_MIN=3 fetch_net F18-a-trickle-below-the-floor-rate-is-dropped-at-its-floor 0 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after [34] s: its floor of 3 s, then [0-2] bytes in its last 2 s, fewer than 3$' 12 trickle ok
+FETCH_NET_LEAST=10 FETCH_NET_WINDOW=3 FETCH_NET_RATE=4 fetch_net F20-a-trickle-too-slow-for-its-size-holds-only-its-limit 0 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after 1[01] s: its limit of 10 s$' 15 trickle ok
+# F19: the same trickle with no Content-Length: its limit is still its floor plus its pinned size,
+# 10 s (the response names no size, and none is needed), and then the fallback gives the bytes.
+FETCH_NET_LEAST=10 FETCH_NET_WINDOW=3 FETCH_NET_RATE=4 fetch_net F19-a-trickle-of-no-named-size-holds-only-its-pinned-limit 0 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after 1[01] s: its limit of 10 s$' 15 trickle-nolen ok
+fetch_net F21-a-slow-start-then-a-fast-body-is-kept 0 'out[.]tar[.]gz from https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]*$' 12 slowstart
+FETCH_NET_RETRY_DELAY=3 FETCH_NET_WINDOW=3 fetch_net F22-a-healthy-retry-is-kept 0 'out[.]tar[.]gz from https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]*$' 20 retry
+# F25: a healthy retry that is back at the first try's size when the watchdog next looks (12 bytes
+# at its first sample, 12 again, from the retry, at its second) is kept: each try is watched from
+# its own start, so the retry's bytes count. Watched by size alone, it read as 0 bytes in a window
+# and was dropped (the review's probe: `2 12 12; 5 12 0`).
+FETCH_NET_RETRY_DELAY=1 FETCH_NET_WINDOW=3 fetch_net F25-a-retry-back-at-the-same-size-is-kept 0 'out[.]tar[.]gz from https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]*$' 15 refill
+# F26: a retry is judged on a full window. The first try gets a 503; the retry starts 1 s before
+# the floor of 5 s and brings a byte at once, then nothing for 2.2 s, then a byte every 0.5 s:
+# 3 bytes by 3 s, inside the rule (2 a window of 3 s; the watchdog counts whole seconds, so a
+# window it measures is 2 to 4 s, and bytes 1.4 s apart once failed one on macOS): it is kept.
+# Judged at its floor, one second in, on that second's one byte, it was dropped (the review's
+# probe: `its floor of 1 s, then 1 bytes in its last 3 s, fewer than 2`). That fault needs the
+# retry to start with exactly 1 s of floor left (with 0 s the old and new code agree; with 2 s the
+# first judgment already holds a full window), so the fetch starts just after a whole second
+# (FETCH_NET_ALIGN): the 503 and the 4 s wait end before the next one, the retry 4 s in.
+FETCH_NET_ALIGN=1 FETCH_NET_BUDGET=5 FETCH_NET_WINDOW=3 FETCH_NET_MIN=2 FETCH_NET_RETRY_DELAY=4 FETCH_NET_FORK_ASKED=2 fetch_net F26-a-late-retry-is-judged-on-a-full-window 0 'out[.]tar[.]gz from https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]*$' 15 lateretry
+# F27: no try starts past its source's limit. The first try brings 4 bytes and drops; the 2 s
+# wait fits the limit of 4 s, but the runner wakes 3 s late (FETCH_NET_LATE_SLEEP), at 6 s: the
+# fork is not asked again, and the fetch gives up on it, by its limit. A retry started then was
+# given the time past the limit and reported the bytes (the review's probe: a second request at
+# 5.54 s on a budget of 4 s, exit 0).
+FETCH_NET_ENV=FETCH_VERIFIED_BOUND=4 FETCH_NET_RETRY_DELAY=2 FETCH_NET_LATE_SLEEP=2:3 FETCH_NET_FORK_ASKED=1 fetch_net F27-no-try-starts-past-its-sources-limit 1 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after [5-9] s: its limit of 4 s$' 12 droplate
+# F28: a stalled try ends at its limit even when the watchdog wakes late (its `sleep 1` takes
+# 12 s): curl's own bound is the time left, and the reason is still the limit. With curl's bound
+# 5 s past the limit, the stall ran 9 s on a limit of 4 s and no reason was given (the review's
+# probe: 9.002 s).
+FETCH_NET_ENV=FETCH_VERIFIED_BOUND=4 FETCH_NET_LATE_SLEEP=1:11 fetch_net F28-a-late-watchdog-still-ends-the-try-at-its-limit 1 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after [45] s: its limit of 4 s$' 6 stall
+# F29: a source that never brings a byte costs at most its floor: each try gets a 503 after 1.5 s,
+# and with no byte from it no retry starts that would begin at or past its floor of 3 s, so the
+# fork is asked once and the fallback gives the bytes. Each try of its own let such a source run
+# all four tries past its floor (the review's count: about 110 s of a 90 s floor in CI; here
+# 12 s).
+FETCH_NET_WINDOW=3 FETCH_NET_RETRY_DELAY=2 FETCH_NET_FORK_ASKED=1 fetch_net F29-a-source-that-brings-no-byte-costs-at-most-its-floor 0 'out[.]tar[.]gz from https://up[.]test/ok/1$' 6 busyslow ok
+# F30: a retry runs to its source's limit: the first try brings 4 bytes and drops; the retry
+# trickles a byte every 0.5 s, inside the rule, until its limit of 6 s ends it, by name; then the
+# fallback gives the bytes.
+FETCH_NET_ENV=FETCH_VERIFIED_BOUND=6 FETCH_NET_RETRY_DELAY=1 FETCH_NET_FORK_ASKED=2 fetch_net F30-a-retry-runs-to-its-sources-limit 0 'gave up on https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* after [67] s: its limit of 6 s$' 12 dropdribble ok
 # F13: SIGTERM reaches the fetch's shell once the stalled download is under way (the server's
 # mark; budgets of 20 s, so neither budget nor curl's own bound ends it first): the shell stops
 # curl and the watchdog, deletes the partial download (4 bytes of the stalled body), and exits
@@ -1642,6 +1907,199 @@ fetch_net F12-every-source-stalls-and-the-fetch-still-ends 1 '::error title=Tarb
 # the signal waits until the id is recorded, so curl is still stopped and nothing is left.
 FETCH_NET_BUDGET=20 FETCH_NET_TERM_AT_MARK=1 FETCH_NET_WANT_RC=143 fetch_net F13-a-terminated-fetch-leaves-no-curl-and-no-partial 1 '::error title=Tarball::stopped by SIGTERM' 30 stall ok
 FETCH_NET_BUDGET=20 FETCH_NET_WANT_RC=143 FETCH_NET_ENV=FETCH_VERIFIED_SIGNAL_SELF_AT_START=1 fetch_net F14-a-signal-before-the-pid-is-recorded-still-stops-curl 1 '::error title=Tarball::stopped by SIGTERM' 30 stall ok
+
+# F23: a pin whose sizes-file count is not the pinned bytes' fails the fetch that verified them,
+# by name, and leaves no file. F24: a pin with no count fails by name before any source is asked.
+printf '%s 14\n' "$(printf 'pinned bytes\n' | { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; } | cut -d' ' -f1)" >"$scratch/wrong-sizes.txt"
+FETCH_VERIFIED_SIZES="$scratch/wrong-sizes.txt" fetch F23-a-wrong-pinned-size-fails-by-name 1 '::error title=Tarball::out[.]tar[.]gz has the pinned sha256 and 13 bytes, but .*wrong-sizes[.]txt pins 14' https://a/t=ok
+NOT_MSG='^asked: .' FETCH_VERIFIED_SIZES=/dev/null fetch F24-a-pin-with-no-size-fails-before-any-download 1 '::error title=Tarball::no byte count is pinned for sha256 [0-9a-f]{64}' https://a/t=ok
+
+# FP1: the plan of the largest pin (the 187 MB Chrome for Testing zip, one URL) at the defaults,
+# from the repository's sizes file: the fork's copy 90 s and 179 s for the bytes, the URL 60 s and
+# 179 s. FP2: with 400 s of a 600 s job budget spent, the fork's copy is cut to leave the URL its
+# floor (140 s), and the URL gets the 60 s left. FP3: with all of it spent, a fetch fails by name
+# before it asks any source.
+fp() { # <name> <want> <message regex> <seconds spent of 600>
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/plan.XXXXXX")"
+	[ "$4" = 0 ] || echo "$4" >"$w/spent"
+	out="$(env "${FP_DOWNLOAD:-FETCH_VERIFIED_PLAN=1}" FETCH_VERIFIED_SIZES="$repo/.github/sami/pin-sizes.txt" FETCH_VERIFIED_JOB_SECONDS="${FP_JOB:-600}" FETCH_VERIFIED_SPENT_FILE="$w/spent" \
+		FETCH_VERIFIED_CURL=false bash "$repo/.github/sami/fetch-verified.sh" "${FP_TITLE:-Chrome}" "$w/${FP_FILE:-chrome-linux64.zip}" \
+		"${FP_SHA:-e0dd5721ae87fc74322b370e74f815c146357ebe42af176f8eee3f788b2ec01d}" \
+		"${FP_URL:-https://storage.googleapis.com/chrome-for-testing-public/150.0.7871.24/linux64/chrome-linux64.zip}" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$(printf '%s' "$out" | tr '\n' '|')"
+}
+fp FP1-the-largest-pins-plan-at-the-defaults 0 'source 1 of 2: 269 s [(]floor 90 s, 187338386 bytes[)][^|]*[|]PLAN chrome-linux64[.]zip source 2 of 2: 239 s [(]floor 60 s' 0
+fp FP2-a-spent-budget-leaves-the-url-its-floor 0 'source 1 of 2: 140 s [^|]*[|]PLAN chrome-linux64[.]zip source 2 of 2: 60 s ' 400
+FP_DOWNLOAD=FETCH_VERIFIED_PLAN= fp FP3-a-spent-budget-fails-by-name 1 "::error title=Chrome::this job's download budget of 600 s is spent [(]600 s by its earlier fetches, 0 s by this one[)], so chrome-linux64[.]zip is fetched from no source" 600
+
+# jb <name> <want> <message regex> <most seconds> <job seconds> <calls>: <calls> fetches of the
+# 28-byte pin in a row, each with a fork copy that trickles with no Content-Length (a byte every
+# 0.5 s: a byte in any window the watchdog measures, which counts whole seconds, so a window of
+# 2 s can be as short as 1 s, and too slow for its size, 14 s for 28 bytes) and a healthy URL,
+# sharing one job budget of <job seconds> through a spent file: floors of 3 s, a limit of
+# 3 + 28/4 = 10 s a source, and a bound of 60 s. JB_SCRIPT names the fetch-verified.sh to run (a
+# mutant, for a control). (With a byte every 1.5 s a window held none in one run, the fork copy was
+# dropped at its floor, and JB1m's mutant had nothing to cut: calls of 8 and 6 s.)
+# The output is each call's, then `calls verified: <n>`; the run must take at most <most seconds>.
+jb() {
+	local name="$1" want="$2" msg="$3" most="$4" seconds="$5" calls="$6" w port n ok=0 rc=0 t0 took out=""
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/jb.XXXXXX")"
+	printf 'pinned bytes for the server\n' >"$w/pinned"
+	pin_size "$w/pinned"
+	local sha
+	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
+	cat >"$w/server.py" <<'EOF'
+import http.server, socketserver, sys, time
+pinned = open(sys.argv[1], "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200)
+        if not self.path.startswith("/trickle"):
+            self.send_header("Content-Length", str(len(pinned)))
+        self.end_headers()
+        if self.path.startswith("/trickle"):
+            for i in range(600):
+                self.wfile.write(b"t"); self.wfile.flush(); time.sleep(0.5)
+        else:
+            self.wfile.write(pinned)
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+s = S(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()
+EOF
+	python3 "$w/server.py" "$w/pinned" >"$w/port" 2>/dev/null &
+	local server=$!
+	for n in $(seq 1 50); do port="$(cat "$w/port" 2>/dev/null)"; [ -n "$port" ] && break; sleep 0.1; done
+	printf '#!/usr/bin/env bash\nargs=()\nfor a in "$@"; do case "$a" in https://github.com/*) a="http://127.0.0.1:%s/trickle" ;; https://up.test/*) a="http://127.0.0.1:%s/ok" ;; esac; args+=("$a"); done\nexec curl "${args[@]}"\n' "$port" "$port" >"$w/curl"
+	chmod +x "$w/curl"
+	t0=$SECONDS
+	for n in $(seq 1 "$calls"); do
+		if FETCH_VERIFIED_JOB_SECONDS="$seconds" FETCH_VERIFIED_SPENT_FILE="$w/spent" FETCH_VERIFIED_CURL="$w/curl" FETCH_VERIFIED_FORK_BUDGET=3 FETCH_VERIFIED_BUDGET=3 \
+			FETCH_VERIFIED_WINDOW=2 FETCH_VERIFIED_MIN_BYTES=1 FETCH_VERIFIED_MIN_RATE=4 FETCH_VERIFIED_BOUND=60 \
+			bash "${JB_SCRIPT:-$repo/.github/sami/fetch-verified.sh}" "Pin $n" "$w/out$n" "$sha" https://up.test/pin >"$w/log$n" 2>&1; then ok=$((ok + 1)); else rc=1; fi
+		out="$out
+call $n: $(tr '\n' '|' <"$w/log$n")"
+	done
+	took=$((SECONDS - t0))
+	kill "$server" 2>/dev/null
+	wait "$server" 2>/dev/null
+	out="$out
+calls verified: $ok
+measured: $calls calls in ${took} s of a ${seconds} s budget (spent file: $(tr '\n' ' ' <"$w/spent"))"
+	if [ "$took" -gt "$most" ]; then out="$out
+::notice::took ${took} s, more than ${most} s"; [ "$want" = 0 ] && rc=93 || rc=0; fi
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+# JB1: three pins whose fork copy each holds its limit (10 s) before the healthy URL gives the
+# bytes, under a job budget of 30 s: the first two take 10 or 11 s each and record 11 or 12 (each
+# call records its seconds rounded up), so the third starts with 6 to 10 s left; its fork copy is
+# cut so that its URL keeps its 3 s floor, and the URL gives the bytes: all three verify within the
+# budget. JB1m, its control: the same with the cut rule's reserve removed (the fork copy may take
+# all that is left), so the third URL finds the budget spent. (With a size from the response
+# alone, as at 193385c1, a fork copy that names none is held to its bound, 60 s, and JB1 fails
+# on time.) JB2: with 15 s, the first pin takes 10 s; the second starts with 3 or 4 s left, which
+# its fork copy may take whole (each source keeps its own floor first, while the budget lasts), so
+# its URL gets what remains, if anything; the third finds the budget spent and fails by name, and
+# the three calls end within the budget and a second or two of polling, not at a job's timeout.
+jb JB1-a-job-budget-keeps-the-last-pins-fallback 0 "^calls verified: 3$" 34 30 3
+# no_reserve <file>: fetch-verified.sh with the cut rule's reserve for later sources removed,
+# written to <file>; it fails when the code it changes is no longer there.
+no_reserve() {
+	sed -e 's/for ((j = i + 1; j < \${#sources\[@\]}; j++)); do reserve=\$((reserve + floors\[j\])); done/: no reserve/' \
+		"$repo/.github/sami/fetch-verified.sh" >"$1"
+	[ "$(diff "$repo/.github/sami/fetch-verified.sh" "$1" | grep -c '^>')" = 1 ]
+}
+if [ -z "$only" ] || [[ JB1m-without-the-reserve-the-last-url-loses-its-turn =~ $only ]]; then
+	if no_reserve "$scratch/fetch-verified.no-reserve.sh"; then
+		JB_SCRIPT="$scratch/fetch-verified.no-reserve.sh" jb JB1m-without-the-reserve-the-last-url-loses-its-turn 1 "call 3: .*::error title=Pin 3::this job's download budget of 30 s is spent" 34 30 3
+	else
+		verdict JB1m-without-the-reserve-the-last-url-loses-its-turn 1 0 '' "UNKNOWN: the no-reserve mutant no longer applies to fetch-verified.sh"
+	fi
+fi
+jb JB2-a-spent-job-budget-fails-the-next-pin-by-name 1 "call 3: .*::error title=Pin 3::this job's download budget of 15 s is spent" 18 15 3
+
+# JT: each workflow job that sets its download budget (FETCH_VERIFIED_JOB_SECONDS) keeps at least
+# 5 minutes of its timeout (360 minutes when it names none) for everything else, so a cut timeout
+# cannot quietly leave a budget the job cannot spend. JTb, its control: a job whose budget is its
+# whole timeout is named. job_budgets <dir> prints `<file> <job> <budget> <timeout minutes>`.
+job_budgets() {
+	awk '
+		function flush() { if (job != "" && budget != "") printf "%s %s %s %s\n", file, job, budget, (timeout == "" ? 360 : timeout); budget = ""; timeout = "" }
+		FNR == 1 { flush(); file = FILENAME; sub(/.*\//, "", file); injobs = 0; job = "" }
+		/^jobs:/ { injobs = 1; next }
+		/^[^ #]/ { flush(); job = ""; injobs = 0 }
+		injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); job = $1; sub(/:$/, "", job) }
+		injobs && job != "" && /^    timeout-minutes:/ { timeout = $2 }
+		injobs && job != "" && /^      FETCH_VERIFIED_JOB_SECONDS:/ { budget = $2; gsub(/"/, "", budget) }
+		END { flush() }
+	' "$1"/*.yml
+}
+jt_check() { # <dir>: each job whose budget leaves less than 300 s of its timeout, exit 1 if any
+	job_budgets "$1" | awk '{ n++; if ($3 + 300 > $4 * 60) { print "budget " $3 " s of " $1 " " $2 " leaves less than 300 s of its " $4 " min timeout"; bad = 1 } } END { if (n == 0) { print "UNKNOWN: no job sets FETCH_VERIFIED_JOB_SECONDS"; exit 1 } exit bad }'
+}
+if [ -z "$only" ] || [[ JT-each-jobs-download-budget-fits-its-timeout =~ $only ]]; then
+	out="$(jt_check "$repo/.github/workflows")"
+	rc=$?
+	verdict JT-each-jobs-download-budget-fits-its-timeout 0 "$rc" '' "$out
+$(job_budgets "$repo/.github/workflows" | sed 's/^/job: /')"
+fi
+if [ -z "$only" ] || [[ JTb-a-budget-past-its-timeout-is-named =~ $only ]]; then
+	mkdir -p "$scratch/jt"
+	printf 'jobs:\n  slow:\n    timeout-minutes: 20\n    env:\n      FETCH_VERIFIED_JOB_SECONDS: "1200"\n    steps: []\n  ok:\n    timeout-minutes: 30\n    env:\n      FETCH_VERIFIED_JOB_SECONDS: "600"\n' >"$scratch/jt/w.yml"
+	out="$(jt_check "$scratch/jt")"
+	rc=$?
+	verdict JTb-a-budget-past-its-timeout-is-named 1 "$rc" '^budget 1200 s of w[.]yml slow leaves less than 300 s of its 20 min timeout$' "$out"
+fi
+
+# FP4: the release build's Linux leg (sami-build.yml release_binary, its budget read from the
+# workflow) after six pins (bun, Bazel, rustc, cargo, clippy, rustfmt) whose fork copies were each
+# silent for their 90 s start and whose upstream gave the bytes in a second: the LLVM tools
+# archive's plan still gives its upstream URL its turn (60 s or more). FP4b, its control: under the
+# 600 s default the leg ran on before, the same plan gives that URL 0 s.
+fp4() { # <name> <want> <message regex> <job seconds>
+	local name="$1" w
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/fp4.XXXXXX")"
+	printf '91\n91\n91\n91\n91\n91\n' >"$w/spent"
+	local out rc
+	out="$(FETCH_VERIFIED_PLAN=1 FETCH_VERIFIED_SIZES="$repo/.github/sami/pin-sizes.txt" FETCH_VERIFIED_JOB_SECONDS="$4" FETCH_VERIFIED_SPENT_FILE="$w/spent" \
+		FETCH_VERIFIED_CURL=false bash "$repo/.github/sami/fetch-verified.sh" "llvm-tools" "$w/llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.xz" \
+		18f2eb0b8f48c85eb9104996f43d25ca9d632581fb9fae9d70f1d806091621ce \
+		https://static.rust-lang.org/dist/2026-11-08/llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.xz 2>&1)"
+	rc=$?
+	verdict "$name" "$2" "$rc" "$3" "$(printf '%s' "$out" | tr '\n' '|')
+job seconds: $4"
+}
+release_budget="$(job_budgets "$repo/.github/workflows" | awk '$1 == "sami-build.yml" && $2 == "release_binary" { print $3 }')"
+fp4 FP4-the-release-legs-llvm-url-keeps-its-turn 0 'source 2 of 2: ([6-9][0-9]|[1-9][0-9]{2,}) s [(]floor 60 s' "${release_budget:-600}"
+fp4 FP4b-under-the-old-default-it-got-none 0 'source 2 of 2: 0 s [(]floor 60 s' 600
+
+# PS1: every pin that ci-sources.sh lists has its byte count in .github/sami/pin-sizes.txt, so no
+# fetch of the repository fails for want of one. PS1b, its control: a list with a pin the sizes
+# file lacks is named.
+ps_missing() { # <list file> <sizes file>: each listed sha256 with no count, and exit 1 if any
+	awk 'NR == FNR { if ($1 !~ /^#/ && $2 ~ /^[0-9]+$/ && $2 > 0) have[$1] = 1; next } { split($0, f, "\t"); if (!(f[1] in have)) { print "no size: " f[1] " " f[2]; bad = 1 } } END { exit bad }' "$2" "$1"
+}
+if [ -z "$only" ] || [[ PS1-every-pin-has-its-size =~ $only ]]; then
+	bash "$repo/.github/sami/ci-sources.sh" list "$repo" >"$scratch/ps-list.txt" 2>&1
+	rc=$?
+	out="$(ps_missing "$scratch/ps-list.txt" "$repo/.github/sami/pin-sizes.txt")" || rc=1
+	[ -s "$scratch/ps-list.txt" ] || { rc=1; out="UNKNOWN: ci-sources.sh list printed nothing"; }
+	verdict PS1-every-pin-has-its-size 0 "$rc" '' "$out
+pins listed: $(wc -l <"$scratch/ps-list.txt" | tr -d ' ')"
+fi
+if [ -z "$only" ] || [[ PS1b-a-pin-with-no-size-is-named =~ $only ]]; then
+	printf '%s\tnew.tar.gz\thttps://a/new.tar.gz\n' "$(printf '%064d' 7)" >"$scratch/ps-list-extra.txt"
+	out="$(ps_missing "$scratch/ps-list-extra.txt" "$repo/.github/sami/pin-sizes.txt")"
+	rc=$?
+	verdict PS1b-a-pin-with-no-size-is-named 1 "$rc" "^no size: 0{63}7 new[.]tar[.]gz$" "$out"
+fi
 
 # --- ci-sources.sh list, upload ------------------------------------------------------
 # What the release ci-sources must hold: one line per pinned sha256 of the
@@ -1744,6 +2202,580 @@ if [ -z "$only" ] || [[ CS5-the-repository =~ $only ]]; then
 	NOT_MSG='UNKNOWN' verdict CS5-the-repository 0 "$rc" '^c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8	bash-5[.]2[.]21[.]tar[.]gz	https://' "$out"
 fi
 
+# PD*: the downloads that came from one outside host alone, each brought through fetch-verified.sh
+# with a pinned sha256, so the release ci-sources holds a copy of it (ci-sources.sh upload) and
+# the job tries that copy first: Homebrew's bash on the macOS platform legs, sh.rustup.rs and
+# `rustup toolchain install` (static.rust-lang.org), taiki-e/install-action's cargo-nextest,
+# bun.sh's installer in .github/actions/bun-install, ci.yml's cargo-deny and its `npm view
+# @oh-my-pi/pi-natives-linux-x64@latest`, the Bazel bazelisk fetches for the tree's .bazelversion,
+# rules_rust's toolchain archives that Bazel fetches from static.rust-lang.org (bazel.sh's
+# distdir), and the Chrome for Testing build ts-small and ts-ca run the browser tests on.
+# pd_listed <name> <file name> <sha256>...: the repository's list names every sha256, the first
+# with that file name.
+pd_list="$(bash "$repo/.github/sami/ci-sources.sh" list "$repo" 2>&1)"
+pd_rc=$?
+pd_listed() {
+	local name="$1" file="$2" sha miss="" out rc="$pd_rc"
+	shift 2
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	for sha in "$@"; do
+		printf '%s\n' "$pd_list" | grep -Eq "^$sha	" || miss="$miss $sha"
+	done
+	out="$pd_list"
+	if [ -n "$miss" ]; then out="$out
+not listed:$miss"; rc=1; fi
+	NOT_MSG='UNKNOWN' verdict "$name" 0 "$rc" "^$1	$file	https://" "$out"
+}
+pd_listed PD1-macos-bash-5.3 bash-5.3.tar.gz 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba
+pd_listed PD2-macos-bash-5.3-patches-1-to-20 bash53-001 \
+	1f608434364af86b9b45c8b0ea3fb3b165fb830d27697e6cdfc7ac17dee3287f e385548a00130765ec7938a56fbdca52447ab41fabc95a25f19ade527e282001 \
+	f245d9c7dc3f5a20d84b53d249334747940936f09dc97e1dcb89fc3ab37d60ed 9591d245045529f32f0812f94180b9d9ce9023f5a765c039b852e5dfc99747d0 \
+	cca1ef52dbbf433bc98e33269b64b2c814028efe2538be1e2c9a377da90bc99d 29119addefed8eff91ae37fd51822c31780ee30d4a28376e96002706c995ff10 \
+	c0976bbfffa1453c7cfdd62058f206a318568ff2d690f5d4fa048793fa3eb299 097cd723cbfb8907674ac32214063a3fd85282657ec5b4e544d2c0f719653fb4 \
+	eee30fe78a4b0cb2fe20e010e00308899cfc613e0774ebb3c8557a1552f24f8c cf76f1cce2ea300c18bff9f002d21f280cc931acd17c28518110b93fe6e72569 \
+	0298df8f5ea2a31d3be43ed7d269c5b3c7c342dd5b570bea7f64d66dcbbe7531 d71379b39bebaedaf123414414e77fb458a0a43b9ad3116594c6df7ca6754573 \
+	042f9cda967e24bf4211944697441e93d06ff42b4b998629a98a1b249279f200 bd4360b401d38507e358783dcad8536a99c6789f0d3a5bd0cfb8c4a34144696c \
+	55b79ceee2fc27f6767eed697e939a7eb2fe2a28c01556bd75f18d581014f46e 9ea29b266b7d24cb34d0ff3f1c4631e4d527bfe2d1ef15d17cdb924bf31ef767 \
+	443b927b45c1558ca72052410f8b8f6e5152b617ed707061a2781d4375b0d1c3 ae715d76c50341d7d7095e9a8d2eeed1ca9546152c2ac7289206f90cf30ac697 \
+	a25c581e4d0057dea3833918438a930e2e86ee4c6dc17fe15267b7f04cbc4e3d df217ed3a9122aa2286d9b67bbe348661b6a9db262b580c29150dae55d532896
+pd_listed PD3-rustup-init-linux-macos-windows rustup-init \
+	b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f \
+	38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db
+pd_listed PD4-rust-nightly-2026-11-08-manifest channel-rust-nightly.toml b5b2f741fe3683794e8ddafffe0cf965c39d2e42c76465c83e01a22ee4e1035b
+pd_listed PD5-rust-nightly-2026-11-08-linux rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
+	9c7cf72535dd83b68e920ff9235466dd613d844f531f41b6478175491315d4a7 933f57c1ca9ab478f29b04ed536a3c12ec500124165b2865b4de551aaa35e8a2 \
+	db82d4ea1684d490eb3a49666676e9a8793d271dfeb8c2998342f4b41d16c46d 380a5f277e882e9cc095a85183f924babce167b54ad8b87f52726ce92a3bea2c \
+	b3bd6de853e05c30a3803e2e3b06660a3d20e2195cd419ddc7df3ef70ee99b16
+pd_listed PD6-rust-nightly-2026-11-08-macos rustc-nightly-aarch64-apple-darwin.tar.xz \
+	c47e0efb800c2f19ead41dc57b4c09f3a708d9d260a7e498ef10124415cd8150 a6830e8340f7076be4f07412a4e40aa210c4226f13a89a3ebe4dc724f101f1fc \
+	b281bdc8c8d0217d3d8aafbe77f763246014fd925068f41c20a6efed57e62b8c 21a27c0db5589324ee7a8d123fc628d412f000a81548fb9f74ff7f43656d7886 \
+	c1007e511d6c2910bd81ad0bf3fd7da5fdd1eb751f15ebaf65078c0068f09012
+pd_listed PD7-rust-nightly-2026-11-08-windows rustc-nightly-x86_64-pc-windows-msvc.tar.xz \
+	62bb7ab053659d5a7f86d3fedbd005402cd24515cf3481b632d3a3c64203a3ef 7d83d68acea52a9e891f312d06fab5fc1c64980a94b394c9d5ae4bc8a7bb7e01 \
+	d1d26602d89f981f07e0607be5b4f35764e0f8b2413801c294f4b682b335d314 978bd7c05eab90f4d47e8edb30907d551b85cf8d97b96ee22497b43aa443c82d \
+	a4798bd55994cf96edcdc616dc8c7bff1880be7b29ae9fc9babf028e78136ad5
+pd_listed PD8-cargo-nextest-0.9.151 cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz \
+	1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4 d1d7d025d4bfc9fb154cd76aea3949bd78534829a0589abefa6e5dd4edb135dd \
+	e51bdb4b5883df48f335381b287378edb244318fac65ae0adaf6b9e69298246b
+pd_listed PD9-cargo-deny-0.20.2 cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz \
+	9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f 995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d
+pd_listed PD10-npm-natives-18.18.6 pi-natives-linux-x64-18.18.6.tgz 796f259b5143589e3f2337a224a40414ad514c22bc4bc25aa066916a6999f640
+pd_listed PD11-bazel-9.2.0 bazel-9.2.0-linux-x86_64 \
+	7668a95db1250f12c40407251e4e203b4ec8bf39bc495d2f485b2d8c99048694 dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6
+pd_listed PD12-chrome-for-testing-150.0.7871.24 chrome-linux64.zip e0dd5721ae87fc74322b370e74f815c146357ebe42af176f8eee3f788b2ec01d
+pd_listed PD13-bun-1.4.5-macos bun-darwin-aarch64.zip b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10
+pd_listed PD14-rules-rust-llvm-tools-linux-macos llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.xz \
+	18f2eb0b8f48c85eb9104996f43d25ca9d632581fb9fae9d70f1d806091621ce 82deac4f030550078a346d0c08e87e66130cde150275ac9548afbf0195febaa8
+pd_listed PD15-chrome-for-testing-123.0.6312.58 chrome-linux64.zip b020645b262a85d2cf9bc1e7be139afa175e6b7c18d38525cc4122d5ddf89771
+
+# PD0: no file under .github downloads around fetch-verified.sh. pd_bypass <root> prints
+# `<file>:<line>: <what>: <text>` for each line, other than a comment, that downloads with curl or
+# wget, names an unpinned @latest, installs with brew, runs sh.rustup.rs or bun.sh's installer, or
+# uses taiki-e/install-action; and, in the gate's workflows and actions (every workflow but
+# upstream's ci.yml and nix.yml), uses a setup action that downloads a toolchain or runs
+# `rustup toolchain install` (rust-toolchain.sh installs from the fork's copies). It exits 1 when
+# it prints any, and prints UNKNOWN and exits 1 when it read no file.
+pd_bypass() {
+	local root="$1" files=() f
+	while IFS= read -r f; do files+=("$f"); done < <(find "$root/.github" -type f \
+		! -path "$root/.github/sami/fetch-verified.sh" ! -path "$root/.github/sami/tests/*" \
+		! -path "$root/.github/ISSUE_TEMPLATE/*" -print | LC_ALL=C sort)
+	if [ "${#files[@]}" = 0 ]; then
+		echo "UNKNOWN: no file under $root/.github"
+		return 1
+	fi
+	awk -v root="$root/" '
+		FNR == 1 {
+			file = FILENAME; if (index(file, root) == 1) file = substr(file, length(root) + 1)
+			gate = (file ~ /^\.github\/actions\// || (file ~ /^\.github\/workflows\// && file !~ /^\.github\/workflows\/(ci|nix)\.yml$/))
+		}
+		/^[[:space:]]*(#|\/\/)/ { next }
+		function hit(what) { printf "%s:%d: %s: %s\n", file, FNR, what, $0; n++ }
+		/(^|[^[:alnum:]_.\/-])(curl|wget)[[:space:]]+(-|"?https?:\/\/|"?\$)/ { hit("downloads with curl or wget") }
+		/@latest/ { hit("an unpinned @latest") }
+		/(^|[^[:alnum:]])brew[[:space:]]+install/ { hit("installs with brew") }
+		/sh\.rustup\.rs|bun\.sh\/install/ { hit("runs an installer script from its host") }
+		/taiki-e\/install-action/ { hit("taiki-e/install-action downloads a tool") }
+		gate && /(oven-sh\/setup-bun|actions\/setup-node|dtolnay\/rust-toolchain|actions-rs\/toolchain|cachix\/install-nix-action)/ { hit("a setup action downloads a toolchain") }
+		gate && /rustup[[:space:]]+toolchain[[:space:]]+install/ { hit("rustup toolchain install from static.rust-lang.org") }
+		END { exit n > 0 }
+	' "${files[@]}"
+}
+if [ -z "$only" ] || [[ PD0-no-download-around-fetch-verified =~ $only ]]; then
+	out="$(pd_bypass "$repo" 2>&1)"
+	rc=$?
+	verdict PD0-no-download-around-fetch-verified 0 "$rc" '' "$out"
+fi
+# PD0c: rust-test.sh runs `rustup toolchain install` of the tree's channel, which reaches no host
+# only when an earlier step of the same job ran rust-toolchain.sh (RUSTUP_DIST_SERVER). Each job of
+# a workflow that runs rust-test.sh must run rust-toolchain.sh first (rust_test_macos did not, so
+# its install went to static.rust-lang.org alone). PD0d, the control: a job that runs it with no
+# rust-toolchain.sh before it is named, and one that runs rust-toolchain.sh first is not.
+pd_toolchain_first() {
+	local files=("$1"/.github/workflows/*.yml)
+	[ -f "${files[0]}" ] || { echo "UNKNOWN: no workflow under $1/.github/workflows"; return 1; }
+	awk -v root="$1/" '
+		FNR == 1 { file = FILENAME; sub("^" root, "", file); job = ""; seen = 0 }
+		/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; seen = 0 }
+		/^[[:space:]]*#/ { next }
+		/rust-toolchain\.sh/ { seen = 1 }
+		/rust-test\.sh/ && !seen { printf "%s:%d: job %s runs rust-test.sh before rust-toolchain.sh\n", file, FNR, job; n++ }
+		END { exit n > 0 }
+	' "${files[@]}"
+}
+if [ -z "$only" ] || [[ PD0c-rust-test-runs-after-rust-toolchain =~ $only ]]; then
+	out="$(pd_toolchain_first "$repo" 2>&1)"
+	rc=$?
+	verdict PD0c-rust-test-runs-after-rust-toolchain 0 "$rc" '' "$out"
+fi
+if [ -z "$only" ] || [[ PD0d-a-job-with-no-toolchain-step-is-named =~ $only ]]; then
+	w="$(mktemp -d "$scratch/toolchain-first.XXXXXX")"
+	mkdir -p "$w/.github/workflows"
+	printf '%s\n' 'jobs:' '  a:' '    steps:' '      - run: bash .github/sami/rust-toolchain.sh "$ch"' '      - run: bash .github/sami/rust-test.sh' \
+		'  b:' '    steps:' '      # bash .github/sami/rust-toolchain.sh' '      - run: bash .github/sami/rust-test.sh' >"$w/.github/workflows/w.yml"
+	out="$(pd_toolchain_first "$w" 2>&1)"
+	rc=$?
+	[ "$out" = '.github/workflows/w.yml:9: job b: runs rust-test.sh before rust-toolchain.sh' ] || rc=0
+	verdict PD0d-a-job-with-no-toolchain-step-is-named 1 "$rc" '' "$out"
+fi
+# PD0b, the control: each form PD0 looks for, planted, is named; a comment, an apt package named
+# curl, a message that names a Homebrew install and upstream's ci.yml setup actions are not.
+if [ -z "$only" ] || [[ PD0b-each-bypass-is-named =~ $only ]]; then
+	w="$(mktemp -d "$scratch/bypass.XXXXXX")"
+	mkdir -p "$w/.github/workflows" "$w/.github/actions/x" "$w/.github/sami"
+	printf '%s\n' '      - run: curl -fsSL https://bun.sh/install | bash' '      - run: brew install bash' \
+		'      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8' \
+		'      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0' \
+		'          rustup toolchain install "$ch" --profile minimal' '      # curl -fsSL https://example.invalid/x' >"$w/.github/workflows/a.yml"
+	printf '%s\n' '         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0' \
+		'              tarball="$(npm view @oh-my-pi/pi-natives-linux-x64@latest dist.tarball)"' >"$w/.github/workflows/ci.yml"
+	printf '%s\n' 'wget -q -O x "$URL"' 'apt-get install -y ca-certificates curl git' 'curl --proto =https https://sh.rustup.rs | sh' \
+		'echo "the Homebrew install failed"' >"$w/.github/sami/s.sh"
+	out="$(pd_bypass "$w" 2>&1)"
+	rc=$?
+	want="$(printf '%s\n' \
+		'.github/sami/s.sh:1: downloads with curl or wget: wget -q -O x "$URL"' \
+		'.github/sami/s.sh:3: downloads with curl or wget: curl --proto =https https://sh.rustup.rs | sh' \
+		'.github/sami/s.sh:3: runs an installer script from its host: curl --proto =https https://sh.rustup.rs | sh' \
+		'.github/workflows/a.yml:1: downloads with curl or wget:       - run: curl -fsSL https://bun.sh/install | bash' \
+		'.github/workflows/a.yml:1: runs an installer script from its host:       - run: curl -fsSL https://bun.sh/install | bash' \
+		'.github/workflows/a.yml:2: installs with brew:       - run: brew install bash' \
+		'.github/workflows/a.yml:3: taiki-e/install-action downloads a tool:       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8' \
+		'.github/workflows/a.yml:4: a setup action downloads a toolchain:       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0' \
+		'.github/workflows/a.yml:5: rustup toolchain install from static.rust-lang.org:           rustup toolchain install "$ch" --profile minimal' \
+		'.github/workflows/ci.yml:2: an unpinned @latest:               tarball="$(npm view @oh-my-pi/pi-natives-linux-x64@latest dist.tarball)"')"
+	if [ "$out" != "$want" ]; then out="$out
+(want exactly:)
+$want"; rc=0; fi
+	verdict PD0b-each-bypass-is-named 1 "$rc" '' "$out"
+fi
+
+# pin_stub <dir>: a stub of fetch-verified.sh in <dir> that logs `fetch <sha256> <destination's
+# name>` to $PIN_LOG and writes the sha256 to the destination; a rustup-init it writes is a script
+# that puts a stub rustup in $CARGO_HOME/bin. The destination named PIN_FAIL fails as
+# fetch-verified.sh fails when no source gives the bytes.
+pin_stub() {
+	mkdir -p "$1"
+	cat >"$1/fetch-verified.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "fetch $3 $(basename "$2")" >>"$PIN_LOG"
+case "$(basename "$2")" in
+"${PIN_FAIL:-}") echo "::error title=$1::no source gave $(basename "$2") with sha256 $3"; exit 1 ;;
+rustup-init*) printf '#!/usr/bin/env bash\necho "rustup-init $*" >>"%s"\nmkdir -p "$CARGO_HOME/bin"\ncp "%s" "$CARGO_HOME/bin/rustup"\n' "$PIN_LOG" "$PIN_RUSTUP" >"$2" ;;
+*) echo "$3" >"$2" ;;
+esac
+EOF
+}
+# BM: bun.sh browser-mirror. BM1: the Chrome for Testing build utils/browsers.test.ts names
+# (BUILD_ID), pinned, is fetched by fetch-verified.sh (a stub that writes its sha256) into Chrome
+# for Testing's own layout and served from 127.0.0.1, and OMP_TEST_BROWSER_BASE_URL (GITHUB_ENV)
+# names a server that gives the same bytes at the test's path. BM2: a build with no pin is left to
+# the test's own host, with a warning, and no URL is set. The server is stopped after the case.
+bm() { # <name> <message regex> <BUILD_ID>
+	local name="$1" msg="$2" w out rc url got pid
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/mirror.XXXXXX")"
+	mkdir -p "$w/tree/packages/utils/test" "$w/tmp"
+	printf 'const BUILD_ID = "%s";\n' "$3" >"$w/tree/packages/utils/test/browsers.test.ts"
+	pin_stub "$w/fv"
+	: >"$w/log"
+	: >"$w/env"
+	out="$(PIN_LOG="$w/log" FETCH_VERIFIED_DIR="$w/fv" SC_TREE="$w/tree" RUNNER_TEMP="$w/tmp" GITHUB_ENV="$w/env" bash "$repo/.github/sami-checks/bun.sh" browser-mirror 2>&1)"
+	rc=$?
+	url="$(sed -n 's/^OMP_TEST_BROWSER_BASE_URL=//p' "$w/env")"
+	got=""
+	[ -z "$url" ] || got="$(curl -fsS "$url/$3/linux64/chrome-linux64.zip" 2>&1)"
+	[ ! -f "$w/tmp/browser-mirror/port" ] || { read -r _ pid <"$w/tmp/browser-mirror/port" && kill "$pid" 2>/dev/null; }
+	out="$out
+$(sed "s|$w|W|g" "$w/log")
+env: $(sed "s|$w|W|g" "$w/env" | sed 's|127[.]0[.]0[.]1:[0-9]*|127.0.0.1:PORT|')
+served: $got"
+	verdict "$name" 0 "$rc" "$msg" "$out"
+}
+bm BM1-the-test-build-is-served-from-the-fork-copy '^served: b020645b262a85d2cf9bc1e7be139afa175e6b7c18d38525cc4122d5ddf89771$' 123.0.6312.58
+NOT_MSG='^env: .' bm BM2-an-unpinned-build-is-left-to-its-host '::warning title=Chrome::no fork copy is pinned for the Chrome for Testing build \[999[.]0[.]0[.]0\]' 999.0.0.0
+# tc <name> <want> <message regex> <channel> <target> [<component>...]: rust-toolchain.sh with the
+# stub of fetch-verified.sh and a stub of rustup that logs `rustup <RUSTUP_DIST_SERVER or none>
+# <arguments>` and then each file under the dist server's dist/ directory. RT_NO_RUSTUP=1: no
+# rustup on PATH. The output ends with the log and what the script wrote to GITHUB_ENV and
+# GITHUB_PATH.
+toolchain_sh="${RUST_TOOLCHAIN_SH:-$repo/.github/sami/rust-toolchain.sh}"
+tc() {
+	local name="$1" want="$2" msg="$3" channel="$4" target="$5" w out rc path
+	shift 5
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/toolchain.XXXXXX")"
+	mkdir -p "$w/bin" "$w/tmp" "$w/home"
+	pin_stub "$w/fv"
+	cat >"$w/rustup" <<'EOF'
+#!/usr/bin/env bash
+echo "rustup ${RUSTUP_DIST_SERVER:-none} $*" >>"$PIN_LOG"
+if [ -n "${RUSTUP_DIST_SERVER:-}" ]; then (cd "${RUSTUP_DIST_SERVER#file://}" && find dist -type f | LC_ALL=C sort) >>"$PIN_LOG"; fi
+EOF
+	chmod +x "$w/rustup"
+	path="$w/bin:$PATH"
+	if [ "${RT_NO_RUSTUP:-0}" = 1 ]; then
+		path="$w/bin:/usr/bin:/bin"
+		if PATH="$path" command -v rustup >/dev/null; then
+			skip=$((skip + 1))
+			echo "SKIP $name (a rustup in /usr/bin or /bin)"
+			return 0
+		fi
+	else
+		cp "$w/rustup" "$w/bin/rustup"
+	fi
+	: >"$w/log"
+	: >"$w/env"
+	: >"$w/path"
+	out="$(PATH="$path" HOME="$w/home" CARGO_HOME="$w/home/.cargo" PIN_LOG="$w/log" PIN_RUSTUP="$w/rustup" FETCH_VERIFIED_DIR="$w/fv" \
+		RUST_TOOLCHAIN_TARGET="$target" RUNNER_TEMP="$w/tmp" GITHUB_ENV="$w/env" GITHUB_PATH="$w/path" \
+		bash "$toolchain_sh" "$channel" "$@" 2>&1)"
+	rc=$?
+	tail="$(sed "s|$w|W|g" "$w/log")
+env: $(sed "s|$w|W|g" "$w/env" | tr '\n' ' ')
+path: $(sed "s|$w|W|g" "$w/path" | tr '\n' ' ')"
+	out="$out
+$tail"
+	if [ -n "${RT_WANT:-}" ] && [ "$tail" != "$RT_WANT" ]; then out="$out
+(want exactly:)
+$RT_WANT"; rc=97; fi
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+N=nightly-2026-11-08
+L=x86_64-unknown-linux-gnu
+# RT1: a pinned channel is installed from a dist server rustup reads from the job's own disk, the
+# manifest and each archive fetched by fetch-verified.sh (the fork's copy first), and the server
+# stays set for later steps. RT2: a channel with no pin installs from static.rust-lang.org, as
+# before, and says so. RT4: with no rustup, the pinned rustup-init installs it first. RT5: a
+# runner whose target has no pin of a pinned channel is a channel with no pin there.
+RT_WANT="fetch b5b2f741fe3683794e8ddafffe0cf965c39d2e42c76465c83e01a22ee4e1035b channel-rust-nightly.toml
+fetch 9c7cf72535dd83b68e920ff9235466dd613d844f531f41b6478175491315d4a7 rustc-nightly-$L.tar.xz
+fetch 933f57c1ca9ab478f29b04ed536a3c12ec500124165b2865b4de551aaa35e8a2 cargo-nightly-$L.tar.xz
+fetch db82d4ea1684d490eb3a49666676e9a8793d271dfeb8c2998342f4b41d16c46d rust-std-nightly-$L.tar.xz
+fetch 380a5f277e882e9cc095a85183f924babce167b54ad8b87f52726ce92a3bea2c clippy-nightly-$L.tar.xz
+rustup file://W/tmp/rust-dist toolchain install $N --profile minimal -c clippy --no-self-update
+dist/2026-11-08/cargo-nightly-$L.tar.xz
+dist/2026-11-08/channel-rust-nightly.toml
+dist/2026-11-08/channel-rust-nightly.toml.sha256
+dist/2026-11-08/clippy-nightly-$L.tar.xz
+dist/2026-11-08/rust-std-nightly-$L.tar.xz
+dist/2026-11-08/rustc-nightly-$L.tar.xz
+env: RUSTUP_DIST_SERVER=file://W/tmp/rust-dist RUSTUP_TOOLCHAIN=$N 
+path: " tc RT1-a-pinned-channel-installs-from-the-fork-copies 0 '' "$N" "$L" clippy
+RT_WANT="rustup none toolchain install nightly-2099-01-01 --profile minimal -c rustfmt --no-self-update
+env: RUSTUP_TOOLCHAIN=nightly-2099-01-01 
+path: " tc RT2-an-unpinned-channel-installs-from-its-host 0 "::warning title=Rust toolchain::no fork copy is pinned for nightly-2099-01-01 on $L" nightly-2099-01-01 "$L" rustfmt
+RT_WANT="fetch b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 rustup-init
+rustup-init -y --default-toolchain none --profile minimal --no-modify-path
+fetch b5b2f741fe3683794e8ddafffe0cf965c39d2e42c76465c83e01a22ee4e1035b channel-rust-nightly.toml
+fetch 9c7cf72535dd83b68e920ff9235466dd613d844f531f41b6478175491315d4a7 rustc-nightly-$L.tar.xz
+fetch 933f57c1ca9ab478f29b04ed536a3c12ec500124165b2865b4de551aaa35e8a2 cargo-nightly-$L.tar.xz
+fetch db82d4ea1684d490eb3a49666676e9a8793d271dfeb8c2998342f4b41d16c46d rust-std-nightly-$L.tar.xz
+rustup file://W/tmp/rust-dist toolchain install $N --profile minimal --no-self-update
+dist/2026-11-08/cargo-nightly-$L.tar.xz
+dist/2026-11-08/channel-rust-nightly.toml
+dist/2026-11-08/channel-rust-nightly.toml.sha256
+dist/2026-11-08/rust-std-nightly-$L.tar.xz
+dist/2026-11-08/rustc-nightly-$L.tar.xz
+env: RUSTUP_DIST_SERVER=file://W/tmp/rust-dist RUSTUP_TOOLCHAIN=$N 
+path: W/home/.cargo/bin " RT_NO_RUSTUP=1 tc RT4-no-rustup-installs-the-pinned-rustup-init 0 '' "$N" "$L"
+RT_WANT="rustup none toolchain install $N --profile minimal --no-self-update
+env: RUSTUP_TOOLCHAIN=$N 
+path: " tc RT5-a-target-with-no-pin 0 "::warning title=Rust toolchain::no fork copy is pinned for $N on riscv64gc-unknown-linux-gnu" "$N" riscv64gc-unknown-linux-gnu
+# RT6: a pinned archive that no source gives (the fork's copy and static.rust-lang.org both down)
+# fails the step with fetch-verified.sh's error, and never installs from anywhere else.
+RT_WANT="fetch b5b2f741fe3683794e8ddafffe0cf965c39d2e42c76465c83e01a22ee4e1035b channel-rust-nightly.toml
+fetch 9c7cf72535dd83b68e920ff9235466dd613d844f531f41b6478175491315d4a7 rustc-nightly-$L.tar.xz
+env: 
+path: " PIN_FAIL=rustc-nightly-$L.tar.xz tc RT6-a-pinned-archive-no-source-gives-fails 1 "::error title=rustc $N::no source gave rustc-nightly-${L}[.]tar[.]xz" "$N" "$L"
+# RT3: the repository's own channel is pinned on every runner the gate installs it on (ubuntu,
+# macOS, Windows), with the components its jobs name: a toolchain bump without new pins fails
+# here, not in a later outage.
+if [ -z "$only" ] || [[ RT3-the-repositorys-channel-is-pinned-on-every-runner =~ $only ]]; then
+	ch="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml" | head -n 1)"
+	w="$(mktemp -d "$scratch/toolchain.XXXXXX")"
+	pin_stub "$w/fv"
+	printf '#!/usr/bin/env bash\n' >"$w/rustup"
+	chmod +x "$w/rustup"
+	out="" rc=0
+	for t in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
+		o="$(PATH="$w:$PATH" PIN_LOG="$w/log" FETCH_VERIFIED_DIR="$w/fv" RUST_TOOLCHAIN_TARGET="$t" RUNNER_TEMP="$w/$t" \
+			GITHUB_ENV="$w/$t.env" GITHUB_PATH="$w/$t.path" bash "$toolchain_sh" "${ch:-none}" clippy rustfmt 2>&1)" || rc=$?
+		out="$out$t: $o
+"
+	done
+	[ -n "$ch" ] || { out="UNKNOWN: rust-toolchain.toml names no channel"; rc=1; }
+	NOT_MSG='::warning|UNKNOWN' verdict RT3-the-repositorys-channel-is-pinned-on-every-runner 0 "$rc" '' "$out"
+fi
+
+# bz <name> <want> <message regex> <tree's .bazelversion> <platform>: bazel.sh with the stub of
+# fetch-verified.sh, on a tree with that .bazelversion (none: no file) and, with BZ_MODULE, a copy of
+# that MODULE.bazel; HOME is the case's own. The output ends with its log, what bazel.sh wrote to
+# GITHUB_ENV, and the HOME's .bazelrc.
+bazel_sh="${BAZEL_SH:-$repo/.github/sami/bazel.sh}"
+bz() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/bazel.XXXXXX")"
+	mkdir -p "$w/tree" "$w/tmp" "$w/home"
+	pin_stub "$w/fv"
+	[ "$4" = none ] || printf '%s\n' "$4" >"$w/tree/.bazelversion"
+	[ -z "${BZ_MODULE:-}" ] || cp "$BZ_MODULE" "$w/tree/MODULE.bazel"
+	: >"$w/log"
+	: >"$w/env"
+	out="$(HOME="$w/home" PIN_LOG="$w/log" FETCH_VERIFIED_DIR="$w/fv" BAZEL_PLATFORM="$5" RUNNER_TEMP="$w/tmp" GITHUB_ENV="$w/env" bash "$bazel_sh" "$w/tree" 2>&1)"
+	rc=$?
+	if [ "$rc" = 0 ] && [ -s "$w/env" ] && ! [ -x "$(sed -n 's/^USE_BAZEL_VERSION=//p' "$w/env")" ]; then out="$out
+(USE_BAZEL_VERSION names no executable)"; rc=99; fi
+	tail="$(sed "s|$w|W|g" "$w/log")
+env: $(sed "s|$w|W|g" "$w/env" | tr '\n' ' ')
+rc: $(sed "s|$w|W|g" "$w/home/.bazelrc" 2>/dev/null | tr '\n' ' ')"
+	out="$out
+$tail"
+	if [ -n "${BZ_WANT:-}" ] && [ "$tail" != "$BZ_WANT" ]; then out="$out
+(want exactly:)
+$BZ_WANT"; rc=97; fi
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+# BZ1: the tree's Bazel, pinned, is fetched by fetch-verified.sh, and bazelisk runs that file
+# (USE_BAZEL_VERSION, an absolute path). BZ2: a version with no pin is left to bazelisk, which says
+# so. BZ4: a tree with no .bazelversion stops by name.
+BZ_WANT="fetch 7668a95db1250f12c40407251e4e203b4ec8bf39bc495d2f485b2d8c99048694 bazel-9.2.0-linux-x86_64
+env: USE_BAZEL_VERSION=W/tmp/bazel-9.2.0/bazel-9.2.0-linux-x86_64 
+rc: " bz BZ1-a-pinned-bazel-is-the-fork-copy 0 '' 9.2.0 linux-x86_64
+BZ_WANT="
+env: 
+rc: " bz BZ2-an-unpinned-bazel-is-left-to-bazelisk 0 '::warning title=Bazel::no fork copy is pinned for Bazel 9[.]9[.]9 on darwin-arm64' 9.9.9 darwin-arm64
+bz BZ4-no-bazelversion-stops 1 'has no [.]bazelversion' none linux-x86_64
+# BZ5: rules_rust's toolchain archives for this platform's own builds (rustc, cargo, clippy,
+# rustfmt, llvm-tools and rust-std), which Bazel downloads from static.rust-lang.org alone, come
+# from fetch-verified.sh into a distdir that every Bazel of the job reads (the HOME's .bazelrc),
+# each only where the tree's MODULE.bazel pins the same sha256: Bazel takes a distdir file by its
+# name and that sha256. BZ6: a MODULE.bazel that pins none of them gets no distdir.
+BZ_WANT="fetch 7668a95db1250f12c40407251e4e203b4ec8bf39bc495d2f485b2d8c99048694 bazel-9.2.0-linux-x86_64
+fetch 9c7cf72535dd83b68e920ff9235466dd613d844f531f41b6478175491315d4a7 rustc-nightly-x86_64-unknown-linux-gnu.tar.xz
+fetch 933f57c1ca9ab478f29b04ed536a3c12ec500124165b2865b4de551aaa35e8a2 cargo-nightly-x86_64-unknown-linux-gnu.tar.xz
+fetch 380a5f277e882e9cc095a85183f924babce167b54ad8b87f52726ce92a3bea2c clippy-nightly-x86_64-unknown-linux-gnu.tar.xz
+fetch b3bd6de853e05c30a3803e2e3b06660a3d20e2195cd419ddc7df3ef70ee99b16 rustfmt-nightly-x86_64-unknown-linux-gnu.tar.xz
+fetch 18f2eb0b8f48c85eb9104996f43d25ca9d632581fb9fae9d70f1d806091621ce llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.xz
+fetch db82d4ea1684d490eb3a49666676e9a8793d271dfeb8c2998342f4b41d16c46d rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz
+env: USE_BAZEL_VERSION=W/tmp/bazel-9.2.0/bazel-9.2.0-linux-x86_64 BAZEL_DISTDIR=W/tmp/bazel-distdir 
+rc: common --distdir=W/tmp/bazel-distdir " BZ_MODULE="$repo/MODULE.bazel" bz BZ5-rules-rust-archives-go-in-a-distdir 0 '' 9.2.0 linux-x86_64
+printf 'rust.toolchain(versions = ["nightly/2099-01-01"])\n' >"$scratch/MODULE.other"
+BZ_WANT="fetch 7668a95db1250f12c40407251e4e203b4ec8bf39bc495d2f485b2d8c99048694 bazel-9.2.0-linux-x86_64
+env: USE_BAZEL_VERSION=W/tmp/bazel-9.2.0/bazel-9.2.0-linux-x86_64 
+rc: " BZ_MODULE="$scratch/MODULE.other" bz BZ6-another-toolchain-gets-no-distdir 0 '::warning title=Bazel::no rules_rust archive pinned here matches' 9.2.0 linux-x86_64
+# BZ3: the repository's own .bazelversion is pinned on both platforms the gate runs Bazel on, and
+# so is each of the 6 rules_rust archives its MODULE.bazel pins for that platform's own builds: a
+# Bazel or toolchain bump without new pins fails here.
+if [ -z "$only" ] || [[ BZ3-the-repositorys-bazel-is-pinned-on-both-platforms =~ $only ]]; then
+	out="" rc=0
+	for p in linux-x86_64 darwin-arm64; do
+		w="$(mktemp -d "$scratch/bazel.XXXXXX")"
+		mkdir -p "$w/home"
+		pin_stub "$w/fv"
+		: >"$w/log"
+		o="$(HOME="$w/home" PIN_LOG="$w/log" FETCH_VERIFIED_DIR="$w/fv" BAZEL_PLATFORM="$p" RUNNER_TEMP="$w" GITHUB_ENV="$w/env" bash "$bazel_sh" "$repo" 2>&1)" || rc=$?
+		n="$(grep -c '^fetch ' "$w/log")"
+		[ "$n" = 7 ] || { rc=1; o="$o
+(fetched $n files, not the Bazel and its 6 rules_rust archives)"; }
+		out="$out$p: $o
+"
+	done
+	NOT_MSG='::warning' verdict BZ3-the-repositorys-bazel-is-pinned-on-both-platforms 0 "$rc" '' "$out"
+fi
+# BZ7: MODULE.bazel's rust_host_tools (the rustc and cargo crate_universe evaluates the lock with)
+# names the toolchain's own version, rustfmt and sha256s, so the archives it needs are the six of
+# BZ5, from the distdir. With no sha256s Bazel cannot take them from a distdir (it reads one only
+# for a known sha256), and with rules_rust's default rustfmt it needs a seventh archive no pin
+# names: either way a stale lock or its regeneration fetched Rust from static.rust-lang.org alone.
+if [ -z "$only" ] || [[ BZ7-rust-host-tools-take-the-toolchains-pins =~ $only ]]; then
+	out="$(awk '
+		/^rust\.toolchain\(/ { blk = "toolchain" }
+		/^rust_host_tools\.host_tools\(/ { blk = "host" }
+		blk != "" && /^\)/ { blk = "" }
+		blk != "" && /^    (sha256s|rustfmt_version|versions|version) = / { line = $0; sub(/^    /, "", line); sub(/,$/, "", line); print blk ": " line }
+	' "$repo/MODULE.bazel")"
+	rc=0
+	ts="$(printf '%s\n' "$out" | sed -n 's/^toolchain: sha256s = //p')"
+	tf="$(printf '%s\n' "$out" | sed -n 's/^toolchain: rustfmt_version = //p')"
+	tv="$(printf '%s\n' "$out" | sed -n 's/^toolchain: versions = \["\(.*\)"\]$/"\1"/p')"
+	[ -n "$ts" ] && [ "$ts" != "{" ] || { rc=1; out="$out
+UNKNOWN: rust.toolchain names its sha256s by no shared name"; }
+	printf '%s\n' "$out" | grep -qxF "host: sha256s = $ts" || { rc=1; out="$out
+host_tools names no sha256s = $ts"; }
+	printf '%s\n' "$out" | grep -qxF "host: rustfmt_version = $tf" || { rc=1; out="$out
+host_tools names no rustfmt_version = $tf"; }
+	printf '%s\n' "$out" | grep -qxF "host: version = $tv" || { rc=1; out="$out
+host_tools names no version = $tv"; }
+	verdict BZ7-rust-host-tools-take-the-toolchains-pins 0 "$rc" '' "$out"
+fi
+
+# BL1: bazel-lock.sh's fixed environment names the distdir bazel.sh filled (BAZEL_DISTDIR) in
+# the ~/.bazelrc of its own HOME, so the generator's crate_universe takes rust_host_tools from the
+# fork's copies; BL2: with no BAZEL_DISTDIR that HOME has no ~/.bazelrc at all. A stub bun prints
+# the HOME's ~/.bazelrc and exits 0.
+bl() { # <name> <message regex> <BAZEL_DISTDIR or empty>
+	local name="$1" msg="$2" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/bazellock.XXXXXX")"
+	mkdir -p "$w/bin" "$w/tree" "$w/distdir"
+	printf '#!/usr/bin/env bash\necho "bazelrc: [$(cat "$HOME/.bazelrc" 2>/dev/null || echo none)]"\n' >"$w/bin/bun"
+	printf '#!/usr/bin/env bash\nexit 0\n' >"$w/bin/bazelisk"
+	chmod +x "$w/bin/bun" "$w/bin/bazelisk"
+	# macOS (the harness runs on rust_test_macos too) has no coreutils timeout, which bazel-lock.sh
+	# runs the generator under: a stand-in that drops its options and runs the command.
+	if ! command -v timeout >/dev/null; then
+		printf '#!/usr/bin/env bash\nwhile [ "${1#-}" != "$1" ]; do shift 2; done\nshift\nexec "$@"\n' >"$w/bin/timeout"
+		chmod +x "$w/bin/timeout"
+	fi
+	out="$(PATH="$w/bin:$PATH" BAZEL_LOCK_HOME="$w/home" BAZEL_DISTDIR="${3:+$w/$3}" bash "$repo/.github/sami/bazel-lock.sh" run "$w/tree" "$w/log" --check 2>&1)"
+	rc=$?
+	out="$out
+$(sed "s|$w|W|g" "$w/log")"
+	verdict "$name" 0 "$rc" "$msg" "$out"
+}
+bl BL1-the-lock-generator-reads-the-distdir '^bazelrc: \[common --distdir=W/distdir\]$' distdir
+bl BL2-no-distdir-no-bazelrc '^bazelrc: \[none\]$' ''
+
+# ot <name> <want> <message regex> <mode>: outage.sh on a hosts file of its own, with a stub of
+# curl that cannot connect to a host the hosts file sends to 0.0.0.0 (OT_ALWAYS=1: connects to
+# every host). Told -L for a URL of the release ci-sources, the stub follows GitHub's redirect:
+# it fails when release-assets.githubusercontent.com is sent to 0.0.0.0 (OT_LEAK=1: it does not),
+# and else writes the asset, whose sha256 OUTAGE_ASSET names, to -o's file (OT_REDIRECT_ONLY=1:
+# the redirect's own page, as an answer from github.com alone). The output ends with the lines
+# outage.sh left in the hosts file.
+outage_sh="${OUTAGE_SH:-$repo/.github/sami/outage.sh}"
+ot() {
+	local name="$1" want="$2" msg="$3" w out rc asset
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/outage.XXXXXX")"
+	printf '127.0.0.1 localhost\n' >"$w/hosts"
+	printf 'the asset bytes\n' >"$w/asset"
+	if command -v sha256sum >/dev/null; then asset="$(sha256sum "$w/asset" | cut -d' ' -f1)"; else asset="$(shasum -a 256 "$w/asset" | cut -d' ' -f1)"; fi
+	cat >"$w/curl" <<EOF
+#!/usr/bin/env bash
+url="" out="" follow=0 prev=""
+for a in "\$@"; do
+	case "\$a" in https://*) url="\$a" ;; -*L*) [ "\${a#--}" = "\$a" ] && follow=1 ;; esac
+	[ "\$prev" = -o ] && out="\$a"
+	prev="\$a"
+done
+blocked() { [ "${OT_ALWAYS:-0}" != 1 ] && awk -v h="\$1" '\$1 == "0.0.0.0" && \$2 == h { f = 1 } END { exit !f }' "$w/hosts"; }
+host="\${url#https://}"; host="\${host%%/*}"
+if blocked "\$host"; then
+	echo "curl: (7) Failed to connect to \$host port 443 after 0 ms: Couldn't connect to server" >&2
+	exit 7
+fi
+case "\$url" in https://github.com/cybermonklabs/oh-my-pi/releases/download/ci-sources/*)
+	if [ "\$follow" = 1 ] && [ "${OT_REDIRECT_ONLY:-0}" != 1 ]; then
+		if [ "${OT_LEAK:-0}" != 1 ] && blocked release-assets.githubusercontent.com; then
+			echo "curl: (7) Failed to connect to release-assets.githubusercontent.com port 443 after 0 ms" >&2
+			exit 7
+		fi
+		[ -z "\$out" ] || cp "$w/asset" "\$out"
+	else
+		[ -z "\$out" ] || printf '<html><body>You are being redirected.</body></html>' >"\$out"
+	fi
+	;;
+esac
+exit 0
+EOF
+	chmod +x "$w/curl"
+	# OT_FLUSH_FAIL_AT=<n>: the resolver flush (OUTAGE_FLUSH) fails on its <n>th call and succeeds
+	# on the others; the flush's calls are counted in `flushes`.
+	local flush=()
+	if [ -n "${OT_FLUSH_FAIL_AT:-}" ]; then
+		printf '#!/usr/bin/env bash\nn=$(($(cat "%s/flushes" 2>/dev/null || echo 0) + 1)); echo "$n" >"%s/flushes"\n[ "$n" != "%s" ]\n' "$w" "$w" "$OT_FLUSH_FAIL_AT" >"$w/flush"
+		chmod +x "$w/flush"
+		flush=(OUTAGE_FLUSH="$w/flush")
+	fi
+	out="$(env ${flush[@]+"${flush[@]}"} OUTAGE_HOSTS_FILE="$w/hosts" OUTAGE_CURL="$w/curl" OUTAGE_ASSET="$asset" bash "$outage_sh" "$4" 2>&1)"
+	rc=$?
+	tail="$(tail -n +2 "$w/hosts" | awk '{ print $1 }' | LC_ALL=C sort | uniq -c | awk '{ printf "%s %s;", $1, $2 }')"
+	out="$out
+added: $tail
+first: $(tail -n +2 "$w/hosts" | head -n 2 | tr '\n' ';')
+$(tail -n +2 "$w/hosts")"
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+# OT1: upstream sends every outside host of the gate's pins to 0.0.0.0 and :: (12 hosts, a line
+# each), each answered before and none after, while GitHub, the fork's copies among it, still
+# answers. OT2: all adds the two hosts GitHub serves a release download from. OT3, the control: a
+# host that still answers fails the step by name, so a row never passes an outage that did not
+# happen.
+NOT_MSG='githubusercontent' ot OT1-upstream-blocks-every-outside-host 0 '^added: 13 0[.]0[.]0[.]0;13 ::;$' upstream
+ot OT1b-upstream-proves-each-host 0 '^BLOCKED static[.]rust-lang[.]org: answered before, curl exit 7 after$' upstream
+ot OT1c-upstream-keeps-the-fork-copies 0 '^REACHABLE https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]*: the fork.s copy came through GitHub.s redirect, 16 bytes with the sha256 its name gives$' upstream
+ot OT2-all-blocks-the-fork-copies-too 0 '^added: 15 0[.]0[.]0[.]0;15 ::;$' all
+ot OT2b-all-blocks-release-assets 0 '^BLOCKED release-assets[.]githubusercontent[.]com: answered before, curl exit 7 after$' all
+ot OT2c-all-cuts-off-the-fork-copies 0 '^BLOCKED the fork.s copies: https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* gave nothing [(]curl exit 7[)]$' all
+# OT7: an answer from github.com that is only the redirect (the asset's host never reached) is
+# not a fork copy that came through: the step fails by name. OT8: under all, a fork copy that
+# still downloads (here through a host the stub lets through) fails the step: the fork's copies
+# were not cut off. OT9: a step that fails puts the hosts file back as it was (RESTORED, and no
+# line of the outage left), so the job's later steps run with the network they had. OT10: when
+# that copy fails (OUTAGE_CP, a copy that exits 1), the step says so by name and prints no
+# RESTORED: the outage's lines are still there.
+OT_REDIRECT_ONLY=1 ot OT7-a-redirect-alone-is-no-fork-copy 1 '::error title=Outage control::the fork.s copy at https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* did not come through [(]other [0-9a-f]*[)]' upstream
+OT_LEAK=1 ot OT8-all-with-a-fork-copy-that-still-downloads-fails 1 '::error title=Outage control::the fork.s copy at https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]* still downloads [(]ok 16[)]' all
+NOT_MSG='^added: .' OT_ALWAYS=1 ot OT9-a-failed-step-restores-the-hosts-file 1 '^RESTORED .*hosts as it was before the outage step$' upstream
+NOT_MSG='^RESTORED' OUTAGE_CP=false OT_ALWAYS=1 ot OT10-a-failed-restore-is-not-called-restored 1 '::error title=Outage control::could not restore .*hosts [(]the copy exited 1, and the file does not hold the bytes saved before the step[)]' upstream
+# OT11: a copy that exits 0 and copies nothing (OUTAGE_CP=true) is caught by the byte comparison
+# against the saved file: an error by name and no RESTORED. OT12: the restore copies the file back
+# but its resolver flush fails (OT_FLUSH_FAIL_AT=2, the restore's flush; the step's own flush
+# passed): an error that says so, and no RESTORED. OT13: the step's own flush fails after the
+# hosts file changed: the step fails by name, and the restore puts the file back (RESTORED, its
+# flush passing).
+NOT_MSG='^RESTORED' OUTAGE_CP=true OT_ALWAYS=1 ot OT11-a-copy-that-copies-nothing-is-not-called-restored 1 '::error title=Outage control::could not restore .*hosts [(]the copy exited 0, and the file does not hold the bytes saved before the step[)]' upstream
+NOT_MSG='^RESTORED' OT_FLUSH_FAIL_AT=2 OT_ALWAYS=1 ot OT12-a-restore-whose-flush-fails-is-not-called-restored 1 "::error title=Outage control::restored .*hosts, but the resolver's cache was not flushed" upstream
+NOT_MSG='^added: .' OT_FLUSH_FAIL_AT=1 ot OT13-a-failed-flush-fails-the-step-by-name 1 "::error title=Outage control::the resolver's cache was not flushed after the hosts file changed" upstream
+OT_ALWAYS=1 ot OT3-a-host-that-still-answers-fails 1 '::error title=Outage control::static[.]rust-lang[.]org still answers' upstream
+ot OT4-an-unknown-mode 2 'usage: outage[.]sh upstream[|]all' some
+# OT6: each address names itself first, so a program that asks for the name of 0.0.0.0 or ::
+# reads the address, as with no outage, not the first host sent there (pi-shell's
+# zsh_mod_net_tcp_loopback_round_trip read "static.rust-lang.org" for 0.0.0.0 in run 50216820682).
+ot OT6-each-address-names-itself-first 0 '^first: 0[.]0[.]0[.]0 0[.]0[.]0[.]0;:: ::;$' upstream
+# OT5: the outage blocks every host a pinned download of the repository names, but GitHub's (the
+# fork's copies share it) and registry.npmjs.org (every job's `bun install` reads the tree's
+# packages from it, so blocking it would test the registry, not the pins; its one pin is ci.yml's
+# addon tarball, which no sami checks row fetches): a pin from a host the list lacks would pass an
+# outage of that host without being tested by it.
+if [ -z "$only" ] || [[ OT5-every-pinned-host-is-blocked =~ $only ]]; then
+	w="$(mktemp -d "$scratch/outage.XXXXXX")"
+	: >"$w/hosts"
+	printf '#!/usr/bin/env bash\nexit 7\n' >"$w/curl"
+	chmod +x "$w/curl"
+	blocked="$(OUTAGE_HOSTS_FILE="$w/hosts" OUTAGE_CURL="$w/curl" bash "$outage_sh" upstream 2>&1 | sed -n 's/^BLOCKED \([^:]*\):.*/\1/p' | LC_ALL=C sort -u)"
+	pinned="$(printf '%s\n' "$pd_list" | cut -f 3 | tr ' ' '\n' | sed -n 's|^https://\([^/]*\)/.*|\1|p' | grep -vxE 'github[.]com|registry[.]npmjs[.]org' | LC_ALL=C sort -u)"
+	missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$pinned") <(printf '%s\n' "$blocked"))"
+	rc=0 out="pinned hosts: $(printf '%s' "$pinned" | tr '\n' ' ')"
+	[ -n "$pinned" ] || { rc=1; out="UNKNOWN: the list names no host"; }
+	[ -z "$missing" ] || { rc=1; out="$out
+not blocked: $(printf '%s' "$missing" | tr '\n' ' ')"; }
+	verdict OT5-every-pinned-host-is-blocked 0 "$rc" '' "$out"
+fi
+
 # sup <name> <want> <message regex> <assets>: ci-sources.sh upload on a root with one call that
 # pins the bytes "pinned upload bytes" from https://a/t (the fork's copy fails), with a stub of gh
 # whose release holds <assets>: `<id>|<sha256 or name>|<digest>|<state>|<age in seconds>` lines,
@@ -1767,6 +2799,7 @@ sup() {
 	w="$(mktemp -d "$scratch/sup.XXXXXX")"
 	mkdir -p "$w/root/.github/workflows" "$w/bin" "$w/st"
 	printf 'pinned upload bytes\n' >"$w/pinned"
+	pin_size "$w/pinned"
 	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
 	printf '      - run: |\n          bash .github/sami/fetch-verified.sh "t" "$D/t" %s https://a/t\n' "$sha" >"$w/root/.github/workflows/a.yml"
 	: >"$w/st/calls"
@@ -1815,7 +2848,8 @@ EOF
 	local run runs="${SUP_RUNS:-1}" one
 	out=""
 	for run in $(seq 1 "$runs"); do
-		one="$(PATH="$w/bin:$PATH" STUB_DIR="$w/st" GH_REPO=o/r GH_TOKEN=stub GITHUB_OUTPUT="$w/output" FETCH_VERIFIED_CURL="$w/curl" bash "$repo/.github/sami/ci-sources.sh" upload "$w/root" 2>&1)"
+		one="$(PATH="$w/bin:$PATH" STUB_DIR="$w/st" GH_REPO=o/r GH_TOKEN=stub GITHUB_OUTPUT="$w/output" FETCH_VERIFIED_CURL="$w/curl" \
+			FETCH_VERIFIED_SIZES="${SUP_SIZES:-$FETCH_VERIFIED_SIZES}" bash "$repo/.github/sami/ci-sources.sh" upload "$w/root" 2>&1)"
 		rc=$?
 		if [ "$runs" = 1 ]; then out="$one"; else out="$out
 run $run (exit $rc):
@@ -1869,6 +2903,10 @@ sup U9-an-old-starter-is-a-failed-upload-and-is-replaced 0 '^REPLACED [0-9a-f]{6
 SUP_RUNS=2 STUB_UPLOAD_FAIL=502 sup U10-an-upload-that-fails-after-the-delete-fails-by-name-and-the-next-run-uploads 0 '::error title=ci-sources::t \([0-9a-f]{64}\): the upload failed, and the release does not hold it' "5|SHA|sha256:$zeros|uploaded|7200"
 STUB_DELETE_404=1 sup U11-a-delete-another-run-made-first-goes-on-to-the-upload 0 '^REPLACED [0-9a-f]{64} t: asset 5 was already deleted by another run' "5|SHA|sha256:$zeros|uploaded|7200"
 SUP_LEFT=1 STUB_RACE=starter sup U12-a-racing-upload-still-in-flight-is-left-and-warned 0 '^::warning title=ci-sources::LEFT [0-9a-f]{64} t: another run uploaded it first \(asset 9, state starter, digest none, changed 1 s ago\)' "1|other|sha256:x|uploaded|7200"
+# U13: a pin whose copy the release already holds, with the right digest, but which has no byte
+# count in the sizes file (SUP_SIZES, an empty one) fails the upload by name: every fetch of it
+# would fail before asking any source, so the workflow that a pin's push runs must not pass it.
+SUP_SIZES=/dev/null sup U13-a-held-copy-with-no-pinned-size-fails-the-upload 1 '::error title=ci-sources::t \([0-9a-f]{64}\): no byte count in .*null' "5|SHA|sha256:SHA|uploaded|7200"
 
 # --- rust-test-tmpdir.sh ---------------------------------------------------------
 if [ -z "$only" ] || [[ T1-each-action-its-own-tmpdir =~ $only ]]; then
@@ -3273,6 +4311,18 @@ ylint Y10-a-seed-upload-renamed 1 'UNKNOWN: .*has 1 steps naming a sc-seed- arti
 # The harness runs on macOS too, whose sed reads `d}` as one word: the ; is for it.
 ylint Y11-two-gate-calls-with-one-job-and-control 1 'two jobs call the Rust gate.s workflow with one job and control: linux/control=false' '' '/^  rust-test-cold:$/,/^  rust-test-compare:$/{/^      control: true$/d;}'
 NOT_MSG='UNKNOWN' ylint Y12-the-calls-are-named 0 'its calls of the Rust gate are linux/control=false macos/control=false linux/control=true'
+
+if [ -z "$only" ] || [[ HX-no-case-writes-the-jobs-step-files =~ $only ]]; then
+	out=""
+	for f in env path output; do
+		[ ! -s "$job_files/$f" ] || out="$out$f got:
+$(cat "$job_files/$f")
+"
+	done
+	rc=0
+	[ -z "$out" ] || rc=1
+	verdict HX-no-case-writes-the-jobs-step-files 0 "$rc" '' "$out"
+fi
 
 echo "rust_test job scripts: $pass passed, $fail failed, $skip skipped"
 [ "$fail" = 0 ] && [ "$pass" -gt 0 ]

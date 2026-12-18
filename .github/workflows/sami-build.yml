@@ -108,6 +108,10 @@ jobs:
     name: MODULE.bazel.lock is current for the candidate
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    env:
+      # bun, Bazel (two URLs) and its 6 Rust archives: their start allowances (1260 s) and a minute
+      # more (fetch-verified.sh's shared download budget).
+      FETCH_VERIFIED_JOB_SECONDS: "1320"
     continue-on-error: true
     outputs:
       # regenerated only with its upload done; a failed upload reads unknown,
@@ -133,6 +137,8 @@ jobs:
           mkdir -p "$HOME/.bun/bin"
           install -m 0755 "$RUNNER_TEMP/bun/bun-linux-x64/bun" "$HOME/.bun/bin/bun"
           echo "$HOME/.bun/bin" >>"$GITHUB_PATH"
+      - name: Bazel (the tree's .bazelversion, from the fork's copy)
+        run: bash .github/sami/bazel.sh .
       - name: gen-bazel-lock --check, and the generator when Bazel reads the lock stale
         id: lock
         run: bash .github/sami/bazel-lock.sh candidate
@@ -308,6 +314,10 @@ jobs:
       mise-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}
       mise-darwin-arm64-artifact-id: ${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
     env:
+      # bun, Bazel (two URLs) and its 6 Rust archives: their start allowances (1260 s) and a minute
+      # more (fetch-verified.sh's shared download budget), so the last archive's upstream URL keeps
+      # its turn after the fork's copies were each silent (the tests' case FP4).
+      FETCH_VERIFIED_JOB_SECONDS: "1320"
       # The release build cache. The restore and save steps must name the
       # same paths. The bounds keep one entry per target small next to
       # GitHub's 10 GB cache limit for the whole repository: Bazel's disk
@@ -346,9 +356,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Bun version follows package.json "packageManager" (exact pin or floor),
-      # the same way upstream's CI does; a hard pin here lags upstream's floor
-      # and produced a binary that crashed at startup under 18.2.0's bytecode.
+      # bun-install installs the bun it pins (1.4.5, the latest release on
+      # 2026-12-18, from the fork's copy first) and fails by name when
+      # package.json's "packageManager" floor rises above it: a bun below
+      # upstream's floor produced a binary that crashed at startup under
+      # 18.2.0's bytecode.
       # bun's store is not restored here (cache: "false"): bun-install saves
       # it on a run on main, and this job saves only the release build cache
       # below. A harness case (W2) keeps it so.
@@ -357,6 +369,9 @@ jobs:
           cache: "false"
       - id: bazel
         uses: ./.github/actions/bazel-cache
+      # The tree's Bazel from the fork's copy (.github/sami/bazel.sh), for every bazelisk below.
+      - name: Bazel (the tree's .bazelversion)
+        run: bash .github/sami/bazel.sh .
       # .github/actions/bazel-cache gives Bazel a cache only on upstream's vmon
       # runners. On these GitHub-hosted runners it says "Not a vmon runner;
       # building uncached", so every release compiled every native crate from

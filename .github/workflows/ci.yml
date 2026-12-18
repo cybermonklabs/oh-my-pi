@@ -167,28 +167,37 @@ jobs:
               # Prebuilt release binary checked against digests pinned here:
               # `cargo install` compiled cargo-deny from source on every run
               # (~135 s), and a .sha256 fetched from the same mutable release
-              # would prove transport integrity only. Bump ver and both
-              # digests together.
+              # would prove transport integrity only. Bump the version and both
+              # digests together. The archive comes from the fork's own copy
+              # first, then the release (.github/sami/fetch-verified.sh).
               ver=0.20.2
-              case "$(uname -m)" in
-                x86_64) arch=x86_64 sha=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f ;;
-                aarch64|arm64) arch=aarch64 sha=995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d ;;
-                *) echo "::error::unsupported arch $(uname -m)"; exit 1 ;;
-              esac
-              name="cargo-deny-$ver-$arch-unknown-linux-musl"
+              fetch_deny() {
+                case "$(uname -m)" in
+                  x86_64)
+                    bash .github/sami/fetch-verified.sh "cargo-deny 0.20.2" "$RUNNER_TEMP/cargo-deny.tar.gz" \
+                      9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f \
+                      https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+                    ;;
+                  aarch64|arm64)
+                    bash .github/sami/fetch-verified.sh "cargo-deny 0.20.2" "$RUNNER_TEMP/cargo-deny.tar.gz" \
+                      995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d \
+                      https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz
+                    ;;
+                  *) echo "::error::unsupported arch $(uname -m)"; return 1 ;;
+                esac
+              }
               # vmon's omp-ci template keeps the binary a previous run of this
-              # step installed. GitHub release assets go through outages;
-              # crates.io keeps the job independent of them at the cost of a
-              # source build.
+              # step installed. GitHub release assets go through outages, and
+              # the fork's copy is one too; crates.io keeps the job independent
+              # of them at the cost of a source build.
               if [ "$(cargo-deny --version 2>/dev/null)" = "cargo-deny $ver" ]; then
                 echo "cargo-deny $ver already installed"
-              elif curl -fsSL --retry 5 --retry-max-time 60 -o "$RUNNER_TEMP/$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$ver/$name.tar.gz"; then
-                echo "$sha  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
-                tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
-                mkdir -p "$HOME/.cargo/bin"
-                install -m 0755 "$RUNNER_TEMP/$name/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+              elif fetch_deny; then
+                mkdir -p "$RUNNER_TEMP/cargo-deny" "$HOME/.cargo/bin"
+                tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP/cargo-deny" --strip-components=1
+                install -m 0755 "$RUNNER_TEMP/cargo-deny/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
               else
-                echo "::warning::cargo-deny release download failed; building $ver from crates.io"
+                echo "::warning::no source gave the cargo-deny release archive; building $ver from crates.io"
                 cargo install --locked --force cargo-deny --version "$ver"
               fi
               # `--offline` needs every workspace crate already in the registry
@@ -281,7 +290,7 @@ jobs:
    # toolchain and build settings plus crates/** and BUILD.bazel). With no
    # exact entry (the PR changes native inputs, or main has not built this
    # state yet) they take main's newest entry, and with no entry at all the
-   # latest npm release. The workspace loader skips its version sentinel for
+   # pinned npm release. The workspace loader skips its version sentinel for
    # workspace loads, so any of these load under a newer checkout. Testing
    # against main's build instead of the last release keeps merged-but-
    # unreleased native fixes from failing every PR that did not touch Rust
@@ -326,14 +335,20 @@ jobs:
               key: ${{ steps.natives-key.outputs.key }}
               restore-keys: |
                  ${{ steps.natives-key.outputs.prefix }}
+         # The released addons of @oh-my-pi/pi-natives-linux-x64 18.18.6, the
+         # version packages/natives/package.json names at this pin (19.x packs one
+         # pi_natives.linux-x64.node, not this baseline/modern pair): the npm
+         # tarball by its sha256, from the fork's own copy first, then the
+         # registry (.github/sami/fetch-verified.sh). Bump it with that version.
          - name: Fetch release native addons (npm)
            if: github.event_name == 'pull_request' && steps.natives-cache.outputs.cache-matched-key == ''
            shell: bash
            run: |
               set -euo pipefail
-              tarball="$(npm view @oh-my-pi/pi-natives-linux-x64@latest dist.tarball)"
-              echo "Fetching $tarball"
-              curl -fsSL --retry 3 "$tarball" | tar -xz -C "$RUNNER_TEMP"
+              bash .github/sami/fetch-verified.sh "pi-natives-linux-x64 18.18.6" "$RUNNER_TEMP/pi-natives-linux-x64.tgz" \
+                796f259b5143589e3f2337a224a40414ad514c22bc4bc25aa066916a6999f640 \
+                https://registry.npmjs.org/@oh-my-pi/pi-natives-linux-x64/-/pi-natives-linux-x64-18.18.6.tgz
+              tar -xzf "$RUNNER_TEMP/pi-natives-linux-x64.tgz" -C "$RUNNER_TEMP"
               mkdir -p ci-natives/natives-linux-x64-baseline ci-natives/natives-linux-x64-modern
               cp "$RUNNER_TEMP/package/pi_natives.linux-x64-baseline.node" ci-natives/natives-linux-x64-baseline/
               cp "$RUNNER_TEMP/package/pi_natives.linux-x64-modern.node" ci-natives/natives-linux-x64-modern/
@@ -351,7 +366,7 @@ jobs:
               elif [ -n "$MATCHED" ]; then
                 echo "::notice title=Native addons not source-matched::No main build matches this PR's native sources; testing against main's newest addon build ($MATCHED). Native changes are validated post-merge on main and at release."
               else
-                echo "::notice title=Native addons from npm::No main-built addon cache entry is available; testing against the latest npm release addons."
+                echo "::notice title=Native addons from npm::No main-built addon cache entry is available; testing against the pinned npm release addons (18.18.6)."
               fi
 
          # ---- main path: bazel build of the linux-x64 pair ----

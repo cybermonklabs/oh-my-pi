@@ -47,6 +47,11 @@ on:
         description: "The number of pi-shell set shards per user"
         required: true
         type: string
+      outage:
+        description: "upstream or all: each job runs through that outage (.github/sami/outage.sh)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -59,7 +64,6 @@ defaults:
 
 env:
   # As sami-checks.yml sets them: a called workflow does not see its caller's env.
-  NEXTEST_VERSION: "0.9.151"
   SC: ${{ github.workspace }}/sc
   SC_TREE: ${{ github.workspace }}/tree
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -88,6 +92,11 @@ jobs:
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+      - name: Outage control
+        if: inputs.outage != ''
+        env:
+          OUTAGE: ${{ inputs.outage }}
+        run: bash tool/.github/sami/outage.sh "$OUTAGE"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -101,10 +110,9 @@ jobs:
         with:
           name: sc-archive
           path: ${{ github.workspace }}/sc/archive
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - name: cargo-nextest 0.9.151
         if: matrix.part == 'builtins'
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+        run: bash tool/.github/sami/nextest.sh
       - name: gVisor and the test image
         run: bash tool/.github/sami-checks/gvisor-host.sh "$SC/tools/sc-tools.tgz"
       - name: Unpack the archive where it was built

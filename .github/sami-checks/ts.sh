@@ -84,6 +84,9 @@ webmcp-probe)
 	done
 	;;
 small)
+	# utils/browsers.test.ts's network case downloads its pinned Chrome for Testing build from the
+	# mirror bun.sh browser-mirror serves on 127.0.0.1, when it serves one.
+	[ -z "${OMP_TEST_BROWSER_BASE_URL:-}" ] || chrome_env+=(OMP_TEST_BROWSER_BASE_URL="$OMP_TEST_BROWSER_BASE_URL")
 	while IFS=$'\t' read -r -a f; do
 		one ts-small "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
 	done < <(python3 "$tool/sc.py" ts-small)

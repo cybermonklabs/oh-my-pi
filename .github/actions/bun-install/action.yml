@@ -2,10 +2,11 @@ name: "bun install (shared cache)"
 description: >
    Ensure bun is on PATH, then run `bun install --frozen-lockfile` with a warm
    package store. bun setup is skipped when the runner already ships a bun
-   that satisfies the repo pin (the vmon `omp-ci` template), and only fetched
-   on runners that lack it (e.g. GitHub-hosted). vmon runners use the store
-   baked into the template; GitHub-hosted runners use the stock actions/cache
-   backend.
+   that satisfies the repo pin (the vmon `omp-ci` template); elsewhere (e.g.
+   GitHub-hosted) it installs bun 1.4.5, the release zip pinned by its sha256,
+   from the fork's own copy first, then the release (see the install step).
+   vmon runners use the store baked into the template; GitHub-hosted runners
+   use the stock actions/cache backend.
 
 inputs:
    cache:
@@ -27,10 +28,10 @@ runs:
         run: |
            # bun is baked into the vmon omp-ci template — reuse it only when it
            # satisfies the repo pin (package.json "packageManager"). The pin is
-           # either exact ("bun@1.4.2") or a floor ("bun@>=1.4"): an exact pin
-           # installs that build on mismatch, a floor installs latest when the
-           # preloaded bun is older than the floor. A lagging preloaded bun skews
-           # version-sensitive codegen (gen:export-viewer) and test-runner behavior.
+           # either exact ("bun@1.4.2") or a floor ("bun@>=1.4"). Otherwise the
+           # next step installs the bun this action pins, which must meet the
+           # repo pin. A lagging preloaded bun skews version-sensitive codegen
+           # (gen:export-viewer) and test-runner behavior.
            want="$(sed -n 's/.*"packageManager": *"bun@\([^"]*\)".*/\1/p' package.json)"
            if [ -z "$want" ]; then
              echo "::error::could not read pinned bun version from package.json packageManager"
@@ -40,8 +41,7 @@ runs:
              '>='*) floor="${want#>=}"; install="latest" ;;
              *)     floor="$want";      install="bun-v$want" ;;
            esac
-           # bun.sh/install takes a release tag argument; "latest" is spelled as no argument.
-           echo "bun_install=$([ "$install" = latest ] || echo "$install")" >> "$GITHUB_OUTPUT"
+           echo "want=$want" >> "$GITHUB_OUTPUT"
            have=""
            if command -v bun >/dev/null 2>&1; then
              have="$(bun --version)"
@@ -60,7 +60,7 @@ runs:
              echo "bun present: $have (satisfies $want)"
            else
              echo "setup_bun=true" >> "$GITHUB_OUTPUT"
-             echo "bun on runner: ${have:-none}; does not satisfy $want, installing $install"
+             echo "bun on runner: ${have:-none}; does not satisfy $want, installing the pinned bun"
            fi
            # vmon runners export VMON_CI=1 (the `ci` template's runner .env).
            # Their omp-ci template bakes the bun store, warmed from a pinned
@@ -77,15 +77,46 @@ runs:
              echo "cache=gha" >> "$GITHUB_OUTPUT"
              echo "bun cache backend: GitHub Actions cache"
            fi
+      # bun 1.4.5's release zip for this runner (linux-x64, or darwin-aarch64
+      # for sami-build's macOS release_binary), pinned by its sha256 (the
+      # release's SHASUMS256.txt gives the same), from the fork's copy first,
+      # then the release (.github/sami/fetch-verified.sh): bun.sh's installer
+      # fetched whatever bun was latest from GitHub alone. An exact repo pin of
+      # another version, or a floor above 1.4.5, fails here by name: bump the
+      # zips here with the pin.
       - name: Install pinned bun when missing or mismatched
         if: steps.env.outputs.setup_bun == 'true'
         shell: bash
+        env:
+           WANT: ${{ steps.env.outputs.want }}
         run: |
-           export BUN_INSTALL="${HOME}/.bun"
-           # Unquoted on purpose: an empty tag (floor pin) must pass no argument, which the
-           # script reads as "latest".
-           curl -fsSL https://bun.sh/install | bash -s -- ${{ steps.env.outputs.bun_install }}
-           echo "${BUN_INSTALL}/bin" >> "$GITHUB_PATH"
+           pinned=1.4.5
+           case "$WANT" in
+             '>='*) [ "$(printf '%s\n%s\n' "${WANT#>=}" "$pinned" | sort -V | head -n1)" = "${WANT#>=}" ] ||
+               { echo "::error title=bun::package.json's packageManager asks for bun@$WANT, above the pinned bun $pinned this action installs"; exit 1; } ;;
+             *) [ "$WANT" = "$pinned" ] ||
+               { echo "::error title=bun::package.json's packageManager pins bun@$WANT, and this action installs the pinned bun $pinned"; exit 1; } ;;
+           esac
+           case "$(uname -s)/$(uname -m)" in
+             Linux/x86_64)
+               zip=bun-linux-x64
+               bash "$GITHUB_ACTION_PATH/../../sami/fetch-verified.sh" "bun 1.4.5" "$RUNNER_TEMP/bun-linux-x64.zip" \
+                 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb \
+                 https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+               ;;
+             Darwin/arm64)
+               zip=bun-darwin-aarch64
+               bash "$GITHUB_ACTION_PATH/../../sami/fetch-verified.sh" "bun 1.4.5" "$RUNNER_TEMP/bun-darwin-aarch64.zip" \
+                 b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10 \
+                 https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-darwin-aarch64.zip
+               ;;
+             *) echo "::error title=bun::no bun zip is pinned for $(uname -s)/$(uname -m)"; exit 1 ;;
+           esac
+           unzip -q -o -d "$RUNNER_TEMP/bun" "$RUNNER_TEMP/$zip.zip"
+           mkdir -p "$HOME/.bun/bin"
+           install -m 0755 "$RUNNER_TEMP/bun/$zip/bun" "$HOME/.bun/bin/bun"
+           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+           "$HOME/.bun/bin/bun" --version
 
       # Off-infra (GitHub-hosted): actions/cache for the bun store, split into
       # restore + save. actions/cache entries are scoped per ref but count

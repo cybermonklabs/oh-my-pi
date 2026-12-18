@@ -160,10 +160,15 @@ on:
         default: false
         type: boolean
       skip_bash_install:
-        description: "Control: the macOS legs skip the Homebrew bash install, and must read UNKNOWN"
+        description: "Control: the macOS legs skip the bash 5.3 build, and must read UNKNOWN"
         required: false
         default: false
         type: boolean
+      outage:
+        description: "Control: upstream or all (.github/sami/outage.sh), each downloading job runs through an outage of the outside hosts (all: and of the fork's copies)"
+        required: false
+        default: ""
+        type: string
       request_id:
         description: "The id `legion gh` gives a dispatch, which this run's title carries; leave it empty"
         required: false
@@ -198,7 +203,6 @@ defaults:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
-  NEXTEST_VERSION: "0.9.151"
   PC_HEAD: ${{ inputs.head }}
   PC_BASE: ${{ inputs.base }}
   PC_PLANT: ${{ inputs.plant }}
@@ -274,9 +278,8 @@ jobs:
           persist-credentials: false
       - name: Runner paths
         run: bash .github/platform-checks/tree.sh setup
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: cargo-nextest 0.9.151
+        run: bash .github/sami/nextest.sh
       - name: Controls
         run: bash .github/platform-checks/controls.sh
       - name: Scan the control logs
@@ -315,6 +318,7 @@ jobs:
       timeout_minutes: ${{ inputs.timeout_minutes }}
       keep_success_output: ${{ inputs.keep_success_output }}
       skip_bash_install: ${{ inputs.skip_bash_install }}
+      outage: ${{ inputs.outage }}
 
   windows:
     name: windows
@@ -335,6 +339,7 @@ jobs:
       timeout_minutes: ${{ inputs.timeout_minutes }}
       keep_success_output: ${{ inputs.keep_success_output }}
       skip_bash_install: ${{ inputs.skip_bash_install }}
+      outage: ${{ inputs.outage }}
 
   ubuntu:
     name: ubuntu
@@ -355,6 +360,7 @@ jobs:
       timeout_minutes: ${{ inputs.timeout_minutes }}
       keep_success_output: ${{ inputs.keep_success_output }}
       skip_bash_install: ${{ inputs.skip_bash_install }}
+      outage: ${{ inputs.outage }}
 
   report:
     name: report

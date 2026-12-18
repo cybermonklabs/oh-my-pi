@@ -255,7 +255,11 @@ networkTest(
 		const root = await makeRoot();
 		const platform = detectBrowserPlatform();
 		if (!platform) throw new Error("Network browser test requires a supported platform");
-		const installed = await install({ platform, buildId: BUILD_ID, cacheDir: root });
+		// OMP_TEST_BROWSER_BASE_URL: a server of Chrome for Testing's own layout holding the same
+		// pinned build (the sami gate serves one on 127.0.0.1, so the case runs with
+		// storage.googleapis.com down); the download, unzip and install are the same.
+		const baseUrl = process.env.OMP_TEST_BROWSER_BASE_URL || undefined;
+		const installed = await install({ platform, buildId: BUILD_ID, cacheDir: root, baseUrl });
 		expect((await fs.stat(installed.executablePath)).isFile()).toBe(true);
 	},
 	300_000,

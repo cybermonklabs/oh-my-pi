@@ -16,7 +16,9 @@
 #                                 line with its file and line number, and list exits 1, as it does
 #                                 when there is no call at all: a list that misses a call would let
 #                                 upload and check pass over a pin they never saw.
-#   ci-sources.sh upload [ROOT]   Each listed sha256, judged on a fresh read of the release: an
+#   ci-sources.sh upload [ROOT]   Each listed sha256 needs its byte count in .github/sami/pin-sizes.txt
+#                                 (FETCH_VERIFIED_SIZES), or it fails by name, whatever the release
+#                                 holds. Each, judged on a fresh read of the release: an
 #                                 asset whose GitHub digest is sha256:<sha256> stays (HAVE). An
 #                                 asset changed within the last 30 minutes (the upload job's own
 #                                 time limit, so no uploader of it can still be running) can still
@@ -172,7 +174,16 @@ upload)
 	fi
 	d="$(mktemp -d)"
 	rc=0 changed=false
+	sizes="${FETCH_VERIFIED_SIZES:-$here/pin-sizes.txt}"
 	while IFS=$'\t' read -r sha name urls; do
+		# Every fetch of a pin with no byte count fails before it asks any source (fetch-verified.sh
+		# times each source from it), so a pin's push that left its count out fails here, by name,
+		# even when the release already holds its copy.
+		if ! awk -v s="$sha" '$1 == s && $2 ~ /^[0-9]+$/ && $2 > 0 { f = 1 } END { exit !f }' "$sizes" 2>/dev/null; then
+			echo "::error title=ci-sources::$name ($sha): no byte count in $sizes, so every fetch of it fails before asking a source; add its line there"
+			rc=1
+			continue
+		fi
 		# Judged on a read made now, not on one made before the other pins: another run's upload may
 		# have completed since.
 		id="" digest="" state="" age="" broken=""

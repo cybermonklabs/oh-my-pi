@@ -52,6 +52,11 @@ on:
         required: false
         default: false
         type: boolean
+      outage:
+        description: "upstream or all: each job runs through that outage (.github/sami/outage.sh)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -68,7 +73,6 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  NEXTEST_VERSION: "0.9.151"
   PC_HEAD: ${{ inputs.head }}
   PC_BASE: ${{ inputs.base }}
   PC_PLANT: ${{ inputs.plant }}
@@ -77,6 +81,7 @@ env:
   PC_RETRIES: ${{ inputs.retries }}
   PC_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
   PC_SKIP_BASH_INSTALL: ${{ inputs.skip_bash_install }}
+  PC_OUTAGE: ${{ inputs.outage }}
   PC_KEEP_SUCCESS_OUTPUT: ${{ inputs.keep_success_output }}
   PC_PLANT_TREE: ${{ inputs.plant_tree }}
 
@@ -90,18 +95,25 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     env:
+      # The toolchain, rustup-init and nextest (fetch-verified.sh's shared download budget).
+      FETCH_VERIFIED_JOB_SECONDS: "1800"
       PC_PLATFORM: ${{ matrix.platform }}
       PC_TREE: ${{ matrix.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Outage control
+        if: env.PC_OUTAGE != ''
+        run: bash .github/sami/outage.sh "$PC_OUTAGE"
       - name: Runner paths
         run: bash .github/platform-checks/tree.sh setup
       - name: Tree
         run: |
           if [ "$PC_TREE" = base ]; then sha=$PC_BASE; else sha=$PC_HEAD; fi
           bash .github/platform-checks/tree.sh checkout "$sha"
+      # The tree's channel from the fork's copies (.github/sami/rust-toolchain.sh), and rustup
+      # itself from a pinned rustup-init on a runner that has none.
       - name: Toolchain (the tree's rust-toolchain.toml channel, minimal profile)
         run: |
           ch=stable
@@ -109,13 +121,7 @@ jobs:
             ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$PC/tree/rust-toolchain.toml" | head -n 1)
             ch=${ch:-stable}
           fi
-          if ! command -v rustup > /dev/null; then
-            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          rustup toolchain install "$ch" --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          bash .github/sami/rust-toolchain.sh "$ch"
       - name: Cargo cache (one per platform and toolchain in this ref)
         id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -126,9 +132,8 @@ jobs:
           cache-bin: false
           # One writer per platform: the head job. The base job restores only.
           save-if: ${{ matrix.tree == 'head' }}
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: cargo-nextest 0.9.151
+        run: bash .github/sami/nextest.sh
       - name: Build and archive
         id: build
         env:
@@ -177,6 +182,9 @@ jobs:
     # A leg runs member tests and restores no cache, so it gets no cache access at all.
     cache-mode: none
     env:
+      # bash 5.3's 21 GNU files (four URLs each) and nextest: their start allowances (7080 s on
+      # macOS) and a minute more (fetch-verified.sh's shared download budget).
+      FETCH_VERIFIED_JOB_SECONDS: "7140"
       PC_PLATFORM: ${{ matrix.platform }}
       PC_TREE: ${{ matrix.tree }}
       PC_WHO: ${{ matrix.who }}
@@ -189,6 +197,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Outage control
+        if: env.PC_OUTAGE != ''
+        run: bash .github/sami/outage.sh "$PC_OUTAGE"
       - name: Runner paths
         run: bash .github/platform-checks/tree.sh setup
       - name: Tree (at the path the archive was built from)
@@ -205,9 +216,8 @@ jobs:
         with:
           name: pc-archive-${{ matrix.platform }}-${{ matrix.build }}
           path: ${{ runner.temp }}/pc/archive
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - name: cargo-nextest 0.9.151
+        run: bash .github/sami/nextest.sh
       - name: Host (ubuntu's kernel settings, zsh; macOS's bash 5)
         run: |
           # shellcheck disable=SC2024 # the apt log is the runner's own file
@@ -220,21 +230,21 @@ jobs:
             fi
             ;;
           macOS)
-            # The tests compare against bash 5.2 and 5.3, and macOS's /bin/bash is 3.2. Homebrew's
-            # bash goes first on PATH and into PI_TEST_REAL_BASH. A leg that does not get bash 5
-            # there stops here and reads UNKNOWN with the reason; it never runs on bash 3.2.
-            # skip_bash_install is that check's control.
-            prefix=$(brew --prefix)
+            # The tests compare against bash 5.2 and 5.3, and macOS's /bin/bash is 3.2. bash 5.3.20,
+            # built from GNU's pinned tarball and patches (.github/platform-checks/bash.sh), goes
+            # first on PATH and into PI_TEST_REAL_BASH. A leg that does not get bash 5 there stops
+            # here and reads UNKNOWN with the reason; it never runs on bash 3.2. skip_bash_install
+            # is that check's control.
+            prefix="$HOME/bash-5.3"
             if [ "$PC_SKIP_BASH_INSTALL" != true ]; then
-              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bash > "$RUNNER_TEMP/brew.log" 2>&1 ||
-                tail -n 5 "$RUNNER_TEMP/brew.log"
+              bash .github/platform-checks/bash.sh "$prefix" || echo "::warning::the bash 5.3.20 build failed (above)"
             fi
             export PATH="$prefix/bin:$PATH"
             got=$(command -v bash)
             major=$(bash -c 'echo "${BASH_VERSINFO[0]}"' 2> /dev/null)
             why=""
             if [ "$got" != "$prefix/bin/bash" ]; then
-              why="bash on PATH is ${got:-none}, not $prefix/bin/bash (the Homebrew install failed or was skipped)"
+              why="bash on PATH is ${got:-none}, not $prefix/bin/bash (the bash 5.3.20 build failed or was skipped)"
             elif ! [[ "$major" =~ ^[0-9]+$ ]] || [ "$major" -lt 5 ]; then
               why="$got is bash ${major:-?}, not 5 or later"
             fi

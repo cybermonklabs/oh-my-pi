@@ -35,9 +35,16 @@ jobs:
   upload:
     name: upload missing copies
     runs-on: ubuntu-24.04
-    # At most 21 minutes when every source of every pin is down (each pin 90 s for the fork's copy
-    # and 60 s for each URL: 6 pins, 12 URLs), and a few seconds when every copy is there.
+    # A few seconds when every copy is there. A pin the release lacks costs about 33 s before its
+    # upstream download (fetch-verified.sh tries the fork's missing copy 4 times, 10 s apart: each
+    # 404 is a failed try): run 50204285761 took 28 min to upload 50 new pins
+    # (1.2 GB). Its downloads share a budget of 20 minutes (FETCH_VERIFIED_JOB_SECONDS), so a first
+    # upload of many pins, or one whose sources are down or slow, ends with each pin left over named
+    # (no source gave the pinned bytes) and 10 minutes kept for the uploads: the next run uploads
+    # what is still missing, and takes each copy already there as it is.
     timeout-minutes: 30
+    env:
+      FETCH_VERIFIED_JOB_SECONDS: "1200"
     # One upload at a time for each ref; uploads of two refs may run together, and ci-sources.sh
     # accepts the other run's copy when its digest is right, and leaves alone an asset another run
     # may still be uploading. A group per ref keeps one push from replacing another ref's waiting
@@ -71,7 +78,7 @@ jobs:
           changed=true
           if [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
             if files="$(gh api "repos/$GH_REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename')"; then
-              grep -qxE '\.github/sami/(fetch-verified|ci-sources)\.sh' <<<"$files" || changed=false
+              grep -qxE '\.github/sami/((fetch-verified|ci-sources)\.sh|pin-sizes\.txt)' <<<"$files" || changed=false
             fi
           fi
           echo "the downloader or the uploader script changed (or it is not known): $changed"
@@ -90,10 +97,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
-    # At most 9 minutes (6 pins at the fork copy's 90 s budget each).
-    timeout-minutes: 15
+    # A few minutes for the 59 pins (about 1.6 GB) from the release alone: each pin's limit is 90 s
+    # and its pinned size at 1 MiB/s (a fixed 90 s failed the 60 MB macOS Bazel copy in run
+    # 50216433698). A release that does not answer, or trickles below 1 MiB in 30 s, costs 90 s a
+    # pin; one that trickles faster holds at most that pin's limit (90 s and its pinned size at
+    # 1 MiB/s). Every download shares a budget of 20 minutes, so a slow release ends in named
+    # failures before this limit.
+    timeout-minutes: 30
+    env:
+      FETCH_VERIFIED_JOB_SECONDS: "1200"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
