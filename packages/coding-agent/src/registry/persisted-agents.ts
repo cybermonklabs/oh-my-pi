@@ -1131,22 +1131,29 @@ async function registerPersistedSubagentsFromDir(
 		);
 	};
 	/**
-	 * Take a transcript whose journal a live agent loop holds, and report that
-	 * the scan must derive nothing from it. A journal a live agent loop writes
-	 * is not a parked transcript. The tree this walks holds the journal this
-	 * process is itself running (`omp --resume <name>.jsonl` resumes a
-	 * subagent's transcript, and the scan climbs to the root above it) and
-	 * those of sibling panes in other processes. A `parked` ref derived from
-	 * one of those offers a running agent as a revivable transcript, and
+	 * Handle a transcript whose journal a live agent loop holds (`liveness` is
+	 * any answer but "free"): the scan derives nothing from it. A journal a live
+	 * agent loop writes is not a parked transcript. The tree this walks holds
+	 * the journal this process is itself running (`omp --resume <name>.jsonl`
+	 * resumes a subagent's transcript, and the scan climbs to the root above
+	 * it) and those of sibling panes in other processes. A `parked` ref derived
+	 * from one of those offers a running agent as a revivable transcript, and
 	 * reviving it runs a second agent loop on that session. Its own parked
 	 * children stay restorable.
+	 *
+	 * The caller reads `liveness` itself, synchronously, and calls this only
+	 * for a held journal: for a free one it must decide on that answer before
+	 * anything else runs, since a session can claim the journal in any task
+	 * that runs in between.
 	 */
-	const takeLiveJournal = async (entryName: string, sessionFile: string): Promise<boolean> => {
-		const liveness = sessionJournalLiveness(sessionFile);
-		if (liveness === "free") return false;
+	const takeLiveJournal = async (
+		entryName: string,
+		sessionFile: string,
+		liveness: LiveJournalHolder,
+	): Promise<void> => {
 		// Advisor transcripts are observability-only and never peers, so a
 		// live one is simply not listed.
-		if (isAdvisorTranscriptName(entryName)) return true;
+		if (isAdvisorTranscriptName(entryName)) return;
 		const liveId = entryName.slice(0, -".jsonl".length);
 		let live: AgentRef | undefined;
 		if (liveness === "here") {
@@ -1190,7 +1197,6 @@ async function registerPersistedSubagentsFromDir(
 			suppressed?.set(liveId, sessionFile);
 		}
 		await registerChildrenOf(liveId);
-		return true;
 	};
 	for (const name of names) {
 		if (!shouldContinue()) return;
@@ -1200,7 +1206,11 @@ async function registerPersistedSubagentsFromDir(
 		}
 		if (!shouldContinue()) return;
 		const sessionFile = path.join(dir, name);
-		if (await takeLiveJournal(name, sessionFile)) continue;
+		const entryLiveness = sessionJournalLiveness(sessionFile);
+		if (entryLiveness !== "free") {
+			await takeLiveJournal(name, sessionFile, entryLiveness);
+			continue;
+		}
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
@@ -1300,12 +1310,16 @@ async function registerPersistedSubagentsFromDir(
 		let id =
 			scoped && existingBare && (!sameFamily || staleSameFamily) ? qualifyPersistedAgentId(ownerId, fsId) : fsId;
 		const existing = id === fsId ? existingBare : registry.get(id);
-		// `takeLiveJournal` above yields a microtask even for a free journal,
-		// and the vibe lookup yields too: a session can take the journal in
-		// either. Both branches below speak for this transcript from here on —
-		// one latches the ref it finds, the other registers a new one — so
-		// neither may run on a stale answer.
-		if (await takeLiveJournal(name, sessionFile)) continue;
+		// The vibe lookup yields, and so does the work before it: a session can
+		// take the journal in either. Both branches below speak for this
+		// transcript from here on — one latches the ref it finds, the other
+		// goes on to register a new one — so ask again here, and decide on a
+		// free answer before anything else can run.
+		const liveness = sessionJournalLiveness(sessionFile);
+		if (liveness !== "free") {
+			await takeLiveJournal(name, sessionFile, liveness);
+			continue;
+		}
 		const replaceable =
 			existing !== undefined &&
 			existing.kind === "sub" &&
@@ -1369,8 +1383,13 @@ async function registerPersistedSubagentsFromDir(
 			// A parked ref derived from the answer this iteration started with
 			// would be a phantom on a live session, and `owned` below would
 			// latch it, so later scans keep it instead of replacing it. Ask
-			// again, as late as anything is derived from the answer.
-			if (await takeLiveJournal(name, sessionFile)) continue;
+			// again, as late as anything is derived from the answer, and
+			// register on a free answer with nothing awaited in between.
+			const registerLiveness = sessionJournalLiveness(sessionFile);
+			if (registerLiveness !== "free") {
+				await takeLiveJournal(name, sessionFile, registerLiveness);
+				continue;
+			}
 			// A spawn may claim the id while this scan is inspecting the file;
 			// never replace that live generation with a transcript-derived
 			// parked ref.

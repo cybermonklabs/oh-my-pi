@@ -628,27 +628,39 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(revived).toEqual([]);
 	});
 
-	it("gives a held ref's name to a session that takes the journal just after the scan asked", async () => {
-		using tempDir = TempDir.createSync("@omp-live-session-latch-microtask-");
-		const tree = await buildTree(tempDir);
-		await ensurePersistedRoster(registry, tree.rootFile);
-		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+	/**
+	 * Run a scan of `tree` and report, for each time it latched `Lane`, whether
+	 * it did so on the liveness answer it had just read, with no task in
+	 * between. Each read of `Lane`'s journal (the liveness probe opens it)
+	 * queues a microtask; a latch after that microtask ran used an answer a
+	 * session could have overturned. When `claimAtProbe` is set, the microtask
+	 * queued by that read of `Lane` claims the journal for a live `Main`.
+	 */
+	async function latchesOfLane(tree: Tree, claimAtProbe?: number): Promise<boolean[]> {
 		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
 		openManagers.push(manager);
-		// The scan asks who holds `Lane` (reading its header), then awaits. A
-		// session that takes the journal in the very next microtask is running
-		// it before the scan decides anything about `Lane`, so the scan must ask
-		// again after its last await and give the name to that session.
-		let armed = true;
+		let probes = 0;
+		let answerCurrent = false;
+		// The claim opens the journal too; that open is not a probe of the scan.
+		let claiming = false;
 		const realOpenSync = fs.openSync;
 		const open = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-			if (armed && String(target) === tree.laneFile) {
-				armed = false;
+			if (!claiming && String(target) === tree.laneFile) {
+				probes++;
+				const probe = probes;
+				answerCurrent = true;
 				queueMicrotask(() => {
-					manager.claimForWriting();
+					answerCurrent = false;
+					if (probe !== claimAtProbe) return;
+					claiming = true;
+					try {
+						manager.claimForWriting();
+					} finally {
+						claiming = false;
+					}
 					registry.register({
 						id: MAIN_AGENT_ID,
 						displayName: "Main",
@@ -660,14 +672,62 @@ describe("a session this process is running is not a revivable transcript", () =
 			}
 			return Reflect.apply(realOpenSync, fs, [target, ...rest]);
 		}) as typeof fs.openSync);
+		const latches: boolean[] = [];
+		const owned = new Map<string, string>();
+		const realSet = owned.set.bind(owned);
+		owned.set = (id: string, sessionFile: string) => {
+			if (id === "Lane") latches.push(answerCurrent);
+			return realSet(id, sessionFile);
+		};
 		try {
-			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
+			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false, owned });
 		} finally {
 			open.mockRestore();
 		}
-		expect(armed).toBe(false);
+		return latches;
+	}
+
+	it("gives a held ref's name to a session that takes the journal just after the scan asked, at the next scan", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-latch-microtask-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		// The scan asks who holds `Lane` on entry. A session that claims the
+		// journal in the microtask after that read finds the scan's decision
+		// already made on a free journal: the scan awaits nothing between an
+		// answer and the decision that rests on it.
+		expect(await latchesOfLane(tree, 1)).toEqual([true]);
+		// The next scan meets the journal held here and gives the name to the
+		// session running it.
+		await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
 		expect(revived).toEqual([]);
+	});
+
+	it("latches a parked ref it holds only on the liveness answer it has just read", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-latch-answer-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		// The scan reads `Lane`'s journal twice: on entry, and again just before
+		// it latches the ref it holds. A session that claims the journal in the
+		// microtask after that second read must find the decision already made
+		// on a free journal, never a decision made after the claim on the old
+		// answer.
+		const latches = await latchesOfLane(tree, 2);
+		expect(latches).toEqual([true]);
+		expect(revived).toEqual([]);
+	});
+
+	it("registers a parked transcript only on the liveness answer it has just read", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-register-answer-");
+		const tree = await buildTree(tempDir);
+		// No scan has registered `Lane`: this scan reads its metadata, then asks
+		// once more who holds the journal and registers a parked ref. Nothing
+		// may run between that answer and the registration.
+		const latches = await latchesOfLane(tree);
+		expect(latches).toEqual([true]);
+		expect(registry.get("Lane")).toMatchObject({ status: "parked", sessionFile: tree.laneFile });
 	});
 
 	it("follows the journal a running session is moved to", async () => {

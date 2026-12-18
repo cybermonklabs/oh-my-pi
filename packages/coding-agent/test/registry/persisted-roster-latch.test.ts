@@ -765,23 +765,32 @@ describe("persisted roster latch semantics", () => {
 		expect(sidecars).toEqual([]);
 	});
 
-	it("asks by taking and releasing the lease on Windows", () => {
+	// The Windows branch is driven by `process.platform`, and its take-and-
+	// release is seen here through the POSIX lock file it leaves; a real
+	// Windows lease is a named mutex with no file, so this runs on POSIX only.
+	it.skipIf(process.platform === "win32")("asks by taking and releasing the lease on Windows", () => {
 		using tempDir = TempDir.createSync("@omp-roster-lease-probe-win32-");
 		const sessionId = `probe-win32-${crypto.randomUUID()}`;
 		const journal = path.join(tempDir.path(), "Worker.jsonl");
 		fs.writeFileSync(journal, `${sessionHeader(sessionId)}\n${sessionInitRecord()}\n`);
-		// On Windows the lease is a named mutex with no sidecar, and the
-		// non-taking query lists every named object on each call: the probe
-		// takes and releases the lease there, as before. Taking it here leaves
-		// the sidecar that shows the probe took it.
+		// A private owners directory, made here: on the Windows branch the lease
+		// path skips creating it, so the test cannot rely on one an earlier
+		// probe left.
+		const ownersDir = path.join(tempDir.path(), "owners");
+		fs.mkdirSync(ownersDir);
+		const savedOwnersDir = process.env.PI_TEST_SESSION_OWNERS_DIR;
+		process.env.PI_TEST_SESSION_OWNERS_DIR = ownersDir;
+		// On Windows the non-taking query lists every named object on each
+		// call: the probe takes and releases the lease there, as before.
 		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
 		try {
 			expect(sessionJournalLiveness(journal)).toBe("free");
 		} finally {
 			Object.defineProperty(process, "platform", platform);
+			process.env.PI_TEST_SESSION_OWNERS_DIR = savedOwnersDir;
 		}
-		expect(fs.existsSync(path.join(process.env.PI_TEST_SESSION_OWNERS_DIR!, `${sessionId}.lock`))).toBe(true);
+		expect(fs.readdirSync(ownersDir)).toEqual([`${sessionId}.lock`]);
 	});
 
 	// chmod does not restrict root, and Windows has no POSIX mode bits.
