@@ -36,6 +36,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	beforeEach(() => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-test-${Snowflake.next()}`);
 		fs.mkdirSync(sessionDir, { recursive: true });
+		// A one-turn session fits in the default recent-history budget, which leaves the compaction test nothing to compact.
+		fs.writeFileSync(path.join(sessionDir, "config.yml"), "compaction:\n  keepRecentTokens: 1\n");
 		client = new RpcClient({
 			// The package's own entry, as its `bin` names it: dist/cli.js exists only after `prepack`.
 			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
