@@ -3489,24 +3489,75 @@ fn trap_running_run(
 }
 
 /// Write `bytes` to the FIFO `file`, which [`trap_running_run`] opens
-/// without blocking, waiting while it is full; an error once `deadline`
-/// has passed, so no write of the test waits for ever on a FIFO nothing
-/// reads.
-fn fifo_put(file: &fs::File, bytes: &[u8], deadline: Instant, what: &str) -> Result<(), String> {
+/// without blocking, waiting while it is full and writing again after an
+/// interruption; an error on a write that takes nothing, which would
+/// otherwise loop, and once `deadline` has passed after any write that left
+/// bytes unwritten, so no write of the test goes on for ever: neither on a
+/// FIFO nothing reads nor on writes that keep being interrupted.
+fn fifo_put(
+	mut file: impl io::Write,
+	bytes: &[u8],
+	deadline: Instant,
+	what: &str,
+) -> Result<(), String> {
 	let mut rest = bytes;
 	while !rest.is_empty() {
-		match (&mut &*file).write(rest) {
+		match file.write(rest) {
+			Ok(0) => return Err(format!("{what}: the FIFO took no byte")),
 			Ok(n) => rest = &rest[n..],
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
 			Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-				if Instant::now() >= deadline {
-					return Err(format!("{what}: its FIFO still full at the deadline"));
-				}
 				std::thread::sleep(Duration::from_millis(5));
 			},
 			Err(e) => return Err(format!("{what}: {e}")),
 		}
+		if !rest.is_empty() && Instant::now() >= deadline {
+			return Err(format!(
+				"{what}: {} of {} bytes still unwritten at the deadline",
+				rest.len(),
+				bytes.len()
+			));
+		}
 	}
 	Ok(())
+}
+
+// Failure mode: `fifo_put` looped for ever on a writer that kept failing
+// without blocking: one interrupted every time (it checked its deadline only
+// when the FIFO was full), or one that took no byte. Each must end with an
+// error: the interrupted one by its deadline, 50 ms on, the other at once.
+// Bounded: each runs on a thread of its own and must return within 10 s.
+#[test]
+fn fifo_put_ends_however_the_writes_fail() {
+	/// A writer whose every write ends as `0` says.
+	struct Fails(io::ErrorKind);
+	impl io::Write for Fails {
+		fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+			match self.0 {
+				io::ErrorKind::WriteZero => Ok(0),
+				kind => Err(kind.into()),
+			}
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+	for (kind, want) in [
+		(io::ErrorKind::Interrupted, "still unwritten at the deadline"),
+		(io::ErrorKind::WriteZero, "took no byte"),
+	] {
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let deadline = Instant::now() + Duration::from_millis(50);
+			let _ = tx.send(fifo_put(Fails(kind), b"go\n", deadline, "a line"));
+		});
+		let got = rx
+			.recv_timeout(Duration::from_secs(10))
+			.unwrap_or_else(|_| panic!("fifo_put still writing 10 s on, every write {kind:?}"));
+		let err = got.expect_err("every write failed, yet fifo_put returned Ok");
+		assert!(err.contains(want), "every write {kind:?}: {err}");
+	}
 }
 
 /// Wait until process `pid` and every process below it is blocked, stopped
