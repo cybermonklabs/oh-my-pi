@@ -300,16 +300,17 @@ impl Run {
 	///
 	/// The shell starts a session of its own (`setsid`), whose processes are
 	/// the run's and no other's, and leads it (a session leader: obash takes
-	/// a `HUP` differently there, `process::signals`; the callers send only
-	/// `INT` and `TERM`). Once the shell has ended and its output has (a
-	/// command that outlives the shell, writing to the same output, is read
-	/// to its end, as before), or the run fails, each process of the session
-	/// still running is ended ([`Leftovers`]): a command the shell left in
-	/// the background with its output elsewhere, or the shell itself after a
-	/// failure. The shell is reaped only after that, so its pid, the
-	/// session's id, names no other session meanwhile. One process it cannot
-	/// end, or cannot read, fails the test, named
-	/// ([`Self::go_signalled_ending`]).
+	/// a `HUP` the kernel sends differently there, `process::signals`'
+	/// `batch`; the callers send `INT`, `TERM`, `QUIT`, `HUP` and `USR1`
+	/// with `kill(2)`, which that rule leaves alone). Once the shell has
+	/// ended and its output has (a command that outlives the shell, writing
+	/// to the same output, is read to its end, as before), or the run fails,
+	/// each process of the session still running is ended ([`Leftovers`]):
+	/// a command the shell left in the background with its output
+	/// elsewhere, or the shell itself after a failure. The shell is reaped
+	/// only after that, so its pid, the session's id, names no other session
+	/// meanwhile. One process it cannot end, or cannot read, fails the test,
+	/// named ([`Self::go_signalled_ending`]).
 	///
 	/// A command that must die of the signal blocks it until `$F.sent`
 	/// exists (`process_signals`' `blocks`): it dies of the run's one signal

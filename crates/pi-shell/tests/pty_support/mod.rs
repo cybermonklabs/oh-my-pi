@@ -71,7 +71,8 @@ pub use self::vt::Screen;
 #[allow(unused_imports, reason = "each test crate uses a subset")]
 pub use self::{
 	ownership::{
-		Id, Lister, Sender, end_session, end_session_with, list_processes, live, process_id,
+		Facts, Id, Kernel, Os, Pin, end_session, end_session_with, kill_pinned, list_processes,
+		listallpids_answer, listed, live, process_id,
 	},
 	still::{now, switches_absent},
 };

@@ -12,6 +12,12 @@
 //! [`end_session`] refuses a session whose leader, named by pid and start
 //! time, is gone. A process of the run that starts a session of its own
 //! leaves the run's: a leak, never a kill of another's process.
+//!
+//! A member's own pid is not held that way: it can end, and its pid be
+//! taken, at any moment. So each signal goes to the process by its
+//! identity, never by a pid alone ([`Pin`]): through a pidfd on Linux, and
+//! through its audit token on macOS, whose pid version the kernel checks
+//! while it holds the process.
 
 #[cfg(target_os = "linux")]
 use std::{
@@ -24,18 +30,79 @@ use std::{io, time::Instant};
 /// later process that takes the pid is another.
 pub type Id = (i32, u64);
 
-/// A sender of `SIGKILL` to a pid, in place of the pinned one
-/// ([`end_session_with`]: a test makes a signal fail with it).
-pub type Sender<'a> = &'a mut dyn FnMut(i32) -> io::Result<()>;
+/// What the cleanup asks of the system: the list of processes, a process's
+/// session, [`Facts`] and [`Pin`], and the signal that ends it. Each is
+/// the system's ([`Kernel`]) unless a test replaces it
+/// ([`end_session_with`]: a test makes a list, a read, a pin or a signal
+/// fail).
+pub trait Os {
+	/// Every process's pid ([`list_processes`]).
+	///
+	/// # Errors
+	///
+	/// As [`list_processes`].
+	fn list(&mut self) -> io::Result<Vec<i32>> {
+		list_processes()
+	}
 
-/// A lister of every process's pid, in place of [`list_processes`]
-/// ([`end_session_with`]: a test makes the list fail with it).
-pub type Lister<'a> = &'a mut dyn FnMut() -> io::Result<Vec<i32>>;
+	/// The session of process `pid` (`getsid`): `None` once it has gone
+	/// (`ESRCH`).
+	///
+	/// # Errors
+	///
+	/// As `getsid`, but `ESRCH`.
+	fn session(&mut self, pid: i32) -> io::Result<Option<i32>> {
+		// SAFETY: getsid takes an integer id.
+		let sid = unsafe { libc::getsid(pid) };
+		if sid >= 0 {
+			return Ok(Some(sid));
+		}
+		let e = io::Error::last_os_error();
+		if e.raw_os_error() == Some(libc::ESRCH) {
+			Ok(None)
+		} else {
+			Err(e)
+		}
+	}
+
+	/// Process `pid`'s [`Facts`] ([`facts`]).
+	///
+	/// # Errors
+	///
+	/// As [`facts`].
+	fn facts(&mut self, pid: i32) -> io::Result<Facts> {
+		facts(pid)
+	}
+
+	/// Pin process `pid` ([`pin`]): `None` once it has gone.
+	///
+	/// # Errors
+	///
+	/// As [`pin`].
+	fn pin(&mut self, pid: i32) -> io::Result<Option<Pin>> {
+		pin(pid)
+	}
+
+	/// Send `SIGKILL` to the process `pin` holds, which `pid` named
+	/// ([`kill_pinned`]): `ESRCH` where the pin names no process any more.
+	///
+	/// # Errors
+	///
+	/// As [`kill_pinned`].
+	fn kill(&mut self, pid: i32, pin: &Pin) -> io::Result<()> {
+		kill_pinned(pin, pid)
+	}
+}
+
+/// The system itself, as [`end_session`] asks it.
+pub struct Kernel;
+
+impl Os for Kernel {}
 
 /// Kill with `SIGKILL` each live process of the session `leader` leads
 /// (but this one) until none is left, or fail at `deadline` naming each one
 /// still there with its last failed signal, and each read that failed
-/// ([`end_with`]).
+/// ([`end_session_with`]).
 ///
 /// # Errors
 ///
@@ -43,46 +110,47 @@ pub type Lister<'a> = &'a mut dyn FnMut() -> io::Result<Vec<i32>>;
 /// is signalled), a process of the session still there at `deadline`, or a
 /// read that failed for a process not confirmed gone.
 pub fn end_session(leader: Id, deadline: Instant) -> Result<(), String> {
-	end_with(leader, deadline, &mut list_processes, &mut |pid, pin| kill_pinned(pin, pid))
+	end_session_with(leader, deadline, &mut Kernel)
 }
 
-/// [`end_session`] listing the processes with `list` and sending each
-/// signal with `send` instead.
+/// [`end_session`], asking `os`: each look lists every process, finds the
+/// session's live ones (asking each process's session first, `getsid`,
+/// which reads no file), pins each one ([`Pin`]), asks its session again
+/// with it pinned, and signals it through the pin.
+///
+/// A process ends the session's account of it once it is gone (not found,
+/// or a zombie), has left the session, or its signal found no process
+/// (`ESRCH`) and a read after it finds it gone, a zombie, or another
+/// process in its pid that is not of the session: a confirmed exit. One
+/// whose signal found no process, yet still runs with its start time,
+/// stays in the account (on macOS a process that ran a new program has a
+/// new pid version, which its pin lacks), and so does a pid that another
+/// process of the session took; the next look pins each again. A signal
+/// that fails otherwise is kept, with the process's identity, until a
+/// later signal to that process succeeds or it is gone. A list, a pin or a
+/// read that fails otherwise, the session asked again among them, is kept
+/// for that look: a look with one is no clean end.
+///
+/// The cleanup ends clean only after two whole looks in a row found no
+/// process of the session and no failed read. One list is a snapshot: a
+/// member can start a child after it and end before the look reads the
+/// member, and on macOS the list can leave out processes started while it
+/// is taken (XNU sizes it before it takes its lock, [`list_processes`]).
+/// Such a child is alive when the next look lists, so the next look finds
+/// it. What two looks still miss is a chain that does that once per look.
+///
+/// At the deadline every process still there is named, with its failure,
+/// and so is each failed read. The first look, and a look after a clean
+/// one, always run whole; the deadline cuts only another look short (which
+/// then names those the look before it found too, and the reads that
+/// failed in it).
 ///
 /// # Errors
 ///
 /// As [`end_session`].
-pub fn end_session_with(
-	leader: Id,
-	deadline: Instant,
-	list: Lister<'_>,
-	send: Sender<'_>,
-) -> Result<(), String> {
-	end_with(leader, deadline, list, &mut |pid, _| send(pid))
-}
-
-/// [`end_session`]: each look lists every process ([`list_processes`]),
-/// finds the session's live ones (asking each process's session first,
-/// `getsid`, which reads no file), pins each one ([`Pin`]), asks its
-/// session again with it pinned, and signals it through the pin.
-///
-/// A process ends the session's account of it once it is gone (not found,
-/// or a zombie) or its signal fails with `ESRCH`: a confirmed exit. A
-/// signal that fails otherwise is kept, with the process's identity, until
-/// a later signal to that process succeeds or it is gone. A list, a pin or
-/// a read that fails otherwise is kept for that look: a look with one is no
-/// clean end. At the deadline every process still there is named, with its
-/// failure, and so is each failed read. The first look always runs whole;
-/// the deadline cuts only a later one short (which then names those the
-/// look before it found too).
-fn end_with(
-	leader: Id,
-	deadline: Instant,
-	list: Lister<'_>,
-	send: &mut dyn FnMut(i32, &Pin) -> io::Result<()>,
-) -> Result<(), String> {
+pub fn end_session_with(leader: Id, deadline: Instant, os: &mut dyn Os) -> Result<(), String> {
 	let (sid, start) = leader;
-	match facts(sid) {
+	match os.facts(sid) {
 		Ok(f) if f.start == start => {},
 		other => {
 			return Err(format!(
@@ -94,25 +162,29 @@ fn end_with(
 	}
 	let this = i32::try_from(std::process::id()).unwrap_or(0);
 	let mut failures: Vec<(Id, io::Error)> = Vec::new();
-	// The processes the last whole look found.
+	// The processes the last whole look found, and the reads that failed
+	// in it.
 	let mut seen: Vec<(Id, String)> = Vec::new();
+	let mut seen_unreadable: Vec<String> = Vec::new();
 	let mut whole = false;
+	// Whole looks in a row that found nothing.
+	let mut clean = 0;
 	loop {
 		let mut there: Vec<(Id, String)> = Vec::new();
 		let mut unreadable: Vec<String> = Vec::new();
 		let mut cut = false;
-		match list() {
+		match os.list() {
 			Err(e) => unreadable.push(format!("the list of processes: {e}")),
 			Ok(pids) => {
 				for pid in pids {
-					if whole && Instant::now() >= deadline {
+					if whole && clean == 0 && Instant::now() >= deadline {
 						cut = true;
 						break;
 					}
 					if pid == this {
 						continue;
 					}
-					match session_of(pid) {
+					match os.session(pid) {
 						Ok(Some(s)) if s == sid => {},
 						Ok(_) => continue,
 						Err(e) => {
@@ -120,7 +192,7 @@ fn end_with(
 							continue;
 						},
 					}
-					let pin = match pin(pid) {
+					let pin = match os.pin(pid) {
 						Ok(Some(pin)) => pin,
 						Ok(None) => continue,
 						Err(e) => {
@@ -128,7 +200,7 @@ fn end_with(
 							continue;
 						},
 					};
-					let facts = match facts(pid) {
+					let facts = match os.facts(pid) {
 						Ok(facts) => facts,
 						Err(e) if gone(&e) => continue,
 						Err(e) => {
@@ -136,24 +208,58 @@ fn end_with(
 							continue;
 						},
 					};
-					// Asked again with the process pinned.
-					if facts.zombie
-						|| !matches!(session_of(pid), Ok(Some(s)) if s == sid)
-						|| !pinned_still(&pin, pid)
-					{
+					if facts.zombie {
 						continue;
 					}
-					let id = (pid, facts.start);
-					match send(pid, &pin) {
-						Ok(()) => failures.retain(|(failed, _)| *failed != id),
-						Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
-							failures.retain(|(failed, _)| *failed != id);
+					// Asked again with the process pinned: one that has gone
+					// or left the session is not the run's to end.
+					match os.session(pid) {
+						Ok(Some(s)) if s == sid => {},
+						Ok(_) => continue,
+						Err(e) => {
+							unreadable.push(format!("{pid}: its session, asked again: {e}"));
 							continue;
 						},
-						Err(e) => {
-							failures.retain(|(failed, _)| *failed != id);
-							failures.push((id, e));
+					}
+					let id = (pid, facts.start);
+					failures.retain(|(failed, _)| *failed != id);
+					match os.kill(pid, &pin) {
+						Ok(()) => {},
+						Err(e) if e.raw_os_error() == Some(libc::ESRCH) => match os.facts(pid) {
+							Ok(now) if now.zombie => continue,
+							Ok(now) if now.start == facts.start => failures.push((
+								id,
+								io::Error::other(
+									"its signal found no process, yet it runs with its start time",
+								),
+							)),
+							// Another process has the pid now: still the run's if
+							// it is of the session.
+							Ok(_) => match os.session(pid) {
+								Ok(Some(s)) if s == sid => failures.push((
+									id,
+									io::Error::other(
+										"its signal found no process, and another process of the session \
+										 has its pid",
+									),
+								)),
+								Ok(_) => continue,
+								Err(e) => {
+									unreadable.push(format!(
+										"{pid}: its session, once another process had its pid: {e}"
+									));
+									continue;
+								},
+							},
+							Err(e) if gone(&e) => continue,
+							Err(e) => {
+								unreadable.push(format!(
+									"{pid}: its state, once its signal found no process: {e}"
+								));
+								continue;
+							},
 						},
+						Err(e) => failures.push((id, e)),
 					}
 					there.push((id, command_line(pid)));
 				}
@@ -163,8 +269,14 @@ fn end_with(
 			whole = true;
 			failures.retain(|(failed, _)| there.iter().any(|(id, _)| id == failed));
 		}
-		if there.is_empty() && unreadable.is_empty() && !cut {
-			return Ok(());
+		let found_none = there.is_empty() && unreadable.is_empty() && !cut;
+		if found_none {
+			clean += 1;
+			if clean == 2 {
+				return Ok(());
+			}
+		} else {
+			clean = 0;
 		}
 		if cut {
 			for one in std::mem::take(&mut seen) {
@@ -172,8 +284,13 @@ fn end_with(
 					there.push(one);
 				}
 			}
+			for one in std::mem::take(&mut seen_unreadable) {
+				if !unreadable.contains(&one) {
+					unreadable.push(one);
+				}
+			}
 		}
-		if cut || Instant::now() >= deadline {
+		if !found_none && (cut || Instant::now() >= deadline) {
 			let named: Vec<String> = there
 				.iter()
 				.map(|(id, command)| {
@@ -198,23 +315,8 @@ fn end_with(
 			));
 		}
 		seen = there;
+		seen_unreadable = unreadable;
 		std::thread::sleep(std::time::Duration::from_millis(5));
-	}
-}
-
-/// The session of process `pid` (`getsid`): `None` once it has gone
-/// (`ESRCH`).
-fn session_of(pid: i32) -> io::Result<Option<i32>> {
-	// SAFETY: getsid takes an integer id.
-	let sid = unsafe { libc::getsid(pid) };
-	if sid >= 0 {
-		return Ok(Some(sid));
-	}
-	let e = io::Error::last_os_error();
-	if e.raw_os_error() == Some(libc::ESRCH) {
-		Ok(None)
-	} else {
-		Err(e)
 	}
 }
 
@@ -239,7 +341,7 @@ pub fn live(pid: i32) -> bool {
 
 /// What is read of a process.
 #[derive(Clone, Copy)]
-struct Facts {
+pub struct Facts {
 	/// A zombie (or, on Linux, a dead process: state `Z` or `X`).
 	zombie: bool,
 	/// When it started, in the platform's own unit: on Linux clock ticks
@@ -248,10 +350,14 @@ struct Facts {
 }
 
 /// Process `pid`'s [`Facts`] from `/proc/PID/stat`: its state and its start
-/// time (the 3rd and 22nd fields). A process that has gone reads
-/// `NotFound` (or `ESRCH`) ([`gone`]).
+/// time (the 3rd and 22nd fields).
+///
+/// # Errors
+///
+/// As the read of the file: a process that has gone reads `NotFound` (or
+/// `ESRCH`) ([`gone`]); a file it cannot parse, `InvalidData`.
 #[cfg(target_os = "linux")]
-fn facts(pid: i32) -> io::Result<Facts> {
+pub fn facts(pid: i32) -> io::Result<Facts> {
 	let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
 	let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("/proc/{pid}/stat: {stat:?}"));
 	let close = stat.rfind(')').ok_or_else(bad)?;
@@ -262,34 +368,70 @@ fn facts(pid: i32) -> io::Result<Facts> {
 	})
 }
 
-/// Process `pid`'s [`Facts`] from its `proc_bsdinfo` (which a zombie has
-/// too). `proc_pidinfo` gives no reason for a refusal: one reads as gone
-/// (`ESRCH`); a test reads only processes of its own user.
+/// Process `pid`'s [`Facts`] from `proc_pidinfo`'s `PROC_PIDTBSDINFO`
+/// (`libc::proc_bsdinfo`), asked with a nonzero argument, which makes XNU
+/// look among the zombies too (`findzomb`, `proc_find_zombref`:
+/// `bsd/kern/proc_info.c:2166-2182`, xnu-11417.140.69): asked with 0, as
+/// [`super::bsd_info`] asks, it reads a zombie as gone (`ESRCH`), so it
+/// read the run's unreaped leader as gone (CI run 50200262473, every
+/// `go_signalled` test on macOS).
+///
+/// # Errors
+///
+/// The lookup's own: a process that has gone reads `ESRCH`; a reply of
+/// another size, `InvalidData`.
 #[cfg(target_os = "macos")]
-fn facts(pid: i32) -> io::Result<Facts> {
-	let info = super::bsd_info(pid).ok_or_else(|| io::Error::from_raw_os_error(libc::ESRCH))?;
+pub fn facts(pid: i32) -> io::Result<Facts> {
+	/// `proc_pidinfo`'s argument for `PROC_PIDTBSDINFO`: nonzero to find
+	/// a zombie too.
+	const ZOMBIES_TOO: u64 = 1;
+	let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+	let want = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
+		.map_err(|_| io::Error::other("proc_bsdinfo's size"))?;
+	// SAFETY: `info` has room for one `proc_bsdinfo`.
+	let got = unsafe {
+		libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, ZOMBIES_TOO, info.as_mut_ptr().cast(), want)
+	};
+	if got <= 0 {
+		return Err(io::Error::last_os_error());
+	}
+	if got != want {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			format!("proc_bsdinfo of {pid}: {got} bytes, not {want}"),
+		));
+	}
+	// SAFETY: proc_pidinfo filled it, as it returned its size.
+	let info = unsafe { info.assume_init() };
 	Ok(Facts {
 		zombie: info.pbi_status == libc::SZOMB,
 		start:  info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
 	})
 }
 
-/// A process held for a signal while it is read.
+/// A process held for its signal, so the signal reaches that process
+/// alone, whatever has its pid by then.
 ///
-/// On Linux its pidfd (`pidfd_open`), taken before its session is asked
-/// again: a signal through it (`pidfd_send_signal`) reaches that process
-/// alone, and none once it has ended (`ESRCH`), whatever took its pid.
+/// On Linux its pidfd (`pidfd_open`): a signal through it
+/// (`pidfd_send_signal`) reaches that process, and none once it has ended
+/// (`ESRCH`). There is no other way: a kernel without `pidfd_open` (before
+/// 5.3) fails the pin, and so the cleanup, rather than signal by pid.
 ///
-/// Where there is no pidfd (macOS; a Linux without `pidfd_open`), its
-/// start time, read again before the signal ([`pinned_still`]): another
-/// process that took the pid started later. That is no pin across the
-/// last step: the process can end and its pid be taken between that
-/// reading and `kill(2)`, and the new process then gets the signal. On
-/// Linux the start time also has only the clock tick's resolution.
-enum Pin {
+/// On macOS its pid version (`p_idversion`, `proc_pidinfo`'s
+/// `PROC_PIDUNIQIDENTIFIERINFO`): the signal goes through an audit token
+/// naming the pid and that version (`proc_signal_with_audittoken`), and
+/// XNU signals the process only while it holds the one with both
+/// (`proc_find_audit_token`, `proc_find_ident`: `bsd/kern/kern_proc.c:437-
+/// 477`; `psignal_by_audit_token`: `bsd/kern/proc_info.c:3564-3625`,
+/// xnu-11417.140.69), else `ESRCH`. A new program gives the process a new
+/// version (`bsd/kern/kern_exec.c:6983-6988`), so a pin from before an
+/// `exec` also reads `ESRCH` ([`end_session_with`] reads the process
+/// again).
+pub enum Pin {
 	#[cfg(target_os = "linux")]
 	Fd(OwnedFd),
-	Started(u64),
+	#[cfg(target_os = "macos")]
+	Version(i32),
 }
 
 /// Pin process `pid` ([`Pin`]): `None` once it has gone.
@@ -306,59 +448,115 @@ fn pin(pid: i32) -> io::Result<Option<Pin>> {
 			return Ok(Some(Pin::Fd(unsafe { OwnedFd::from_raw_fd(fd) })));
 		}
 		let e = io::Error::last_os_error();
-		match e.raw_os_error() {
-			Some(libc::ENOSYS) => {},
-			Some(libc::ESRCH) => return Ok(None),
-			_ => return Err(e),
+		if e.raw_os_error() == Some(libc::ESRCH) {
+			Ok(None)
+		} else {
+			Err(e)
 		}
 	}
-	match facts(pid) {
-		Ok(f) => Ok(Some(Pin::Started(f.start))),
-		Err(e) if gone(&e) => Ok(None),
-		Err(e) => Err(e),
+	#[cfg(target_os = "macos")]
+	{
+		let mut info = std::mem::MaybeUninit::<UniqIdentifierInfo>::zeroed();
+		let want = libc::c_int::try_from(std::mem::size_of::<UniqIdentifierInfo>())
+			.map_err(|_| io::Error::other("proc_uniqidentifierinfo's size"))?;
+		// SAFETY: `info` has room for one `proc_uniqidentifierinfo`.
+		let got = unsafe {
+			libc::proc_pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, info.as_mut_ptr().cast(), want)
+		};
+		if got <= 0 {
+			let e = io::Error::last_os_error();
+			return if e.raw_os_error() == Some(libc::ESRCH) {
+				Ok(None)
+			} else {
+				Err(e)
+			};
+		}
+		if got != want {
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidData,
+				format!("proc_uniqidentifierinfo of {pid}: {got} bytes, not {want}"),
+			));
+		}
+		// SAFETY: proc_pidinfo filled it, as it returned its size.
+		Ok(Some(Pin::Version(unsafe { info.assume_init() }.p_idversion)))
 	}
 }
 
-/// Whether `pid` still names the process `pin` holds: a pidfd always
-/// holds it (a signal to one that ended reaches nothing); a start time
-/// must be the one `pid` has now.
-fn pinned_still(pin: &Pin, pid: i32) -> bool {
-	match pin {
-		#[cfg(target_os = "linux")]
-		Pin::Fd(_) => true,
-		Pin::Started(start) => facts(pid).is_ok_and(|f| f.start == *start),
-	}
+/// `proc_pidinfo`'s flavor for a process's unique ids
+/// (`bsd/sys/proc_info_private.h:150`, xnu-11417.140.69).
+#[cfg(target_os = "macos")]
+const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+/// XNU's `struct proc_uniqidentifierinfo`
+/// (`bsd/sys/proc_info_private.h:45-55`, which says it is API and holds it
+/// at 56 bytes); the libc crate has none.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct UniqIdentifierInfo {
+	p_uuid:             [u8; 16],
+	p_uniqueid:         u64,
+	p_puniqueid:        u64,
+	p_idversion:        i32,
+	p_orig_ppidversion: i32,
+	p_reserve2:         u64,
+	p_reserve3:         u64,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<UniqIdentifierInfo>() == 56);
+
+/// XNU's `audit_token_t` (`val[5]` the pid, `val[7]` its pid version, as
+/// `proc_find_audit_token` reads them).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct AuditToken {
+	val: [u32; 8],
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+	/// libproc's signal by audit token: 0, or the error number.
+	fn proc_signal_with_audittoken(token: *mut AuditToken, sig: libc::c_int) -> libc::c_int;
 }
 
 /// Send `SIGKILL` to the process `pin` holds, which `pid` named.
-fn kill_pinned(pin: &Pin, pid: i32) -> io::Result<()> {
-	let sent = match pin {
+///
+/// # Errors
+///
+/// As `pidfd_send_signal` (Linux) or `proc_signal_with_audittoken`
+/// (macOS): `ESRCH` where the pin names no process any more.
+pub fn kill_pinned(pin: &Pin, pid: i32) -> io::Result<()> {
+	match pin {
 		#[cfg(target_os = "linux")]
 		Pin::Fd(fd) => {
+			let _ = pid;
 			// SAFETY: a pidfd this process holds; no siginfo, no flags.
-			unsafe {
+			let sent = unsafe {
 				libc::syscall(
 					libc::SYS_pidfd_send_signal,
 					fd.as_raw_fd(),
 					libc::SIGKILL,
 					std::ptr::null::<libc::siginfo_t>(),
 					0,
-				) == 0
+				)
+			};
+			if sent == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::last_os_error())
 			}
 		},
-		Pin::Started(_) => {
-			if !pinned_still(pin, pid) {
-				return Err(io::Error::from_raw_os_error(libc::ESRCH));
+		#[cfg(target_os = "macos")]
+		Pin::Version(version) => {
+			let mut token = AuditToken { val: [0; 8] };
+			token.val[5] = pid.cast_unsigned();
+			token.val[7] = version.cast_unsigned();
+			// SAFETY: `token` is one `audit_token_t`.
+			match unsafe { proc_signal_with_audittoken(&raw mut token, libc::SIGKILL) } {
+				0 => Ok(()),
+				e => Err(io::Error::from_raw_os_error(e)),
 			}
-			// SAFETY: kill takes integer ids; see [`Pin`] for what the
-			// re-reading above does not close.
-			unsafe { libc::kill(pid, libc::SIGKILL) == 0 }
 		},
-	};
-	if sent {
-		Ok(())
-	} else {
-		Err(io::Error::last_os_error())
 	}
 }
 
@@ -392,29 +590,84 @@ fn command_line(pid: i32) -> String {
 		.join(" ")
 }
 
-/// Every process's pid (`proc_listallpids`); its error where a call
-/// fails.
+/// Every process's pid (`proc_listallpids`), in a buffer grown until a call
+/// leaves room ([`listed`]); its error where a call fails, a failure that
+/// libproc reports as an empty list among them ([`listallpids_answer`]).
+///
+/// A list that leaves room is not proof that it is whole: XNU lists at most
+/// the number of processes it counted, plus 20, before it took its lock
+/// (`numprocs`, `bsd/kern/proc_info.c:389-401`, xnu-11417.140.69), so more
+/// than 20 processes started meanwhile can be left out of a list that still
+/// leaves room. The cleanup's second clean look is the guard against that
+/// ([`end_session_with`]).
 ///
 /// # Errors
 ///
-/// As `proc_listallpids`.
+/// As `proc_listallpids` and [`listallpids_answer`], or [`listed`].
 #[cfg(target_os = "macos")]
 pub fn list_processes() -> io::Result<Vec<i32>> {
 	// SAFETY: a null buffer asks only for the count.
-	let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-	if count < 0 {
-		return Err(io::Error::last_os_error());
-	}
+	let count = listallpids_answer(unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) })?;
 	// Room for the processes started since the count.
-	let mut pids = vec![0 as libc::pid_t; usize::try_from(count).unwrap_or(0) + 256];
-	let size = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
-	// SAFETY: `pids` has room for `size` bytes.
-	let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-	if n < 0 {
-		return Err(io::Error::last_os_error());
+	listed(count + 256, &mut |pids| {
+		let size = libc::c_int::try_from(std::mem::size_of_val(pids))
+			.map_err(|_| io::Error::other(format!("a list of {} pids", pids.len())))?;
+		// SAFETY: `pids` has room for `size` bytes.
+		listallpids_answer(unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) })
+	})
+}
+
+/// The number of pids `n` that `proc_listallpids` returned, or the
+/// failure it stands for. libproc returns 0, not -1, when the system call
+/// fails (its `proc_listpids` turns the -1 into 0:
+/// `libsyscall/wrappers/libproc/libproc.c:45-73`, xnu-11417.140.69), and a
+/// real list holds this process at least, so 0 is a failure as a negative
+/// count is.
+///
+/// # Errors
+///
+/// `n` 0 or below, with the error number set then.
+pub fn listallpids_answer(n: libc::c_int) -> io::Result<usize> {
+	match usize::try_from(n) {
+		Ok(n) if n > 0 => Ok(n),
+		_ => Err(io::Error::other(format!(
+			"proc_listallpids returned {n} (the error number then: {})",
+			io::Error::last_os_error()
+		))),
 	}
-	pids.truncate(usize::try_from(n).unwrap_or(0).min(pids.len()));
-	Ok(pids)
+}
+
+/// How many times [`listed`] asks, doubling the buffer each time.
+const LIST_TRIES: usize = 8;
+
+/// The pids `fill` writes into a buffer of `room` of them (it returns how
+/// many it wrote), asked again with twice the room while a call fills the
+/// buffer: a full buffer may have left processes out (XNU's
+/// `proc_listpids` stops at the buffer's end and returns success,
+/// `bsd/kern/proc_info.c:465-467`, xnu-11417.140.69). A call that leaves
+/// room is taken as it is, which is no proof that no process was left out
+/// ([`list_processes`]).
+///
+/// # Errors
+///
+/// As `fill`; and when each of [`LIST_TRIES`] calls filled its buffer.
+pub fn listed(
+	mut room: usize,
+	fill: &mut dyn FnMut(&mut [i32]) -> io::Result<usize>,
+) -> io::Result<Vec<i32>> {
+	for _ in 0..LIST_TRIES {
+		let mut pids = vec![0; room.max(1)];
+		let n = fill(&mut pids)?;
+		if n < pids.len() {
+			pids.truncate(n);
+			return Ok(pids);
+		}
+		room = pids.len().saturating_mul(2);
+	}
+	Err(io::Error::other(format!(
+		"each of {LIST_TRIES} lists of the processes filled its buffer, the last of {} pids",
+		room / 2
+	)))
 }
 
 /// The command name of process `pid` (`proc_bsdinfo`'s `pbi_comm`); empty

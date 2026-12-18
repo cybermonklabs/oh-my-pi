@@ -4980,17 +4980,21 @@ const SENT: &str = "until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done";
 /// A command that must die of the signal, which makes `mark` (a shell word,
 /// such as `"$F"`) once it is ready: it blocks `INT` (Perl's
 /// `sigprocmask`), opens the FIFO the run holds open (`$F.fifo`, which
-/// opens at once while the run holds it), and only then makes `mark`, so a
-/// run that waits for `mark` signals a command whose mask is set. It polls
-/// for `$F.sent`, which [`Run::go_signalled`] makes once its one signal has
-/// been sent, then unblocks `INT`, so a pending `INT`, at its default, ends
-/// it there: natively 0 to 10 ms after the send (its poll's period), not at
-/// the send. Where no `INT` is pending (ignored, or sent to the shell alone)
-/// it reads the FIFO it opened to its end, which comes once the run drops
-/// its end after the send, and ends with status 0. It forks nothing (it
-/// polls by `select`), so no child of its own whose end its shell could
-/// read as the signal's answer ([`SENT`]), and no time bound to outlast the
-/// run.
+/// opens at once while the run holds it), reads its own mask back and
+/// writes into `mark` whether it has `INT` (`masked`), and only then
+/// publishes `mark` whole (a rename), so a run that waits for `mark`
+/// signals a command whose mask is set, and the mark says what the mask
+/// was when it was published. It polls for `$F.sent`, which
+/// [`Run::go_signalled`] makes once its one signal has been sent, writes
+/// whether `INT` is pending then into `mark` with `.pending` added
+/// (`sigpending`), then unblocks `INT`, so a pending `INT`, at its
+/// default, ends it there: natively 0 to 10 ms after the send (its poll's
+/// period), not at the send. Where no `INT` is pending (ignored, or sent
+/// to the shell alone) it reads the FIFO it opened to its end, which comes
+/// once the run drops its end after the send, and ends with status 0. It
+/// forks nothing (it polls by `select`), so no child of its own whose end
+/// its shell could read as the signal's answer ([`SENT`]), and no time
+/// bound to outlast the run.
 ///
 /// So the command dies of the run's signal only once the signal has been
 /// sent to every process of the run, its shell among them. gVisor sends a
@@ -5012,16 +5016,26 @@ const SENT: &str = "until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done";
 fn blocks(mark: &str) -> String {
 	format!(
 		"/usr/bin/perl -MPOSIX -e \"sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGINT)); open(my \
-		 \\$f, q(<), \\$ARGV[2]) or die; open(my \\$m, q(>), \\$ARGV[0]) or die; close(\\$m); \
-		 select(undef, undef, undef, 0.01) until -e \\$ARGV[1]; sigprocmask(SIG_UNBLOCK, \
-		 POSIX::SigSet->new(SIGINT)); 1 while <\\$f>\" {mark} \"$F.sent\" \"$F.fifo\""
+		 \\$f, q(<), \\$ARGV[2]) or die; my \\$s = POSIX::SigSet->new; sigprocmask(SIG_BLOCK, \
+		 POSIX::SigSet->new, \\$s); open(my \\$m, q(>), qq(\\$ARGV[0].tmp)) or die; print {{\\$m}} \
+		 (\\$s->ismember(SIGINT) ? qq(masked\\n) : qq(unmasked\\n)); close(\\$m); \
+		 rename(qq(\\$ARGV[0].tmp), \\$ARGV[0]) or die; select(undef, undef, undef, 0.01) until -e \
+		 \\$ARGV[1]; sigpending(\\$s); open(my \\$p, q(>), qq(\\$ARGV[0].pending)) or die; print \
+		 {{\\$p}} (\\$s->ismember(SIGINT) ? qq(pending\\n) : qq(none\\n)); close(\\$p); \
+		 sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new(SIGINT)); 1 while <\\$f>\" {mark} \"$F.sent\" \
+		 \"$F.fifo\""
 	)
 }
 
 /// The command [`blocks`] makes holds `INT` from the moment it makes its
-/// mark: an `INT` sent to it the moment `$F` exists leaves it running until
-/// `$F.sent` exists, then it dies of that `INT`. So a run that waits for
-/// `$F` signals a command whose mask is set, whatever else it observed.
+/// mark: the mark it publishes says its mask had `INT` then (`masked`, the
+/// command's own reading of its mask, so it is true whatever the timing),
+/// an `INT` sent once the mark exists is pending in the command when
+/// `$F.sent` appears (its own `sigpending`, which a command that died of
+/// that `INT` at once never writes), and it dies of that `INT` once
+/// `$F.sent` exists. So a run that waits for `$F` signals a command whose
+/// mask is set. On Linux and macOS alike: the command reads its own mask,
+/// which no other process can read on macOS.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_command_that_must_die_holds_int_from_its_mark_on() {
@@ -5040,14 +5054,18 @@ fn the_command_that_must_die_holds_int_from_its_mark_on() {
 		assert!(Instant::now() < deadline, "the command never made its mark");
 		std::thread::yield_now();
 	}
+	let mark = fs::read_to_string(&started).expect("read the mark");
 	// SAFETY: kill takes integer ids; the child is not reaped yet.
 	assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0, "signal the command");
-	std::thread::sleep(Duration::from_millis(200));
-	let lived = pty_support::live(pid);
 	fs::File::create(started.with_extension("sent")).expect("mark the signal sent");
 	drop(held);
 	let status = command.wait().expect("reap the command");
-	assert!(lived, "the command died of an INT sent once it had made its mark: {status:?}");
+	let pending = fs::read_to_string(started.with_extension("pending")).unwrap_or_default();
+	assert_eq!(mark, "masked\n", "the command published its mark before its mask had INT");
+	assert_eq!(
+		pending, "pending\n",
+		"the INT sent once the mark existed was not pending in the command when $F.sent appeared"
+	);
 	assert_eq!(status.signal(), Some(libc::SIGINT), "the command ended by {status:?}");
 }
 
@@ -5267,67 +5285,398 @@ fn cat_leading_a_session(hold: &Path) -> (std::process::Child, pty_support::Id) 
 /// A signal the cleanup fails to send fails it, naming the process and the
 /// failure, rather than reading as a clean end: a `/bin/cat` leading a
 /// session of its own, reading the held FIFO, whose every signal fails
-/// (`EPERM`, a sender the test gives), is named and still runs; a cleanup
-/// that sends the signal ends it ([`pty_support::end_session_with`]). The
-/// first look runs whole whatever its deadline, so a short one still names
-/// the process.
+/// (`EPERM`, an [`pty_support::Os`] the test gives), is named and still
+/// runs; a cleanup that sends the signal ends it
+/// ([`pty_support::end_session_with`]). The first look runs whole whatever
+/// its deadline, so a short one still names the process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_failed_signal_fails_the_cleanup_naming_it() {
-	let dir = tempfile::tempdir().expect("a directory for the FIFO");
-	let hold = dir.path().join("hold");
-	let held = held_fifo(&hold);
-	let (mut cat, leader) = cat_leading_a_session(&hold);
-	let refused = pty_support::end_session_with(
-		leader,
-		Instant::now() + Duration::from_millis(300),
-		&mut pty_support::list_processes,
-		&mut |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
-	);
-	let lived = pty_support::live(leader.0);
-	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
-	let status = cat.wait().expect("reap cat");
-	drop(held);
+	struct Refusing;
+	impl pty_support::Os for Refusing {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::EPERM))
+		}
+	}
 	let refusal = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
-	let failure = refused.expect_err("a cleanup whose every signal failed ended clean");
+	let (failure, leader) = cleanup_of_a_cat(&mut Refusing);
 	assert!(
 		failure.contains(&leader.0.to_string()) && failure.contains(&refusal),
 		"the cleanup's failure names not process {} and its refusal: {failure}",
 		leader.0
 	);
-	assert!(lived, "process {} ended though no signal reached it", leader.0);
-	assert!(ended.is_ok(), "the cleanup that sent the signal failed: {ended:?}");
-	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
 }
 
 /// A cleanup that cannot list the processes fails, naming the failure,
-/// rather than reading as a clean end: with the list failing (`EMFILE`, a
-/// lister the test gives) a `/bin/cat` leading a session of its own runs on
-/// and the cleanup names the error; a cleanup that lists ends it
-/// ([`pty_support::end_session_with`]).
+/// rather than reading as a clean end: with the list failing (`EMFILE`, an
+/// [`pty_support::Os`] the test gives) a `/bin/cat` leading a session of
+/// its own runs on and the cleanup names the error; a cleanup that lists
+/// ends it ([`pty_support::end_session_with`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_cleanup_that_cannot_list_the_processes_fails() {
+	struct Blind;
+	impl pty_support::Os for Blind {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut Blind);
+	assert!(failure.contains(&error), "the cleanup's failure names not the list's error: {failure}");
+}
+
+/// A session that cannot be read when the cleanup asks it again, with the
+/// process pinned, leaves the process unaccounted for: no clean end. The
+/// session of a `/bin/cat` leading a session of its own reads `EIO` when
+/// it is asked right after the `cat`'s state was read, which is the ask
+/// again (an [`pty_support::Os`] the test gives); the cleanup names the
+/// error, and the `cat` runs on until a cleanup that reads it ends it
+/// ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_ask_a_session_again_fails() {
+	struct AskedAgain {
+		/// The process whose state was read last, until a session is asked.
+		read: Option<i32>,
+	}
+	impl pty_support::Os for AskedAgain {
+		fn session(&mut self, pid: i32) -> std::io::Result<Option<i32>> {
+			if self.read.take() == Some(pid) {
+				return Err(std::io::Error::from_raw_os_error(libc::EIO));
+			}
+			pty_support::Os::session(&mut pty_support::Kernel, pid)
+		}
+
+		fn facts(&mut self, pid: i32) -> std::io::Result<pty_support::Facts> {
+			self.read = Some(pid);
+			pty_support::Os::facts(&mut pty_support::Kernel, pid)
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut AskedAgain { read: None });
+	assert!(
+		failure.contains("asked again") && failure.contains(&error),
+		"the cleanup's failure names not the session asked again: {failure}"
+	);
+}
+
+/// A signal that finds no process (`ESRCH`) ends the cleanup's account of
+/// a process only once a read after it finds it gone: one still running
+/// with its start time stays in it (on macOS a pin from before an `exec`
+/// finds no process). With every signal finding no process (an
+/// [`pty_support::Os`] the test gives), a `/bin/cat` leading a session of
+/// its own is named at the deadline and runs on until a cleanup that
+/// signals it ends it ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_signal_that_finds_no_process_ends_no_account_of_one_running() {
+	struct Missing;
+	impl pty_support::Os for Missing {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+		}
+	}
+	let (failure, leader) = cleanup_of_a_cat(&mut Missing);
+	assert!(
+		failure.contains(&leader.0.to_string()) && failure.contains("found no process, yet it runs"),
+		"the cleanup's failure names not process {} its signal missed: {failure}",
+		leader.0
+	);
+}
+
+/// A process whose signal found no process, and whose state cannot be
+/// read after it, is unaccounted for: no clean end. Every signal finds no
+/// process and the read after it fails (`EIO`, an [`pty_support::Os`] the
+/// test gives); the cleanup names that read, and a `/bin/cat` leading a
+/// session of its own runs on until a cleanup that signals it ends it
+/// ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_read_a_process_its_signal_missed_fails() {
+	struct MissedUnread {
+		missed: bool,
+	}
+	impl pty_support::Os for MissedUnread {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			self.missed = true;
+			Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+		}
+
+		fn facts(&mut self, pid: i32) -> std::io::Result<pty_support::Facts> {
+			if std::mem::take(&mut self.missed) {
+				return Err(std::io::Error::from_raw_os_error(libc::EIO));
+			}
+			pty_support::Os::facts(&mut pty_support::Kernel, pid)
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut MissedUnread { missed: false });
+	assert!(
+		failure.contains("once its signal found no process") && failure.contains(&error),
+		"the cleanup's failure names not the read after the missed signal: {failure}"
+	);
+}
+
+/// The cleanup, asking `os`, of the session of a `/bin/cat` leading it and
+/// reading a held FIFO, with a 300 ms deadline: its failure, which a test
+/// requires, and the `cat`'s identity. The `cat` must still run after it,
+/// and a cleanup asking the system must then end it with `SIGKILL`; where
+/// that cleanup fails, the test kills its own `cat` (an unreaped child)
+/// before it reports, so the failure cannot hang it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_of_a_cat(os: &mut dyn pty_support::Os) -> (String, pty_support::Id) {
 	let dir = tempfile::tempdir().expect("a directory for the FIFO");
 	let hold = dir.path().join("hold");
 	let held = held_fifo(&hold);
 	let (mut cat, leader) = cat_leading_a_session(&hold);
-	let blind = pty_support::end_session_with(
-		leader,
-		Instant::now() + Duration::from_millis(300),
-		&mut || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
-		&mut |_| Ok(()),
-	);
+	let first =
+		pty_support::end_session_with(leader, Instant::now() + Duration::from_millis(300), os);
 	let lived = pty_support::live(leader.0);
 	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	if ended.is_err() {
+		let _ = cat.kill();
+	}
 	let status = cat.wait().expect("reap cat");
 	drop(held);
-	let error = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
-	let failure = blind.expect_err("a cleanup that could not list the processes ended clean");
-	assert!(failure.contains(&error), "the cleanup's failure names not the list's error: {failure}");
-	assert!(lived, "process {} ended though the cleanup listed nothing", leader.0);
-	assert!(ended.is_ok(), "the cleanup that listed failed: {ended:?}");
+	let failure = first.expect_err("the cleanup ended clean");
+	assert!(lived, "process {} ended though no signal reached it: {failure}", leader.0);
+	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
 	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+	(failure, leader)
+}
+
+/// A pin that fails (here `ENOSYS`, as `pidfd_open` on a kernel before
+/// 5.3, from an [`pty_support::Os`] the test gives) fails the cleanup,
+/// naming it, and signals nothing: a `/bin/cat` leading a session of its
+/// own runs on until a cleanup that pins it ends it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_pin_a_process_fails() {
+	struct Unpinned;
+	impl pty_support::Os for Unpinned {
+		fn pin(&mut self, _: i32) -> std::io::Result<Option<pty_support::Pin>> {
+			Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::ENOSYS).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut Unpinned);
+	assert!(
+		failure.contains("its pin") && failure.contains(&error),
+		"the cleanup's failure names not the pin's error: {failure}"
+	);
+}
+
+/// A signal that finds no process (`ESRCH`) while another process of the
+/// session has the pid keeps the pid in the cleanup's account: the old
+/// identity is gone, but a member has its pid. Every signal finds no
+/// process, and the read after it gives another live process (the test's
+/// own, which has another start time), whose session, asked of the `cat`'s
+/// pid, is the `cat`'s (an [`pty_support::Os`] the test gives); the
+/// cleanup names the pid at the deadline, and a `/bin/cat` leading a
+/// session of its own runs on until a cleanup that signals it ends it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_member_that_took_a_missed_pid_stays_in_the_account() {
+	struct Replaced {
+		missed: bool,
+	}
+	impl pty_support::Os for Replaced {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			self.missed = true;
+			Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+		}
+
+		fn facts(&mut self, pid: i32) -> std::io::Result<pty_support::Facts> {
+			if std::mem::take(&mut self.missed) {
+				let this = i32::try_from(std::process::id()).expect("a pid");
+				return pty_support::Os::facts(&mut pty_support::Kernel, this);
+			}
+			pty_support::Os::facts(&mut pty_support::Kernel, pid)
+		}
+	}
+	let (failure, leader) = cleanup_of_a_cat(&mut Replaced { missed: false });
+	assert!(
+		failure.contains(&leader.0.to_string())
+			&& failure.contains("another process of the session has its pid"),
+		"the cleanup's failure names not pid {}, which a member took: {failure}",
+		leader.0
+	);
+}
+
+/// A kill through a stale pin reaches no process: a pid version one past a
+/// live `/bin/cat`'s own makes XNU find no process (`ESRCH`), and the `cat`
+/// runs on until a cleanup that pins it again ends it
+/// ([`pty_support::kill_pinned`]).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_kill_through_a_stale_pin_reaches_no_process() {
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	let pin = pty_support::Os::pin(&mut pty_support::Kernel, leader.0);
+	let stale = match &pin {
+		Ok(Some(pty_support::Pin::Version(version))) => Some(pty_support::kill_pinned(
+			&pty_support::Pin::Version(version.wrapping_add(1)),
+			leader.0,
+		)),
+		_ => None,
+	};
+	let lived = pty_support::live(leader.0);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	if ended.is_err() {
+		let _ = cat.kill();
+	}
+	let status = cat.wait().expect("reap cat");
+	drop(held);
+	let stale =
+		stale.unwrap_or_else(|| panic!("no pin of the cat: {:?}", pin.as_ref().map(Option::is_some)));
+	assert_eq!(
+		stale.as_ref().err().and_then(std::io::Error::raw_os_error),
+		Some(libc::ESRCH),
+		"the kill through a stale pin gave {stale:?}"
+	);
+	assert!(lived, "the cat died of a kill through a stale pin");
+	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// What `proc_listallpids` returns is a count only above 0: libproc turns
+/// a failed system call into 0 (`libproc.c:45-73`), and a real list holds
+/// the caller at least, so 0 and a negative count are both errors
+/// ([`pty_support::listallpids_answer`], which macOS's list reads every
+/// answer through).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_list_of_none_is_a_failure() {
+	assert_eq!(pty_support::listallpids_answer(3).ok(), Some(3), "a list of 3");
+	for n in [0, -1] {
+		assert!(
+			pty_support::listallpids_answer(n).is_err(),
+			"proc_listallpids's answer {n} read as a list"
+		);
+	}
+}
+
+/// A member that starts a child after a look's list and ends before that
+/// look reads it leaves the child out of that look: the cleanup ends clean
+/// only after two looks in a row found nothing, so the next look finds the
+/// child and ends it. A `/bin/sh` leading a session of its own starts a
+/// member and ends (it stays unreaped); the member waits on a FIFO. An
+/// [`pty_support::Os`] the test gives lets the member go once the first
+/// list is taken, and returns that list once the member has started a
+/// `/bin/cat` reading the held FIFO and ended
+/// ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_child_started_after_a_list_is_found_by_the_next_look() {
+	use std::{io::Write as _, os::unix::process::CommandExt as _};
+	struct LateFork {
+		go:     fs::File,
+		member: libc::pid_t,
+		child:  std::path::PathBuf,
+		fired:  bool,
+	}
+	impl pty_support::Os for LateFork {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			let pids = pty_support::Os::list(&mut pty_support::Kernel)?;
+			if !std::mem::replace(&mut self.fired, true) {
+				self.go.write_all(b"go\n").expect("let the member go");
+				let deadline = Instant::now() + TIMEOUT;
+				while pty_support::live(self.member)
+					|| fs::read_to_string(&self.child).map_or(true, |c| c.trim().is_empty())
+				{
+					assert!(Instant::now() < deadline, "the member never started its child and ended");
+					std::thread::sleep(Duration::from_millis(5));
+				}
+			}
+			Ok(pids)
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let go_path = dir.path().join("go");
+	let go = held_fifo(&go_path);
+	let member_file = dir.path().join("member");
+	let child_file = dir.path().join("child");
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell
+		.args([
+			"-c",
+			"/bin/sh -c 'echo $$ >\"$M\"; read x <\"$G\"; /bin/cat \"$H\" >/dev/null 2>&1 & echo $! \
+			 >\"$C\"' & exit 0",
+		])
+		.env("H", &hold)
+		.env("G", &go_path)
+		.env("M", &member_file)
+		.env("C", &child_file);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	let deadline = Instant::now() + TIMEOUT;
+	let member = loop {
+		if let Some(member) = fs::read_to_string(&member_file)
+			.ok()
+			.and_then(|m| m.trim().parse().ok())
+		{
+			break member;
+		}
+		assert!(Instant::now() < deadline, "the member never started");
+		std::thread::sleep(Duration::from_millis(5));
+	};
+	let mut os = LateFork { go, member, child: child_file.clone(), fired: false };
+	let ended = pty_support::end_session_with(leader, Instant::now() + TIMEOUT, &mut os);
+	let child: Option<libc::pid_t> = fs::read_to_string(&child_file)
+		.ok()
+		.and_then(|c| c.trim().parse().ok());
+	let child_lives = child.is_some_and(pty_support::live);
+	if child_lives {
+		let _ = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	}
+	shell.wait().expect("reap the shell");
+	drop(held);
+	assert!(ended.is_ok(), "the cleanup failed: {ended:?}");
+	assert!(child.is_some(), "the member wrote no child");
+	assert!(
+		!child_lives,
+		"the cleanup ended clean with {child:?}, started after its first list, still running"
+	);
+}
+
+/// A list of processes whose call fills its buffer is asked again with
+/// twice the room, since a full buffer may have left processes out
+/// ([`pty_support::listed`], which macOS's list takes: XNU's
+/// `proc_listpids` stops at the buffer's end and returns success); one that
+/// fills every buffer fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_list_that_fills_its_buffer_is_asked_again() {
+	let mut rooms = Vec::new();
+	let listed = pty_support::listed(4, &mut |pids| {
+		rooms.push(pids.len());
+		if rooms.len() < 3 {
+			pids.fill(7);
+			Ok(pids.len())
+		} else {
+			pids[..3].copy_from_slice(&[1, 2, 3]);
+			Ok(3)
+		}
+	});
+	assert_eq!(listed.ok(), Some(vec![1, 2, 3]), "the list, asked with rooms {rooms:?}");
+	assert_eq!(rooms, [4, 8, 16], "the rooms the list was asked with");
+	let full = pty_support::listed(4, &mut |pids| Ok(pids.len()));
+	assert!(full.is_err(), "a list that filled every buffer read as whole: {full:?}");
 }
 
 /// A session's id names it only while its leader is unreaped: once the
@@ -5353,6 +5702,60 @@ fn a_cleanup_refuses_a_session_whose_leader_is_reaped() {
 		failure.contains("gone"),
 		"the cleanup's failure says not its leader is gone: {failure}"
 	);
+}
+
+/// A session whose leader has ended but is unreaped is still the run's to
+/// end: the leader keeps its pid and start time as a zombie, and the
+/// cleanup reads them so (on macOS through `proc_pidinfo`'s
+/// `PROC_PIDTBSDINFO` asked with a nonzero argument, which finds a zombie
+/// too; asked with 0 it reads one as gone), and ends each member. A
+/// `/bin/sh` leading a session of its own starts a `/bin/cat` reading the
+/// held FIFO and ends; while it is unreaped the cleanup ends the `cat` and
+/// succeeds ([`pty_support::end_session`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_ends_the_session_of_an_unreaped_leader() {
+	use std::os::unix::process::CommandExt as _;
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell
+		.args(["-c", "/bin/cat \"$1\" >/dev/null 2>&1 & echo $!", "sh"])
+		.arg(&hold)
+		.stdout(std::process::Stdio::piped());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	let mut line = String::new();
+	std::io::BufRead::read_line(
+		&mut std::io::BufReader::new(shell.stdout.take().expect("the shell's output")),
+		&mut line,
+	)
+	.expect("read cat's pid");
+	let cat: libc::pid_t = line.trim().parse().expect("cat's pid");
+	let deadline = Instant::now() + TIMEOUT;
+	while pty_support::live(pid) {
+		assert!(Instant::now() < deadline, "the shell never ended");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let zombie = pty_support::process_id(pid);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	let cat_lives = pty_support::live(cat);
+	shell.wait().expect("reap the shell");
+	drop(held);
+	assert_eq!(zombie, Some(leader), "the unreaped shell read as another process, or none");
+	assert!(ended.is_ok(), "the cleanup of an unreaped leader's session failed: {ended:?}");
+	assert!(!cat_lives, "the cleanup left the session's cat {cat} running");
 }
 
 /// Run each case under obash and, where it exists, the real shell: both
