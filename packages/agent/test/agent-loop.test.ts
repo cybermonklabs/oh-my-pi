@@ -6926,28 +6926,29 @@ describe("agentLoop passive additionalContext", () => {
 		expect(text).toContain("stop_reason: length");
 		expect(text).toMatch(/split|chunk/i);
 	});
+	const replySchema = type({ text: "string" });
+	const cutReplyTool: AgentTool<typeof replySchema> = {
+		name: "reply",
+		label: "Reply",
+		description: "Reply tool",
+		parameters: replySchema,
+		async execute() {
+			throw new Error("cut calls must not execute");
+		},
+	};
+	const cut = (n: number): MockResponse => ({
+		content: [{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } }],
+		stopReason: "length",
+	});
+	const silentPause: MockResponse = { content: [], stopReason: "stop", stopDetails: { type: "pause_turn" } };
 	it("ends the run on a length turn after three cut-call continuations in a row", async () => {
-		const schema = type({ text: "string" });
-		const tool: AgentTool<typeof schema> = {
-			name: "reply",
-			label: "Reply",
-			description: "Reply tool",
-			parameters: schema,
-			async execute() {
-				throw new Error("cut calls must not execute");
-			},
-		};
-		const cut = (n: number): MockResponse => ({
-			content: [{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } }],
-			stopReason: "length",
-		});
 		const mock = createMockModel({
 			responses: [cut(1), cut(2), cut(3), cut(4), cut(5), cut(6), { content: ["done"] }],
 		});
 
 		const messages = await agentLoop(
 			[createUserMessage("reply")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
 			{ model: mock.model, convertToLlm: identityConverter },
 			undefined,
 			mock.stream,
@@ -6965,21 +6966,7 @@ describe("agentLoop passive additionalContext", () => {
 		expect(messages.findLast(m => m.role === "assistant")).toMatchObject({ stopReason: "length" });
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
 	});
-	it("restarts the cut-call continuation count after a reply that is not a cut-call length turn", async () => {
-		const schema = type({ text: "string" });
-		const tool: AgentTool<typeof schema> = {
-			name: "reply",
-			label: "Reply",
-			description: "Reply tool",
-			parameters: schema,
-			async execute() {
-				throw new Error("cut calls must not execute");
-			},
-		};
-		const cut = (n: number): MockResponse => ({
-			content: [{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } }],
-			stopReason: "length",
-		});
+	it("restarts the cut-call continuation count after a text reply and a follow-up", async () => {
 		const mock = createMockModel({
 			responses: [
 				cut(1),
@@ -6997,7 +6984,7 @@ describe("agentLoop passive additionalContext", () => {
 
 		const messages = await agentLoop(
 			[createUserMessage("reply")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
 			{
 				model: mock.model,
 				convertToLlm: identityConverter,
@@ -7023,20 +7010,6 @@ describe("agentLoop passive additionalContext", () => {
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
 	});
 	it("restarts the cut-call continuation count for new input after the cap ends a run of cuts", async () => {
-		const schema = type({ text: "string" });
-		const tool: AgentTool<typeof schema> = {
-			name: "reply",
-			label: "Reply",
-			description: "Reply tool",
-			parameters: schema,
-			async execute() {
-				throw new Error("cut calls must not execute");
-			},
-		};
-		const cut = (n: number): MockResponse => ({
-			content: [{ type: "toolCall", id: `cut-${n}`, name: "reply", arguments: { text: "The sea" } }],
-			stopReason: "length",
-		});
 		const mock = createMockModel({
 			responses: [cut(1), cut(2), cut(3), cut(4), cut(5), cut(6), cut(7), cut(8), { content: ["done"] }],
 		});
@@ -7044,7 +7017,7 @@ describe("agentLoop passive additionalContext", () => {
 
 		const messages = await agentLoop(
 			[createUserMessage("reply")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
 			{
 				model: mock.model,
 				convertToLlm: identityConverter,
@@ -7068,6 +7041,71 @@ describe("agentLoop passive additionalContext", () => {
 			"cut-8",
 		]);
 		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-8" });
+	});
+	it("does not restart the cut-call continuation count on a pause with no visible text", async () => {
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				silentPause,
+				cut(2),
+				silentPause,
+				cut(3),
+				silentPause,
+				cut(4),
+				silentPause,
+				cut(5),
+				silentPause,
+				cut(6),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// A silent pause is no progress, so the cuts around it still count in a row: the run ends
+		// on the fourth cut, after three pauses.
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+	it("restarts the cut-call continuation count on a pause with visible text", async () => {
+		const mock = createMockModel({
+			responses: [
+				cut(1),
+				cut(2),
+				cut(3),
+				{ content: ["Still reading the files."], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				cut(4),
+				cut(5),
+				cut(6),
+				cut(7),
+				{ content: ["done"] },
+			],
+		});
+
+		const messages = await agentLoop(
+			[createUserMessage("reply")],
+			{ systemPrompt: [""], messages: [], tools: [cutReplyTool] },
+			{ model: mock.model, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		).result();
+
+		// Visible text is progress the person sees, so the cuts after it get their own three
+		// continuations: three cuts, the pause, then four cuts.
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
 	});
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const toolSchema = type({ value: "string" });
