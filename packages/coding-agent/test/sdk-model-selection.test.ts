@@ -1853,6 +1853,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					 * walks).
 					 */
 					failover?: { failing: string[]; requests: string[] };
+					/**
+					 * The target names `runtime-provider`, which only `providerExtension` registers: every path loads it, and
+					 * the launch (`buildCliSessionOptions`, main.ts) must defer the target until extensions load and resolve
+					 * it through main.ts' own `deferredPrewalk`.
+					 */
+					extension?: boolean;
 				}
 				/** The two runtime failures a failover row runs, as a provider's error reads. */
 				const runtimeFailures = [
@@ -1923,7 +1929,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				};
 				/**
 				 * What `path` arms for a case's target and the kind of message it gave; with `returnsTo`, the model the
-				 * session asks after the handoff once that provider has credentials.
+				 * session asks after the handoff once that provider has credentials; for the launch, whether main.ts deferred
+				 * the target until extensions load.
 				 */
 				const decide = (prewalkCase: PrewalkCase, path: Path) =>
 					withoutAmbientCredentials(async () => {
@@ -1964,6 +1971,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						const { session } = await createAgentSession({
 							...options,
 							...sessionOptions,
+							extensions: prewalkCase.extension ? [providerExtension] : [],
 							toolNames: prewalkCase.returnsTo ? ["read", "write"] : ["read"],
 							authStorage,
 							modelRegistry,
@@ -1990,7 +1998,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							const returned = prewalkCase.returnsTo
 								? await handOffThenCredentials(session, authStorage, prewalkCase.returnsTo.provider)
 								: undefined;
-							return { outcome, returned };
+							return { outcome, returned, deferredByMain: options.deferredPrewalk !== undefined };
 						} finally {
 							await session.dispose();
 							vi.restoreAllMocks();
@@ -2095,6 +2103,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						for (const path of ["launch", "deferred"] as const) {
 							const launched = await decide(prewalkCase, path);
 							check(label, path, launched.outcome, typed.outcome, prewalkCase.expected);
+							if (path === "launch" && prewalkCase.extension) {
+								check(
+									label,
+									"launch, main.ts deferred it",
+									launched.deferredByMain ? "deferred" : "resolved at once",
+									undefined,
+									"deferred",
+								);
+							}
 							if (returnsTo) {
 								check(
 									label,
@@ -2133,6 +2150,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				// keyed, `--model default` starts on `cursor/default`).
 				test("every target shape the reviews have used gives its expected outcome on every path", async () => {
 					const keyedOpenai = "openai/gpt-4o";
+					/** A model only `providerExtension` registers. */
+					const runtimeModel = "runtime-provider/runtime-model";
 					const row = (
 						fields: Pick<PrewalkCase, "name" | "target" | "expected"> & Partial<PrewalkCase>,
 					): PrewalkCase => ({ roles: {}, chains: {}, disabledProviders: [], keys: [], ...fields });
@@ -2260,6 +2279,37 @@ describe("createAgentSession deferred model pattern resolution", () => {
 								failover: { failing: [keyedOpenai, keyed], requests: [keyedOpenai, keyed, chainEntry] },
 							}),
 						),
+						// A target an extension's provider serves, through the real launch: main.ts defers it until extensions
+						// load and resolves it with its own `deferredPrewalk` (the deferred column builds that by hand). With
+						// `--model openai/gpt-4` rewriting `default`, a bare `default` and a role naming `@default` must still
+						// read `default` as the launch read it.
+						row({
+							name: "extension: review names the extension's model",
+							target: "@review",
+							roles: { review: runtimeModel },
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
+						row({
+							name: "extension: default names the extension's model",
+							target: "default",
+							roles: { default: runtimeModel },
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
+						row({
+							name: "extension: review names @default, the extension's model",
+							target: "@review",
+							roles: { review: "@default", default: runtimeModel },
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
+						row({
+							name: "extension: list, the extension's model, then keyed",
+							target: `${runtimeModel},${keyedOpenai}`,
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
 					]);
 				}, 1_800_000);
 			});
