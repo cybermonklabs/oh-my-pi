@@ -1293,6 +1293,7 @@ impl Utility for Xargs {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::host::CommandQueue;
 
 	fn make_arg_init(s: &str) -> Argument {
 		Argument { arg: s.to_owned().into(), kind: ArgumentKind::Initial }
@@ -2066,6 +2067,124 @@ mod tests {
 		let (code, _, err) = run_simple(&["sh", "-c", "kill -9 $$", "_"], "x\n").await;
 		assert_eq!(code, 125);
 		assert_eq!(err, "xargs: sh: terminated by signal 9\n");
+	}
+
+	/// What the input of
+	/// `unlimited_parallel_takes_in_a_signal_death_before_the_next_start`
+	/// and the host's wait hook share.
+	#[derive(Default)]
+	struct Feed {
+		/// The host's command queue, until the input answers `first` and hands
+		/// it to a thread that answers every command started after that.
+		queue:     Option<CommandQueue>,
+		/// The input gave `third`.
+		third:     bool,
+		/// xargs went to wait for a command before it read on: `third` was
+		/// still unread.
+		waited:    bool,
+		/// The thread that answers the commands started after `first`.
+		answering: Option<std::thread::JoinHandle<()>>,
+	}
+
+	/// Stdin for `xargs -n1 -P0 sh`, which starts the command of an argument
+	/// when it reads the next one. It gives `first` and `second`. At the next
+	/// read the command of `first` was started, so it waits in the queue: the
+	/// read answers it, death by signal 9, then hands the queue to a thread
+	/// that answers every later command and lists each on `served`, and only
+	/// then gives `third`, whose reading starts `second`. A command xargs
+	/// starts after that is answered whenever xargs starts it, so a later
+	/// wait for it ends.
+	struct HeldInput {
+		reads:  u8,
+		feed:   std::sync::Arc<std::sync::Mutex<Feed>>,
+		served: flume::Sender<Vec<OsString>>,
+	}
+
+	impl Read for HeldInput {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			let mut feed = self.feed.lock().expect("the feed");
+			let part: &[u8] = match self.reads {
+				0 => b"first\nsecond\n",
+				1 => {
+					let queue = feed.queue.take().expect("the host's command queue");
+					let first = queue
+						.answer_next(|_| Ok(CommandStatus::Signaled(9)))
+						.expect("xargs read past `second` before it started the command of `first`");
+					assert_eq!(first, ["sh", "first"], "the first command started");
+					let thread = queue.answer_all(|_| Ok(CommandStatus::Exited(0)), self.served.clone());
+					feed.answering = Some(thread);
+					feed.third = true;
+					b"third\n"
+				},
+				_ => b"",
+			};
+			drop(feed);
+			self.reads += 1;
+			buf[..part.len()].copy_from_slice(part);
+			Ok(part.len())
+		}
+	}
+
+	impl Write for HeldInput {
+		fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl crate::openfile::Stream for HeldInput {}
+
+	/// Contract: with no limit on commands at once (`-P 0`), xargs takes in
+	/// every command that has ended before it starts another, as GNU xargs
+	/// reaps its children before each start, so a signal death that is in by
+	/// then starts nothing more; and it reads on without waiting for the
+	/// commands it started. The input answers `first` before it gives `third`,
+	/// whose reading starts `second`; every later command is answered when it
+	/// starts. If xargs instead waits for a command (`RunningCommand::wait_any`)
+	/// with `third` unread, the host's wait hook answers `first` so the wait
+	/// ends, and the test fails naming it. No timing decides the order. A
+	/// regression that blocked in another wait (`RunningCommand::wait`,
+	/// `Host::run_command`) before reading `third`, neither of which xargs
+	/// calls, would still leave the test waiting.
+	#[test]
+	fn unlimited_parallel_takes_in_a_signal_death_before_the_next_start() {
+		let feed = std::sync::Arc::new(std::sync::Mutex::new(Feed::default()));
+		let (served, later) = flume::unbounded();
+		let input = HeldInput { reads: 0, feed: std::sync::Arc::clone(&feed), served };
+		let (mut host, capture) = Host::for_test_with_stdin("xargs", Box::new(input), ".");
+		feed.lock().expect("the feed").queue = Some(host.queue_commands());
+		let waits = std::sync::Arc::clone(&feed);
+		host.on_command_wait(move || {
+			let mut feed = waits.lock().expect("the feed");
+			if !feed.third {
+				feed.waited = true;
+				if let Some(queue) = &feed.queue {
+					queue.answer_next(|_| Ok(CommandStatus::Signaled(9)));
+				}
+			}
+		});
+		let matches = app()
+			.try_get_matches_from(["xargs", "-n1", "-P0", "sh"])
+			.expect("xargs options");
+		let code = Xargs { matches }.run(&mut host);
+		drop(host);
+		let (waited, answering) = {
+			let mut feed = feed.lock().expect("the feed");
+			(feed.waited, feed.answering.take())
+		};
+		if let Some(thread) = answering {
+			thread.join().expect("the answering thread");
+		}
+		assert!(
+			!waited,
+			"xargs waited for a command it started before it read on: `third` was unread"
+		);
+		assert_eq!((code, capture.err()), (125, "xargs: sh: terminated by signal 9\n".to_owned()));
+		let after: Vec<Vec<OsString>> = later.try_iter().collect();
+		assert!(after.is_empty(), "started after the death of `first` was in: {after:?}");
 	}
 
 	#[cfg(unix)]

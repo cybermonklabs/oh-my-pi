@@ -37,6 +37,10 @@ mod timeout;
 use std::{collections::VecDeque, io, sync::Arc, task::Waker, time::Duration};
 
 use bstr::{BStr, BString, ByteSlice};
+/// Tells a test when the adapter has published that a command of an extra
+/// (`xargs`) ended (see `extra::finished_watch`).
+#[cfg(test)]
+pub(crate) use extra::finished_watch;
 use parking_lot::Mutex;
 /// The environment variable with which a test fires the deadline of this
 /// session's `timeout` calls itself (see `timeout::Timeout::gate`).

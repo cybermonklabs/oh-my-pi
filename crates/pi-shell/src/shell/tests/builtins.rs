@@ -1620,15 +1620,117 @@ async fn xargs_parallel_signal_death_stops_scheduling() {
 	assert!(!output.contains("unexpected"), "{output}");
 }
 
+/// Contract: with no limit on commands at once (`-P 0`), xargs takes in a
+/// signal death the shell reported before it starts another command: it
+/// stops, says so, exits 125, and `second` never runs. A real signal, the
+/// shell's report of it and the real adapter are on the path. The input
+/// holds back `third`, whose reading starts `second`, until the adapter has
+/// published that `first` ended (`finished_watch`): no timing decides the
+/// order. Time only ends a run that stops making progress: when no end of
+/// `first` is published within `PROGRESS`, or the run does not end within
+/// `PROGRESS` after it. The test then aborts the run through its cancel
+/// token and waits for the executor to stop it (its grace, then abort),
+/// frees and joins the gate's writer, and fails naming the step. It runs
+/// on a runtime of its own, which on a failure it shuts down without
+/// waiting for its blocking threads: an aborted run can leave xargs blocked
+/// there for a command it started after the abort, and that must not keep
+/// the failure from being reported.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn xargs_unlimited_parallel_observes_signal_before_next_launch() {
-	let (result, output) = execute_captured(
-		"{ printf 'first\\nsecond\\n'; sleep 1; printf 'third\\n'; } | xargs -n1 -P0 sh -c 'if [ \
-		 \"$1\" = first ]; then kill -9 $$; else echo unexpected; fi' _"
-			.into(),
-	)
-	.await;
+#[test]
+fn xargs_unlimited_parallel_takes_in_a_signal_death_before_the_next_start() {
+	use std::{
+		io::Write as _,
+		os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+	};
+
+	const PROGRESS: Duration = Duration::from_secs(120);
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.expect("the test's runtime");
+	let watch = crate::tools::finished_watch::watch();
+	let first = watch.word().to_owned();
+	let dir = tempfile::tempdir().expect("scratch directory");
+	let gate = dir.path().join("xargs-gate");
+	let path = std::ffi::CString::new(gate.as_os_str().as_bytes()).expect("gate path");
+	// SAFETY: `path` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+	// Once `first` has ended, a line through the gate lets the producer go on
+	// to `third`. Opening the write end waits for a reader: the producer, or
+	// on a failure the test itself, which frees the writer that way.
+	let (heard, ended) = flume::bounded(1);
+	let writer = {
+		let gate = gate.clone();
+		let ends = watch.ends();
+		std::thread::spawn(move || {
+			let end = ends.recv_timeout(PROGRESS).is_ok();
+			let _ = heard.send(end);
+			if end && let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&gate) {
+				let _ = writer.write_all(b"\n");
+			}
+		})
+	};
+	let mut ct = CancelToken::default();
+	let abort = ct.emplace_abort_token();
+	let (chunks, received) = flume::unbounded();
+	let command = format!(
+		"{{ printf '%s\\nsecond\\n' {first}; sh -c 'read -r _ < \"$1\"' _ {}; printf 'third\\n'; }} \
+		 | xargs -n1 -P0 sh -c 'case $1 in first-*) kill -9 $$;; *) echo unexpected;; esac' _",
+		quote_arg(&gate.to_string_lossy())
+	);
+	let (failure, result) = runtime.block_on(async {
+		let run =
+			execute_shell(ShellExecuteOptions { command, ..Default::default() }, Some(chunks), ct);
+		tokio::pin!(run);
+		let mut ran = None;
+		let failure = tokio::select! {
+			biased;
+			end = ended.recv_async() => match end {
+				Ok(true) => match time::timeout(PROGRESS, &mut run).await {
+					Ok(result) => {
+						ran = Some(result);
+						None
+					},
+					Err(_) => Some(format!(
+						"the run did not end within {PROGRESS:?} after the end of `{first}` was \
+						 published"
+					)),
+				},
+				_ => Some(format!(
+					"the adapter published no end of `{first}` within {PROGRESS:?}: xargs read \
+					 past `second` before it started `first`, or the end of `first` was lost"
+				)),
+			},
+			result = &mut run => {
+				ran = Some(result);
+				Some(format!("the run ended before the adapter published the end of `{first}`"))
+			},
+		};
+		let result = match ran {
+			Some(result) => result,
+			None => {
+				abort.abort(AbortReason::User);
+				(&mut run).await
+			},
+		};
+		(failure, result)
+	});
+	// No writer is left waiting for a reader, and none outlives the test.
+	drop(watch);
+	let reader = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&gate)
+		.expect("the gate's read end");
+	writer.join().expect("the gate's writer");
+	drop(reader);
+	let result = result.expect("shell execution");
+	let output: String = received.try_iter().collect();
+	if let Some(failure) = failure {
+		runtime.shutdown_background();
+		panic!("{failure} (status {:?})\n{output}", result.exit_code);
+	}
+	drop(runtime);
 	assert_eq!(result.exit_code, Some(125), "{output}");
 	assert!(output.contains("xargs: sh: terminated by signal 9"), "{output}");
 	assert!(!output.contains("unexpected"), "{output}");
