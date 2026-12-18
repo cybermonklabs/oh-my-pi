@@ -235,9 +235,15 @@ impl Shared {
 	/// (see [`Feed`]); the child's `ExtProc` keeps and polls the feed through
 	/// `held`. A host file without an OS handle has no identity: it gets its
 	/// own pipe. `reach` says how the child reaches the end (macOS chooses the
-	/// pipe by it, [`Reach`]); a feed made already keeps its kind, so a child
-	/// that opens by path a descriptor an earlier child inherited from the
-	/// same object finds a socket pair on macOS.
+	/// pipe by it, [`Reach`]); a feed made already keeps its kind, in both
+	/// directions. An extra fd of a child that an earlier child (or this one,
+	/// whose stdin is set up first) inherited from the same object is the
+	/// socket pair, and a path opens it only while bytes are queued. A stdin
+	/// fed from an object an earlier child got as an extra fd is the FIFO,
+	/// with its many-readers limit: after `exec 3< <(p)`, a background
+	/// external gets fd 3 as an extra fd (every open fd above 2 without
+	/// close-on-exec is passed on) and makes a FIFO feed, which later
+	/// `cat <&3 &` readers inherit.
 	fn input(
 		&self,
 		end: End,

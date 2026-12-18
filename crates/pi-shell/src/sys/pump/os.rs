@@ -225,6 +225,16 @@ mod imp {
 	/// A one-shot timer.
 	pub struct Timer(pub(super) TimerImp);
 
+	/// macOS, a socket pair's drain: how many times a read that says
+	/// `WouldBlock` with bytes queued is made again at once
+	/// ([`Drain::recv_queued`]).
+	#[cfg(target_os = "macos")]
+	const LOCK_SPINS: u32 = 64;
+	/// macOS, a socket pair's drain: how long after its spins such a read is
+	/// made again every millisecond before it says `WouldBlock`.
+	#[cfg(target_os = "macos")]
+	const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 	/// A feed's read side for the shell: the shell's own reads of the engine
 	/// object take what the pipe holds through it, and [`reclaim`] empties the
 	/// pipe through it without waiting for end of file.
@@ -279,30 +289,74 @@ mod imp {
 			poll_io(cx, fd, ready::READ, &mut watch, || self.read_once(buf))
 		}
 
-		/// One read of the pipe through the drain, without waiting: a `recv`
-		/// with `MSG_DONTWAIT` on a macOS socket pair, a read of the drain's
-		/// own non-blocking description otherwise.
+		/// One read of the pipe through the drain, without waiting for bytes:
+		/// a read of the drain's own non-blocking description, or on a macOS
+		/// socket pair a `recv` with `MSG_DONTWAIT` ([`Self::recv_queued`]).
 		fn read_once(&self, buf: &mut [u8]) -> io::Result<usize> {
 			#[cfg(target_os = "macos")]
 			if self.name.is_none() {
-				#[cfg(test)]
-				if RECV_WOULD_BLOCK.get() > 0 {
-					RECV_WOULD_BLOCK.set(RECV_WOULD_BLOCK.get() - 1);
-					return Err(io::ErrorKind::WouldBlock.into());
-				}
-				// SAFETY: a descriptor we own and a buffer of `buf.len()` bytes
-				// that lives across the call.
-				let n = unsafe {
-					libc::recv(
-						self.file.as_raw_fd(),
-						buf.as_mut_ptr().cast(),
-						buf.len(),
-						libc::MSG_DONTWAIT,
-					)
-				};
-				return usize::try_from(n).map_err(|_| io::Error::last_os_error());
+				return self.recv_queued(buf);
 			}
 			(&self.file).read(buf)
+		}
+
+		/// macOS, a socket pair: a `recv` with `MSG_DONTWAIT`, made again
+		/// while it says `WouldBlock` with bytes queued, so no read, live or at
+		/// the feed's drop, takes queued bytes for none. XNU answers
+		/// `EWOULDBLOCK` with bytes queued while a child holds the receive
+		/// buffer's lock to copy bytes out: `sblock` does not wait for it
+		/// under `MSG_DONTWAIT` (`SBLOCKWAIT`, `bsd/kern/uipc_socket.c` 1843,
+		/// 3410 in xnu-12377.121.6). A reader asleep holds no lock (3484); one
+		/// copying holds it only for the copy. So the read is made again at
+		/// once [`LOCK_SPINS`] times, then every millisecond until
+		/// [`LOCK_WAIT`] has passed, and only then says `WouldBlock`, with the
+		/// bytes still queued for the children. A `WouldBlock` with nothing
+		/// queued comes back at once.
+		#[cfg(target_os = "macos")]
+		fn recv_queued(&self, buf: &mut [u8]) -> io::Result<usize> {
+			let mut spins = 0;
+			let mut waiting: Option<std::time::Instant> = None;
+			loop {
+				#[cfg(test)]
+				let hooked = RECV_WOULD_BLOCK.get() > 0;
+				#[cfg(not(test))]
+				let hooked = false;
+				let got = if hooked {
+					#[cfg(test)]
+					RECV_WOULD_BLOCK.set(RECV_WOULD_BLOCK.get() - 1);
+					Err(io::ErrorKind::WouldBlock.into())
+				} else {
+					// SAFETY: a descriptor we own and a buffer of `buf.len()` bytes
+					// that lives across the call.
+					let n = unsafe {
+						libc::recv(
+							self.file.as_raw_fd(),
+							buf.as_mut_ptr().cast(),
+							buf.len(),
+							libc::MSG_DONTWAIT,
+						)
+					};
+					usize::try_from(n).map_err(|_| io::Error::last_os_error())
+				};
+				match got {
+					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+					Err(e) if e.kind() == io::ErrorKind::WouldBlock && self.available() > 0 => {
+						if spins < LOCK_SPINS {
+							spins += 1;
+							std::thread::yield_now();
+						} else if waiting
+							.get_or_insert_with(std::time::Instant::now)
+							.elapsed()
+							< LOCK_WAIT
+						{
+							std::thread::sleep(std::time::Duration::from_millis(1));
+						} else {
+							return Err(e);
+						}
+					},
+					got => return got,
+				}
+			}
 		}
 
 		/// Read what the pipe holds now, without a readiness wait:
@@ -360,16 +414,12 @@ mod imp {
 		}
 
 		/// Append what the pipe holds now to `back`, without waiting; how
-		/// many bytes that was. A read that says `WouldBlock` while the pipe
-		/// still holds bytes (`FIONREAD`) is made again, a few times, so the
-		/// bytes come back rather than close with the pipe. macOS: it reads
-		/// only while the pipe holds bytes, so it never makes the read that
-		/// reports a FIFO's end of file and takes it from the children
-		/// ([`reclaim`]).
+		/// many bytes that was. macOS: it reads only while the pipe holds
+		/// bytes, so it never makes the read that reports a FIFO's end of file
+		/// and takes it from the children ([`reclaim`]); a socket pair's read
+		/// waits out a child's hold of its lock ([`Self::recv_queued`]).
 		fn take_now(&self, back: &mut Vec<u8>, buf: &mut [u8]) -> usize {
-			const RETRIES: u32 = 64;
 			let mut took = 0;
-			let mut retries = 0;
 			loop {
 				#[cfg(target_os = "macos")]
 				if self.available() == 0 {
@@ -379,17 +429,8 @@ mod imp {
 					Ok(n) if n > 0 => {
 						back.extend_from_slice(&buf[..n]);
 						took += n;
-						retries = 0;
 					},
 					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-					Err(e)
-						if e.kind() == io::ErrorKind::WouldBlock
-							&& retries < RETRIES
-							&& self.available() > 0 =>
-					{
-						retries += 1;
-						std::thread::yield_now();
-					},
 					_ => return took,
 				}
 			}

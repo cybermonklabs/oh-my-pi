@@ -606,7 +606,8 @@ pub enum Reach {
 /// open, where such a read says `WouldBlock`, and the pump closes it only
 /// once the pipe is empty ([`Feed::emptied`]), so nothing is left for the
 /// shell to read or give back after. A socket pair keeps the same rules,
-/// which it does not need for its end of file.
+/// which it does not need: its end of file is not taken by a read, and
+/// while bytes are queued it opens by path whether or not it has ended.
 ///
 /// macOS, a feed reached by path: a child asleep in its read of the FIFO can
 /// miss the end of file that our close brings, in two ways that XNU's FIFOs
@@ -666,11 +667,32 @@ pub enum Reach {
 /// after any reader that dropped its lock has taken it again
 /// (`unp_disconnect`, `bsd/kern/uipc_usrreq.c` 1640-1739, `UNP_DONTDISCONNECT`
 /// 241-251) and leaves `SS_CANTRCVMORE` set for good: every reader gets the
-/// end of file, however many there are, and no kick is made. The children
-/// see a socket: `[ -S /dev/stdin ]` holds, `[ -p /dev/stdin ]` does not, and
-/// once the pipe has ended with nothing queued, `/dev/stdin` and `/dev/fd/0`
-/// no longer open by path (`soo_stat`, `bsd/kern/sys_socket.c` 373-392),
-/// where bash's pipe opens and reads its end of file.
+/// end of file, however many there are, and no kick is made. The shell's own
+/// reads (the drain) wait out a child that holds the socket's receive lock
+/// while it copies bytes out, up to 1 s ([`os::Drain`]).
+///
+/// Known limits of a socket pair feed, on macOS only:
+/// - The children see a socket: `[ -S /dev/stdin ]` holds, `[ -p /dev/stdin ]`
+///   does not.
+/// - Once it has ended with nothing queued it cannot be opened by path:
+///   `/dev/stdin`, `/dev/fd/0`, or a descriptor duplicated from it and opened
+///   by its path (`exec 3<&0; cat /dev/fd/3`). So `: | cat /dev/stdin` and `: |
+///   head /dev/fd/0` fail with "Permission denied", where GNU bash's pipe gives
+///   an empty read. XNU takes a socket's read permission away at end of file
+///   with an empty buffer (`soo_stat`, `bsd/kern/sys_socket.c` 373-392 in
+///   xnu-12377.121.6), and the open of `/dev/fd/N` checks it (platform checks
+///   run 50253210500). Opening while bytes are queued works; a process
+///   substitution's `/dev/fd/N` is a FIFO and is not affected.
+/// - A feed keeps its kind for every later child of the same engine object
+///   (`Shared::input`): an extra fd of a child after an inherited one gets the
+///   socket pair, and stdin after an extra fd gets the FIFO, with its
+///   many-readers limit above (after `exec 3< <(p)`, a background external gets
+///   fd 3 as an extra fd and makes a FIFO feed, which later `cat <&3 &` readers
+///   inherit).
+/// - `UnixStream::pair` sets close-on-exec on each end after `socketpair`
+///   returns, so a spawn on another thread in between can carry our write end
+///   into its program, which then holds the stream open; every macOS `io::pipe`
+///   and the `n<>` socket pair already have this window.
 pub struct Feed {
 	/// The child's end.
 	read:   fs::File,
@@ -2034,5 +2056,179 @@ mod tests {
 			}
 		}
 		assert_eq!(got, b"abcdef", "the queued bytes came back first");
+	}
+
+	/// macOS: `want` read through the engine pipe's read end `read`, whose
+	/// feed comes first.
+	#[cfg(target_os = "macos")]
+	fn read_through(read: &FdRef, want: usize) -> Vec<u8> {
+		let mut noop = Context::from_waker(Waker::noop());
+		let mut got = Vec::new();
+		let mut buf = [0u8; 16];
+		while got.len() < want {
+			match read.poll_read(&mut noop, &mut buf) {
+				Poll::Ready(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+				other => panic!("after {got:?}: {other:?}"),
+			}
+		}
+		got
+	}
+
+	/// macOS: a feed reached as `reach` whose socket or FIFO holds `abc`,
+	/// the engine pipe's next bytes `def` still in the engine pipe.
+	#[cfg(target_os = "macos")]
+	fn fed_abc_then_def(reach: Reach) -> (FdRef, FdRef, Arc<Feed>) {
+		let (read, write, feed) = fed_engine(reach);
+		let cx = Context::from_waker(Waker::noop());
+		let mut noop = Context::from_waker(Waker::noop());
+		assert!(matches!(write.poll_write(&mut noop, b"abc"), Poll::Ready(Ok(3))));
+		feed.poll(&cx, &mut WaitKey::default());
+		assert_eq!(feed.drain.as_ref().expect("a drain").available(), 3, "the pipe holds abc");
+		assert!(matches!(write.poll_write(&mut noop, b"def"), Poll::Ready(Ok(3))));
+		(read, write, feed)
+	}
+
+	// Failure mode (macOS): the shell's own read of an engine object whose
+	// socket pair feed holds bytes says `WouldBlock` while a child holds the
+	// socket's receive lock to copy bytes out (`sblock` does not wait under
+	// `MSG_DONTWAIT`), and the read, taking that for an empty feed, returns
+	// the engine pipe's later bytes first. Here the first three reads say
+	// `WouldBlock` (`os::recv_would_block`) with `abc` queued and `def` in the
+	// engine pipe: the read must give `abc`, then `def`.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_read_through_a_socket_feed_takes_its_queued_bytes_before_the_next_ones() {
+		let (read, _write, _feed) = fed_abc_then_def(Reach::Inherited);
+		os::recv_would_block(3);
+		let got = read_through(&read, 6);
+		os::recv_would_block(0);
+		assert_eq!(got, b"abcdef", "the queued bytes came first");
+	}
+
+	// Failure mode (macOS): at the feed's drop, a socket pair whose reads kept
+	// saying `WouldBlock` with bytes queued past a fixed count of retries was
+	// given up on, and the queued bytes closed with it. Here 80 reads say
+	// `WouldBlock`: more than the 64 made at once, so 16 more come at 1 ms
+	// intervals, a hold well inside the 1 s bound even where a 1 ms sleep
+	// takes several (with 200, 5 of 20 runs on the macOS runner passed the
+	// bound, platform checks run 50363678801). The bytes must come back, then
+	// the engine pipe's next.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_socket_feeds_drop_waits_out_a_lock_held_past_its_spins() {
+		let (read, _write, feed) = fed_abc_then_def(Reach::Inherited);
+		os::recv_would_block(80);
+		drop(feed);
+		os::recv_would_block(0);
+		assert_eq!(read_through(&read, 6), b"abcdef", "the queued bytes came back first");
+	}
+
+	// The bound (macOS): a socket pair whose reads say `WouldBlock` with bytes
+	// queued for ever (a hold that never ends) is read again for 1 s and then
+	// says `WouldBlock`, not sooner and not much later, with the bytes still
+	// queued; once the hold ends, the next read takes them.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_socket_feeds_read_says_wouldblock_after_its_bound_with_the_bytes_still_queued() {
+		use std::time::{Duration, Instant};
+		let (_read, _write, feed) = fed_abc_then_def(Reach::Inherited);
+		let drain = feed.drain.as_ref().expect("a drain");
+		let mut buf = [0u8; 16];
+		os::recv_would_block(u32::MAX);
+		let started = Instant::now();
+		let got = drain.read_now(&mut buf).map_err(|e| e.kind());
+		let took = started.elapsed();
+		os::recv_would_block(0);
+		assert_eq!(got, Err(io::ErrorKind::WouldBlock));
+		assert!(
+			took >= Duration::from_secs(1) && took < Duration::from_secs(5),
+			"gave up after {took:?}"
+		);
+		assert_eq!(drain.available(), 3, "the bytes stayed queued");
+		assert_eq!(drain.read_now(&mut buf).expect("the queued bytes"), 3);
+		assert_eq!(&buf[..3], b"abc");
+	}
+
+	/// macOS: run `/bin/sh -c script` with `stdin` and its stderr on its
+	/// stdout, while `feed` is polled each time it wakes its holder; its
+	/// output. Bounded: 10 s, then killed.
+	#[cfg(target_os = "macos")]
+	fn sh_on_feed(feed: &Feed, stdin: fs::File, script: &str) -> String {
+		use std::{
+			io::Read as _,
+			process::{Command, Stdio},
+			sync::atomic::Ordering,
+			time::{Duration, Instant},
+		};
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(Arc::clone(&woken));
+		let cx = Context::from_waker(&waker);
+		let mut key = WaitKey::default();
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", &format!("exec 2>&1; {script}")])
+			.stdin(stdin)
+			.stdout(Stdio::piped())
+			.spawn()
+			.expect("start sh");
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			if child.try_wait().expect("look at sh").is_some() {
+				break;
+			}
+			if Instant::now() >= deadline {
+				let _ = child.kill();
+				let _ = child.wait();
+				panic!("sh still running 10 s on: {script}");
+			}
+			if woken.0.swap(false, Ordering::SeqCst) {
+				feed.poll(&cx, &mut key);
+			}
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		let mut out = String::new();
+		child
+			.stdout
+			.take()
+			.expect("sh's output")
+			.read_to_string(&mut out)
+			.expect("read sh's output");
+		out
+	}
+
+	// A known limit, pinned (macOS): an inherited feed is a socket pair, and
+	// XNU takes a socket's read permission away once it has ended with nothing
+	// queued (`soo_stat`, `bsd/kern/sys_socket.c` 373-392 in xnu-12377.121.6),
+	// which an open of `/dev/fd/N` checks. So a child that reopens such a feed
+	// by path, as `/dev/stdin`, `/dev/fd/0` or a duplicate of fd 0, gets
+	// "Permission denied", where bash's pipe gives an empty read. While bytes
+	// are queued the reopen works and reads them (the control).
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn an_inherited_feed_that_ended_empty_cannot_be_reopened_by_path() {
+		let (_read, write, ended) = fed_engine(Reach::Inherited);
+		drop(write);
+		ended.poll(&Context::from_waker(Waker::noop()), &mut WaitKey::default());
+		assert!(ended.state.lock().pipe.is_none(), "the pump closed its write end");
+		let out = sh_on_feed(
+			&ended,
+			ended.child_end().expect("the child's end"),
+			"cat /dev/stdin; echo \"stdin=$?\"; head -c 4 /dev/fd/0; echo \"fd0=$?\"; exec 3<&0; cat \
+			 /dev/fd/3; echo \"dup=$?\"",
+		);
+		assert_eq!(out.matches("Permission denied").count(), 3, "{out}");
+		for status in ["stdin=0", "fd0=0", "dup=0"] {
+			assert!(!out.contains(status), "{status}: {out}");
+		}
+		let (_read, write, queued) = fed_engine(Reach::Inherited);
+		let mut noop = Context::from_waker(Waker::noop());
+		assert!(matches!(write.poll_write(&mut noop, b"abc"), Poll::Ready(Ok(3))));
+		drop(write);
+		queued.poll(&Context::from_waker(Waker::noop()), &mut WaitKey::default());
+		let out = sh_on_feed(
+			&queued,
+			queued.child_end().expect("the child's end"),
+			"head -c 3 /dev/stdin; echo \" stdin=$?\"",
+		);
+		assert_eq!(out.trim(), "abc stdin=0", "the reopen with bytes queued");
 	}
 }
