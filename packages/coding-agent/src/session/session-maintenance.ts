@@ -1649,6 +1649,7 @@ export class SessionMaintenance {
 	 * the owning frame the moment the entry lands, so a late rejection (a
 	 * `session_compact` hook or `onComplete` throwing after the append) still
 	 * resumes the interrupted turn exactly as the direct path does.
+	 * @param methodOrder Internal: the order the command's first frame resolved, which its fallback frames walk.
 	 */
 	async compact(
 		customInstructions?: string,
@@ -1656,6 +1657,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		methodOrder?: readonly CompactionMethod[],
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
@@ -1792,16 +1794,20 @@ export class SessionMaintenance {
 			// A reader that cannot replay the active model's native payload rules out the remote method; its
 			// native lanes run before a configured endpoint, so an endpoint does not make it portable.
 			const readerModel = options?.readerModel;
-			const modeOrder = compactMode?.overrides.methodOrder;
-			const order = resolveCompactionMethodOrder(modeOrder ?? compactionSettings.methodOrder).filter(
-				method => method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
-			);
-			// A manual pass always compacts: soft summarization runs on any model, so it ends a configured
-			// order that omits it. `/compact <mode>` keeps its pinned chain.
-			methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
 			// One handoff request instead of a summary of history the reader cannot hold, even outside `methodOrder`.
 			const handoffForReader = !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
-			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
+			if (methodOrder) {
+				methods = [...methodOrder];
+			} else {
+				const modeOrder = compactMode?.overrides.methodOrder;
+				const order = resolveCompactionMethodOrder(modeOrder ?? compactionSettings.methodOrder).filter(
+					method => method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
+				);
+				// A manual pass always compacts: soft summarization runs on any model, so it ends a configured
+				// order that omits it. `/compact <mode>` keeps its pinned chain.
+				methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
+				if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
+			}
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const runsManually = (method: CompactionMethod): boolean => {
 				switch (method) {
@@ -1873,6 +1879,7 @@ export class SessionMaintenance {
 						fallbackMethodIndex,
 						compactionAbortController,
 						markCommitted,
+						methods,
 					),
 				);
 			}
@@ -2176,6 +2183,7 @@ export class SessionMaintenance {
 							fallbackMethodIndex,
 							compactionAbortController,
 							markCommitted,
+							methods,
 						),
 					);
 				} catch (fallbackError) {

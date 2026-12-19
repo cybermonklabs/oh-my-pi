@@ -34,7 +34,7 @@ import type {
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { mockFetch } from "./helpers/fetch-mock";
-import { e2eApiKey } from "./utilities";
+import { createScriptedBackend, requestTexts, SCRIPTED_CREDENTIAL, scriptedSessionModel } from "./utilities";
 
 const tokenizer = new Tokenizer();
 const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -850,11 +850,36 @@ describe("buildSessionContext", () => {
 	});
 });
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("LLM summarization", () => {
+describe("LLM summarization", () => {
 	it("should produce valid session after compaction", async () => {
 		const entries = await loadLargeSessionEntries();
 		const loaded = buildSessionContext(entries);
-		const result = await compact(prepare(entries, {}), sonnet, e2eApiKey("ANTHROPIC_API_KEY")!);
+		// Each reply names the request it answers: the split turn's prefix request carries the turn-prefix prompt, the
+		// history request the conversation summary prompt (first pass or update).
+		const backend = createScriptedBackend(context => {
+			const prompt = requestTexts(context).at(-1) ?? "";
+			const answer = prompt.includes("Turn prefix too large")
+				? "turn prefix reply"
+				: prompt.includes("handoff summary")
+					? "history reply"
+					: "other reply";
+			return { content: [answer], usage: { input: 100, output: 10 } };
+		});
+		const result = await compact(
+			prepare(entries, {}),
+			scriptedSessionModel(),
+			SCRIPTED_CREDENTIAL,
+			undefined,
+			undefined,
+			{
+				completeImpl: (model, context, options) => backend.stream(model, context, options).result(),
+			},
+		);
+		// The session ends inside a turn, so compaction summarizes the history and the split turn's prefix separately and
+		// merges both replies: the history's first, then the turn's under its heading.
+		expect(result.summary).toStartWith(
+			"history reply\n\n---\n\n**Turn Context (split turn):**\n\nturn prefix reply\n",
+		);
 		const reloaded = buildSessionContext([
 			...entries,
 			{

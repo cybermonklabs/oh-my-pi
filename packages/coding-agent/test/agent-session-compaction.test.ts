@@ -1,12 +1,15 @@
-/** E2E: manual compaction against the real Anthropic API, persisted and in-memory. */
+/**
+ * E2E: manual compaction, persisted and in-memory, on the scripted model backend (turns and compaction summaries
+ * answered by pi-ai's mock provider, no network).
+ */
 import { describe, expect, it } from "bun:test";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { useSessionHarness } from "./helpers/agent-session-9";
-import { e2eApiKey } from "./utilities";
+import { createScriptedBackend, SCRIPTED_CREDENTIAL, scriptedSessionModel } from "./utilities";
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession compaction e2e", () => {
-	const h = useSessionHarness();
+describe("AgentSession compaction e2e", () => {
+	const h = useSessionHarness({ anthropic: SCRIPTED_CREDENTIAL });
 
 	it.each([false, true])(
 		"compacts history via compact() (in-memory: %p)",
@@ -14,9 +17,12 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession compaction e2e", 
 			const sessionManager = inMemory
 				? SessionManager.inMemory()
 				: SessionManager.create(h.dir.path(), h.dir.path());
+			const backend = createScriptedBackend();
 			const { session } = h.create({
+				model: scriptedSessionModel(),
 				systemPrompt: ["You are a helpful assistant. Be concise."],
-				agent: { getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"), streamFn: undefined },
+				agent: { getApiKey: () => SCRIPTED_CREDENTIAL, streamFn: backend.stream },
+				sideStreamFn: backend.stream,
 				settings: { "compaction.keepRecentTokens": 1 },
 				sessionManager,
 			});

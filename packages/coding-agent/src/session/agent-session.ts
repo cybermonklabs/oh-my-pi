@@ -2063,8 +2063,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #maintenance: SessionMaintenance;
 
-	// Branch summarization state
-	#branchSummaryAbortController: AbortController | undefined = undefined;
+	/**
+	 * The abort controllers of the tree navigations still running. A navigation's `session_before_tree` hook can start
+	 * navigations of its own, awaited or not, so several can run at once; each registers its controller for as long as
+	 * it runs, on every exit (see `#trackBranchSummaryAbort`).
+	 */
+	readonly #branchSummaryAbortControllers = new Set<AbortController>();
 
 	readonly #handoff: SessionHandoff;
 
@@ -19999,10 +20003,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel in-progress branch summarization.
+	 * Cancel in-progress branch summarization: every tree navigation still running, the one the caller waits on and
+	 * any its hooks started. One Esc in `/tree` stops them all rather than the newest: the loader the user sees
+	 * belongs to the navigation they started, and a navigation a hook started for it is part of that work. A hook
+	 * whose own navigation is stopped this way gets that navigation's `{ cancelled: true, aborted: true }`.
 	 */
 	abortBranchSummary(): void {
-		this.#branchSummaryAbortController?.abort();
+		for (const controller of this.#branchSummaryAbortControllers) controller.abort();
+	}
+
+	/**
+	 * Registers a tree navigation's abort controller until the navigation's scope ends, however it ends, or until the
+	 * navigation disposes it at its commit. Disposing twice is harmless.
+	 */
+	#trackBranchSummaryAbort(controller: AbortController): Disposable {
+		this.#branchSummaryAbortControllers.add(controller);
+		return { [Symbol.dispose]: () => this.#branchSummaryAbortControllers.delete(controller) };
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
@@ -22631,8 +22647,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			userWantsSummary: options.summarize ?? false,
 		};
 
-		// Set up abort controller for summarization
-		this.#branchSummaryAbortController = new AbortController();
+		// Set up abort controller for summarization. abortBranchSummary() reaches it while this navigation runs; the
+		// hook, the route choice and the summarizer read this navigation's own signal.
+		const summaryAbortController = new AbortController();
+		using summaryAbortRegistration = this.#trackBranchSummaryAbort(summaryAbortController);
 		let hookSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 
@@ -22641,7 +22659,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = (await this.#extensionRunner.emit({
 				type: "session_before_tree",
 				preparation,
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summaryAbortController.signal,
 			})) as SessionBeforeTreeResult | undefined;
 
 			if (result?.cancel) {
@@ -22660,7 +22678,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
 			// The summary starts from the requested model, as the next run does, and is built for the route chosen
 			// for it before anything is built.
-			const { route: model } = await this.#chooseConversationSideRoute(this.#branchSummaryAbortController.signal);
+			const summarySignal = summaryAbortController.signal;
+			let model: Model;
+			try {
+				({ route: model } = await this.#chooseConversationSideRoute(summarySignal));
+			} catch (error) {
+				// An abort while the route is chosen (a cooldown wait included) cancels the summary as one during it does.
+				if (summarySignal.aborted) {
+					return { cancelled: true, aborted: true };
+				}
+				throw error;
+			}
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
@@ -22670,7 +22698,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The summary carries the branch as text: when its model or the session's cannot see images, their
 			// descriptions stand in for them.
 			const describeFor = this.#providerBoundary.imageDescriptionModel(model);
-			const summarySignal = this.#branchSummaryAbortController.signal;
 			if (describeFor) {
 				try {
 					await this.#providerBoundary.prepareImageDescriptions(
@@ -22680,7 +22707,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 				} catch (error) {
 					if (summarySignal.aborted) {
-						this.#branchSummaryAbortController = undefined;
 						return { cancelled: true, aborted: true };
 					}
 					throw error;
@@ -22689,7 +22715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = await generateBranchSummary(entriesToSummarize, {
 				model,
 				apiKey: this.#modelRegistry.resolver(model, this.sessionId),
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summarySignal,
 				customInstructions: this.#obfuscateTextForProvider(options.customInstructions),
 				reserveTokens: cfgBranchSummaryReserveTokens.get(this.settings),
 				metadata: this.agent.metadataForProvider(model.provider),
@@ -22711,7 +22737,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return message;
 				},
 			});
-			this.#branchSummaryAbortController = undefined;
 			if (result.aborted) {
 				return { cancelled: true, aborted: true };
 			}
@@ -22730,6 +22755,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
+
+		// An abort that reached this navigation before here cancels it, whoever wrote the summary: a summary a
+		// `session_before_tree` hook returned does not pass the summarizer's own abort check. From here on the navigation
+		// commits, so it leaves the set abortBranchSummary() reaches; an abort during `session_tree` cannot undo it.
+		if (summaryAbortController.signal.aborted) return { cancelled: true, aborted: true };
+		summaryAbortRegistration[Symbol.dispose]();
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
@@ -22844,8 +22875,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncPlanReferenceToBranch();
 		this.#tools.followBranchDeclarations();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
-
-		this.#branchSummaryAbortController = undefined;
 
 		// Report a committed `ask` re-answer so the interactive caller can resume
 		// the agent via `resumeAfterAskReanswer()` *after* rebuilding its

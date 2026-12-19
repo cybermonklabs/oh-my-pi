@@ -5,6 +5,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { Context, Model } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -15,9 +17,45 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { Snowflake } from "@oh-my-pi/pi-utils";
-import { e2eApiKey } from "../../ai/test/oauth";
 
-export { e2eApiKey };
+const SCRIPTED_SESSION_MODEL_ID = "claude-sonnet-4-5";
+
+/**
+ * The model the session end-to-end tests run on: a catalog Anthropic model, so routing, keys, compaction methods and
+ * branch summaries take the paths a real session takes. Its requests go to a scripted backend
+ * ({@link createScriptedBackend}), never the network. Looked up on use, so a file that imports these utilities without
+ * it does not fail when the catalog drops it; a test that uses it fails naming the model.
+ */
+export function scriptedSessionModel(): Model {
+	const model = getBundledModel("anthropic", SCRIPTED_SESSION_MODEL_ID);
+	if (!model) throw new Error(`The bundled catalog has no anthropic/${SCRIPTED_SESSION_MODEL_ID}`);
+	return model;
+}
+
+/** The key every scripted session uses; nothing checks it, but key resolution must find one. */
+export const SCRIPTED_CREDENTIAL = "scripted-test-key";
+
+/** Every text a request's messages carry, oldest first, one string per message. */
+export function requestTexts(context: Context): string[] {
+	return context.messages.map(message =>
+		typeof message.content === "string"
+			? message.content
+			: message.content.map(block => ("text" in block ? block.text : "")).join(""),
+	);
+}
+
+/**
+ * The scripted model backend of the session end-to-end tests: pi-ai's mock provider, given to the agent as its stream
+ * function and to the session as its side-request stream function, so turns, compaction summaries and branch summaries
+ * are answered from `reply` and recorded in `calls`. Unless `reply` is given, the `n`th request is answered
+ * `scripted reply <n>` with 100 input and 10 output tokens of usage, so compaction has a context size to read.
+ */
+export function createScriptedBackend(reply?: MockHandler): MockModel {
+	let answered = 0;
+	return createMockModel({
+		handler: reply ?? (() => ({ content: [`scripted reply ${++answered}`], usage: { input: 100, output: 10 } })),
+	});
+}
 
 /**
  * Options for creating a test session.
@@ -33,6 +71,8 @@ export interface TestSessionOptions {
 	extensionRunner?: ExtensionRunner;
 	/** Secret obfuscator to wire into the session (e.g. to test deobfuscation of persisted tool arguments) */
 	obfuscator?: SecretObfuscator;
+	/** How the scripted backend answers each request (see {@link createScriptedBackend}) */
+	reply?: MockHandler;
 }
 
 /**
@@ -42,6 +82,8 @@ export interface TestSessionContext {
 	session: AgentSession;
 	sessionManager: SessionManager;
 	tempDir: string;
+	/** The scripted model backend every request of the session goes to, with each call it received */
+	backend: MockModel;
 	cleanup: () => Promise<void>;
 }
 
@@ -76,8 +118,8 @@ export function assistantMsg(text: string) {
 }
 
 /**
- * Create an AgentSession for testing with proper setup and cleanup.
- * Use this for e2e tests that need real LLM calls.
+ * Create an AgentSession for testing with proper setup and cleanup. Its model requests, turns and side requests alike,
+ * go to a scripted backend ({@link createScriptedBackend}): no key, no network.
  */
 export async function createTestSession(options: TestSessionOptions = {}): Promise<TestSessionContext> {
 	const tempDir = path.join(os.tmpdir(), `omp-test-${Snowflake.next()}`);
@@ -94,11 +136,12 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 	};
 	const tools = await createTools(toolSession);
 
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const backend = createScriptedBackend(options.reply);
 	const agent = new Agent({
-		getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
+		getApiKey: () => SCRIPTED_CREDENTIAL,
+		streamFn: backend.stream,
 		initialState: {
-			model,
+			model: scriptedSessionModel(),
 			systemPrompt: Array.isArray(options.systemPrompt)
 				? options.systemPrompt
 				: [options.systemPrompt ?? "You are a helpful assistant. Be extremely concise."],
@@ -112,6 +155,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 	const settings = Settings.isolated(settingsOverrides);
 
 	const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
+	authStorage.keys.setRuntime("anthropic", SCRIPTED_CREDENTIAL);
 	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
 	const session = new AgentSession({
 		agent,
@@ -120,6 +164,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		modelRegistry,
 		extensionRunner: options.extensionRunner,
 		obfuscator: options.obfuscator,
+		sideStreamFn: backend.stream,
 	});
 
 	// Must subscribe to enable session persistence
@@ -133,5 +178,5 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		}
 	};
 
-	return { session, sessionManager, tempDir, cleanup };
+	return { session, sessionManager, tempDir, backend, cleanup };
 }
