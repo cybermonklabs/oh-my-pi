@@ -53,7 +53,15 @@ import {
 	type TokenCost,
 	runnerApiKind,
 } from "../types";
-import { discoveryFetch, isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
+import {
+	discoveryFetch,
+	isAnthropicOAuthToken,
+	isRecord,
+	toBoolean,
+	toInputCapabilities,
+	toNumber,
+	toPositiveNumber,
+} from "../utils";
 import { ALIBABA_TOKEN_PLAN_BASE_URL, parseAlibabaTokenPlanCredential } from "../wire/alibaba-token-plan";
 import { parseOtariCredential } from "../wire/otari";
 import { normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
@@ -76,7 +84,13 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
-import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
+import {
+	type AdvertisedReasoning,
+	stripBorrowedEffortCompat,
+	withAdvertisedEfforts,
+	withEndpointDescription,
+} from "./advertised-reasoning";
+import { advertisedOutputKind } from "./advertised-task";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -128,10 +142,6 @@ export interface ModelsDevModel {
 
 function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
-}
-
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
 }
 
 /**
@@ -385,7 +395,8 @@ function mapAnthropicModelsDev(payload: unknown, baseUrl: string): ModelSpec<"an
 	return models.sort((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record<string, string> {
+/** Headers Anthropic's `/v1/models` expects for `apiKey` (an OAuth token rides as a bearer). */
+export function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record<string, string> {
 	return {
 		"anthropic-version": resolveAnthropicApiVersion(baseUrl),
 		"anthropic-dangerous-direct-browser-access": "true",
@@ -644,6 +655,8 @@ export interface ProviderConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 type SimpleProviderConfig = ProviderConfig & { headers?: SimpleProviderDiscoveryHeaders };
 
@@ -721,6 +734,32 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 		const references = createBundledReferenceMap<TApi>(providerId);
 		options.mapModel = (entry, defaults) => mapModel(entry, defaults, references.get(defaults.id), references);
 		if (filterModel) options.filterModel = (entry, model) => filterModel(entry, model, references);
+	}
+	if (config?.redirected) {
+		// A redirected endpoint's list is its roster of every kind: a row that names a
+		// task this provider runs (its KDL `kind-apis`) is kept past the chat id
+		// filter and takes that kind and runner API, and the endpoint's own
+		// description of a row outranks what the mapper took from the catalog.
+		const kindApis = providerEntries()[providerId]?.kindApis;
+		const advertisedTask = (entry: OpenAICompatibleModelRecord) => {
+			const kind = advertisedOutputKind(entry);
+			const taskApi = kind && kindApis?.[kind];
+			return taskApi ? { kind, api: taskApi } : undefined;
+		};
+		const mapRow = options.mapModel;
+		const filterRow = options.filterModel;
+		options.mapModel = (entry, defaults, context) => {
+			const row = mapRow ? mapRow(entry, defaults, context) : defaults;
+			if (!row) return row;
+			const task = advertisedTask(entry);
+			if (!task) return withEndpointDescription(entry, row);
+			const { thinking: _thinking, ...untasked } = row;
+			const tasked = { ...untasked, ...task, reasoning: false, supportsTools: false } as ModelSpec<TApi>;
+			return withEndpointDescription(entry, tasked);
+		};
+		if (filterRow) {
+			options.filterModel = (entry, model) => filterRow(entry, model) || advertisedTask(entry) !== undefined;
+		}
 	}
 	const fetchModels = () =>
 		fetchOpenAICompatibleModels({
@@ -908,7 +947,8 @@ export function openaiModelManagerOptions(config?: ProviderConfig): ModelManager
 				: (entry, defaults, reference) => ({ ...mapWithBundledReference(entry, defaults, reference), baseUrl }),
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
-	if (!fetchDiscovered) return options;
+	// Seeds describe what OpenAI serves; another endpoint serves only what it lists.
+	if (!fetchDiscovered || config?.redirected) return options;
 	return {
 		...options,
 		// Append authored seeds neither discovery nor the bundle carries yet (added since the last regen).
@@ -4904,14 +4944,26 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					provider: "anthropic",
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
-					mapModel: (entry, defaults) => ({
-						...(references.get(defaults.id) ?? defaults),
-						id: defaults.id,
-						name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
-						api: "anthropic-messages",
-						provider: "anthropic",
-						baseUrl,
-					}),
+					mapModel: (entry, defaults) => {
+						// A gateway's `anthropic/<id>` row is the catalog's `<id>` under the gateway's
+						// wire id; the registry offers it under `<id>`, so it takes that row's metadata.
+						const prefixed = config?.redirected === true && defaults.id.startsWith("anthropic/");
+						const reference = references.get(prefixed ? defaults.id.slice("anthropic/".length) : defaults.id);
+						const row: ModelSpec<"anthropic-messages"> = {
+							...(reference ?? defaults),
+							id: defaults.id,
+							name:
+								typeof entry.display_name === "string"
+									? entry.display_name
+									: prefixed && reference
+										? reference.name
+										: defaults.name,
+							api: "anthropic-messages",
+							provider: "anthropic",
+							baseUrl,
+						};
+						return config?.redirected ? withEndpointDescription(entry, row) : row;
+					},
 					fetch: withAnthropicVendorTls(discoveryFetch(config?.fetch), "anthropic", requestBaseUrl),
 				});
 			},

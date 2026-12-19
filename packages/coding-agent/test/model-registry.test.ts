@@ -16,6 +16,8 @@ import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { calculateUsageCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { withEndpointDescription } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { type Api, type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
@@ -1226,6 +1228,16 @@ describe("ModelRegistry", () => {
 			expect(message).toContain("providers.myprovider.compat.thinkingFormat");
 			expect(message).toContain("deepseek");
 			expect(invalid.find("myprovider", "my-model")).toBeUndefined();
+		});
+
+		test("a configured reasoning outranks an endpoint's stated lack of reasoning, also on a later rebuild", () => {
+			const bundled = catalogModels.getBundledModel("anthropic", "claude-haiku-5-5");
+			if (!bundled) throw new Error("Expected the bundled Haiku 5.5 row");
+			const listed = { id: "claude-haiku-5-5", supports_reasoning: false };
+			const described = buildModel(withEndpointDescription(listed, toModelSpec(bundled)));
+			const patched = applyModelPatch(described, { reasoning: true }, "merge");
+			const rebuilt = mergeDiscoveredModel(patched, bundled);
+			expect([described.reasoning, patched.reasoning, rebuilt.reasoning]).toEqual([false, true, true]);
 		});
 
 		test("model override can change cost fields partially without dropping long-context pricing", () => {

@@ -1713,6 +1713,15 @@ export interface CursorModelRoute {
 	maxMode?: boolean;
 }
 
+/** What one model's endpoint said of it in its model list; see `Model.endpointDescription`. */
+export interface EndpointDescription {
+	contextWindow?: number;
+	maxTokens?: number;
+	input?: ("text" | "image")[];
+	/** The endpoint states the model does not reason. */
+	reasoning?: false;
+}
+
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	id: string;
@@ -1900,6 +1909,13 @@ export interface Model<TApi extends Api = Api> {
 	pricingStatus?: Exclude<ModelPricingStatus, "fixed">;
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
+	/**
+	 * The fields the model's own endpoint gave for this row (a gateway's model
+	 * list). `buildModel` applies them over catalog corrections on every
+	 * rebuild: a correction fills what a vendor's list omits, and this endpoint
+	 * said it.
+	 */
+	endpointDescription?: EndpointDescription;
 	/** Speech runners: voice sent when the caller names none (gateways may reject a voiceless request). */
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */

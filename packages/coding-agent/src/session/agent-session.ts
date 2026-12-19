@@ -1563,6 +1563,17 @@ export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system
 	};
 }
 
+/** Whether `refreshed` describes the same selector differently: limits, input, reasoning or thinking controls. */
+function describesDifferently(current: Model, refreshed: Model): boolean {
+	return (
+		refreshed.contextWindow !== current.contextWindow ||
+		refreshed.maxTokens !== current.maxTokens ||
+		refreshed.reasoning !== current.reasoning ||
+		refreshed.input.join() !== current.input.join() ||
+		!Bun.deepEquals(refreshed.thinking, current.thinking)
+	);
+}
+
 /**
  * Snapshot a live subagent for `/dump all`: registry status/heartbeat, the
  * partial assistant message still streaming (never persisted until
@@ -5007,7 +5018,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// once discovery settles.
 		void this.#retryInactiveAdvisorAfterModelDiscovery();
 		void this.#revalidateFallbackChainsAfterModelDiscovery();
-		if (config.rebindModelAfterDiscovery) void this.#rebindActiveModelAfterModelDiscovery();
+		if (config.rebindModelAfterDiscovery) {
+			void this.#rebindActiveModelAfterModelDiscovery();
+			// Each later landing (an endpoint roster's periodic refresh) may re-describe the active model.
+			if (typeof this.#modelRegistry.onDiscoveryLanded === "function") {
+				this.addDisposer(this.#modelRegistry.onDiscoveryLanded(() => void this.#refreshActiveModelDescription()));
+			}
+		}
 		void this.#surfaceModelRegistryWarningsAfterDiscovery();
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
@@ -24091,13 +24108,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tiered base selector (e.g. `github-copilot/gpt-5.6-sol`) to its default-tier
 	 * context window and synthesizes a separate `-1m` sibling only during live
 	 * discovery; the bundled base entry still carries the full long-context
-	 * window, so a fresh session runs with the 1.05M window that contradicts the
-	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its context window changed, fold
-	 * the refreshed spec into the live model. Same selector, so this is a metadata
-	 * refresh with no provider-session reset; reconcile model-dependent tools and
-	 * append-only state before `model_changed` notifies the status line and RPC
-	 * subscribers. Issue #10488.
+	 * window, so a fresh session runs with a window the provider does not grant
+	 * that selector until the user re-selects the same model. Re-look-up the
+	 * active selector post-discovery and, when its description changed, fold
+	 * the refreshed spec into the live model ({@link #refreshActiveModelDescription}).
+	 * Each later discovery landing does the same.
 	 */
 	async #rebindActiveModelAfterModelDiscovery(): Promise<void> {
 		const boundAtStartup = this.model;
@@ -24126,8 +24141,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
+		await this.#refreshActiveModelDescription();
+	}
+
+	/**
+	 * Fold the registry's current description of the active selector into the
+	 * live model when it changed (context window, output cap, input, reasoning,
+	 * effort ladder). Same selector, so no provider-session reset; reconcile
+	 * model-dependent state before `model_changed` notifies the status line and
+	 * RPC subscribers.
+	 */
+	async #refreshActiveModelDescription(): Promise<void> {
+		const current = this.model;
+		if (this.#isDisposed || !current) return;
 		const refreshed = this.#refitModelMetadata(current);
-		if (refreshed.contextWindow === current.contextWindow || !this.agent.refitModel(refreshed)) return;
+		if (!describesDifferently(current, refreshed) || !this.agent.refitModel(refreshed)) return;
 		await this.#reconcileModelDependentState(refreshed);
 		if (this.#isDisposed) return;
 		this.#emit({ type: "model_changed" });

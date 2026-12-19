@@ -34,6 +34,11 @@ export function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === "boolean" ? value : undefined;
 }
 
+/** A listed input-modality array as a model's input types: text, with image when listed. */
+export function toInputCapabilities(value: unknown): ("text" | "image")[] {
+	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+}
+
 const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
 
 /**
