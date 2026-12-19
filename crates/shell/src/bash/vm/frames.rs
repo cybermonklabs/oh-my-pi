@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 44;
+pub const FRAMES_VERSION: u32 = 45;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -284,6 +284,8 @@ struct ProcImage {
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
+	/// [`super::proc::VprocRare::chld_unreaped`].
+	chld_unreaped: Vec<Vpid>,
 	trace_base:    u32,
 	/// `$BASH_SUBSHELL`.
 	subshell:      u32,
@@ -338,6 +340,9 @@ struct Fields {
 	last_bg:    super::proc::LastBg,
 	getopts:    super::proc::GetoptsState,
 	rlimits:    Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
+	/// [`super::proc::VprocRare::chld_held`].
+	#[serde(default)]
+	chld_held:  u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -709,6 +714,7 @@ impl Shell {
 				last_bg: p.last_bg,
 				getopts: p.getopts().clone(),
 				rlimits: p.rlimits().to_vec(),
+				chld_held: p.chld_held(),
 			});
 			procs.push(ProcImage {
 				vpid: p.vpid,
@@ -725,6 +731,7 @@ impl Shell {
 				procsubs: p.procsubs().to_vec(),
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
+				chld_unreaped: p.rare().chld_unreaped.clone(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -873,6 +880,8 @@ impl Shell {
 			orphans: Vec::new(),
 			taking_in: Vec::new(),
 			fresh: Vec::new(),
+			ops: 0,
+			chld_in: Vec::new(),
 		};
 		let mut report = RestoreReport::default();
 		let mut restored = false;
@@ -1051,6 +1060,7 @@ impl Shell {
 				vp.last_bg = f.last_bg;
 				vp.set_getopts(f.getopts);
 				vp.set_rlimits(f.rlimits);
+				vp.set_chld_held(f.chld_held);
 				vp
 			} else {
 				let mut vp = Vproc::new(vpid, p.parent, fds, loaded.cwd.clone(), None, p.transient);
@@ -1060,17 +1070,23 @@ impl Shell {
 				vp.last_bg = loaded.last_bg;
 				vp.set_getopts(loaded.getopts().clone());
 				vp.set_rlimits(loaded.rlimits().to_vec());
+				vp.set_chld_held(loaded.chld_held());
 				vp
 			};
 			vp.out = p.out.into();
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
 			vp.exit_trap_due = p.exit_trap_due;
-			if !p.procsubs.is_empty() || !p.coprocs.is_empty() || !p.restore_opts.is_empty() {
+			if !p.procsubs.is_empty()
+				|| !p.coprocs.is_empty()
+				|| !p.restore_opts.is_empty()
+				|| !p.chld_unreaped.is_empty()
+			{
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
+				rare.chld_unreaped = p.chld_unreaped;
 			}
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
@@ -1111,6 +1127,8 @@ impl Shell {
 				};
 				super::proc::Blocked { key, at: if exact { at } else { u64::MAX } }
 			});
+			vp.held_write =
+				matches!(blocked, Some(super::proc::Blocked { key: WaitKey::Write { .. }, .. }));
 			vp.blocked = blocked;
 			for r in p.runs {
 				vp.runs.push_back(Run {
@@ -1656,5 +1674,48 @@ mod tests {
 		assert!(r.poll_read(&mut cx, &mut buf).is_pending(), "the duplicate writer keeps it open");
 		drop(w2);
 		assert!(matches!(r.poll_read(&mut cx, &mut buf), Poll::Ready(Ok(0))), "then EOF");
+	}
+
+	/// The root's held `CHLD` runs ([`VprocRare::chld_held`]) survive a
+	/// snapshot and full frames restore, and a second one: the restore
+	/// keeps them in the root vproc, so the sync after it does not delete
+	/// their record.
+	///
+	/// [`VprocRare::chld_held`]: crate::bash::vm::proc::VprocRare::chld_held
+	#[test]
+	fn the_roots_held_chld_runs_survive_a_restore() {
+		use crate::{
+			bash::Script,
+			testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+		};
+		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(b":".to_vec()), Fault::None), 0);
+		rig.shell().procs[0].set_chld_held(2);
+		for round in 1..=2 {
+			rig.snapshot();
+			assert_eq!(rig.shell().procs[0].chld_held(), 2, "after restore {round}");
+		}
+	}
+
+	/// The jobs that ended unreaped while a `CHLD` trap ran
+	/// ([`VprocRare::chld_unreaped`]) survive a snapshot and full frames
+	/// restore: a `wait` for one after it still reaps.
+	///
+	/// [`VprocRare::chld_unreaped`]: crate::bash::vm::proc::VprocRare::chld_unreaped
+	#[test]
+	fn the_jobs_a_chld_trap_left_unreaped_survive_a_restore() {
+		use crate::{
+			bash::{Script, Vpid},
+			testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+		};
+		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(b":".to_vec()), Fault::None), 0);
+		let jobs = vec![Vpid(7), Vpid(9)];
+		rig.shell().procs[0]
+			.rare_mut()
+			.chld_unreaped
+			.clone_from(&jobs);
+		rig.snapshot();
+		assert_eq!(rig.shell().procs[0].rare().chld_unreaped, jobs);
 	}
 }

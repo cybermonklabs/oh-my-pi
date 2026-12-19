@@ -2824,6 +2824,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			// The message goes to the command's own (redirected) stderr:
 			// `nosuch 2>/dev/null` prints nothing.
 			s.stage = Stage::Output;
+			exec_failed(k, cx, vp);
 			None
 		},
 		Target::SelfShell => match build_env(k, cx, vp) {
@@ -4927,6 +4928,10 @@ fn settle_builtin(
 			} else {
 				Awaited::Jobs { force: w.force }
 			});
+			if !w.any && !w.all {
+				let targets = e.wait_for.clone();
+				super::trap_waits(vp, &targets);
+			}
 			e.stage = Stage::Await;
 			None
 		},
@@ -5732,7 +5737,9 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 		None => st(vp).status,
 	};
 	if reaped {
-		super::owe_chld(k, cx, vp, None);
+		super::owe_chld(k, cx, vp, None, None, false);
+	} else if matches!(waiting, Some(Awaited::AllJobs { .. } | Awaited::AnyJob { .. })) {
+		super::trap_waited(vp);
 	}
 	// Tested first: a function call's wait holds none, and the assignment
 	// would call the drop glue anyway.
@@ -6375,12 +6382,20 @@ pub fn command_probe(
 	answer
 }
 
-/// After a failed `exec command`: the shell exits with the failure status
-/// (`Transfer::Exec`), unless it is not a subshell and `execfail` is set or
-/// it is interactive (bash's `no_exit_on_failed_exec`). Then it goes on, and
-/// the command's redirections are undone.
+/// After a command failed to run (not found, refused, not started): bash
+/// forked for it, and its child reported the failure and exited, which owes
+/// a `CHLD` trap run as any child's end does, reaped by bash's own wait for
+/// it (`forked` of [`super::owe_chld`]). After a
+/// failed `exec command`, which forked nothing: the shell exits with the
+/// failure status (`Transfer::Exec`), unless it is not a subshell and
+/// `execfail` is set or it is interactive (bash's `no_exit_on_failed_exec`).
+/// Then it goes on, and the command's redirections are undone.
 fn exec_failed(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
-	if st(vp).exec_as.is_none() || super::nested::in_subshell(cx.store, vp) {
+	if st(vp).exec_as.is_none() {
+		super::owe_chld(k, cx, vp, None, None, true);
+		return;
+	}
+	if super::nested::in_subshell(cx.store, vp) {
 		return;
 	}
 	let execfail = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Execfail)

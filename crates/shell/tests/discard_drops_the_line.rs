@@ -635,7 +635,7 @@ fn a_prefix_assignment_takes_its_value_as_written() {
 		),
 		same(
 			"integer, external",
-			"declare -i x; x=1/0 /bin/true; echo st=$? same\necho next st=$?",
+			"declare -i x; x=1/0 /usr/bin/true; echo st=$? same\necho next st=$?",
 			"st=0 same\nnext st=0\n",
 		),
 		same(

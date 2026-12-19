@@ -88,7 +88,8 @@ pub struct StdFile {
 	/// `F_GETFL`; `None` when unknown).
 	#[cfg(unix)]
 	access:         Option<libc::c_int>,
-	/// The null device: a write is complete without a syscall.
+	/// The null device open for writing: a write is complete without a
+	/// syscall.
 	null:           bool,
 	/// Read-ahead of a regular file this engine opened for reading only
 	/// ([`StdFile::opened`]); `None` for every other file and once the
@@ -875,9 +876,11 @@ const fn waits(kind: FileKind) -> bool {
 	matches!(kind, FileKind::Pipe | FileKind::Socket | FileKind::Tty)
 }
 
-/// The file's kind, and whether it is the null device. Only a character
-/// device (or a handle `fstat` cannot read) can be a terminal, so a regular
-/// file, pipe or socket costs one `fstat` and no terminal probe.
+/// The file's kind, and whether it is the null device open for writing
+/// (one open for reading only fails a write with `EBADF`, as any file does:
+/// `exec 3< /dev/null; echo hi >&3`). Only a character device (or a handle
+/// `fstat` cannot read) can be a terminal, so a regular file, pipe or
+/// socket costs one `fstat` and no terminal probe.
 #[cfg(unix)]
 fn classify(file: &fs::File) -> (FileKind, bool) {
 	use std::{
@@ -908,7 +911,10 @@ fn classify(file: &fs::File) -> (FileKind, bool) {
 	static NULL: LazyLock<Option<u64>> =
 		LazyLock::new(|| fs::metadata("/dev/null").ok().map(|m| m.rdev()));
 	if ft.is_char_device() && Some(meta.rdev()) == *NULL {
-		return (FileKind::Device, true);
+		use std::os::fd::AsRawFd;
+		// SAFETY: F_GETFL only reads the flags of our open descriptor.
+		let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+		return (FileKind::Device, flags >= 0 && flags & libc::O_ACCMODE != libc::O_RDONLY);
 	}
 	(FileKind::Device, false)
 }

@@ -90,7 +90,7 @@ pub(crate) use self::unix::Escalation;
 use self::windows as imp;
 use crate::{
 	bash::{ExtProc, SpawnSpec, StdioSpec},
-	sys::pump::{End, Feed, Pump, os},
+	sys::pump::{End, Feed, Pump, Reach, os},
 };
 
 /// Where a spawned tree reports writes its syscalls make.
@@ -249,10 +249,21 @@ impl Shared {
 	/// gets one pipe and one pump for every external and fd it is handed to
 	/// (see [`Feed`]); the child's `ExtProc` keeps and polls the feed through
 	/// `held`. A host file without an OS handle has no identity: it gets its
-	/// own pipe.
+	/// own pipe. `reach` says how the child reaches the end (macOS chooses the
+	/// pipe by it, [`Reach`]); a feed made already keeps its kind, in both
+	/// directions. An extra fd of a child that an earlier child (or this one,
+	/// whose stdin is set up first) inherited from the same object is the
+	/// socket pair, which a path no longer opens once it has ended with
+	/// nothing queued (see [`Feed`]). A stdin
+	/// fed from an object an earlier child got as an extra fd is the FIFO,
+	/// with its many-readers limit: after `exec 3< <(p)`, a background
+	/// external gets fd 3 as an extra fd (every open fd above 2 without
+	/// close-on-exec is passed on) and makes a FIFO feed, which later
+	/// `cat <&3 &` readers inherit.
 	fn input(
 		&self,
 		end: End,
+		reach: Reach,
 		pumps: &mut Vec<Pump>,
 		held: &mut Vec<Arc<Feed>>,
 	) -> io::Result<fs::File> {
@@ -268,12 +279,11 @@ impl Shared {
 		let feed = if let Some(feed) = found {
 			feed
 		} else {
-			let feed = Arc::new(Feed::new(fd.clone())?);
+			let feed = Arc::new(Feed::new(fd, reach)?);
 			// The shell's own reads come through a feed with a drain. A feed
 			// without one cannot be read through without waiting for EOF.
 			if feed.reads_through() {
-				let weak: Weak<dyn crate::bash::FeedRead> = Arc::downgrade(&feed) as _;
-				fd.attach_feed(weak);
+				feed.attach();
 			}
 			feeds.push(Arc::downgrade(&feed));
 			feed
@@ -560,7 +570,8 @@ fn child_end(
 		},
 	};
 	match dir {
-		Dir::In => shared.input(end, pumps, held).map(Some),
+		// A command's stdin is inherited and read as a descriptor.
+		Dir::In => shared.input(end, Reach::Inherited, pumps, held).map(Some),
 		Dir::Out => pipe_end(end, false, pumps).map(Some),
 		#[cfg(unix)]
 		Dir::Probe => {
@@ -569,14 +580,22 @@ fn child_end(
 			if let End::Fd(fd) = &end
 				&& shared.feed_of(fd).is_some()
 			{
-				return shared.input(end, pumps, held).map(Some);
+				return shared.input(end, Reach::Path, pumps, held).map(Some);
 			}
 			match end.direction() {
-				(true, false) => shared.input(end, pumps, held).map(Some),
+				// An extra fd can be opened by its path (`/dev/fd/N`, a process
+				// substitution's word).
+				(true, false) => shared.input(end, Reach::Path, pumps, held).map(Some),
 				(true, true) => {
 					// Read-write (`n<>`): one socket pumped both ways. Linux
 					// cannot reopen a socket through `/dev/fd/N` (ENXIO), but
-					// `n<>` is used through the fd number, not by path.
+					// `n<>` is used through the fd number, not by path. Its end
+					// of file is a `shutdown` of our end, which stays open for
+					// the child's output: on macOS a reader can miss it in the
+					// window `unp_shutdown` leaves (`bsd/kern/uipc_usrreq.c`
+					// 2223-2237 in xnu-12377.121.6; 2 of 42,326 single readers
+					// stayed asleep, platform checks run 50241849503), where
+					// the last close a feed makes has no such window.
 					let (ours, theirs) = os::socket_pair()?;
 					pumps.push(Pump::Duplex(end, ours));
 					Ok(Some(theirs))
