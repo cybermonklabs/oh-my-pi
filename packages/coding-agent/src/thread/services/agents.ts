@@ -38,6 +38,7 @@ import {
 	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
+import { processRoots } from "../../registry/process-roots";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -376,7 +377,11 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 			registry.attachSession(id, session, sessionFile, expected),
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
-		bindRootOwner: (registry, id, rootOwner, expected) => registry.bindRootOwner(id, rootOwner, expected),
+		// A worker's roster scan may run after its root retired on main: an owner no live or closing root holds would
+		// leave the ref to no root's close.
+		bindRootOwner: (registry, id, rootOwner, expected) =>
+			[...processRoots()].some(root => root.owner() === rootOwner) &&
+			registry.bindRootOwner(id, rootOwner, expected),
 		bindLiveName: (registry, name, targetId, sessionFile) => registry.bindLiveName(name, targetId, sessionFile),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),

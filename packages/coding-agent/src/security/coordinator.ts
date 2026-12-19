@@ -765,7 +765,8 @@ export class SecurityCoordinator {
 const COORDINATORS = new Map<string, SecurityCoordinator>();
 
 export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityCoordinator {
-	const key = `${path.resolve(host.cwd)}\u0000${host.sessionId ?? "sessionless"}`;
+	// Two roots of one process can share a working directory and session id; each scans under its own owner token.
+	const key = `${path.resolve(host.cwd)}\u0000${host.sessionId ?? "sessionless"}\u0000${host.rootOwner ?? ""}`;
 	const existing = COORDINATORS.get(key);
 	if (existing) return existing;
 	const coordinator = new SecurityCoordinator(host);

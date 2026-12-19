@@ -5,6 +5,7 @@
  * called.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
@@ -19,6 +20,7 @@ import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/sessi
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
 import * as titleClient from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { type postmortem, TempDir } from "@oh-my-pi/pi-utils";
@@ -521,6 +523,88 @@ describe("closing one of several top-level sessions in one process", () => {
 		expect(live.calls.length).toBe(1);
 	}, 60_000);
 
+	it("gives a parked worker revived after a nested root's failed switch to the nested root", async () => {
+		// If this regresses, a failed switch leaves the nested root holding no transcript (its claim release is not
+		// undone), so a parked worker revived from its journal binds to the outer root, whose close then ends it.
+		const a = await root("a");
+		const aFile = await transcriptOf(a);
+		const nestedFile = `${aFile.slice(0, -".jsonl".length)}/Nested.jsonl`;
+		await writeSessionHeader(nestedFile, "nested", dir.path());
+		const failing = new PausingStorage();
+		const b = await root("b", { transcript: nestedFile, storage: failing });
+		await b.session.sessionManager.claimOpenedSession();
+		await writeWorkerTranscript(nestedFile, "Parked", dir.path());
+		await scanWithoutOwner(nestedFile);
+		const otherFile = path.join(dir.join("b-other"), "other.jsonl");
+		await writeSessionHeader(otherFile, "other", dir.path());
+		failing.failNextRefresh();
+		await expect(b.session.sessionManager.setSessionFile(otherFile)).rejects.toThrow("refresh failed");
+		const parked = await revive("Parked");
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(parked.calls.length).toBe(0);
+		// Control: the nested root, back on its journal, ends it.
+		await b.session.dispose({ ownedJobsEnd: "stop" });
+		expect(parked.calls.length).toBe(1);
+	}, 60_000);
+
+	it("binds its live workers at a switch after its journal moved, and leaves the moved journal to a root that resumes it", async () => {
+		// If this regresses, the claim still names the journal's path before the move: the switch's handoff binds
+		// nothing under the moved journal and keeps claiming it, so its live worker stays ownerless and a worker another
+		// root revives there is not that root's.
+		const pausing = new PausingStorage();
+		const a = await root("a", { storage: pausing });
+		// The session writes its own journal, which claims it.
+		a.session.sessionManager.appendMessage({ role: "user", content: "start", timestamp: Date.now() });
+		await a.session.sessionManager.flush();
+		const movedCwd = dir.join("moved-project");
+		await fs.promises.mkdir(movedCwd, { recursive: true });
+		await a.session.sessionManager.moveTo(movedCwd, dir.join("moved-sessions"));
+		const movedFile = a.session.sessionManager.getSessionFile();
+		if (!movedFile) throw new Error("Expected the moved session file");
+		const live = adopt("Live", undefined, undefined, `${movedFile.slice(0, -".jsonl".length)}/Live.jsonl`);
+		const otherFile = path.join(dir.join("a-other"), "other.jsonl");
+		await writeSessionHeader(otherFile, "other", dir.path());
+		const pause = pausing.pauseNextRefresh();
+		const switching = a.session.sessionManager.setSessionFile(otherFile);
+		let b: Root | undefined;
+		let parked: Child | undefined;
+		try {
+			await pause.reached;
+			expect(AgentRegistry.global().get("Live")?.rootOwner).toBe(a.owner);
+			b = await root("b", { transcript: movedFile });
+			await writeWorkerTranscript(movedFile, "Parked", dir.path());
+			await scanWithoutOwner(movedFile);
+			parked = await revive("Parked");
+			expect(AgentRegistry.global().get("Parked")?.rootOwner).toBe(b.owner);
+		} finally {
+			pause.release();
+			await switching;
+		}
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect([live.calls.length, parked?.calls.length]).toEqual([1, 0]);
+	}, 60_000);
+
+	it("refuses a worker's binding to a root owner that no live root holds", async () => {
+		// If this regresses, a worker-hosted scan's roster scan binds a ref to the owner of a root that has already
+		// retired: no live root's close then releases that ref.
+		const a = await root("a");
+		const registry = AgentRegistry.global() as AgentRegistry;
+		const ref = registry.register({
+			id: "Worker-Ref",
+			displayName: "task",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: child().session,
+			status: "idle",
+		});
+		const served = serveRegistry({} as never);
+		expect(await served.bindRootOwner(registry, "Worker-Ref", "a-retired-root", ref)).toBe(false);
+		expect(registry.get("Worker-Ref")?.rootOwner).toBeUndefined();
+		// Control: a live root's owner binds.
+		expect(await served.bindRootOwner(registry, "Worker-Ref", a.owner as string, ref)).toBe(true);
+		expect(registry.get("Worker-Ref")?.rootOwner).toBe(a.owner);
+	}, 60_000);
+
 	it("retires a close whose cleanup throws, and rejects it with the dispose's own error", async () => {
 		// If this regresses, a cleanup callback that throws skips the close's retirement: the root stays counted, and
 		// the process exit never comes. Or its error hides the dispose's own.
@@ -607,6 +691,22 @@ describe("closing one of several top-level sessions in one process", () => {
 			await expect(taken as Promise<void>).rejects.toThrow("disposer failed");
 			await a.session.dispose({ ownedJobsEnd: "stop" });
 			expect(a.session.isDisposed).toBe(true);
+		}, 60_000);
+
+		it("runs the exit steps for a flagged reservation made after the session's close settled", async () => {
+			// If this regresses, the terminal's teardown of a session whose close already ended runs nothing, where
+			// hotfix 4 ran the process exit's steps again: the lifecycle teardown and the model clients' drop.
+			const a = await root("a");
+			await a.session.dispose({ ownedJobsEnd: "stop" });
+			const lifecycleDispose = vi.spyOn(AgentLifecycleManager.prototype, "dispose");
+			let drops = 0;
+			const shutdown = titleClient.shutdownTinyTitleClient;
+			vi.spyOn(titleClient, "shutdownTinyTitleClient").mockImplementation(async () => {
+				drops++;
+				await shutdown();
+			});
+			await terminalTeardown(a.session)();
+			expect([lifecycleDispose.mock.calls.length, drops]).toEqual([1, 1]);
 		}, 60_000);
 	});
 
@@ -714,6 +814,25 @@ describe("closing one of several top-level sessions in one process", () => {
 			await unbound?.session.dispose({ ownedJobsEnd: "stop" });
 			await bound?.session.dispose({ ownedJobsEnd: "stop" });
 			expect(drops).toBe(0);
+		}, 60_000);
+
+		it("does not owe the teardown again when a bound root starts during the fallback close's own dispose", async () => {
+			// If this regresses, the fallback close that tore the lifecycle down owes the rest of the teardown when it
+			// finds a root started meanwhile, though that root binds process state: that root's later "stop" close
+			// then tears the lifecycle down and drops the clients.
+			const a = await root("a");
+			let b: Root | undefined;
+			const close = a.session.sessionManager.close.bind(a.session.sessionManager);
+			vi.spyOn(a.session.sessionManager, "close").mockImplementationOnce(async (...args) => {
+				b = await root("b");
+				return await close(...args);
+			});
+			const lifecycleDispose = vi.spyOn(AgentLifecycleManager.prototype, "dispose");
+			await a.session.dispose();
+			expect(b).toBeDefined();
+			const afterA = lifecycleDispose.mock.calls.length;
+			await b?.session.dispose({ ownedJobsEnd: "stop" });
+			expect([afterA, lifecycleDispose.mock.calls.length, drops]).toEqual([1, 1, 0]);
 		}, 60_000);
 	});
 });

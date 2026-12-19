@@ -13,6 +13,7 @@ import type { SecurityOperationSnapshot } from "../security/coordinator";
 import { getSecurityCoordinator } from "../security/coordinator";
 import type { SecurityTargetRequest } from "../security/preflight";
 import { SecurityStore } from "../security/store";
+import { spawnRootSessionId } from "../task/root-session";
 import type { ToolSession } from "./index";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
@@ -137,7 +138,7 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 				sessionId: this.session.getSessionId?.() ?? undefined,
 				agentId: this.session.getAgentId?.() ?? undefined,
 				rootOwner: this.session.getAgentRootOwner?.(),
-				rootSessionId: this.session.getRootSessionId?.() ?? this.session.getSessionId?.() ?? undefined,
+				rootSessionId: spawnRootSessionId(this.session),
 				asyncJobManager: this.session.asyncJobManager,
 			});
 		};

@@ -2763,6 +2763,18 @@ export class SessionManager {
 	}
 
 	/**
+	 * Point the held writer claim at `sessionFile`, where the journal now is (a move, or a move's rollback), without
+	 * giving the lease up: the storage's writer record and the journal the claim names both follow it, so the claim
+	 * that a later switch releases, and tells {@link onSessionClaimReleasing} it leaves, is this journal.
+	 */
+	#retargetClaim(sessionFile: string): void {
+		const claim = this.#sessionClaim;
+		if (!claim?.release) return;
+		this.#storage.retargetWriterClaim?.(claim.sessionId, sessionFile);
+		claim.sessionFile = sessionFile;
+	}
+
+	/**
 	 * Hold this process's ownership claim on `#sessionId`, moving it off a
 	 * previous session. Write paths claim, so the first process to write a
 	 * session owns it and inspection (`omp share`, `--export`, `render`) never
@@ -8344,9 +8356,7 @@ export class SessionManager {
 						// without giving the lease up for an instant, which a move
 						// must not do. A scan then still reads this journal as the
 						// one a session here is running, not as a copy of it.
-						if (this.#sessionClaim?.release) {
-							this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, newSessionFile);
-						}
+						this.#retargetClaim(newSessionFile);
 					}
 
 					if (artifactDirChanged) {
@@ -8410,6 +8420,8 @@ export class SessionManager {
 							);
 						}
 						if (relocating) relocating.phase = "source";
+						// The journal is back at its old path: so is the claim.
+						this.#retargetClaim(oldSessionFile);
 					}
 
 					throw this.#storage.renameNoReplace ? refusedByTakenKey(err) : err;
@@ -8437,9 +8449,7 @@ export class SessionManager {
 				// Idempotent with the retarget above, which runs as the journal is
 				// renamed; this one also covers a path change with no rename to do
 				// (a session with nothing on disk yet).
-				if (this.#sessionClaim?.release) {
-					this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, newSessionFile);
-				}
+				this.#retargetClaim(newSessionFile);
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
 			}

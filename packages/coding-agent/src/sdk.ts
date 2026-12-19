@@ -6384,8 +6384,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					sessionManager.onSessionClaimReleasing(
 						previous => {
 							bindAtHandoff(AgentRegistry.global(), root, previous);
-							boundAtRelease = previous;
-							handedOff = previous;
+							// A new session moves the manager to its journal before the write that releases the old
+							// claim: the root already holds the new journal, so there is nothing to retire.
+							if (sessionManager.getSessionFile() === previous) {
+								boundAtRelease = previous;
+								handedOff = previous;
+							}
 						},
 						() => {
 							handedOff = undefined;
@@ -6508,11 +6512,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				try {
 					// The process's model clients go with the process-wide teardown, after the session's own dispose,
 					// whose memory consolidation may still embed. A fallback teardown that finds a root started
-					// meanwhile owes them, with the rest, to the end of the last root.
+					// meanwhile owes them, with the rest, to the end of the last root, unless a root that binds
+					// process state started: that root's own close decides the exit.
 					if (flagged) await dropClientsOnce();
 					else if (tearsDownProcess) {
 						if (isLastProcessRoot(root)) await dropClientsOnce();
-						else owedProcessTeardown = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
+						else if (processBoundSessions.size === 0) {
+							owedProcessTeardown = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
+						}
 					}
 					cleanup(unregisterUnlessParked);
 					cleanup(unsubscribeCredentialDisabled);
@@ -6592,7 +6599,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			session.reserveDispose = disposeOptions => {
 				const existing = close;
-				if (existing) return { promise: existing.promise, start: () => existing.promise, release: () => {} };
+				if (existing) {
+					// A flagged reservation after the close settled repeats the exit's steps, as a flagged dispose does.
+					const repeats = existing.settled && disposeOptions?.processExit === true && agentKind === "main";
+					return {
+						promise: existing.promise,
+						start: () => (repeats ? repeatExit(disposeOptions) : existing.promise),
+						release: () => {},
+					};
+				}
 				const entry = reserve(disposeOptions);
 				close = entry;
 				return {

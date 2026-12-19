@@ -26,7 +26,7 @@ import {
 	type SecurityScanBundle,
 	SecurityStore,
 } from "../../src/security";
-import { securityScanAgentId } from "../../src/security/coordinator";
+import { getSecurityCoordinator, securityScanAgentId } from "../../src/security/coordinator";
 import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { SessionManager } from "../../src/session/session-manager";
@@ -628,6 +628,16 @@ describe("native security coordinator", () => {
 			});
 			return created;
 		}
+
+		test("gives two roots that share a working directory and session id their own coordinator", () => {
+			// If this regresses, the second root reuses the first root's coordinator, and its scans carry the first
+			// root's owner token: they belong to the wrong tree.
+			const host = { cwd: repositoryRoot, settings, authStorage, modelRegistry, sessionId: "shared-session" };
+			const first = getSecurityCoordinator({ ...host, rootOwner: "root-one" });
+			expect(getSecurityCoordinator({ ...host, rootOwner: "root-two" })).not.toBe(first);
+			// Control: the same root gets its coordinator back.
+			expect(getSecurityCoordinator({ ...host, rootOwner: "root-one" })).toBe(first);
+		});
 
 		test("an unrelated top-level session's plain close keeps a scan a subagent hosts, with its running reviewers", async () => {
 			// If this regresses, a scan that a subagent of another root runs (as on a worker thread, where it is never

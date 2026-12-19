@@ -382,6 +382,12 @@ describe("a single-session CLI process with a helper session live at its exit, a
 					CI: "true",
 					PI_NO_TITLE: "1",
 					PARITY_TRACE: tracePath,
+					// The runner's private temporary, transpiler-cache and session-owners directories, when it has them.
+					...Object.fromEntries(
+						(["TMPDIR", "BUN_RUNTIME_TRANSPILER_CACHE_PATH", "PI_TEST_SESSION_OWNERS_DIR"] as const).flatMap(
+							name => (Bun.env[name] ? [[name, Bun.env[name]]] : []),
+						),
+					),
 				},
 				stdin: "pipe",
 				stdout: "pipe",
