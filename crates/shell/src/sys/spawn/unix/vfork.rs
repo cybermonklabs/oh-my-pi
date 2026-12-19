@@ -47,9 +47,12 @@
 //! thread that clones it (seccomp filters, CPU affinity, scheduling
 //! priority, capabilities): the launcher has what its spawning thread had
 //! when it started the launcher. Between spawns the launcher blocks every
-//! signal but the ones its libc keeps for itself ([`IDLE_SIGNALS`]), so the
-//! host's signals reach the host's threads; a launcher that cannot block
-//! them does not start.
+//! signal but the ones its libc keeps for itself ([`IDLE_SIGNALS`]); a
+//! launcher that cannot block them does not start. The reaper blocks those
+//! too, but the fault signals ([`FAULT_SIGNALS`]), which it keeps as its
+//! creator had them (see `crate::sys::thread` for what that gives a host
+//! that owns its signals). Each starts with the host's signals blocked
+//! ([`spawn_blocked`]), so they reach the host's threads.
 //!
 //! This file builds on its own, with `std`, `libc` and `omp_builtins` (the
 //! OOM adjustment, [`omp_builtins::prefer_oom_kill`], shared with the fork
@@ -184,15 +187,19 @@ pub(super) enum Stage {
 	Child(Step),
 	/// After the program exec'd, the launcher could not unblock its
 	/// signals: it ended the program, which may have run, or (`unended`)
-	/// could not confirm that the program ended, and reaps it once it exits.
+	/// could not confirm that the program ended (its kill or its wait was
+	/// refused), and reaps it once it exits.
 	Ran { unended: Option<c_int> },
 }
 
-/// A spawn that failed: where, and the OS error.
+/// A spawn that failed: where, the OS error, and the group of its own the
+/// child made the foreground of its terminal (0: none, or the launcher's
+/// kill of a program of it was refused).
 #[derive(Debug)]
 pub(super) struct Failure {
-	stage: Stage,
-	errno: c_int,
+	stage:  Stage,
+	errno:  c_int,
+	handed: c_int,
 }
 
 impl Failure {
@@ -206,6 +213,23 @@ impl Failure {
 	#[cfg(test)]
 	pub(super) const fn errno(&self) -> c_int {
 		self.errno
+	}
+
+	/// The group the child made, as the leader of a group of its own, its
+	/// terminal's foreground group (`tcsetpgrp`) before the spawn failed,
+	/// where nothing of that group the launcher may signal can still run:
+	/// the child failed before its exec, or the launcher's `SIGKILL` to the
+	/// whole group took (whether or not its wait for the program was then
+	/// allowed). A kill takes once it reached one member: a member running
+	/// under another user id survives it, and loses the terminal. `None`
+	/// where it made no handover, joined another group, or the launcher's
+	/// kill was refused.
+	pub(super) const fn handed(&self) -> Option<c_int> {
+		if self.handed > 0 {
+			Some(self.handed)
+		} else {
+			None
+		}
 	}
 
 	/// Whether the child's `setpgid` was refused with `EPERM` (the group to
@@ -246,8 +270,8 @@ impl fmt::Display for Ran {
 			None => write!(f, "{error}; its program had started and was ended"),
 			Some(pid) => write!(
 				f,
-				"{error}; its program (pid {pid}) had started, could not be ended and is reaped once \
-				 it exits"
+				"{error}; its program (pid {pid}) had started, was not confirmed ended (its kill or \
+				 its wait was refused) and is reaped once it exits"
 			),
 		}
 	}
@@ -265,11 +289,13 @@ pub(super) fn program_ran(err: &io::Error) -> bool {
 }
 
 /// The clone's argument: the child's data and its report, the step that
-/// failed and its errno.
+/// failed and its errno, and the group it made the foreground of its
+/// terminal (0: none).
 struct ChildArg<'a> {
-	child: &'a Child<'a>,
-	step:  AtomicU32,
-	errno: AtomicI32,
+	child:  &'a Child<'a>,
+	step:   AtomicU32,
+	errno:  AtomicI32,
+	handed: AtomicI32,
 }
 
 /// A child's stack: an anonymous mapping whose lowest page is a guard.
@@ -332,8 +358,9 @@ impl Drop for Stack {
 enum Outcome {
 	/// The program runs: its pid.
 	Started(c_int),
-	/// The spawn failed at `stage` with `errno`.
-	Failed { stage: Stage, errno: c_int },
+	/// The spawn failed at `stage` with `errno`; the child made `handed` the
+	/// foreground group of its terminal (0: none).
+	Failed { stage: Stage, errno: c_int, handed: c_int },
 }
 
 /// A spawn handed to a launcher, and its outcome.
@@ -353,7 +380,7 @@ unsafe impl Send for Job {}
 impl Job {
 	const NONE: Self = Self {
 		child:   ptr::null(),
-		outcome: Outcome::Failed { stage: Stage::Launcher, errno: 0 },
+		outcome: Outcome::Failed { stage: Stage::Launcher, errno: 0, handed: 0 },
 		retired: false,
 	};
 }
@@ -400,10 +427,7 @@ impl Launcher {
 		let slot =
 			Arc::new(Slot { state: AtomicU32::new(STARTING), job: UnsafeCell::new(Job::NONE) });
 		let theirs = Arc::clone(&slot);
-		thread::Builder::new()
-			.name("omp-spawn".into())
-			.stack_size(THREAD_STACK)
-			.spawn(move || serve(&theirs, &stack))?;
+		spawn_blocked("omp-spawn", move || serve(&theirs, &stack))?;
 		if wait_for(&slot.state, |state| state != STARTING) == FAILED {
 			// SAFETY: `FAILED`: the launcher ended; it touches the job no more.
 			let job = unsafe { *slot.job.get() };
@@ -439,7 +463,7 @@ impl Launcher {
 		slot.state.store(IDLE, Ordering::Relaxed);
 		let result = match job.outcome {
 			Outcome::Started(pid) => Ok(pid),
-			Outcome::Failed { stage, errno } => Err(Failure { stage, errno }),
+			Outcome::Failed { stage, errno, handed } => Err(Failure { stage, errno, handed }),
 		};
 		(result, job.retired)
 	}
@@ -513,8 +537,9 @@ pub(super) fn prepare() -> io::Result<()> {
 /// them for the call.
 pub(super) unsafe fn spawn(child: &Child<'_>) -> Result<c_int, Failure> {
 	let launcher = launcher().map_err(|err| Failure {
-		stage: Stage::Launcher,
-		errno: err.raw_os_error().unwrap_or(libc::EAGAIN),
+		stage:  Stage::Launcher,
+		errno:  err.raw_os_error().unwrap_or(libc::EAGAIN),
+		handed: 0,
 	})?;
 	// SAFETY: the caller vouches for `child`.
 	let (result, retired) = unsafe { launcher.run(child) };
@@ -534,7 +559,9 @@ fn serve(slot: &Slot, stack: &Stack) {
 	if unsafe { sigprocmask(libc::SIG_SETMASK, idle, ptr::null_mut()) } != 0 {
 		let errno = errno_now();
 		// SAFETY: `STARTING`: the starting thread waits for the state below.
-		unsafe { (*slot.job.get()).outcome = Outcome::Failed { stage: Stage::Launcher, errno } };
+		unsafe {
+			(*slot.job.get()).outcome = Outcome::Failed { stage: Stage::Launcher, errno, handed: 0 }
+		};
 		slot.state.store(FAILED, Ordering::Release);
 		futex_wake(&slot.state);
 		return;
@@ -579,11 +606,16 @@ struct Launched {
 /// Only on a launcher's thread, with `child` as [`spawn`] takes it and
 /// `stack` that thread's own.
 unsafe fn launch(child: &Child<'_>, stack: &Stack) -> Launched {
-	let arg = ChildArg { child, step: AtomicU32::new(0), errno: AtomicI32::new(0) };
+	let arg = ChildArg {
+		child,
+		step: AtomicU32::new(0),
+		errno: AtomicI32::new(0),
+		handed: AtomicI32::new(0),
+	};
 	let mut old = 0u64;
 	// SAFETY: both sets are valid for the call.
 	if unsafe { sigprocmask(libc::SIG_BLOCK, &raw const ALL_SIGNALS, &raw mut old) } != 0 {
-		let outcome = Outcome::Failed { stage: Stage::Launcher, errno: errno_now() };
+		let outcome = Outcome::Failed { stage: Stage::Launcher, errno: errno_now(), handed: 0 };
 		return Launched { outcome, keep: None, retire: false };
 	}
 	// SAFETY: the child runs on `stack`, which nothing else uses (the clone
@@ -610,7 +642,7 @@ unsafe fn launch(child: &Child<'_>, stack: &Stack) -> Launched {
 	let pid = match cloned {
 		Ok(pid) => pid,
 		Err(errno) => {
-			let outcome = Outcome::Failed { stage: Stage::Launcher, errno };
+			let outcome = Outcome::Failed { stage: Stage::Launcher, errno, handed: 0 };
 			return Launched { outcome, keep: None, retire: !unblocked };
 		},
 	};
@@ -620,18 +652,55 @@ unsafe fn launch(child: &Child<'_>, stack: &Stack) -> Launched {
 		let stage = Stage::Child(Step::from_number(arg.step.load(Ordering::Relaxed)));
 		let keep = reap(pid).is_err().then_some(pid);
 		let retire = !unblocked || keep.is_some();
-		return Launched { outcome: Outcome::Failed { stage, errno }, keep, retire };
+		let handed = arg.handed.load(Ordering::Relaxed);
+		return Launched { outcome: Outcome::Failed { stage, errno, handed }, keep, retire };
 	}
 	if unblocked {
 		return Launched { outcome: Outcome::Started(pid), keep: None, retire: false };
 	}
 	// The program runs, cloned by a launcher whose signals stay blocked: end
-	// it.
-	// SAFETY: a signal to our unreaped child.
-	let ended = unsafe { libc::kill(pid, libc::SIGKILL) } == 0 && reap(pid).is_ok();
+	// it, and what it forked meanwhile where it leads a group of its own (a
+	// foreground job's group would keep the terminal with nobody to wait
+	// for it).
+	#[cfg(test)]
+	if RAN_WAITS_FOR_A_CHILD.load(Ordering::Relaxed) {
+		tests_wait_for_a_child(pid);
+	}
+	let target = if child.group == Some(0) { -pid } else { pid };
+	// SAFETY: a signal to our unreaped child, or the group it leads.
+	let killed = unsafe { libc::kill(target, libc::SIGKILL) } == 0;
+	let ended = killed && reap(pid).is_ok();
 	let unended = (!ended).then_some(pid);
-	let outcome = Outcome::Failed { stage: Stage::Ran { unended }, errno: unblock_errno };
+	// The group the child led goes back once the kill reached all of it,
+	// also where the wait for the program is refused (the reaper takes it);
+	// a program whose kill was refused keeps its group's terminal.
+	let handed = if killed {
+		arg.handed.load(Ordering::Relaxed)
+	} else {
+		0
+	};
+	let outcome = Outcome::Failed { stage: Stage::Ran { unended }, errno: unblock_errno, handed };
 	Launched { outcome, keep: unended, retire: true }
+}
+
+/// Tests: a launcher waits until a program that exec'd while its signals
+/// stayed blocked has a child before it ends it ([`launch`]).
+#[cfg(test)]
+pub(super) static RAN_WAITS_FOR_A_CHILD: std::sync::atomic::AtomicBool =
+	std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: wait, up to ten seconds, until process `pid` has a child
+/// (`/proc/<pid>/task/<pid>/children`), so a test can end a job whose
+/// program forked.
+#[cfg(test)]
+pub(super) fn tests_wait_for_a_child(pid: c_int) {
+	let children = format!("/proc/{pid}/task/{pid}/children");
+	let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+	while std::fs::read_to_string(&children).is_ok_and(|kids| kids.trim().is_empty())
+		&& std::time::Instant::now() < until
+	{
+		thread::sleep(std::time::Duration::from_millis(5));
+	}
 }
 
 /// Keep `pid`, a child a spawn left unreaped, until it is reaped: wait for
@@ -680,10 +749,7 @@ fn start_reaper() -> io::Result<()> {
 	let mut started = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
 	let process = std::process::id();
 	if *started != process {
-		thread::Builder::new()
-			.name("omp-reap".into())
-			.stack_size(THREAD_STACK)
-			.spawn(reaper)?;
+		spawn_blocked("omp-reap", reaper)?;
 		*started = process;
 	}
 	drop(started);
@@ -697,6 +763,70 @@ fn hand_off(pid: c_int) {
 		.unwrap_or_else(PoisonError::into_inner)
 		.push(pid);
 	ORPHANED.notify_one();
+}
+
+/// The signals an instruction raises in the thread that runs it (an
+/// illegal, a dividing or a trapping instruction, an address it cannot
+/// reach, a system call a filter traps). Blocked, such a signal ends the
+/// process with its default action, and no handler of the host's runs:
+/// Rust's report of a stack overflow, or an embedding runtime's.
+const FAULT_SIGNALS: u64 = 1 << (libc::SIGILL - 1)
+	| 1 << (libc::SIGTRAP - 1)
+	| 1 << (libc::SIGBUS - 1)
+	| 1 << (libc::SIGFPE - 1)
+	| 1 << (libc::SIGSEGV - 1)
+	| 1 << (libc::SIGSYS - 1);
+
+/// Start `f` on a thread of its own named `name`, on [`THREAD_STACK`],
+/// with every signal but the libc's own and the fault signals
+/// ([`IDLE_SIGNALS`] less [`FAULT_SIGNALS`]) blocked from its first
+/// instruction: the calling thread blocks them around the thread's
+/// creation, which the new thread inherits, then puts its own mask back
+/// exactly (glibc's internal signals included), and a signal that came
+/// meanwhile is delivered to it then. The kernel gives a signal sent to the
+/// process to a thread that does not block it, so one of these with the
+/// host's signals open would run the host's handler on its own time, after
+/// the host's thread had acted on what came after the signal (the end of
+/// the child that sent it). That block only adds to the caller's mask: a
+/// fault signal the caller blocked stays blocked on the new thread, and
+/// one it left open stays open (see `crate::sys::thread` for what that
+/// gives a host that owns its signals). The launcher then blocks them too
+/// ([`serve`]); the reaper keeps them so. Fails with the error of the block
+/// or of the start, the caller's mask as it was. A restore that fails ends
+/// the process, naming the error: the caller would go on with the host's
+/// signals blocked, and a signal sent to the process would wait for
+/// another thread (in `obash`, whose engine thread takes them all, none).
+pub(super) fn spawn_blocked<F>(name: &str, f: F) -> io::Result<()>
+where
+	F: FnOnce() + Send + 'static,
+{
+	let blocked = *IDLE_SIGNALS & !FAULT_SIGNALS;
+	let mut old = 0u64;
+	// SAFETY: valid sets for the call.
+	if unsafe { sigprocmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old) } != 0 {
+		return Err(io::Error::from_raw_os_error(errno_now()));
+	}
+	let spawned = thread::Builder::new()
+		.name(name.into())
+		.stack_size(THREAD_STACK)
+		.spawn(f);
+	// SAFETY: `old` is the mask the call above read from this thread.
+	if unsafe { sigprocmask(libc::SIG_SETMASK, &raw const old, ptr::null_mut()) } != 0 {
+		let err = io::Error::from_raw_os_error(errno_now());
+		// Straight to descriptor 2: the process ends next, and output a
+		// harness captures (libtest's) would be lost with it.
+		let line = format!(
+			"omp-shell: the signal mask could not be restored after starting thread {name}: {err}; \
+			 the thread would go on with the shell's signals blocked\n"
+		);
+		// SAFETY: write takes a valid buffer of `line.len()` bytes; abort
+		// takes nothing.
+		unsafe {
+			libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+			libc::abort()
+		}
+	}
+	spawned.map(drop)
 }
 
 /// The reaper: wait for each child handed to it, asking again after a
@@ -754,7 +884,7 @@ extern "C" fn entry(arg: *mut c_void) -> c_int {
 	let arg = unsafe { &*arg.cast::<ChildArg<'_>>() };
 	// SAFETY: this is the vfork child of `launch`, which blocked every
 	// signal; its caller vouches for the pointers.
-	let (step, errno) = unsafe { run(arg.child) };
+	let (step, errno) = unsafe { run(arg.child, &arg.handed) };
 	arg.step.store(step as u32, Ordering::Relaxed);
 	arg.errno.store(errno, Ordering::Relaxed);
 	// SAFETY: ends the child without running any code of the host's.
@@ -762,12 +892,14 @@ extern "C" fn entry(arg: *mut c_void) -> c_int {
 }
 
 /// The child's steps (see the module docs); the step that failed and its
-/// errno (`execve` returns only when it failed).
+/// errno (`execve` returns only when it failed). A handover of the terminal
+/// that took writes the child's group to `handed`, for the launcher to
+/// report with a failure after it.
 ///
 /// # Safety
 ///
 /// Only in a vfork child of a thread that blocked every signal.
-unsafe fn run(child: &Child<'_>) -> (Step, c_int) {
+unsafe fn run(child: &Child<'_>, handed: &AtomicI32) -> (Step, c_int) {
 	// SAFETY: system calls on data the caller prepared, none allocating or
 	// locking; the C strings and arrays are NUL- and NULL-terminated.
 	unsafe {
@@ -793,9 +925,13 @@ unsafe fn run(child: &Child<'_>) -> (Step, c_int) {
 			return (Step::Group, errno_now());
 		}
 		// Allowed although the group may be in the background: `SIGTTOU` is
-		// blocked.
+		// blocked. Only a handover to a group the child leads is recorded:
+		// a group it joined is a live job's, whose terminal stays its own.
 		if let Some(tty) = child.tty {
-			libc::tcsetpgrp(tty, libc::getpgrp());
+			let group = libc::getpgrp();
+			if libc::tcsetpgrp(tty, group) == 0 && child.group == Some(0) {
+				handed.store(group, Ordering::Relaxed);
+			}
 		}
 		libc::umask(child.umask);
 		if libc::chdir(child.cwd) != 0 {

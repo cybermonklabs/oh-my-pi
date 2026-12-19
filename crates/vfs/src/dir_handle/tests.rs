@@ -1873,6 +1873,153 @@ mod unix {
 		}
 	}
 
+	/// Failure mode: the thread a drop's release opens the FIFO's other end
+	/// on (`fifo-release`) starts with the dropping thread's mask, often the
+	/// shell's engine thread with every signal open, and holds that end
+	/// until the drop is done with it: a signal sent to the shell can land
+	/// on it, and its handler run after the engine acted on what came after
+	/// the signal. It must block every signal but the fault signals, as the
+	/// helper (`fifo-open`) does. Read while the release holds the end, from
+	/// the release hook. In a process of its own, so the hook takes this
+	/// test's release.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_releases_thread_blocks_the_shells_signals() {
+		if crate::dir_handle::alone(
+			"dir_handle::tests::unix::a_releases_thread_blocks_the_shells_signals",
+		) {
+			return;
+		}
+		let (masks, _) = release_masks("fifo-release-mask", false);
+		let blocked = |mask: u64, sig: libc::c_int| mask & (1 << (sig - 1)) != 0;
+		let rows: Vec<_> = masks
+			.iter()
+			.map(|&m| {
+				(
+					[libc::SIGINT, libc::SIGTERM, libc::SIGCHLD].map(|s| blocked(m, s)),
+					[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL].map(|s| blocked(m, s)),
+				)
+			})
+			.collect();
+		assert_eq!(
+			rows,
+			vec![([true; 3], [false; 3])],
+			"for each `fifo-release` thread: INT, TERM, CHLD blocked; SEGV, BUS, ILL blocked (masks \
+			 {masks:x?})"
+		);
+	}
+
+	/// Failure mode: a drop's release whose block of its signals is refused
+	/// (a syscall filter) starts `fifo-release` all the same, with the
+	/// dropping thread's signals open on it, then puts back the empty mask
+	/// it never read, which clears the dropping thread's own blocks. The
+	/// release must start no thread then, and leave the dropping thread's
+	/// mask as it was. In a process of its own, so the hooks take this
+	/// test's release.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_release_whose_block_is_refused_starts_no_thread_and_keeps_the_mask() {
+		if crate::dir_handle::alone(
+			"dir_handle::tests::unix::a_release_whose_block_is_refused_starts_no_thread_and_keeps_the_mask",
+		) {
+			return;
+		}
+		// The dropping thread's own block, which the release must keep.
+		// SAFETY: plain data, initialized by sigemptyset; a valid number.
+		unsafe {
+			let mut usr1: libc::sigset_t = std::mem::zeroed();
+			libc::sigemptyset(&raw mut usr1);
+			libc::sigaddset(&raw mut usr1, libc::SIGUSR1);
+			assert_eq!(
+				libc::pthread_sigmask(libc::SIG_BLOCK, &raw const usr1, std::ptr::null_mut()),
+				0
+			);
+		}
+		let (masks, held) = release_masks("fifo-release-refused", true);
+		// SAFETY: plain data, filled by pthread_sigmask; a null new set only
+		// reads the thread's mask.
+		let kept = unsafe {
+			let mut mask: libc::sigset_t = std::mem::zeroed();
+			libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask);
+			libc::sigismember(&raw const mask, libc::SIGUSR1) == 1
+		};
+		assert_eq!(
+			(masks, kept, held),
+			(vec![], true, true),
+			"the `fifo-release` threads' masks, whether the dropping thread kept its block of USR1, \
+			 and whether the release held the FIFO's other end all the same"
+		);
+	}
+
+	/// The blocked signals of each `fifo-release` thread a drop's release of
+	/// a waiting write-only open starts, as the release hook saw them while
+	/// the release held the FIFO's other end, and whether a release held
+	/// that end at all; with `refuse`, the dropping thread's blocks of its
+	/// signals refused from just before the drop. The FIFO is made in a tree
+	/// named `name`.
+	#[cfg(target_os = "linux")]
+	fn release_masks(name: &str, refuse: bool) -> (Vec<u64>, bool) {
+		let tree = Tree::new(name);
+		let fs = Fs::native().with_cancellation(tokio_util::sync::CancellationToken::new());
+		let root = fs.blocking().open_dir(tree.at(""), true).unwrap();
+		let mut write = OpenOptions::new();
+		write.write(true);
+		let fifo = tree.at("p");
+		mkfifo(&fifo);
+		// Each `fifo-release` thread's blocked signals, as the hook saw them.
+		let masks: Arc<Mutex<Vec<u64>>> = Arc::default();
+		let seen = Arc::clone(&masks);
+		let held_any = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let held_seen = Arc::clone(&held_any);
+		crate::fs::fifo_seam::on_release(move |held| {
+			if !held {
+				return;
+			}
+			held_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+			for task in std::fs::read_dir("/proc/self/task")
+				.into_iter()
+				.flatten()
+				.flatten()
+			{
+				let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+				let status = std::fs::read_to_string(task.path().join("status")).unwrap_or_default();
+				let blocked = status
+					.lines()
+					.find_map(|line| line.strip_prefix("SigBlk:"))
+					.and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok());
+				if let (true, Some(blocked)) = (comm.trim() == "fifo-release", blocked) {
+					seen.lock().push(blocked);
+				}
+			}
+		});
+		let (tid_tx, tid) = std::sync::mpsc::channel();
+		crate::fs::fifo_seam::set(
+			move || {
+				// SAFETY: `gettid` has no preconditions.
+				let _ = tid_tx.send(unsafe { libc::syscall(libc::SYS_gettid) });
+			},
+			|_| {},
+		);
+		runtime().block_on(async {
+			let mut open = fifo_open("facade", &root, &fs, "p", &fifo, &write);
+			tokio::select! {
+				biased;
+				_ = &mut open => panic!("a write-only FIFO open with no reader finished"),
+				() = std::future::ready(()) => {},
+			}
+			let tid = tid.recv_timeout(HELPER_BOUND).expect("the helper started");
+			let start = std::time::Instant::now();
+			while crate::tests::waits_in_open(tid) != Some(true) {
+				assert!(start.elapsed() < HELPER_BOUND, "the helper never waited in open");
+				std::thread::sleep(Duration::from_millis(1));
+			}
+			// The open is dropped at the block's end, on this thread.
+			crate::fs::fifo_seam::refuse_blocks(refuse);
+		});
+		crate::fs::fifo_seam::refuse_blocks(false);
+		(masks.lock().clone(), held_any.load(std::sync::atomic::Ordering::SeqCst))
+	}
+
 	/// The descriptors of this process that are of the file whose (device,
 	/// inode) is `id`, by `fstat` of every descriptor number below the
 	/// process's limit (at most 65536), so it needs no `/proc`.

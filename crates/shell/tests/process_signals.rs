@@ -3189,6 +3189,115 @@ fn bash_keeps_a_waited_status_and_deletes_a_reported_job_after_the_freeze() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Every thread of obash but its main one blocks the signals a trap can
+/// catch: the kernel then gives a signal sent to the process to the main
+/// thread, whose handler has run before that thread looks at anything that
+/// came after the signal, such as the end of the child that sent it. A
+/// thread that takes one runs the handler when it is next scheduled, and on
+/// a loaded machine the main thread acted first on what followed:
+/// `/bin/sh -c 'kill -INT $PPID; kill -INT $$'` ended, and its notice of a
+/// killed job was written, before bash's `INT` trap ran in its `wait_for`
+/// ([`bash_keeps_a_waited_status_and_deletes_a_reported_job_after_the_freeze`]).
+/// The threads are read while the shell waits for its second program, its
+/// first having started the spawn's own threads, over the whole 64-signal
+/// mask; not `KILL` and `STOP`, which no thread blocks, nor the signals a
+/// libc keeps for itself (32 up to `SIGRTMIN`). A sample of each of the
+/// spawn's threads (`omp-reap` and `omp-spawn`) is required: a check that
+/// read some other helper says nothing of them. The fault signals (`ILL`,
+/// `TRAP`, `BUS`, `FPE`, `SEGV`, `SYS`), raised in the thread that faults,
+/// stay open on each of them but the spawn's launcher (`omp-spawn`), which
+/// blocks every signal across each clone and between them: a blocked fault
+/// ends the process without running the host's handler. obash blocks none
+/// of them in its main thread, from which every helper inherits.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_main_thread_takes_the_shells_signals() {
+	const FAULTS: [libc::c_int; 6] =
+		[libc::SIGILL, libc::SIGTRAP, libc::SIGBUS, libc::SIGFPE, libc::SIGSEGV, libc::SIGSYS];
+	let unread = |sig: libc::c_int| {
+		sig == libc::SIGKILL || sig == libc::SIGSTOP || (32..libc::SIGRTMIN()).contains(&sig)
+	};
+	let script = "trap 'echo int' INT; /bin/true; /bin/sleep 30";
+	let mut shell = Run::obash("bash", &["-c", script]).own_group().spawn();
+	let pid = shell.child.id();
+	let comm = |pid: &str| fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+	let deadline = Instant::now() + EVENT_LIMIT;
+	let waits = loop {
+		let sleeping = fs::read_dir(format!("/proc/{pid}/task"))
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+			.any(|kids| {
+				kids
+					.split_whitespace()
+					.any(|kid| comm(kid).trim() == "sleep")
+			});
+		if sleeping || Instant::now() >= deadline {
+			break sleeping;
+		}
+		std::thread::sleep(Duration::from_millis(5));
+	};
+	let mut helpers = Vec::new();
+	if waits {
+		for task in fs::read_dir(format!("/proc/{pid}/task"))
+			.expect("the shell's threads")
+			.flatten()
+		{
+			let tid = task.file_name().to_string_lossy().into_owned();
+			if tid == pid.to_string() {
+				continue;
+			}
+			let Ok(status) = fs::read_to_string(task.path().join("status")) else {
+				continue;
+			};
+			let blocked = status
+				.lines()
+				.find_map(|line| line.strip_prefix("SigBlk:"))
+				.and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+				.expect("a thread's blocked signals");
+			let open = |sig: libc::c_int| blocked & (1 << (sig - 1)) == 0;
+			let taken: Vec<libc::c_int> = (1..=64)
+				.filter(|&sig| !unread(sig) && !FAULTS.contains(&sig) && open(sig))
+				.collect();
+			let name = comm(&format!("{pid}/task/{tid}")).trim().to_owned();
+			let faults_blocked: Vec<libc::c_int> = if name == "omp-spawn" {
+				Vec::new()
+			} else {
+				FAULTS.into_iter().filter(|&sig| !open(sig)).collect()
+			};
+			helpers.push((name, taken, faults_blocked));
+		}
+	}
+	// SAFETY: kill takes integer ids; the shell is not reaped yet.
+	unsafe { libc::kill(-libc::pid_t::try_from(pid).expect("a pid"), libc::SIGKILL) };
+	let _ = shell.child.wait();
+	assert!(waits, "the shell ran no /bin/sleep within {EVENT_LIMIT:?}");
+	assert!(!helpers.is_empty(), "the shell ran its programs with no thread but its main one");
+	let names: Vec<&str> = helpers.iter().map(|(name, ..)| name.as_str()).collect();
+	for want in ["omp-reap", "omp-spawn"] {
+		assert!(names.contains(&want), "no sample of the thread {want}; the samples: {names:?}");
+	}
+	let taking: Vec<_> = helpers
+		.iter()
+		.filter(|(_, taken, _)| !taken.is_empty())
+		.map(|(name, taken, _)| (name, taken))
+		.collect();
+	assert!(
+		taking.is_empty(),
+		"threads (name, signals not blocked) take the shell's signals: {taking:?}"
+	);
+	let deaf: Vec<_> = helpers
+		.iter()
+		.filter(|(_, _, faults)| !faults.is_empty())
+		.map(|(name, _, faults)| (name, faults))
+		.collect();
+	assert!(
+		deaf.is_empty(),
+		"threads (name, fault signals blocked) die of a fault unhandled: {deaf:?}"
+	);
+}
+
 /// bash 5.3.20 deletes no job in a function substitution (`${ …; }`,
 /// `function_substitute`'s `freeze_jobs_list (-1)`) nor in the last stage
 /// of a pipeline it runs in the shell (`lastpipe`, `freeze_jobs_list (1)`):
@@ -3441,7 +3550,12 @@ fn bash_keeps_a_job_a_function_substitution_or_lastpipe_marked_reported() {
 /// zsh 5.9, `zsh_oracle::version_is_5_9`); pids masked; a row whose shell is
 /// still running after [`EVENT_LIMIT`] fails. The job of [`KILLER`]'s form
 /// ends once the shell blocks, in `wait`; the one waiting for `FLAG` once
-/// the trap or the foreground command made it.
+/// the trap or the foreground command made it. zsh runs the trap from its
+/// `SIGCHLD` handler, with the descriptors of the command it interrupts: a
+/// trap that writes to standard error, set before a loop of `kill -0 $!
+/// 2>/dev/null` waits for its job, writes there itself (`{ …; } 2>&1`, the
+/// same file after `exec 2>&1`), or its message goes to `/dev/null` when
+/// the job ends inside that `kill`.
 #[test]
 fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	const X3: &str = "/bin/sh -c 'exit 3'";
@@ -3460,7 +3574,7 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	// operand names.
 	let release =
 		format!("/bin/sh -c ': > {flag}; while kill -0 \"$0\" 2>/dev/null; do sleep 0.01; done'");
-	let two = "trap 'print chld; wait $a; print a=$?; wait $b; print b=$?' CHLD";
+	let two = "trap '{ print chld; wait $a; print a=$?; wait $b; print b=$?; } 2>&1' CHLD";
 	let mut rows: Vec<(String, String)> = vec![
 		(
 			format!(
@@ -3495,8 +3609,8 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 			"chld\nzsh:wait:1: %1: no such job\nin=127\nst=137\nnext\n".to_owned(),
 		),
 		(
-			"trap 'print chld; wait $p; print in=$?' CHLD; /bin/sh -c 'exit 3' & p=$!; while kill -0 \
-			 $! 2>/dev/null; do :; done; print mid; wait $p; print st=$?"
+			"trap '{ print chld; wait $p; print in=$?; } 2>&1' CHLD; /bin/sh -c 'exit 3' & p=$!; \
+			 while kill -0 $! 2>/dev/null; do :; done; print mid; wait $p; print st=$?"
 				.to_owned(),
 			format!("chld\n{gone}in=127\nmid\nst=3\n"),
 		),
@@ -3519,8 +3633,8 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 		),
 		(
 			format!(
-				"trap 'print chld; wait %1; print a=$?; wait %2; print b=$?' CHLD; {X3} & a=$!; \
-				 {GONE}; {e} & b=$!; wait $b; print st=$?\nprint next"
+				"trap '{{ print chld; wait %1; print a=$?; wait %2; print b=$?; }} 2>&1' CHLD; {X3} & \
+				 a=$!; {GONE}; {e} & b=$!; wait $b; print st=$?\nprint next"
 			),
 			"chld\nzsh:wait:1: %1: no such job\na=127\nzsh:wait:1: %2: no such \
 			 job\nb=127\nchld\nzsh:wait:1: %1: no such job\na=127\nzsh:wait:1: %2: no such \
