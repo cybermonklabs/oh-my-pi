@@ -16,7 +16,6 @@
 - Added `readByteSourceChunks` to read a byte range of a `ByteSource` as reads of at most 1 MiB
 - Added the optional `MemberSource.chunks` so a format can serve a member in bounded chunks, and `chunksOrWhole` to read a source through it or, without it, as one chunk
 - Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time; it creates missing parent directories and empties an existing file first
-- Added `tryAcquireFileLockUnlessHeld`, which on Linux answers `null` at once from a probe while another holder owns the lease, for a caller that tries again later
 - Added `stringifyDeepJson`, `JSON.stringify` that also serializes a value nested deeper than the engine's recursion allows, and `stringifyJsonIteratively`, the explicit-stack writer it falls back to on that `RangeError`, which gives `JSON.stringify`'s bytes
 - Added `isStringList()`, a type guard for an array whose every item is a string
 - Added a `bigintAsString` option to `stringifyDeepJson` and `stringifyJsonIteratively`, which writes a bigint as its decimal string, as `stringifyJson` does
