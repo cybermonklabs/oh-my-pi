@@ -28,6 +28,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { DaemonBrokerClient } from "@oh-my-pi/pi-coding-agent/launch/client";
 import { daemonRuntimeDir } from "@oh-my-pi/pi-coding-agent/launch/paths";
 import type { DaemonOperation } from "@oh-my-pi/pi-coding-agent/launch/protocol";
+import { findFreeCdpPort, setProbeClockForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import {
+	driveProbeClock,
+	lateLoopbackServer,
+	ManualProbeClock,
+	plannedLoopbackServer,
+	RequestCounter,
+} from "./manual-probe-clock";
 import {
 	forgetSharedTarget,
 	recordSharedTarget,
@@ -187,21 +195,37 @@ function makeSnapshot(readyMatch: string | undefined): DaemonSnapshot {
  * reports a terminal snapshot for a stop unless told otherwise — a real broker
  * returns the post-stop record, so a stop that never landed is either a
  * rejected request (`stopFails`) or a non-terminal snapshot (`stopState`).
+ * `stopTakesMs` holds the stop's answer that long, as a Chrome that uses its
+ * whole grace before it exits, and `firstDescribeTakesMs` the first describe's,
+ * as a slow broker; real time on purpose, since the check's budget is wall time.
  */
 function makeBroker(
-	opts: { snapshot?: DaemonSnapshot; fail?: boolean; stopFails?: boolean; stopState?: DaemonSnapshot["state"] },
+	opts: {
+		snapshot?: DaemonSnapshot;
+		fail?: boolean;
+		stopFails?: boolean;
+		stopState?: DaemonSnapshot["state"];
+		stopTakesMs?: number;
+		firstDescribeTakesMs?: number;
+	},
 	stops: string[],
 ): DaemonBrokerClient {
+	let describes = 0;
 	return {
 		projectDir: "/tmp/omp-wedge-broker",
 		close: () => undefined,
 		onCompletion: () => () => undefined,
 		request: async (operation: DaemonOperation) => {
 			if (opts.fail === true) throw new Error("broker unreachable");
-			if (operation.op === "describe") return { op: "describe", daemon: opts.snapshot };
+			if (operation.op === "describe") {
+				if (++describes === 1 && opts.firstDescribeTakesMs !== undefined)
+					await Bun.sleep(opts.firstDescribeTakesMs);
+				return { op: "describe", daemon: opts.snapshot };
+			}
 			if (operation.op === "stop") {
 				stops.push(operation.name);
 				if (opts.stopFails === true) throw new Error("broker rejected the stop");
+				if (opts.stopTakesMs !== undefined) await Bun.sleep(opts.stopTakesMs);
 				const stopped = { ...(opts.snapshot ?? makeSnapshot(undefined)), state: opts.stopState ?? "exited" };
 				return { op: "stop", daemon: stopped };
 			}
@@ -395,27 +419,25 @@ describe("browser cleanup — timed-out target close in a shared browser", () =>
 });
 
 describe("shared browser reachability check", () => {
-	it("stops a browser whose endpoint stopped answering twice in a row", async () => {
+	it("stops a browser whose decision window found nothing listening, with one window for the whole check", async () => {
 		const stops: string[] = [];
-		const probes: string[] = [];
+		const probes: Array<{ wsEndpoint: string; windowMs: number }> = [];
 		const broker = makeBroker({ snapshot: makeSnapshot(READY_MATCH) }, stops);
 
 		const stopped = await stopSharedBrowserIfUnreachable(
 			{ projectDir: "/tmp/omp-wedge-a", daemonName: DAEMON_NAME },
 			{
 				client: broker,
-				probe: async wsEndpoint => {
-					probes.push(wsEndpoint);
-					return false;
+				probe: async (wsEndpoint, windowMs) => {
+					probes.push({ wsEndpoint, windowMs });
+					return "absent";
 				},
 			},
 		);
 
 		expect(stopped).toBe(true);
-		expect(probes).toEqual([
-			"ws://127.0.0.1:63199/devtools/browser/wedged",
-			"ws://127.0.0.1:63199/devtools/browser/wedged",
-		]);
+		// Its two refusals are confirmed inside that one window (answerCdp's `until: "ok"`).
+		expect(probes).toEqual([{ wsEndpoint: "ws://127.0.0.1:63199/devtools/browser/wedged", windowMs: 12_000 }]);
 		expect(stops).toEqual([DAEMON_NAME]);
 	});
 
@@ -450,26 +472,22 @@ describe("shared browser reachability check", () => {
 					// Another session replaced the daemon while we probe its
 					// predecessor: a healthy browser now answers to that name.
 					current = makeSnapshot("DevTools listening on ws://127.0.0.1:63199/devtools/browser/replacement");
-					return false;
+					return "absent";
 				},
 			},
 		);
 
 		expect(stopped).toBe(false);
 		expect(stops).toEqual([]);
-		// Both probes addressed the instance we described, and the stop was
-		// withheld after re-describing found a different one.
-		expect(probes).toEqual([
-			"ws://127.0.0.1:63199/devtools/browser/wedged",
-			"ws://127.0.0.1:63199/devtools/browser/wedged",
-		]);
+		// The window addressed the instance we described, and the stop was withheld after re-describing found a
+		// different one.
+		expect(probes).toEqual(["ws://127.0.0.1:63199/devtools/browser/wedged"]);
 		expect(describeCount).toBe(2);
 	});
 
-	it("settles and frees its single-flight slot when the CDP connect never opens", async () => {
-		// `rawHttpGet` awaits `Bun.connect` before its own timer can settle the
-		// call, so a stalled connect used to pin the check (and every later
-		// cleanup that joined it) indefinitely.
+	it("stops nothing when the CDP connect never opens, and frees its single-flight slot", async () => {
+		// A connect that never opens reached nothing: no request got to the browser, so the window is no reading of
+		// it, and the check, with every later cleanup that joined it, settles without a stop.
 		const connect = Promise.withResolvers<unknown>();
 		const connectSpy = spyOn(Bun, "connect").mockImplementation((() => connect.promise) as never);
 		try {
@@ -477,18 +495,20 @@ describe("shared browser reachability check", () => {
 			const stops: string[] = [];
 			const broker = makeBroker({ snapshot: makeSnapshot(READY_MATCH) }, stops);
 
-			const capMs = 50;
-			const first = stopSharedBrowserIfUnreachable(scope, { client: broker, probeCapMs: capMs });
-			const joined = stopSharedBrowserIfUnreachable(scope, { client: broker, probeCapMs: capMs });
+			const windowMs = 50;
+			const first = stopSharedBrowserIfUnreachable(scope, { client: broker, decisionWindowMs: windowMs });
+			const joined = stopSharedBrowserIfUnreachable(scope, { client: broker, decisionWindowMs: windowMs });
 			expect(joined).toBe(first);
 
-			expect(await first).toBe(true);
-			expect(stops).toEqual([DAEMON_NAME]);
+			expect(await first).toBe(false);
+			expect(stops).toEqual([]);
 
 			// Settled slot: the next check describes again instead of joining a
 			// promise that never clears.
 			const stopsAfter = [...stops];
-			expect(await stopSharedBrowserIfUnreachable(scope, { client: broker, probe: async () => true })).toBe(false);
+			expect(await stopSharedBrowserIfUnreachable(scope, { client: broker, probe: async () => "answered" })).toBe(
+				false,
+			);
 			expect(stops).toEqual(stopsAfter);
 		} finally {
 			connectSpy.mockRestore();
@@ -506,7 +526,7 @@ describe("shared browser reachability check", () => {
 
 			const stopped = await stopSharedBrowserIfUnreachable(
 				{ projectDir: "/tmp/omp-wedge-unconfirmed", daemonName: DAEMON_NAME },
-				{ client: broker, probe: async () => false },
+				{ client: broker, probe: async () => "absent" },
 			);
 
 			expect(stopped).toBe(false);
@@ -514,7 +534,7 @@ describe("shared browser reachability check", () => {
 		}
 	});
 
-	it("survives a single failed probe, so one slow answer is not a wedge", async () => {
+	it("leaves a browser whose window got a negative answer, so one bad answer is not a wedge", async () => {
 		const stops: string[] = [];
 		let probes = 0;
 		const broker = makeBroker({ snapshot: makeSnapshot(READY_MATCH) }, stops);
@@ -523,20 +543,23 @@ describe("shared browser reachability check", () => {
 			{ projectDir: "/tmp/omp-wedge-single", daemonName: DAEMON_NAME },
 			{
 				client: broker,
-				probe: async () => ++probes > 1,
+				probe: async () => {
+					probes++;
+					return "negative";
+				},
 			},
 		);
 
 		expect(stopped).toBe(false);
-		expect(probes).toBe(2);
+		expect(probes).toBe(1);
 		expect(stops).toEqual([]);
 	});
 
 	it("treats one timed-out real probe followed by an answer as not a wedge", async () => {
-		// The production probe, against an endpoint that misses its 1.5 s budget
+		// The production probe, against an endpoint that misses its 1.5 s probe bound
 		// once — a loaded machine, not a dead browser. Real wall-clock time is
-		// the subject here, so the slow answer is held until the probe's own
-		// timeout aborts the request rather than a guessed sleep.
+		// the subject here, so the slow answer is held until the probe is closed
+		// rather than a guessed sleep.
 		let requests = 0;
 		const server = Bun.serve({
 			port: 0,
@@ -571,6 +594,220 @@ describe("shared browser reachability check", () => {
 		}
 	});
 
+	it("does not stop a browser whose endpoint answers every probe 2 s late, past the probe bound", async () => {
+		// The decision window never runs out: only the late answer, read on a probe kept open past its 1.5 s bound,
+		// can end the probe, however loaded the machine. A probe dropped at its bound fails the test.
+		setProbeClockForTest(new ManualProbeClock());
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch() {
+				// Real time on purpose: the answer comes past the 1.5 s bound at which the old probe gave up.
+				await Bun.sleep(2_000);
+				return Response.json({ Browser: "Chrome/150.0.7871.24" });
+			},
+		});
+		const stops: string[] = [];
+		const broker = makeBroker(
+			{ snapshot: makeSnapshot(`DevTools listening on ws://127.0.0.1:${server.port}/`) },
+			stops,
+		);
+		try {
+			const stopped = await stopSharedBrowserIfUnreachable(
+				{ projectDir: "/tmp/omp-wedge-late", daemonName: DAEMON_NAME },
+				{ client: broker },
+			);
+			expect(stopped).toBe(false);
+			expect(stops).toEqual([]);
+		} finally {
+			setProbeClockForTest(undefined);
+			await server.stop(true);
+		}
+	});
+
+	it("does not stop a browser whose endpoint answers each probe 7 s after it, inside the 12 s decision window", async () => {
+		const clock = new ManualProbeClock();
+		const requests = new RequestCounter();
+		setProbeClockForTest(clock);
+		// Each request is answered 7 s after it arrived, on the controlled clock: past a 6 s window, inside 12 s.
+		const server = lateLoopbackServer(clock, requests, 7_000, { Browser: "Chrome/150.0.7871.24" });
+		const stops: string[] = [];
+		const broker = makeBroker(
+			{ snapshot: makeSnapshot(`DevTools listening on ws://127.0.0.1:${server.port}/`) },
+			stops,
+		);
+		try {
+			const stopped = await driveProbeClock(
+				clock,
+				requests,
+				stopSharedBrowserIfUnreachable(
+					{ projectDir: "/tmp/omp-wedge-seven", daemonName: DAEMON_NAME },
+					{ client: broker },
+				),
+			);
+			expect({ stopped, stops, decidedAt: clock.now() }).toEqual({ stopped: false, stops: [], decidedAt: 7_000 });
+		} finally {
+			setProbeClockForTest(undefined);
+			server.stop();
+		}
+	});
+
+	it("stops a browser whose endpoint answers nothing for the whole window, and confirms a stop that takes Chrome's full grace", async () => {
+		// idleTimeout 0: Bun closes an idle request after 10 s by default, which would read as a refusal, not silence.
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			idleTimeout: 0,
+			fetch: () => new Promise<Response>(() => {}),
+		});
+		const stops: string[] = [];
+		const broker = makeBroker(
+			{ snapshot: makeSnapshot(`DevTools listening on ws://127.0.0.1:${server.port}/`), stopTakesMs: 5_000 },
+			stops,
+		);
+		try {
+			// Real time on purpose: the check's budget is wall time, and it must hold the 12 s window and the 5 s grace.
+			const stopped = await stopSharedBrowserIfUnreachable(
+				{ projectDir: "/tmp/omp-wedge-full-grace", daemonName: DAEMON_NAME },
+				{ client: broker },
+			);
+			// True is what makes the tab cleanup forget the stopped browser's targets.
+			expect({ stopped, stops }).toEqual({ stopped: true, stops: [DAEMON_NAME] });
+		} finally {
+			await server.stop(true);
+		}
+	}, 30_000);
+
+	it("does not stop a browser when every probe fails on this side (EMFILE)", async () => {
+		const connect = spyOn(Bun, "connect").mockImplementation((async () => {
+			throw Object.assign(new Error("Failed to connect"), { code: "EMFILE" });
+		}) as never);
+		const stops: string[] = [];
+		const broker = makeBroker({ snapshot: makeSnapshot(READY_MATCH) }, stops);
+		try {
+			const stopped = await stopSharedBrowserIfUnreachable(
+				{ projectDir: "/tmp/omp-wedge-emfile", daemonName: DAEMON_NAME },
+				{ client: broker, decisionWindowMs: 100 },
+			);
+			expect({ stopped, stops }).toEqual({ stopped: false, stops: [] });
+		} finally {
+			connect.mockRestore();
+		}
+	});
+
+	/** Runs the check against a planned endpoint on a driven probe clock; returns what it decided and when. */
+	async function checkPlanned(
+		plan: Parameters<typeof plannedLoopbackServer>[2],
+	): Promise<{ stopped: boolean; stops: string[]; decidedAt: number }> {
+		const clock = new ManualProbeClock();
+		const requests = new RequestCounter();
+		setProbeClockForTest(clock);
+		const server = plannedLoopbackServer(clock, requests, plan);
+		const stops: string[] = [];
+		const broker = makeBroker(
+			{ snapshot: makeSnapshot(`DevTools listening on ws://127.0.0.1:${server.port}/`) },
+			stops,
+		);
+		try {
+			const stopped = await driveProbeClock(
+				clock,
+				requests,
+				stopSharedBrowserIfUnreachable(
+					{ projectDir: "/tmp/omp-wedge-planned", daemonName: DAEMON_NAME },
+					{ client: broker },
+				),
+			);
+			return { stopped, stops, decidedAt: clock.now() };
+		} finally {
+			setProbeClockForTest(undefined);
+			server.stop();
+		}
+	}
+
+	it("keeps a browser whose late 200 comes after a 503 on a later probe, instead of closing the first probe", async () => {
+		// The first request is answered 200 at 7 s; the second, sent at 1.5 s, gets a 503 at once.
+		const result = await checkPlanned(n =>
+			n === 1 ? { lateMs: 7_000, status: 200 } : n === 2 ? { lateMs: 1, status: 503 } : null,
+		);
+		expect(result).toEqual({ stopped: false, stops: [], decidedAt: 7_000 });
+	});
+
+	it("does not read a negative answer followed by silence as a second refusal", async () => {
+		// The first request gets a 503 at once; no later request is answered.
+		const result = await checkPlanned(n => (n === 1 ? { lateMs: 0, status: 503 } : null));
+		expect(result).toEqual({ stopped: false, stops: [], decidedAt: 12_000 });
+	});
+
+	it("does not stop a browser when one dial never opens and every other fails on this side", async () => {
+		const clock = new ManualProbeClock();
+		const dials = new RequestCounter();
+		setProbeClockForTest(clock);
+		let calls = 0;
+		// The first dial never opens; every later one fails with EMFILE. No request reaches the browser.
+		const connect = spyOn(Bun, "connect").mockImplementation((async () => {
+			setTimeout(() => dials.hit(), 0);
+			if (++calls === 1) return new Promise(() => {});
+			throw Object.assign(new Error("Failed to connect"), { code: "EMFILE" });
+		}) as never);
+		const stops: string[] = [];
+		const broker = makeBroker({ snapshot: makeSnapshot(READY_MATCH) }, stops);
+		try {
+			const stopped = await driveProbeClock(
+				clock,
+				dials,
+				stopSharedBrowserIfUnreachable(
+					{ projectDir: "/tmp/omp-wedge-unreached", daemonName: DAEMON_NAME },
+					{ client: broker },
+				),
+			);
+			expect({ stopped, stops, dials: calls }).toEqual({ stopped: false, stops: [], dials: 4 });
+		} finally {
+			connect.mockRestore();
+			setProbeClockForTest(undefined);
+		}
+	});
+
+	it("sends no stop when a slow broker leaves no room in the budget for a whole window and the stop", async () => {
+		// Real time on purpose: the budget is wall time. A 9 s first describe leaves 21 s, too little for a 12 s window
+		// and the stop's reserve, so the check decides nothing rather than send a stop it could not confirm.
+		const server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			idleTimeout: 0,
+			fetch: () => new Promise<Response>(() => {}),
+		});
+		const stops: string[] = [];
+		const broker = makeBroker(
+			{
+				snapshot: makeSnapshot(`DevTools listening on ws://127.0.0.1:${server.port}/`),
+				firstDescribeTakesMs: 9_000,
+				stopTakesMs: 5_000,
+			},
+			stops,
+		);
+		try {
+			const stopped = await stopSharedBrowserIfUnreachable(
+				{ projectDir: "/tmp/omp-wedge-slow-broker", daemonName: DAEMON_NAME },
+				{ client: broker },
+			);
+			expect({ stopped, stops }).toEqual({ stopped: false, stops: [] });
+		} finally {
+			await server.stop(true);
+		}
+	}, 40_000);
+
+	it("still stops a browser whose endpoint port is closed", async () => {
+		const port = await findFreeCdpPort();
+		const stops: string[] = [];
+		const broker = makeBroker({ snapshot: makeSnapshot(`DevTools listening on ws://127.0.0.1:${port}/`) }, stops);
+		const stopped = await stopSharedBrowserIfUnreachable(
+			{ projectDir: "/tmp/omp-wedge-closed", daemonName: DAEMON_NAME },
+			{ client: broker },
+		);
+		expect(stopped).toBe(true);
+		expect(stops).toEqual([DAEMON_NAME]);
+	});
+
 	it("leaves a browser that still answers alone, so other sessions keep their tabs", async () => {
 		const stops: string[] = [];
 		let probes = 0;
@@ -582,7 +819,7 @@ describe("shared browser reachability check", () => {
 				client: broker,
 				probe: async () => {
 					probes++;
-					return true;
+					return "answered";
 				},
 			},
 		);
@@ -598,7 +835,7 @@ describe("shared browser reachability check", () => {
 
 		const stopped = await stopSharedBrowserIfUnreachable(
 			{ projectDir: "/tmp/omp-wedge-c", daemonName: DAEMON_NAME },
-			{ client: broker, probe: async () => false },
+			{ client: broker, probe: async () => "absent" },
 		);
 
 		expect(stopped).toBe(false);
@@ -611,7 +848,7 @@ describe("shared browser reachability check", () => {
 
 		const stopped = await stopSharedBrowserIfUnreachable(
 			{ projectDir: "/tmp/omp-wedge-d", daemonName: DAEMON_NAME },
-			{ client: broker, probe: async () => false },
+			{ client: broker, probe: async () => "absent" },
 		);
 
 		expect(stopped).toBe(false);

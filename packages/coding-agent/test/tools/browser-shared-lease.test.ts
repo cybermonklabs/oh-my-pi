@@ -33,7 +33,7 @@ interface SharedFixture {
 	client: DaemonBrokerClient;
 	other: DaemonBrokerClient;
 	connect(): Promise<Browser>;
-	probe(): Promise<number | null>;
+	probe(): Promise<attach.CdpAnswer>;
 }
 
 function attachedBrowser(): Browser {
@@ -69,7 +69,7 @@ async function withSharedBrowser(body: (fixture: SharedFixture) => Promise<void>
 			return attachedBrowser();
 		},
 		async probe() {
-			return 200;
+			return { kind: "response", response: { status: 200, body: "" } };
 		},
 	};
 	const spies = [
@@ -81,7 +81,7 @@ async function withSharedBrowser(body: (fixture: SharedFixture) => Promise<void>
 		}),
 		spyOn(launch, "loadPuppeteer").mockResolvedValue({} as typeof Puppeteer),
 		spyOn(launch, "connectPuppeteer").mockImplementation(() => fixture.connect()),
-		spyOn(attach, "probeCdpStatus").mockImplementation(() => fixture.probe()),
+		spyOn(attach, "answerCdp").mockImplementation(() => fixture.probe()),
 		spyOn(orphans, "reapOrphanSharedTargets").mockResolvedValue(0),
 	];
 	try {
@@ -194,7 +194,7 @@ describe("shared browser acquisition ownership", () => {
 
 	it("releases unusable-endpoint acquisitions before replacing their exact generations", async () => {
 		await withSharedBrowser(async fixture => {
-			fixture.probe = async () => null;
+			fixture.probe = async () => ({ kind: "absent" });
 			const released: string[] = [];
 			const original = fixture.client.request.bind(fixture.client);
 			const observe = spyOn(fixture.client, "request").mockImplementation(async (operation, signal) => {

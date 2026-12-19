@@ -6,7 +6,7 @@
  * lock-tolerant, warn-and-leave cleanup.
  */
 
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,12 +25,22 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
 import type { DaemonSnapshot, DaemonSpec, DaemonState } from "@oh-my-pi/pi-tui/tools/daemon";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { driveProbeClock, ManualProbeClock, RequestCounter } from "./manual-probe-clock";
 
 async function makeProfileDir(): Promise<string> {
 	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-chrome-profile-test-"));
 	await Bun.write(path.join(dir, "SingletonLock"), "lock");
 	await Bun.write(path.join(dir, "Default", "Preferences"), "{}");
 	return dir;
+}
+
+/** A fake shared-browser broker: its client, the launches, stops and lease releases it recorded, and how to undo its spies. */
+interface FakeSharedBroker {
+	client: DaemonBrokerClient;
+	starts: number;
+	stops: number;
+	releases: number;
+	restore(): void;
 }
 
 /**
@@ -41,7 +51,8 @@ async function makeProfileDir(): Promise<string> {
  * is fixed (to delay it, or to fail it in transit or with a rejection);
  * `onStop` runs when a stop is requested and returns the state the daemon ends
  * in (default `exited`); `onStart` runs once a launch is recorded, where
- * Chrome starts.
+ * Chrome starts; `onRelease` runs before a lease release is answered. The
+ * endpoint probe answers 2xx at once unless `realProbe` sends it to `wsEndpoint`.
  */
 function fakeSharedBroker(
 	projectDir: string,
@@ -50,8 +61,10 @@ function fakeSharedBroker(
 		onDescribe?: () => Promise<void>;
 		onStop?: () => Promise<DaemonState | undefined>;
 		onStart?: () => Promise<void>;
+		onRelease?: () => Promise<void>;
+		realProbe?: boolean;
 	} = {},
-): { client: DaemonBrokerClient; starts: number; restore(): void } {
+): FakeSharedBroker {
 	let daemon: DaemonSnapshot | undefined;
 	let spec: DaemonSpec | undefined;
 	const spies: Array<{ mockRestore(): void }> = [];
@@ -102,6 +115,8 @@ function fakeSharedBroker(
 					return { op: "open", daemon, generation: broker.starts, lease, created, readyTimedOut: false };
 				}
 				case "release":
+					broker.releases++;
+					await hooks.onRelease?.();
 					return { op: "release" };
 				case "stop": {
 					if (!daemon) throw unknown(operation.name);
@@ -111,6 +126,7 @@ function fakeSharedBroker(
 					) {
 						return { op: "stop", daemon };
 					}
+					broker.stops++;
 					daemon = { ...daemon, state: (await hooks.onStop?.()) ?? "exited" };
 					return { op: "stop", daemon };
 				}
@@ -125,6 +141,8 @@ function fakeSharedBroker(
 	const broker = {
 		client,
 		starts: 0,
+		stops: 0,
+		releases: 0,
 		restore() {
 			for (const spy of spies) spy.mockRestore();
 		},
@@ -135,8 +153,12 @@ function fakeSharedBroker(
 			executablePath: "/fake/chrome",
 			args: [],
 		}),
-		spyOn(browserAttach, "probeCdpStatus").mockResolvedValue(200),
 	);
+	if (!hooks.realProbe) {
+		spies.push(
+			spyOn(browserAttach, "answerCdp").mockResolvedValue({ kind: "response", response: { status: 200, body: "" } }),
+		);
+	}
 	return broker;
 }
 
@@ -416,6 +438,171 @@ describe("shared Chromium session-restore state", () => {
 			expect(broker.starts).toBe(2);
 		} finally {
 			broker.restore();
+			await fs.promises.rm(daemonRuntimeDir(projectDir), { recursive: true, force: true });
+			await fs.promises.rm(projectDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("shared Chromium endpoint probe", () => {
+	it("adopts a shared Chrome whose endpoint answers every probe 2 s late instead of stopping it", async () => {
+		const projectDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-shared-late-endpoint-"));
+		// The answer window never runs out: only the late answer, read on a probe kept open past its 1.5 s bound,
+		// can end the probe, however loaded the machine. A probe dropped at its bound fails the test.
+		browserAttach.setProbeClockForTest(new ManualProbeClock());
+		const endpoint = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch() {
+				// Real time on purpose: the answer comes past the 1.5 s bound at which the old probe gave up.
+				await Bun.sleep(2_000);
+				return Response.json({ Browser: "Chrome/150.0.7871.24" });
+			},
+		});
+		const wsEndpoint = `ws://127.0.0.1:${endpoint.port}/devtools/browser/late`;
+		const broker = fakeSharedBroker(projectDir, wsEndpoint, { realProbe: true });
+		try {
+			const adopted = await ensureSharedBrowser({ projectDir, headless: true });
+			await adopted?.lease.release();
+			expect({ wsEndpoint: adopted?.wsEndpoint, starts: broker.starts, stops: broker.stops }).toEqual({
+				wsEndpoint,
+				starts: 1,
+				stops: 0,
+			});
+		} finally {
+			browserAttach.setProbeClockForTest(undefined);
+			broker.restore();
+			await endpoint.stop(true);
+			await fs.promises.rm(daemonRuntimeDir(projectDir), { recursive: true, force: true });
+			await fs.promises.rm(projectDir, { recursive: true, force: true });
+		}
+	});
+
+	it("still stops a shared Chrome whose endpoint port is closed, and gives no endpoint", async () => {
+		const projectDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-shared-closed-endpoint-"));
+		const wsEndpoint = `ws://127.0.0.1:${await browserAttach.findFreeCdpPort()}/devtools/browser/closed`;
+		const broker = fakeSharedBroker(projectDir, wsEndpoint, { realProbe: true });
+		try {
+			expect(await ensureSharedBrowser({ projectDir, headless: true })).toBeNull();
+			// Every round launched Chrome, found its port closed, and stopped that launch.
+			expect({ starts: broker.starts, stops: broker.stops }).toEqual({ starts: 3, stops: 3 });
+		} finally {
+			broker.restore();
+			await fs.promises.rm(daemonRuntimeDir(projectDir), { recursive: true, force: true });
+			await fs.promises.rm(projectDir, { recursive: true, force: true });
+		}
+	});
+
+	describe("whose endpoint accepts connections and answers no request", () => {
+		let clock: ManualProbeClock;
+		let requests: RequestCounter;
+		let endpoint: Bun.Server<undefined>;
+		let projectDir: string;
+		let broker: FakeSharedBroker;
+
+		beforeEach(async () => {
+			clock = new ManualProbeClock();
+			requests = new RequestCounter();
+			browserAttach.setProbeClockForTest(clock);
+			endpoint = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: () => {
+					requests.hit();
+					return new Promise<Response>(() => {});
+				},
+			});
+			projectDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-shared-unanswered-"));
+			broker = fakeSharedBroker(projectDir, `ws://127.0.0.1:${endpoint.port}/devtools/browser/busy`, {
+				realProbe: true,
+			});
+		});
+
+		afterEach(async () => {
+			browserAttach.setProbeClockForTest(undefined);
+			broker.restore();
+			await endpoint.stop(true);
+			await fs.promises.rm(daemonRuntimeDir(projectDir), { recursive: true, force: true });
+			await fs.promises.rm(projectDir, { recursive: true, force: true });
+		});
+
+		it("leaves the running Chrome alone and says it did not answer, after one window", async () => {
+			const outcome = await driveProbeClock(
+				clock,
+				requests,
+				ensureSharedBrowser({ projectDir, headless: true }).then(
+					value => ({ value: value?.wsEndpoint ?? null }),
+					(error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+				),
+			);
+			expect({ outcome, starts: broker.starts, stops: broker.stops, at: clock.now() }).toEqual({
+				outcome: {
+					error: "The shared browser omp.browser.headless is running but its DevTools endpoint did not answer within 10s: it is busy or stuck. It was left running; retry once it answers, or stop it with `omp ps`.",
+				},
+				starts: 1,
+				stops: 0,
+				at: 10_000,
+			});
+		});
+
+		it("rejects with the abort at once while its probe is unanswered", async () => {
+			const controller = new AbortController();
+			const opening = ensureSharedBrowser({ projectDir, headless: true, signal: controller.signal }).then(
+				() => "settled without the abort",
+				(error: unknown) => (error instanceof Error ? error.name : String(error)),
+			);
+			while (requests.count === 0) await requests.changed();
+			controller.abort();
+			// The controlled clock is not moved: only the abort can end the probe.
+			const pending = Promise.withResolvers<string>();
+			const timer = setTimeout(() => pending.resolve("still pending 2 s after the abort"), 2_000);
+			try {
+				expect(await Promise.race([opening, pending.promise])).toBe("ToolAbortError");
+			} finally {
+				clearTimeout(timer);
+			}
+		});
+	});
+
+	it("returns at once on an abort while the broker holds its lease release reply, and still sends the release", async () => {
+		const clock = new ManualProbeClock();
+		const requests = new RequestCounter();
+		browserAttach.setProbeClockForTest(clock);
+		const endpoint = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			fetch: () => {
+				requests.hit();
+				return new Promise<Response>(() => {});
+			},
+		});
+		const projectDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-shared-release-held-"));
+		// The broker takes the release and never answers it.
+		const broker = fakeSharedBroker(projectDir, `ws://127.0.0.1:${endpoint.port}/devtools/browser/busy`, {
+			realProbe: true,
+			onRelease: () => new Promise<void>(() => {}),
+		});
+		const controller = new AbortController();
+		try {
+			const opening = ensureSharedBrowser({ projectDir, headless: true, signal: controller.signal }).then(
+				() => "settled without the abort",
+				(error: unknown) => (error instanceof Error ? error.name : String(error)),
+			);
+			while (requests.count === 0) await requests.changed();
+			controller.abort();
+			const pending = Promise.withResolvers<string>();
+			const timer = setTimeout(() => pending.resolve("still pending 2 s after the abort"), 2_000);
+			try {
+				expect(await Promise.race([opening, pending.promise])).toBe("ToolAbortError");
+			} finally {
+				clearTimeout(timer);
+			}
+			expect(broker.releases).toBe(1);
+		} finally {
+			browserAttach.setProbeClockForTest(undefined);
+			broker.restore();
+			await endpoint.stop(true);
 			await fs.promises.rm(daemonRuntimeDir(projectDir), { recursive: true, force: true });
 			await fs.promises.rm(projectDir, { recursive: true, force: true });
 		}

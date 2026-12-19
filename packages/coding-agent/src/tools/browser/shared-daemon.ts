@@ -18,7 +18,7 @@ import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { DaemonLeasePolicy, DaemonOpenRequest } from "../../launch/protocol";
 import { throwIfAborted } from "../tool-errors";
-import { probeCdpStatus } from "./attach";
+import { answerCdp, CDP_ANSWER_WINDOW_MS } from "./attach";
 import {
 	discardOwnedProfileSessions,
 	resolveSharedBrowserLaunchSpec,
@@ -46,20 +46,28 @@ const PROFILE_CLAIM_RETRY_MS = 100;
 /** Grace `restartSharedBrowser` gives Chrome to exit before the broker kills it; matches `omp ps stop`. */
 const RESTART_STOP_TIMEOUT_MS = 5_000;
 /**
- * Hard bound on one post-cleanup reachability check, covering both probes and
- * the broker stop request. Also the guarantee behind the single-flight entry:
- * whatever stalls underneath, the check settles and the entry clears.
+ * Window in which a reachability check waits for the endpoint to answer
+ * ({@link answerCdp}): every probe it sends stays open for the whole window,
+ * so an answer at any point before the decision keeps the browser. Twelve
+ * seconds without an answer to `/json/version` means no session can drive
+ * the browser either.
  */
-const HEALTH_CHECK_BUDGET_MS = 15_000;
+const DECISION_WINDOW_MS = 12_000;
 /**
- * Hard cap on one probe attempt: the probe's own HTTP budget plus the connect
- * window that runs before that budget starts. `rawHttpGet` awaits `Bun.connect`
- * before its timer can settle the call, so without this cap a stalled TCP
- * connect outlives the whole health budget.
+ * Time a reachability check keeps back, after its decision window, for the
+ * one probe bound {@link answerCdp} adds after a stall of this process, the
+ * confirming describe and the broker stop with its
+ * {@link RESTART_STOP_TIMEOUT_MS} grace. A check that cannot fit a whole
+ * window and this reserve in what is left of its budget decides nothing.
  */
-const PROBE_ATTEMPT_CAP_MS = PROBE_TIMEOUT_MS + 1_500;
-/** Marker for a probe the cap abandoned, as opposed to a probe that failed on its own terms. */
-const PROBE_STALLED = "Shared browser probe did not settle";
+const STOP_RESERVE_MS = PROBE_TIMEOUT_MS + RESTART_STOP_TIMEOUT_MS + 3_000;
+/**
+ * Hard bound on one post-cleanup reachability check: the first describe, the
+ * decision window and {@link STOP_RESERVE_MS}, with room for a slow first
+ * describe. Also the guarantee behind the single-flight entry: whatever stalls
+ * underneath, the check settles and the entry clears.
+ */
+const HEALTH_CHECK_BUDGET_MS = 30_000;
 
 /** Broker-owned browser endpoint one omp process can attach to. */
 export interface SharedBrowserEndpoint {
@@ -93,16 +101,38 @@ function wsEndpointOf(snapshot: DaemonSnapshot | undefined): string | undefined 
 	return snapshot?.readyMatch?.match(/ws:\/\/\S+/)?.[0];
 }
 
-/** CDP liveness probe: the ws endpoint host must answer /json/version. */
-async function probeEndpoint(wsEndpoint: string): Promise<boolean> {
+/** What {@link probeEndpoint} learned of a shared browser's CDP endpoint. */
+export type EndpointPresence = "answered" | "negative" | "absent" | "unanswered";
+
+/**
+ * Whether the ws endpoint's host answers /json/version: `answered` on a 2xx
+ * within `windowMs` ({@link answerCdp}), `negative` on any other answer (a
+ * non-2xx status, or bytes that are not HTTP), `absent` when nothing listens
+ * (refused, or a malformed endpoint), `unanswered` when a probe reached it and
+ * nothing answered within the window, which shows neither a live nor a dead
+ * browser. With `until: "ok"` every probe stays open until a 2xx or the window's
+ * end, so a negative answer never closes a probe that may still answer.
+ * Throws when `signal` aborts, and when no probe reached the endpoint.
+ */
+async function probeEndpoint(
+	wsEndpoint: string,
+	opts: { windowMs?: number; signal?: AbortSignal; until?: "ok" } = {},
+): Promise<EndpointPresence> {
 	let host: string;
 	try {
 		host = new URL(wsEndpoint).host;
 	} catch {
-		return false;
+		return "absent";
 	}
-	const status = await probeCdpStatus(`http://${host}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS });
-	return status !== null && status >= 200 && status < 300;
+	const answer = await answerCdp(`http://${host}/json/version`, {
+		probeTimeoutMs: PROBE_TIMEOUT_MS,
+		readBody: false,
+		windowMs: opts.windowMs,
+		signal: opts.signal,
+		until: opts.until,
+	});
+	if (answer.kind !== "response") return answer.kind;
+	return answer.response.status >= 200 && answer.response.status < 300 ? "answered" : "negative";
 }
 
 /**
@@ -112,6 +142,9 @@ async function probeEndpoint(wsEndpoint: string): Promise<boolean> {
  * profile, so racing clients converge on one launch. If the described launch
  * changes before open, the next bounded round describes it again. Returns null
  * when Chromium cannot be resolved or the profile cannot safely be started.
+ * Throws a ToolError when the running browser's endpoint answers nothing
+ * within the answer window: that browser is busy or stuck, not gone, so it is
+ * left running and no other round is tried.
  * A broker that does not support leased open is a visible error; a CLI host
  * never falls back to a lease-less browser.
  *
@@ -147,6 +180,11 @@ export async function ensureSharedBrowser(opts: {
 		const claim = await claimProfile(userDataDir, opts.signal);
 		try {
 			const endpoint = await adoptOrStart(client, name, launch, userDataDir, claim !== null, opts.signal);
+			if (endpoint === "unanswered") {
+				throw new ToolError(
+					`The shared browser ${name} is running but its DevTools endpoint did not answer within ${CDP_ANSWER_WINDOW_MS / 1000}s: it is busy or stuck. It was left running; retry once it answers, or stop it with \`omp ps\`.`,
+				);
+			}
 			if (endpoint) return endpoint;
 		} finally {
 			claim?.release();
@@ -211,7 +249,8 @@ export async function restartSharedBrowser(
  * profile, after preparing it (seeding Preferences, discarding the previous
  * Chrome's session-restore state); adopting an existing browser never writes
  * the profile.
- * Resolves undefined when the caller should run another round.
+ * Resolves undefined when the caller should run another round, and
+ * `unanswered` when the browser's endpoint answered nothing within the window.
  */
 async function adoptOrStart(
 	client: DaemonBrokerClient,
@@ -220,7 +259,7 @@ async function adoptOrStart(
 	userDataDir: string,
 	claimed: boolean,
 	signal?: AbortSignal,
-): Promise<SharedBrowserEndpoint | undefined> {
+): Promise<SharedBrowserEndpoint | "unanswered" | undefined> {
 	const described = await describeDaemon(client, name, "Shared browser", signal);
 	// An unanswered describe proves nothing about who is writing to this profile.
 	if (described.status === "unknown") return undefined;
@@ -272,15 +311,21 @@ async function adoptOrStart(
 		return undefined;
 	}
 	let transferred = false;
+	let presence: EndpointPresence = "absent";
 	try {
 		const wsEndpoint = wsEndpointOf(lease.daemon);
-		if (wsEndpoint && (await probeEndpoint(wsEndpoint))) {
+		if (wsEndpoint) presence = await probeEndpoint(wsEndpoint, { signal });
+		if (wsEndpoint && presence === "answered") {
 			transferred = true;
 			return { wsEndpoint, daemonName: name, projectDir: client.projectDir, lease };
 		}
 	} finally {
-		if (!transferred) await lease.release();
+		// The open's abort also ends the wait for the broker's release reply: an aborted open returns at once.
+		if (!transferred) await lease.release(signal);
 	}
+	// A Chrome that answered nothing within the window may be busy, not gone, and other sessions may be driving it:
+	// leave it running, and tell the caller.
+	if (presence === "unanswered") return "unanswered";
 	await stopBrowserGeneration(client, lease.daemon, signal, lease.generation);
 	return undefined;
 }
@@ -318,10 +363,10 @@ async function stopBrowserGeneration(
 /** Seams for {@link stopSharedBrowserIfUnreachable}; the defaults hit the real broker and CDP probe. */
 export interface SharedBrowserHealthDeps {
 	client?: DaemonBrokerClient;
-	probe?: (wsEndpoint: string) => Promise<boolean>;
+	probe?: (wsEndpoint: string, windowMs: number, signal?: AbortSignal) => Promise<EndpointPresence>;
 	signal?: AbortSignal;
-	/** Override the per-attempt probe cap ({@link PROBE_ATTEMPT_CAP_MS}); slower values are only for tests. */
-	probeCapMs?: number;
+	/** Override the decision window ({@link DECISION_WINDOW_MS}); only for tests. */
+	decisionWindowMs?: number;
 }
 
 /** In-flight checks per broker daemon, so the tabs of one failed sweep share one stop round. */
@@ -336,9 +381,14 @@ const reachabilityChecks = new Map<string, Promise<boolean>>();
  * off the acquire path: stop the daemon, so the next attach launches a fresh
  * Chromium and the leaked targets die with the old one.
  *
- * The liveness probe gates the stop — twice in a row, because one slow answer
- * on a loaded machine is not a wedge and stopping the shared browser costs
- * every session in the project its tabs — and the daemon is re-described
+ * The liveness probe gates the stop — in one 12 s decision window with every
+ * probe kept open until a 2xx or the window's end, only two readings count
+ * against the browser: nothing listens (two refusals, with no reached probe
+ * still open) or nothing answered at all. Any answer, even a non-2xx one,
+ * leaves it, because a slow answer on a loaded machine is not a wedge and
+ * stopping the shared browser costs every session in the project its tabs.
+ * The check decides only when the whole window and the stop's
+ * {@link STOP_RESERVE_MS} still fit its budget, and the daemon is re-described
  * before the stop, so a browser another session replaced meanwhile is never
  * stopped under its name. A daemon that has not become ready is left to the
  * acquire path, which owns that race. Concurrent failed closes share one check.
@@ -389,38 +439,20 @@ async function checkSharedBrowserReachable(scope: SharedTargetScope, deps: Share
 		// acquire path owns that state; stopping here would race a cross-process
 		// start that is about to succeed.
 		if (!wsEndpoint) return false;
-		const probe = deps.probe ?? probeEndpoint;
-		/**
-		 * `silent` when the endpoint did not answer 2xx in time — a refused or
-		 * stalled connect, a non-2xx status, an answer slower than the probe's
-		 * own 1.5 s budget, or an attempt the cap abandoned — `answered` only on
-		 * a 2xx, and `unknown` when the health budget was already spent.
-		 * `rawHttpGet` awaits `Bun.connect` before its own timer can settle the
-		 * call, so the cap — not the probe's HTTP budget — is what a stalled
-		 * connect runs into.
-		 */
-		async function probeAttempt(endpoint: string): Promise<"answered" | "silent" | "unknown"> {
-			const capMs = Math.min(deps.probeCapMs ?? PROBE_ATTEMPT_CAP_MS, deadlineAt - Date.now());
-			if (capMs <= 0) return "unknown";
-			try {
-				return (await withTimeout(probe(endpoint), capMs, PROBE_STALLED)) ? "answered" : "silent";
-			} catch (error) {
-				// Only the cap means "no answer". A probe that failed on its own
-				// terms (a malformed endpoint, a broken dependency) is not
-				// evidence against the browser and belongs to the caller's catch.
-				if (error instanceof Error && error.message === PROBE_STALLED) return "silent";
-				throw error;
-			}
+		const probe =
+			deps.probe ??
+			((endpoint: string, windowMs: number, probeSignal?: AbortSignal) =>
+				probeEndpoint(endpoint, { windowMs, signal: probeSignal, until: "ok" }));
+		// The whole window and the time the stop needs must fit what is left of the budget; otherwise a stop could go
+		// out that the budget cannot confirm, and the caller would keep the dead browser's targets.
+		const windowMs = deps.decisionWindowMs ?? DECISION_WINDOW_MS;
+		if (deadlineAt - Date.now() - STOP_RESERVE_MS < windowMs) {
+			logger.debug("Shared browser reachability check had no room for a whole window", { daemon: scope.daemonName });
+			return false;
 		}
-		// Two silent attempts or nothing. `silent` is the only outcome that
-		// counts against the browser, and it covers every way of not answering
-		// 2xx in time (refused, non-2xx, slow past the 1.5 s budget, or an
-		// attempt the cap abandoned): at that point the endpoint is not
-		// servicing requests, so the sessions sharing the browser cannot drive it
-		// either. Only `unknown` — no budget left to try — proves nothing, and
-		// leaves the browser alone.
-		if ((await probeAttempt(wsEndpoint)) !== "silent") return false;
-		if ((await probeAttempt(wsEndpoint)) !== "silent") return false;
+		// The window runs on answerCdp's clock, so a test can move it; the budget above is wall time.
+		const presence = await probe(wsEndpoint, windowMs, signal);
+		if (presence !== "absent" && presence !== "unanswered") return false;
 		// Re-describe, then fence the broker-side stop: a replacement between
 		// this answer and the stop must not lose another session's browser.
 		const confirmation = await client.request({ op: "describe", name: scope.daemonName }, signal);

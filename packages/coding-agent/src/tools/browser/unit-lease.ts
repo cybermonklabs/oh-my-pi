@@ -81,21 +81,35 @@ export class UnitLease {
 		}
 	}
 
-	/** Idempotent and best-effort; only the broker's idle policy may stop Chrome. */
-	async release(): Promise<void> {
+	/**
+	 * Idempotent and best-effort; only the broker's idle policy may stop Chrome. The release request always goes
+	 * out; `signal` only ends the wait for its reply, so an aborted caller returns at once.
+	 */
+	async release(signal?: AbortSignal): Promise<void> {
 		if (this.#released) return;
 		this.#released = true;
 		this.#unsubscribe();
 		const lease = this.#lease;
 		this.#lease = undefined;
 		if (!lease) return;
+		const released = this.#client.request({ op: "release", lease }).then(
+			() => {},
+			(error: unknown) => {
+				logger.debug("Failed to release browser lease", {
+					name: this.#request.spec.name,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			},
+		);
+		if (!signal) return released;
+		if (signal.aborted) return;
+		const aborted = Promise.withResolvers<void>();
+		const onAbort = () => aborted.resolve();
+		signal.addEventListener("abort", onAbort, { once: true });
 		try {
-			await this.#client.request({ op: "release", lease });
-		} catch (error) {
-			logger.debug("Failed to release browser lease", {
-				name: this.#request.spec.name,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			await Promise.race([released, aborted.promise]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
 		}
 	}
 }
