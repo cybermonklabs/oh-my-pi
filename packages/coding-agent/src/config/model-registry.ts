@@ -1920,26 +1920,31 @@ export class ModelRegistry {
 
 	/**
 	 * Whether `provider`'s catalog leaves its listed-only seeds to its endpoint's list: whether
-	 * the endpoint's cache key has a list (`CacheEntry.listed`, the model manager's rule), whose
-	 * listed rows come back through the cached or discovered rows. Until it has, the seeds stay
-	 * with the catalog. A key found with a list is remembered (`#endpointListings`); any other key
-	 * is read again, by its cache row's scalar columns, at each composition. A provider whose cache
-	 * key startup cannot name (a credential-scoped one, whose key hashes the credential, or one a
-	 * models.yml `discovery:` entry lists) leaves its seeds to the rows its discovery returns, which
-	 * the model manager filters by the same rule.
+	 * the cache key of that list (`#seedListingKey`) has a list (`CacheEntry.listed`, the model
+	 * manager's rule), whose listed rows come back through the cached or discovered rows. Until it
+	 * has, the seeds stay with the catalog. A key found with a list is remembered
+	 * (`#endpointListings`); any other key is read again, by its cache row's scalar columns, at
+	 * each composition. A credential-scoped provider, whose cache key startup cannot name, leaves
+	 * its seeds to the rows its discovery returns, which the model manager filters by the same rule.
 	 */
 	#leavesSeedsToList(provider: string): boolean {
-		if (
-			isCredentialScopedModelCacheProvider(provider) ||
-			this.#activeConfiguredDiscoveries().some(discovery => discovery.provider === provider)
-		) {
-			return true;
-		}
-		const cacheKey = this.#resolveStartupModelCacheProviderId(provider);
-		if (this.#endpointListings.has(cacheKey)) return true;
+		const cacheKey = this.#seedListingKey(provider);
+		if (cacheKey === undefined || this.#endpointListings.has(cacheKey)) return true;
 		if (!readModelCacheListed(cacheKey, this.#cacheDbPath)) return false;
 		this.#endpointListings.add(cacheKey);
 		return true;
+	}
+
+	/**
+	 * The cache key of the list that decides `provider`'s listed-only seeds: its models.yml
+	 * `discovery:` entry's (`#configuredDiscoveryCacheProviderId`), else its endpoint's. Undefined
+	 * for a credential-scoped provider, whose key hashes a credential that startup does not resolve.
+	 */
+	#seedListingKey(provider: string): string | undefined {
+		const configured = this.#activeConfiguredDiscoveries().find(discovery => discovery.provider === provider);
+		if (configured) return this.#configuredDiscoveryCacheProviderId(configured);
+		if (isCredentialScopedModelCacheProvider(provider)) return undefined;
+		return this.#resolveStartupModelCacheProviderId(provider);
 	}
 
 	/** Merge resolved models over a base, keeping a base model's limits where the replacement has none. */
@@ -3046,11 +3051,13 @@ export class ModelRegistry {
 		);
 		this.#runtimeDiscoveredModels.push(...discoveredModels);
 		for (const provider of touchedProviders) {
-			// A list this pass fetched; any other outcome is read from the cache at the next
-			// composition (`#leavesSeedsToList`).
-			if (this.#listedOnlySeeds(provider) && builtInDiscovery.replaceRuntimeProviders.has(provider)) {
-				this.#endpointListings.add(this.#resolveStartupModelCacheProviderId(provider));
-			}
+			// A list this pass fetched, by the built-in manager or a models.yml `discovery:` entry; any
+			// other outcome is read from the cache at the next composition (`#leavesSeedsToList`).
+			const listingKey =
+				replacedProviderSet.has(provider) && this.#listedOnlySeeds(provider)
+					? this.#seedListingKey(provider)
+					: undefined;
+			if (listingKey !== undefined) this.#endpointListings.add(listingKey);
 			if (authoritativeProviders.has(provider)) {
 				this.#runtimeAuthoritativeProviders.add(provider);
 			} else {

@@ -956,6 +956,35 @@ describe("ModelRegistry runtime discovery", () => {
 				}
 			});
 
+			test.each([
+				["fails from the start", undefined, [OFFERED, OFFERED, OFFERED, OFFERED]],
+				["lists without the seed", [OTHER_ROW], [OFFERED, HIDDEN, HIDDEN, HIDDEN]],
+				["lists the seed", [OTHER_ROW, SEED_ROW], [OFFERED, OFFERED, OFFERED, OFFERED]],
+			] as const)(
+				"openai with a models.yml discovery: entry whose gateway %s: at start, after the refresh, at a restart with the list down and after its failed refresh",
+				async (_, rows, expected) => {
+					rewriteModelsJson({
+						openai: {
+							baseUrl: GATEWAY,
+							api: "openai-responses",
+							discovery: { type: "openai-models-list" },
+							...credentials,
+						},
+					});
+					const { fetch, state } = seedGateway(rows ? [...rows] : []);
+					state.up = rows !== undefined;
+					const registry = newRegistry(fetch);
+					const atStart = seedState(registry);
+					await registry.refreshProvider("openai", "online");
+					const refreshed = seedState(registry);
+					state.up = false;
+					const restarted = newRegistry(fetch);
+					const atRestart = seedState(restarted);
+					await restarted.refreshProvider("openai", "online");
+					expect([atStart, refreshed, atRestart, seedState(restarted)]).toEqual([...expected]);
+				},
+			);
+
 			test("opencode-zen keeps hiding the Jev seeds its gateway listed without, through a restart, hydration (also of a 3-day-old list) and failed refreshes", async () => {
 				const JEV = ["jev-1.13", "jev-1.13-free"];
 				expect(JEV.every(id => compatProviders.seedModels("opencode-zen").some(seed => seed.id === id))).toBe(true);
