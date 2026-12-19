@@ -1,10 +1,15 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { selectorCandidates, stdioModelResolver } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
@@ -12,7 +17,15 @@ const fast = getBundledModel("google", "gemini-3.5-flash")!;
 const mini = getBundledModel("openai", "gpt-4o-mini")!;
 const vertex = getBundledModel("google-vertex", "gemini-3.5-flash")!;
 const models = [fast, mini, vertex];
-const registry = { getAll: () => models, getAvailable: () => models };
+// Every model here has credentials, so no selector names another provider's copy the gateway refuses.
+const registry = {
+	getAll: () => models,
+	getAvailable: () => models,
+	find: (provider: string, id: string) => models.find(model => model.provider === provider && model.id === id),
+	hasProvider: (provider: string) => models.some(model => model.provider === provider),
+	hasConfiguredAuth: () => true,
+	hasConfiguredProviderNameAuth: () => true,
+};
 const key = (model: typeof fast) => `${model.provider}/${model.id}`;
 
 describe("auth-gateway stdio model selectors", () => {
@@ -69,7 +82,16 @@ describe("auth-gateway stdio model selectors", () => {
 		const catalog = [...models, jev];
 		const byKind = (kind: ModelKind | "all" = "chat") =>
 			kind === "all" ? catalog : catalog.filter(model => modelKind(model) === kind);
-		const kinded = { getAll: byKind, getAvailable: byKind };
+		// The selector resolver also asks the registry for exact models, providers and credentials; every model here
+		// has credentials.
+		const kinded = {
+			getAll: byKind,
+			getAvailable: byKind,
+			find: (provider: string, id: string) => catalog.find(model => model.provider === provider && model.id === id),
+			hasProvider: (provider: string) => catalog.some(model => model.provider === provider),
+			hasConfiguredAuth: () => true,
+			hasConfiguredProviderNameAuth: () => true,
+		};
 
 		it("resolves a judge model id and the judge role to the judge runner", () => {
 			const settings = Settings.isolated({});
@@ -80,6 +102,40 @@ describe("auth-gateway stdio model selectors", () => {
 		it("keeps judge models out of chat routes", () => {
 			expect(selectorCandidates(key(jev), Settings.isolated({}), kinded)).toEqual([]);
 		});
+	});
+});
+
+// A selector whose only match is another provider's copy without credentials runs on its own chain, as a session
+// starts on it: `openai` is keyed and lists its other models, and only the unkeyed kilo copy matches the selector.
+describe("auth-gateway stdio, a selector whose only match is refused", () => {
+	const flat = getBundledModels("kilo").find(
+		model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+	);
+	if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+	const entry = getBundledModels("openai").find(model => model.id.startsWith("gpt-") && !/[:@]/.test(model.id))!;
+	const candidatesWith = (chain: string[]) =>
+		withoutAmbientCredentials(() => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-gateway-refused-"));
+			const authStorage = createInMemoryAuthStorage();
+			try {
+				authStorage.keys.setRuntime("openai", "openai-key");
+				const modelRegistry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), {
+					fetch: async () => new Response("", { status: 404 }),
+				});
+				const settings = Settings.isolated({ "retry.fallbackChains": { [flat.id]: chain } });
+				return selectorCandidates(flat.id, settings, modelRegistry).map(key);
+			} finally {
+				authStorage.close();
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+	it("runs on the selector's chain entry", async () => {
+		expect(await candidatesWith([key(entry)])).toEqual([key(entry)]);
+	});
+
+	it("offers nothing where the chain is empty", async () => {
+		expect(await candidatesWith([])).toEqual([]);
 	});
 });
 

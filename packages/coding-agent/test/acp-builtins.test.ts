@@ -114,6 +114,8 @@ function createRuntime() {
 		modelRegistry: {
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
+			/** The typed resolution asks whether a matched model has credentials; this fake's models all do. */
+			hasConfiguredAuth: () => true,
 			awaitBackgroundRefresh: async () => {},
 		},
 		setModel: async (_model: unknown) => {},
