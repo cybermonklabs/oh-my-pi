@@ -380,7 +380,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		// root's scan must not be served (or listed as known) in its place.
 		// The refresh is latched per root, so a settled roster never re-scans.
 		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(registry, context.sessionFile, storage)
+			? await ensurePersistedRoster(registry, context.sessionFile, storage, context.session?.getAgentRootOwner?.())
 			: undefined;
 		// On-disk fallbacks scan the caller root's artifact directory first, so a
 		// same-named transcript restored by another root's scan never shadows

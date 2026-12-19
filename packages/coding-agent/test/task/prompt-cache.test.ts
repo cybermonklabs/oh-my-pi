@@ -10,7 +10,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -18,6 +19,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	createAgentSession as legacyCreateAgentSession,
@@ -1228,6 +1230,69 @@ describe("task sibling prompt-cache routing", () => {
 			}
 		});
 	}
+
+	// A worker restored from a top-level session's own transcript belongs to that session instance, not to another
+	// top-level session that merely holds the same id in the global registry: the close of the session that owns the
+	// transcript ends it.
+	it("releases a worker cold-revived from a private top-level session's transcript when that session stops, beside a global Main", async () => {
+		using directory = TempDir.createSync("@omp-task-root-restore-");
+		const { authStorage, modelRegistry, settings, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			// The private session's earlier run leaves a Task worker's transcript, then closes.
+			const first = await createParent("private-lineage", initialModel, undefined, {
+				agentRegistry: new AgentRegistry(),
+			});
+			await runTask(first.getToolByName("task") as TaskTool, "Worker");
+			const worker = childFor(requests[0]?.sessionId);
+			const workerId = worker.getAgentId();
+			const privateFile = first.sessionManager.getSessionFile();
+			if (!workerId || !privateFile) throw new Error("Expected a persisted private session and Task worker");
+			await first.dispose({ ownedJobsEnd: "stop" });
+			const registry = AgentRegistry.global();
+			expect(registry.get(workerId)).toBeUndefined();
+
+			// A global Main, and the private session reopened on its transcript.
+			await createParent("global-lineage", initialModel);
+			const privateRegistry = new AgentRegistry();
+			const reopened = await createParent("private-lineage", initialModel, undefined, {
+				agentRegistry: privateRegistry,
+				sessionManager: await SessionManager.open(privateFile, directory.path()),
+			});
+			const privateOwner = privateRegistry.get(MAIN_AGENT_ID)?.rootOwner;
+			const globalOwner = registry.get(MAIN_AGENT_ID)?.rootOwner;
+			expect(privateOwner).toBeString();
+			expect(globalOwner).toBeString();
+
+			// The reopened session scans its own transcript tree and cold-revives the worker through the real reviver.
+			await ensurePersistedRoster(registry, privateFile, undefined, privateOwner);
+			const restoredOwner = registry.get(workerId)?.rootOwner;
+			const lifecycle = AgentLifecycleManager.global();
+			lifecycle.setPersistedSubagentReviverFactory(
+				createPersistedSubagentReviverFactory({
+					session: reopened,
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+				}),
+				() => 0,
+			);
+			const revived = localSession(await lifecycle.ensureLive(workerId));
+			expect(revived.isDisposed).toBe(false);
+
+			await reopened.dispose({ ownedJobsEnd: "stop" });
+
+			expect({
+				restoredOwner,
+				workerDisposed: revived.isDisposed,
+				workerRegistered: registry.get(workerId) !== undefined,
+			}).toEqual({ restoredOwner: privateOwner, workerDisposed: true, workerRegistered: false });
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
 
 	// Thread F: the stash is scoped to the conversation that minted it, and a
 	// successful moveTo relocates that conversation to a new workspace and

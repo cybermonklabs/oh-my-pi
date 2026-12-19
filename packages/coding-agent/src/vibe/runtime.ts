@@ -101,6 +101,8 @@ export interface VibeOwnerScope {
 export interface VibeParentSession {
 	getAgentId?: () => string | null;
 	getSessionId?: () => string | null;
+	/** Root owner (`AgentRef.rootOwner`) of the session's agent tree, which its workers' registry records hold. */
+	getAgentRootOwner?: () => string | undefined;
 	getSessionFile: () => string | null;
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
@@ -143,6 +145,8 @@ interface VibeRecord {
 	id: string;
 	cli: VibeCli;
 	ownerId: string;
+	/** Root owner (`AgentRef.rootOwner`) of the owner session's agent tree, which the worker's registry records hold. */
+	rootOwner?: string;
 	parentSessionId: string;
 	parentSessionFile: string | null;
 	childSessionFile?: string;
@@ -665,6 +669,7 @@ export class VibeSessionRegistry {
 		ownerId: string,
 		childSessionFile: string,
 		childStorage: SessionStorage,
+		rootOwner: string | undefined,
 		expected?: AgentRef | null,
 		teardownDeadline?: number,
 	): Promise<void> {
@@ -700,6 +705,7 @@ export class VibeSessionRegistry {
 			status: "aborted",
 			// A reopened worker carries it on, so a later kill writes its tombstone beside the transcript.
 			storage: childStorage,
+			rootOwner,
 		});
 	}
 
@@ -761,7 +767,7 @@ export class VibeSessionRegistry {
 				requireAgentMatch: false,
 			});
 			if (!childSessionFile) continue;
-			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, childStorage);
+			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, childStorage, session.getAgentRootOwner?.());
 			this.#records.delete(scopeKey(scope, id));
 		}
 
@@ -792,12 +798,14 @@ export class VibeSessionRegistry {
 					status: "parked",
 					// A kill of the parked worker writes its tombstone beside the transcript this storage holds.
 					storage: childStorage,
+					rootOwner: session.getAgentRootOwner?.(),
 				});
 			}
 			this.#records.set(key, {
 				id: spawn.id,
 				cli: spawn.cli,
 				ownerId: scope.ownerId,
+				rootOwner: session.getAgentRootOwner?.(),
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
 				childSessionFile,
@@ -860,6 +868,7 @@ export class VibeSessionRegistry {
 			id,
 			cli: args.cli,
 			ownerId: scope.ownerId,
+			rootOwner: session.getAgentRootOwner?.(),
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
 			childSessionFile,
@@ -1281,6 +1290,7 @@ export class VibeSessionRegistry {
 					record.ownerId,
 					record.childSessionFile,
 					record.childStorage,
+					record.rootOwner,
 					expected,
 					teardownDeadline,
 				);

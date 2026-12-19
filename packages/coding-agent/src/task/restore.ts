@@ -115,7 +115,7 @@ async function restoreSubagents(
 	// compaction's cut are read first.
 	if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 	const registry = AgentRegistry.global();
-	await ensurePersistedRoster(registry, sessionFile, options.storage);
+	await ensurePersistedRoster(registry, sessionFile, options.storage, session.getAgentRootOwner?.());
 	const subSessions = await collectSubSessions(sessionFile, {
 		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
 		storage: options.storage,

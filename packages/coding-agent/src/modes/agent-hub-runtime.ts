@@ -65,6 +65,8 @@ export function createAgentHubRuntime(
 		sessionFile?: string | null;
 		/** Storage the session's subagent tree lives in (its session manager's); default: the default session storage. */
 		storage?: SessionStorage;
+		/** Root owner (`AgentRef.rootOwner`) of the session whose transcript tree {@link sessionFile} is. */
+		rootOwner?: string;
 	} = {},
 ): Pick<
 	AgentHubDeps<AgentRef>,
@@ -100,6 +102,7 @@ export function createAgentHubRuntime(
 				shouldContinue,
 				storage,
 				onCopiedRef: ref => copied.add(ref),
+				rootOwner: options.rootOwner,
 			}),
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,
 	};

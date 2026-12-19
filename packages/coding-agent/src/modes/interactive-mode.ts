@@ -5000,6 +5000,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
 				shouldContinue,
 				storage: this.sessionManager.getStorage(),
+				rootOwner: this.session.getAgentRootOwner?.(),
 			});
 		})().catch(error => {
 			logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
@@ -5862,6 +5863,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return {
 			getAgentId: () => this.session.getAgentId() ?? null,
 			getSessionId: () => this.sessionManager.getSessionId(),
+			getAgentRootOwner: () => this.session.getAgentRootOwner?.(),
 			getSessionFile: () => this.sessionManager.getSessionFile() ?? null,
 			sessionManager: this.sessionManager,
 			asyncJobManager: this.session.asyncJobManager,

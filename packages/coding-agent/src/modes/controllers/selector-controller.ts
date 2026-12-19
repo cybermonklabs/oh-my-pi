@@ -2702,6 +2702,7 @@ export class SelectorController {
 				remote: this.ctx.collabGuest?.hubRemote,
 				sessionFile: this.ctx.sessionManager.getSessionFile() ?? null,
 				storage: this.ctx.sessionManager.getStorage(),
+				rootOwner: this.ctx.session.getAgentRootOwner?.(),
 			}),
 			observers,
 			hubKeys,

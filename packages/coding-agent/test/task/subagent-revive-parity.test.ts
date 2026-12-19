@@ -10,7 +10,7 @@ import * as path from "node:path";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { isIrcEnabled } from "@oh-my-pi/pi-coding-agent/irc/messaging";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -22,6 +22,7 @@ import { localSession } from "../helpers/local-session";
 import {
 	CONTEXT_TEXT,
 	fixtureAgent,
+	LIVE_PARENT_ROOT_OWNER,
 	LOOKUP_TOOL,
 	type LiveParent,
 	openReviveEnv,
@@ -717,6 +718,41 @@ describe("a default prompt block changed while the subagent was parked", () => {
 
 	it("the first request after the cold revive still carries the held base prompt", () => {
 		expect(coldRequest?.system).toEqual(warmLastRequest?.system);
+	}, 30_000);
+});
+
+describe("the root owner of a cold-revived subagent", () => {
+	const id = "OwnedRevive";
+	let env: ReviveEnv | undefined;
+	let cold: RevivedSubagent | undefined;
+	let liveAfterOtherRootClose: boolean | undefined;
+	let disposedByOwnRootClose: boolean | undefined;
+
+	beforeAll(async () => {
+		env = await openReviveEnv();
+		const root = env.createLiveParent();
+		env.installColdReviver(root);
+		await env.spawn({ ...spawnerOptions(root.toolSession), ...env.subagentInputs(id), enableIrc: false });
+		await env.park(id);
+		env.dropWarmReviver(id);
+		cold = await env.revive(id);
+		// The close of another top-level session under the same id, then the close of the spawner's own.
+		await env.lifecycle.releaseUnder(MAIN_AGENT_ID, { ownedJobsEnd: "stop", rootOwner: "another-root-owner" });
+		liveAfterOtherRootClose = !cold.session.isDisposed;
+		await env.lifecycle.releaseUnder(MAIN_AGENT_ID, { ownedJobsEnd: "stop", rootOwner: LIVE_PARENT_ROOT_OWNER });
+		disposedByOwnRootClose = cold.session.isDisposed;
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("is built in its spawner's agent tree, which alone releases it", () => {
+		expect({
+			owner: cold?.build.options.agentRootOwner,
+			liveAfterOtherRootClose,
+			disposedByOwnRootClose,
+		}).toEqual({ owner: LIVE_PARENT_ROOT_OWNER, liveAfterOtherRootClose: true, disposedByOwnRootClose: true });
 	}, 30_000);
 });
 

@@ -101,8 +101,9 @@ export interface AgentRef {
 	/**
 	 * The top-level session instance whose agent tree this agent is in: an opaque token each top-level session mints
 	 * when it starts, and every agent under it records. Two top-level sessions under one id, in separate registries or
-	 * in successive generations, have different tokens. Absent when none was recorded: a ref registered under a parent
-	 * this registry does not hold, with no token handed in.
+	 * in successive generations, have different tokens. Each registration hands it in, from the session proven to own
+	 * the agent (its spawner, or the session whose transcript tree a scan restores it from); a matching parent id alone
+	 * proves nothing, so it is never taken from the registered parent. Absent when none was handed in.
 	 */
 	readonly rootOwner?: string;
 	status: AgentStatus;
@@ -343,7 +344,7 @@ export interface RegisterInput {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones restored from persisted history, when known. */
 	lifecycle?: AgentRunLifecycle;
-	/** The {@link AgentRef.rootOwner} to record. Absent: the registered parent's. */
+	/** The {@link AgentRef.rootOwner} to record. Absent: the ref records none. */
 	rootOwner?: string;
 	/**
 	 * Storage holding the transcript at `sessionFile`, for a ref registered
@@ -465,13 +466,14 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	register(input: RegisterInput): AgentRef {
-		const parent = input.parentId === undefined ? undefined : this.#refs.get(input.parentId);
-		const ancestors = input.parentId === undefined ? [] : [input.parentId, ...agentAncestors(this, parent)];
-		return this.#mint(input, ancestors, input.rootOwner ?? parent?.rootOwner);
+		const ancestors =
+			input.parentId === undefined ? [] : [input.parentId, ...agentAncestors(this, this.#refs.get(input.parentId))];
+		return this.#mint(input, ancestors);
 	}
 
 	/** Mint and register the ref for `input.id`, with the ancestry and root owner it records. */
-	#mint(input: RegisterInput, ancestors: readonly string[], rootOwner = input.rootOwner): AgentRef {
+	#mint(input: RegisterInput, ancestors: readonly string[]): AgentRef {
+		const { rootOwner } = input;
 		const now = Date.now();
 		// Built in a ref's field order, which a spread or JSON of it lists; its session file is an accessor
 		// ({@link keptSessionFile}).

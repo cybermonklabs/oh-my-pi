@@ -5040,6 +5040,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#agentId;
 	}
 
+	/**
+	 * The root owner (`AgentRef.rootOwner`) of this session's agent tree: the one its record in its own agent registry
+	 * holds, while that record is this session's. Undefined otherwise, never another session's under the same id.
+	 */
+	getAgentRootOwner(): string | undefined {
+		const ref = this.#agentId === undefined ? undefined : this.#agentRegistry?.get(this.#agentId);
+		return ref?.session === this ? ref.rootOwner : undefined;
+	}
+
 	/** Dequeue the next HARD forced tool choice for the upcoming LLM call, dropping
 	 *  (and rejecting) one whose named tool is no longer active. */
 	#nextHardToolChoice(): ToolChoice | undefined {

@@ -194,7 +194,13 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
+			{
+				registry,
+				senderId,
+				sessionFileHint: session.getSessionFile?.(),
+				storage: sessionTreeStorage(session),
+				rootOwner: session.getAgentRootOwner?.(),
+			},
 			{ to, message: content, progress },
 		);
 		return {
@@ -376,7 +382,12 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const seanceDir = context?.session?.seanceSourceArtifactsDir;
 		if (seanceDir) return [seanceDir];
 		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile, context.storage)
+			? await ensurePersistedRoster(
+					AgentRegistry.global(),
+					context.sessionFile,
+					context.storage,
+					context.session?.getAgentRootOwner?.(),
+				)
 			: undefined;
 		return artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
 	}

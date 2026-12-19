@@ -70,6 +70,8 @@ export interface ExtensionAgentActionsScope {
 	 * still trusting the stale one.
 	 */
 	getScopeSessionFile?: () => string | null;
+	/** Root owner (`AgentRef.rootOwner`) of the scope's session: every agent its rescan restores records it. */
+	getScopeRootOwner?: () => string | undefined;
 	/**
 	 * Session-scoped cold-revive support for a host that cannot install one
 	 * process-global {@link PersistedSubagentReviverFactory} (ACP: concurrent
@@ -87,7 +89,7 @@ export function createExtensionAgentActions(
 	scope: ExtensionAgentActionsScope = {},
 ): Required<Pick<ExtensionActions, "agentsList" | "agentsGet" | "agentsEnsureLive" | "agentsPrompt">> {
 	const registry = AgentRegistry.global();
-	const { scopeAgentId, getScopeSessionFile, reviverFactory, idleTtlMs } = scope;
+	const { scopeAgentId, getScopeSessionFile, getScopeRootOwner, reviverFactory, idleTtlMs } = scope;
 	const inScope = (id: string): boolean =>
 		scopeAgentId === undefined || collectAgentFamily(registry, scopeAgentId).has(id);
 	/**
@@ -228,6 +230,7 @@ export function createExtensionAgentActions(
 				await registerPersistedSubagents(registry, parentSessionFile, {
 					rootParentId: scopeAgentId,
 					shouldContinue: ownsCurrentTranscript,
+					rootOwner: getScopeRootOwner?.(),
 				});
 			}
 			// Revalidate after the scan: a scan the predicate above cut short can
@@ -457,6 +460,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			...createExtensionAgentActions({
 				scopeAgentId: session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => session.sessionManager?.getSessionFile?.() ?? null,
+				getScopeRootOwner: () => session.getAgentRootOwner?.(),
 				...agentActionsScope,
 			}),
 			setLabel: (targetId, label) => {

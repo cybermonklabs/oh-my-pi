@@ -153,6 +153,9 @@ export interface DiscoveryFixtures {
 	workspaceTree: WorkspaceTree;
 }
 
+/** The root owner (`AgentRef.rootOwner`) of every {@link ReviveEnv.createLiveParent} parent's agent tree. */
+export const LIVE_PARENT_ROOT_OWNER = "root-owner-of-the-live-parent";
+
 /** A parent session that is live while its subagent revives. */
 export interface LiveParent {
 	/** The parent as a spawner reads it, and as the cold revive of a later change reads its live inputs. */
@@ -557,6 +560,7 @@ export function spawnerOptions(session: ToolSession, restrictToolNames = false):
 		parentTelemetry: session.getTelemetry?.(),
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
 		rootSessionId: spawnRootSessionId(session),
+		agentRootOwner: session.getAgentRootOwner?.(),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};
@@ -800,6 +804,8 @@ export class ReviveEnv {
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			getAgentId: () => MAIN_AGENT_ID,
+			// A known root owner, so a revive that drops it shows (`AgentRef.rootOwner`).
+			getAgentRootOwner: () => LIVE_PARENT_ROOT_OWNER,
 			taskDepth: 0,
 			authStorage: this.authStorage,
 			modelRegistry: this.modelRegistry,

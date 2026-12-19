@@ -536,11 +536,13 @@ describe("AgentLifecycleManager", () => {
 		const closingGrandchild = makeSessionStub();
 		const otherChild = makeSessionStub();
 		const unrooted = makeSessionStub();
+		const unboundUnderOther = makeSessionStub();
 		for (const [id, parentId, rootOwner, stub] of [
 			["Closing-Child", MAIN_AGENT_ID, "root-closing", closingChild],
-			["Closing-Grandchild", "Closing-Child", undefined, closingGrandchild],
+			["Closing-Grandchild", "Closing-Child", "root-closing", closingGrandchild],
 			["Other-Child", MAIN_AGENT_ID, "root-other", otherChild],
 			["Unrooted-Child", MAIN_AGENT_ID, undefined, unrooted],
+			["Other-Grandchild", "Other-Child", undefined, unboundUnderOther],
 		] as const) {
 			registry.register({
 				id,
@@ -553,8 +555,8 @@ describe("AgentLifecycleManager", () => {
 			});
 			lifecycle.adopt(id, { idleTtlMs: 0 });
 		}
-		// A child records its registered parent's root owner when it is handed none.
-		expect(registry.get("Closing-Grandchild")?.rootOwner).toBe("root-closing");
+		// A matching parent id proves no ownership: a ref handed no root owner records none, whatever its parent's.
+		expect(registry.get("Other-Grandchild")?.rootOwner).toBeUndefined();
 
 		await lifecycle.releaseUnder(MAIN_AGENT_ID, { ownedJobsEnd: "stop", rootOwner: "root-closing" });
 

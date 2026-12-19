@@ -53,10 +53,17 @@ export function messageResult(senderId: string, waited: IrcMessage[]): AgentTool
  * recipient's transcript is found; omitted, the default session storage.
  */
 export async function executeSend(
-	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null; storage?: SessionStorage },
+	deps: {
+		registry: AgentRegistryApi;
+		senderId: string;
+		sessionFileHint?: string | null;
+		storage?: SessionStorage;
+		/** Root owner (`AgentRef.rootOwner`) of the sender's agent tree, which the roster scan binds restored agents to. */
+		rootOwner?: string;
+	},
 	params: { to: string; message: string; progress?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	const { registry, senderId, sessionFileHint, storage } = deps;
+	const { registry, senderId, sessionFileHint, storage, rootOwner } = deps;
 	const to = params.to.trim();
 	const message = params.message;
 	if (!to) return coordinationErrorResult("A recipient is required.", { op: "send", from: senderId });
@@ -75,7 +82,8 @@ export async function executeSend(
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
 	if (!isBroadcast && sessionFileHint) {
 		const recipient = registry.get(to);
-		if (!recipient || recipient.status === "parked") await ensurePersistedRoster(registry, sessionFileHint, storage);
+		if (!recipient || recipient.status === "parked")
+			await ensurePersistedRoster(registry, sessionFileHint, storage, rootOwner);
 	}
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
