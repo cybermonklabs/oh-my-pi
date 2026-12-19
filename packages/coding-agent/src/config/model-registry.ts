@@ -530,6 +530,18 @@ export class ModelRegistry {
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
+	// The hydrated roster of a credential-scoped provider that a runtime registration moved to another
+	// endpoint. Unloading the registration puts it back: reading that cache again needs the resolved
+	// credential, which a synchronous unload cannot wait for.
+	#displacedCredentialRosters = new Map<
+		string,
+		{
+			models: Model<Api>[];
+			authoritative: boolean;
+			state: ProviderDiscoveryState | undefined;
+			configMtime: number | null;
+		}
+	>();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
 	#catalogMetrics = new CatalogMetricsIndex();
@@ -4937,14 +4949,26 @@ export class ModelRegistry {
 		// this extension. #reloadStaticModels excludes credential-scoped providers
 		// from synchronous cache loading and refreshRuntimeProviders only refetches
 		// registered managers, so neither restores that slice — discarding it here
-		// makes account-specific models vanish until a full refresh. Keep it for
-		// credential-scoped providers; discard for everyone else, where the slice is
-		// the extension's own discovery (or a non-credential-scoped built-in slice
-		// that baked this provider's now-removed override and must be recomposed).
-		if (!isCredentialScopedModelCacheProvider(providerName)) {
+		// makes account-specific models vanish until a full refresh. Keep it for a
+		// credential-scoped provider that the registration did not move; discard it
+		// for everyone else, where the slice is the extension's own discovery (or a
+		// non-credential-scoped built-in slice that baked this provider's now-removed
+		// override and must be recomposed). A moved provider's slice holds what the
+		// new endpoint listed: it gives way to the roster the move set aside, unless
+		// the models config changed since that roster was read.
+		const displaced = this.#displacedCredentialRosters.get(providerName);
+		if (displaced || !isCredentialScopedModelCacheProvider(providerName)) {
 			this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 			this.#runtimeAuthoritativeProviders.delete(providerName);
 			this.#providerDiscoveryStates.delete(providerName);
+		}
+		if (displaced) {
+			this.#displacedCredentialRosters.delete(providerName);
+			if (displaced.configMtime === this.#modelsConfigFile.getMtimeMs()) {
+				this.#runtimeDiscoveredModels = [...this.#runtimeDiscoveredModels, ...displaced.models];
+				if (displaced.authoritative) this.#runtimeAuthoritativeProviders.add(providerName);
+				if (displaced.state) this.#providerDiscoveryStates.set(providerName, displaced.state);
+			}
 		}
 		this.#invalidateProviderModelCache(providerName);
 		this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
@@ -5064,6 +5088,7 @@ export class ModelRegistry {
 		// A baseUrl loses surrounding space, and a blank one means unset, as in models.yml.
 		const config = withTrimmedBaseUrl({ ...input, models: input.models?.map(withTrimmedBaseUrl) });
 		const endpoint = this.#endpointRosterIdentity(providerName);
+		const accountEndpoint = this.#accountRosterIdentity(providerName);
 		const owner = this.#discoveryOwner(providerName);
 		const extensionSupplied = this.#runtimeModelManagers.has(providerName);
 		const previousSource = this.#runtimeModelManagers.get(providerName)?.sourceId;
@@ -5079,7 +5104,16 @@ export class ModelRegistry {
 			this.#runtimeModelManagers.has(providerName) &&
 			this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol) &&
 			!this.#discoverableProviders.some(p => p.provider === providerName && !p.vendorProtocol);
-		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced) return;
+		const accountMoved = this.#accountRosterIdentity(providerName) !== accountEndpoint;
+		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced && !accountMoved) return;
+		if (accountMoved && !this.#displacedCredentialRosters.has(providerName)) {
+			this.#displacedCredentialRosters.set(providerName, {
+				models: this.#runtimeDiscoveredModels.filter(model => model.provider === providerName),
+				authoritative: this.#runtimeAuthoritativeProviders.has(providerName),
+				state: this.#providerDiscoveryStates.get(providerName),
+				configMtime: this.#lastStaticLoadMtime,
+			});
+		}
 		this.#dropDiscoveredRoster(providerName);
 		if (this.#hasFullSnapshot) {
 			const providers = new Set([providerName]);
@@ -5100,6 +5134,18 @@ export class ModelRegistry {
 		return this.#atRedirectedEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, providerId)
 			: undefined;
+	}
+
+	/**
+	 * The endpoint a credential-scoped provider's account roster belongs to, as a credential-less cache
+	 * namespace; undefined for every other provider.
+	 */
+	#accountRosterIdentity(providerId: string): string | undefined {
+		if (!isCredentialScopedModelCacheProvider(providerId)) return undefined;
+		return resolveModelCacheProviderId(providerId, {
+			baseUrl:
+				this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl,
+		});
 	}
 
 	/**
