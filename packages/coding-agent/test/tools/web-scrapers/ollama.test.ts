@@ -690,24 +690,38 @@ describe("handleOllama scraper with mocked responses", () => {
 			`<div data-href="/testns/model.v1-instruct:8b">8b</div>`,
 			`<!-- <a href="/testns/model.v1-instruct:8b">8b</a> -->`,
 			`<a title='see href="/testns/model.v1-instruct:8b"' href="/testns/model.v1-instruct:latest">latest</a>`,
+			// An attribute is decoded once: this href is the relative path `&#x2F;testns/…`, not /testns/….
+			`<a href="&amp;#x2F;testns/model.v1-instruct:8b">8b</a>`,
+			// A template's content is inert: it is not on the rendered page.
+			`<template><a href="/testns/model.v1-instruct:8b">8b</a></template>`,
 		];
 		for (const html of notLinks) {
 			const { loadPage, tagPageUrl } = mockNamespacedPage(`<html><body>${html}</body></html>`);
 
 			const result = await handleOllama("https://ollama.com/testns/model.v1-instruct:8b", 5000);
 
-			expect(result?.content).toContain("**Tag (not found on ollama.com):** testns/model.v1-instruct:8b");
+			expect(result?.content, html).toContain("**Tag (not found on ollama.com):** testns/model.v1-instruct:8b");
 			expect(loadPage.mock.calls.map(([url]) => url)).toContain(tagPageUrl);
 			vi.restoreAllMocks();
 		}
 
-		// A quoted `>` in an attribute before href ends no tag.
-		const { loadPage, tagPageUrl } = mockNamespacedPage(
-			`<html><body><a title="a > b" href="/testns/model.v1-instruct:8b">8b</a></body></html>`,
-		);
-		const result = await handleOllama("https://ollama.com/testns/model.v1-instruct:8b", 5000);
-		expect(result?.content).toContain("**Tag:** testns/model.v1-instruct:8b");
-		expect(loadPage.mock.calls.map(([url]) => url)).not.toContain(tagPageUrl);
+		const links = [
+			// A quoted `>` in an attribute before href ends no tag.
+			`<a title="a > b" href="/testns/model.v1-instruct:8b">8b</a>`,
+			// One character reference decodes to the path a browser resolves.
+			`<a href="&#x2F;testns/model.v1-instruct:8b">8b</a>`,
+			// An anchor after a closed template is on the page.
+			`<template><p>x</p></template><a href="/testns/model.v1-instruct:8b">8b</a>`,
+		];
+		for (const html of links) {
+			const { loadPage, tagPageUrl } = mockNamespacedPage(`<html><body>${html}</body></html>`);
+
+			const result = await handleOllama("https://ollama.com/testns/model.v1-instruct:8b", 5000);
+
+			expect(result?.content, html).toContain("**Tag:** testns/model.v1-instruct:8b");
+			expect(loadPage.mock.calls.map(([url]) => url)).not.toContain(tagPageUrl);
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("lists no tag link that carries a query or a fragment", async () => {

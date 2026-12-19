@@ -1,4 +1,5 @@
 import { ptree, tryParseJson } from "@oh-my-pi/pi-utils";
+import { decodeEntities } from "@oh-my-pi/pi-utils/dom/parser";
 import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { LoadPageResult, RenderResult, SpecialHandler } from "./types";
 import { buildResult, decodeHtmlEntities, loadPage } from "./types";
@@ -81,26 +82,38 @@ function extractParameterSizes(html: string): string[] {
  * The `<model>:<tag>` names a model page links: under /library/ for a library model, under its own
  * /<ns>/<model> path for a namespaced one (huihui_ai/deepseek-r1-abliterated links
  * /huihui_ai/deepseek-r1-abliterated:8b). File links (`<model>:<tag>/blobs/<digest>`) and links with
- * a query or fragment are no tags. Only real anchors count: Bun's HTMLRewriter tokenizes the page as
- * a browser does, so an anchor in a comment, `href="…"` text inside another attribute, or a
- * data-href is no link, and a quoted `>` before href ends no tag.
+ * a query or fragment are no tags. Only real anchors on the rendered page count: Bun's HTMLRewriter
+ * tokenizes the page as a browser does, so an anchor in a comment, `href="…"` text inside another
+ * attribute, or a data-href is no link, and a quoted `>` before href ends no tag. An href is decoded
+ * once, as a browser decodes an attribute (`&amp;#x2F;` is the text `&#x2F;`, not `/`), and an anchor
+ * inside `<template>` is inert content, not on the page.
  */
 function extractTagsFromHtml(html: string, baseRef: string): string[] {
-	const tags = new Set<string>();
 	const root = baseRef.includes("/") ? "/" : "/library/";
 	const prefix = `${baseRef.toLowerCase()}:`;
+	const links: Array<{ name: string; inTemplate: boolean }> = [];
+	// The anchor the first handler just read; the template handler runs next for the same element.
+	let current: { name: string; inTemplate: boolean } | undefined;
 	new HTMLRewriter()
 		.on("a[href]", {
 			element(anchor) {
-				const decoded = decodeHtmlEntities(anchor.getAttribute("href")?.trim() ?? "");
+				current = undefined;
+				const decoded = decodeEntities(anchor.getAttribute("href")?.trim() ?? "");
 				if (!decoded.startsWith(root)) return;
 				const name = decoded.slice(root.length);
 				const tag = name.toLowerCase().startsWith(prefix) ? name.slice(prefix.length) : "";
-				if (tag && !/[/?#]/.test(tag)) tags.add(name);
+				if (!tag || /[/?#]/.test(tag)) return;
+				current = { name, inTemplate: false };
+				links.push(current);
+			},
+		})
+		.on("template a[href]", {
+			element() {
+				if (current) current.inTemplate = true;
 			},
 		})
 		.transform(html);
-	return Array.from(tags);
+	return Array.from(new Set(links.filter(link => !link.inTemplate).map(link => link.name)));
 }
 
 function buildModelPath(parts: string[]): string {
