@@ -6210,9 +6210,9 @@ fn a_cleanup_ends_the_session_of_an_unreaped_leader() {
 
 /// A signal to a run's process group reaches each process of the group
 /// before every process that waits for it, and no process outside the
-/// group ([`Run::go_signalled`], `pty_support::signal_group`): a shell that
-/// waits for a command the signal kills has its own signal first, so it
-/// cannot reap the command before it, which bash takes as a death by a
+/// group ([`Run::go_signalled`], `pty_support::signal_group_parents_first`): a
+/// shell that waits for a command the signal kills has its own signal first, so
+/// it cannot reap the command before it, which bash takes as a death by a
 /// signal it never got, and goes on (on gVisor, whose `kill` of a group
 /// gives no such order). The shell, in a session of its own, starts `a`,
 /// which starts `a1` in the background and waits for `a2`; then `b`; then
@@ -6288,7 +6288,7 @@ fn a_group_signal_reaches_each_process_before_those_that_wait_for_it() {
 		}
 	}
 	let mut recorder = Recorder(Vec::new());
-	let sent = pty_support::signal_group_with(root, libc::SIGINT, &mut recorder);
+	let sent = pty_support::signal_group_parents_first_with(root, libc::SIGINT, &mut recorder);
 	let order = recorder.0;
 	let (left, status) = swept_and_reaped(&mut shell, leader);
 	drop(held);
@@ -6357,13 +6357,13 @@ fn cat_of_its_own(hold: &Path) -> (std::process::Child, i32, pty_support::Id) {
 
 /// A group signal that reaches no process, or fails, fails, naming what it
 /// could not do, where `kill(-pgid, sig)` fails with `ESRCH` or its error
-/// (`pty_support::signal_group`), each through an [`pty_support::Os`] the
-/// test gives: a group id that is no pid (0 or below), refused before
-/// anything is listed or signalled; a list of processes that cannot be read;
-/// a group none of whose processes is listed; and a `/bin/cat` leading a
-/// group of its own ([`cat_of_its_own`]) whose group, pin, state or parent
-/// cannot be read, or whose every signal fails (`EPERM`), each named with its
-/// pid and its error.
+/// (`pty_support::signal_group_parents_first`), each through an
+/// [`pty_support::Os`] the test gives: a group id that is no pid (0 or below),
+/// refused before anything is listed or signalled; a list of processes that
+/// cannot be read; a group none of whose processes is listed; and a `/bin/cat`
+/// leading a group of its own ([`cat_of_its_own`]) whose group, pin, state or
+/// parent cannot be read, or whose every signal fails (`EPERM`), each named
+/// with its pid and its error.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_group_signal_that_reaches_no_process_or_fails_is_an_error() {
@@ -6439,7 +6439,8 @@ fn a_group_signal_that_reaches_no_process_or_fails_is_an_error() {
 		}
 	}
 	for pgid in [0, -1] {
-		let refused = pty_support::signal_group_with(pgid, libc::SIGINT, &mut Untouched);
+		let refused =
+			pty_support::signal_group_parents_first_with(pgid, libc::SIGINT, &mut Untouched);
 		assert!(
 			refused
 				.as_ref()
@@ -6448,13 +6449,18 @@ fn a_group_signal_that_reaches_no_process_or_fails_is_an_error() {
 		);
 	}
 	let this = i32::try_from(std::process::id()).expect("a pid");
-	let unreadable = pty_support::signal_group_with(this, libc::SIGINT, &mut Listing(None));
+	let unreadable =
+		pty_support::signal_group_parents_first_with(this, libc::SIGINT, &mut Listing(None));
 	let denied = io::Error::from_raw_os_error(libc::EACCES).to_string();
 	assert!(
 		unreadable.as_ref().is_err_and(|e| e.contains(&denied)),
 		"a group signal whose list failed: {unreadable:?}"
 	);
-	let empty = pty_support::signal_group_with(this, libc::SIGINT, &mut Listing(Some(Vec::new())));
+	let empty = pty_support::signal_group_parents_first_with(
+		this,
+		libc::SIGINT,
+		&mut Listing(Some(Vec::new())),
+	);
 	assert!(empty.is_err(), "a group signal that reached no process: {empty:?}");
 	let dir = tempfile::tempdir().expect("a directory for the FIFO");
 	let hold = dir.path().join("hold");
@@ -6463,7 +6469,11 @@ fn a_group_signal_that_reaches_no_process_or_fails_is_an_error() {
 	let mut wrong = Vec::new();
 	let io_error = io::Error::from_raw_os_error(libc::EIO).to_string();
 	for what in ["group", "pin", "state", "parent"] {
-		let failed = pty_support::signal_group_with(pid, libc::SIGINT, &mut Unreadable { pid, what });
+		let failed =
+			pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut Unreadable {
+				pid,
+				what,
+			});
 		let named = format!("{pid}");
 		if !failed
 			.as_ref()
@@ -6472,7 +6482,7 @@ fn a_group_signal_that_reaches_no_process_or_fails_is_an_error() {
 			wrong.push(format!("its {what} unread: {failed:?}"));
 		}
 	}
-	let failed = pty_support::signal_group_with(pid, libc::SIGINT, &mut Refusing);
+	let failed = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut Refusing);
 	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
 	drop(held);
 	let refusal = io::Error::from_raw_os_error(libc::EPERM).to_string();
@@ -6520,9 +6530,9 @@ fn a_group_signal_signals_again_a_member_that_runs_on_after_its_signal_found_non
 	let held = held_fifo(&hold);
 	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
 	let mut once = Stale { misses: 1, asked: 0, sent: Vec::new() };
-	let again = pty_support::signal_group_with(pid, libc::SIGINT, &mut once);
+	let again = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut once);
 	let mut always = Stale { misses: usize::MAX, asked: 0, sent: Vec::new() };
-	let never = pty_support::signal_group_with(pid, libc::SIGINT, &mut always);
+	let never = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut always);
 	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
 	drop(held);
 	assert!(
@@ -6576,7 +6586,7 @@ fn a_group_signal_signals_a_member_either_of_its_two_lists_has() {
 	let held = held_fifo(&hold);
 	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
 	let mut os = Missing { left_out: pid, lists: 0, sent: Vec::new() };
-	let sent = pty_support::signal_group_with(pid, libc::SIGINT, &mut os);
+	let sent = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut os);
 	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
 	drop(held);
 	assert!(
@@ -6589,9 +6599,9 @@ fn a_group_signal_signals_a_member_either_of_its_two_lists_has() {
 }
 
 /// The contract a group signal keeps is narrower than `kill` of the group:
-/// it needs a live leader (`pty_support::signal_group`). A leader of a group
-/// of its own that has ended, unreaped, fails it, naming the leader, where
-/// `kill(-pgid, sig)` succeeds; the run's shell is that leader, and it is
+/// it needs a live leader (`pty_support::signal_group_parents_first`). A leader
+/// of a group of its own that has ended, unreaped, fails it, naming the leader,
+/// where `kill(-pgid, sig)` succeeds; the run's shell is that leader, and it is
 /// signalled only while it waits.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -6625,7 +6635,7 @@ fn a_group_signal_needs_a_live_leader() {
 		std::thread::sleep(Duration::from_millis(5));
 	}
 	let mut os = Recorder(Vec::new());
-	let sent = pty_support::signal_group_with(pid, libc::SIGINT, &mut os);
+	let sent = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut os);
 	let status = leader.wait().expect("reap the leader");
 	assert!(
 		sent

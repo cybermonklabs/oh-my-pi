@@ -17,8 +17,8 @@ use std::{
 
 use crate::{
 	pty_support::{
-		Id, TIMEOUT, end_session, every_signal_at_its_default, process_id, signal_group,
-		wait_blocked, wait_until_it_waits,
+		Id, TIMEOUT, end_session, every_signal_at_its_default, process_id,
+		signal_group_parents_first, wait_blocked, wait_until_it_waits,
 	},
 	zsh_oracle,
 };
@@ -284,10 +284,10 @@ impl Run {
 	/// it waits for makes when it has started): to each process of its
 	/// process group when `group` ([`Self::own_group`]), each before the
 	/// processes that wait for it, as Linux's `kill` of a group gives it
-	/// and gVisor's does not (`pty_support::signal_group`); else to the
-	/// shell alone. Then release both marks of the signal having been sent,
-	/// so a command waiting for one goes on however late the signal is; and
-	/// wait for the shell to end. A shell that ends before the file exists
+	/// and gVisor's does not (`pty_support::signal_group_parents_first`); else
+	/// to the shell alone. Then release both marks of the signal having been
+	/// sent, so a command waiting for one goes on however late the signal is;
+	/// and wait for the shell to end. A shell that ends before the file exists
 	/// fails the test; nextest's own timeout bounds one that never makes it.
 	///
 	/// The marks: `started` with the extension `sent` (`$F.sent`), which a
@@ -372,7 +372,7 @@ impl Run {
 			wait_until_it_waits(pid);
 		}
 		if group {
-			if let Err(e) = signal_group(pid, sig) {
+			if let Err(e) = signal_group_parents_first(pid, sig) {
 				panic!("signal the shell's group: {e}");
 			}
 		} else {

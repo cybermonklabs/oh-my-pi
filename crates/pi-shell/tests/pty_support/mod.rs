@@ -72,8 +72,8 @@ pub use self::vt::Screen;
 pub use self::{
 	ownership::{
 		Facts, Id, Kernel, Os, Pin, end_session, end_session_with, group_order, kill_pinned,
-		list_processes, listallpids_answer, listed, live, process_id, signal_group,
-		signal_group_with, stopped,
+		list_processes, listallpids_answer, listed, live, process_id, signal_group_parents_first,
+		signal_group_parents_first_with, stopped,
 	},
 	still::{now, switches_absent},
 };

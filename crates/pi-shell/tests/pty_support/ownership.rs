@@ -2,8 +2,8 @@
 //! `Run::go_signalled`): the run's shell starts a session of its own
 //! (`setsid`), whose id is its pid, so every process of the run, and no
 //! other, is of that session; a signal to the run's process group reaches
-//! each of its processes before those that wait for it ([`signal_group`]),
-//! and the run's end kills each of them.
+//! each of its processes before those that wait for it
+//! ([`signal_group_parents_first`]), and the run's end kills each of them.
 //!
 //! Only a process the run started is of its session: a session can only be
 //! started (`setsid`), not joined, and its members are the leader's
@@ -40,8 +40,9 @@ pub type Id = (i32, u64);
 /// processes, a process's session, group, parent, [`Facts`] and [`Pin`], and
 /// the signals that stop, end and reach its processes. Each is the system's
 /// ([`Kernel`]) unless a test replaces it ([`end_session_with`],
-/// [`signal_group_with`]: a test makes a list, a read, a pin or a signal
-/// fail, a member start a child at a chosen moment, or records the signals).
+/// [`signal_group_parents_first_with`]: a test makes a list, a read, a pin
+/// or a signal fail, a member start a child at a chosen moment, or records
+/// the signals).
 pub trait Os {
 	/// Every process's pid ([`list_processes`]).
 	///
@@ -185,7 +186,9 @@ impl Os for Kernel {}
 /// Send `sig` to each live process of the process group `pgid`, each
 /// before the processes that wait for it ([`group_order`]), and fail unless
 /// every one of them, the group's leader (the process whose pid is `pgid`)
-/// among them, was signalled ([`signal_group_with`]).
+/// among them, was signalled ([`signal_group_parents_first_with`]). Not
+/// [`Os::signal_group`], a plain `kill(-pgid, sig)`, which XNU delivers
+/// child first and the cleanup uses where the order does not matter.
 ///
 /// The order is the one guarantee of a group's `kill` that the shells'
 /// rule for `INT` rests on, and not every kernel gives it. bash acts on an
@@ -210,17 +213,18 @@ impl Os for Kernel {}
 ///
 /// What it keeps is narrower than `kill` of the group: a live leader, and
 /// each process that is a live member of the group through the whole call
-/// signalled, each before the processes that wait for it. The group is
-/// read before the first signal (listed twice, a member of either list
-/// read): a process that joins the group, or is forked, after that read
-/// gets no signal, where Linux's `fork` starts again once a group signal is
-/// pending, so its child gets it too; one that leaves the group after its
-/// read still gets it; a leader that has ended fails the call, where `kill`
-/// of the group succeeds. The harness signals only once each process of
-/// the run waits (`process_support`'s `Run::when_blocked` and
-/// `Run::when_it_waits`), and `process_signals`' `SENT` is a `cat` blocked
-/// on the run's FIFO, which forks nothing, so the membership that matters
-/// holds still.
+/// and is in either of its two lists of processes signalled, each before
+/// the processes that wait for it; a member both lists leave out (each is
+/// capped on macOS, [`list_processes`]) goes unsignalled, which no run has
+/// shown. The group is read before the first signal: a process that joins
+/// the group, or is forked, after that read gets no signal, where Linux's
+/// `fork` starts again once a group signal is pending, so its child gets it
+/// too; one that leaves the group after its read still gets it; a leader
+/// that has ended fails the call, where `kill` of the group succeeds. The
+/// harness signals only once each process of the run waits
+/// (`process_support`'s `Run::when_blocked` and `Run::when_it_waits`), and
+/// `process_signals`' `SENT` is a `cat` blocked on the run's FIFO, which
+/// forks nothing, so the membership that matters holds still.
 ///
 /// The order matters on macOS too. XNU's `kill` of a group signals one
 /// process at a time, a child before its parent, and Apple's bash 3.2
@@ -233,20 +237,23 @@ impl Os for Kernel {}
 /// signalled first, 0 of 200. This order, with `SENT` on the FIFO (no poll
 /// child that ends on its own in that gap), closes both ways the trap is
 /// lost on `bash_acts_on_int_only_once_its_foreground_command_died_of_it`'s
-/// row whose last stage is a `/bin/sh` trapping `INT` (red 1 in 100 at the
-/// release on macOS, run 50409637563); each alone leaves one way open.
+/// row whose last stage is a `/bin/sh` trapping `INT`, which failed once at
+/// the release a1537cc7 (sami checks run 50409637563, its first attempt);
+/// each alone leaves one way open. (The test's rate at the release, 99 of
+/// 100 in platform checks run 50432538013, came from one failure on another
+/// row, the `v=$( /bin/sh ... trap ... )` row, on obash's side.)
 ///
 /// # Errors
 ///
-/// As [`signal_group_with`].
-pub fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), String> {
-	signal_group_with(pgid, sig, &mut Kernel)
+/// As [`signal_group_parents_first_with`].
+pub fn signal_group_parents_first(pgid: i32, sig: libc::c_int) -> Result<(), String> {
+	signal_group_parents_first_with(pgid, sig, &mut Kernel)
 }
 
-/// [`signal_group`], asking `os`: it lists every process twice and merges
-/// the lists (a pid listed twice is one process; one list can leave out a
-/// process that ran all along, [`list_processes`]), finds the group's live
-/// ones (asking each process's group first, `getpgid`, which reads no
+/// [`signal_group_parents_first`], asking `os`: it lists every process twice
+/// and merges the lists (a pid listed twice is one process; one list can leave
+/// out a process that ran all along, [`list_processes`]), finds the group's
+/// live ones (asking each process's group first, `getpgid`, which reads no
 /// file), pins each one ([`Pin`]), reads its start time and parent and asks
 /// its group again with it pinned, then signals each through its pin in
 /// [`group_order`]'s order ([`signal_member`]).
@@ -259,7 +266,11 @@ pub fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), String> {
 /// pin, state or parent could not be read, each member that could not be
 /// signalled ([`signal_member`]), and a leader that was not signalled (not
 /// listed, ended, or its signal failed), each named.
-pub fn signal_group_with(pgid: i32, sig: libc::c_int, os: &mut dyn Os) -> Result<(), String> {
+pub fn signal_group_parents_first_with(
+	pgid: i32,
+	sig: libc::c_int,
+	os: &mut dyn Os,
+) -> Result<(), String> {
 	if pgid <= 0 {
 		return Err(format!("no process group {pgid}: a group's id is a pid, above 0"));
 	}
@@ -408,12 +419,12 @@ fn signal_member(
 	}
 }
 
-/// The order [`signal_group`] signals the group `pgid`'s `members` in, each
-/// a pid, its parent's pid and its start time: indexes into `members`, each
-/// once. The leader (the member whose pid is `pgid`) first, then each other
-/// member whose parent is no member (an orphan, or a child of a process
-/// outside the group), newest first; then, breadth first, the children of
-/// each member placed, newest first (siblings in the order Linux's
+/// The order [`signal_group_parents_first`] signals the group `pgid`'s
+/// `members` in, each a pid, its parent's pid and its start time: indexes into
+/// `members`, each once. The leader (the member whose pid is `pgid`) first,
+/// then each other member whose parent is no member (an orphan, or a child of a
+/// process outside the group), newest first; then, breadth first, the children
+/// of each member placed, newest first (siblings in the order Linux's
 /// `__kill_pgrp_info` walks them). A member left after that walk has a
 /// parent that is a member but no root above it: a cycle of parent links,
 /// which a pid taken again while the processes were read can make. The
