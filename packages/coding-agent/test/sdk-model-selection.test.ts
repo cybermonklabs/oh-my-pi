@@ -2801,8 +2801,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 			});
 
-			// A role whose only model has no key still owns that model, so its own `retry.fallbackChains` key decides the
-			// walk, at once and deferred: `[]` stops with the missing key, and `[Sonnet]` serves Sonnet. The walk read the
+			// A role whose only model has no key still owns that model, so its own `retry.fallbackChains` key replaces
+			// `default`'s, at once and deferred (a model-selector or `provider/*` key for that model still applies after
+			// it, rows below): `[]` stops with the missing key, and `[Sonnet]` serves Sonnet. The walk read the
 			// role's model only among models with credentials (f4e81df6926), so it never matched the session's model and
 			// the `default` chain followed the role's: since fd83e877612 a model without a key walks a chain, and since
 			// 8cf606f8333 the launch records the role. openai has no key; `default` is Sonnet, which answers 503.

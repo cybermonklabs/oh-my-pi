@@ -2959,7 +2959,8 @@ export class TurnRecovery {
 	/**
 	 * What a role's `patterns` name, in startup's order (`resolveCliModel`): among the models with credentials, else
 	 * among every model of an enabled provider. A role whose only model has no key still names that model, so it
-	 * still owns the session's model and its own `retry.fallbackChains` key decides the walk.
+	 * still owns the session's model, and its own `retry.fallbackChains` key replaces `default`'s. A model-selector or
+	 * `provider/*` key for that model still applies after it.
 	 */
 	#resolveRole(patterns: string[]) {
 		const keyed = resolveModelOverride(patterns, this.#host.modelRegistry, this.#host.settings);
