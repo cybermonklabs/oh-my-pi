@@ -12,7 +12,7 @@
  * carry subsystem-specific message types — lives in the per-subsystem
  * `types.ts` files and is documented there.
  */
-import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isNonBlankContext, isToolDeadlineMs, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
@@ -54,6 +54,8 @@ export interface SessionSwitchEvent {
  * - `"branch"`: rewinds to a user message; `entryId` and everything after it are dropped.
  * - `"fork"`: forks at a transcript entry; `entryId` is the last entry kept.
  * - `"btw"`: promotes a `/btw` answer; `entryId` is the last entry kept before it.
+ *
+ * A kept `entryId` is never a label: the new file re-creates the labels it keeps under new ids.
  */
 export type SessionBranchReason = "branch" | "fork" | "btw";
 
@@ -282,6 +284,10 @@ export interface AutoRetryEndEvent {
 	success: boolean;
 	attempt: number;
 	finalError?: string;
+	/** `AIError.stringify` of the final error id: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality. */
+	kind?: string;
+	/** Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner. */
+	resetAtMs?: number;
 	retryErrors?: RetryErrorUpdate[];
 }
 
@@ -358,16 +364,39 @@ export interface ToolCallEventResult {
 	 * registration order; ignored when this or a later handler blocks the call.
 	 */
 	additionalContext?: string;
+	/**
+	 * Time limit, in milliseconds, for the tool's execution: a positive, finite number (any other
+	 * value is ignored). When several handlers set one, the smallest applies. No handler sets one:
+	 * the call runs as long as the tool takes.
+	 *
+	 * The clock starts when the tool starts executing, not when the call is scheduled, and it stops
+	 * while the approval gate waits for a person. When it runs out, the call's abort signal fires,
+	 * the host stops waiting for the tool even if the tool ignores the signal, and the call ends with
+	 * one error result; whatever the tool returns or streams after that is dropped. For a
+	 * model-issued call the agent loop enforces it and goes on to the next model request. For a
+	 * dispatch the loop never sees (a nested `write xd://` device call, Cursor direct execution) the
+	 * tool wrapper enforces it, and the call it is part of gets the error. A JavaScript deadline
+	 * cannot interrupt synchronous code that blocks the event loop.
+	 */
+	deadlineMs?: number;
+}
+
+/** The running merge of every non-blocking handler's `tool_call` result. */
+export interface ToolCallResultAggregation {
+	input?: Record<string, unknown>;
+	additionalContext: string[];
+	deadlineMs?: number;
 }
 
 /**
  * Merge one handler's `tool_call` result into the running aggregation.
  * Non-blank `additionalContext` values accumulate in registration order and
- * join (repeats dropped) at the end; `input` stays last-wins. A `block`
- * result short-circuits the caller, discarding everything collected so far.
+ * join (repeats dropped) at the end; `input` stays last-wins; the smallest
+ * valid `deadlineMs` wins. A `block` result short-circuits the caller,
+ * discarding everything collected so far.
  */
 export function accumulateToolCallResult(
-	aggregated: { input?: Record<string, unknown>; additionalContext: string[] },
+	aggregated: ToolCallResultAggregation,
 	handlerResult: ToolCallEventResult,
 ): void {
 	if (isNonBlankContext(handlerResult.additionalContext)) {
@@ -376,24 +405,35 @@ export function accumulateToolCallResult(
 	if (handlerResult.input !== undefined) {
 		aggregated.input = handlerResult.input;
 	}
+	if (isToolDeadlineMs(handlerResult.deadlineMs)) {
+		aggregated.deadlineMs = Math.min(aggregated.deadlineMs ?? handlerResult.deadlineMs, handlerResult.deadlineMs);
+	}
 }
 
 /**
- * Build the aggregated `tool_call` result from collected context and input.
+ * Build the aggregated `tool_call` result from collected context, input and deadline.
  * Returns undefined when there is nothing to carry beyond the control result.
  */
 export function buildAggregatedToolCallResult(
 	result: ToolCallEventResult | undefined,
-	aggregated: { input?: Record<string, unknown>; additionalContext: string[] },
+	aggregated: ToolCallResultAggregation,
 ): ToolCallEventResult | undefined {
-	const { input } = aggregated;
+	const { input, deadlineMs } = aggregated;
 	const additionalContext = joinAdditionalContext(aggregated.additionalContext);
-	if (additionalContext === undefined && input === undefined) return result;
-	const { additionalContext: _dropped, input: _droppedInput, ...controlResult } = result ?? {};
+	const {
+		additionalContext: _dropped,
+		input: _droppedInput,
+		deadlineMs: _droppedDeadline,
+		...controlResult
+	} = result ?? {};
+	if (additionalContext === undefined && input === undefined && deadlineMs === undefined) {
+		return result === undefined ? undefined : controlResult;
+	}
 	return {
 		...controlResult,
 		...(input !== undefined ? { input } : {}),
 		...(additionalContext !== undefined ? { additionalContext } : {}),
+		...(deadlineMs !== undefined ? { deadlineMs } : {}),
 	};
 }
 

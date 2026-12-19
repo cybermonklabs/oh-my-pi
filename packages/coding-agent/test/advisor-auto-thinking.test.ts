@@ -38,6 +38,8 @@ describe("advisor auto thinking level", () => {
 		vi.restoreAllMocks();
 		await session?.dispose();
 		session = undefined;
+		// The registry is the file's: a quota failure's cooldown must not carry into the next case.
+		modelRegistry.clearSuppressedSelectors();
 	});
 
 	function newSession(
@@ -214,10 +216,14 @@ describe("advisor auto thinking level", () => {
 		expect(s.getAdvisorAgent()).toBe(advisor);
 	});
 
-	for (const { name, unverified, revertPolicy } of [
-		{ name: "keeps following the primary with no revert", unverified: false, revertPolicy: "never" },
-		{ name: "retunes during cooldown and restores fixed effort", unverified: false, revertPolicy: "cooldown-expiry" },
-		{ name: "leaves unverified thinking unset", unverified: true, revertPolicy: "never" },
+	// The revert policy is gone: an advisor serves on its fallback while its model cools and returns to it,
+	// at its fixed effort, once the cooldown ends.
+	for (const { name, unverified } of [
+		{
+			name: "follows the primary's level on the fallback and restores fixed effort once the cooldown ends",
+			unverified: false,
+		},
+		{ name: "leaves unverified thinking unset", unverified: true },
 	] as const) {
 		it(`a fixed-effort advisor on an :auto fallback ${name}`, async () => {
 			const provider = "meta";
@@ -238,6 +244,10 @@ describe("advisor auto thinking level", () => {
 					},
 				],
 			});
+			// The advisor runs on a model the primary does not use: a cooldown is the whole tree's, so a failure on
+			// a shared model would move the primary off its own route too.
+			const advisorModel = getBundledModel("anthropic", "claude-haiku-4-5");
+			if (!advisorModel) throw new Error("Expected bundled anthropic/claude-haiku-4-5 to exist");
 			const primary = createMockModel({ handler: { content: ["primary complete"] } });
 			const advisorMock = createMockModel();
 			const wire: Array<{ id: string; reasoning: Effort | undefined }> = [];
@@ -247,12 +257,11 @@ describe("advisor auto thinking level", () => {
 				{
 					"advisor.syncBacklog": "1",
 					"retry.baseDelayMs": 5,
-					"retry.fallbackRevertPolicy": revertPolicy,
 					"retry.fallbackChains": { advisor: [`${provider}/fallback:auto`] },
 				},
 				(m, context, options) => {
 					wire.push({ id: m.id, reasoning: options?.reasoning });
-					if (m.id === model.id && !failed) {
+					if (m.id === advisorModel.id && !failed) {
 						failed = true;
 						advisorMock.push({
 							throw: "Devin stream error failed_precondition: Your daily usage quota has been exhausted. Your quota will reset after 60s.",
@@ -264,7 +273,7 @@ describe("advisor auto thinking level", () => {
 				},
 			);
 			vi.spyOn(modelRegistry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
-			s.settings.setModelRole("advisor", `${model.provider}/${model.id}:low`);
+			s.settings.setModelRole("advisor", `${advisorModel.provider}/${advisorModel.id}:low`);
 			s.setThinkingLevel(Effort.High);
 			expect(s.setAdvisorEnabled(true)).toBe(true);
 			const advisor = s.getAdvisorAgent();
@@ -277,7 +286,7 @@ describe("advisor auto thinking level", () => {
 			await s.agent.prompt("fall back from fixed effort to auto");
 			await fellBack.promise;
 			expect(wire).toEqual([
-				{ id: model.id, reasoning: Effort.Low },
+				{ id: advisorModel.id, reasoning: Effort.Low },
 				{ id: "fallback", reasoning: unverified ? undefined : Effort.High },
 			]);
 
@@ -287,12 +296,10 @@ describe("advisor auto thinking level", () => {
 			expect(wire.at(-1)).toEqual({ id: "fallback", reasoning: unverified ? undefined : Effort.Medium });
 			expect(s.getAdvisorAgent()).toBe(advisor);
 
-			if (revertPolicy === "cooldown-expiry") {
-				vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
-				await s.agent.prompt("restore the fixed-effort advisor");
-				expect(await s.waitForAdvisorCatchup(5000)).toBe(true);
-				expect(wire.at(-1)).toEqual({ id: model.id, reasoning: Effort.Low });
-			}
+			vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
+			await s.agent.prompt("restore the fixed-effort advisor");
+			expect(await s.waitForAdvisorCatchup(5000)).toBe(true);
+			expect(wire.at(-1)).toEqual({ id: advisorModel.id, reasoning: Effort.Low });
 		});
 	}
 });

@@ -4,6 +4,9 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai/types";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
 

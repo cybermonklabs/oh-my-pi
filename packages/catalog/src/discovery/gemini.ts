@@ -1,5 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
+import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { getBundledModels } from "../models";
+import { withEndpointDescription } from "../provider-models/advertised-reasoning";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
@@ -31,6 +33,12 @@ const geminiModelListItemSchema = type({
 	"supportedGenerationMethods?": "string[]",
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
+	// A gateway's description of the row (`withEndpointDescription`), read only at a redirected endpoint.
+	"architecture?": "unknown",
+	"input_modalities?": "unknown",
+	"supported_parameters?": "unknown",
+	"supports_reasoning?": "unknown",
+	"reasoning?": "unknown",
 });
 
 type GeminiModelListItem = typeof geminiModelListItemSchema.infer;
@@ -68,6 +76,8 @@ export interface GeminiDiscoveryOptions {
 	signal?: AbortSignal;
 	/** Optional fetch implementation override for tests. */
 	fetch?: FetchImpl;
+	/** The endpoint is a gateway's, so its description of each row outranks the catalog's. */
+	redirected?: boolean;
 }
 
 /**
@@ -96,11 +106,12 @@ export async function fetchGeminiModels(
 	let nextPageToken: string | undefined;
 
 	for (let page = 0; page < maxPages; page += 1) {
-		const requestUrl = buildModelsUrl(baseUrl, options.apiKey, pageSize, nextPageToken);
 		let response: Response;
 		try {
+			const requestUrl = buildModelsUrl(baseUrl, pageSize, nextPageToken);
 			response = await fetchImpl(requestUrl, {
 				method: "GET",
+				headers: { "x-goog-api-key": options.apiKey },
 				signal: options.signal,
 			});
 		} catch {
@@ -113,7 +124,7 @@ export async function fetchGeminiModels(
 
 		let payload: unknown;
 		try {
-			payload = await response.json();
+			payload = await readJsonInSlices(response);
 		} catch {
 			return null;
 		}
@@ -124,9 +135,9 @@ export async function fetchGeminiModels(
 		}
 
 		for (const item of parsed.models) {
-			const model = normalizeModel(item, baseUrl, bundledById);
+			const model = normalizeModel(item, baseUrl, bundledById, options.redirected === true);
 			if (model) {
-				modelsById.set(model.id, model);
+				modelsById.set(model.id, options.redirected ? withEndpointDescription(item, model) : model);
 			}
 		}
 
@@ -144,9 +155,8 @@ export async function fetchGeminiModels(
 	return Array.from(modelsById.values()).sort((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildModelsUrl(baseUrl: string, apiKey: string, pageSize: number, pageToken?: string): URL {
+function buildModelsUrl(baseUrl: string, pageSize: number, pageToken?: string): URL {
 	const url = new URL(`${baseUrl}/models`);
-	url.searchParams.set("key", apiKey);
 	url.searchParams.set("pageSize", String(pageSize));
 	if (pageToken) {
 		url.searchParams.set("pageToken", pageToken);
@@ -184,12 +194,17 @@ function normalizeModel(
 	item: GeminiModelListItem,
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
+	redirected: boolean,
 ): ModelSpec<"google-generative-ai"> | null {
 	const id = normalizeModelId(item.name);
 	if (!id) {
 		return null;
 	}
-	if (!supportsTextGeneration(item.supportedGenerationMethods)) {
+	// A redirected endpoint's list is its roster of every kind: a listed catalog
+	// model stays with the catalog's kind and runner even when it does not
+	// generate content (a judge). An unknown id that does not is dropped, since
+	// nothing names the runner that would serve it.
+	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && bundledById.has(id))) {
 		return null;
 	}
 

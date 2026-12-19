@@ -183,6 +183,7 @@ describe("plan-yolo approval autosave", () => {
 			},
 			waitForSessionMessagePersistence: async () => {},
 			localProtocolOptions: () => localOptions,
+			continueInNewRun: () => {},
 		};
 		return { host, notices, modelTemporaryCalls, localOptions, getHandler: () => capturedHandler };
 	}

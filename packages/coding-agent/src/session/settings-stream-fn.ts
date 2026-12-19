@@ -13,8 +13,11 @@
 import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import { endpointUrlWithoutCredentials } from "../utils/endpoint-url";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
 
 import {
@@ -22,9 +25,11 @@ import {
 	cfgModelLoopGuardEnabled,
 	cfgOmitThinking,
 	cfgProvidersAnthropicServerSideFallback,
+	cfgProvidersAnthropicServerSideFallbackModels,
 	cfgProvidersAnthropicSlowMode,
 	cfgProvidersAntigravityEndpoint,
 	cfgProvidersCacheRetention,
+	cfgProvidersKimiApiFormat,
 	cfgProvidersMaxInFlightRequests,
 	cfgProvidersMuseCodeStoreResponses,
 	cfgProvidersOpenaiCodexDaybreak,
@@ -55,6 +60,64 @@ export function resolveWebsocketPreference(
 	if (model?.api !== "openai-codex-responses") return requestPreference;
 	const setting = cfgProvidersOpenaiWebsockets.get(settings);
 	return requestPreference ?? (setting === "on" ? true : setting === "off" ? false : undefined);
+}
+
+/** Anthropic `MessageCreateParams.fallbacks` accepts at most three entries. */
+const ANTHROPIC_MAX_FALLBACK_MODELS = 3;
+
+/**
+ * Clean a configured `providers.anthropic.serverSideFallbackModels` value into
+ * the wire chain. The registry guarantees an array (a non-array configured
+ * value falls back to the default), but not its element types: hand-edited
+ * YAML can supply non-string entries, which are dropped instead of throwing.
+ * The wire contract allows at most three entries
+ * (MessageCreateParams.fallbacks) and an overlong chain would be rejected by
+ * the API instead of falling back, so cap deliberately and loudly — once per
+ * distinct chain, tracked in `warned`, rather than on every request.
+ */
+function configuredServerSideFallbackModels(configured: readonly unknown[], warned: { chain?: string }): string[] {
+	const models = configured
+		.filter((id): id is string => typeof id === "string")
+		.map(id => id.trim())
+		.filter(id => id.length > 0);
+	if (models.length > ANTHROPIC_MAX_FALLBACK_MODELS) {
+		const chain = models.join("\n");
+		if (warned.chain !== chain) {
+			warned.chain = chain;
+			logger.warn("providers.anthropic.serverSideFallbackModels exceeds the wire limit; using the first three", {
+				configured: models.length,
+				limit: ANTHROPIC_MAX_FALLBACK_MODELS,
+			});
+		}
+	}
+	return models.slice(0, ANTHROPIC_MAX_FALLBACK_MODELS);
+}
+
+/**
+ * The Kimi Code API format a main request goes out in: the request's own, else `providers.kimiApiFormat`; undefined
+ * under `auto`, which leaves the model's catalog format.
+ */
+export function resolveKimiApiFormat(
+	settings: Settings,
+	requestFormat?: SimpleStreamOptions["kimiApiFormat"],
+): SimpleStreamOptions["kimiApiFormat"] {
+	if (requestFormat !== undefined) return requestFormat;
+	const setting = cfgProvidersKimiApiFormat.get(settings);
+	return setting === "auto" ? undefined : setting;
+}
+
+/**
+ * The model a main request on `model` goes out as in the Kimi Code API format `kimiApiFormat` ({@link wireModel}), as
+ * the prompt cache keys it: the catalog entry with the API and endpoint of that wire model. Each endpoint keeps a cache
+ * of its own, so a request in another API format (Kimi Code's) or on another route of a wrapper transport (Factory
+ * Droid's) changes the key as a switch to another model does. The endpoint is keyed as the request reaches it
+ * ({@link endpointUrlWithoutCredentials}): a base URL spelled with its host in capitals, a default port or a trailing
+ * slash names the same endpoint, as `fetch` sends to it. A reply records this key in the session file, so the
+ * userinfo and query a provider's key can sit in are left out of it.
+ */
+export function promptCacheModelKey(model: Model, kimiApiFormat: SimpleStreamOptions["kimiApiFormat"]): string {
+	const wire = wireModel(model, { kimiApiFormat });
+	return JSON.stringify([model.provider, model.id, wire.api, endpointUrlWithoutCredentials(wire.baseUrl)]);
 }
 
 function timeoutSecondsToMs(value: number): number | undefined {
@@ -96,6 +159,8 @@ export function createSettingsAwareStreamFn(
 	// per-message counts are reused across requests: its prices (images,
 	// replayed thinking and reasoning) belong to that model and request state.
 	const tokenizers = new Map<string, Tokenizer>();
+	// Last overlong fallback chain warned about, so the cap warning fires once per chain.
+	const overlongFallbackWarning: { chain?: string } = {};
 	return (model, context, streamOptions) => {
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
 		const openrouterVariant =
@@ -113,15 +178,25 @@ export function createSettingsAwareStreamFn(
 		const cacheRetention = cacheRetentionSetting === "auto" ? undefined : cacheRetentionSetting;
 		const streamFirstEventTimeoutMs = timeoutSecondsToMs(cfgProvidersStreamFirstEventTimeoutSeconds.get(settings));
 		const streamIdleTimeoutMs = timeoutSecondsToMs(cfgProvidersStreamIdleTimeoutSeconds.get(settings));
-		// Server-side fallback (opt-in): when the user enables it, inject the
-		// catalog-owned `fallbacks` chain (`server-side-fallback-models` axis,
-		// authored for Fable/Mythos on first-party Anthropic). The provider
-		// layer picks it up, sends the beta header, and honors the response
-		// signals. Models without a rule-assigned chain are untouched.
-		const serverSideFallbackChain =
+		// Server-side fallback (opt-in): when the user enables it AND the
+		// catalog assigns the model a chain (`server-side-fallback-models` axis,
+		// authored for Fable/Mythos on first-party Anthropic), inject `fallbacks`.
+		// A configured `providers.anthropic.serverSideFallbackModels` replaces the
+		// catalog chain, and an empty configured chain sends nothing even with the
+		// toggle on. The provider layer picks it up, sends the beta header, and
+		// honors the response signals. Models without a rule-assigned chain are
+		// untouched.
+		const catalogFallbackChain =
 			streamOptions?.fallbacks === undefined && cfgProvidersAnthropicServerSideFallback.get(settings)
 				? serverSideFallbackModels(model)
 				: [];
+		const serverSideFallbackChain =
+			catalogFallbackChain.length > 0 && cfgProvidersAnthropicServerSideFallbackModels.isConfigured(settings)
+				? configuredServerSideFallbackModels(
+						cfgProvidersAnthropicServerSideFallbackModels.get(settings),
+						overlongFallbackWarning,
+					)
+				: catalogFallbackChain;
 		const fallbacks =
 			streamOptions?.fallbacks ??
 			(serverSideFallbackChain.length > 0 ? serverSideFallbackChain.map(id => ({ model: id })) : undefined);

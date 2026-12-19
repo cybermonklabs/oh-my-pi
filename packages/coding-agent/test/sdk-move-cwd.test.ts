@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,7 +6,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { rebindMemoryBackendForCwd } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -14,6 +14,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { getProjectAgentDir, getProjectDir, setProjectDir, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 function textContent(result: { content?: Array<{ type: string; text?: string }> }): string {
 	return (
@@ -28,6 +29,14 @@ function textContent(result: { content?: Array<{ type: string; text?: string }> 
 
 describe("createAgentSession cwd after /move", () => {
 	const tempDirs: string[] = [];
+	let ambientConfigFiles: string | undefined;
+
+	beforeEach(() => {
+		// `PI_CONFIG_FILES` overlays outrank a project's config.yml, so an overlay in the shell
+		// running the suite would replace the memory backend these cases configure per project.
+		ambientConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
+	});
 
 	afterEach(() => {
 		// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
@@ -35,6 +44,7 @@ describe("createAgentSession cwd after /move", () => {
 		for (const tempDir of tempDirs.splice(0)) {
 			removeSyncWithRetries(tempDir);
 		}
+		restoreEnvValue("PI_CONFIG_FILES", ambientConfigFiles);
 	});
 
 	it.each(["disabled", "empty", "failed"] as const)(
@@ -121,11 +131,12 @@ describe("createAgentSession cwd after /move", () => {
 				expect(sourcePrompt).toContain("SOURCE-MODEL-CANARY");
 
 				moved = true;
+				const before = await memoryBeforeCwdMove(session);
 				await sessionManager.moveTo(cwdB);
 				expect(sessionManager.getSessionDir().startsWith(`${agentDir}${path.sep}`)).toBe(true);
 				await settings.reloadForCwd(cwdB);
 				// Rebinding must clear memory without depending on a later skill/tool refresh.
-				await rebindMemoryBackendForCwd(session);
+				await rebindMemoryBackendForCwd(session, before);
 				expect(session.getHindsightSessionState()?.bankId).toBe(destinationBank);
 				const movedPrompt = session.agent.state.systemPrompt.join("\n");
 				await session.prompt("Summarize the destination project.");

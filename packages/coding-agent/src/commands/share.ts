@@ -61,6 +61,8 @@ export default class Share extends Command {
 			process.exitCode = 1;
 			return;
 		}
+		// The share holds every entry: those before a newest compaction's cut are read too.
+		await sm.loadHistory();
 		// Settings resolve against the session's own project so its
 		// share.redactSecrets/secrets.enabled policy governs, not the invoking cwd's.
 		const settings = await Settings.loadReadOnly({ cwd: sm.getCwd() });

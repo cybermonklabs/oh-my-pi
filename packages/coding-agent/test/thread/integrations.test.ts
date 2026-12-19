@@ -7,10 +7,16 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import type { CustomTool } from "../../src/extensibility/custom-tools/types";
 import { bindPreparedExtensions, importExtensionModule } from "../../src/extensibility/extensions/loader";
+import type { ExtensionScope } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { MCPManager } from "../../src/mcp/manager";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
-import type { ExecutorOptions } from "../../src/task/executor";
+import type { SubagentRunOptions } from "../../src/task/executor";
+import { carryRulesDigest } from "../../src/session/cold-entry-policy";
+import type { CompactionEntry } from "../../src/session/session-entries";
+import { SessionManager } from "../../src/session/session-manager";
+import { sessionReducersDigest } from "../../src/session/session-reducers";
+import { threadCountReducer } from "../fixtures/integrations-extension";
 import { isMainThread } from "../../src/thread/identity";
 import { authService } from "../../src/thread/services/auth";
 import {
@@ -22,6 +28,7 @@ import { settingsThreadService } from "../../src/thread/services/settings";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+import { generateSession, MiB, recordsWithOffsets } from "../session/resume-tail-fixture";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 
@@ -188,7 +195,7 @@ describe("integrations thread service", () => {
 		let artifacts = path.join(dir, "artifacts-a");
 		const local: LocalProtocolOptions = { getArtifactsDir: () => artifacts, getSessionId: () => "parent" };
 		const roots = { explicit: ["/ext"], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
-		const options: ExecutorOptions = {
+		const options: SubagentRunOptions = {
 			cwd: dir,
 			agent: { name: "probe", description: "probe", systemPrompt: "", source: "bundled" },
 			task: "t",
@@ -222,11 +229,99 @@ describe("integrations thread service", () => {
 	}, 20_000);
 
 	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {
-		const prepared = await importExtensionModule(path.join(FIXTURES, "integrations-extension.ts"), dir);
+		const prepared = await importExtensionModule(
+			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
+			dir,
+		);
 		expect(prepared.error).toBeNull();
 		const local = await bindPreparedExtensions([prepared], dir);
 		expect(local.extensions.flatMap(extension => [...extension.commands.keys()])).toEqual(["thread-main"]);
 
 		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["thread-worker"], errors: [] });
+	}, 20_000);
+
+	it("reuses a main-thread record after its prepared extension crosses the worker codec", async () => {
+		const prepared = await importExtensionModule(
+			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
+			dir,
+		);
+		expect((await bindPreparedExtensions([prepared], dir)).errors).toEqual([]);
+		const session = SessionManager.inMemory();
+		session.appendCustomEntry("thread-probe-delivery", { privateBody: "one" });
+		session.appendCustomEntry("thread-probe-delivery", { privateBody: "two" });
+		const keep = session.appendMessage({ role: "user", content: "tail", timestamp: Date.now() });
+		const compaction = session.getEntry(session.appendCompaction("summary", undefined, keep, 100)) as CompactionEntry;
+		session.appendCustomEntry("thread-probe-delivery", { privateBody: "three" });
+		const cut = session.getEntries().findIndex(entry => entry.id === keep);
+		const result = await probe.reuseRecord([prepared], dir, session.getEntries().slice(cut), session.getSessionId());
+		expect(result).toEqual({
+			accepted: true,
+			count: 3,
+			reducerDigest: sessionReducersDigest(),
+			rulesDigest: carryRulesDigest(),
+			moduleHash: new Bun.CryptoHasher("sha256").update(await Bun.file(prepared.resolvedPath).bytes()).digest("hex"),
+		});
+		expect(result.count).toBe(session.readReducer(threadCountReducer));
+		expect(
+			compaction.resume!.carried.some(
+				item => item.entry.type === "custom" && item.entry.customType === "thread-probe-delivery",
+			),
+		).toBe(false);
+	}, 20_000);
+
+	it("loads a partial worker's older history through a main-thread custom tool before the worker consumes it", async () => {
+		const prepared = await importExtensionModule(
+			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
+			dir,
+		);
+		expect((await bindPreparedExtensions([prepared], dir)).errors).toEqual([]);
+		const generated = await generateSession(dir, 1.5 * MiB, { lastBefore: 300 * 1024 });
+		const older = (await recordsWithOffsets(generated.file)).find(
+			({ entry }) => entry.type === "message" && entry.message.role === "user",
+		)?.entry;
+		if (!older) throw new Error("The generated session must have an earlier user entry");
+		const observations: boolean[] = [];
+		const tool: CustomTool = {
+			name: "history_reader",
+			label: "History reader",
+			description: "Loads the sending session's older history",
+			parameters: { type: "object", properties: {} },
+			async execute(_id, _args, _update, ctx) {
+				observations.push(ctx.sessionManager.isHistoryLoaded());
+				await ctx.sessionManager.loadHistory("main-thread custom tool");
+				observations.push(ctx.sessionManager.isHistoryLoaded());
+				return { content: [{ type: "text", text: "history loaded" }], details: undefined };
+			},
+		};
+		const result = await probe.loadOlderFromTool(toWorkerCustomTool(tool), registry, generated.file, dir, older.id, [
+			prepared,
+		]);
+		expect(observations).toEqual([false, true]);
+		expect(result).toMatchObject({ before: false, fenced: true, after: true, text: "history loaded" });
+		expect(result.older).toBe(JSON.stringify(older));
+	}, 20_000);
+
+	it("keeps each prepared extension's scope when it crosses to the worker and back to main", async () => {
+		const prepared = await importExtensionModule(
+			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
+			dir,
+		);
+		const scopes: ExtensionScope[] = ["explicit", "user", "inline", "project"];
+		let received: unknown;
+		const tool: CustomTool = {
+			name: "extensions_tool",
+			label: "extensions_tool",
+			description: "Main-defined tool the worker calls with the prepared extensions it was sent.",
+			parameters: { type: "object", properties: {} },
+			async execute(_toolCallId, params) {
+				received = params;
+				return { content: [{ type: "text", text: "done" }], details: undefined };
+			},
+		};
+		// The worker decodes the arguments main sent, then encodes them again for its call of main's tool.
+		const extensions = scopes.map(scope => ({ ...prepared, scope }));
+		const outcome = await probe.customCall(toWorkerCustomTool(tool), registry, { extensions });
+		expect(outcome.error).toBeUndefined();
+		expect(received).toMatchObject({ extensions: scopes.map(scope => ({ path: prepared.path, scope })) });
 	}, 20_000);
 });

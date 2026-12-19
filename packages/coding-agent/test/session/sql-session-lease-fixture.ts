@@ -6,7 +6,12 @@
  * omp-like process (`sql-session-lease-process.ts`) that holds or resumes a
  * session through its own store. Every database fixture makes its own
  * session and lease tables and drops them, and every store gets its own
- * client, so two stores are two lease holders, as two processes are.
+ * client, so two stores are two lease holders, as two processes are. A login
+ * a MySQL-family test makes is made for the host the server sees for its
+ * client (`USER()`), not `'%'`: the anonymous accounts that MariaDB's
+ * `mariadb-install-db` makes (`''@'localhost'`, `''@'<host>'`) outrank a
+ * `'user'@'%'` login for a client on 127.0.0.1, which then fails with
+ * "Access denied".
  */
 import * as path from "node:path";
 import {
@@ -18,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
+import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -37,20 +43,71 @@ export const MYSQL57_URL = process.env.OMP_TEST_SQL_MYSQL57_URL;
  */
 export const MYSQL_ROT_URL = process.env.OMP_TEST_SQL_MYSQL_ROT_URL;
 
+/**
+ * Whether the run's PostgreSQL test URLs (`OMP_TEST_SQL_POSTGRES_URL`,
+ * `OMP_TEST_POSTGRES_DSN`) reach the server through a transaction-mode
+ * pooler, as a run declares with `OMP_TEST_SQL_POSTGRES_POOLER=transaction`.
+ * Such a pooler gives each transaction whichever server connection is free,
+ * resets none of them between clients, and passes on none of a client's
+ * start parameters. So a test whose premise is one server connection's own
+ * state cannot hold there: a start parameter, a session-level `SET` that the
+ * test's later transactions must meet, or the client's own server
+ * connections. That `SET` would also stay on a connection that
+ * another test then gets. Each such test runs on a direct connection only,
+ * and skips under this declaration, with a comment that says why. Any other
+ * value fails the run, so a misspelt declaration cannot run those tests
+ * through a pooler.
+ */
+export const POSTGRES_TRANSACTION_POOLER = transactionPooler(process.env.OMP_TEST_SQL_POSTGRES_POOLER);
+
+function transactionPooler(value: string | undefined): boolean {
+	if (value === undefined || value === "") return false;
+	if (value === "transaction") return true;
+	throw new Error(`OMP_TEST_SQL_POSTGRES_POOLER must be "transaction" or unset (got ${JSON.stringify(value)})`);
+}
+
 /** Which server a fixture's database runs on: the MySQL adapter serves MySQL and MariaDB. */
 export type LeaseServer = SqlSessionStorageAdapter | "mariadb";
 
 /** The backends whose claim is a lease row with a heartbeat. */
 export const ROW_LEASE_BACKENDS = LEASE_BACKENDS.filter(backend => backend.adapter !== "sqlite");
 
+/**
+ * Lease timings under which no heartbeat runs during a test: a lease row the
+ * test changes or ages stays as the test left it.
+ */
+export const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
+
 /** Milliseconds since the epoch on the database clock, as the store writes lease times. */
-const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
+export const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
 	postgres: "(extract(epoch from clock_timestamp()) * 1000)::bigint",
 	mysql: "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)",
 	sqlite: "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
 };
 
 let sequence = 0;
+
+/** The SQL clients these fixtures opened and have not ended yet. */
+const liveClients = new Set<SqlClient>();
+
+/**
+ * How many SQL clients these fixtures opened and have not ended yet. A setup that fails part way, and every fixture's
+ * disposal, brings it back to where it was.
+ */
+export function liveLeaseClients(): number {
+	return liveClients.size;
+}
+
+function leaseClient(dsn: string): SqlClient {
+	const client = new SQL(dsn);
+	liveClients.add(client);
+	return client;
+}
+
+async function endLeaseClient(client: SqlClient): Promise<void> {
+	await client.end();
+	liveClients.delete(client);
+}
 
 export interface LeaseRow {
 	holder: string;
@@ -61,6 +118,7 @@ export interface LeaseRow {
 }
 
 export interface LeaseDb extends AsyncDisposable {
+	[Symbol.asyncDispose](): Promise<void>;
 	readonly adapter: SqlSessionStorageAdapter;
 	/** The server behind `adapter`, read from the database (`SELECT VERSION()` on MySQL). */
 	readonly server: LeaseServer;
@@ -75,6 +133,9 @@ export interface LeaseDb extends AsyncDisposable {
 	 * `leaseTable` names the fixture's lease table another way (its spelling);
 	 * `sqliteBusyTimeoutMs` sets the SQLite client's own busy wait before the
 	 * store opens, which the store then keeps.
+	 * A store loads no row when it opens; the store this gives has loaded
+	 * every row (`refresh()`), as the cases read and write paths
+	 * synchronously, unless `load` is false.
 	 */
 	open(
 		options?: Partial<
@@ -83,6 +144,7 @@ export interface LeaseDb extends AsyncDisposable {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
 			sqliteBusyTimeoutMs?: number;
+			load?: boolean;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -101,14 +163,18 @@ export interface LeaseDb extends AsyncDisposable {
 	 * client would.
 	 */
 	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
+	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
+	[Symbol.asyncDispose](): Promise<void>;
 }
 
 export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
-	const dir = TempDir.createSync(`@omp-sql-lease-${adapter}-`);
+	await using acquired = new AsyncDisposableStack();
+	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
-	const admin = new SQL(dsn);
+	const admin = leaseClient(dsn);
+	acquired.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
 	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient }> = [];
@@ -121,6 +187,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			query.replace(/@(\d+)/g, (_match, index: string) => placeholder(Number(index))),
 			values,
 		)) as Array<Record<string, unknown>>;
+	const resources = acquired.move();
 	return {
 		adapter,
 		server,
@@ -130,17 +197,24 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		dir,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, sqliteBusyTimeoutMs, ...storeOptions } = options;
-			const client = new SQL(storeDsn ?? dsn);
-			if (sqliteBusyTimeoutMs !== undefined) await client.unsafe(`PRAGMA busy_timeout = ${sqliteBusyTimeoutMs}`);
-			const storage = await SqlSessionStorage.create({
-				client: wrap ? wrap(client) : client,
-				table,
-				leaseTable,
-				claims: true,
-				...storeOptions,
-			});
+			const { dsn: storeDsn, wrap, sqliteBusyTimeoutMs, load, ...storeOptions } = options;
+			const client = leaseClient(storeDsn ?? dsn);
+			let storage: SqlSessionStorage;
+			try {
+				if (sqliteBusyTimeoutMs !== undefined) await client.unsafe(`PRAGMA busy_timeout = ${sqliteBusyTimeoutMs}`);
+				storage = await SqlSessionStorage.create({
+					client: wrap ? wrap(client) : client,
+					table,
+					leaseTable,
+					claims: true,
+					...storeOptions,
+				});
+			} catch (error) {
+				await endLeaseClient(client);
+				throw error;
+			}
 			stores.push({ storage, client });
+			if (load !== false) await storage.refresh();
 			return storage;
 		},
 		async row(file) {
@@ -172,7 +246,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
 		},
 		async lockLeaseRow(sessionId) {
-			const locker = new SQL(dsn);
+			const locker = leaseClient(dsn);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
 			const held = locker.transaction(async transaction => {
@@ -184,25 +258,35 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				await unlock.promise;
 			});
 			held.catch((err: unknown) => locked.reject(err));
-			await locked.promise;
+			try {
+				await locked.promise;
+			} catch (error) {
+				await endLeaseClient(locker);
+				throw error;
+			}
 			return async () => {
 				unlock.resolve();
-				await held.catch(() => undefined);
-				await locker.end();
+				try {
+					await held;
+				} finally {
+					await endLeaseClient(locker);
+				}
 			};
 		},
 		async [Symbol.asyncDispose]() {
-			try {
-				for (const { storage, client } of stores) {
-					await storage.drain().catch(() => undefined);
-					await client.end();
-				}
-				for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, table, leaseTable]) {
-					await admin.unsafe(`DROP TABLE IF EXISTS ${name}`);
-				}
-			} finally {
-				await admin.end();
-				dir.removeSync();
+			await using cleanup = new AsyncDisposableStack();
+			// Disposed last: the admin connection and the fixture's directory.
+			cleanup.defer(() => resources.disposeAsync());
+			cleanup.defer(() => dropSessionStoreTables(admin, table, leaseTable));
+			for (const { storage, client } of stores) {
+				cleanup.defer(async () => {
+					try {
+						await storage.releaseHeldClaims?.();
+						await storage.drain().catch(() => undefined);
+					} finally {
+						await endLeaseClient(client);
+					}
+				});
 			}
 		},
 	};
@@ -219,6 +303,22 @@ export function transcript(id: string, text: string, cwd = "/project"): string {
 		.join("\n")}\n`;
 }
 
+/** A user message, as `SessionManager.appendMessage` takes it. */
+export function userTurn(content: string) {
+	return { role: "user" as const, content, timestamp: Date.now() };
+}
+
+/** As an older build, which claims nothing, does: append the user turn `text`, with id `id`, to the session at `file`. */
+export async function appendAsOlderBuild(db: LeaseDb, file: string, id: string, text: string): Promise<void> {
+	const older = await db.open({ claims: false });
+	const writer = older.openWriter(file);
+	await writer.append(
+		`${JSON.stringify({ type: "message", id, parentId: null, timestamp: "2026-11-17T00:00:09.000Z", message: userTurn(text) })}\n`,
+	);
+	await writer.close();
+	await older.drain();
+}
+
 /**
  * A database of its own on the server `url` names, under the CLI's default table names, the DSN that reaches it and
  * a client on it, for tests that run the CLI against it.
@@ -227,19 +327,26 @@ export async function cliDatabase(
 	adapter: SqlSessionStorageAdapter,
 	url: string,
 ): Promise<AsyncDisposable & { dsn: string; sql: SqlClient }> {
+	// Each resource's release is registered as it is taken, so a setup that fails part way gives back what it took,
+	// and a disposal whose drop fails still ends both clients.
+	await using setup = new AsyncDisposableStack();
 	const name = `omp_cli_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
-	const admin = new SQL(url);
+	const admin = leaseClient(url);
+	setup.defer(() => endLeaseClient(admin));
 	await admin.unsafe(`CREATE DATABASE ${name}`);
+	setup.defer(async () => {
+		await admin.unsafe(`DROP DATABASE IF EXISTS ${name}${adapter === "postgres" ? " WITH (FORCE)" : ""}`);
+	});
 	const dsn = new URL(url);
 	dsn.pathname = `/${name}`;
-	const sql = new SQL(dsn.toString());
+	const sql = leaseClient(dsn.toString());
+	setup.defer(() => endLeaseClient(sql));
+	const owned = setup.move();
 	return {
 		dsn: dsn.toString(),
 		sql,
 		async [Symbol.asyncDispose]() {
-			await sql.end();
-			await admin.unsafe(`DROP DATABASE IF EXISTS ${name}${adapter === "postgres" ? " WITH (FORCE)" : ""}`);
-			await admin.end();
+			await owned.disposeAsync();
 		},
 	};
 }
@@ -290,13 +397,14 @@ export async function cliSession(dir: TempDir, dsn: string, id: string, options:
 	);
 	const dsnFile = dir.join("dsn");
 	await Bun.write(dsnFile, `${dsn}\n`);
-	const client = new SQL(dsn);
-	try {
+	{
+		// The client ends whether or not the write lands; a failed end never hides the write's own error.
+		await using writing = new AsyncDisposableStack();
+		const client = leaseClient(dsn);
+		writing.defer(() => endLeaseClient(client));
 		const store = await SqlSessionStorage.create({ client, claims: false });
 		await store.writeText(file, transcript(id, "before", cwd));
 		await store.drain();
-	} finally {
-		await client.end();
 	}
 	return { cwd, home, sessionDir, file, dsnFile };
 }
@@ -338,8 +446,11 @@ export async function until(
  * connection of `client` and hands the store that connection with its
  * `unsafe` wrapped by `wrap`, as the wrapper wraps a transaction's, so a
  * wrapper keeps what it records or injects on PostgreSQL, where the store
- * sends every statement on a reserved connection. `wrap` runs once per
- * reserved connection. Empty when `client` has no `reserve`.
+ * sends every statement on a reserved connection, and on MySQL, where a
+ * chunked read's snapshot transaction runs on one (see
+ * `SqlSessionStorageClient.reserve`). `wrap` runs once per reserved
+ * connection. Empty when `client` has no `reserve`; on MySQL the store then
+ * runs that transaction through the wrapper's `transaction()`.
  */
 export function reserveWrapped(
 	client: SqlSessionStorageClient,

@@ -36,6 +36,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cow_map;
 pub mod diag;
 mod engine;
 mod error;
@@ -44,6 +45,7 @@ mod fd;
 pub mod fs;
 mod host;
 mod ids;
+mod image;
 pub mod invocation;
 pub mod ir;
 mod mem;
@@ -62,29 +64,33 @@ pub mod zshopt;
 pub mod pattern;
 pub mod syntax;
 
+#[cfg(test)]
+pub(crate) use crate::bash::fd::BEFORE_DIRECT_READ;
+pub(crate) use crate::bash::host::{FeedRead, ReadOn};
 /// zsh/newuser's startup check: the `newuser` scripts an interactive zsh
 /// sources after `/etc/zshenv` when the user has no startup files.
 pub use crate::bash::vm::newuser_startup_scripts;
 pub use crate::bash::{
 	diag::Diag,
-	engine::{Engine, EngineConfig},
+	engine::{Engine, EngineConfig, os_pid_limit},
 	error::{ExtError, Incompatibility, RestoreError, ShellError},
 	event::{
 		CompiledUnit, CustomEvent, Event, EventData, EventKind, EventMask, EventSink, NodeRef,
 		Origin, SpanRef, WaitKey,
 	},
-	fd::{BadFd, FdFlags, FdRef},
-	fs::{DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, OpenFlags, Stat},
+	fd::{BadFd, FdFlags, FdRef, Unsettled},
+	fs::{DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, Mark, OpenFlags, Stat},
 	host::{
 		ChildRedir, ChildRedirs, CpuTimes, Deadline, EnvView, ExitStatus, ExtProc, Host, Invocation,
-		Lineage, Login, Logins, OsHandle, PgroupSpec, PipeMirror, PipeTap, ProcEvent, ResolveCtx,
-		Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer,
-		TtyInfo, UserInfo, Verdict, Via,
+		Lineage, Login, Logins, OnBusy, OsHandle, PgroupSpec, PipeMirror, PipeTap, ProcEvent,
+		ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task,
+		Timer, TtyInfo, UserInfo, Verdict, Via,
 	},
 	ids::{
 		AstNodeId, CallId, CmdTag, Dialect, IntrinsicId, JobId, ModeId, NativeRef, Platform, RunId,
 		ToolRef, UnitId, Vpid,
 	},
+	image::Image,
 	mem_store::MemStore,
 	signal::{SigSet, SigTarget, Signal},
 	snapshot::{ExternalizeReport, Lost, RestoreOpts, RestoreReport},
@@ -92,7 +98,7 @@ pub use crate::bash::{
 	store::{Attrs, StateStore, StoreError, VarValue},
 	term::{CtlChar, Pty, SetWhen, Shtty, TermFlag, Terminal, Termios},
 	vm::{
-		Budget, CallOutcome, ControlHandle, Cx, IoPoll, Profile, RunStdio, Script, Shell, ShellApi,
-		ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,
+		Budget, CallOutcome, ControlHandle, Cx, ExecRefusal, IoPoll, Profile, RunStdio, Script,
+		Shell, ShellApi, ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,
 	},
 };

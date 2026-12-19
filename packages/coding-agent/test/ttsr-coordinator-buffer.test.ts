@@ -1,12 +1,13 @@
 import { describe, expect, it, type Mock, vi } from "bun:test";
 import type { Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 const CONDITION = "FORBIDDEN";
 
@@ -33,6 +34,8 @@ interface CoordinatorHostBundle {
 	followUp: Mock<(message: AgentMessage) => void>;
 	hasQueuedMessages: Mock<() => boolean>;
 	scheduleAgentContinue: Mock<(options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => void>;
+	appendMessage: Mock<(message: AgentMessage) => void>;
+	schedulePostPromptTask: Mock<(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }) => void>;
 }
 
 function makeHost(): CoordinatorHostBundle {
@@ -42,21 +45,43 @@ function makeHost(): CoordinatorHostBundle {
 	const scheduleAgentContinue = vi.fn(
 		(_options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => undefined,
 	);
+	const state = { messages: [] as AgentMessage[], tools: [] };
+	const appendMessage = vi.fn((message: AgentMessage) => {
+		state.messages.push(message);
+	});
+	const replaceMessages = vi.fn((messages: AgentMessage[]) => {
+		state.messages = messages.slice();
+	});
+	const schedulePostPromptTask = vi.fn(
+		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number }) => undefined,
+	);
 	const host = {
 		agent: {
-			state: { messages: [], tools: [] },
+			state,
 			abort: vi.fn(),
 			followUp,
 			hasQueuedMessages,
+			appendMessage,
+			replaceMessages,
 		} as unknown as Agent,
 		sessionManager: { getCwd: () => "/tmp", appendTtsrInjection: vi.fn() } as unknown as SessionManager,
 		settings: {} as Settings,
 		emitSessionEvent,
-		schedulePostPromptTask: vi.fn(),
+		schedulePostPromptTask,
 		scheduleAgentContinue,
 		promptGeneration: () => 0,
+		persistAppendedMessage: vi.fn(),
+		recordDroppedTurn: vi.fn(),
 	} as unknown as TtsrCoordinatorHost;
-	return { host, emitSessionEvent, followUp, hasQueuedMessages, scheduleAgentContinue };
+	return {
+		host,
+		emitSessionEvent,
+		followUp,
+		hasQueuedMessages,
+		scheduleAgentContinue,
+		appendMessage,
+		schedulePostPromptTask,
+	};
 }
 
 function assistantMessage(content: unknown[] = []): AgentMessage {
@@ -358,6 +383,102 @@ describe("TTSR stream buffers", () => {
 
 		const isTrigger = (event: AgentSessionEvent): boolean => event.type === "ttsr_triggered";
 		expect(emitSessionEvent.mock.calls.filter(([event]) => isTrigger(event))).toHaveLength(1);
+	});
+
+	it("matches a rule at the bottom of toolcall_end arguments nested past JSON.stringify's reach", async () => {
+		const { coordinator, emitSessionEvent } = coordinatorFor("tool:mcp");
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "mcp",
+			arguments: nestedChain({ leaf: CONDITION }),
+		};
+		const message = assistantMessage([toolCall]);
+
+		coordinator.onTurnStart();
+		coordinator.onAssistantMessageStart();
+		// No deltas arrive, so the final arguments alone seed the snapshot.
+		await coordinator.checkMessageUpdate(
+			update(message, { type: "toolcall_end", contentIndex: 0, partial: message as never, toolCall }),
+		);
+
+		expect(emitSessionEvent.mock.calls.filter(([event]) => event.type === "ttsr_triggered")).toHaveLength(1);
+	});
+});
+
+describe("TTSR interrupt retry", () => {
+	it("discards the interrupted assistant and its owned tool results while preserving trailing messages (#20052)", async () => {
+		const { host, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const messages = host.agent.state.messages;
+
+		const userPrompt = { role: "user", content: "run tool", timestamp: 1 } as AgentMessage;
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call_abc",
+			name: "bash",
+			arguments: { command: "test" },
+		};
+		const interrupted = {
+			role: "assistant",
+			content: [toolCall],
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const syntheticToolResult = {
+			role: "toolResult",
+			toolCallId: "call_abc",
+			content: [{ type: "text", text: "aborted" }],
+			isError: true,
+		} as unknown as AgentMessage;
+		const hookContext = {
+			role: "developer",
+			content: [{ type: "text", text: "hook context for call_abc" }],
+			attribution: "agent",
+			timestamp: 2.2,
+		} as AgentMessage;
+		const abortedTail = {
+			role: "assistant",
+			content: [],
+			stopReason: "aborted",
+			timestamp: 2.5,
+		} as unknown as AgentMessage;
+		const queuedFollowUp = {
+			role: "custom",
+			customType: "queued-follow-up",
+			content: "preserve me too",
+			timestamp: 3,
+		} as AgentMessage;
+
+		messages.push(userPrompt, interrupted);
+
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+
+		// During unwind the loop appends the tool result, its hook context and an empty aborted tail; a follow-up arrives after.
+		messages.push(syntheticToolResult, hookContext, abortedTail, queuedFollowUp);
+
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		await task(new AbortController().signal);
+
+		const finalMessages = host.agent.state.messages;
+		expect(finalMessages).toHaveLength(3);
+		expect(finalMessages[0]).toBe(userPrompt);
+		expect(finalMessages[1]).toBe(queuedFollowUp);
+		expect(finalMessages[2]).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+		// The follow-up stays between the dropped turn and the injection: the drop itself is recorded, so a rebuild
+		// drops the turn whatever row follows it.
+		expect(host.recordDroppedTurn).toHaveBeenCalledTimes(2);
+		expect(host.recordDroppedTurn).toHaveBeenCalledWith(interrupted);
+		expect(host.recordDroppedTurn).toHaveBeenCalledWith(abortedTail);
 	});
 });
 

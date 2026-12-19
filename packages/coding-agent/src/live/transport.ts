@@ -1,11 +1,7 @@
 import { type AuthStorage, type OAuthAccess, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import { getProxyForUrl, wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
-import {
-	CODEX_BASE_URL,
-	CODEX_CLIENT_VERSION,
-	getCodexAccountId,
-	OPENAI_HEADERS,
-} from "@oh-my-pi/pi-catalog/wire/codex";
+import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
+import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
 import { toError } from "@oh-my-pi/pi-utils";
 import { generateCodexAttestation } from "./attestation";
@@ -93,10 +89,10 @@ function liveSessionHeaders(
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${access.accessToken}`,
 		"OpenAI-Alpha": "quicksilver=v2",
-		"User-Agent": `Codex Desktop/${CODEX_CLIENT_VERSION}`,
+		"User-Agent": `Codex Desktop/${getCodexClientVersion()}`,
 		"x-session-id": realtimeSessionId,
 		[OPENAI_HEADERS.ORIGINATOR]: LIVE_ORIGINATOR,
-		[OPENAI_HEADERS.VERSION]: CODEX_CLIENT_VERSION,
+		[OPENAI_HEADERS.VERSION]: getCodexClientVersion(),
 		[OPENAI_HEADERS.SCOPED_SESSION_ID]: sessionId,
 		[OPENAI_HEADERS.THREAD_ID]: sessionId,
 	};
@@ -144,6 +140,11 @@ export class CodexLiveTransport {
 	/** SDP answer for the caller's peer once a {@link LiveTransportOptions.sdpOffer} call has been signaled. */
 	get sdpAnswer(): string | undefined {
 		return this.#sdpAnswer;
+	}
+
+	/** Whether the call is up: signaled, its media channel open and its sideband attached. */
+	get connected(): boolean {
+		return this.#state === "connected";
 	}
 
 	/** Establish the media peer, perform Codex signaling, and wait for the data channel or sideband. */
@@ -230,13 +231,14 @@ export class CodexLiveTransport {
 			"Content-Type": "application/json",
 		});
 		const fetchImpl = wrapFetchForProxy(fetch, LIVE_PROVIDER);
+		const body = JSON.stringify({
+			sdp: offer,
+			session: buildLiveSessionPayload(this.#options.instructions, this.#options.voice),
+		});
 		const response = await fetchImpl(SIGNALING_URL, {
 			method: "POST",
 			headers,
-			body: JSON.stringify({
-				sdp: offer,
-				session: buildLiveSessionPayload(this.#options.instructions, this.#options.voice),
-			}),
+			body,
 			signal: this.#options.signal,
 		});
 		const responseBody = await response.text();
@@ -385,7 +387,9 @@ export class CodexLiveTransport {
 		} catch {}
 	}
 
-	/** Serialize one Frameless Bidi control message onto the call's sideband WebSocket. */
+	/**
+	 * Serialize one Frameless Bidi control message onto the call's sideband WebSocket.
+	 */
 	send(message: LiveClientMessage): Promise<void> {
 		const operation = this.#sendTail.then(() => {
 			if (this.#state !== "connected") throw new Error("Live transport is not connected");

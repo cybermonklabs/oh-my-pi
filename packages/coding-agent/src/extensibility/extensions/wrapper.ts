@@ -7,11 +7,14 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	isNonBlankContext,
+	isToolDeadlineMs,
+	ToolCallDeadline,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { jsonDeepEquals, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
+import { Memo } from "@oh-my-pi/pi-tui/native/memo";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
 	approvalRestrictions,
@@ -69,11 +72,14 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	declare name: string;
 	get description(): string {
 		const description = this.registeredTool.definition.description;
-		const guidance = this.runner.getNativeDelegationGuidance(this.name);
-		return guidance
-			? prompt.render(nativeDelegationTemplate, { description, name: this.name, guidance })
-			: description;
+		const name = this.name;
+		const guidance = this.runner.getNativeDelegationGuidance(name);
+		if (!guidance) return description;
+		return this.#description.get([description, name, guidance], () =>
+			prompt.render(nativeDelegationTemplate, { description, name, guidance }),
+		);
 	}
+	readonly #description = new Memo<string>();
 	declare parameters: any;
 	declare label: string;
 	declare strict: boolean;
@@ -135,6 +141,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 				context,
 				signal,
 				onUpdate,
+				toolCallId,
 			}),
 		);
 	}
@@ -300,6 +307,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// matches the loop's rule for context prepared at arg-prep time.
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
+		// The execution deadline of a dispatch the loop never sees; a loop call's deadline is the
+		// loop's to enforce (`BeforeToolCallResult.deadlineMs`).
+		let deadline: ToolCallDeadline | undefined;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -332,6 +342,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// (see toolEventArgs) rather than the real execution params.
 				if (callResult?.input !== undefined && context?.toolCall?.providerMetadata?.type !== "computer") {
 					effectiveParams = callResult.input as typeof params;
+				}
+				if (isToolDeadlineMs(callResult?.deadlineMs)) {
+					deadline = new ToolCallDeadline(callResult.deadlineMs);
 				}
 			} catch (err) {
 				if (err instanceof Error) {
@@ -379,7 +392,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// approval also satisfies explicit prompts, but compares against a deep
 		// snapshot because handlers can mutate the original argument object in
 		// place. Denies were enforced above, and provider safety checks remain
-		// independently required.
+		// independently required. Both sides are JSON data, as deep as a
+		// transcript line holds.
 		const policyKey = resolved.policyKey ?? this.tool.name;
 		const explicitPrompt =
 			resolved.override || (Object.hasOwn(userPolicies, policyKey) && policyKey !== context?.xdevPolicyKey);
@@ -387,7 +401,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const acpBypass =
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
-			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
+			jsonDeepEquals(effectiveParams, context.acpApprovedArgs);
 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
 		// checks are per-call, so they never offer a grant of any kind.
 		const grantable =
@@ -409,6 +423,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		};
 
 		if (approvalCheck.required) {
+			// A person deciding is no part of the call's execution: the loop's deadline clock for
+			// this call stops until the gate is passed, whichever way it ends.
+			using approvalWait = new DisposableStack();
+			const resumeDeadline = context?.toolCall?.holdDeadline?.();
+			if (resumeDeadline) approvalWait.defer(resumeDeadline);
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&
@@ -480,6 +499,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					appendix: safetyAppendix,
 					sessionSubject: sessionScope?.subject,
 					grants: cacheTargets,
+					toolCallId,
 				});
 				approved = answer !== "deny";
 				if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
@@ -508,23 +528,44 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
+		// A deadline ends the wait and suppresses late updates and context, even if the tool ignores its signal.
+		const executeSignal = deadline ? AbortSignal.any(signal ? [signal, deadline.signal] : [deadline.signal]) : signal;
+		const executeUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined =
+			deadline && onUpdate
+				? partialResult => {
+						if (!deadline.expired) onUpdate(partialResult);
+					}
+				: onUpdate;
+		const executeContext: AgentToolContext | undefined =
+			deadline && context?.addAdditionalContext
+				? {
+						...context,
+						addAdditionalContext: additional => {
+							if (!deadline.expired) context.addAdditionalContext?.(additional);
+						},
+					}
+				: context;
 
 		try {
+			deadline?.start();
 			// Name the owning session for process-wide file-mutation fallbacks and
 			// expose its settings to registered tools and any fallback handlers they
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
-			result = await this.runner.runScoped(() =>
+			const running = this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () =>
-					this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context),
+					this.tool.execute(toolCallId, effectiveParams, executeSignal, executeUpdate, executeContext),
 				),
 			);
+			result = await (deadline ? deadline.race(running) : running);
 		} catch (err) {
 			executionError = toError(err);
 			result = {
 				content: [{ type: "text", text: executionError.message }],
 				details: undefined as TDetails,
 			};
+		} finally {
+			deadline?.dispose();
 		}
 		if (!loopDispatchedToolCall) {
 			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);

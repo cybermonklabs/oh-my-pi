@@ -21,7 +21,7 @@ import type { BtwInjectState } from "@oh-my-pi/pi-tui/overlays/btw-inject";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
-import type { DroppedPrompt } from "../../session/agent-session-types";
+import type { DroppedPrompt, SideConversationNotices } from "../../session/agent-session-types";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 
@@ -41,6 +41,8 @@ interface BtwRequest {
 	/** At least one checkpoint belongs to this request; later failures must block lifecycle changes. */
 	persisted: boolean;
 	conversationKey: string;
+	/** The notices the request's turn sent, once it answered; its terminal checkpoint saves them with the topic. */
+	notices?: SideConversationNotices;
 	/**
 	 * `btw.inject` eligibility when the question was asked, fixed for the request's life so the
 	 * prompt instruction, the highlighted block, and the inject key always agree.
@@ -361,6 +363,8 @@ export class BtwController {
 					expandPromptTemplates: false,
 					streamingBehavior: "steer",
 					throwOnDrop: true,
+					// A person's `/btw` inject: input from outside the session.
+					origin: "outside",
 					onPromptQueued: () => {
 						queued = true;
 					},
@@ -520,7 +524,8 @@ export class BtwController {
 			this.#storeArtifactsDir = artifactsDir;
 			this.#storeScope = scope;
 		}
-		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
+		const manager = this.#sessionManager;
+		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, { scope, storeMask: () => manager.storeMask() });
 		const pending = this.#storePromise;
 		try {
 			const store = await pending;
@@ -784,7 +789,9 @@ export class BtwController {
 	}
 
 	#persist(request: BtwRequest, retry = false): Promise<boolean> {
-		const pending = retry ? request.store.retry(request.record) : request.store.upsert(request.record);
+		const pending = retry
+			? request.store.retry(request.record, request.notices)
+			: request.store.upsert(request.record, request.notices);
 		const write = pending.then(
 			() => {
 				request.persisted = true;
@@ -816,13 +823,15 @@ export class BtwController {
 
 	async #runRequest(request: BtwRequest): Promise<void> {
 		try {
-			const { replyText, assistantMessage } = await runBtwTurn(request.session, {
+			const { replyText, assistantMessage, notices } = await runBtwTurn(request.session, {
 				question: request.question,
 				images: request.images,
 				history: request.history,
 				// The same eligibility as the block and the key: no instruction where a block could never be sent.
 				inject: request.injectEnabled,
 				conversationKey: request.conversationKey,
+				topicId: request.record.id,
+				notices: request.store.getNotices(request.record.id),
 				onTextDelta: delta => {
 					const latest = getBtwLatestTurn(request.record);
 					if (latest.status !== "running") return;
@@ -836,6 +845,7 @@ export class BtwController {
 			});
 			if (getBtwLatestTurn(request.record).status !== "running") return;
 			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
+			request.notices = notices;
 			// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later.
 			if (request.injectEnabled && getBtwRecordInject(request.record) !== undefined) {
 				this.#injects.set(getBtwTurnKey(request.record), "ready");

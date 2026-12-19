@@ -191,7 +191,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key" } as never,
+			modelRegistry: { getApiKey: async () => "test-key", selectorSuppression: () => undefined } as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,
 			builtInToolNames: options.xdev && !options.lazyWrite ? ["read", "write"] : ["read"],
@@ -215,6 +215,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				? ({
 						emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
 						emit: async () => undefined,
+						hasHandlers: () => false,
 					} as unknown as ExtensionRunner)
 				: undefined,
 			rebuildSystemPrompt: async (toolNames, _tools, xdev) => {
@@ -1071,25 +1072,21 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(contexts).toHaveLength(1);
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 
-		// The next user prompt consumes the coalesced delta, but both devices are
-		// routed with catalog summaries: the same request's route guidance already
-		// lists them, so a notice would duplicate those lines verbatim. The delta
-		// is still consumed, keeping an eventual unmount announcable.
+		// The next user prompt's request carries both devices, but both are routed
+		// with catalog summaries: the same request's route guidance already lists
+		// them, so a notice would duplicate those lines verbatim.
 		await session.prompt("again");
 		expect(contexts).toHaveLength(2);
 		expect(mountNoticesIn(contexts[1])).toHaveLength(0);
 
-		// A later unmount is likewise held for the following user prompt, and
-		// announces the removal even though the mount never shipped a line.
+		// A later unmount is likewise held for the following user prompt. Its
+		// rebuild drops the device's route line, so that request's prompt lists the
+		// devices as they are and no notice is needed.
 		await session.refreshMCPTools([search]);
 		expect(rebuildCount).toBe(3);
 		expect(contexts).toHaveLength(2);
 		await session.prompt("third");
-		const allNotices = mountNoticesIn(contexts[2]);
-		expect(allNotices).toHaveLength(1);
-		expect(allNotices[0]).toContain("Unmounted; writes fail:");
-		expect(allNotices[0]).toContain("xd://mcp__nucleus_fetch");
-		expect(allNotices[0]).not.toContain("Available tools.");
+		expect(mountNoticesIn(contexts[2])).toHaveLength(0);
 	});
 
 	it("keeps capped summaries for devices the route projection omits", async () => {
@@ -1412,18 +1409,19 @@ These tools became available:
 		expect(mountNoticesIn(contexts[1]).join("\n")).toContain("xd://mcp__nucleus_fetch");
 	});
 
-	it("announces an unmount after a maintenance rebuild delivered the pending addition", async () => {
+	it("announces an unmount of a device a maintenance rebuild delivered in the bound prompt's catalog", async () => {
 		const { session, contexts, systemPrompts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
 			xdev: createTestXdevState(),
 			responses: [{ content: ["ok"] }, { content: ["ok"] }],
 			exposeXdevCatalog: true,
+			prefixBound: true,
 		});
 		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
 		await session.refreshMCPTools([search]);
 
-		// The pending addition is previewed, then maintenance rebuilds the base
-		// catalog before delivery. The rebuild carries the device to the provider
-		// but invalidates the preview revision.
+		// The mounted device is previewed, then maintenance rebuilds the base
+		// catalog before delivery. The rebuild carries the device to the provider,
+		// so the request needs no notice for it.
 		const rebuildDuringMaintenance = vi
 			.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
 			.mockImplementationOnce(async () => {
@@ -1435,9 +1433,9 @@ These tools became available:
 		expect(mountNoticesIn(contexts[0] ?? [])).toHaveLength(0);
 		rebuildDuringMaintenance.mockRestore();
 
-		// Since the model learned the device from the delivered base, a subsequent
-		// unmount must produce a removal notice rather than cancelling the stale
-		// pending addition as though it had never been announced.
+		// The model learned the device from the delivered base, which the reply
+		// binds: a subsequent unmount leaves that catalog listing it, so the next
+		// request must carry a removal notice.
 		await session.refreshMCPTools([]);
 		await session.prompt("second");
 		const notices = mountNoticesIn(contexts[1] ?? []);
@@ -1475,6 +1473,41 @@ These tools became available:
 		const notices = mountNoticesIn(contexts[0]);
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("xd://mcp__nucleus_search");
+	});
+
+	it.each(["direct", "follow-up"] as const)("reports the mount hidden by a %s override", async origin => {
+		const override = ["private absolute override"];
+		const { session, contexts, systemPrompts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
+			xdev: createTestXdevState(),
+			responses: [{ content: ["ok"] }],
+			exposeXdevCatalog: true,
+			beforeAgentStartSystemPrompt: override,
+		});
+		await session.refreshMCPTools([
+			createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus"),
+		]);
+		expect(session.systemPrompt.join("\n")).toContain("xd:// catalog: mcp__nucleus_search");
+		if (origin === "direct") {
+			await session.prompt("use the mounted device", { tag: "opening-mount" });
+		} else {
+			session.agent.followUp({
+				role: "user",
+				content: "use the mounted device",
+				tag: "staged-mount",
+				timestamp: 1,
+			});
+			await session.agent.continue();
+		}
+		await session.waitForIdle();
+		expect(systemPrompts).toEqual([override]);
+		const notices = mountNoticesIn(contexts[0]);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("xd://mcp__nucleus_search");
+		const wire = JSON.stringify(contexts[0]);
+		const notice = wire.indexOf("xd://mcp__nucleus_search");
+		const input = wire.indexOf("use the mounted device");
+		expect(input).toBeGreaterThanOrEqual(0);
+		expect(origin === "direct" ? notice < input : notice > input).toBe(true);
 	});
 
 	it("does not emit an unmount notice for a catalog device unmounted before delivery (#7139)", async () => {

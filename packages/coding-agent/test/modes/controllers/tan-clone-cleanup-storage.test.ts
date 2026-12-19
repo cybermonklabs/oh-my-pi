@@ -102,6 +102,7 @@ describe("/tan clone cleanup storage", () => {
 			);
 			const ctx = {
 				session: {
+					applyPendingPrompt: async (_reason: string) => {},
 					isStreaming: false,
 					agent: { promptCacheKey: undefined },
 					model,

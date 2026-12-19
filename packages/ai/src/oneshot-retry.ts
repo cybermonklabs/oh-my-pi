@@ -76,6 +76,14 @@ export interface OneshotRetryOptions {
 	 * Beijing time), so an over-cap wait is not misread as UTC and discarded.
 	 */
 	provider?: string;
+	/**
+	 * Whether a rate limit (HTTP 429) may be sent again. Default `true`. A caller
+	 * that can send the request to another model sets `false`: the refusal is
+	 * returned (or rethrown) after one attempt, as it is by a provider under
+	 * {@link StreamOptions.retryRateLimits}, and the caller's own list decides
+	 * what happens next.
+	 */
+	retryRateLimits?: boolean;
 	/** Observability hook. Fires immediately before sleeping. */
 	onRetry?: (info: OneshotRetryInfo) => void;
 }
@@ -194,17 +202,26 @@ export async function retryTransientCompletion(
 				: ((message as AssistantMessage).errorMessage ?? "unknown error");
 		const errorStatus = thrown !== undefined ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
 		const lastAttempt = attempt >= maxAttempts;
-		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
+		// A caller that can send the request to another model takes the rate limit
+		// after one attempt: its own list, not this loop, owns the wait.
+		const rateLimitForCaller = options?.retryRateLimits === false && errorStatus === 429;
+		if (lastAttempt || rateLimitForCaller || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
 			if (thrown !== undefined) throw thrown;
 			return message as AssistantMessage;
 		}
 
 		// Headers first: a real Anthropic 429/529 carries `retry-after` /
-		// `x-ratelimit-reset*` in the response, and the resolved AssistantMessage
-		// has none — the caller supplies them via `getResponseHeaders`. Thrown
-		// errors (e.g. AnthropicApiError) carry their own headers.
+		// `x-ratelimit-reset*` in the response. A resolved AssistantMessage keeps
+		// their parsed delay as `errorRetryAfterMs`, and the caller may also
+		// supply the raw headers via `getResponseHeaders`. Thrown errors (e.g.
+		// AnthropicApiError) carry their own headers.
 		const headers: HeadersLike = thrown !== undefined ? getHeadersFromError(thrown) : options?.getResponseHeaders?.();
-		const headerHintMs = getRetryAfterMsFromHeaders(headers);
+		const suppliedHeaderHintMs = getRetryAfterMsFromHeaders(headers);
+		const storedHeaderHintMs = thrown === undefined ? (message as AssistantMessage).errorRetryAfterMs : undefined;
+		const headerHintMs =
+			storedHeaderHintMs === undefined
+				? suppliedHeaderHintMs
+				: Math.max(storedHeaderHintMs, suppliedHeaderHintMs ?? 0);
 		const extractedTextHintMs = extractProviderRetryHint(options?.provider, errorMessage);
 		const suffixValue = RETRY_AFTER_MS_SUFFIX.exec(errorMessage)?.[1];
 		const parsedSuffixMs = suffixValue === undefined ? undefined : Number(suffixValue);

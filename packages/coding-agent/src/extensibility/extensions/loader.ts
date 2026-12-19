@@ -23,11 +23,20 @@ import { type Hook, hookCapability } from "../../capability/hook";
 import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
 import { loadCapability } from "../../discovery";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
+import { isOwnPackageRootHook } from "../../discovery/omp-extension-roots";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
+import {
+	type CarryRule,
+	type CarryRuleOptions,
+	type CarryRuleSpec,
+	noteSessionReadingTool,
+	registerCarryRule as registerEntryCarryRule,
+} from "../../session/cold-entry-policy";
 import type { CustomMessagePayload } from "../../session/messages";
+import { registerSessionReducer, type SessionReducer } from "../../session/session-reducers";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
@@ -47,18 +56,25 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionFactory,
+	ExtensionPathEntry,
 	ExtensionRuntime as IExtensionRuntime,
+	ExtensionScope,
 	LoadExtensionsResult,
 	MessageRenderer,
 	PreparedExtension,
+	PreparedExtensionInput,
 	ProviderConfig,
 	RegisteredCommand,
+	SendMessageHandler,
+	SendUserInputOptions,
+	SendUserInputResult,
 	ShortcutConflict,
 	SourceInfo,
 	ToolDefinition,
 	ToolInfo,
 	TranscriptPresenter,
 } from "./types";
+import { toExtensionPathEntry } from "./types";
 
 installLegacyPiSpecifierShim();
 
@@ -145,7 +161,27 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
+	sendUserInput(): Promise<SendUserInputResult> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
 	appendEntry(): void {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	agentsList(): never {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	agentsGet(): never {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	agentsEnsureLive(): Promise<never> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	agentsPrompt(): Promise<never> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
@@ -219,11 +255,20 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return getCodingAgentApi();
 	}
 
+	readonly agents = {
+		list: () => this.runtime.agentsList(),
+		get: (id: string) => this.runtime.agentsGet(id),
+		ensureLive: (id: string, options?: { parentSessionFile?: string }) => this.runtime.agentsEnsureLive(id, options),
+		prompt: (id: string, text: string, options?: { deliverAs?: "steer" | "followUp" }) =>
+			this.runtime.agentsPrompt(id, text, options),
+	};
+
 	constructor(
 		private readonly extension: Extension,
 		private readonly runtime: IExtensionRuntime,
 		private readonly cwd: string,
 		public readonly events: EventBus,
+		private readonly reducerOwner: string,
 	) {
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
@@ -250,6 +295,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			sourceInfo: extensionToolSourceInfo(tool, this.extension.resolvedPath),
 		};
 		this.extension.tools.set(tool.name, registered);
+		// A tool whose `onSession` reads the session gets its results carried wherever they lie, unless it declares
+		// a rule for them (`registerCarryRule`).
+		if (tool.onSession) noteSessionReadingTool(tool.name);
 		for (const listener of this.extension.toolRegistrationListeners ?? []) listener(tool.name);
 	}
 
@@ -371,17 +419,62 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
-	): void {
-		this.runtime.sendMessage(message, options);
+		options?: Parameters<SendMessageHandler>[1],
+	): Promise<void> {
+		const sent = Promise.resolve(this.runtime.sendMessage(message, options));
+		// The host reports a failed send itself, so an extension that does not await this leaves nothing unhandled.
+		sent.catch(() => {});
+		return sent;
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {
 		return this.runtime.sendUserMessage(content, options);
 	}
 
+	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult> {
+		return this.runtime.sendUserInput(text, options);
+	}
+
 	appendEntry(customType: string, data?: unknown): void {
 		this.runtime.appendEntry(customType, data);
+	}
+
+	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void {
+		registerEntryCarryRule(name, rule, options, this.extension.moduleHash);
+	}
+
+	registerSessionReducer<State, Answer, Query = void>(
+		reducer: SessionReducer<State, Answer, Query>,
+		settings?: unknown,
+	): void {
+		if (reducer.id.startsWith("core.")) {
+			throw new Error(
+				`Extensions cannot replace a core session reducer: "${reducer.id}" belongs to "host", ` +
+					`not "${this.extension.resolvedPath}"`,
+			);
+		}
+		registerSessionReducer(reducer, {
+			owner: this.reducerOwner,
+			moduleHash: this.extension.moduleHash,
+			settings,
+		});
+		(this.extension.sessionReducerIds ??= new Set()).add(reducer.id);
+	}
+
+	agentsList() {
+		return this.runtime.agentsList();
+	}
+
+	agentsGet(id: string) {
+		return this.runtime.agentsGet(id);
+	}
+
+	agentsEnsureLive(id: string, options?: { parentSessionFile?: string }) {
+		return this.runtime.agentsEnsureLive(id, options);
+	}
+
+	agentsPrompt(id: string, text: string, options?: { deliverAs?: "steer" | "followUp" }) {
+		return this.runtime.agentsPrompt(id, text, options);
 	}
 
 	exec(command: string, args: string[], options?: ExecOptions) {
@@ -446,6 +539,18 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 }
 
 /**
+ * Hash the module before import. Prepared factories keep this value, so rebinding cannot accidentally name bytes
+ * that changed on disk after the code was loaded. Inline factories have no module file.
+ */
+async function extensionModuleHash(resolvedPath: string): Promise<string | undefined> {
+	try {
+		return new Bun.CryptoHasher("sha256").update(await Bun.file(resolvedPath).bytes()).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Create an Extension object with empty collections.
  */
 function createExtension(extensionPath: string, resolvedPath: string): Extension {
@@ -493,26 +598,41 @@ async function runExtensionFactory(
 	}
 }
 
-/** Import one extension module and resolve its factory without binding it to a session. */
-export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
+/**
+ * Import one extension module and resolve its factory without binding it to a session. The prepared extension keeps
+ * the path and scope of `input`'s entry (a bare path is `explicit`, see {@link toExtensionPathEntry}).
+ */
+export async function importExtensionModule(
+	input: string | ExtensionPathEntry,
+	cwd: string,
+): Promise<PreparedExtension> {
+	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
+		const moduleHash = await extensionModuleHash(resolvedPath);
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 
 		if (typeof factory !== "function") {
 			return {
 				path: extensionPath,
+				scope,
 				factory: null,
 				resolvedPath,
 				error: `Extension does not export a valid factory function: ${extensionPath}`,
 			};
 		}
 
-		return { path: extensionPath, factory, resolvedPath, error: null };
+		return { path: extensionPath, scope, factory, resolvedPath, moduleHash, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
+		return {
+			path: extensionPath,
+			scope,
+			factory: null,
+			resolvedPath,
+			error: `Failed to load extension: ${message}`,
+		};
 	}
 }
 
@@ -529,7 +649,11 @@ async function bindExtension(
 	}
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+		extension.moduleHash = imported.moduleHash;
+		// A host's inline factory has no module path: a child session rebinds it at `inline` scope, under the owner
+		// that factory already has.
+		const owner = imported.scope === "inline" ? inlineReducerOwner(factory, extensionPath) : imported.resolvedPath;
+		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, owner);
 		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
 
 		return { extension, error: null };
@@ -537,6 +661,23 @@ async function bindExtension(
 		const message = err instanceof Error ? err.message : String(err);
 		return { extension: null, error: `Failed to load extension: ${message}` };
 	}
+}
+
+/** Inline factories have no module path: their ownership lasts for that factory, not for its display name. */
+const inlineReducerOwners = new WeakMap<ExtensionFactory, string>();
+
+/**
+ * The reducer owner of inline factory `factory`: the process-local identity its first binding gave it, kept for every
+ * later binding of the same factory (a child session's included), whatever its display name; another factory under
+ * the same `name` gets its own.
+ */
+function inlineReducerOwner(factory: ExtensionFactory, name: string): string {
+	let owner = inlineReducerOwners.get(factory);
+	if (owner === undefined) {
+		owner = `${name} (${crypto.randomUUID()})`;
+		inlineReducerOwners.set(factory, owner);
+	}
+	return owner;
 }
 
 /**
@@ -550,13 +691,13 @@ export async function loadExtensionFromFactory(
 	name = "<inline>",
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
-	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, inlineReducerOwner(factory, name));
 	await runExtensionFactory(factory, api, runtime);
 	return extension;
 }
 
 /**
- * Load extensions from paths.
+ * Load extensions from path entries; each prepared extension keeps its entry's scope, and a bare path is `explicit`.
  *
  * Module import (the dominant cold-start cost — file I/O plus module
  * evaluation) runs concurrently across extensions; factory binding then runs
@@ -564,22 +705,23 @@ export async function loadExtensionFromFactory(
  * (last-wins collisions, shared runtime flag defaults) stay deterministic.
  */
 export async function loadExtensions(
-	paths: string[],
+	entries: readonly (string | ExtensionPathEntry)[],
 	cwd: string,
 	eventBus?: EventBus,
 	runtime?: IExtensionRuntime,
 ): Promise<LoadExtensionsResult> {
-	const preparedExtensions = await Promise.all(paths.map(extPath => importExtensionModule(extPath, cwd)));
+	const preparedExtensions = await Promise.all(entries.map(entry => importExtensionModule(entry, cwd)));
 	return bindPreparedExtensions(preparedExtensions, cwd, eventBus, runtime);
 }
 
 /**
  * Bind previously imported extension factories. A fresh session runtime is
  * created unless `runtime` is given: deferred startup extensions bind into the
- * live session's runtime so they share its flag values and wired actions.
+ * live session's runtime so they share its flag values and wired actions. A
+ * host-built prepared extension with no scope is bound and returned as `explicit`.
  */
 export async function bindPreparedExtensions(
-	preparedExtensions: readonly PreparedExtension[],
+	preparedInputs: readonly PreparedExtensionInput[],
 	cwd: string,
 	eventBus?: EventBus,
 	runtime: IExtensionRuntime = new ExtensionRuntime(),
@@ -587,6 +729,7 @@ export async function bindPreparedExtensions(
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const resolvedEventBus = eventBus ?? new EventBus();
+	const preparedExtensions = preparedInputs.map(prepared => toExtensionPathEntry(prepared));
 
 	for (const prepared of preparedExtensions) {
 		const { extension, error } = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, runtime);
@@ -605,7 +748,7 @@ export async function bindPreparedExtensions(
 		extensions,
 		errors,
 		runtime,
-		preparedExtensions: [...preparedExtensions],
+		preparedExtensions,
 	};
 }
 
@@ -706,10 +849,10 @@ export async function listPackageExtensionModules(
 }
 
 /**
- * Discover absolute paths of extensions to load, without importing or
- * binding factories. Hot path on session startup — the scan walks native
- * `.omp`/`.pi` extension capabilities, JS/TS hook factories, the
- * installed-plugin tree, and any configured paths.
+ * Discover the extensions to load, each as its path and the scope it was found
+ * at, without importing or binding factories. Hot path on session startup — the
+ * scan walks native `.omp`/`.pi` extension capabilities, JS/TS hook factories,
+ * the installed-plugin tree, and any configured paths.
  *
  * The root session imports these paths once and forwards prepared factories to
  * subagents. Each child rebinds fresh Extension instances to its OWN
@@ -722,35 +865,40 @@ export interface DiscoverExtensionPathOptions {
 	includeAmbientHooks?: boolean;
 }
 
+/**
+ * The key discovery counts an extension path once by: its real file, so a symlink and its target load once (an
+ * extensions/ symlink plus the same file passed with --extension); a missing path keeps its lexical key so the
+ * loader still reports it.
+ */
+export async function extensionPathKey(extPath: string): Promise<string> {
+	const resolved = path.resolve(extPath);
+	return fs.realpath(resolved).catch(() => resolved);
+}
+
 export async function discoverExtensionPaths(
 	configuredPaths: string[],
 	cwd: string,
 	disabledExtensionIds?: string[],
 	options: DiscoverExtensionPathOptions = {},
-): Promise<string[]> {
-	const allPaths: string[] = [];
-	const seen = new Set<string>();
+): Promise<ExtensionPathEntry[]> {
+	const entries: ExtensionPathEntry[] = [];
+	/** Each entry by its key, so a file found again keeps the one entry. */
+	const byKey = new Map<string, ExtensionPathEntry>();
 	const disabled = new Set(disabledExtensionIds ?? []);
 	const loadOptions = disabledExtensionIds ? { cwd, disabledExtensions: disabledExtensionIds } : { cwd };
 
 	const isDisabledName = (name: string): boolean => disabled.has(`extension-module:${name}`);
 
-	// Key on the real file so a symlink and its target load once, e.g. an
-	// extensions/ symlink plus the same file passed with --extension. Missing
-	// paths keep their lexical key so the loader still reports them.
-	const addPath = async (extPath: string): Promise<void> => {
-		const resolved = path.resolve(extPath);
-		const key = await fs.realpath(resolved).catch(() => resolved);
-		if (!seen.has(key)) {
-			seen.add(key);
-			allPaths.push(extPath);
-		}
-	};
-
-	const addPaths = async (paths: string[]): Promise<void> => {
-		for (const extPath of paths) {
-			if (isDisabledName(getExtensionNameFromPath(extPath))) continue;
-			await addPath(extPath);
+	const addPath = async (extPath: string, scope: ExtensionScope): Promise<void> => {
+		const key = await extensionPathKey(extPath);
+		const found = byKey.get(key);
+		if (!found) {
+			const entry = { path: extPath, scope };
+			byKey.set(key, entry);
+			entries.push(entry);
+		} else if (found.scope === "project") {
+			// A file found at project level and at another level is not a project's own.
+			found.scope = scope;
 		}
 	};
 
@@ -767,7 +915,7 @@ export async function discoverExtensionPaths(
 			providers: ["native"],
 		});
 		for (const ext of discovered.items) {
-			await addPath(ext.path);
+			await addPath(ext.path, ext.level);
 		}
 	}
 
@@ -778,26 +926,34 @@ export async function discoverExtensionPaths(
 	if (ambient) {
 		if (options.includeAmbientHooks !== false) {
 			const hooks = await loadCapability<Hook>(hookCapability.id, loadOptions);
-			for (const hookPath of hooks.items
-				.map(hook => hook.path)
-				.filter(hookPath => isExtensionFile(path.basename(hookPath)))) {
-				await addPath(hookPath);
+			for (const hook of hooks.items.filter(item => isExtensionFile(path.basename(item.path)))) {
+				// A hook of an explicit or configured package root is explicit, as that root's module entries are at
+				// step 4; a native or installed-plugin hook keeps its level.
+				await addPath(hook.path, isOwnPackageRootHook(hook._source) ? "explicit" : hook.level);
 			}
 		}
 	} else {
 		for (const configuredPath of configuredPaths) {
-			await addPaths(await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd)));
+			for (const hookPath of await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd))) {
+				if (isDisabledName(getExtensionNameFromPath(hookPath))) continue;
+				await addPath(hookPath, "explicit");
+			}
 		}
 	}
 
-	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
-	// paths. Configured file paths bypass the disabled-name filter.
-	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
+	// 3. Installed-plugin entries (ambient only), at their plugin's scope.
+	for (const module of await listPackageExtensionModules([], cwd, { plugins: ambient })) {
 		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
-		await addPath(module.path);
+		await addPath(module.path, module.level);
+	}
+	// 4. Explicitly configured paths, never a project's own whatever level their setting came from. Configured file
+	// paths bypass the disabled-name filter.
+	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: false })) {
+		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
+		await addPath(module.path, "explicit");
 	}
 
-	return allPaths;
+	return entries;
 }
 
 /**

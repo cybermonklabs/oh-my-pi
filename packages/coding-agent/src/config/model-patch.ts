@@ -178,21 +178,23 @@ export function dropProviderModels(
 }
 
 /**
- * Merge `incoming` entries into a copy of `base`, keyed by `provider`+`id`.
- * Matches are replaced with `combine(existing, entry)`; new entries are
- * appended as `combine(undefined, entry)`.
+ * Merge `incoming` entries into a copy of `base`, keyed by `provider`+`id`, with one slice unit per
+ * base model indexed and per entry merged. Matches are replaced with `combine(existing, entry)`; new
+ * entries are appended as `combine(undefined, entry)`.
  */
-export function mergeByModelKey<T extends { provider: string; id: string }>(
+export function* mergeByModelKeySteps<T extends { provider: string; id: string }>(
 	base: readonly Model<Api>[],
 	incoming: readonly T[],
 	combine: (existing: Model<Api> | undefined, entry: T) => Model<Api>,
-): Model<Api>[] {
+): Generator<void, Model<Api>[], undefined> {
 	const merged = [...base];
 	const indexByKey = new Map<string, number>();
 	for (let i = 0; i < merged.length; i += 1) {
+		yield;
 		indexByKey.set(`${merged[i].provider}\u0000${merged[i].id}`, i);
 	}
 	for (const entry of incoming) {
+		yield;
 		const key = `${entry.provider}\u0000${entry.id}`;
 		const existingIndex = indexByKey.get(key);
 		if (existingIndex !== undefined) {
@@ -275,7 +277,7 @@ export interface ModelPatch {
  * - `merge`: fold the patch into the base's (modelOverrides semantics).
  * - `replace`: the patch owns transport wholesale — same-id custom definitions
  *   already folded provider-level headers/compat in during parsing, so bundled
- *   transport metadata must not be re-merged (see `#mergeCustomModels`).
+ *   transport metadata must not be re-merged (see `#mergeCustomModelSteps`).
  */
 type ModelTransportPolicy = "merge" | "replace";
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
@@ -303,6 +305,18 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	}
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
+	if (result.endpointDescription) {
+		// A configured limit, input or reasoning outranks what the endpoint said, on later rebuilds too.
+		const { contextWindow, maxTokens, input, reasoning } = result.endpointDescription;
+		const described = {
+			...(patch.contextWindow === undefined && contextWindow !== undefined && { contextWindow }),
+			...(patch.maxTokens === undefined && maxTokens !== undefined && { maxTokens }),
+			...(patch.input === undefined && input !== undefined && { input }),
+			...(patch.reasoning === undefined && patch.thinking === undefined && reasoning !== undefined && { reasoning }),
+		};
+		if (Object.keys(described).length > 0) result.endpointDescription = described;
+		else delete result.endpointDescription;
+	}
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
 	if (patch.contextPromotionTarget !== undefined) result.contextPromotionTarget = patch.contextPromotionTarget;
@@ -361,9 +375,13 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		built.thinking = prefixBinding ? { prefixBinding, ...patch.thinking } : patch.thinking;
 	}
 	// Capacity already includes registry policy and runtime metadata; rebuilding
-	// compat must not replace it with the catalog's baseline limits.
+	// compat must not replace it with the catalog's baseline limits. An output cap
+	// past the window cannot be served: a narrower window caps it, and a wider one
+	// gives back the output the endpoint listed.
 	built.contextWindow = result.contextWindow;
-	built.maxTokens = result.maxTokens;
+	const output = patch.maxTokens ?? result.endpointDescription?.maxTokens ?? result.maxTokens;
+	built.maxTokens =
+		output !== null && result.contextWindow !== null && output > result.contextWindow ? result.contextWindow : output;
 	// Explicit input and cost patches outrank catalog corrections.
 	if (patch.input !== undefined) built.input = patch.input;
 	// Patches never change model identity. Preserve already-resolved pricing,

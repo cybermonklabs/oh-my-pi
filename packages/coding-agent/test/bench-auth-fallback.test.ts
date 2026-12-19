@@ -240,6 +240,9 @@ describe("bench discovery fallback", () => {
 });
 
 describe("default bench runtime", () => {
+	// The child is a cold Bun process that loads the whole coding-agent module graph before it
+	// resolves anything. That start is CPU-bound and took 3.0 s to 8.9 s in build Jobs, depending on
+	// the node, wherever the file ran in the list: past bun's default 5 s timeout on a slower node.
 	it("hydrates credential-scoped model caches before selector resolution", async () => {
 		const tempDir = TempDir.createSync("@omp-bench-runtime-");
 		const apiKey = "bench-cache-test-key";
@@ -306,7 +309,7 @@ describe("default bench runtime", () => {
 		} finally {
 			await tempDir.remove();
 		}
-	});
+	}, 30_000);
 });
 
 describe("bench credential-aware provider selection", () => {

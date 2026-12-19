@@ -5,6 +5,7 @@
 import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { gcHelp as commandHelp } from "../cli/command-help";
 import { collectGcErrors, type GcCommandArgs, runGcCommand } from "../cli/gc-cli";
+import { GC_BLOBS_WARNING } from "../cli/gc-settings";
 
 export default class Gc extends Command {
 	static description = commandHelp.description;
@@ -12,7 +13,11 @@ export default class Gc extends Command {
 		apply: Flags.boolean({ description: "Apply changes (default is dry-run)" }),
 		json: Flags.boolean({ description: "Output JSON" }),
 		"agent-dir": Flags.string({ description: "Agent directory to maintain" }),
-		blobs: Flags.boolean({ description: "Sweep unreferenced blobs" }),
+		blobs: Flags.boolean({ description: `Sweep unreferenced blobs. ${GC_BLOBS_WARNING}` }),
+		"backfill-refs": Flags.boolean({
+			description:
+				"With --blobs under SQL session storage: write the blob references of every stored session, then mark them complete, so later sweeps read references instead of every transcript (writes them without --apply too)",
+		}),
 		archive: Flags.boolean({ description: "Archive cold sessions" }),
 		wal: Flags.boolean({ description: "Checkpoint history/model database WAL files" }),
 		stale: Flags.boolean({
@@ -20,6 +25,9 @@ export default class Gc extends Command {
 		}),
 		compress: Flags.boolean({
 			description: "Store idle sessions with filesystem compression in place (APFS, NTFS)",
+		}),
+		restore: Flags.string({
+			description: "Bring an archived session back by id prefix or archive path (runs alone)",
 		}),
 		strip: Flags.boolean({
 			description:
@@ -44,10 +52,12 @@ export default class Gc extends Command {
 				json: flags.json,
 				agentDir: flags["agent-dir"],
 				blobs: flags.blobs,
+				backfillRefs: flags["backfill-refs"],
 				archive: flags.archive,
 				wal: flags.wal,
 				stale: flags.stale,
 				compress: flags.compress,
+				restore: flags.restore,
 				strip: flags.strip,
 				coldArchiveAfterDays: flags["cold-archive-after-days"],
 				retainNewestGlobal: flags["retain-newest-global"],
@@ -59,9 +69,6 @@ export default class Gc extends Command {
 			},
 			progress: process.stderr,
 		};
-		if (!flags.apply && process.stderr.isTTY) {
-			process.stderr.write("Dry run: nothing will be changed. Pass --apply to apply.\n");
-		}
 		const result = await runGcCommand(cmd);
 		const errors = collectGcErrors(result);
 		if (errors.length > 0) {

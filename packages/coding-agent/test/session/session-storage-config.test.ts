@@ -6,19 +6,35 @@
  * without a storage argument read and write the same table.
  */
 
+import { SQL } from "bun";
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
 import {
 	resolveSessionStorage,
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+
+/** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
+function sqliteTables(databasePath: string): string[] {
+	if (!fs.existsSync(databasePath)) return [];
+	const db = new Database(databasePath, { readonly: true });
+	try {
+		const rows = db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
+		return (rows as Array<{ name: string }>).map(row => row.name);
+	} finally {
+		db.close();
+	}
+}
 
 const tempDirs: TempDir[] = [];
 
@@ -173,6 +189,8 @@ describe("resolveSessionStorage", () => {
 		// Installed as the default, the factories reach the same table without a storage argument.
 		setDefaultSessionStorage(storage);
 		const sessionDir = "/sessions/proj";
+		// The store loads no row when it opens; the launch loads the directory its session manager writes in.
+		await storage.refresh?.({ dirs: [sessionDir] });
 		const manager = SessionManager.create("/cwd", sessionDir);
 		manager.appendMessage({
 			role: "assistant",
@@ -209,6 +227,8 @@ describe("resolveSessionStorage", () => {
 		const storage = await resolveSessionStorage({ settings, env: {} });
 		setDefaultSessionStorage(storage);
 		const sessionDir = "/sessions/proj";
+		// The store loads no row when it opens; the launch loads the directory its session manager writes in.
+		await storage.refresh?.({ dirs: [sessionDir] });
 		const manager = SessionManager.create("/cwd", sessionDir);
 		manager.appendMessage({
 			role: "assistant",
@@ -357,4 +377,116 @@ describe("resolveSessionStorage", () => {
 			expect(error.message).not.toContain("hunter2");
 		},
 	);
+});
+
+// `openOnFirstUse` (a `--no-session` run): the configuration is checked at once,
+// the database is not touched until something first uses the store.
+describe("resolveSessionStorage with openOnFirstUse", () => {
+	it("resolves an unreachable database without touching it, and the first use refuses as a start-up would", async () => {
+		const dsnFile = await writeDsnFile("postgres://user:hunter2@127.0.0.1:1/sessions");
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			openOnFirstUse: true,
+		});
+		expect(storage).toBeInstanceOf(SqlSessionStorage);
+
+		const error = await rejection(storage.refresh?.() ?? Promise.resolve());
+		expect(error.message).toStartWith(
+			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
+		);
+		expect(error.message).toMatch(/ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
+		expect(error.message).not.toContain("hunter2");
+	});
+
+	it("tries the database again at the next use after a failed open: the first use fails behind another connection's write lock, the next opens it", async () => {
+		const dir = makeTempDir("@pi-session-storage-first-use-retry-");
+		const databasePath = path.join(dir, "sessions.db");
+		const dsnFile = await writeDsnFile(`sqlite://${databasePath}\n`);
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			openOnFirstUse: true,
+		});
+		// An exclusive transaction keeps the open from taking the write lock that making the tables needs.
+		const holder = new Database(databasePath, { create: true });
+		holder.run("BEGIN EXCLUSIVE");
+		let released = false;
+		try {
+			const first = await rejection(storage.writeText("/sessions/p/a.jsonl", "first\n"));
+			expect(first.message).toStartWith(
+				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
+			);
+			holder.run("ROLLBACK");
+			released = true;
+			// The failed open made no table (read once the lock is gone: a reader waits behind an exclusive one).
+			expect(sqliteTables(databasePath)).toEqual([]);
+
+			// The failed open is not kept: this use opens the database, and its write lands.
+			await storage.writeText("/sessions/p/a.jsonl", "second\n");
+			await storage.drain();
+			expect(sqliteTables(databasePath)).toContain("omp_session_files");
+			expect(await storage.readText("/sessions/p/a.jsonl")).toBe("second\n");
+		} finally {
+			if (!released) holder.run("ROLLBACK");
+			holder.close();
+		}
+	}, 30_000);
+
+	it("still refuses every configuration fault at once", async () => {
+		const missing = path.join(makeTempDir("@pi-session-storage-missing-"), "does-not-exist");
+		const blank = await writeDsnFile("  \n");
+		const unparsable = await writeDsnFile("host=127.0.0.1 password=hunter2");
+		const cases: Array<[NodeJS.ProcessEnv, string]> = [
+			[{ OMP_SESSION_STORAGE: "launch-probe" }, 'OMP_SESSION_STORAGE is "launch-probe"; expected "file" or "sql"'],
+			[{ OMP_SESSION_STORAGE: "sql" }, "session storage is sql but no connection-string file is named"],
+			[
+				{ OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: missing },
+				`names ${missing}, which could not be read`,
+			],
+			[{ OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: blank }, `names ${blank}, which is empty`],
+			[
+				{ OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: unparsable },
+				"but its contents are not a connection URL the database driver accepts",
+			],
+		];
+		for (const [env, expected] of cases) {
+			const error = await rejection(
+				resolveSessionStorage({ settings: Settings.isolated(), env, openOnFirstUse: true }),
+			);
+			expect(error.message).toContain(expected);
+		}
+	});
+
+	it("opens the database at its first use, the load of the directory it writes in, and keeps what is written", async () => {
+		const dir = makeTempDir("@pi-session-storage-first-use-");
+		const databasePath = path.join(dir, "sessions.db");
+		const dsnFile = await writeDsnFile(`sqlite://${databasePath}\n`);
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			openOnFirstUse: true,
+		});
+		// Nothing ran on the database yet: no table is made. (Bun's SQLite client
+		// may create the empty file when the client is made; that runs no statement.)
+		expect(sqliteTables(databasePath)).toEqual([]);
+
+		// A synchronous call before any load refuses the path: the store answers only for what it loaded.
+		expect(() => storage.writeTextSync("/sessions/p/a.jsonl", "x\n")).toThrow(SessionIndexScopeError);
+		expect(sqliteTables(databasePath)).toEqual([]);
+		// The load of the directory is the first use; it opens the store, and the write after it lands.
+		await storage.load?.({ dirs: ["/sessions/p"] });
+		storage.writeTextSync("/sessions/p/a.jsonl", '{"type":"session","id":"a"}\n');
+		await storage.drain();
+		expect(await storage.readText("/sessions/p/a.jsonl")).toBe('{"type":"session","id":"a"}\n');
+
+		// Another client sees the row, so it is in the database and not only in this process's view.
+		const otherClient = new SQL(`sqlite://${databasePath}`);
+		try {
+			const other = await SqlSessionStorage.create({ client: otherClient });
+			expect(await other.exists("/sessions/p/a.jsonl")).toBe(true);
+		} finally {
+			await otherClient.end();
+		}
+	});
 });

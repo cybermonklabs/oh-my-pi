@@ -7,10 +7,10 @@
  * rebuilds a `CustomToolContext`:
  *
  * - `sessionManager` is a {@link ToolContextSessionView}: the scalar getters (`getCwd`, ids, paths,
- *   leaf id, header) answer from the snapshot; `ensureOnDisk`, `allocateArtifactPath`,
- *   `saveArtifact`, `getArtifactPath` and `putBlob` run on the sender's session manager. Synchronous
+ *   leaf id, header, history-loaded status) answer from the snapshot; `ensureOnDisk`, `loadHistory`,
+ *   `allocateArtifactPath`, `saveArtifact`, `getArtifactPath` and `putBlob` run on the sender's session manager. Synchronous
  *   transcript reads (`getEntries`, `getBranch`, `getTree`, `getEntry`, `getLeafEntry`, `getLabel`,
- *   `getUsageStatistics`), `putBlobSync` and `getArtifactManager` throw: the receiver can never block
+ *   `getUsageStatistics`, `readReducer`), `putBlobSync` and `getArtifactManager` throw: the receiver can never block
  *   on the sending thread, and shipping the transcript with every call is not viable.
  * - `isIdle()`/`hasQueuedMessages()` report the sender's state when the call was made.
  * - `abort()` aborts the sender's run (fire-and-forget).
@@ -28,6 +28,7 @@ import type { ArtifactManager } from "../../session/artifacts";
 import type { BlobPutOptions, BlobPutResult } from "../../session/blob-store";
 import type { SessionEntry, SessionHeader, SessionTreeNode, UsageStatistics } from "../../session/session-entries";
 import type { ReadonlySessionManager } from "../../session/session-manager";
+import type { SessionReducer } from "../../session/session-reducers";
 import { isMainThread } from "../identity";
 import type { RpcCodec } from "../rpc";
 
@@ -45,6 +46,8 @@ export interface WireSessionView {
 	readonly artifactsDir: string | null;
 	readonly leafId: string | null;
 	readonly header: SessionHeader | null;
+	readonly historyLoaded: boolean;
+	readonly loadHistory: (reason?: string) => Promise<boolean>;
 	readonly ensureOnDisk: () => Promise<void>;
 	readonly allocateArtifactPath: (toolType: string) => Promise<{ id?: string; path?: string }>;
 	readonly saveArtifact: (content: string, toolType: string) => Promise<string | undefined>;
@@ -76,9 +79,11 @@ export class CrossThreadSessionReadError extends Error {
 /** Receiver-side `ReadonlySessionManager` built from a {@link WireSessionView}; see the module doc. */
 export class ToolContextSessionView implements ReadonlySessionManager {
 	readonly #wire: WireSessionView;
+	#historyLoaded: boolean;
 
 	constructor(wire: WireSessionView) {
 		this.#wire = wire;
+		this.#historyLoaded = wire.historyLoaded;
 	}
 
 	getCwd(): string {
@@ -115,6 +120,14 @@ export class ToolContextSessionView implements ReadonlySessionManager {
 
 	getHeader(): SessionHeader | null {
 		return this.#wire.header;
+	}
+
+	isHistoryLoaded(): boolean {
+		return this.#historyLoaded;
+	}
+
+	async loadHistory(reason?: string): Promise<void> {
+		this.#historyLoaded = await this.#wire.loadHistory(reason);
 	}
 
 	ensureOnDisk(): Promise<void> {
@@ -172,6 +185,14 @@ export class ToolContextSessionView implements ReadonlySessionManager {
 	getUsageStatistics(): UsageStatistics {
 		throw new CrossThreadSessionReadError("getUsageStatistics");
 	}
+
+	readReducer<State, Answer, Query>(
+		_reducer: SessionReducer<State, Answer, Query>,
+		_query?: Query,
+		_now?: number,
+	): Answer {
+		throw new CrossThreadSessionReadError("readReducer");
+	}
 }
 
 /** Structural match for a `CustomToolContext` built by sdk/session-tools (plain object, live getters). */
@@ -197,6 +218,11 @@ function wireSessionView(manager: ReadonlySessionManager): WireSessionView {
 		artifactsDir: manager.getArtifactsDir(),
 		leafId: manager.getLeafId(),
 		header: manager.getHeader(),
+		historyLoaded: manager.isHistoryLoaded(),
+		loadHistory: async reason => {
+			await manager.loadHistory(reason);
+			return manager.isHistoryLoaded();
+		},
 		ensureOnDisk: () => manager.ensureOnDisk(),
 		allocateArtifactPath: toolType => manager.allocateArtifactPath(toolType),
 		saveArtifact: (content, toolType) => manager.saveArtifact(content, toolType),

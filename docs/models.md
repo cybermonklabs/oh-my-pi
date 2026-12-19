@@ -405,7 +405,7 @@ providers:
          X-Team-Key: "!bw get password omp-team-key"
 ```
 
-Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
+Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. When a turn's `apiKey` command produces nothing for a provider that requires a key, the turn fails retryably and auto-retry runs the command again once that backoff has passed, up to 3 times per turn (fewer if `retry.maxRetries` is lower); with `retry.maxDelayMs` below 30 seconds the turn ends without retrying. Other requests, such as title or commit-message generation, still fail at once with a missing key. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
 
 ## Merge and override order
 
@@ -422,6 +422,75 @@ ModelRegistry composition order:
 
 Background discovery repeats the merge with custom definitions and model overrides applied after
 the discovered rows, so explicit user configuration remains effective.
+
+### A built-in provider at another endpoint
+
+A built-in provider whose `baseUrl` points somewhere other than its vendor (a gateway, proxy or
+mirror) takes that endpoint's model list as its roster, and the endpoint's description of each
+listed model over the catalog's:
+
+- When the endpoint's model list answers, its ids are what the provider offers, of every kind
+  (chat, embedding, image, speech, judge): the endpoint's list is the authority for every kind it
+  serves. A catalog model the endpoint did not list is not offered: `omp models` does not list it,
+  and no role, picker or fallback selects it. An id the catalog does not know is offered, unless
+  it is in another vendor's model family (below); when its row names one output (`embeddings` or
+  `image`, in `output`, `output_modalities` or `architecture.output_modalities`) and the provider
+  runs that kind, it is offered as that kind.
+  Models declared under the provider's `models` are always offered. omp offers only models it can
+  run: a listed Gemini id the catalog lacks is offered when its native row lists
+  `generateContent`; a non-chat Gemini model (a Decisions judge, an `embedContent` embedding)
+  needs a catalog row or a runner before it is offered.
+- An unlisted catalog model still resolves by its exact selector, so a person can still name it
+  and a saved session still resumes on it; the endpoint answers the request.
+- For a listed model, each field below that the endpoint gives wins over the catalog; a field it
+  omits keeps the catalog's value:
+
+  | Field          | Read from                                                                                                          |
+  | -------------- | ------------------------------------------------------------------------------------------------------------------ |
+  | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                              |
+  | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`) |
+  | Input types    | `architecture.input_modalities`, else `input_modalities`                                                           |
+  | Reasoning      | `supports_reasoning`, else whether `supported_parameters` lists `reasoning`                                        |
+  | Effort levels  | `reasoning.supported_efforts` (with `default_effort` and `mandatory`)                                              |
+
+  The wire protocol stays the provider's own. Anthropic and Gemini models keep the catalog's
+  thinking mode and take only the endpoint's effort levels.
+
+- The roster is cached per endpoint and configured key, so it never answers for the vendor or
+  for another endpoint. A first start with no cache and no answer offers the catalog. Once the
+  endpoint has answered, a failed refresh, or a restart while its list is down, keeps offering
+  the last list it gave.
+- A running session asks the endpoint again 30 minutes after each online refresh, and updates the
+  active model in place when its description changed. The cached list is fresh for 30 minutes.
+- Changing the provider's `baseUrl` or key at runtime drops the old endpoint's list at once; the
+  catalog is offered until the new endpoint answers.
+
+A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
+not that of its vendor's default discovery address or bundled models. At the vendor's own
+endpoint, for providers whose catalog entry or discovery already makes discovery authoritative
+(for example `typesafe`), and for a provider an extension registers with its own
+`fetchDynamicModels`, nothing changes. Google's native model list is asked of the configured
+`baseUrl` too.
+
+A models.yml entry under a name of your own that sets `api` to `anthropic-messages`,
+`openai-responses`, `openai-completions` or `google-generative-ai` and a `baseUrl`, but declares
+neither `models` nor `discovery`, behaves like the built-in provider of that protocol pointed at
+that address. It lists from that protocol's own model list API (Anthropic's
+`GET {baseUrl}/v1/models` with its key headers, OpenAI's `GET {baseUrl}/models`, Gemini's native
+`GET {baseUrl}/models`), offers the models listed there, takes the endpoint's description of
+each one by the table above, and fills the rest from the catalog for an id it knows. Its list is
+fresh for 30 minutes, and a running session asks the endpoint again 30 minutes after each online
+refresh and updates the active model in place, as for a built-in provider at another endpoint:
+
+```yaml
+providers:
+  claude-team:
+    api: anthropic-messages
+    baseUrl: https://gateway.example/teams/claude
+    apiKey: CLAUDE_TEAM_GATEWAY_KEY
+```
+
+Entries that declare `models` or `discovery` keep their own rules.
 
 ### Provider-model cache and static fingerprint
 
@@ -444,6 +513,14 @@ The bundled catalog remains the startup and offline baseline. Startup loads conf
 Remote rows can supply current limits, pricing, modalities, and capability flags for newly added IDs, but they cannot introduce code, arbitrary headers, or an unregistered provider. Providers whose descriptors declare endpoint discovery authoritative use that result for their available chat roster. The shared catalog is not authoritative: it does not remove bundled models when a remote row disappears.
 
 Fresh cached snapshots avoid a network request. If refresh fails, OMP keeps the last usable cached snapshot and marks it stale; without a cache, it falls back to the bundled catalog. Provider discovery state records `source` (`bundled`, `models.dev`, `provider`, or `cache`) and `fetchedAt` so callers can distinguish current remote data from an offline fallback.
+
+When a built-in provider uses a `baseUrl` outside its own catalog endpoints, discovery calls that
+configured endpoint and stores the result under an endpoint-scoped cache key. Its dynamic rows are
+limited to model families the built-in provider owns: an Anthropic entry cannot add a Gemini or GPT
+row, for example. When that list is the provider's roster ([A built-in provider at another
+endpoint](#a-built-in-provider-at-another-endpoint)), a listed id in no known family (an embedding
+model, a new id) is kept as well. Configure a custom provider with `discovery.type: proxy` or
+`openai-models-list` when an aggregate proxy roster is intentional.
 
 ## Provider and model identity
 
@@ -699,6 +776,9 @@ Extensions can register providers at runtime (`pi.registerProvider(...)`), inclu
 - `fetchDynamicModels` for a credential-aware live roster (cached with a default 24-hour TTL)
 - custom usage reporting and OAuth `modifyModels` projections reapplied after catalog rebuilds
 
+An extension's discovered roster is cached separately for each extension source, endpoint and configured key.
+Replacing the fetcher prevents an earlier fetch from overwriting the replacement's cache.
+
 ## Auth and API key resolution order
 
 When requesting a key for a provider, effective order is:
@@ -911,7 +991,8 @@ even when its spec declares `input: [text, image]`; `--json` keeps the declared 
 ## Context promotion
 
 Context promotion switches to an explicitly configured larger-context model before compaction.
-It is attempted on context overflow errors and at pre-prompt or post-turn compaction thresholds.
+It is attempted on context overflow errors and at pre-prompt, mid-turn or post-turn compaction thresholds.
+A promotion at a mid-turn tool-loop boundary ends the run there and goes on in a new run, whose route hook serves the promoted model: a run keeps the route it started with.
 
 Context promotion and [retry model fallback](./non-compaction-retry-policy.md) are independent.
 Turning off **Auto-Promote Context** (`contextPromotion.enabled`) does not disable
@@ -986,7 +1067,7 @@ Fields only affect APIs whose resolved compatibility record declares them:
 Request shaping:
 
 - `supportsStore` — emit `store: false` on requests. Default: auto (off for non-standard endpoints).
-- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto.
+- `supportsDeveloperRole` — use the `developer` system role for reasoning models instead of `system`. Default: auto. On `openai-responses`, GPT-6.2 and later send `developer` items regardless; turn that off with `uncachedInstructions: false`.
 - `supportsMultipleSystemMessages` — preserve separate leading system/developer messages instead of coalescing them. Default: auto (known OpenAI-compatible hosted APIs preserve; strict-template/local hosts coalesce).
 - `supportsUsageInStreaming` — send `stream_options: { include_usage: true }` to receive token usage on streaming responses. Default: auto (normally on, off for Cerebras hosts).
 - `maxTokensField` — `"max_completion_tokens"` or `"max_tokens"`. Default: auto.
@@ -1007,8 +1088,9 @@ Request shaping:
   `false` for other hosts, including custom/local endpoints, xAI, and Copilot. Custom hosts receive
   `auto` for snapcompact frames and computer screenshots unless they opt in with
   `compat.supportsImageDetailOriginal: true`. An explicit `false` also overrides the known-host default.
-- `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
+- `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Only `openai-responses` (outside `pro` reasoning mode) and `openai-codex-responses` act on it (`sendsConfigurationUpdates()`); `azure-openai-responses` always sends each request's own effort, so a thinking level change there changes the cached prompt. Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
 - `supportsSteering` — let the Codex WebSocket transport send `response.steer`, so a message typed while the model responds joins that response instead of waiting for the next request. Default: auto (`true` for the GPT-6 family). Set `false` for proxies that reject the event.
+- `uncachedInstructions` — send system prompts as leading `developer` input items instead of the top-level `instructions` field, which GPT-6.2 and later never prompt-cache. Default: auto (`true` for GPT-6.2+ on every host). Set `false` for `openai-responses` proxies that reject `developer` items; unless `supportsDeveloperRole` is on, system prompts then go in `instructions` and are billed uncached every turn.
 - `extraBody` — extra top-level fields merged into every request body (gateway hints, controller selectors, etc.).
 
 Image handling:
@@ -1333,7 +1415,8 @@ directory's `models.yml` takes precedence over `models.yaml`.
 
 ## Failure mode
 
-If `models.yml` / `models.yaml` fails schema or validation checks:
+If `models.yml` / `models.yaml` fails to parse or fails schema or validation checks:
 
-- registry keeps operating with built-in models
+- at startup, the registry keeps operating with built-in models
+- on a reload in a running session (for example after a half-saved edit), the registry keeps the last config that loaded, including its providers, overrides and API keys, until the file loads again; deleting the file still drops it
 - error is exposed via `ModelRegistry.getError()` and surfaced in UI/notifications

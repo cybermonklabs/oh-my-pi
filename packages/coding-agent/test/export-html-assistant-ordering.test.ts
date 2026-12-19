@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as vm from "node:vm";
 import { type Document, Element, parseHTML } from "@oh-my-pi/pi-utils/dom";
+import { stringifyJsonIteratively } from "@oh-my-pi/pi-utils/json";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import type { SessionEntry } from "../src/session/session-entries";
 import type { SubSession } from "../src/session/sub-sessions";
@@ -87,6 +88,7 @@ function renderSession(entries: unknown[], leafId: string, subSessions?: Record<
 		window,
 		document,
 		ompMarkdown: { Marked },
+		ompJson: { stringifyJsonIteratively },
 		hljs: {
 			getLanguage: () => false,
 			highlight: () => ({ value: "" }),
@@ -484,4 +486,44 @@ describe("HTML export assistant content ordering", () => {
 		const updatedRows = Array.from(rendered.document.querySelectorAll("#tree-container .tree-node"));
 		expect(updatedRows.map(row => row.classList.contains("in-path"))).toEqual([true, true, false]);
 	});
+});
+
+test("export usage counts each logical call once while retaining copied messages in the viewer", () => {
+	const original = {
+		type: "message",
+		id: "answer",
+		parentId: null,
+		timestamp: "2026-01-01T00:00:01.000Z",
+		message: {
+			role: "assistant",
+			model: "example",
+			provider: "example",
+			content: [{ type: "text", text: "Answer." }],
+			stopReason: "stop",
+			timestamp: 1,
+			usage: {
+				input: 100,
+				output: 20,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 },
+			},
+		},
+	};
+	const copy = { ...original, id: "copy", copyOf: "answer", parentId: "answer" };
+	const laterCopy = { ...copy, id: "later-copy", parentId: "copy" };
+	for (const entries of [
+		[original, copy, laterCopy],
+		[copy, laterCopy],
+	]) {
+		const { document } = renderSession(entries, "later-copy");
+		const fields = Object.fromEntries(
+			Array.from(document.querySelectorAll(".header-info .info-item")).map(item => [
+				item.querySelector(".info-label")?.textContent,
+				item.querySelector(".info-value")?.textContent,
+			]),
+		);
+		expect(fields["Tokens:"]).toBe("↑100 ↓20");
+		expect(fields["Cost:"]).toBe("$0.300");
+	}
 });

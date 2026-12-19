@@ -37,6 +37,10 @@ pub struct Vpid(pub u32);
 impl Vpid {
 	/// First vpid (`EngineConfig::vpid_base` default).
 	pub const BASE: u32 = 1 << 30;
+	/// Last vpid: a pid is a positive `pid_t` (`kill` and `wait` take an
+	/// `i32`). No vpid past it is given and none is used twice: a command
+	/// that would need one fails as bash's does when it cannot fork.
+	pub const CEILING: u32 = i32::MAX as u32;
 }
 
 /// Job number (`%1`); a pipeline or a single command is one job.
@@ -295,6 +299,14 @@ impl Platform {
 	}
 }
 
+/// The build target ([`Platform::current`]), as
+/// [`crate::bash::EngineConfig`]'s default.
+impl Default for Platform {
+	fn default() -> Self {
+		Self::current()
+	}
+}
+
 /// Engine-native builtins: the ones that touch interpreter
 /// state. Hosts return
 /// [`Resolved::Intrinsic`](crate::bash::Resolved::Intrinsic) for them; their
@@ -493,7 +505,7 @@ pub enum IntrinsicId {
 	/// no module of the engine defines: running it loads the module, which
 	/// fails to define it. Never looked up by name (no command word has a
 	/// `/` and resolves as a builtin);
-	/// [`crate::bash::vm::builtins::misc::usable`] returns it.
+	/// `crate::bash::vm::builtins::misc::usable` returns it.
 	#[strum(serialize = "zsh/module-stub")]
 	ModuleStub,
 }

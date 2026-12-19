@@ -21,7 +21,7 @@ mnemopi:
 With this backend enabled, the coding agent:
 
 1. Opens one or more local Mnemopi SQLite databases according to the configured bank scoping.
-2. Recalls relevant memories into a `<memories>` block for the first model turn of a session and refreshes the base prompt if recall happens from the `agent_start` listener.
+2. Recalls relevant memories into a `<memories>` block for the first model turn of a session and refreshes the base prompt if recall happens from the `agent_start` listener. On a model that binds its thinking to the cached prompt (such as Claude Opus 5.5) the `agent_start` listener recalls nothing, since that run's request is already on its way: the next turn recalls again, and a recall that lands after the model answered goes out as a hidden message after the turn's newest content ([memory](./memory.md)).
 3. Retains completed conversation turns into the retain bank after agent turns, no more often than `mnemopi.retainEveryNTurns`.
 4. Adds recalled memory as extra compaction context when compaction asks the memory backend for `preCompactionContext`.
 5. Uses the normal `/memory view`, `/memory stats`, `/memory diagnose`, `/memory clear`, and `/memory enqueue` commands through the shared memory backend interface.
@@ -33,13 +33,15 @@ Recalled memory is background context, not instructions. Current user messages a
 Selecting Mnemopi makes these discoverable tools available:
 
 - `recall` — search scoped memories. Results are previews and include memory IDs.
-- `retain` — store durable facts explicitly.
+- `retain` — record what was said or done, by whom, when and why.
 - `reflect` — synthesize an answer across recalled memories.
 - `memory_edit` — `update`, `forget`, or `invalidate` an editable memory by ID. Fact-table rows are read-only.
 
 Read the full content and metadata for a recalled result with `read memory://<memory-id>` before replacing it; clipped recall previews are not safe update payloads. The optional `learn` tool is also able to retain into Mnemopi when `autolearn.enabled: true`.
 
-The first-turn recall is part of the transcript's history and is stored in the session file as a `memory_recall` entry. Resuming, switching to, or forking the session sends that block unchanged instead of recalling again, so the system prompt (and the provider prompt cache built on it) stays the same across processes. If a recalled memory was since deleted, invalidated, expired, or its recall preview changed (including by `/memory clear` or `memory_edit`), the next turn started from a prompt carries a one-time hidden note listing what changed; the original block is not rewritten. The session recalls afresh after a context reset, from a different memory database, and on a branch that edits the first prompt. Recalled text stays in the session file even after the memory is deleted from the store.
+The first-turn recall is part of the transcript's history and is stored in the session file as a `memory_recall` entry. Resuming, switching to, or forking the session sends that block unchanged instead of recalling again, so the system prompt (and the provider prompt cache built on it) stays the same across processes. Every build of the system prompt lays the block out as the first request sent it: the delivered text, cut to the budget of that request, as the prompt's own last block after the memory instructions, which then leave the recall out, so a later rebuild (a settings change, a resumed process's own build) neither moves it nor cuts it again to the budget of the moment. If a recalled memory was since deleted, invalidated, expired, or its recall preview changed (including by `/memory clear` or `memory_edit`), the next turn started from a prompt carries a hidden note listing what changed; the original block is not rewritten. The note and the ones earlier processes delivered for the same recall stay with the conversation: a later request whose context no longer holds one (a compaction summarized it, between the tool calls of a run included, or a `/tree` move to a branch without it) sends it again, once, after its newest content, and a request that holds it adds nothing. The session recalls afresh after a context reset, from a different memory database, and on a branch that edits the first prompt. Recalled text stays in the session file even after the memory is deleted from the store.
+
+The entry names the banks and databases the recall read. A resumed session reuses it, and the reports of what changed in it, only while the live configuration reads the same ones; a recall another backend (Hindsight) or another bank recorded is not sent again under Mnemopi, which recalls afresh.
 
 ## Settings
 
@@ -47,7 +49,7 @@ The first-turn recall is part of the transcript's history and is stored in the s
 | ----------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `memory.backend`              | `off`              | Set to `mnemopi` to enable this backend.                                                                                                                                                                                                                                                                      |
 | `mnemopi.dbPath`              | agent memories dir | Optional SQLite database path. A leading `~` is the home directory.                                                                                                                                                                                                                                           |
-| `mnemopi.bank`                | unset              | Optional shared bank base name passed to `Mnemopi`; the coding-agent wrapper scopes from this base according to `mnemopi.scoping`. Unset → shared bank `default`; per-project modes derive a project bank from the working-directory basename plus a stable hash of its absolute path.                        |
+| `mnemopi.bank`                | unset              | Optional shared bank base name passed to `Mnemopi`; the coding-agent wrapper scopes from this base according to `mnemopi.scoping`. Unset → shared bank `default`; per-project modes derive a project bank from the resolved primary project root's basename plus a stable hash of that resolved path (see [Scoping](#scoping)). |
 | `mnemopi.scoping`             | `per-project`      | Memory visibility mode: `global` = one shared bank, `per-project` = isolated project memory, `per-project-tagged` = project-local writes plus global recall visibility.                                                                                                                                       |
 | `mnemopi.autoRecall`          | `true`             | Recall memory on the first turn of a session.                                                                                                                                                                                                                                                                 |
 | `mnemopi.autoRetain`          | `true`             | Retain completed turns automatically.                                                                                                                                                                                                                                                                         |
@@ -77,14 +79,33 @@ When the embedding model changes, a bank rebuilds its stored embeddings on open.
 The coding-agent wrapper applies scoping on top of the underlying `Mnemopi` package:
 
 - `global` uses one shared bank for recall and writes.
-- `per-project` writes to and recalls from a bank derived from the current working directory alone — its basename plus a stable hash of its absolute path, independent of the surrounding git layout.
+- `per-project` writes to and recalls from a bank derived from the current working directory's **resolved primary project root** — its basename plus a stable hash of that resolved path.
 - `per-project-tagged` writes to the project-local bank and recalls from both the project-local bank and the shared global bank, with duplicate recall results merged.
 
 Under `global` and `per-project-tagged`, the `retain` and `learn` tools also accept `scope: "global"`, which writes an item or lesson to the shared bank so every project recalls it. Under `per-project` the option is not offered, because no bank is recalled by every project.
 
-Non-global modes also recall legacy sibling banks whose working-memory rows all carry the current absolute cwd in `metadata.cwd`; mixed-cwd, empty, corrupt, or unreadable banks are excluded. Startup probes at most 64 additional bank directories. New writes still use the current project bank.
+Non-global modes also recall legacy sibling banks whose working-memory rows all carry the current absolute cwd in `metadata.cwd`; mixed-cwd, empty, corrupt, or unreadable banks are excluded. Startup first checks the bank the current working directory derived before project root resolution (see [Migration from the previous per-worktree scheme](#migration-from-the-previous-per-worktree-scheme)), then probes at most 64 other bank directories. New writes still use the current project bank.
 
 The combined project-plus-global behavior lives in the wrapper. The `@oh-my-pi/pi-mnemopi` package itself still exposes banks and constructor options directly, including `bank` for selecting a bank name. Project-local banks other than the shared bank are stored as sibling bank databases managed by Mnemopi's `BankManager`.
+
+### Project root resolution
+
+The resolved primary project root mirrors the Hindsight backend's `projectLabel` (`hindsight/bank.ts`), so both backends collapse the same repository layouts to one location:
+
+1. A plain git checkout resolves to itself.
+2. A linked git worktree (`git worktree add`) resolves to the primary checkout's common `.git` directory's parent, via the native `vcs.repo()` discovery's `primaryRoot()`.
+3. A colocated Jujutsu workspace (`jj workspace add --colocate`, the default when the parent workspace is colocated) is implemented by jj as a real git worktree, so case 2 already covers it.
+4. A non-colocated Jujutsu workspace (no `.git` at all) resolves through the shared jj store — which `jj workspace add` points at the primary workspace's repo — via the same `vcs.repo()` discovery.
+5. A directory outside any git or jj repository resolves to itself, unchanged.
+
+Every linked worktree or workspace of one repository therefore derives the same per-project bank, matching how `per-project`/`per-project-tagged` already behave for Hindsight.
+
+### Migration from the previous per-worktree scheme
+
+Before this change, `per-project`/`per-project-tagged` derived the project bank from the raw working directory alone, so each git worktree or jj workspace of one repository had its own isolated bank. Existing installs therefore have one legacy bank per worktree/workspace, named from that worktree's own path, instead of one shared bank named from the primary checkout.
+
+No bank is renamed or merged automatically — `BankManager.renameBank` refuses when the destination bank already exists, which the primary checkout's bank normally does, so an automatic rename/merge across every worktree cannot be done safely in general. Instead, the existing legacy-bank rescue (`extendRecallWithLegacyBanks`, originally added for #2412) already widens recall to include any sibling bank under `<dbDir>/banks/` whose `working_memory` rows are all tagged with the active cwd, so old per-worktree banks keep showing up in recall from the worktree they were written from. New writes go to the new shared, primary-root-derived bank. There is no supported way to force every worktree's old memories into the new shared bank immediately: `BankManager` exposes only create/delete/list/rename, rename refuses when the destination already exists (as the primary checkout's bank normally does), and there is no bank-merge operation. Leaving the old banks in place for the legacy-bank rescue above to surface is the safe default; consolidating them sooner would require a bank-merge capability this release does not have.
+
 
 ## Recall previews and full-row reads
 
@@ -215,7 +236,7 @@ Normal interactive and print-mode exit uses a deliberately lighter path than `/m
 
 1. The primary state retains the current transcript with new fact extraction disabled.
 2. It flushes extractions that were already in flight, but does not run per-session sleep or full cross-session promotion.
-3. Only after that drain settles does it close the owned SQLite bank handles; the process drops its embedding-server connection after state disposal because the drain may still embed. The server keeps running for other sessions (and finishes a model download already in flight) until it idles out.
+3. Only after that drain settles does it close the owned SQLite bank handles. At the process exit the process drops its embedding-server connection after the session's dispose, because the drain may still embed; a session that ends while the process goes on (a subagent, an ACP session's close, the end of a `/security` scan) leaves the connection to the sessions still using it. The server keeps running for other sessions (and finishes a model download already in flight) until it idles out.
 
 Aliased subagent states do not own or close the shared banks; the parent state owns final retention, flushing, and handle closure.
 

@@ -32,13 +32,14 @@ import type { Skill } from "../extensibility/skills";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
-import type { DroppedPrompt } from "../session/agent-session-types";
+import type { DroppedPrompt, InputOrigin } from "../session/agent-session-types";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
+import type { RefreshSkillsOptions } from "../session/session-tools";
 import type { ShakeMode } from "../session/shake-types";
 import type { DictationTarget } from "../stt";
 import type { SessionContinuation, SessionInfo } from "../session/session-listing";
@@ -103,6 +104,11 @@ export type SubmittedUserInput = {
 	followUps?: string[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
+	/**
+	 * `"outside"` for input a person typed or the CLI passed; unset for loop iterations, goal continuations
+	 * and other submissions the mode makes. The session's prompt carries it.
+	 */
+	origin?: InputOrigin;
 	cancelled: boolean;
 	started: boolean;
 };
@@ -141,11 +147,17 @@ export interface RenderSessionContextOptions {
 	reuseSettledComponents?: boolean;
 	/** Tool calls whose existing live component remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/** Replaying a detached historical prefix; do not attach the live session recap. */
+	historical?: boolean;
+	/** An incremental render stops at its next chunk once this returns true: its replay was cancelled. */
+	cancelled?: () => boolean;
 }
 
 export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
+	/** Build the whole configured transcript for a non-interactive export. */
+	forceFullHistory?: boolean;
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
@@ -179,7 +191,7 @@ export interface AgentHubOpenOptions {
 export interface InteractiveModeContext {
 	// UI access
 	ui: TUI;
-	readonly composer: Pick<Composer, "setRunActive">;
+	readonly composer: Pick<Composer, "setRunActive" | "setHistoricalReplay" | "hasPendingHistoricalReplay">;
 	chatContainer: TranscriptContainer;
 	/** `!`/`$` runs started while the agent streams, until {@link flushPendingBashComponents} moves them into the transcript. */
 	pendingShellContainer: Container;
@@ -276,6 +288,12 @@ export interface InteractiveModeContext {
 	 * scrollback rebuilds the scrollback once for the batch, since a plain terminal cannot repaint them.
 	 */
 	redrawTranscriptBlocks(blocks: readonly Component[], redraw: (block: Component) => boolean): void;
+	/**
+	 * Whether the stored history the transcript replay writes to scrollback holds the assistant
+	 * reply sent at `timestamp`. The replay releases those replies' components once their rows
+	 * are written, so a redraw cannot find them among the transcript's blocks.
+	 */
+	storedHistoryHoldsReply(timestamp: number): boolean;
 	/**
 	 * Ask the extension transcript presenters again for every block (only the parts `ids` selects,
 	 * when given) and redraw those whose display changed.
@@ -501,6 +519,7 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: string[];
+			origin?: InputOrigin;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -556,6 +575,7 @@ export interface InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
+	renderCompleteTranscript(width: number): Promise<readonly string[]>;
 	/**
 	 * In-place transcript rewind: drop the rendered components at/after
 	 * `message` when none of their rows reached native scrollback. Returns
@@ -606,7 +626,7 @@ export interface InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome>;
 	handleHandoffCommand(customInstructions?: string): Promise<void>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
@@ -632,9 +652,9 @@ export interface InteractiveModeContext {
 	): Promise<CompactionOutcome>;
 	openInBrowser(urlOrPath: string): void;
 	refreshSlashCommandState(cwd?: string): Promise<void>;
-	/** Reload session skills and derived `/skill:<name>` commands. */
-	refreshSkillState(): Promise<void>;
-	applyCwdChange(newCwd: string): Promise<boolean>;
+	/** Reload session skills and derived `/skill:<name>` commands; `rediscover` re-emits `resources_discover`. */
+	refreshSkillState(options?: RefreshSkillsOptions): Promise<void>;
+	applyCwdChange(newCwd: string, options?: { onWarning?: (warning: string) => void }): Promise<boolean>;
 
 	// Selector handling
 	showSettingsSelector(): void;
@@ -752,7 +772,11 @@ export interface InteractiveModeContext {
 	disableGoalMode(message?: string): void;
 	pauseLoop(): void;
 	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
+	resolvePlanReview(
+		reviewId: string,
+		choice: PlanReviewChoice,
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
+	): boolean;
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 	openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean>;
 	readonly sessionModes: ExtensionSessionModes;

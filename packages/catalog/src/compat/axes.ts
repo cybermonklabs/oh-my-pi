@@ -189,6 +189,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-all-turns-reasoning-context": wire("supportsAllTurnsReasoningContext", ["openai-responses"]),
 	"supports-configuration-update": wire("supportsConfigurationUpdate", ["openai-responses"]),
 	"supports-steering": wire("supportsSteering", ["openai-responses"]),
+	"uncached-instructions": wire("uncachedInstructions", ["openai-responses"]),
 	"strip-deepseek-special-tokens": wire("stripDeepseekSpecialTokens", OAI),
 	"stream-markup-healing-pattern": wire("streamMarkupHealingPattern", OAI, "scalar", [
 		"kimi",
@@ -397,8 +398,9 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * The model's input classifier refuses requests that reproduce assistant
 	 * reasoning as quoted text (`reasoning_extraction`), so reasoning must not
 	 * be replayed as text into its input: compaction archives, summarizer
-	 * transcripts and demoted interrupted turns leave it out. Declared per class
-	 * in `classes/*.kdl`.
+	 * transcripts and demoted interrupted turns leave it out, and a replayed
+	 * turn of another model loses its thinking (`dropsForeignThinking` in
+	 * pi-ai). Declared per class in `classes/*.kdl`.
 	 */
 	"classifier-cot-extraction": {
 		key: "classifierCotExtraction",

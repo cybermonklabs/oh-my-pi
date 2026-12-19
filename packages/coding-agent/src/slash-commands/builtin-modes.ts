@@ -9,7 +9,7 @@ import {
 	resolveCliModel,
 	type ResolveCliModelResult,
 } from "../config/model-resolver";
-import type { Settings } from "../config/settings";
+import { PROVENANCE_LABELS, type Settings } from "../config/settings";
 import {
 	applyModelPreset,
 	deleteModelPreset,
@@ -148,22 +148,20 @@ function formatExtendedContextStatus(settings: Settings): string {
 /** Applies an `/extended-context` argument and returns its operator feedback. */
 function applyExtendedContextCommand(settings: Settings, args: string): string | undefined {
 	const arg = args.trim().toLowerCase();
-	const current = cfgExtendedContext.get(settings);
-	if (!arg || arg === "toggle") {
-		const enabled = !current;
-		cfgExtendedContext.set(settings, enabled);
-		return `Extended context ${enabled ? "enabled" : "disabled"}.`;
-	}
-	if (arg === "on") {
-		cfgExtendedContext.set(settings, true);
-		return "Extended context enabled.";
-	}
-	if (arg === "off") {
-		cfgExtendedContext.set(settings, false);
-		return "Extended context disabled.";
-	}
 	if (arg === "status") return `Extended context is ${formatExtendedContextStatus(settings)}.`;
-	return undefined;
+	let enabled: boolean;
+	if (!arg || arg === "toggle") enabled = !cfgExtendedContext.get(settings);
+	else if (arg === "on" || arg === "off") enabled = arg === "on";
+	else return undefined;
+	cfgExtendedContext.set(settings, enabled);
+	// The write lands in the global config, which a higher layer (a `--config` overlay) still overrides.
+	if (cfgExtendedContext.get(settings) !== enabled) {
+		// A higher layer's `null` unsets the value, which then reads as the default: name that layer.
+		const owner = cfgExtendedContext.provenance(settings);
+		const layer = owner === "default" ? (settings.globalShadowedBy(cfgExtendedContext) ?? owner) : owner;
+		return `Extended context stays ${enabled ? "off" : "on"}: the ${PROVENANCE_LABELS[layer]} overrides it.`;
+	}
+	return `Extended context ${enabled ? "enabled" : "disabled"}.`;
 }
 
 /** Detailed, session-effective `/computer status` diagnostics. */
@@ -710,15 +708,19 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
+			// A person's `/ratchet`: input from outside the session.
 			if (session.isStreaming) {
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, { synthetic: true, origin: "outside" });
 				return;
 			}
 			try {
-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+				await session.prompt(
+					armed.kickoff,
+					images ? { synthetic: true, images, origin: "outside" } : { synthetic: true, origin: "outside" },
+				);
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, { synthetic: true, origin: "outside" });
 			}
 		},
 	},

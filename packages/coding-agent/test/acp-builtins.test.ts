@@ -13,10 +13,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
-import { getProjectDir, removeWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -59,7 +60,7 @@ interface FakeAcpBuiltinSession {
 	markMovedFromEmptySessionFile(sessionFile: string): void;
 	fork(): Promise<boolean>;
 	handoff(instr?: string): Promise<{ document: string; savedPath?: string } | undefined>;
-	dispose(): Promise<void>;
+	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
 	exportToHtml(outputPath?: string): Promise<string>;
 	effectiveExtensionRoots: unknown;
 	setTitleSystemPrompt(prompt: string | undefined): void;
@@ -304,6 +305,36 @@ describe("ACP builtin slash commands", () => {
 			"Extended context is off.",
 		]);
 	});
+
+	it.each([
+		{ overlayYaml: "extendedContext: true\n", cmd: "/extended-context off", effective: true, state: "on" },
+		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the global write.
+		{ overlayYaml: "extendedContext: null\n", cmd: "/extended-context on", effective: false, state: "off" },
+	])(
+		"names the overlay that keeps extended context $state after $cmd",
+		async ({ overlayYaml, cmd, effective, state }) => {
+			using tempDir = TempDir.createSync("@pi-extended-context-overlay-");
+			const overlay = tempDir.join("overlay.yml");
+			await Bun.write(overlay, overlayYaml);
+			// Ambient overlays would join the layers under test.
+			const previousConfigFiles = process.env.PI_CONFIG_FILES;
+			delete process.env.PI_CONFIG_FILES;
+			try {
+				const { output, runtime } = createRuntime();
+				runtime.settings = await Settings.loadReadOnly({
+					agentDir: tempDir.join("agent"),
+					cwd: tempDir.path(),
+					configFiles: [overlay],
+				});
+				expect(await executeAcpBuiltinSlashCommand(cmd, runtime)).toEqual({ consumed: true });
+				expect(cfgExtendedContext.get(runtime.settings)).toBe(effective);
+				expect(output).toEqual([`Extended context stays ${state}: the --config overlay overrides it.`]);
+			} finally {
+				if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+				else process.env.PI_CONFIG_FILES = previousConfigFiles;
+			}
+		},
+	);
 
 	it("forces a tool and returns remaining prompt text", async () => {
 		const { output, runtime } = createRuntime();
@@ -1142,6 +1173,32 @@ describe("wave 3 commands", () => {
 		}
 	});
 
+	it("/move: refreshes skills only through the plugin reload, so reload handlers run once", async () => {
+		const { runtime, session } = createRuntime();
+		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-move-reload-once-"));
+		const originalProjectDir = process.cwd();
+		// Every headless reloadPlugins() implementation refreshes skills, and a
+		// skill refresh emits resources_discover (reason "reload"). A second
+		// refresh from /move itself ran each reload handler twice (PR #9379 review).
+		const sessionWithRefresh = session as typeof session & { refreshSkills: () => Promise<void> };
+		sessionWithRefresh.refreshSkills = async () => {};
+		const refreshSkills = spyOn(sessionWithRefresh, "refreshSkills");
+		const refreshSkillsAndCommands = spyOn(session, "refreshSkillsAndCommands");
+		const reloadPlugins = spyOn(runtime, "reloadPlugins");
+
+		try {
+			const result = await executeAcpBuiltinSlashCommand(`/move ${targetDir}`, runtime);
+
+			expect(result).toEqual({ consumed: true });
+			expect(reloadPlugins).toHaveBeenCalledTimes(1);
+			expect(refreshSkills).not.toHaveBeenCalled();
+			expect(refreshSkillsAndCommands).not.toHaveBeenCalled();
+		} finally {
+			setProjectDir(originalProjectDir);
+			await fs.rm(targetDir, { recursive: true, force: true });
+		}
+	});
+
 	// /wt
 	it("/wt: refuses outside a git checkout", async () => {
 		const { output, runtime, fakeSessionManager } = createRuntime();
@@ -1703,7 +1760,10 @@ describe("wave 5 — adapters and polish", () => {
 });
 
 describe("/move preflight flush", () => {
-	it("disposes the session when headless workspace rollback cannot recover", async () => {
+	it("disposes the session with a stop of its jobs when headless workspace rollback cannot recover", async () => {
+		// If this regresses, the failed move's end of the session cuts off its jobs and those of the idle subagents its
+		// end releases, as a process exit does, though the process goes on: their subagents record a process exit that
+		// did not happen, and `omp --restore` relaunches their turns.
 		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-move-fatal-"));
 		const originalProjectDir = getProjectDir();
 		const { output, runtime, session } = createRuntime();
@@ -1716,6 +1776,7 @@ describe("/move preflight flush", () => {
 
 			expect(result).toEqual({ consumed: true });
 			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(dispose).toHaveBeenCalledWith({ ownedJobsEnd: "stop" });
 			expect(output.some(text => text.includes("failed to re-align workspace"))).toBe(true);
 		} finally {
 			reloadForCwd.mockRestore();

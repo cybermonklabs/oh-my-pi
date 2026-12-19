@@ -8,6 +8,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession, type AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -15,7 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as titleDriftClassifier from "@oh-my-pi/pi-coding-agent/session/title-drift-classifier";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
+import { setInteractiveHost, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 type ObservedPromptCall = {
@@ -112,6 +113,7 @@ describe("AgentSession eager todo enforcement", () => {
 	): Promise<void> {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const useThink = settingsOverride.externalThinking === true;
 
 		const modelRegistry = sharedModelRegistry;
 		const settings = Settings.isolated({
@@ -141,13 +143,15 @@ describe("AgentSession eager todo enforcement", () => {
 			parameters: type({}),
 			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
 		};
+		const mockThinkTool: AgentTool = { ...mockBashTool, name: "think", label: "Think" };
+		const tools = [todoTool, mockBashTool, ...(useThink ? [mockThinkTool] : [])];
 
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: {
-				model,
+				model: useThink ? { ...model, reasoning: false } : model,
 				systemPrompt: ["Test"],
-				tools: [todoTool, mockBashTool],
+				tools,
 				messages: [],
 			},
 			convertToLlm,
@@ -182,6 +186,7 @@ describe("AgentSession eager todo enforcement", () => {
 			[todoTool.name, todoTool as unknown as AgentTool],
 			[mockBashTool.name, mockBashTool],
 		]);
+		if (useThink) toolRegistry.set(mockThinkTool.name, mockThinkTool);
 
 		session = new AgentSession({
 			agent,
@@ -246,6 +251,30 @@ describe("AgentSession eager todo enforcement", () => {
 		else Bun.env.PI_NO_TITLE = previousNoTitle;
 		tempDir.removeSync();
 	});
+
+	it.each([
+		{ externalThinking: false, expected: "todo" },
+		{ externalThinking: true, expected: "think" },
+	])(
+		"gives a tagged opener the ordinary eager $expected choice and observation",
+		async ({ externalThinking, expected }) => {
+			await recreateSession({ externalThinking });
+			const observation: string[] = [];
+			const settled = Promise.withResolvers<void>();
+			session.setIrcWakeTurnObserver(records => {
+				observation.push(...records.map(getMessageText));
+				return () => settled.resolve();
+			});
+			expect(await sendSessionUserInput(session, "list all work trees", { tag: "bridge-msg-1" })).toEqual({
+				handled: "prompt",
+			});
+			await withTimeout(settled.promise, 2_000, "opening prompt was not observed");
+			expect(observedCalls[0]?.toolChoice).toBe(expected);
+			expect(observation).toEqual(["list all work trees"]);
+			expect(session.toolChoiceQueue.inspect()).not.toContain("eager-todo");
+			expect(session.toolChoiceQueue.inspect()).not.toContain("external-thinking");
+		},
+	);
 
 	it("prepends a hidden eager todo reminder without repeating the prompt text", async () => {
 		await session.prompt("list all work trees");
@@ -526,29 +555,35 @@ describe("AgentSession eager todo enforcement", () => {
 	it("does not refresh todo-init titles for headless subagent sessions", async () => {
 		// Issue #5910: a subagent (agentKind "sub") in a non-interactive host has no
 		// operator-visible title, so a todo-init replan refresh only wastes a
-		// tiny-model LLM call. isInteractiveHost() defaults false under bun test.
-		await recreateSession({ "title.refreshOnReplan": true }, { agentKind: "sub" });
-		await session.setSessionName("Old auto title", "auto");
-		const priorUser: AgentMessage = {
-			role: "user",
-			content: "rework parser diagnostics",
-			timestamp: Date.now() - 1,
-		};
-		session.agent.appendMessage(priorUser);
-		session.sessionManager.appendMessage(priorUser);
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple");
-		scriptedResponses = [
-			createToolCallAssistantMessage("todo", {
-				op: "init",
-				list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
-			}),
-			createAssistantMessage("todo initialized"),
-		];
+		// tiny-model LLM call. The host flag is process-wide and another file in the
+		// same process may have left it set, so the case pins the headless host itself.
+		const previousInteractiveHost = setInteractiveHost(false);
+		try {
+			await recreateSession({ "title.refreshOnReplan": true }, { agentKind: "sub" });
+			await session.setSessionName("Old auto title", "auto");
+			const priorUser: AgentMessage = {
+				role: "user",
+				content: "rework parser diagnostics",
+				timestamp: Date.now() - 1,
+			};
+			session.agent.appendMessage(priorUser);
+			session.sessionManager.appendMessage(priorUser);
+			const completeSimpleMock = vi.spyOn(ai, "completeSimple");
+			scriptedResponses = [
+				createToolCallAssistantMessage("todo", {
+					op: "init",
+					list: [{ phase: "Parser", items: ["Replan parser diagnostics"] }],
+				}),
+				createAssistantMessage("todo initialized"),
+			];
 
-		await session.prompt("replan parser diagnostics");
+			await session.prompt("replan parser diagnostics");
 
-		expect(completeSimpleMock).not.toHaveBeenCalled();
-		expect(session.sessionManager.getSessionName()).toBe("Old auto title");
+			expect(completeSimpleMock).not.toHaveBeenCalled();
+			expect(session.sessionManager.getSessionName()).toBe("Old auto title");
+		} finally {
+			setInteractiveHost(previousInteractiveHost);
+		}
 	});
 
 	it("refreshes and cards todo-init titles for a subagent focusable in an interactive host", async () => {

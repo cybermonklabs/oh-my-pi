@@ -6,6 +6,7 @@ import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction/ope
 import type { AssistantMessage, Model, OpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -14,6 +15,7 @@ import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-u
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -105,6 +107,22 @@ describe("AgentSession advisor context maintenance", () => {
 			model === primaryMock ? "test-key" : undefined,
 		);
 		return { advisor, advisorMock, modelRegistry, settings };
+	}
+
+	/**
+	 * Rebuilds the advisor on `model` as its requested model, the model its `advisor` role names in `available`:
+	 * each batch's route hook serves that model, and its maintenance fits the history to it. Writing the advisor
+	 * agent's model directly (`Agent.setModel`) installs a route no batch is served on.
+	 */
+	function requestAdvisorModel(harness: MaintenanceHarness, model: Model, available: Model[]): Agent {
+		vi.spyOn(harness.modelRegistry, "getAvailable").mockReturnValue(available);
+		harness.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.setAdvisorEnabled(false);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be active");
+		expect(`${advisor.state.model.provider}/${advisor.state.model.id}`).toBe(`${model.provider}/${model.id}`);
+		return advisor;
 	}
 
 	function usageAnchor(advisorMock: MockModel, timestamp: number, cost = 0): AssistantMessage {
@@ -260,8 +278,9 @@ describe("AgentSession advisor context maintenance", () => {
 			provider: "anthropic",
 			contextWindow: CONTEXT_WINDOW + 1,
 		});
-		const { advisor, advisorMock, modelRegistry } = createHarness(`${promotion.provider}/${promotion.id}`, true);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+		const harness = createHarness(`${promotion.provider}/${promotion.id}`, true);
+		const { advisorMock, modelRegistry } = harness;
+		const advisor = requestAdvisorModel(harness, advisorMock, [advisorMock, promotion]);
 		const credentialStarted = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
 		const credentialReturned = Promise.withResolvers<void>();
@@ -321,11 +340,9 @@ describe("AgentSession advisor context maintenance", () => {
 			}),
 			toolSchemasInContext: false,
 		};
-		const { advisor, advisorMock, modelRegistry, settings } = createHarness(
-			`${promotion.provider}/${promotion.id}`,
-			true,
-		);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+		const harness = createHarness(`${promotion.provider}/${promotion.id}`, true);
+		const { advisorMock, modelRegistry, settings } = harness;
+		const advisor = requestAdvisorModel(harness, advisorMock, [advisorMock, promotion]);
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		const seed: AgentMessage = { role: "user", content: "stored advisor message", timestamp: 1 };
 		advisor.state.messages.push(seed);
@@ -492,6 +509,98 @@ describe("AgentSession advisor context maintenance", () => {
 		}
 	});
 
+	// The advisor's overflow compaction walks its candidates as one operation: after a refusal by a route the
+	// refusal skip covers (OpenAI, or a family the catalog cannot tell, as here), the next such candidate gets none
+	// of the advisor history and the walk goes on to a known other family (Claude).
+	it("walks the advisor overflow compaction past the next skipped-family candidate after a cyber_policy refusal", async () => {
+		registerMockApi();
+		const isCompaction = (context: { messages: unknown }) =>
+			JSON.stringify(context.messages).includes("<conversation>");
+		const primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] });
+		const advisorMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			handler: context =>
+				isCompaction(context)
+					? { stopReason: "error", errorMessage: "cyber_policy: flagged for possible cybersecurity risk." }
+					: { content: ["advisor reviewed current update"] },
+		});
+		const unknownFallback = createMockModel({
+			id: "advisor-compaction-fallback",
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			handler: { content: ["unexpected summary"] },
+		});
+		const claudeFallback = createMockModel({
+			id: "claude-sonnet-4-5",
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			handler: { content: ["claude advisor summary"] },
+		});
+		expect(advisorMock.identity.class).toBe("unknown");
+		expect(unknownFallback.identity.class).toBe("unknown");
+		expect(claudeFallback.identity.class).toBe("anthropic");
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "1",
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"contextPromotion.enabled": false,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		});
+		// Registered before the session's refusal guard, this probe sees every call that reaches the checkpoint.
+		const attempted: string[] = [];
+		const removeProbe = addModelCallGuard({
+			refuse: model => {
+				attempted.push(model.id);
+				return undefined;
+			},
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorTools: [],
+			advisorStreamFn: advisorMock.stream,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent");
+		advisor.setModel(advisorMock);
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisorMock, unknownFallback, claudeFallback]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		// The walk's candidates, in order: the refusing advisor model, a skipped-family candidate, then Claude.
+		vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
+			advisorMock,
+			unknownFallback,
+			claudeFallback,
+		]);
+		advisor.state.messages.push(
+			usageAnchor(advisorMock, Date.now() - 2_000),
+			usageAnchor(advisorMock, Date.now() - 1_000),
+		);
+
+		try {
+			await session.prompt("small current update");
+			await session.waitForIdle();
+		} finally {
+			removeProbe();
+		}
+
+		const compactionCalls = (mock: MockModel) => mock.calls.filter(call => isCompaction(call.context)).length;
+		expect(compactionCalls(advisorMock)).toBe(1);
+		expect(compactionCalls(unknownFallback)).toBe(0);
+		expect(compactionCalls(claudeFallback)).toBeGreaterThan(0);
+		// The walk dropped the skipped-family candidate before trying it: no call to it reached the checkpoint.
+		expect(attempted).not.toContain(unknownFallback.id);
+	});
+
 	it.each([true, false])(
 		"replays consecutive native compactions when the reader's native endpoint is enabled=%s",
 		async readerNativeEnabled => {
@@ -578,7 +687,8 @@ describe("AgentSession advisor context maintenance", () => {
 		"uses a portable summary when an %s Anthropic-API advisor targets native OpenAI compaction",
 		async provider => {
 			registerMockApi();
-			const { advisor, advisorMock, modelRegistry, settings } = createHarness();
+			const harness = createHarness();
+			const { advisorMock, modelRegistry, settings } = harness;
 			const summarizer = createMockModel({
 				id: "foreign-native-summarizer",
 				provider: "openai",
@@ -591,9 +701,8 @@ describe("AgentSession advisor context maintenance", () => {
 				contextWindow: CONTEXT_WINDOW,
 				compactionModel: `${summarizer.provider}/${summarizer.id}`,
 			};
-			advisor.setModel(active);
+			const advisor = requestAdvisorModel(harness, active, [active, summarizer]);
 			cfgCompactionKeepRecentTokens.set(settings, 1);
-			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([active, summarizer]);
 			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 			advisor.state.messages.push(
 				{ role: "user", content: "archived readable decision", timestamp: Date.now() - 3_000 },

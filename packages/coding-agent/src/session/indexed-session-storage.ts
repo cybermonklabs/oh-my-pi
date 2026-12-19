@@ -1,22 +1,25 @@
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
-import { toError } from "@oh-my-pi/pi-utils";
+import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
+import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
+	artifactsKeyPrefix,
 	byteLimit,
 	byteOffset,
 	byteWindow,
-	childDirNames,
-	childKeyName,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
+	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
-import { eexist, enoent } from "./session-storage-errors";
+import { assertStoredSessionRange } from "./session-entry-ranges";
+import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
 	overlayTitleSlotPrefix,
@@ -34,6 +37,39 @@ export interface SessionStorageIndexEntry {
 }
 
 /**
+ * Each prefix of `dirs` includes every stored path starting with it: a directory and separator or a file-name
+ * stem. `paths` names individual keys. SQL reads prefixes by key range; Redis currently scans with MATCH.
+ */
+export interface SessionStorageBackendScope {
+	readonly dirs: readonly string[];
+	readonly paths: readonly string[];
+}
+
+/**
+ * {@link SessionStorageBackend.loadIndexAndFindPathsById}'s answer, from one read: `rows`, a scope's rows as
+ * {@link SessionStorageBackend.loadIndex} gives them, and `found`, an id's files as
+ * {@link SessionStorageBackend.findPathsById} answers (`undefined` where the backend may read no id table).
+ */
+export interface SessionStorageScopeWithIds {
+	rows: Iterable<SessionStorageIndexEntry>;
+	found: SessionStorageIndexEntry[] | undefined;
+}
+
+/**
+ * The key a session-store measurement run (`scripts/session-store-harness`) or `sql-session-scoped-load.test.ts`
+ * puts its in-process listing counters under on `globalThis`, when it runs.
+ */
+const MEASUREMENT_COUNTERS = Symbol.for("omp.session-store-harness");
+
+/** Count `n` index keys a listing visited toward a measurement run's counters; nothing without one. */
+function reportKeysVisited(n: number): void {
+	const counters = (globalThis as Record<symbol, { visitKeys?: (n: number) => void } | undefined>)[
+		MEASUREMENT_COUNTERS
+	];
+	counters?.visitKeys?.(n);
+}
+
+/**
  * The title metadata a backend read returns with the bytes it read, from the
  * same snapshot of the session: `undefined` when the session records none (no
  * title update or titled full write set it). A title update with an empty
@@ -42,10 +78,14 @@ export interface SessionStorageIndexEntry {
  */
 export type SessionStorageReadTitle = SessionTitleUpdate | undefined;
 
-/** {@link SessionStorageBackend.readFull}: the stored text as it is, and the title metadata stored with it. */
+/**
+ * {@link SessionStorageBackend.readFull}: the stored text as it is, and the title metadata stored with it; with
+ * {@link SessionStorageBackend.readsStoredRows}, also the session's stored time from the same read.
+ */
 export interface SessionStorageFullRead {
 	text: string;
 	title: SessionStorageReadTitle;
+	mtimeMs?: number;
 }
 
 /** {@link SessionStorageBackend.readFrom}: stored bytes as they are, the session's stored size, and its title metadata. */
@@ -62,6 +102,20 @@ export interface SessionStorageStoredWindow {
 }
 
 /**
+ * What {@link SessionStorageBackend.readChunks} yields first, before any
+ * byte: the title metadata of the snapshot its bytes come from, and, with
+ * {@link SessionStorageBackend.readsStoredRows}, that snapshot's stored size
+ * and time.
+ */
+export interface SessionStorageChunksStart {
+	readonly title: SessionStorageReadTitle;
+	readonly stored?: { readonly size: number; readonly mtimeMs: number };
+}
+
+/** An item of {@link SessionStorageBackend.readChunks}: its start record, then stored bytes. */
+export type SessionStorageChunk = SessionStorageChunksStart | Uint8Array;
+
+/**
  * A store of session files under {@link IndexedSessionStorage}. Every read
  * returns the bytes as they are stored, with the title metadata the store
  * holds for the session from the same snapshot as those bytes: the storage
@@ -70,20 +124,82 @@ export interface SessionStorageStoredWindow {
  */
 export interface SessionStorageBackend {
 	init(): Promise<void>;
-	/** Every session the store holds, with its size and time; no title. */
-	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>>;
+	/**
+	 * Every session the store holds, with its size and time; no title. With
+	 * `scope`, only the sessions it names: each directory prefix of `dirs` (a
+	 * directory followed by a path separator) and every path under it, at any
+	 * depth, and each path of `paths` the store holds. A backend reads a scope
+	 * only when it sets {@link scopeReads}.
+	 */
+	loadIndex(scope?: SessionStorageBackendScope): Promise<Iterable<SessionStorageIndexEntry>>;
+	/**
+	 * How {@link loadIndex} reads a scope: `"range"` accepts bounded prefixes (SQL key ranges, or Redis cursor
+	 * scans with MATCH); `"scan"` reads each path by key but a directory only by reading past every row
+	 * (PostgreSQL where the
+	 * session table has no index on `path COLLATE "C"`), so the storage loads
+	 * every session at its first directory load instead. Unset: the backend
+	 * reads no scope (an SDK's own store written before scopes), and the
+	 * storage loads every session when it opens and at each refresh, and
+	 * answers every synchronous call from that, as it always has.
+	 */
+	readonly scopeReads?: "range" | "scan";
+	/**
+	 * Set when {@link readFull} gives the session's stored time with its bytes, and the start record of
+	 * {@link readChunks} its stored size and time, each from the read that gives the bytes: the row a scoped
+	 * {@link loadIndex} of the path would give. The storage then reads a path afresh with its bytes
+	 * ({@link IndexedSessionStorage.readTextRefreshing}, {@link IndexedSessionStorage.readChunksRefreshing}).
+	 * Only a backend with {@link readChunks} and {@link scopeReads} `"range"` sets it.
+	 */
+	readonly readsStoredRows?: boolean;
+	/**
+	 * Whether a claim of this store still holds `path` (SQL storage's leased paths): the storage keeps its view of
+	 * a path a claim holds when the last session that held the path lets it go
+	 * ({@link IndexedSessionStorage.releasePath}). A backend without claims omits it.
+	 */
+	claimsPath?(path: string): boolean;
 	/** The stored text and its title metadata, from one read; `null` when `path` holds no session. */
 	readFull(path: string): Promise<SessionStorageFullRead | null>;
+	/**
+	 * Optional capped form used only by the refreshing loader: return the full read below `maxBytes`, or
+	 * only the newly observed size and time at or above it, never returning a large body to the process.
+	 * Absence and read errors follow `readFull`. Existing backends need not implement it.
+	 */
+	readFullCapped?(
+		path: string,
+		maxBytes: number,
+	): Promise<SessionStorageFullRead | { size: number; mtimeMs: number } | null>;
 	/**
 	 * At most the first `prefixBytes` and the last `suffixBytes` of the
 	 * stored bytes, as text, and the title metadata, from one read. Each count
 	 * is one {@link normalizeByteLimit} gave: a whole number, 0 for no window.
+	 * With `keepBom`, decoding the head keeps a leading U+FEFF as stored text,
+	 * so a header check does not accept a header the id rows reject.
 	 */
 	readSlices(
 		path: string,
 		prefixBytes: number,
 		suffixBytes: number,
+		keepBom?: boolean,
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]>;
+	/**
+	 * {@link readSlices}' head window, `prefixBytes` of the stored bytes as text, of each of `paths`, with
+	 * its title metadata; SQL reads up to 100 paths per statement. A path that holds no session is left out.
+	 * Optional: without it the storage reads each head with {@link readSlices}.
+	 */
+	readHeads?(
+		paths: readonly string[],
+		prefixBytes: number,
+	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>>;
+	/**
+	 * {@link readHeads} with a leading U+FEFF kept, as {@link readSlices} with
+	 * `keepBom` reads the stored head. Optional and separate from the display
+	 * decoding of {@link readHeads}: without it stored heads use per-file
+	 * {@link readSlices} with `keepBom`, even when {@link readHeads} exists.
+	 */
+	readStoredHeads?(
+		paths: readonly string[],
+		prefixBytes: number,
+	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>>;
 	/**
 	 * A window of the stored bytes, the session's stored size in bytes, and
 	 * its title metadata, all from one read of the backing store; `null` when
@@ -102,6 +218,25 @@ export interface SessionStorageBackend {
 		maxBytes: number | undefined,
 		titled: SessionStorageStoredWindow,
 	): Promise<SessionStorageWindowRead | null>;
+	/** Exact stored UTF-8 line ranges: the backing store fetches no byte outside `[start, start + bytes)`. */
+	readRange?(path: string, start: number, bytes: number): Promise<Uint8Array | null>;
+	/**
+	 * A {@link SessionStorageChunksStart} with the session's title metadata,
+	 * then the stored bytes from byte `fromByte` to the end, as chunks in
+	 * order, all from the snapshot the start record describes (or the read
+	 * fails as a conflict): what {@link readFull} returns from that offset,
+	 * without holding it whole. With `maxBytes` (a whole number
+	 * {@link byteLimit} gave), at most that many of them, and the store
+	 * fetches no stored byte past them, except Redis, which may fetch up to 3
+	 * so that the last character its window decodes stays whole, and yields
+	 * none of them. A backend that ignores `maxBytes` (one written before it)
+	 * may fetch and yield bytes past it: the storage's stored view yields none
+	 * of them and closes the read at the first chunk that crosses the limit,
+	 * though the backend may have fetched more by then. Iterating rejects
+	 * with ENOENT when `path` holds no session. Optional: without it the
+	 * storage has no readChunks, and its callers read the whole text.
+	 */
+	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -109,6 +244,24 @@ export interface SessionStorageBackend {
 	writeFull(
 		path: string,
 		content: string,
+		mtimeMs: number,
+		title?: SessionTitleUpdate,
+		expectedSize?: number | null,
+	): Promise<void>;
+	/**
+	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
+	 * without holding them whole; the same size check, and the content replaced
+	 * all at once. Read the stream until it reports done before committing,
+	 * also once `byteLength` bytes have come: the storage checks a guarded
+	 * rewrite's commit guard again at that end, and fails the stream when the
+	 * guard no longer passes. A stream that fails or yields a different byte
+	 * count replaces nothing. Optional: without it the storage passes one
+	 * string to {@link writeFull} and keeps no spool for a rewrite.
+	 */
+	writeFullStream?(
+		path: string,
+		chunks: AsyncIterable<Uint8Array>,
+		byteLength: number,
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
@@ -122,25 +275,77 @@ export interface SessionStorageBackend {
 	 */
 	append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void>;
 	/**
+	 * Append `lines`, in order, as one write that stores all of them or none.
+	 * `expectedSize` is the size this store's index held for `path` before the
+	 * first line, checked once as {@link append} checks it; `mtimeMs` is the
+	 * last line's. Throw {@link SessionAppendBatchRolledBackError} only when
+	 * the write is known to have stored none of them (its transaction rolled
+	 * back before COMMIT): the storage then appends them again, one
+	 * {@link append} each, each line taking its own outcome. Any other error
+	 * fails every line, and none is appended again. Optional: without it the
+	 * storage appends a path's queued lines one {@link append} each.
+	 */
+	appendBatch?(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void>;
+	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
 	 * `ENOENT`, writing nothing, when the store holds no session at `path`.
 	 */
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	/**
-	 * Remove each of `paths` with its time and title metadata, and with `dir`
-	 * (a key prefix ending in `/`) every key under it that the shared store
-	 * holds when the removal runs, including ones another client committed
-	 * after this store last refreshed.
+	 * Remove `paths`. With `dir` (a key prefix ending in `/`), SQL backends
+	 * and Redis with a done path index also remove rows found under it when
+	 * the removal takes its locks. Redis without a done index removes only
+	 * `paths`. A later row is kept whole, with its parts, id row and references.
 	 */
 	remove(paths: string[], dir?: string): Promise<void>;
 	/**
-	 * Move `src`'s bytes, time and title metadata to `dst`, replacing what
-	 * `dst` held. With `noReplace` a `dst` the shared store holds, including
-	 * one another client commits while the move runs, makes it reject with
-	 * `EEXIST` naming `dst` and change neither path.
+	 * Move `src` to `dst`, replacing `dst`. With `noReplace` a `dst` the shared
+	 * store holds, including one another client commits while the move runs,
+	 * makes it reject with `EEXIST` naming `dst` and change neither path.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	/**
+	 * The stored files whose id row names `id` (in lower case), each with its
+	 * size and time: see {@link SessionStorage.findPathsById}. `undefined` when
+	 * the backend keeps no id table. Optional: a backend without it keeps none.
+	 */
+	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * The stored files whose id row's id starts with `prefix`: see
+	 * {@link SessionStorage.findPathsByIdPrefix}, whose rule for `prefix` the
+	 * backend applies. Optional, as {@link findPathsById} is.
+	 */
+	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * {@link loadIndex} of `scope` and {@link findPathsById} of `id`, both from one read of the store, in which the
+	 * backend decides afresh, at every call, whether its id table may be read (Redis: the path index's mark, read in
+	 * the script that reads the rows). Optional: without it the storage makes the two reads. Only a backend with
+	 * {@link scopeReads} `"range"` implements it.
+	 * When `found` is undefined, `rows` also includes every path under `fallbackDirs`, each a directory key prefix.
+	 */
+	loadIndexAndFindPathsById?(
+		scope: SessionStorageBackendScope,
+		id: string,
+		fallbackDirs: readonly string[],
+	): Promise<SessionStorageScopeWithIds>;
+}
+
+/**
+ * {@link SessionStorageBackend.appendBatch} stored none of its lines: its
+ * transaction rolled back before COMMIT (a statement failed, such as the size
+ * check, whose error is `cause`). The storage appends the lines again one at
+ * a time, so each takes the outcome it would have had alone. Never leaves the
+ * storage.
+ */
+export class SessionAppendBatchRolledBackError extends Error {
+	readonly path: string;
+
+	constructor(path: string, cause: unknown) {
+		super(`Session append batch to ${path} rolled back before its commit: ${toError(cause).message}`, { cause });
+		this.name = "SessionAppendBatchRolledBackError";
+		this.path = path;
+	}
 }
 
 /**
@@ -153,8 +358,8 @@ interface IndexEntry {
 	mtimeMs: number;
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
-	 * removed the path before the removal reported its failure (a reply lost
-	 * after the store ran it), so only a later full write confirms it again.
+	 * deleted part of the path (Redis deletes the file key before the
+	 * metadata), so only a later full write confirms it again.
 	 */
 	unconfirmed?: true;
 }
@@ -169,6 +374,19 @@ interface EnqueueOptions {
 	 * superseding title update over a failed one).
 	 */
 	abortOnPredecessorFailure?: boolean;
+	/**
+	 * With {@link abortOnPredecessorFailure}: run when a predecessor's failure
+	 * skips the task, just before the operation rejects with that failure.
+	 */
+	onAbort?: (error: unknown) => void;
+}
+
+/** An asynchronous write's places in its paths' write order ({@link IndexedSessionStorage}'s `#reserveAsyncWrite`). */
+interface AsyncWriteReservation {
+	/** Resolves once the write's turn comes; rejects when a backend operation it waits for failed. */
+	readonly turn: Promise<void>;
+	/** Called once the write has settled or given up: the writes behind it may go once those ahead of it have. */
+	readonly release: () => void;
 }
 
 /** Optimistic index entry a queued append installed, kept for failure rollback. */
@@ -179,7 +397,122 @@ interface IndexAppend {
 	removal?: true;
 }
 
+/**
+ * A line queued on a path's append batch: its optimistic index frame, the
+ * error of the writer that queued it, and its own outcome, which settles its
+ * frame and its bytes of its store's queued appends ({@link AppendAdmission}).
+ */
+interface QueuedLine {
+	/**
+	 * The line. A batch appended one line at a time empties it as its own
+	 * write lands ({@link IndexedSessionStorage}'s `#appendLines`).
+	 */
+	line: string;
+	/** The line's UTF-8 byte length. */
+	readonly bytes: number;
+	readonly frame: IndexAppend;
+	readonly getError: (() => Error | undefined) | undefined;
+	readonly settled: PromiseWithResolvers<void>;
+}
+
+/**
+ * Whether a batch's `lines` can go to the backend in one write with the
+ * outcome each would have alone: no line's writer has failed, and each
+ * line's size check expects the size the line before it leaves, as lines
+ * queued one after another do. A failed frame ahead of them can rebase one
+ * line's expected size; then each line goes alone.
+ */
+function appendsChain(lines: readonly QueuedLine[]): boolean {
+	let size: number | undefined;
+	for (const queued of lines) {
+		if (queued.getError?.()) return false;
+		const expected = queued.frame.previous?.size ?? 0;
+		if (size !== undefined && expected !== size) return false;
+		size = expected + queued.bytes;
+	}
+	return true;
+}
+
 const RESOLVED = Promise.resolve();
+
+/**
+ * UTF-8 bytes of appended lines that one {@link IndexedSessionStorage} holds
+ * queued and unsettled, on all of its paths together, past which its
+ * {@link IndexedSessionStorage.waitForAppendAdmission} waits. Not a hard
+ * bound: a writer queues its line whatever the queue holds, so the queue
+ * passes it by what they add while turns wait.
+ */
+const APPEND_ADMISSION_BYTES = 64 * 1024 * 1024;
+
+/**
+ * How long an admission waits before it logs a warning, once: queued lines
+ * that take this long to settle (a backend whose connection hangs) hold every
+ * turn on the store before each model request and each tool result.
+ */
+const APPEND_ADMISSION_WARN_MS = 10_000;
+
+/**
+ * One store's queued appends: the UTF-8 bytes of the lines every path of the
+ * store queued, each counted from when it queues until its backend write
+ * settles, either way; and the admissions waiting for them to fall to
+ * {@link APPEND_ADMISSION_BYTES}.
+ */
+class AppendAdmission {
+	#queuedBytes = 0;
+	readonly #waiters = new Set<() => void>();
+
+	/** Whether the queued bytes are at or under {@link APPEND_ADMISSION_BYTES}. */
+	get admits(): boolean {
+		return this.#queuedBytes <= APPEND_ADMISSION_BYTES;
+	}
+
+	queue(bytes: number): void {
+		this.#queuedBytes += bytes;
+	}
+
+	settle(bytes: number): void {
+		this.#queuedBytes -= bytes;
+		if (!this.admits) return;
+		for (const admit of this.#waiters) admit();
+		this.#waiters.clear();
+	}
+
+	/**
+	 * `undefined` at once, with nothing to await, while the queued bytes are at
+	 * or under {@link APPEND_ADMISSION_BYTES} or `signal` has fired; else a
+	 * promise that resolves once either holds.
+	 */
+	wait(signal: AbortSignal | undefined): Promise<void> | undefined {
+		if (this.admits || signal?.aborted) return undefined;
+		return this.#waitFor(signal);
+	}
+
+	async #waitFor(signal: AbortSignal | undefined): Promise<void> {
+		const queuedBytes = this.#queuedBytes;
+		const started = performance.now();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const admit = (): void => resolve();
+		this.#waiters.add(admit);
+		signal?.addEventListener("abort", admit, { once: true });
+		const slow = setTimeout(() => {
+			logger.warn("Session append admission still waiting", {
+				queuedBytes: this.#queuedBytes,
+				admissionBytes: APPEND_ADMISSION_BYTES,
+				waitMs: Math.round(performance.now() - started),
+			});
+		}, APPEND_ADMISSION_WARN_MS);
+		// The warning alone keeps no process alive.
+		slow.unref();
+		try {
+			await promise;
+		} finally {
+			clearTimeout(slow);
+			this.#waiters.delete(admit);
+			signal?.removeEventListener("abort", admit);
+		}
+		logger.debug("Session append admission waited", { queuedBytes, waitMs: Math.round(performance.now() - started) });
+	}
+}
 
 function matchesGlobSegment(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
@@ -187,18 +520,142 @@ function matchesGlobSegment(name: string, pattern: string): boolean {
 	return name === pattern;
 }
 
+/** Whether `name` can be one path segment: a key whose base name holds a separator lists in no directory. */
+function isSegment(name: string): boolean {
+	return name.length > 0 && !name.includes("/") && !name.includes("\\");
+}
+
 /**
- * Match a slash-joined index key remainder against a pattern of the same
- * shape (`"*.jsonl"`, or a wildcard project directory followed by
- * `"*.jsonl"` for the one-level cross-project case). Segment counts must
- * agree, so a direct child never matches a two-segment pattern and a
- * nested key never matches a one-segment one.
+ * The key prefix a load of the directory `dir` reads besides its resolved range: `dir` as spelled and a separator,
+ * when that is another range (a relative directory, or one with `.` or `..` segments). A session whose key spells its
+ * artifacts directory so writes its children there (`artifactKey`), and the resolved range does not hold them,
+ * so a listing of the directory would miss them. An empty spelling (the cwd) has none: it would read every absolute key.
  */
-function matchesGlob(name: string, pattern: string): boolean {
-	const nameParts = name.split("/");
-	const patternParts = pattern.split("/");
-	if (nameParts.length !== patternParts.length) return false;
-	return nameParts.every((part, i) => matchesGlobSegment(part, patternParts[i]));
+function spelledDirPrefix(dir: string): string | undefined {
+	if (dir === "") return undefined;
+	const prefix = artifactsKeyPrefix(dir);
+	return prefix === artifactsKeyPrefix(path.resolve(dir)) ? undefined : prefix;
+}
+
+/** A `..` segment: a key with one can resolve outside the directory its spelling starts with. */
+const PARENT_SEGMENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+
+/**
+ * The index's entries by path, grouped by directory, so a listing visits only
+ * the entries of the directory it lists. A key's directory is
+ * `path.resolve(path.dirname(key))`, as the listings resolve the directory
+ * they are given: keys keep the spelling their writer gave, and on Windows
+ * `/sessions/x` and the `path.join`-built `\sessions\x\…` keys list as one
+ * directory. A key-indexed store holds no directory entries, so a directory
+ * exists while a key lives below it: each directory counts the keys under
+ * each of its child directories, at any depth. The keys with a `..` segment
+ * are kept apart too ({@link climbingKeys}), so a prefix that spells one
+ * (`./n/../m/x.jsonl` starts with `./n/`) finds it though it lists elsewhere.
+ */
+class PathIndex {
+	readonly #entries = new Map<string, IndexEntry>();
+	/** The keys directly inside each directory. */
+	readonly #files = new Map<string, Set<string>>();
+	/** For each directory, the keys under each child directory that holds one, at any depth. */
+	readonly #subdirs = new Map<string, Map<string, number>>();
+	/** Raw range traversal also includes keys that directory listings cannot name. */
+	readonly #rangeFiles = new Map<string, Set<string>>();
+	readonly #rangeSubdirs = new Map<string, Map<string, number>>();
+	/** The keys with a `..` segment. */
+	readonly #climbing = new Set<string>();
+
+	has(key: string): boolean {
+		return this.#entries.has(key);
+	}
+
+	get(key: string): IndexEntry | undefined {
+		return this.#entries.get(key);
+	}
+
+	set(key: string, entry: IndexEntry): void {
+		if (!this.#entries.has(key)) {
+			this.#link(key, 1);
+			if (PARENT_SEGMENT.test(key)) this.#climbing.add(key);
+		}
+		this.#entries.set(key, entry);
+	}
+
+	delete(key: string): void {
+		if (this.#entries.delete(key)) {
+			this.#link(key, -1);
+			this.#climbing.delete(key);
+		}
+	}
+
+	keys(): IterableIterator<string> {
+		return this.#entries.keys();
+	}
+
+	/** The keys with a `..` segment, which may list outside the directory their spelling starts with. */
+	climbingKeys(): ReadonlySet<string> {
+		return this.#climbing;
+	}
+
+	/** The keys directly inside `dir`, a resolved directory. */
+	filesIn(dir: string): ReadonlySet<string> | undefined {
+		return this.#files.get(dir);
+	}
+
+	/** The names of the child directories of `dir`, a resolved directory, that hold a key at any depth. */
+	dirsIn(dir: string): ReadonlyMap<string, number> | undefined {
+		return this.#subdirs.get(dir);
+	}
+
+	/** Every key resolving under `dir`, including keys excluded from public directory listings. */
+	keysUnder(dir: string): string[] {
+		const out: string[] = [];
+		const pending = [dir];
+		for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+			const files = this.#files.get(next);
+			if (files) for (const file of files) out.push(file);
+			const rangeFiles = this.#rangeFiles.get(next);
+			if (rangeFiles) for (const file of rangeFiles) out.push(file);
+			const children = this.#subdirs.get(next);
+			if (children) for (const name of children.keys()) pending.push(path.join(next, name));
+			const rangeChildren = this.#rangeSubdirs.get(next);
+			if (rangeChildren) {
+				for (const name of rangeChildren.keys()) if (!children?.has(name)) pending.push(path.join(next, name));
+			}
+		}
+		return out;
+	}
+
+	/** Add (`delta` 1) or drop (-1) `key` in its directory's files and in its ancestors' child counts. */
+	#link(key: string, delta: 1 | -1): void {
+		const dir = path.resolve(path.dirname(key));
+		const filesByDir = isSegment(path.basename(key)) ? this.#files : this.#rangeFiles;
+		const files = filesByDir.get(dir);
+		if (delta === 1) {
+			if (files) files.add(key);
+			else filesByDir.set(dir, new Set([key]));
+		} else if (files) {
+			files.delete(key);
+			if (files.size === 0) filesByDir.delete(dir);
+		}
+		let listable = true;
+		for (let child = dir; ;) {
+			const parent = path.dirname(child);
+			const name = path.basename(child);
+			if (parent === child) return;
+			listable &&= isSegment(name);
+			const subdirs = listable ? this.#subdirs : this.#rangeSubdirs;
+			const counts = subdirs.get(parent);
+			const count = (counts?.get(name) ?? 0) + delta;
+			if (count > 0) {
+				if (counts) counts.set(name, count);
+				else subdirs.set(parent, new Map([[name, count]]));
+			} else if (counts) {
+				counts.delete(name);
+				if (counts.size === 0) subdirs.delete(parent);
+			}
+			child = parent;
+		}
+	}
 }
 
 function byteLength(text: string): number {
@@ -245,14 +702,205 @@ function uniquePaths(paths: readonly string[]): string[] {
 	return out;
 }
 
+/** The stored bytes a backend's chunked read yields, without its start record. */
+async function* storedChunks(read: AsyncIterable<SessionStorageChunk>): AsyncGenerator<Uint8Array> {
+	for await (const item of read) if (item instanceof Uint8Array) yield item;
+}
+
+/**
+ * The items of a backend's stored read (its start record, then its stored
+ * bytes) with at most `maxBytes` stored bytes in all. A read that keeps to
+ * the limit goes through as it is and ends itself, so the checks a backend
+ * runs where its read ends run as they do without this. A read that yields
+ * past it (a backend that ignores the limit) is closed at the first chunk
+ * that crosses it; once the close settles, that chunk's bytes before the
+ * limit follow as a view of it, so a check the close runs fails the read
+ * before they go out.
+ */
+async function* storedChunksWithin(
+	read: AsyncIterable<SessionStorageChunk>,
+	maxBytes: number,
+): AsyncGenerator<SessionStorageChunk> {
+	let left = maxBytes;
+	let last: Uint8Array | undefined;
+	for await (const item of read) {
+		if (item instanceof Uint8Array) {
+			if (item.byteLength > left) {
+				last = item.subarray(0, left);
+				break;
+			}
+			left -= item.byteLength;
+		}
+		yield item;
+	}
+	if (last && last.byteLength > 0) yield last;
+}
+
+/**
+ * The bytes from `fromByte` of a backend's chunked read from there (its
+ * start record, then its stored chunks), as {@link IndexedSessionStorage}'s
+ * `readText` gives them: with the read's title, the title slot it makes is
+ * the first {@link SESSION_TITLE_SLOT_BYTES} bytes, over whatever is stored
+ * there (a body shorter than the slot reads as the slot alone), and the
+ * stored bytes follow from there on; without one, the stored bytes as they
+ * are. The bytes before `fromByte` are never read.
+ */
+async function* titledChunks(read: AsyncIterable<SessionStorageChunk>, fromByte: number): AsyncGenerator<Uint8Array> {
+	const titled = titledBytes(fromByte);
+	for await (const item of read) {
+		const bytes = titled(item);
+		if (bytes) yield bytes;
+	}
+}
+
+/**
+ * {@link titledChunks} one item at a time: for each item of a backend's
+ * chunked read from `fromByte`, in order, the bytes it gives in its place,
+ * `undefined` for none. A reader that loads the stored bytes takes from the
+ * same read the bytes a titled read gives.
+ */
+export function titledBytes(fromByte: number): (item: SessionStorageChunk) => Uint8Array | undefined {
+	// The stored bytes the slot stands in for that are still to come.
+	let skip = 0;
+	return item => {
+		if (!(item instanceof Uint8Array)) {
+			if (!item.title || fromByte >= SESSION_TITLE_SLOT_BYTES) return undefined;
+			skip = SESSION_TITLE_SLOT_BYTES - fromByte;
+			return Buffer.from(serializeTitleSlot(item.title), "utf-8").subarray(fromByte);
+		}
+		if (skip >= item.byteLength) {
+			skip -= item.byteLength;
+			return undefined;
+		}
+		const shown = skip > 0 ? item.subarray(skip) : item;
+		skip = 0;
+		return shown;
+	};
+}
+
+/**
+ * {@link SessionStorage.readChunks} of `titled`, the read without a view, and `stored`, the read with `"stored"`,
+ * which alone takes a limit.
+ */
+function chunkReads(
+	titled: (path: string, fromByte: number) => AsyncIterable<Uint8Array>,
+	stored: (path: string, fromByte: number, maxBytes: number | undefined) => AsyncIterable<SessionStorageChunk>,
+): NonNullable<SessionStorage["readChunks"]> {
+	function reads(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	function reads(
+		path: string,
+		fromByte: number,
+		view: "stored",
+		maxBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
+	function reads(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk> {
+		return view === "stored" ? stored(path, fromByte, maxBytes) : titled(path, fromByte);
+	}
+	return reads;
+}
+
+/** A chunked read whose first item, its start record, was read already: that item, then the rest of `rest`. */
+async function* resumedChunks(
+	first: SessionStorageChunk,
+	rest: AsyncIterator<SessionStorageChunk>,
+): AsyncGenerator<SessionStorageChunk> {
+	yield first;
+	for (let next = await rest.next(); !next.done; next = await rest.next()) yield next.value;
+}
+
+/** {@link SessionStorage.readTextRefreshing} of `stored`, a refreshing whole read as stored: its display text, or with `"stored"` the read. */
+function refreshingTextReads(
+	stored: (path: string) => Promise<SessionStorageFullRead>,
+): NonNullable<SessionStorage["readTextRefreshing"]> {
+	function reads(path: string): Promise<string>;
+	function reads(path: string, view: "stored"): Promise<SessionStorageFullRead>;
+	async function reads(path: string, view?: "stored"): Promise<string | SessionStorageFullRead> {
+		const read = await stored(path);
+		if (view === "stored") return read;
+		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
+	}
+	return reads;
+}
+
+/** {@link SessionStorage.readTextRefreshingCapped} of `stored`, as {@link refreshingTextReads} gives a whole read. */
+function refreshingCappedTextReads(
+	stored: (path: string, maxBytes: number) => Promise<SessionStorageFullRead | undefined>,
+): NonNullable<SessionStorage["readTextRefreshingCapped"]> {
+	function reads(path: string, maxBytes: number): Promise<string | undefined>;
+	function reads(path: string, maxBytes: number, view: "stored"): Promise<SessionStorageFullRead | undefined>;
+	async function reads(
+		path: string,
+		maxBytes: number,
+		view?: "stored",
+	): Promise<string | SessionStorageFullRead | undefined> {
+		const read = await stored(path, maxBytes);
+		if (view === "stored" || read === undefined) return read;
+		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
+	}
+	return reads;
+}
+
+/**
+ * {@link SessionStorage.readChunksRefreshing} of `stored`, a refreshing chunked read as stored: the bytes with the
+ * title slot its start record's title makes laid over their head, or with `"stored"` the read's own items.
+ */
+function refreshingChunkReads(
+	stored: (path: string) => AsyncIterable<SessionStorageChunk>,
+): NonNullable<SessionStorage["readChunksRefreshing"]> {
+	function reads(path: string): AsyncIterable<Uint8Array>;
+	function reads(path: string, view: "stored"): AsyncIterable<SessionStorageChunk>;
+	function reads(path: string, view?: "stored"): AsyncIterable<SessionStorageChunk> {
+		return view === "stored" ? stored(path) : titledChunks(stored(path), 0);
+	}
+	return reads;
+}
+
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
 	 * caller tracking a durable byte size must wait for {@link drain}.
 	 */
 	readonly defersSyncPublish = true;
+	/**
+	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
+	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a
+	 * caller that finds it reads in bounded pieces; a caller that does not
+	 * reads the session whole once. The bytes are those {@link readText} reads
+	 * from there: the title slot the read's title makes stands for the first
+	 * {@link SESSION_TITLE_SLOT_BYTES} stored bytes. With the `"stored"` view,
+	 * the backend's own read: its start record with the title, then the stored
+	 * bytes, at most `maxBytes` of them with a limit. The backend's read takes
+	 * the limit, so its own fetches stop there, and this read yields no byte
+	 * past it even from a backend that ignores it ({@link SessionStorage.readChunks}).
+	 */
+	readonly readChunks?: SessionStorage["readChunks"];
+	readonly readBytesRange?: SessionStorage["readBytesRange"];
+	/**
+	 * {@link SessionStorage.refreshAndFindPathsById}. Set only when the backend reads a scope and the id table in
+	 * one read ({@link SessionStorageBackend.loadIndexAndFindPathsById}).
+	 */
+	readonly refreshAndFindPathsById?: (
+		scope: SessionStorageScope,
+		id: string,
+		fallbackDirs?: readonly string[],
+	) => Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * {@link SessionStorage.readTextRefreshing}. Set only when the backend's reads give a path's stored row with its
+	 * bytes ({@link SessionStorageBackend.readsStoredRows}), as {@link readChunksRefreshing} is. With the `"stored"`
+	 * view, the stored text and its title metadata from the same read, as {@link readText} gives them.
+	 */
+	readonly readTextRefreshing?: SessionStorage["readTextRefreshing"];
+	/** @internal The loader's optional size-capped refreshing read; public whole reads remain uncapped. */
+	readonly readTextRefreshingCapped?: SessionStorage["readTextRefreshingCapped"];
+	/**
+	 * {@link SessionStorage.readChunksRefreshing}, set as {@link readTextRefreshing} is. With the `"stored"` view, the
+	 * backend's start record, then the stored bytes, as {@link readChunks} gives them.
+	 */
+	readonly readChunksRefreshing?: SessionStorage["readChunksRefreshing"];
 	readonly #backend: SessionStorageBackend;
-	readonly #index = new Map<string, IndexEntry>();
+	/** The bodies of this store's full writes. */
+	readonly #bodies: FullBodies;
+	readonly #index = new PathIndex();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
@@ -267,10 +915,64 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * unreachable CAS token (rJDg).
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
+	/**
+	 * The append batch of each path that is still gathering lines: the last
+	 * operation queued on the path, not started yet. A line queued for the
+	 * path joins it; any other operation queued on the path, and the batch's
+	 * own start, closes it, so later lines start the next batch.
+	 */
+	readonly #gathering = new Map<string, QueuedLine[]>();
+	/** This store's queued appends, which its turns wait on ({@link waitForAppendAdmission}). */
+	readonly #appendAdmission = new AppendAdmission();
+	/**
+	 * The last asynchronous write called on each path (`writeText`, the atomic
+	 * writes, a title update, a rename, an unlink, a delete), as a promise that
+	 * resolves, never rejects, once that write and every one called before it
+	 * on its paths have settled. A write takes its place here when it is
+	 * called ({@link #reserveAsyncWrite}), so the writes of a path go to the
+	 * backend in call order, whatever each waits for first.
+	 */
+	readonly #asyncWriteTail = new Map<string, Promise<void>>();
 	#nextMtimeMs = 0;
-	/** Paths changed locally while each in-flight {@link refresh} read the backend. */
+	/** Paths changed locally while each in-flight backend read of the index ({@link #merge}) ran. */
 	readonly #refreshWindows = new Set<Set<string>>();
-	#firstDrainError: Error | undefined;
+	/**
+	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or of
+	 * the whole store, reports it.
+	 */
+	readonly #drainErrors = new Map<string, Error>();
+	/**
+	 * The first drain-tracked failure since the last write that landed on the store, and the paths whose
+	 * drains it was reported to. Until another write lands it may be the store refusing every write, so
+	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
+	 * and the failure counts only against its own paths (see {@link #drainErrors}).
+	 */
+	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
+	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
+	#deferredOpen: (() => Promise<void>) | undefined;
+	/** The deferred open in flight, shared by every use that waits for it. */
+	#opening: Promise<void> | undefined;
+	/**
+	 * Whether the index holds every path the store holds, as of its last load:
+	 * a whole load ran, or the backend reads no scope
+	 * ({@link SessionStorageBackend.scopeReads}) and loads everything as the
+	 * storage opens. Until then a synchronous call answers only for what
+	 * {@link #loadedDirs} and {@link #loadedPaths} hold.
+	 */
+	#loadedAll: boolean;
+	/** The directories loaded with everything under them, resolved. */
+	readonly #loadedDirs = new Set<string>();
+	/** The paths loaded by their keys, present or not, as their callers spelled them; empty once {@link #loadedAll}. */
+	readonly #loadedPaths = new Set<string>();
+	/** The key prefixes loaded with every path that starts with them ({@link SessionStorageScope.prefixes}). */
+	readonly #loadedPrefixes = new Set<string>();
+	/** How many open sessions hold each path's key scope ({@link holdPath}); a path no session holds has no entry. */
+	readonly #pathHolds = new Map<string, number>();
+	/**
+	 * Last holds released while another writer, queued operation or claim still needs the path, or while a
+	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
+	 */
+	readonly #releasedPaths = new Set<string>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -281,29 +983,296 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	constructor(backend: SessionStorageBackend) {
 		this.#backend = backend;
+		this.#loadedAll = backend.scopeReads === undefined;
+		// A failed publish's read-back compares the stored bytes as they are, without the title.
+		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
+		if (backend.readChunks) {
+			this.readChunks = chunkReads(
+				(path, fromByte) => this.#readChunks(path, fromByte),
+				(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),
+			);
+		}
+		if (backend.readRange) {
+			this.readBytesRange = async (path, start, bytes) => {
+				assertStoredSessionRange(start, bytes);
+				await this.#prepareChunkRead(path);
+				const read = await backend.readRange!(path, start, bytes);
+				if (read === null) throw enoent(path);
+				return read;
+			};
+		}
+		// A scoped read never becomes a whole one on a backend whose scopes read ranges (see #loadIndex).
+		if (backend.scopeReads === "range") {
+			const withIds = backend.loadIndexAndFindPathsById;
+			if (withIds) {
+				this.refreshAndFindPathsById = (scope, id, fallbackDirs = []) =>
+					this.#refreshAndFindPathsById(
+						scope,
+						(backendScope, fallbackPrefixes) => withIds.call(backend, backendScope, id, fallbackPrefixes),
+						fallbackDirs,
+					);
+			}
+			if (backend.readsStoredRows && backend.readChunks) {
+				this.readTextRefreshing = refreshingTextReads(path => this.#readTextRefreshing(path));
+				this.readChunksRefreshing = refreshingChunkReads(path => this.#readChunksRefreshing(path));
+				if (backend.readFullCapped) {
+					this.readTextRefreshingCapped = refreshingCappedTextReads((path, maxBytes) =>
+						this.#readTextRefreshing(path, maxBytes),
+					);
+				}
+			}
+		}
 	}
 
+	/**
+	 * Open the backend. A backend that reads scopes ({@link SessionStorageBackend.scopeReads})
+	 * loads no path here: each is loaded by the {@link refresh} or {@link load} that names it, or
+	 * by the asynchronous call that needs it. One that reads none loads every path, as it always has.
+	 */
 	async initialize(): Promise<void> {
 		await this.#backend.init();
-		await this.refresh();
+		if (this.#backend.scopeReads === undefined) await this.#loadIndex(undefined);
+	}
+
+	/**
+	 * Defer {@link initialize} to this storage's first use, for a process that
+	 * may never touch the store (`omp --no-session`): until then nothing
+	 * reaches the backend. The first asynchronous operation, queued write or
+	 * {@link refresh} opens it and waits for it. A failed open is that use's
+	 * error, as `describeFailure` words it, and the next use tries again.
+	 * Synchronous reads before the open see only this process's own writes, as
+	 * they see no row another process commits until the next refresh, on a
+	 * backend that reads no scope; on one that does, they refuse every path, as
+	 * nothing is loaded.
+	 */
+	openOnFirstUse(describeFailure: (err: unknown) => Error = toError): void {
+		this.#deferredOpen = async () => {
+			try {
+				await this.initialize();
+			} catch (err) {
+				throw describeFailure(err);
+			}
+		};
+	}
+
+	/**
+	 * The open {@link openOnFirstUse} deferred, started now if no use has
+	 * started it, and shared by every use that waits for it; `undefined` once
+	 * the storage is open. A caller awaits only when it is set, so a storage
+	 * that opened at once runs every operation with the awaits it always had.
+	 */
+	pendingOpen(): Promise<void> | undefined {
+		const open = this.#deferredOpen;
+		if (!open) return undefined;
+		this.#opening ??= open().then(
+			() => {
+				this.#deferredOpen = undefined;
+				this.#opening = undefined;
+			},
+			err => {
+				this.#opening = undefined;
+				throw err;
+			},
+		);
+		return this.#opening;
 	}
 
 	/**
 	 * Merge the backend's current index into this one, so sessions other
 	 * processes created, changed, or removed since the last load show in
-	 * `existsSync`, `statSync`, and the listings. A path this storage has an
-	 * operation in flight for, or changes while the backend read runs, keeps
-	 * its local entry: the read cannot describe a write it may predate.
+	 * `existsSync`, `statSync`, and the listings. Without `scope` it reads
+	 * every path the store holds; with one, only those `scope` names, and the
+	 * synchronous calls then answer for them (see {@link SessionStorageScope}).
+	 * A path this storage has an operation in flight for, or changes while the
+	 * backend read runs, keeps its local entry: the read cannot describe a
+	 * write it may predate. On a storage whose open was deferred and has not
+	 * run, it opens it first; on a backend that reads no scope that open is
+	 * the whole load, and nothing more is read.
 	 */
-	async refresh(): Promise<void> {
+	async refresh(scope?: SessionStorageScope): Promise<void> {
+		if (this.#deferredOpen) {
+			await this.pendingOpen();
+			if (this.#backend.scopeReads === undefined) return;
+		}
+		await this.#loadIndex(scope);
+	}
+
+	/**
+	 * {@link SessionStorage.load}: {@link refresh} of only the directories, paths and prefixes of `scope` not loaded
+	 * yet, a directory's spelled prefix ({@link spelledDirPrefix}) included.
+	 */
+	async load(scope: SessionStorageScope): Promise<void> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		const dirs = scope.dirs?.map(dir => path.resolve(dir)).filter(dir => !this.#dirLoaded(dir));
+		const paths = scope.paths?.filter(file => !this.#pathLoaded(file));
+		const spelled = scope.dirs?.flatMap(dir => spelledDirPrefix(dir) ?? []) ?? [];
+		const prefixes = [...(scope.prefixes ?? []), ...spelled].filter(prefix => !this.#prefixLoaded(prefix));
+		if (dirs?.length || paths?.length || prefixes.length) await this.#loadIndex({ dirs, paths, prefixes });
+	}
+
+	/** {@link SessionStorage.isLoaded}: whether `path` is loaded, by its key, a prefix, a directory above it, or whole. */
+	isLoaded(path: string): boolean {
+		return this.#pathLoaded(path);
+	}
+
+	/** {@link SessionStorage.holdPath}. */
+	holdPath(path: string): void {
+		this.#pathHolds.set(path, (this.#pathHolds.get(path) ?? 0) + 1);
+		this.#releasedPaths.delete(path);
+	}
+
+	/** {@link SessionStorage.releasePath}. */
+	releasePath(path: string): void {
+		const holds = (this.#pathHolds.get(path) ?? 0) - 1;
+		if (holds > 0) {
+			this.#pathHolds.set(path, holds);
+			return;
+		}
+		this.#pathHolds.delete(path);
+		this.#releasedPaths.add(path);
+		this._evictReleasedPath(path);
+	}
+
+	/**
+	 * Drop a released key scope when its last writer, queued operation and backend claim have ended, and no
+	 * read in flight keeps its local entry: such a read may predate a write that landed here meanwhile, so
+	 * the entry stays until the read has recorded what it loaded ({@link #merge}). A directory it loaded
+	 * then answers for the path, and the entry stays with that load.
+	 */
+	_evictReleasedPath(path: string): void {
+		if (!this.#releasedPaths.has(path)) return;
+		if (this.#pathBusy(path) || this.#inRefreshWindow(path) || this.#backend.claimsPath?.(path)) return;
+		this.#releasedPaths.delete(path);
+		this.#loadedPaths.delete(path);
+		// A directory, key prefix or whole load still answers for the path: its entry stays with that load.
+		if (!this.#pathLoaded(path)) this.#index.delete(path);
+	}
+
+	/** Whether a read in flight keeps `file`'s local entry: this storage changed it while the read ran ({@link #touch}). */
+	#inRefreshWindow(file: string): boolean {
+		for (const window of this.#refreshWindows) if (window.has(file)) return true;
+		return false;
+	}
+
+	/** Whether this storage still works on `file`: a writer open on it, or a write of it queued or in flight. */
+	#pathBusy(file: string): boolean {
+		for (const writer of this.#writers) if (writer.path === file) return true;
+		return (
+			this.#pendingFrames.has(file) ||
+			this.#gathering.has(file) ||
+			this.#pathTails.has(file) ||
+			this.#pathPending.has(file) ||
+			this.#asyncWriteTail.has(file)
+		);
+	}
+
+	/**
+	 * Read `scope` from the backend (every path without one, or on a backend
+	 * that reads no scope) and merge it: paths `scope` covers that the read
+	 * did not return are dropped, and the rest of the index is left as it is.
+	 * On a backend whose directory reads scan (`scopeReads` `"scan"`), the
+	 * first directory load loads every path instead. With `withIds`, the
+	 * backend's read of a scope that also finds an id's files
+	 * ({@link SessionStorageBackend.loadIndexAndFindPathsById}, given only on a
+	 * backend whose scopes read ranges, so the read stays scoped), those files
+	 * merge from the same read and each is then loaded by its key, as
+	 * {@link findPathsById} loads it: what that read found is returned.
+	 */
+	async #loadIndex(
+		scope: SessionStorageScope | undefined,
+		withIds?: (
+			scope: SessionStorageBackendScope,
+			fallbackPrefixes: readonly string[],
+		) => Promise<SessionStorageScopeWithIds>,
+		fallbackDirs: readonly string[] = [],
+	): Promise<SessionStorageIndexEntry[] | undefined> {
+		const reads = this.#backend.scopeReads;
+		const dirs = [...new Set(scope?.dirs?.map(dir => path.resolve(dir)))];
+		const paths = [...new Set(scope?.paths)];
+		// A directory spelled otherwise than its resolved path also reads its spelled prefix (see spelledDirPrefix).
+		const prefixes = [
+			...new Set([...(scope?.prefixes ?? []), ...(scope?.dirs ?? []).flatMap(dir => spelledDirPrefix(dir) ?? [])]),
+		];
+		const fallback = fallbackDirs.length > 0 ? fallbackDirs.map(dir => path.resolve(dir)) : fallbackDirs;
+		const fallbackPrefixes = fallback.length > 0 ? fallback.map(artifactsKeyPrefix) : fallback;
+		const ranges = dirs.length + prefixes.length;
+		const whole = scope === undefined || reads === undefined || (reads === "scan" && ranges > 0 && !this.#loadedAll);
+		if (!whole && ranges === 0 && paths.length === 0 && !withIds) return undefined;
+		// A directory is the key prefix of its name and separator; a prefix reads by the same range.
+		const scoped: SessionStorageBackendScope = {
+			dirs: [...dirs.map(artifactsKeyPrefix), ...prefixes],
+			paths,
+		};
+		// What the id read found, set by the read below.
+		const ids: { found?: SessionStorageIndexEntry[] } = {};
+		await this.#merge(
+			async () => {
+				if (whole) return this.#backend.loadIndex();
+				if (!withIds) return this.#backend.loadIndex(scoped);
+				const read = await withIds(scoped, fallbackPrefixes);
+				ids.found = read.found;
+				if (read.found === undefined) {
+					for (const dir of fallback) {
+						if (!dirs.includes(dir)) dirs.push(dir);
+					}
+				}
+				return [...read.rows, ...(read.found ?? [])];
+			},
+			// What the read answers for is the key ranges it read, spelled as read: a directory's resolved range never
+			// drops a key of another spelling (a relative key) that resolves under it.
+			() =>
+				whole
+					? [...this.#index.keys()]
+					: [
+							...dirs.flatMap(dir => this.#keysWithPrefix(artifactsKeyPrefix(dir))),
+							...prefixes.flatMap(prefix => this.#keysWithPrefix(prefix)),
+							...paths,
+						],
+			() => {
+				if (whole) {
+					// Every path is loaded from now on: the scoped records answer nothing more, and would keep each
+					// path loaded by its key before.
+					this.#loadedAll = true;
+					this.#loadedDirs.clear();
+					this.#loadedPaths.clear();
+					this.#loadedPrefixes.clear();
+				} else if (!this.#loadedAll) {
+					for (const dir of dirs) this.#loadedDirs.add(dir);
+					for (const file of paths) this.#loadedPaths.add(file);
+					for (const prefix of prefixes) this.#loadedPrefixes.add(prefix);
+				}
+				if (ids.found) this.#recordFound(ids.found);
+			},
+		);
+		return ids.found;
+	}
+
+	/**
+	 * Merge the rows `read` returns into the index, each then a loaded path,
+	 * and drop each path of `covered` (the paths the read answers for, called
+	 * once it returned) that it did not return; then record what the read
+	 * loaded (`recordLoaded`), in the same turn. A path this storage has a write in
+	 * flight for, or changed while the read ran, keeps its entry. A last hold
+	 * released on such a path while the read ran is let go only once the
+	 * read has recorded its coverage, or failed ({@link _evictReleasedPath}):
+	 * a directory the read loaded then keeps the entry, and the path stays
+	 * listed and present.
+	 */
+	async #merge(
+		read: () => Promise<Iterable<SessionStorageIndexEntry> | undefined>,
+		covered: () => Iterable<string>,
+		recordLoaded: (found: readonly SessionStorageIndexEntry[]) => void,
+	): Promise<SessionStorageIndexEntry[] | undefined> {
 		const window = new Set<string>(this.#pendingFrames.keys());
 		this.#refreshWindows.add(window);
 		try {
-			const rows = await this.#backend.loadIndex();
+			const rows = await read();
+			if (rows === undefined) return undefined;
+			const found = [...rows];
 			const fresh = new Map<string, IndexEntry>();
-			for (const row of rows) fresh.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
+			for (const row of found) fresh.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
 			const settled = (path: string): boolean => !window.has(path) && !this.#pendingFrames.has(path);
-			for (const path of [...this.#index.keys()]) {
+			for (const path of covered()) {
 				if (!fresh.has(path) && settled(path)) this.#index.delete(path);
 			}
 			for (const [path, entry] of fresh) {
@@ -311,9 +1280,87 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#index.set(path, entry);
 				if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
 			}
+			recordLoaded(found);
+			return found;
 		} finally {
 			this.#refreshWindows.delete(window);
+			// The releases this read held back go now, after the coverage it recorded.
+			if (this.#releasedPaths.size > 0) for (const path of window) this._evictReleasedPath(path);
 		}
+	}
+
+	/** Whether the canonical key range of `dir`, resolved, is loaded, by a prefix, a directory, or whole. */
+	#dirLoaded(dir: string): boolean {
+		if (this.#loadedAll) return true;
+		for (let current = dir; ;) {
+			if (this.#loadedDirs.has(current)) return true;
+			const parent = path.dirname(current);
+			if (parent === current) break;
+			current = parent;
+		}
+		return this.#underLoadedPrefix(artifactsKeyPrefix(dir));
+	}
+
+	/** Whether `file` is loaded: by its key, by a prefix of it, or by a directory whose key range starts it. */
+	#pathLoaded(file: string): boolean {
+		return (
+			this.#loadedAll || this.#loadedPaths.has(file) || this.#underLoadedPrefix(file) || this.#underLoadedDir(file)
+		);
+	}
+
+	/** Whether a loaded key prefix starts `key`. */
+	#underLoadedPrefix(key: string): boolean {
+		for (const prefix of this.#loadedPrefixes) if (key.startsWith(prefix)) return true;
+		return false;
+	}
+
+	/**
+	 * Whether a loaded directory's resolved path and separator starts `key`. A relative key, or one
+	 * spelled otherwise, that only resolves under a loaded directory is not loaded by it.
+	 */
+	#underLoadedDir(key: string): boolean {
+		for (let end = key.lastIndexOf(path.sep); end >= 0; end = key.lastIndexOf(path.sep, end - 1)) {
+			if (this.#loadedDirs.has(key.slice(0, end)) || this.#loadedDirs.has(key.slice(0, end + 1))) return true;
+			if (end === 0) break;
+		}
+		return false;
+	}
+
+	/** Whether every path that starts with `prefix` is loaded: by a shorter prefix, a directory whose range starts it, or whole. */
+	#prefixLoaded(prefix: string): boolean {
+		return this.#loadedAll || this.#underLoadedPrefix(prefix) || this.#underLoadedDir(prefix);
+	}
+
+	/**
+	 * The keys the index holds that start with `prefix` as spelled, at any depth: from a walk of only the resolved
+	 * directory a key with it lists in or below (`prefix` itself when it ends with a separator, a session's tree
+	 * (`artifactsKeyPrefix`) or a directory's range; else the directory it names a file prefix in), and from the
+	 * keys with a `..` segment ({@link PathIndex.climbingKeys}), which can start with it and list elsewhere. No other
+	 * key is read. `visit` hears how many keys it visited.
+	 */
+	#keysWithPrefix(prefix: string, visit?: (visited: number) => void): string[] {
+		const dir = prefix.endsWith("/") || prefix.endsWith(path.sep) ? prefix : path.dirname(prefix);
+		const under = this.#index.keysUnder(path.resolve(dir));
+		const climbing = this.#index.climbingKeys();
+		visit?.(under.length + climbing.size);
+		const keys = new Set(under.filter(key => key.startsWith(prefix)));
+		for (const key of climbing) if (key.startsWith(prefix)) keys.add(key);
+		return [...keys];
+	}
+
+	/** Refuse a synchronous call on `file` while it is not loaded: it never answers that the path is absent. */
+	#requireLoaded(file: string): void {
+		if (!this.#pathLoaded(file)) throw new SessionIndexScopeError(file);
+	}
+
+	/**
+	 * Load, by key, each of `paths` not loaded yet: what an asynchronous call does before it reads the index. Each
+	 * caller checks {@link #pathLoaded} first, as it checks `#deferredOpen`, so a call on loaded paths takes no
+	 * extra turn and keeps its order against synchronous calls.
+	 */
+	async #loadPaths(paths: readonly string[]): Promise<void> {
+		const missing = paths.filter(file => !this.#pathLoaded(file));
+		if (missing.length > 0) await this.#loadIndex({ paths: missing });
 	}
 
 	/** Record a local index change in every refresh whose backend read is in flight. */
@@ -321,18 +1368,46 @@ export class IndexedSessionStorage implements SessionStorage {
 		for (const window of this.#refreshWindows) window.add(path);
 	}
 
-	async drain(): Promise<void> {
+	/**
+	 * Quiesce every pending backend op, then report a failure of a drain-tracked op not reported before.
+	 * With `path`: the first failure on `path`, else a failure on another path while no write has landed
+	 * on the store since it (it may be the store refusing every write), once per path. Without `path`: the
+	 * first failure on any path. A failure on another path after a write landed is never reported to
+	 * `path`'s drain.
+	 */
+	async drain(path?: string): Promise<void> {
 		// Quiesce EVERY pending backend operation, not just the drain-tracked
 		// fire-and-forget publishes: an atomic write whose commit guard passed
 		// just before a terminal seal is still on the wire with
 		// `trackDrain: false`, and a graceful shutdown (SessionManager.close)
 		// must not return while it can still publish under a reopened path.
-		while (this.#drainPending.size > 0 || this.#pathPending.size > 0) {
-			await Promise.allSettled([...this.#drainPending, ...this.#pathPending.values()]);
+		// An asynchronous write still waiting for its turn, or preparing its
+		// body, has queued nothing yet, so its place in the write order counts too.
+		while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
+			await Promise.allSettled([
+				...this.#drainPending,
+				...this.#pathPending.values(),
+				...this.#asyncWriteTail.values(),
+			]);
 		}
-		const error = this.#firstDrainError;
-		this.#firstDrainError = undefined;
-		if (error) throw error;
+		if (path === undefined) {
+			const first = this.#drainErrors.values().next().value;
+			this.#drainErrors.clear();
+			this.#unconfirmedFailure = undefined;
+			if (first) throw first;
+			return;
+		}
+		const own = this.#drainErrors.get(path);
+		this.#drainErrors.delete(path);
+		const unconfirmed = this.#unconfirmedFailure;
+		if (own) {
+			unconfirmed?.reportedTo.add(path);
+			throw own;
+		}
+		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
+			unconfirmed.reportedTo.add(path);
+			throw unconfirmed.error;
+		}
 	}
 
 	ensureDirSync(_dir: string): void {
@@ -340,17 +1415,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	existsSync(path: string): boolean {
+		this.#requireLoaded(path);
 		return this.#index.has(path);
 	}
 
 	existsConfirmedSync(path: string): boolean {
+		this.#requireLoaded(path);
 		const frames = this.#pendingFrames.get(path);
 		if (!frames) {
 			const entry = this.#index.get(path);
 			return entry !== undefined && !entry.unconfirmed;
 		}
-		// A removal in flight can remove the content before its op settles (the store runs it before its reply
-		// arrives), so the path is unconfirmed until the removal settles.
+		// A removal in flight can delete the content before its op settles (Redis deletes the
+		// file key before the metadata), so the path is unconfirmed until the removal settles.
 		if (frames.some(frame => frame.removal)) return false;
 		// The oldest live frame's previous entry is the last state the backend confirmed.
 		const confirmed = frames[0]?.previous;
@@ -367,19 +1444,50 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#awaitPath(path);
 	}
 
+	/**
+	 * {@link SessionStorage.waitForAppendAdmission}. A wait lasts while the
+	 * lines that every path of this store has queued to append hold more than
+	 * 64 MiB, each counted from when it queues until its backend write
+	 * settles, either way; another store's queue never holds it. That is where
+	 * turns start to wait, not a hard bound: a writer's appends never wait. A
+	 * wait that lasts 10 s logs a warning once, with the bytes queued then
+	 * (`Session append admission still waiting`); a wait that waited logs the
+	 * bytes queued when it began and how long it took (`Session append
+	 * admission waited`).
+	 */
+	waitForAppendAdmission(signal?: AbortSignal): Promise<void> | undefined {
+		return this.#appendAdmission.wait(signal);
+	}
+
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+	}
+
+	/**
+	 * Streaming {@link writeTextSync}: for a backend with a streamed write,
+	 * reads `lines` once, into a temporary file, or, where the platform has no
+	 * account ids, into compressed blocks in memory, and publishes the body
+	 * from there, so it is never one string; when the spool cannot be used it
+	 * streams the lines to the backend instead. For one without, publishes the
+	 * joined lines (see {@link FullBodies.linesSync}).
+	 */
+	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
+		this.#requireLoaded(path);
+		this.#assertExpectedSize(path, options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
+	}
+
+	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
+	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
-		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-		this.#setIndex(path, byteLength(content), mtimeMs);
+		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(
-			path,
-			() => this.#backend.writeFull(path, content, mtimeMs, title, options?.expectedSize),
-			{ trackDrain: true },
-		);
+		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
 		this.#trackFrame(path, mtimeMs, write);
+		if (body.release) void write.then(body.release, body.release);
 	}
 
 	/**
@@ -387,24 +1495,28 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * update's time: readers read the title with the bytes, from the backend.
 	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
-		await this.#awaitPath(path);
-		const previous = this.#index.get(path);
-		if (!previous) throw enoent(path);
-		const mtimeMs = this.#allocMtimeMs();
-		this.#index.set(path, { ...previous, mtimeMs });
-		this.#pushFrame(path, { mtimeMs, previous });
-		const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-			trackDrain: false,
+		if (this.#deferredOpen) await this.pendingOpen();
+		await this.#inAsyncWriteOrder([path], async () => {
+			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			const previous = this.#index.get(path);
+			if (!previous) throw enoent(path);
+			const mtimeMs = this.#allocMtimeMs();
+			this.#index.set(path, { ...previous, mtimeMs });
+			this.#pushFrame(path, { mtimeMs, previous });
+			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
+				trackDrain: false,
+			});
+			this.#trackFrame(path, mtimeMs, pending);
+			try {
+				await pending;
+			} catch (err) {
+				throw toError(err);
+			}
 		});
-		this.#trackFrame(path, mtimeMs, pending);
-		try {
-			await pending;
-		} catch (err) {
-			throw toError(err);
-		}
 	}
 
 	statSync(path: string): SessionStorageStat {
+		this.#requireLoaded(path);
 		const entry = this.#index.get(path);
 		if (!entry) throw enoent(path);
 		return {
@@ -414,37 +1526,270 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 	}
 
+	/** {@link SessionStorage.readStoredSize}: a fresh zero-byte window, or the stored whole read without a window API. */
+	async readStoredSize(path: string): Promise<number> {
+		if (!this.#backend.readFrom) return byteLength((await this.#readFull(path)).text);
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+		if (!this.#index.has(path)) throw enoent(path);
+		await this.#awaitPath(path);
+		const read = await this.#backend.readFrom(path, Number.MAX_SAFE_INTEGER, 0, {
+			start: Number.MAX_SAFE_INTEGER,
+			maxBytes: 0,
+		});
+		if (!read) throw enoent(path);
+		return read.size;
+	}
+
+	/**
+	 * The keys directly inside `dir` (or, for a pattern of more segments, as
+	 * many directories below it) whose names match `pattern`, visiting only the
+	 * entries of the directories it lists. `dir` must be loaded, by itself or
+	 * with a directory above it.
+	 */
 	listFilesSync(dir: string, pattern: string): string[] {
 		const resolvedDir = path.resolve(dir);
+		if (!this.#dirLoaded(resolvedDir)) throw new SessionIndexScopeError(dir);
+		const segments = pattern.split("/");
 		const out: string[] = [];
-		const segments = pattern.split("/").length;
-		for (const key of this.#index.keys()) {
-			const name = childKeyName(resolvedDir, key, segments);
-			if (name === undefined || !matchesGlob(name, pattern)) continue;
-			out.push(key);
-		}
+		let visited = 0;
+		const last = segments.length - 1;
+		const visit = (current: string, depth: number): void => {
+			if (depth === last) {
+				for (const key of this.#index.filesIn(current) ?? []) {
+					visited++;
+					if (matchesGlobSegment(path.basename(key), segments[depth])) out.push(key);
+				}
+				return;
+			}
+			for (const name of this.#index.dirsIn(current)?.keys() ?? []) {
+				visited++;
+				if (matchesGlobSegment(name, segments[depth])) visit(path.join(current, name), depth + 1);
+			}
+		};
+		visit(resolvedDir, 0);
+		reportKeysVisited(visited);
 		return out;
 	}
 
+	/** The names of the directories directly inside `dir` that hold a key, at any depth; `dir` must be loaded. */
 	listDirsSync(dir: string): string[] {
-		return childDirNames(path.resolve(dir), this.#index.keys());
+		const resolvedDir = path.resolve(dir);
+		if (!this.#dirLoaded(resolvedDir)) throw new SessionIndexScopeError(dir);
+		const names = [...(this.#index.dirsIn(resolvedDir)?.keys() ?? [])];
+		reportKeysVisited(names.length);
+		return names;
 	}
 
+	/** {@link SessionStorage.listPrefixSync}: the loaded keys directly in `prefix`'s directory whose names start with its last segment. */
+	listPrefixSync(prefix: string): string[] {
+		if (!this.#prefixLoaded(prefix)) throw new SessionIndexScopeError(prefix);
+		const name = path.basename(prefix);
+		const out: string[] = [];
+		let visited = 0;
+		for (const key of this.#index.filesIn(path.resolve(path.dirname(prefix))) ?? []) {
+			visited++;
+			if (path.basename(key).startsWith(name)) out.push(key);
+		}
+		reportKeysVisited(visited);
+		return out;
+	}
+
+	/** {@link SessionStorage.listUnderSync}: the loaded keys that start with `prefix`, whose names match `pattern`. */
+	listUnderSync(prefix: string, pattern: string): string[] {
+		if (!this.#prefixLoaded(prefix)) throw new SessionIndexScopeError(prefix);
+		return this.#keysWithPrefix(prefix, reportKeysVisited).filter(key =>
+			matchesGlobSegment(path.basename(key), pattern),
+		);
+	}
+
+	/** Every key the store holds; only after a whole load ({@link refresh} without a scope). */
 	listAllSync(): string[] {
+		if (!this.#loadedAll) throw new SessionIndexScopeError(undefined);
 		return [...this.#index.keys()];
 	}
 
-	exists(path: string): Promise<boolean> {
-		return Promise.resolve(this.existsSync(path));
+	/**
+	 * {@link SessionStorage.findPathsById}, as the backend's id table answers
+	 * it. Each file it names is loaded into this storage's index by its key,
+	 * with the size and time the same read gave, so a file another process
+	 * committed since the last {@link refresh} reads like any other and a
+	 * synchronous call on it answers. As in a refresh ({@link #merge}), a path
+	 * this storage has a write in flight for, or changed while the read ran (an
+	 * unlink, an append), keeps its local entry.
+	 */
+	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return this.#loadFound(() => this.#backend.findPathsById?.(id));
 	}
 
-	/** The text, with the title slot the read's own title makes laid over the stored head ({@link overlayTitleSlotContent}). */
-	async readText(path: string): Promise<string> {
+	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it, each file loaded as {@link findPathsById} loads it. */
+	async findPathsByIdPrefix(prefix: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return this.#loadFound(() => this.#backend.findPathsByIdPrefix?.(prefix));
+	}
+
+	/**
+	 * {@link SessionStorage.refreshAndFindPathsById}: {@link refresh} of `scope` whose one backend read, `withIds`,
+	 * also finds the id's files ({@link SessionStorageBackend.loadIndexAndFindPathsById}): the scope merges as a
+	 * refresh merges it, and each file found is loaded by its key, as {@link findPathsById} loads it.
+	 */
+	async #refreshAndFindPathsById(
+		scope: SessionStorageScope,
+		withIds: (
+			scope: SessionStorageBackendScope,
+			fallbackPrefixes: readonly string[],
+		) => Promise<SessionStorageScopeWithIds>,
+		fallbackDirs: readonly string[],
+	): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return this.#loadIndex(scope, withIds, fallbackDirs);
+	}
+
+	/**
+	 * The files an id read found, each merged into the index and loaded by its key. A refresh whose read began
+	 * before this one keeps each entry: its read may predate the file.
+	 */
+	async #loadFound(
+		read: () => Promise<SessionStorageIndexEntry[] | undefined> | undefined,
+	): Promise<SessionStorageIndexEntry[] | undefined> {
+		return await this.#merge(
+			async () => read(),
+			() => [],
+			found => {
+				for (const row of found) {
+					if (!this.#loadedAll) this.#loadedPaths.add(row.path);
+					this.#touch(row.path);
+				}
+			},
+		);
+	}
+
+	/** Hold each file an id read found as loaded by its key, and keep its entry in every refresh whose read began before. */
+	#recordFound(found: readonly SessionStorageIndexEntry[]): void {
+		for (const row of found) {
+			if (!this.#loadedAll) this.#loadedPaths.add(row.path);
+			this.#touch(row.path);
+		}
+	}
+
+	/**
+	 * Run `read`, a backend read of `path` that also gives the path's stored row (`null` when the store holds no
+	 * session there), as a {@link refresh} of `paths: [path]` merges its rows: the view takes the row, or drops the
+	 * path, unless this storage has a write of it in flight or makes one while the read runs, and holds the path as
+	 * loaded by its key, recorded in the merge's turn ({@link #merge}).
+	 */
+	async #refreshFromRead(path: string, read: () => Promise<SessionStorageIndexEntry | null>): Promise<void> {
+		await this.#merge(
+			async () => {
+				const row = await read();
+				return row ? [row] : [];
+			},
+			() => [path],
+			() => {
+				if (!this.#loadedAll) this.#loadedPaths.add(path);
+			},
+		);
+	}
+
+	/**
+	 * {@link SessionStorage.readTextRefreshing}, as stored: {@link readText} of `path` with its `"stored"` view, from
+	 * the backend whether or not the view holds it, after this storage's own queued writes of it, whose read also
+	 * gives the session's stored time ({@link SessionStorageBackend.readsStoredRows}); the stored text's byte length
+	 * is its size. With `maxBytes`, `undefined` for a session of that many bytes or more, whose row the view takes.
+	 */
+	async #readTextRefreshing(path: string): Promise<SessionStorageFullRead>;
+	async #readTextRefreshing(path: string, maxBytes: number): Promise<SessionStorageFullRead | undefined>;
+	async #readTextRefreshing(path: string, maxBytes?: number): Promise<SessionStorageFullRead | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		await this.#awaitPath(path);
+		// The read the merge below runs.
+		const fresh: { read?: SessionStorageFullRead | { size: number; mtimeMs: number } | null } = {};
+		await this.#refreshFromRead(path, async () => {
+			const read =
+				maxBytes === undefined
+					? await this.#backend.readFull(path)
+					: await this.#backend.readFullCapped!(path, maxBytes);
+			fresh.read = read;
+			if (!read) return null;
+			const mtimeMs = read.mtimeMs;
+			if (mtimeMs === undefined) {
+				throw new Error(`The session store's full read of ${path} returned no stored time`);
+			}
+			return { path, size: "text" in read ? Buffer.byteLength(read.text, "utf-8") : read.size, mtimeMs };
+		});
+		const read = fresh.read;
+		if (!read) throw enoent(path);
+		if (!("text" in read)) return undefined;
+		return { text: read.text, title: read.title };
+	}
+
+	/**
+	 * {@link SessionStorage.readChunksRefreshing}, as stored: {@link readChunks} of `path` from its start with its
+	 * `"stored"` view, from the backend whether or not the view holds it, after this storage's own queued writes of
+	 * it; the start record of the backend's read gives the session's stored size and time
+	 * ({@link SessionStorageBackend.readsStoredRows}), which the view takes before the start record is yielded.
+	 */
+	async *#readChunksRefreshing(path: string): AsyncGenerator<SessionStorageChunk> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		await this.#awaitPath(path);
+		const chunks = this.#backendChunks(path, 0)[Symbol.asyncIterator]();
+		try {
+			// The start record the merge below reads.
+			const fresh: { start?: SessionStorageChunksStart } = {};
+			await this.#refreshFromRead(path, async () => {
+				let first: IteratorResult<SessionStorageChunk>;
+				try {
+					first = await chunks.next();
+				} catch (err) {
+					// The store holds no session there: the merge drops the path.
+					if (isEnoent(err)) return null;
+					throw err;
+				}
+				if (first.done || first.value instanceof Uint8Array || !first.value.stored) {
+					throw new Error(`The session store's chunked read of ${path} began with no stored size and time`);
+				}
+				fresh.start = first.value;
+				return { path, ...first.value.stored };
+			});
+			const start = fresh.start;
+			if (!start) throw enoent(path);
+			yield* resumedChunks(start, chunks);
+		} finally {
+			// A consumer that stops early closes the backend's read too.
+			await chunks.return?.();
+		}
+	}
+
+	/** Whether the store holds `path`, read by its key first when it is not loaded. */
+	async exists(path: string): Promise<boolean> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+		return this.#index.has(path);
+	}
+
+	/**
+	 * The display text, with the title slot laid over the stored head, or, with
+	 * view `"stored"`, the stored text and its title metadata from the same read.
+	 * Both views use this whole-read boundary so wrappers see session loads too.
+	 */
+	readText(path: string): Promise<string>;
+	readText(path: string, view: "stored"): Promise<string | SessionStorageFullRead>;
+	async readText(path: string, view?: "stored"): Promise<string | SessionStorageFullRead> {
+		const read = await this.#readFull(path);
+		if (view === "stored") return read;
+		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
+	}
+
+	/** The backend's whole read, the text as stored and its title metadata, shared by both whole-text views. */
+	async #readFull(path: string): Promise<SessionStorageFullRead> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
 		if (!this.#index.has(path)) throw enoent(path);
 		await this.#awaitPath(path);
 		const read = await this.#backend.readFull(path);
 		if (read === null) throw enoent(path);
-		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
+		return read;
 	}
 
 	/**
@@ -452,14 +1797,102 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * slot the read's own title makes laid over the prefix
 	 * ({@link overlayTitleSlotPrefix}); the suffix is the stored one.
 	 */
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		if (!this.#index.has(path)) throw enoent(path);
+	async readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		keepBom = false,
+	): Promise<[string, string]> {
 		const prefixLimit = normalizeByteLimit(prefixBytes);
-		const suffixLimit = normalizeByteLimit(suffixBytes);
-		if (prefixLimit === 0 && suffixLimit === 0) return ["", ""];
-		await this.#awaitPath(path);
-		const [prefix, suffix, title] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
+		const [prefix, suffix, title] = await this.#readSlices(
+			path,
+			prefixLimit,
+			normalizeByteLimit(suffixBytes),
+			keepBom,
+		);
 		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
+	}
+
+	/**
+	 * {@link SessionStorage.readStoredSlices}: the stored head, its leading
+	 * U+FEFF kept, and the stored suffix, with the title {@link readTextSlices}
+	 * lays over that head, all from the backend's one read.
+	 */
+	readStoredSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+		return this.#readSlices(path, normalizeByteLimit(prefixBytes), normalizeByteLimit(suffixBytes), true);
+	}
+
+	/** The backend's read of the stored windows, in whole byte counts, and the title metadata it read with them. */
+	async #readSlices(
+		path: string,
+		prefixLimit: number,
+		suffixLimit: number,
+		keepBom: boolean,
+	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+		if (!this.#index.has(path)) throw enoent(path);
+		if (prefixLimit === 0 && suffixLimit === 0) return ["", "", undefined];
+		await this.#awaitPath(path);
+		return this.#backend.readSlices(path, prefixLimit, suffixLimit, keepBom);
+	}
+
+	/**
+	 * {@link SessionStorage.readTextHeads}: the first `prefixBytes` of each of `paths` the store holds, with the
+	 * title slot each read's own title makes laid over it, as {@link readTextSlices} reads a head. A backend with
+	 * {@link SessionStorageBackend.readHeads} can read them together (SQL, one statement per 100 paths);
+	 * other backends read {@link SessionStorageBackend.readSlices} each. A path the store does not hold is left out.
+	 */
+	readTextHeads(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>> {
+		return this.#readHeads(paths, prefixBytes, false);
+	}
+
+	/** Physical heads for strict header checks, with a leading U+FEFF kept and no title overlay. */
+	readStoredHeads(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>> {
+		return this.#readHeads(paths, prefixBytes, true);
+	}
+
+	/** Both head views share path loading, bounded reads and per-file error handling. */
+	async #readHeads(paths: readonly string[], prefixBytes: number, stored: boolean): Promise<Map<string, string>> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		await this.#loadPaths(paths);
+		const held = uniquePaths(paths).filter(file => this.#index.has(file));
+		const prefixLimit = normalizeByteLimit(prefixBytes);
+		const heads = new Map<string, string>();
+		if (prefixLimit === 0) {
+			for (const file of held) heads.set(file, "");
+			return heads;
+		}
+		await Promise.all(held.map(file => this.#awaitPath(file)));
+		let read: Map<string, { head: string; title: SessionStorageReadTitle }>;
+		const readHeads = stored ? this.#backend.readStoredHeads : this.#backend.readHeads;
+		if (readHeads) {
+			read = held.length > 0 ? await readHeads.call(this.#backend, held, prefixLimit) : new Map();
+		} else {
+			const { results } = await mapWithConcurrencyLimitAllSettled(held, 16, async file => {
+				try {
+					const [head, , title] = await this.#backend.readSlices(file, prefixLimit, 0, stored);
+					return { head, title };
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+					return undefined;
+				}
+			});
+			read = new Map();
+			for (let i = 0; i < held.length; i++) {
+				const result = results[i];
+				if (result?.status === "rejected") throw result.reason;
+				if (result?.status === "fulfilled" && result.value !== undefined) read.set(held[i], result.value);
+			}
+		}
+		for (const [file, { head, title }] of read) {
+			heads.set(file, !stored && title ? overlayTitleSlotPrefix(head, prefixLimit, title) : head);
+		}
+		return heads;
 	}
 
 	/**
@@ -481,6 +1914,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * order mark.
 	 */
 	async readTextFrom(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
 		if (!this.#index.has(path)) throw enoent(path);
 		await this.#awaitPath(path);
 		if (!this.#backend.readFrom) {
@@ -509,73 +1944,210 @@ export class IndexedSessionStorage implements SessionStorage {
 		return { text: utf8DecoderKeepingBom.decode(titled), size };
 	}
 
-	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
-		for (const line of (await this.readText(path)).split("\n")) {
-			if (visit(line)) return;
+	/**
+	 * {@link readChunks}: the backend's chunks from `fromByte`, with the title
+	 * slot the read's own title makes laid over a read that starts inside it.
+	 */
+	async *#readChunks(path: string, fromByte: number): AsyncGenerator<Uint8Array> {
+		await this.#prepareChunkRead(path);
+		const start = Math.max(0, fromByte);
+		yield* titledChunks(this.#backendChunks(path, start), start);
+	}
+
+	/**
+	 * {@link readChunks} with the `"stored"` view: the backend's start record, then its stored bytes from
+	 * `fromByte`, at most `maxBytes` of them, made whole here. The backend's read takes the limit and, when it
+	 * keeps to it, fetches no more; {@link storedChunksWithin} cuts the bytes one that ignores it yields past it
+	 * (see {@link SessionStorageBackend.readChunks}). Without a limit, the backend's read as it is.
+	 */
+	async *#readStoredChunks(
+		path: string,
+		fromByte: number,
+		maxBytes: number | undefined,
+	): AsyncGenerator<SessionStorageChunk> {
+		await this.#prepareChunkRead(path);
+		const start = Math.max(0, fromByte);
+		if (maxBytes === undefined) {
+			yield* this.#backendChunks(path, start);
+			return;
+		}
+		const limit = byteLimit(maxBytes);
+		yield* storedChunksWithin(this.#backendChunks(path, start, limit), limit);
+	}
+
+	/** Finish a deferred open and queued writes before either view starts reading backend chunks. */
+	async #prepareChunkRead(path: string): Promise<void> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+		if (!this.#index.has(path)) throw enoent(path);
+		await this.#awaitPath(path);
+	}
+
+	/**
+	 * The backend's chunked read from `fromByte`, asked for at most `maxBytes` bytes when given (a backend that
+	 * ignores the limit reads on), from a backend that advertised chunked reads in the constructor: the start
+	 * record, then the stored bytes.
+	 */
+	#backendChunks(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk> {
+		return this.#backend.readChunks!(path, fromByte, maxBytes);
+	}
+
+	/**
+	 * Bytes for read-back verification, as they are stored, without the title:
+	 * chunked by the backend or encoded from a whole read. Neither is read past
+	 * the first chunk that exceeds the intended size: the stored body differs
+	 * from it once it does.
+	 */
+	async *#storedChunks(path: string, maxBytes: number): AsyncGenerator<Uint8Array> {
+		let chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+		if (this.#backend.readChunks) {
+			chunks = storedChunks(this.#backendChunks(path, 0));
+		} else {
+			const read = await this.#backend.readFull(path);
+			if (read === null) throw enoent(path);
+			chunks = encodeLines([read.text], true);
+		}
+		let bytes = 0;
+		for await (const chunk of chunks) {
+			bytes += chunk.byteLength;
+			yield chunk;
+			if (bytes > maxBytes) return;
 		}
 	}
 
+	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
+		// A backend without chunked reads is read whole once, as readText reads it.
+		const chunks = this.#backend.readChunks
+			? this.#readChunks(path, 0)
+			: [Buffer.from(await this.readText(path), "utf-8")];
+		// Each line decodes on its own; only the first, the start of the text, drops a byte order mark.
+		const rest = new TextDecoder("utf-8", { ignoreBOM: true });
+		let decoder = new TextDecoder();
+		const lines = new ConcatSink();
+		for await (const chunk of chunks) {
+			for (const line of lines.appendAndFlushLines(chunk)) {
+				if (visit(decoder.decode(line))) return;
+				decoder = rest;
+			}
+		}
+		// The text after the last newline, "" when the file ends with one, as `split("\n")` yields it.
+		visit(decoder.decode(lines.flush()));
+	}
+
 	async writeText(path: string, content: string): Promise<void> {
-		await this.#awaitPath(path);
-		const previous = this.#index.get(path);
-		const mtimeMs = this.#allocMtimeMs();
-		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-		this.#setIndex(path, byteLength(content), mtimeMs);
-		this.#pushFrame(path, { mtimeMs, previous });
-		const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
-			trackDrain: false,
+		if (this.#deferredOpen) await this.pendingOpen();
+		await this.#inAsyncWriteOrder([path], async () => {
+			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			const previous = this.#index.get(path);
+			const mtimeMs = this.#allocMtimeMs();
+			const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
+			this.#setIndex(path, byteLength(content), mtimeMs);
+			this.#pushFrame(path, { mtimeMs, previous });
+			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
+				trackDrain: false,
+			});
+			this.#trackFrame(path, mtimeMs, pending);
+			await pending;
 		});
-		this.#trackFrame(path, mtimeMs, pending);
-		await pending;
 	}
 
 	async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		await this.#publishAtomic(path, options, () => this.#bodies.text(path, content));
+	}
+
+	/**
+	 * Streaming {@link writeTextAtomic}: for a backend with a streamed write,
+	 * spools `lines` to a temporary file through asynchronous writes and
+	 * publishes it from there, and after a failed publish compares the stored
+	 * bytes with the spool by size and SHA-256; when the spool cannot be used
+	 * it streams the lines to the backend instead. For one without, publishes
+	 * the joined lines (see {@link FullBodies.lines}).
+	 */
+	async writeLinesAtomic(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
+		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
+	}
+
+	/**
+	 * Publish the body `prepare` makes once the guards pass, then settle the
+	 * optimistic index frame: a failed publish whose body the backend holds
+	 * anyway counts as landed. The write takes its place among the path's
+	 * asynchronous writes when it is called ({@link #reserveAsyncWrite}) and
+	 * prepares its body at once, while the writes called before it settle; a
+	 * write called after it waits until it has settled (its publish and any
+	 * read-back, or its failed preparation) and so have the writes called
+	 * before it. A synchronous write (`writeTextSync`, a writer's append)
+	 * still queues at once, ahead of the publish, since it sets the index at
+	 * once. A body prepared at once adds no turn before the index takes it, as
+	 * one prepared off the event loop must.
+	 */
+	async #publishAtomic(
+		path: string,
+		options: WriteTextAtomicOptions | undefined,
+		prepare: () => FullBody | Promise<FullBody>,
+	): Promise<void> {
+		if (this.#deferredOpen) await this.pendingOpen();
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
-		await this.#awaitPath(path);
-		// A concurrent flushSync (writeTextSync) may have taken over during the
-		// awaitPath yield and bumped the epoch. Re-check before touching the
-		// index or enqueueing the backend publish.
-		if (commitGuard && !commitGuard()) return;
-		this.#assertExpectedSize(path, options?.expectedSize);
-		const previous = this.#index.get(path);
-		const mtimeMs = this.#allocMtimeMs();
-		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-		this.#setIndex(path, byteLength(content), mtimeMs);
-		this.#pushFrame(path, { mtimeMs, previous });
+		const reservation = this.#reserveAsyncWrite([path]);
+		// Awaited once the body is prepared. A preparation that fails leaves it unawaited, and a failure of what
+		// it waits for belongs to that operation's caller, not to an unhandled rejection here.
+		reservation.turn.catch(() => {});
+		let body: FullBody | undefined;
 		try {
-			await this.#enqueuePath(
-				path,
-				async () => {
-					// Final guard immediately before the backend actually publishes.
-					// If a concurrent writer has advanced the index past our
-					// optimistic entry, leave that newer state alone; otherwise
-					// restore the pre-write snapshot so readers do not observe a
-					// body we never wrote.
-					if (commitGuard && !commitGuard()) {
-						const current = this.#index.get(path);
-						if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
-						this.#abandonFrame(path, mtimeMs);
+			const prepared = prepare();
+			const ready = prepared instanceof Promise ? await prepared : prepared;
+			body = ready;
+			await reservation.turn;
+			// The size check and the frame below read the path's entry: load it first when it is not loaded.
+			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			// A concurrent flushSync (writeTextSync) may have taken over while the
+			// body was prepared or the earlier writes settled, and bumped the epoch.
+			// Re-check before touching the index or enqueueing the backend publish.
+			if (commitGuard && !commitGuard()) return;
+			this.#assertExpectedSize(path, options?.expectedSize);
+			const previous = this.#index.get(path);
+			const mtimeMs = this.#allocMtimeMs();
+			this.#setIndex(path, ready.byteLength, mtimeMs);
+			this.#pushFrame(path, { mtimeMs, previous });
+			// Set when the commit guard refuses the publish, which then writes nothing.
+			let refused = false;
+			const mayPublish =
+				commitGuard &&
+				(() => {
+					if (commitGuard()) return true;
+					// Do not restore over a newer optimistic entry.
+					const current = this.#index.get(path);
+					if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
+					this.#abandonFrame(path, mtimeMs);
+					refused = true;
+					return false;
+				});
+			try {
+				await this.#enqueuePath(
+					path,
+					async () => {
+						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+						if (refused) return false;
+					},
+					{ trackDrain: false },
+				);
+				this.#dropFrame(path, mtimeMs);
+			} catch (err) {
+				const error = toError(err);
+				try {
+					if (await ready.isStored()) {
+						this.#dropFrame(path, mtimeMs);
 						return;
 					}
-					await this.#backend.writeFull(path, content, mtimeMs, title, options?.expectedSize);
-				},
-				{ trackDrain: false },
-			);
-			this.#dropFrame(path, mtimeMs);
-		} catch (err) {
-			const error = toError(err);
-			try {
-				// The stored text as it is: the title metadata the read returns beside it is not the body's.
-				if ((await this.#backend.readFull(path))?.text === content) {
-					this.#dropFrame(path, mtimeMs);
-					return;
+				} catch {
+					// Preserve the original write failure; verification was unavailable.
 				}
-			} catch {
-				// Preserve the original write failure; verification was unavailable.
+				this.#failFrame(path, mtimeMs);
+				throw error;
 			}
-			this.#failFrame(path, mtimeMs);
-			throw error;
+		} finally {
+			reservation.release();
+			body?.release?.();
 		}
 	}
 
@@ -593,99 +2165,116 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
-		await this.#awaitPath(src);
-		await this.#awaitPath(dst);
-		const entry = this.#index.get(src);
-		if (!entry) throw enoent(src);
-		if (src === dst) {
-			await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
-			return;
-		}
-		const dstPrevious = this.#index.get(dst);
-		if (noReplace && dstPrevious) throw eexist(dst);
-		this.#index.delete(src);
-		this.#index.set(dst, { ...entry });
-		this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
-		this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
-		try {
-			await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
-				trackDrain: false,
-			});
-			this.#dropFrame(src, entry.mtimeMs);
-			this.#dropFrame(dst, entry.mtimeMs);
-		} catch (err) {
-			this.#failFrame(src, entry.mtimeMs);
-			this.#failFrame(dst, entry.mtimeMs);
-			throw toError(err);
-		}
+		if (this.#deferredOpen) await this.pendingOpen();
+		// Both paths take their places at once: a write to either called after the rename lands after it.
+		await this.#inAsyncWriteOrder([src, dst], async () => {
+			if (!this.#pathLoaded(src) || !this.#pathLoaded(dst)) await this.#loadPaths([src, dst]);
+			const entry = this.#index.get(src);
+			if (!entry) throw enoent(src);
+			if (src === dst) {
+				await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
+				return;
+			}
+			const dstPrevious = this.#index.get(dst);
+			if (noReplace && dstPrevious) throw eexist(dst);
+			this.#index.delete(src);
+			this.#index.set(dst, { ...entry });
+			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
+			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			try {
+				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
+					trackDrain: false,
+				});
+				this.#dropFrame(src, entry.mtimeMs);
+				this.#dropFrame(dst, entry.mtimeMs);
+			} catch (err) {
+				this.#failFrame(src, entry.mtimeMs);
+				this.#failFrame(dst, entry.mtimeMs);
+				throw toError(err);
+			}
+		});
 	}
 
 	async unlink(path: string): Promise<void> {
-		await this.#awaitPath(path);
-		const previous = this.#index.get(path);
-		if (!previous) throw enoent(path);
-		this.#index.delete(path);
-		this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
-		try {
-			await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
-			this.#dropFrame(path, previous.mtimeMs);
-		} catch (err) {
-			this.#failFrame(path, previous.mtimeMs);
-			throw toError(err);
-		}
+		if (this.#deferredOpen) await this.pendingOpen();
+		await this.#inAsyncWriteOrder([path], async () => {
+			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			const previous = this.#index.get(path);
+			if (!previous) throw enoent(path);
+			this.#index.delete(path);
+			this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
+			try {
+				await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
+				this.#dropFrame(path, previous.mtimeMs);
+			} catch (err) {
+				this.#failFrame(path, previous.mtimeMs);
+				throw toError(err);
+			}
+		});
 	}
 
 	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		// Rows another client committed under the artifacts directory (a
-		// subagent transcript, a draft) go too: the refresh brings the ones
-		// committed so far into this view, and the backend removes every key
-		// under the directory it holds when the removal runs, so one committed
-		// after the refresh goes as well.
-		await this.refresh();
-		await this.#awaitPath(sessionPath);
-		const sessionEntry = this.#index.get(sessionPath);
-		if (!sessionEntry) throw enoent(sessionPath);
-
+		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
-		const paths = [sessionPath];
-		for (const key of this.#index.keys()) {
-			if (key.startsWith(prefix)) paths.push(key);
-		}
+		// The keys spelled under the session key's own stem, as the delete has always selected them (by the raw
+		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
+		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
+		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
+		// The session and the artifacts indexed now take their places at once.
+		await this.#inAsyncWriteOrder(sessionPaths(), async () => {
+			// The refresh captures rows committed so far. SQL, and Redis with a done
+			// path index, also remove directory rows found when deletion takes its
+			// locks. Redis without a done index removes only the captured paths.
+			await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
+			const sessionEntry = this.#index.get(sessionPath);
+			if (!sessionEntry) throw enoent(sessionPath);
 
-		for (const path of paths) await this.#awaitPath(path);
+			// An artifact indexed since the call is removed too, once what is queued on it settles.
+			const paths = sessionPaths();
+			for (const path of paths) await this.#awaitPath(path);
 
-		const previous = new Map<string, IndexEntry>();
-		for (const path of paths) {
-			const entry = this.#index.get(path);
-			if (entry) previous.set(path, entry);
-			this.#index.delete(path);
-		}
-		for (const [path, entry] of previous) {
-			this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
-		}
+			const previous = new Map<string, IndexEntry>();
+			for (const path of paths) {
+				const entry = this.#index.get(path);
+				if (entry) previous.set(path, entry);
+				this.#index.delete(path);
+			}
+			for (const [path, entry] of previous) {
+				this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
+			}
 
-		try {
-			await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
-			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
-		} catch (err) {
-			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
-			throw toError(err);
-		}
-		// Tool artifacts and sidecars stay on local disk whatever holds the
-		// transcripts, so removing the session removes them as the file
-		// backend's delete does.
-		try {
-			await fs.rm(artifactsDir, { recursive: true, force: true });
-		} catch (err) {
-			const error = toError(err);
-			throw new Error(`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`, {
-				cause: error,
-			});
-		}
+			try {
+				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
+				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+			} catch (err) {
+				// A failed removal restores every index entry, even when the backend
+				// already deleted the content (the reply was lost): the session
+				// stays present but unconfirmed, and an append extends whatever the
+				// backend holds.
+				for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+				throw toError(err);
+			}
+			// Tool artifacts and sidecars stay on local disk whatever holds the
+			// transcripts, so removing the session removes them as the file
+			// backend's delete does.
+			try {
+				await fs.promises.rm(artifactsDir, { recursive: true, force: true });
+			} catch (err) {
+				const error = toError(err);
+				throw new Error(
+					`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
+					{
+						cause: error,
+					},
+				);
+			}
+		});
 	}
 
+	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+		this.#requireLoaded(path);
 		const writer = new IndexedSessionStorageWriter(this, path, options);
 		this.#writers.add(writer);
 		return writer;
@@ -693,6 +2282,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	_writerClosed(writer: IndexedSessionStorageWriter): void {
 		this.#writers.delete(writer);
+		this._evictReleasedPath(writer.path);
 	}
 
 	_truncateForWriter(path: string): number {
@@ -724,20 +2314,99 @@ export class IndexedSessionStorage implements SessionStorage {
 		return { mtimeMs, previous };
 	}
 
+	/**
+	 * Queue the publish of `line` on `path`: it joins the path's batch still
+	 * gathering lines ({@link #gathering}), or starts one, which goes to the
+	 * backend once the path's earlier operations settle. The promise is the
+	 * line's own outcome; its index frame and its bytes of this store's
+	 * queued appends ({@link #appendAdmission}) settle with it.
+	 */
 	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
 		const { mtimeMs } = append;
+		const bytes = byteLength(line);
 		this.#pushFrame(path, append);
-		const tracked = this.#enqueuePath(
+		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers() };
+		const gathering = this.#gathering.get(path);
+		if (gathering) gathering.push(queued);
+		else this.#queueBatch(path, [queued]);
+		this.#appendAdmission.queue(bytes);
+		const settled = queued.settled.promise;
+		void settled.then(
+			() => {
+				this.#appendAdmission.settle(bytes);
+				this.#dropFrame(path, mtimeMs);
+			},
+			() => {
+				this.#appendAdmission.settle(bytes);
+				this.#failFrame(path, mtimeMs);
+			},
+		);
+		return settled;
+	}
+
+	/**
+	 * Queue an append batch of `lines` on `path`, which gathers lines until it
+	 * starts. Each line settles before the batch's operation does, so its
+	 * frame has settled when anything awaiting the path resumes: on success as
+	 * its write lands; on failure, every line not settled yet, with the
+	 * batch's error, also when a failed predecessor skips the batch.
+	 */
+	#queueBatch(path: string, lines: QueuedLine[]): void {
+		const fail = (err: unknown): void => {
+			if (this.#gathering.get(path) === lines) this.#gathering.delete(path);
+			const error = toError(err);
+			for (const queued of lines) queued.settled.reject(error);
+		};
+		this.#enqueuePath(
 			path,
 			async () => {
-				const error = getError?.();
-				if (error) throw error;
-				await this.#backend.append(path, line, mtimeMs, append.previous?.size ?? 0);
+				if (this.#gathering.get(path) === lines) this.#gathering.delete(path);
+				try {
+					await this.#appendLines(path, lines);
+				} catch (err) {
+					fail(err);
+					throw err;
+				}
 			},
-			{ trackDrain: true, abortOnPredecessorFailure: true },
+			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail },
 		);
-		this.#trackFrame(path, mtimeMs, tracked);
-		return tracked;
+		this.#gathering.set(path, lines);
+	}
+
+	/**
+	 * Publish a batch's lines, in order: in one backend `appendBatch` when the
+	 * backend has one and the lines chain ({@link appendsChain}), each line
+	 * settling with it; else, and again after a batch the backend rolled back,
+	 * one `append` each, each line settling with its own write and the first
+	 * failure failing the rest, as a path's queue fails the operations behind
+	 * a failed one. A line appended alone lets go of its text as it lands: its
+	 * bytes leave the store's queued appends then, so a later write of the
+	 * batch that stalls keeps only the lines they still count. A batch that
+	 * fails otherwise fails every line: whether it stored them is unknown, so
+	 * none is appended again.
+	 */
+	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
+		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
+			try {
+				await this.#backend.appendBatch(
+					path,
+					lines.map(queued => queued.line),
+					lines[lines.length - 1].frame.mtimeMs,
+					lines[0].frame.previous?.size ?? 0,
+				);
+				for (const queued of lines) queued.settled.resolve();
+				return;
+			} catch (err) {
+				if (!(err instanceof SessionAppendBatchRolledBackError)) throw err;
+			}
+		}
+		for (const queued of lines) {
+			const error = queued.getError?.();
+			if (error) throw error;
+			await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
+			queued.line = "";
+			queued.settled.resolve();
+		}
 	}
 
 	#restoreIndex(path: string, entry: IndexEntry | undefined): void {
@@ -768,7 +2437,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		return next;
 	}
 
-	#enqueuePath(path: string, task: () => Promise<void>, options: EnqueueOptions): Promise<void> {
+	#enqueuePath(path: string, task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		return this.#enqueuePaths([path], task, options);
 	}
 
@@ -842,13 +2511,25 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#trackFrame(path: string, mtimeMs: number, tracked: Promise<void>): void {
 		void tracked.then(
-			() => this.#dropFrame(path, mtimeMs),
-			() => this.#failFrame(path, mtimeMs),
+			() => {
+				this.#dropFrame(path, mtimeMs);
+				this._evictReleasedPath(path);
+			},
+			() => {
+				this.#failFrame(path, mtimeMs);
+				this._evictReleasedPath(path);
+			},
 		);
 	}
 
-	#enqueuePaths(paths: readonly string[], task: () => Promise<void>, options: EnqueueOptions): Promise<void> {
+	/**
+	 * Queue `task`, a backend write, behind the pending ops on `paths`. A task that resolves to `false`
+	 * wrote nothing.
+	 */
+	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
+		// A line queued after this operation must not join a batch ahead of it.
+		for (const path of unique) this.#gathering.delete(path);
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
 		// token (backend.append) chains on the uncaught pending op so it
 		// fail-fasts behind a failed op instead of landing on a body the
@@ -859,13 +2540,31 @@ export class IndexedSessionStorage implements SessionStorage {
 			path =>
 				(options.abortOnPredecessorFailure ? this.#pathPending.get(path) : this.#pathTails.get(path)) ?? RESOLVED,
 		);
-		const operation = Promise.all(previous).then(task);
+		const { onAbort } = options;
+		// A write queued while the open is deferred (see openOnFirstUse) waits for it; any other runs as it always did.
+		const settled = Promise.all(previous);
+		const operation = (this.#deferredOpen ? settled.then(() => this.pendingOpen()) : settled)
+			.then(
+				task,
+				// Skipped, by a failed predecessor or a failed deferred open: the caller hears why first.
+				onAbort &&
+					(err => {
+						onAbort(err);
+						throw err;
+					}),
+			)
+			.then(wrote => {
+				// A write landed: the store accepts writes, so an earlier failure
+				// was not the whole store's.
+				if (wrote !== false) this.#unconfirmedFailure = undefined;
+			});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
-			if (options.trackDrain && !this.#firstDrainError && !(error instanceof SessionLeaseLostError)) {
-				this.#firstDrainError = error;
+			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
+				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
+				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
 			}
 			throw error;
 		});
@@ -877,12 +2576,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
+				this._evictReleasedPath(path);
 			}
 		});
 		tracked
 			.finally(() => {
 				for (const path of unique) {
 					if (this.#pathPending.get(path) === tracked) this.#pathPending.delete(path);
+					this._evictReleasedPath(path);
 				}
 			})
 			.catch(() => {});
@@ -899,13 +2600,64 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#awaitPath(path: string): Promise<void> {
+		// The caller waits for what is queued now: a line queued after this goes in a batch of its own.
+		this.#gathering.delete(path);
 		return this.#pathPending.get(path) ?? RESOLVED;
+	}
+
+	/**
+	 * Take the places of an asynchronous write on `paths` in their write order
+	 * ({@link #asyncWriteTail}), all at once, before the write's first await.
+	 * `turn` resolves once every asynchronous write called before it on any of
+	 * `paths` has settled, whatever its outcome, and then once the backend
+	 * operations queued on `paths` at that moment (the synchronous writes'; with
+	 * no write ahead, those queued now) have settled, rejecting when one of
+	 * those failed. `release`, called once the write has settled or given up,
+	 * lets the writes behind it go, but never before the writes ahead of it: a
+	 * write that fails early rejects only its own caller, and lets no later
+	 * write past those ahead of it.
+	 */
+	#reserveAsyncWrite(paths: readonly string[]): AsyncWriteReservation {
+		const unique = uniquePaths(paths);
+		const ahead: Promise<void>[] = [];
+		for (const path of unique) {
+			const tail = this.#asyncWriteTail.get(path);
+			if (tail) ahead.push(tail);
+		}
+		const settled = Promise.withResolvers<void>();
+		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
+		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		void tail.then(() => {
+			for (const path of unique) {
+				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
+				this._evictReleasedPath(path);
+			}
+		});
+		const queued = (): Promise<void> =>
+			unique.length === 1
+				? this.#awaitPath(unique[0])
+				: Promise.all(unique.map(path => this.#awaitPath(path))).then(() => {});
+		return {
+			turn: ahead.length === 0 ? queued() : Promise.all(ahead).then(queued),
+			release: () => settled.resolve(),
+		};
+	}
+
+	/** Run `write` in the asynchronous write order of `paths` ({@link #reserveAsyncWrite}) once its turn comes. */
+	async #inAsyncWriteOrder(paths: readonly string[], write: () => Promise<void>): Promise<void> {
+		const reservation = this.#reserveAsyncWrite(paths);
+		try {
+			await reservation.turn;
+			await write();
+		} finally {
+			reservation.release();
+		}
 	}
 }
 
 class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#storage: IndexedSessionStorage;
-	#path: string;
+	readonly #path: string;
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
@@ -923,6 +2675,11 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 			const mtimeMs = storage._truncateForWriter(path);
 			this.#trackPromise(storage._queueTruncate(path, mtimeMs, () => this.#error));
 		}
+	}
+
+	/** The path this writer appends to. */
+	get path(): string {
+		return this.#path;
 	}
 
 	#recordError(err: unknown): Error {

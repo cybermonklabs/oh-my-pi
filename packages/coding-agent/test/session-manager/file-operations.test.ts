@@ -163,9 +163,10 @@ describe("resolveResumableSession", () => {
 		const id = "sym1234";
 		const stagedDir = path.join(tempDir, "staged");
 		fs.mkdirSync(stagedDir);
+		// A stored header ends its line: a lookup judges a header by the id rows' rule, which reads only a whole line.
 		fs.writeFileSync(
 			path.join(stagedDir, `${id}.jsonl`),
-			JSON.stringify({ type: "session", id, timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp/project" }),
+			`${JSON.stringify({ type: "session", id, timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp/project" })}\n`,
 		);
 		fs.symlinkSync(path.join(stagedDir, `${id}.jsonl`), path.join(sessionDir, `2025-01-01_${id}.jsonl`));
 		fs.symlinkSync(path.join(stagedDir, "missing.jsonl"), path.join(sessionDir, "dangling.jsonl"));
@@ -327,7 +328,7 @@ describe("SessionManager legacy session migration persistence", () => {
 		fs.writeFileSync(
 			sessionFile,
 			`${[
-				JSON.stringify({ type: "session", id: "legacy-session", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
+				JSON.stringify({ type: "session", id: "legacy-deferred", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
 				JSON.stringify({
 					type: "message",
 					timestamp: "2025-01-01T00:00:01Z",
@@ -376,7 +377,7 @@ describe("SessionManager legacy session migration persistence", () => {
 		fs.writeFileSync(
 			sessionFile,
 			`${[
-				JSON.stringify({ type: "session", id: "legacy-session", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
+				JSON.stringify({ type: "session", id: "legacy-rewrite", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
 				JSON.stringify({
 					type: "message",
 					timestamp: "2025-01-01T00:00:01Z",
@@ -408,7 +409,12 @@ describe("SessionManager legacy session migration persistence", () => {
 		fs.writeFileSync(
 			sessionFile,
 			`${[
-				JSON.stringify({ type: "session", id: "legacy-session", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir }),
+				JSON.stringify({
+					type: "session",
+					id: "legacy-ensure-on-disk",
+					timestamp: "2025-01-01T00:00:00Z",
+					cwd: tempDir,
+				}),
 				JSON.stringify({
 					type: "message",
 					timestamp: "2025-01-01T00:00:01Z",

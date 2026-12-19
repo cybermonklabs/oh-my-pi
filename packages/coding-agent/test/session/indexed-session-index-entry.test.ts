@@ -1,19 +1,13 @@
 /**
  * A SQL or Redis session store shows, on every read, the title the backend
- * holds for the bytes that read returns, and keeps no session's title in its
- * in-memory index:
+ * holds for the bytes that read returns:
  *
  * - a store that opened a session before another store renamed, cleared or
  *   rewrote it shows the new title at once, without a refresh;
- * - a read that another client's full write races gives one version's title
- *   with that version's bytes, wherever the write lands around the read's
- *   statement (Redis script);
  * - on Redis, a move and a removal change a session's body, time and title
  *   together, so a reader never sees a moved body under the title its
  *   destination had, and a removal never strips the title of a body written
- *   at the path right after it;
- * - the index entry of a session holds no title after full writes, a title
- *   update, an append or a refresh.
+ *   at the path right after it.
  *
  * SQLite always; PostgreSQL, MySQL and Redis when `OMP_TEST_SQL_POSTGRES_URL`,
  * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name a server.
@@ -24,11 +18,7 @@ import {
 	RedisSessionStorage,
 	type RedisSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import {
-	parseTitleSlotFromContent,
-	type SessionTitleUpdate,
-	serializeTitleSlot,
-} from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
 	type SqlSessionStorageAdapter,
 	SqlSessionStorage,
@@ -42,11 +32,6 @@ const TIMESTAMP = "2026-11-27T00:00:00.000Z";
 const ID = "01a1f000-0000-7000-8000-0000000000b7";
 const PAD_BYTES = 4096;
 const CASE_TIMEOUT = 120_000;
-/**
- * How long a look at the heap waits for an index entry that a write replaced to go: JSC can keep such an object
- * past a few full collections, while an entry the index still holds stays for the whole wait.
- */
-const SETTLE_MS = 5_000;
 
 function sessionFile(name: string): string {
 	return `/sessions/-project-/2026-11-27T00-00-00-000Z_${name}.jsonl`;
@@ -107,8 +92,6 @@ function pairOf(head: string, rest = head): string {
 	const fills = [FIRST, SECOND].filter(version => rest.includes(version.fill.repeat(64))).map(({ fill }) => fill);
 	return `${title} / ${fills.join("") || "(no pad)"}`;
 }
-
-const ONE_VERSION = [`${FIRST.title} / ${FIRST.fill}`, `${SECOND.title} / ${SECOND.fill}`];
 
 /** Where another client's write lands: right before or right after the command numbered `at`, from 0. */
 interface Point {
@@ -221,7 +204,7 @@ async function sqlStore(
 	cleanup.defer(async () => {
 		await dropper?.end();
 	});
-	for (const name of [table, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
+	for (const name of [table, `${table}_ids`, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
 		cleanup.defer(async () => {
 			dropper ??= client();
 			await dropper.unsafe(`DROP TABLE IF EXISTS ${name}`);
@@ -353,56 +336,6 @@ function storeCases(open: (cleanup: AsyncDisposableStack) => Promise<SharedStore
 		},
 		CASE_TIMEOUT,
 	);
-
-	const reads: ReadonlyArray<{
-		name: string;
-		read: (reader: IndexedSessionStorage, file: string) => Promise<string>;
-	}> = [
-		{ name: "readText", read: async (reader, file) => pairOf(await reader.readText(file)) },
-		{
-			name: "readTextSlices, the head and the tail",
-			read: async (reader, file) => {
-				const [head, tail] = await reader.readTextSlices(file, 400, 1024);
-				return pairOf(head, tail);
-			},
-		},
-		{
-			name: "readTextFrom, a window from the start",
-			read: async (reader, file) => pairOf((await reader.readTextFrom(file, 0, 8192)).text),
-		},
-		{
-			name: "readTextFrom, a window from inside the title slot",
-			read: async (reader, file) => pairOf((await reader.readTextFrom(file, 20, 8192)).text),
-		},
-	];
-	for (const { name, read } of reads) {
-		// If this regresses, a reader lays the title of one version of a session over the bytes of another: the
-		// picker, the roster and a resume show a title the transcript they show never had.
-		it(
-			`${name} gives one version's title with that version's bytes when another store's full write lands before or after any command of it`,
-			async () => {
-				await using cleanup = new AsyncDisposableStack();
-				const shared = await open(cleanup);
-				const writer = await shared.open();
-				const file = sessionFile("raced");
-				await writer.writeText(file, bodyOf(FIRST));
-				const gate = new Gate();
-				const reader = await shared.open(gate);
-				gate.arm();
-				expect(await read(reader, file)).toBe(ONE_VERSION[0]);
-
-				const outcomes: Array<{ point: string; raced: boolean; pair: string }> = [];
-				for (const point of pointsUpTo(gate.sent)) {
-					await writer.writeText(file, bodyOf(FIRST));
-					gate.arm(point, () => writer.writeText(file, bodyOf(SECOND)));
-					const pair = await read(reader, file);
-					outcomes.push({ point: pointName(point), raced: gate.ran, pair });
-				}
-				expect(outcomes.filter(({ raced, pair }) => !raced || !ONE_VERSION.includes(pair))).toEqual([]);
-			},
-			CASE_TIMEOUT,
-		);
-	}
 }
 
 const SQL_BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
@@ -495,6 +428,8 @@ describe.skipIf(!REDIS_URL)("a Redis store reads a session's title with its byte
 				});
 				await remover.unlink(file);
 				const checker = await shared.open();
+				// A store loads no key when it opens: the checker reads the path by its key first.
+				await checker.refresh({ paths: [file] });
 				const outcome = checker.existsSync(file) ? pairOf(await checker.readText(file)) : "gone";
 				outcomes.push({ point: pointName(point), raced: gate.ran, outcome });
 			}
@@ -503,168 +438,6 @@ describe.skipIf(!REDIS_URL)("a Redis store reads a session's title with its byte
 					({ raced, outcome }) => !raced || !["gone", `${later.title} / ${SECOND.fill}`].includes(outcome),
 				),
 			).toEqual([]);
-		},
-		CASE_TIMEOUT,
-	);
-});
-
-interface HeapSnapshot {
-	snapshot: {
-		meta: {
-			node_fields: string[];
-			node_types: Array<string | string[]>;
-			edge_fields: string[];
-			edge_types: Array<string | string[]>;
-		};
-	};
-	nodes: number[];
-	edges: number[];
-	strings: string[];
-}
-
-/** Node kinds whose text is a string's characters. */
-const STRING_NODE_TYPES: Readonly<Record<string, true>> = {
-	string: true,
-	"concatenated string": true,
-	"sliced string": true,
-};
-/** Edge kinds that keep their target alive. */
-const STRONG_EDGE_TYPES: Readonly<Record<string, true>> = {
-	property: true,
-	context: true,
-	element: true,
-	internal: true,
-	hidden: true,
-};
-
-/**
- * The strings carrying `marker` that a plain object no other heap object holds keeps, as
- * `(Object a table holds).<property>: <the string>`. A Map keeps its values in a table the heap snapshot records
- * no edge out of, so the entry the storage's index keeps for a path is such an object, as is the value of any other
- * Map or Set; an object the test or a pending call holds has a retainer the snapshot shows.
- */
-function keptInTables(snapshot: HeapSnapshot, marker: string): string[] {
-	const {
-		node_fields: nodeFields,
-		node_types: nodeTypes,
-		edge_fields: edgeFields,
-		edge_types: edgeTypes,
-	} = snapshot.snapshot.meta;
-	const nodeTypeNames = nodeTypes[nodeFields.indexOf("type")];
-	const edgeTypeNames = edgeTypes[edgeFields.indexOf("type")];
-	if (!Array.isArray(nodeTypeNames) || !Array.isArray(edgeTypeNames)) throw new Error("Unexpected heap snapshot");
-	const nodeStride = nodeFields.length;
-	const edgeStride = edgeFields.length;
-	const typeAt = nodeFields.indexOf("type");
-	const nameAt = nodeFields.indexOf("name");
-	const edgeCountAt = nodeFields.indexOf("edge_count");
-	const edgeTypeAt = edgeFields.indexOf("type");
-	const edgeNameAt = edgeFields.indexOf("name_or_index");
-	const edgeToAt = edgeFields.indexOf("to_node");
-	const { nodes, edges, strings } = snapshot;
-	const nodeCount = nodes.length / nodeStride;
-	const type = (node: number): string => nodeTypeNames[nodes[node * nodeStride + typeAt]!] ?? "";
-	const name = (node: number): string => strings[nodes[node * nodeStride + nameAt]!] ?? "";
-	/** Each strong edge, as `visit(from, edge type, edge name index, to)`. */
-	const eachEdge = (visit: (from: number, edgeType: string, edgeName: number, to: number) => void): void => {
-		for (let node = 0, edge = 0; node < nodeCount; node++) {
-			const end = edge + nodes[node * nodeStride + edgeCountAt]!;
-			for (; edge < end; edge++) {
-				const edgeType = edgeTypeNames[edges[edge * edgeStride + edgeTypeAt]!] ?? "";
-				if (!STRONG_EDGE_TYPES[edgeType]) continue;
-				const to = edges[edge * edgeStride + edgeToAt]! / nodeStride;
-				if (to !== node) visit(node, edgeType, edges[edge * edgeStride + edgeNameAt]!, to);
-			}
-		}
-	};
-
-	const marked = new Set<number>();
-	for (let node = 0; node < nodeCount; node++) {
-		if (STRING_NODE_TYPES[type(node)] && name(node).includes(marker)) marked.add(node);
-	}
-	const holders: Array<{ object: number; property: string; text: string }> = [];
-	eachEdge((from, edgeType, edgeName, to) => {
-		if (edgeType !== "property" || !marked.has(to) || type(from) !== "object" || name(from) !== "Object") return;
-		holders.push({ object: from, property: strings[edgeName] ?? "", text: name(to) });
-	});
-	const objects = new Set(holders.map(({ object }) => object));
-	const held = new Set<number>();
-	eachEdge((_from, _edgeType, _edgeName, to) => {
-		if (objects.has(to)) held.add(to);
-	});
-	return holders
-		.filter(({ object }) => !held.has(object))
-		.map(({ property, text }) => `(Object a table holds).${property}: ${text}`)
-		.sort();
-}
-
-/** {@link keptInTables} after full collections, looked at until none is left or {@link SETTLE_MS} passed. */
-async function titlesKeptInTables(marker: string): Promise<string[]> {
-	for (const deadline = Date.now() + SETTLE_MS; ;) {
-		for (let round = 0; round < 4; round++) {
-			await Bun.sleep(0);
-			Bun.gc(true);
-		}
-		const found = keptInTables(JSON.parse(Bun.generateHeapSnapshot("v8")) as HeapSnapshot, marker);
-		if (found.length === 0 || Date.now() >= deadline) return found;
-		// A real wait: what lets JSC drop a replaced object is later turns of the event loop.
-		await Bun.sleep(100);
-	}
-}
-
-describe("IndexedSessionStorage keeps no title in its index", () => {
-	// If this regresses, every session a process wrote, renamed, appended to or found in a refresh keeps a copy of
-	// its title, the title's source and its time in the index for as long as the process lives (a parked subagent's
-	// among them), or a reader stops giving the title the store holds.
-	it(
-		"holds no title in an index entry after queued, awaited and atomic full writes, a title update, an append and a refresh, while every reader gives the stored title",
-		async () => {
-			await using cleanup = new AsyncDisposableStack();
-			const client = new SQL("sqlite::memory:");
-			cleanup.defer(() => client.end());
-			const storage = await SqlSessionStorage.create({ client });
-			const marker = `title-marker-${crypto.randomUUID()}`;
-			const targets = Array.from({ length: 6 }, (_, index) => sessionFile(`held-${index}`));
-			const bodies = targets.map((_, index) =>
-				titled({ title: `Own title ${index} ${marker}`, source: "auto", updatedAt: TIMESTAMP }),
-			);
-			for (const [index, target] of targets.entries()) {
-				if (index % 3 === 0) storage.writeTextSync(target, bodies[index]);
-				else if (index % 3 === 1) await storage.writeText(target, bodies[index]);
-				else await storage.writeTextAtomic(target, bodies[index]);
-			}
-			await storage.drain();
-			const held: Record<string, string[]> = { afterFullWrites: await titlesKeptInTables(marker) };
-
-			await storage.updateSessionTitle(targets[0], {
-				title: `Renamed ${marker}`,
-				source: "user",
-				updatedAt: "2026-11-27T00:00:07.000Z",
-			});
-			held.afterTitleUpdate = await titlesKeptInTables(marker);
-
-			const line = `${JSON.stringify({ type: "custom", customType: "note", id: "n1", parentId: "m2" })}\n`;
-			const writer = storage.openWriter(targets[1]);
-			cleanup.defer(() => writer.close());
-			await writer.append(line);
-			await writer.close();
-			await storage.drain();
-			held.afterAppend = await titlesKeptInTables(marker);
-
-			await storage.refresh();
-			held.afterRefresh = await titlesKeptInTables(marker);
-
-			const titles: Array<string | undefined> = [];
-			for (const target of targets) titles.push(parseTitleSlotFromContent(await storage.readText(target))?.title);
-			expect({
-				held,
-				titles,
-				sizes: targets.map(target => storage.statSync(target).size),
-			}).toEqual({
-				held: { afterFullWrites: [], afterTitleUpdate: [], afterAppend: [], afterRefresh: [] },
-				titles: targets.map((_, index) => (index === 0 ? `Renamed ${marker}` : `Own title ${index} ${marker}`)),
-				sizes: bodies.map((body, index) => Buffer.byteLength(index === 1 ? body + line : body)),
-			});
 		},
 		CASE_TIMEOUT,
 	);

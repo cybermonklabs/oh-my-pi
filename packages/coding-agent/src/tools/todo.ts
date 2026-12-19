@@ -13,7 +13,13 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-import type { SessionEntry } from "../session/session-entries";
+import {
+	type SessionEntry,
+	TODO_HUD_STATE_CUSTOM_TYPE,
+	todoSnapshotPhases,
+	USER_TODO_EDIT_CUSTOM_TYPE,
+} from "../session/session-entries";
+import type { SessionReducer } from "../session/session-reducers";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
@@ -154,10 +160,6 @@ export function nextActionableTask(phases: readonly TodoPhase[]): TodoItem | und
 	return firstPending;
 }
 
-export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
-
-export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
-
 export type TodoHudVisibility = "dismissed" | "revealed";
 
 export interface TodoSnapshotIdentity {
@@ -182,30 +184,12 @@ function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
 	);
 }
 
-function canonicalTodoPhases(entry: SessionEntry): TodoPhase[] | undefined {
-	if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
-		const phases = (entry.data as { phases?: unknown } | undefined)?.phases;
-		return Array.isArray(phases) ? (phases as TodoPhase[]) : undefined;
-	}
-	if (entry.type !== "message") return undefined;
-	const message = entry.message as {
-		role?: string;
-		toolName?: string;
-		details?: { op?: unknown; phases?: unknown };
-		isError?: boolean;
-	};
-	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return undefined;
-	if (message.details?.op === "view") return undefined;
-	const phases = message.details?.phases;
-	return Array.isArray(phases) ? (phases as TodoPhase[]) : undefined;
-}
-
 /** Identify the latest durable canonical todo snapshot on the active branch. */
 export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnapshotIdentity | undefined {
 	let latest: TodoPhase[] | undefined;
 	let sourceEntryId: string | undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const phases = canonicalTodoPhases(entries[i]);
+		const phases = todoSnapshotPhases(entries[i]) as TodoPhase[] | undefined;
 		if (phases) {
 			latest = phases;
 			sourceEntryId = entries[i].id;
@@ -216,7 +200,22 @@ export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnap
 	return { sourceEntryId, fingerprint: todoPhasesFingerprint(latest) };
 }
 
-/** Return the persisted HUD choice only when it targets the current canonical snapshot exactly. */
+/** A HUD choice applies only to the snapshot it names and fingerprints. */
+function hudChoiceOf(entry: SessionEntry, snapshot: TodoSnapshotIdentity): TodoHudVisibility | undefined {
+	if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) return undefined;
+	const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
+	return data?.sourceEntryId === snapshot.sourceEntryId &&
+		data.fingerprint === snapshot.fingerprint &&
+		(data.visibility === "dismissed" || data.visibility === "revealed")
+		? data.visibility
+		: undefined;
+}
+
+/**
+ * Return the persisted HUD choice only when it targets the current canonical
+ * snapshot exactly. Only a choice recorded after that snapshot can, so the
+ * walk stops there and reads no older one (each kept in the cold store).
+ */
 export function getTodoHudVisibility(
 	entries: SessionEntry[],
 	phases: readonly TodoPhase[],
@@ -225,15 +224,9 @@ export function getTodoHudVisibility(
 	if (!snapshot || snapshot.fingerprint !== todoPhasesFingerprint(phases)) return undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) continue;
-		const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
-		if (
-			data?.sourceEntryId === snapshot.sourceEntryId &&
-			data.fingerprint === snapshot.fingerprint &&
-			(data.visibility === "dismissed" || data.visibility === "revealed")
-		) {
-			return data.visibility;
-		}
+		if (entry.id === snapshot.sourceEntryId) break;
+		const choice = hudChoiceOf(entry, snapshot);
+		if (choice !== undefined) return choice;
 	}
 	return undefined;
 }
@@ -251,11 +244,94 @@ export function createTodoHudStateData(
 
 export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPhase[] {
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const phases = canonicalTodoPhases(entries[i]);
+		const phases = todoSnapshotPhases(entries[i]) as TodoPhase[] | undefined;
 		if (phases) return clonePhases(phases);
 	}
 	return [];
 }
+
+/**
+ * State of {@link todoReducer}: the newest canonical snapshot on the branch and the newest HUD choice for it, as a
+ * stored state holds them; and, in memory only, the entries since then that may be snapshots or HUD choices, unread.
+ * A read walks those newest first, as {@link getLatestTodoPhasesFromEntries} and {@link getTodoHudVisibility} do, so a
+ * cold one is read back from the store only when the answer needs it.
+ */
+export interface TodoState {
+	snapshot?: { sourceEntryId: string; fingerprint: string; phases: TodoPhase[] };
+	hud?: TodoHudVisibility;
+	/** The to-do results, edits and HUD choices after `snapshot`, in path order; never stored. */
+	later?: SessionEntry[];
+}
+
+/** What a resume restores of the to-do list: its phases, and the HUD choice for phases a caller holds. */
+export interface TodoAnswer {
+	/** {@link getLatestTodoPhasesFromEntries}. */
+	phases: TodoPhase[];
+	/** {@link getTodoHudVisibility} for the phases the read names, else for {@link phases}. */
+	hud: TodoHudVisibility | undefined;
+}
+
+/** Whether `entry` may be a to-do snapshot or HUD choice, by the fields a cold entry keeps in memory. */
+function isTodoCandidate(entry: SessionEntry): boolean {
+	if (entry.type === "message") return entry.message.role === "toolResult" && entry.message.toolName === "todo";
+	return (
+		entry.type === "custom" &&
+		(entry.customType === USER_TODO_EDIT_CUSTOM_TYPE || entry.customType === TODO_HUD_STATE_CUSTOM_TYPE)
+	);
+}
+
+/** The newest snapshot and its HUD choice: from `state.later` walked newest first, else `state`'s own. */
+function resolvedTodo(state: TodoState): Pick<TodoState, "snapshot" | "hud"> {
+	const later = state.later ?? [];
+	let snapshot = state.snapshot;
+	let hud = state.hud;
+	let start = -1;
+	for (let index = later.length - 1; index >= 0; index--) {
+		const phases = todoSnapshotPhases(later[index]!) as TodoPhase[] | undefined;
+		if (!phases) continue;
+		snapshot = { sourceEntryId: later[index]!.id, fingerprint: todoPhasesFingerprint(phases), phases };
+		hud = undefined;
+		start = index;
+		break;
+	}
+	if (!snapshot) return {};
+	for (let index = later.length - 1; index > start; index--) {
+		const entry = later[index]!;
+		const choice = hudChoiceOf(entry, snapshot);
+		if (choice !== undefined) {
+			hud = choice;
+			break;
+		}
+	}
+	return hud === undefined ? { snapshot } : { snapshot, hud };
+}
+
+/** The to-do list a resume restores ({@link getLatestTodoPhasesFromEntries}, {@link getTodoHudVisibility}) as a fold. */
+export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPhase[] | undefined> = {
+	id: "core.todo",
+	version: 1,
+	scope: "path",
+	retains: "the newest to-do snapshot and the newest HUD choice recorded for it",
+	init: () => ({}),
+	step(state, entry) {
+		if (isTodoCandidate(entry)) (state.later ??= []).push(entry);
+	},
+	bound: state => resolvedTodo(state),
+	read(state, _now, held) {
+		const { snapshot, hud } = resolvedTodo(state);
+		const phases = snapshot ? clonePhases(snapshot.phases) : [];
+		const fingerprint = todoPhasesFingerprint(held ?? phases);
+		return { phases, hud: snapshot?.fingerprint === fingerprint ? hud : undefined };
+	},
+	validate: (state): state is TodoState =>
+		isRecord(state) &&
+		(state.later === undefined || Array.isArray(state.later)) &&
+		(state.snapshot === undefined ||
+			(isRecord(state.snapshot) &&
+				typeof state.snapshot.sourceEntryId === "string" &&
+				typeof state.snapshot.fingerprint === "string" &&
+				Array.isArray(state.snapshot.phases))),
+};
 
 function resolveTaskOrError(
 	phases: TodoPhase[],

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -11,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { toExtensionPathEntry } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { Composer, type ComposerPreferences } from "@oh-my-pi/pi-tui/prompt/composer";
 import * as composerCache from "@oh-my-pi/pi-tui/prompt/composer-cache";
@@ -22,14 +24,28 @@ import {
 	stopPendingStartupComposer,
 	takeStartupComposerLease,
 } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
+import { EXIT_FLUSH_MAX_ROWS } from "@oh-my-pi/pi-tui";
+import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
+import { Text } from "@oh-my-pi/pi-tui/components/text";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	getProjectDir,
+	isInteractiveHost,
+	postmortem,
+	setInteractiveHost,
+	setProjectDir,
+	TempDir,
+} from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { createTestSession } from "./utilities";
+import { HeldSqlClient } from "./helpers/sql-session-storage";
+import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 import {
 	cfgAutocompleteMaxVisible,
@@ -187,7 +203,12 @@ describe("outer startup collaboration gate", () => {
 				return {
 					session: testSession.session,
 					setToolUIContext: () => {},
-					extensionsResult: options.preloadedExtensions,
+					extensionsResult: {
+						...options.preloadedExtensions,
+						preparedExtensions: options.preloadedExtensions.preparedExtensions?.map(prepared =>
+							toExtensionPathEntry(prepared),
+						),
+					},
 					eventBus: options.eventBus,
 				};
 			},
@@ -597,6 +618,210 @@ describe("Composer prepaint", () => {
 		}
 	});
 
+	it("caps the exit flush only when the session file keeps the rows the cap skips", async () => {
+		// An unsaved (`--no-session`) transcript lives only in scrollback, so its
+		// quit keeps the full flush; `omp --resume` restores a saved one's messages.
+		const blocks = 1_100; // one row and one blank each: 2,200 rows, over the cap
+		for (const saved of [false, true]) {
+			const terminal = new VirtualTerminal(40, 10, 10_000);
+			const composer = new Composer({ preferences: config, terminal });
+			composer.start({ playWelcomeIntro: false });
+			const lease = new ComposerLease(composer);
+			const testSession = await createTestSession({ inMemory: !saved });
+			if (saved) await testSession.session.sessionManager.ensureOnDisk();
+			const mode = new InteractiveMode(
+				testSession.session,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				lease.composer,
+			);
+			lease.adopt();
+			const transcript = new TranscriptContainer();
+			for (let i = 0; i < blocks; i++) transcript.addChild(new Text(`row-${i}`, 0, 0));
+			lease.composer.setRuntimeChildren([transcript]);
+			try {
+				mode.stop();
+				await terminal.flush();
+				const rows = terminal
+					.getScrollBuffer()
+					.map(row => Bun.stripANSI(row).trim())
+					.filter(row => row.startsWith("row-"));
+				expect(rows.length).toBe(saved ? EXIT_FLUSH_MAX_ROWS / 2 : blocks);
+			} finally {
+				lease.dispose();
+				await testSession.cleanup();
+				vi.restoreAllMocks();
+			}
+		}
+	});
+
+	it("flushes in full while the store has not confirmed the session file, or holds no view of it", async () => {
+		// A remote store publishes asynchronously: its index already lists the file,
+		// but the exit can abort the write still in flight, so scrollback stays the
+		// only complete copy (the resume hint's condition). After the close let go
+		// of a session file outside the directories the store loaded, the exit
+		// cannot wait for a store read to learn more, so it flushes in full too.
+		const blocks = 1_100; // one row and one blank each: 2,200 rows, over the cap
+		for (const state of ["pending", "unknown"] as const) {
+			using cwd = TempDir.createSync("@omp-exit-flush-");
+			const terminal = new VirtualTerminal(40, 10, 10_000);
+			const composer = new Composer({ preferences: config, terminal });
+			composer.start({ playWelcomeIntro: false });
+			const lease = new ComposerLease(composer);
+			const sqlite = new SQL("sqlite::memory:");
+			const client = new HeldSqlClient(sqlite);
+			const storage = await SqlSessionStorage.create({ client });
+			// The role's own directory, as a start loads it; the closed session lives in another one.
+			const roleDir = path.resolve("/sessions/role");
+			await storage.load({ dirs: [roleDir] });
+			const manager = SessionManager.create(
+				cwd.path(),
+				state === "pending" ? roleDir : path.resolve("/sessions/other"),
+				storage,
+				{ suppressBreadcrumb: true },
+			);
+			const testSession = await createTestSession({ sessionManager: manager });
+			const mode = new InteractiveMode(
+				testSession.session,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				lease.composer,
+			);
+			lease.adopt();
+			const transcript = new TranscriptContainer();
+			for (let i = 0; i < blocks; i++) transcript.addChild(new Text(`row-${i}`, 0, 0));
+			lease.composer.setRuntimeChildren([transcript]);
+			let firstWrite: Promise<void> | undefined;
+			try {
+				if (state === "pending") {
+					client.holdQueryPrefix = "INSERT INTO omp_session_files";
+					client.holdNextReplace = true;
+					firstWrite = manager.ensureOnDisk();
+					await client.replaceStarted.promise;
+					expect(await manager.isSessionOnDisk()).toBe(true);
+				} else {
+					// Its writes wait for the keyed load of its file, then land.
+					manager.appendMessage(userMsg("a turn"));
+					manager.appendMessage(assistantMsg("a reply"));
+					await manager.flush();
+					// A quit's teardown closes the session before the TUI stops.
+					await testSession.session.dispose();
+					// The store holds the session: only its loaded view does not.
+					expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
+				}
+				expect(manager.persistenceView()).toBe(state);
+				mode.stop();
+				await terminal.flush();
+				const rows = terminal
+					.getScrollBuffer()
+					.map(row => Bun.stripANSI(row).trim())
+					.filter(row => row.startsWith("row-"));
+				expect(rows.length).toBe(blocks);
+			} finally {
+				client.allowReplace.resolve();
+				await firstWrite;
+				lease.dispose();
+				vi.restoreAllMocks();
+				await testSession.cleanup();
+				await sqlite.end();
+			}
+		}
+	});
+
+	it("flushes a fatal-error or failed-teardown restore as a quit would, and caps a hangup's", async () => {
+		// Postmortem restores the terminal when the process ends with the TUI still
+		// running. Only a saved session's file keeps the rows a cap skips, and only
+		// while it is still being written; after a hangup no terminal is left to
+		// show them.
+		const blocks = 1_100; // one row and one blank each: 2,200 rows, over the cap
+		const capped = EXIT_FLUSH_MAX_ROWS / 2;
+		const cases = [
+			{ saved: false, state: "healthy", reason: postmortem.Reason.UNCAUGHT_EXCEPTION, kept: blocks },
+			{ saved: true, state: "healthy", reason: postmortem.Reason.UNCAUGHT_EXCEPTION, kept: capped },
+			// The escape hatch: `postmortem.quit()` after a failed teardown, which
+			// quits without writing the session log and finds the TUI running.
+			{ saved: true, state: "teardown failed", reason: postmortem.Reason.MANUAL, kept: blocks },
+			// After a latched disk failure the newest entries live only in memory.
+			{ saved: true, state: "disk failure", reason: postmortem.Reason.UNCAUGHT_EXCEPTION, kept: blocks },
+			{ saved: false, state: "healthy", reason: postmortem.Reason.SIGHUP, kept: capped },
+		] as const;
+		for (const { saved, state, reason, kept } of cases) {
+			const callbacks = new Map<string, (reason: postmortem.Reason) => void | Promise<void>>();
+			vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
+				callbacks.set(id, callback);
+				return () => {
+					callbacks.delete(id);
+				};
+			});
+			const terminal = new VirtualTerminal(40, 10, 10_000);
+			const composer = new Composer({ preferences: config, terminal });
+			// An animating welcome intro holds retirement, flush included.
+			composer.start({ playWelcomeIntro: false });
+			const lease = new ComposerLease(composer);
+			const testSession = await createTestSession({ inMemory: !saved });
+			if (saved) await testSession.session.sessionManager.ensureOnDisk();
+			const mode = new InteractiveMode(
+				testSession.session,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				lease.composer,
+			);
+			lease.adopt();
+			const transcript = new TranscriptContainer();
+			for (let i = 0; i < blocks; i++) transcript.addChild(new Text(`row-${i}`, 0, 0));
+			lease.composer.setRuntimeChildren([transcript]);
+			try {
+				if (state === "disk failure") {
+					// #12238: with the session directory replaced by a regular file,
+					// every write fails for real and the manager latches the failure.
+					const sessionDir = path.dirname(testSession.session.sessionManager.getSessionFile()!);
+					await fs.rm(sessionDir, { recursive: true, force: true });
+					await Bun.write(sessionDir, "not a directory\n");
+					await testSession.session.sessionManager.rewriteEntries().catch(() => undefined);
+				}
+				if (state === "teardown failed") {
+					// dispose() begins, then fails to write the session log.
+					vi.spyOn(testSession.session, "dispose").mockImplementation(async () => {
+						testSession.session.beginDispose();
+						throw new Error("session log not written");
+					});
+					vi.spyOn(mode, "showError").mockImplementation(() => {});
+					vi.spyOn(postmortem, "quit").mockImplementation(async () => {
+						await callbacks.get("tui-restore")?.(reason);
+					});
+					await mode.shutdown(); // the teardown fails and arms the escape hatch
+					await mode.shutdown();
+				} else {
+					await callbacks.get("tui-restore")!(reason);
+				}
+				await terminal.flush();
+				const rows = terminal
+					.getScrollBuffer()
+					.map(row => Bun.stripANSI(row).trim())
+					.filter(row => row.startsWith("row-"));
+				expect(rows).toEqual(Array.from({ length: kept }, (_, i) => `row-${blocks - kept + i}`));
+			} finally {
+				mode.stop();
+				lease.dispose();
+				// The real dispose, not the failing spy, releases the session.
+				vi.restoreAllMocks();
+				// Closing rethrows the latched disk failure; nothing else may fail here.
+				await testSession.cleanup().catch(error => {
+					if (state !== "disk failure") throw error;
+				});
+			}
+		}
+	});
+
 	it("tracks terminal ownership until a lease is adopted", () => {
 		const abandonedTerminal = new CountingTerminal();
 		const abandonedComposer = new Composer({ preferences: config, terminal: abandonedTerminal });
@@ -843,7 +1068,7 @@ describe("Composer prepaint", () => {
 			spellingAutocorrect: cfgSpellingAutocorrect.get(settings),
 			theme: {},
 		});
-		await terminal.waitForRender();
+		await terminal.waitForRender(() => !terminal.getViewport().some(row => Bun.stripANSI(row).includes("v9.9.9")));
 
 		const output = terminal
 			.getViewport()
@@ -852,7 +1077,9 @@ describe("Composer prepaint", () => {
 		expect(output).not.toContain("v9.9.9");
 
 		terminal.sendInput("still editable");
-		await terminal.waitForRender();
+		await terminal.waitForRender(() =>
+			terminal.getViewport().some(row => Bun.stripANSI(row).includes("still editable")),
+		);
 		expect(
 			terminal
 				.getViewport()

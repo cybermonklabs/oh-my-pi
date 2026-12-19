@@ -9,6 +9,7 @@ import { isNativeSettled, settleNative } from "../native/settle";
 import { isUsageRowBlock } from "../overlays/usage-row";
 import { isToolActivityComponent } from "./tool-activity";
 import { directPlacementLift, ImageProtocol, iterm2ImagePayload, TERMINAL } from "../terminal-capabilities";
+import { visibleWidth, wrapTextWithAnsi } from "../utils";
 
 /** Shared animation time supplied by the constrained transcript root. */
 export interface AnimationFrame {
@@ -155,14 +156,17 @@ type Offered =
 	/** `lead`: the rows start with the blank history owed the head (see {@link RowsAbove}). */
 	| { batch: HistoryBatch; kind: "append"; entry: number; emittedEnd: number; lead: boolean }
 	/**
-	 * Whole blocks `[frontier, end)`, then optionally the head rows of block
+	 * Whole blocks `[start, end)`, then optionally the head rows of block
 	 * `end`: a settled block's `split`, or a streaming block's stable rows up to
-	 * `headEmittedEnd`; `historyEnd` is what history ends with once it is
+	 * `headEmittedEnd`. `start` is the frontier unless a capped flush skipped
+	 * older blocks, whose acknowledgement still retires everything from the
+	 * frontier. `historyEnd` is what history ends with once the batch is
 	 * acknowledged.
 	 */
 	| {
 			batch: HistoryBatch;
 			kind: "commit";
+			start: number;
 			end: number;
 			split?: RowSplit;
 			headEmittedEnd?: number;
@@ -211,6 +215,41 @@ function isFinalized(component: Component): boolean {
 
 function isCompact(component: Component): boolean {
 	return (component as Component & CompactTranscriptBlock).isTranscriptBlockCompact?.() === true;
+}
+
+/**
+ * A settled block's rows standing in for the block while an earlier open block
+ * keeps it from retiring: what it rendered at `width`, rewrapped for a
+ * narrower terminal.
+ */
+class FrozenTranscriptBlock implements Component {
+	readonly #rows: readonly string[];
+	readonly #width: number;
+	readonly #compact: boolean;
+	#narrow: { width: number; rows: readonly string[] } | undefined;
+
+	constructor(rows: readonly string[], width: number, compact: boolean) {
+		this.#rows = rows;
+		this.#width = width;
+		this.#compact = compact;
+	}
+
+	render(width: number): readonly string[] {
+		if (width >= this.#width) return this.#rows;
+		if (this.#narrow?.width !== width) {
+			const wrapped = this.#rows.flatMap(row =>
+				visibleWidth(row) > width ? wrapTextWithAnsi(row, Math.max(1, width)) : [row],
+			);
+			this.#narrow = { width, rows: wrapped };
+		}
+		return this.#narrow.rows;
+	}
+
+	invalidate(): void {}
+
+	isTranscriptBlockCompact(): boolean {
+		return this.#compact;
+	}
 }
 
 /** Blank rows before a non-empty block: one, unless none is owed or both blocks are compact. */
@@ -288,6 +327,286 @@ function cutBelowWholeImage(rows: readonly string[], cut: number): number {
 	return cut;
 }
 
+interface AtomicHistoryRange {
+	start: number;
+	end: number;
+}
+
+/** Retired blocks offered to the terminal in acknowledged pages (`peekBoundedBatch`). */
+interface BoundedOffer {
+	underlyingId: number;
+	/** Width the retired blocks render at; a narrower page rewraps their rows. */
+	renderWidth: number;
+	/** The retired blocks' latest render at `renderWidth`. */
+	rows: readonly string[];
+	/** Leading `rows` already acknowledged. */
+	consumed: number;
+	maxRows: number;
+	/** Atomic ranges of `rows`. */
+	ranges: AtomicHistoryRange[];
+	/** Set by `invalidate`: the next page composes the blocks again. */
+	stale: boolean;
+	current?: HistoryBatch & { sourceRows: number };
+}
+
+/** Return the ANSI state after each input row using the terminal wrapper's state machine. */
+function historyRowStates(rows: readonly string[]): string[] | undefined {
+	let marker = "\u0001";
+	while (rows.some(row => row.includes(marker))) marker += "\u0001";
+	const wrapped = wrapTextWithAnsi(rows.map(row => `${row}\n${marker}`).join("\n"), 0xffffffff);
+	const marks = wrapped.filter(row => row.includes(marker));
+	if (marks.length !== rows.length) return undefined;
+	return marks.map(row => row.slice(0, row.indexOf(marker)));
+}
+
+/** ANSI controls and whitespace before a row's first non-space character. */
+function historyRowPreamble(row: string): string {
+	return /^(?:(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)|\x1b[78])|[ \t])*/.exec(row)?.[0] ?? "";
+}
+
+/** Track SGR attributes that the native wrapping helper does not restore. */
+function updateUntrackedSgr(state: Map<string, string>, row: string): void {
+	for (const match of row.matchAll(/\x1b\[([0-9:;]*)m/g)) {
+		const parts = (match[1] || "0").split(";");
+		for (let index = 0; index < parts.length; index++) {
+			const part = parts[index]!;
+			const code = Number(part.split(":")[0] || 0);
+			if (code === 0) state.clear();
+			else if (code === 38 || code === 48 || code === 58) {
+				const first = index;
+				if (!part.includes(":")) {
+					const mode = Number(parts[++index]);
+					index += mode === 2 ? 3 : mode === 5 ? 1 : 0;
+				}
+				if (code === 58) state.set("underline-color", parts.slice(first, index + 1).join(";"));
+			} else if (code === 59) state.delete("underline-color");
+			else if (code === 6) state.set("rapid-blink", part);
+			else if (code === 25) state.delete("rapid-blink");
+			else if (code === 20 || (code >= 11 && code <= 19)) state.set("font", part);
+			else if (code === 10 || code === 23) state.delete("font");
+			else if (code === 51 || code === 52) state.set("frame", part);
+			else if (code === 54) state.delete("frame");
+			else if (code === 53) state.set("overline", part);
+			else if (code === 55) state.delete("overline");
+			else if (code === 73 || code === 74) state.set("script", part);
+			else if (code === 75) state.delete("script");
+			else if (
+				![1, 2, 3, 4, 5, 7, 8, 9, 21, 22, 24, 27, 28, 29, 39, 49].includes(code) &&
+				!(code >= 30 && code <= 37) &&
+				!(code >= 40 && code <= 47) &&
+				!(code >= 90 && code <= 97) &&
+				!(code >= 100 && code <= 107)
+			)
+				state.set(`unknown-${code}`, part);
+		}
+	}
+}
+
+function equalUntrackedSgr(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>): boolean {
+	if (left.size !== right.size) return false;
+	for (const [key, value] of left) if (right.get(key) !== value) return false;
+	return true;
+}
+
+/** The reset an image draws on each reserved row; a container may pad or color the row around it. */
+const RESERVED_IMAGE_RESET = "\x1b[0m";
+/** Blank but for escape sequences and padding. */
+const BLANK_STYLED_ROW = /^(?:[ \t]|\x1b\[[0-9;:]*m)*$/;
+
+/**
+ * Whether `row` looks like an image's reserved row: blank, and carrying the
+ * reset an image draws there. A blank prose row without it is never taken for one.
+ */
+function isReservedImageRow(row: string): boolean {
+	return row.includes(RESERVED_IMAGE_RESET) && BLANK_STYLED_ROW.test(row);
+}
+
+/**
+ * Row ranges of the images `rows` draw, one per image. A direct-placement row
+ * draws its image upward over its reserved rows, so its range starts there.
+ * Kitty placeholder rows draw one image a row each: the rows of one drawing
+ * are one range, and the next drawing (a placement command, or another image)
+ * is another, so independent images that touch stay separate.
+ */
+function imageRanges(rows: readonly string[]): AtomicHistoryRange[] {
+	const ranges: (AtomicHistoryRange & { image: string | undefined })[] = [];
+	for (let index = 0; index < rows.length; index++) {
+		const row = rows[index]!;
+		if (!TERMINAL.isImageLine(row)) continue;
+		const start = Math.max(0, index - directPlacementLift(row));
+		const placeholder = placeholderImage(row);
+		const open = ranges.at(-1);
+		const continues =
+			placeholder !== undefined && !placeholder.starts && placeholder.key === open?.image && start === open.end;
+		if (open && (start < open.end || continues)) open.end = index + 1;
+		else ranges.push({ start, end: index + 1, image: placeholder?.key });
+	}
+	return ranges;
+}
+
+/** Whether a row draws an image: its graphic, or the text fallback it shows in its place. */
+function drawsImage(row: string): boolean {
+	return TERMINAL.isImageLine(row) || IMAGE_FALLBACK_LINE.test(Bun.stripANSI(row).trim());
+}
+
+/** Whether any of `rows[start..end)` draws an image. */
+function rowsDrawImage(rows: readonly string[], start: number, end: number): boolean {
+	for (let index = start; index < end; index++) if (drawsImage(rows[index]!)) return true;
+	return false;
+}
+
+/** Find row ranges that cannot be divided without splitting an image or terminal span. */
+function atomicHistoryRanges(rows: readonly string[]): AtomicHistoryRange[] {
+	const ranges = imageRanges(rows).map(({ start, end }) => ({ start, end }));
+	for (let index = 0; index < rows.length; index++) {
+		if (!IMAGE_FALLBACK_LINE.test(Bun.stripANSI(rows[index]!).trim())) continue;
+		// A text fallback keeps its image's reserved rows above it, however
+		// tall the image; a page holds them together, so a later render that
+		// draws the image again never finds part of its height already written.
+		let start = index;
+		while (start > 0 && isReservedImageRow(rows[start - 1]!)) start--;
+		ranges.push({ start, end: index + 1 });
+	}
+	// A row boundary is safe when the next row reconstructs the same terminal
+	// state itself. Probe both states with the ANSI wrapper's SGR/OSC 8 parser.
+	const states = historyRowStates(rows);
+	if (!states) return [{ start: 0, end: rows.length }];
+	// Rows that each close every attribute and link they open leave no state for
+	// the next row to depend on, so every boundary between them is safe.
+	if (states.every(state => state === "") && !leavesUntrackedSgr(rows)) return mergeHistoryRanges(ranges);
+	const leads = rows.map(historyRowPreamble);
+	const reset = "\x1b[0m\x1b]8;;\x07";
+	const neutral = historyRowStates(leads.map(lead => `${reset}${lead}`));
+	const inherited = historyRowStates(leads.map((lead, index) => `${reset}${states[index - 1] ?? ""}${lead}`));
+	if (!neutral || !inherited) return [{ start: 0, end: rows.length }];
+	const untracked = new Map<string, string>();
+	const untrackedStates = rows.map(row => {
+		updateUntrackedSgr(untracked, row);
+		return new Map(untracked);
+	});
+	let start = -1;
+	for (let index = 0; index + 1 < rows.length; index++) {
+		const active = states[index]!;
+		const lead = leads[index + 1]!;
+		const foregroundOnly = /^(?:\x1b\[(?:3[0-7]|9[0-7]|38(?:;5;\d+|;2;\d+;\d+;\d+))m)+$/.test(active);
+		const priorUntracked = untrackedStates[index]!;
+		const nextUntracked = new Map(priorUntracked);
+		const neutralUntracked = new Map<string, string>();
+		updateUntrackedSgr(nextUntracked, lead);
+		updateUntrackedSgr(neutralUntracked, lead);
+		const spaceSensitive =
+			/[ \t]/.test(lead) && (priorUntracked.size > 0 || !foregroundOnly) && !lead.startsWith("\x1b[0m");
+		const dependent =
+			(active !== "" && inherited[index + 1] !== neutral[index + 1]) ||
+			!equalUntrackedSgr(nextUntracked, neutralUntracked) ||
+			((active !== "" || priorUntracked.size > 0) && spaceSensitive);
+		if (dependent && start < 0) start = index;
+		if (!dependent && start >= 0) {
+			ranges.push({ start, end: index + 1 });
+			start = -1;
+		}
+	}
+	if (start >= 0) ranges.push({ start, end: rows.length });
+	return mergeHistoryRanges(ranges);
+}
+
+/** Whether any row leaves an SGR attribute the native wrapping helper does not track still set. */
+function leavesUntrackedSgr(rows: readonly string[]): boolean {
+	const untracked = new Map<string, string>();
+	for (const row of rows) {
+		updateUntrackedSgr(untracked, row);
+		if (untracked.size > 0) return true;
+	}
+	return false;
+}
+
+/** `ranges` sorted, with overlapping ones merged. */
+function mergeHistoryRanges(ranges: AtomicHistoryRange[]): AtomicHistoryRange[] {
+	ranges.sort((a, b) => a.start - b.start || a.end - b.end);
+	const merged: AtomicHistoryRange[] = [];
+	for (const range of ranges) {
+		const previous = merged.at(-1);
+		if (previous && range.start < previous.end) previous.end = Math.max(previous.end, range.end);
+		else merged.push({ ...range });
+	}
+	return merged;
+}
+
+/**
+ * Rows of `fresh` that a reader already received as the first `consumed` rows
+ * of `previous`, an earlier render of the same blocks at the same width. The
+ * two renders are aligned on what rows show: text rows must match one for
+ * one, escape sequences and padding aside; each image counts as one unit
+ * whatever its height or form, because a cell-size change resizes images and
+ * an image budget can draw one as its text fallback; blank rows (an image's
+ * reserved rows among them) carry nothing to align on, so the blank rows
+ * written after the last written unit are taken again from `fresh`. From the
+ * first unit that differs, the rest of `fresh` is still owed: history may
+ * repeat rows but never loses one.
+ */
+function relocateConsumedRows(previous: readonly string[], consumed: number, fresh: readonly string[]): number {
+	const before = historyUnits(previous);
+	const after = historyUnits(fresh);
+	let matched = 0;
+	while (matched < before.length && before[matched]!.end <= consumed) {
+		const unit = after[matched];
+		if (unit === undefined || unit.key !== before[matched]!.key) return matched > 0 ? after[matched - 1]!.end : 0;
+		matched++;
+	}
+	const writtenEnd = matched > 0 ? before[matched - 1]!.end : 0;
+	const freshEnd = matched > 0 ? after[matched - 1]!.end : 0;
+	return Math.min(freshEnd + consumed - writtenEnd, after[matched]?.start ?? fresh.length);
+}
+
+/** The line an image shows in place of its graphic (`imageFallback`), escape sequences aside. */
+const IMAGE_FALLBACK_LINE = /^\[Image: .*\]$/;
+/** The cell a Kitty Unicode-placeholder image row repeats; its colors carry the image and placement ids. */
+const KITTY_PLACEHOLDER = "\u{10EEEE}";
+/** A placeholder row's image id, as its 24-bit foreground color. */
+const PLACEHOLDER_IMAGE_ID = /\x1b\[(?:[0-9;:]*;)?38;2;(\d+);(\d+);(\d+)[;m]/g;
+/** A placeholder row's placement id, as its 24-bit underline color. */
+const PLACEHOLDER_PLACEMENT_ID = /58:2::(\d+):(\d+):(\d+)/g;
+
+/**
+ * Which image a Kitty placeholder row draws, from the image and placement ids
+ * in the colors before its first cell (styling around the image aside), and
+ * whether the row starts a drawing of it (carries its placement command).
+ * Undefined for any other row.
+ */
+function placeholderImage(row: string): { key: string; starts: boolean } | undefined {
+	const at = row.indexOf(KITTY_PLACEHOLDER);
+	if (at < 0) return undefined;
+	const lead = row.slice(0, at);
+	const image = Array.from(lead.matchAll(PLACEHOLDER_IMAGE_ID)).at(-1);
+	const placement = Array.from(lead.matchAll(PLACEHOLDER_PLACEMENT_ID)).at(-1);
+	return {
+		key: `${image?.slice(1).join(";") ?? ""}/${placement?.slice(1).join(";") ?? ""}`,
+		starts: lead.includes("\x1b_G"),
+	};
+}
+
+/**
+ * The rows of `rows` that show something: text rows (keyed by their text) and
+ * images (keyed `null`), each with the rows it spans. An image is one unit
+ * drawn as a graphic or as its text fallback alike. Blank rows are left out.
+ */
+function historyUnits(rows: readonly string[]): { key: string | null; start: number; end: number }[] {
+	const images = new Map(imageRanges(rows).map(({ start, end }) => [start, end] as const));
+	const units: { key: string | null; start: number; end: number }[] = [];
+	for (let index = 0; index < rows.length;) {
+		const end = images.get(index);
+		if (end !== undefined) {
+			units.push({ key: null, start: index, end });
+			index = end;
+			continue;
+		}
+		const text = Bun.stripANSI(rows[index]!).trim();
+		if (text !== "") units.push({ key: IMAGE_FALLBACK_LINE.test(text) ? null : text, start: index, end: index + 1 });
+		index++;
+	}
+	return units;
+}
+
 /** Whether `prefix` matches `rows` byte-for-byte from the top. */
 export function isRowPrefix(prefix: readonly string[], rows: readonly string[]): boolean {
 	if (prefix.length > rows.length) return false;
@@ -360,6 +679,7 @@ export class TranscriptContainer extends Container {
 	#frontier = 0;
 	#nextBatchId = 1;
 	#offered: Offered | undefined;
+	#boundedOffer: BoundedOffer | undefined;
 	#replayPending = false;
 	#replayRequested = false;
 	#toolActivityVisible = true;
@@ -387,6 +707,13 @@ export class TranscriptContainer extends Container {
 	 */
 	#frameRows = new Map<TranscriptEntry, MeasuredBlock>();
 	#frameRowsWidth = 0;
+	/**
+	 * Set while {@link peekBoundedBatch} holds its own open frame: the rows it
+	 * retires are the measurements it just took, so {@link #renderRange} reuses
+	 * them instead of rendering each block again. Blocks that drew images
+	 * render again for scrollback (see `renderForScrollback`).
+	 */
+	#reuseMeasuredRows = false;
 	#releaseFailures = new WeakSet<Component>();
 	/** The `children` array `#entries` last mirrored; see {@link #syncEntries}. */
 	#syncedChildren: Component[] | undefined;
@@ -395,7 +722,7 @@ export class TranscriptContainer extends Container {
 	/** Block list handed to the native frame provider, reused while the children are unchanged. */
 	#nativeBlocks: readonly Component[] = [];
 	#nativeNode: NativeNode | undefined;
-	/** `true` when history ends with a compact block whose separator was withheld; history rows never change. */
+	/** Compactness of history's last block when its separator is owed; committed rows never change. */
 	#historyEnd: RowsAbove;
 	/** Native wrappers of compact runs keyed by their first member; see {@link nativeBlocks}. */
 	#nativeRuns: ReadonlyMap<Component, CompactRun> = NO_RUNS;
@@ -451,11 +778,18 @@ export class TranscriptContainer extends Container {
 		this.#childStartRows.delete(component);
 	}
 
+	override invalidate(): void {
+		super.invalidate();
+		// What the retired blocks compose from may have changed (theme, cell size).
+		if (this.#boundedOffer) this.#boundedOffer.stale = true;
+	}
+
 	override clear(): void {
 		super.clear();
 		this.#entries = [];
 		this.#frontier = 0;
 		this.#offered = undefined;
+		this.#boundedOffer = undefined;
 		this.#childStartRows.clear();
 		this.#pinnedFrontier = undefined;
 		this.#replayPending = false;
@@ -745,6 +1079,7 @@ export class TranscriptContainer extends Container {
 			this.#lastViewportSpans = [];
 			return EMPTY_ROWS;
 		}
+		if (this.clipOverflow) return this.#composeClipped(live, width, capacity, frame);
 
 		// Collect newest-first and stop one block past what the viewport can
 		// hold: beyond that the emergency layout is already certain, and every
@@ -857,6 +1192,71 @@ export class TranscriptContainer extends Container {
 		return drop > 0 ? output.slice(drop) : output;
 	}
 
+	/** {@link clipOverflow}'s layout: the newest blocks that fill `capacity` rows, clipped at the top. */
+	#composeClipped(
+		live: readonly { entry: TranscriptEntry; index: number }[],
+		width: number,
+		capacity: number,
+		frame: AnimationFrame,
+	): readonly string[] {
+		const shown: { entry: TranscriptEntry; index: number; liveIndex: number }[] = [];
+		const blocks: (readonly string[])[] = [];
+		const measuredImages: boolean[] = [];
+		let total = 0;
+		let below: boolean | undefined;
+		for (let cursor = live.length - 1; cursor >= 0 && total < capacity; cursor--) {
+			const candidate = live[cursor]!;
+			const block = this.#liveBlock(candidate.entry, candidate.index, width);
+			if (block.rows.length === 0) continue;
+			const compact = isCompact(candidate.entry.component);
+			total += block.rows.length + (below === undefined ? 0 : separatorRows(compact, below));
+			below = compact;
+			shown.push({ ...candidate, liveIndex: cursor });
+			blocks.push(block.rows);
+			measuredImages.push(block.images);
+		}
+		shown.reverse();
+		blocks.reverse();
+		measuredImages.reverse();
+		if (shown.length === 0) {
+			this.#lastViewportSpans = [];
+			return EMPTY_ROWS;
+		}
+		// The walk ran newest-first; render image blocks again in display order
+		// so the image budget keeps the newest images live (see #composeViewport).
+		for (let blockIndex = 0; blockIndex < shown.length; blockIndex++) {
+			if (!measuredImages[blockIndex]) continue;
+			const { entry, index } = shown[blockIndex]!;
+			this.#setAllocation(entry.component, Number.MAX_SAFE_INTEGER, frame);
+			blocks[blockIndex] = this.#renderEntry(entry, width).slice(
+				this.#projectedEmittedRowCount(entry, index, width),
+			);
+		}
+		// The separator above the oldest shown block follows the live block above
+		// it, or what history ends with when there is none.
+		const first = shown[0]!;
+		let above: RowsAbove =
+			first.liveIndex > 0 ? isCompact(live[first.liveIndex - 1]!.entry.component) : this.#projectedHistoryEnd();
+		const output: string[] = [];
+		const owners: (Component | undefined)[] = [];
+		for (let blockIndex = 0; blockIndex < shown.length; blockIndex++) {
+			const component = shown[blockIndex]!.entry.component;
+			const compact = isCompact(component);
+			if (separatorRows(above, compact) > 0) {
+				output.push("");
+				owners.push(undefined);
+			}
+			above = compact;
+			for (const line of blocks[blockIndex]!) {
+				output.push(line);
+				owners.push(component);
+			}
+		}
+		const drop = Math.max(0, output.length - capacity);
+		this.#commitViewportSpans(owners.slice(drop), output.length - drop);
+		return drop > 0 ? output.slice(drop) : output;
+	}
+
 	/**
 	 * With `completeScrollback`, a streaming block's rows that no longer fit go
 	 * to scrollback as soon as they are stable, even when that commits a few
@@ -864,6 +1264,14 @@ export class TranscriptContainer extends Container {
 	 * viewport, with no copy in scrollback, until they retire.
 	 */
 	completeScrollback = false;
+
+	/**
+	 * Set while no block can retire because history above them is still being
+	 * written (a historical prefix). The viewport then shows the newest rows at
+	 * full height, clipped at the top, instead of compacting every block that
+	 * cannot retire to one row; it renders only the blocks it shows.
+	 */
+	clipOverflow = false;
 
 	/** Offers stable-head emission or the shortest finalized prefix needed under pressure. */
 	peekFinalizedBatch(width: number, capacity: number): HistoryBatch | undefined {
@@ -903,13 +1311,212 @@ export class TranscriptContainer extends Container {
 		return batch;
 	}
 
-	/** Offers the complete currently eligible prefix for graceful shutdown. */
-	peekFlushBatch(width: number): HistoryBatch | undefined {
-		return this.#peekBatch(width, 0, "flush");
+	/**
+	 * Offers the currently eligible prefix for shutdown. With `maxRows`, the
+	 * batch holds only that prefix's newest whole blocks that fit in `maxRows`
+	 * rows, including any leading or trailing blank, and never part of a block
+	 * (see #flushTail); acknowledging it still retires the whole prefix, and the
+	 * older blocks it skipped never render, apart from the frontier head and the
+	 * one block measured to find it does not fit.
+	 */
+	peekFlushBatch(width: number, maxRows?: number): HistoryBatch | undefined {
+		return this.#peekBatch(width, 0, "flush", maxRows);
+	}
+
+	/**
+	 * Offer the oldest finalized rows in acknowledged pages of at most `maxRows`
+	 * rows. Each retirement covers only the whole blocks that fit in `maxRows`,
+	 * so acknowledging a page releases its blocks; one block taller than that
+	 * is paged on its own. With `before`, retirement stops at that block, which
+	 * stays live together with every block after it. A block that still
+	 * prepares its rows also stops it; see {@link headIsPreparing}.
+	 */
+	peekBoundedBatch(width: number, maxRows: number, before?: Component): HistoryBatch | undefined {
+		if (this.#boundedOffer) return this.#boundedPage(width, this.#boundedOffer.current === undefined);
+		this.#syncEntries();
+		this.#settleFinalized();
+		if (this.#offered !== undefined) return undefined;
+		const bound = Math.max(1, Math.trunc(maxRows));
+		let limit = this.#entries.length;
+		if (before !== undefined) {
+			const index = this.#entries.findIndex(entry => entry.component === before);
+			if (index >= 0) limit = index;
+		}
+		// One measurement per block for the whole retirement: the scan below, the
+		// head and separator checks, and the retired rows themselves.
+		const ownFrame = this.#openFrame === undefined;
+		if (ownFrame) {
+			this.beginFrame(this.#lastFrame);
+			this.#reuseMeasuredRows = true;
+		}
+		try {
+			let end = this.#frontier;
+			let height = 0;
+			for (let index = this.#frontier; index < limit; index++) {
+				const entry = this.#entries[index]!;
+				// The render starts what a finalized block prepares on its first
+				// render (a figure's raster, a chart's pick); a block that turned
+				// pending in it is not settled. One separator row per block bounds
+				// the gap the retirement adds.
+				const rows = this.#liveBlock(entry, index, width).rows.length + 1;
+				if ((entry.component as Component & FinalizableBlock).isTranscriptBlockPending?.() === true) {
+					entry.state = "active";
+				} else if (entry.state === "active" && isFinalized(entry.component)) {
+					entry.state = "settled";
+				}
+				if (entry.state !== "settled") break;
+				if (end > this.#frontier && height + rows > bound) break;
+				height += rows;
+				end = index + 1;
+			}
+			if (end === this.#frontier) return undefined;
+			const underlying = this.#peekBatch(width, 0, "flush", undefined, end);
+			if (!underlying) return undefined;
+			this.#boundedOffer = {
+				underlyingId: underlying.id,
+				renderWidth: width,
+				rows: underlying.rows,
+				consumed: 0,
+				maxRows: bound,
+				ranges: atomicHistoryRanges(underlying.rows),
+				stale: false,
+			};
+		} finally {
+			if (ownFrame) {
+				this.#reuseMeasuredRows = false;
+				this.#closeFrame();
+			}
+		}
+		return this.#boundedPage(width, false);
+	}
+
+	/**
+	 * Whether retirement waits on the oldest live block's own preparation: it
+	 * is finalized, but its rows wait on work its first render started (an SVG
+	 * figure's raster, a chart's pick). The block requests a frame when its rows
+	 * land, so a caller waits instead of building more blocks behind it. Not
+	 * while that block is `before`, the block later content must still close:
+	 * {@link peekBoundedBatch} renders it once it no longer is.
+	 */
+	headIsPreparing(before?: Component): boolean {
+		this.#syncEntries();
+		const head = this.#entries[this.#frontier];
+		if (head === undefined || head.state !== "active" || head.component === before) return false;
+		const block = head.component as Component & FinalizableBlock;
+		return (block.isTranscriptBlockFinalized?.() ?? true) && block.isTranscriptBlockPending?.() === true;
+	}
+
+	/**
+	 * Replace each settled block after the first of `open` with the rows it
+	 * renders at `width`. Open blocks are the ones later history still changes;
+	 * the first keeps every block after it from retiring, and frozen, those
+	 * blocks hold rows instead of components. Open blocks, blocks still
+	 * preparing, blocks that draw images (an image budget must observe those
+	 * in the frame that writes them) and usage rows (whether one follows a
+	 * block decides {@link canDisplaceBlock}) stay as they are.
+	 */
+	freezeSettledBehind(open: ReadonlySet<Component>, width: number): void {
+		this.#syncEntries();
+		this.#settleFinalized();
+		let behind = false;
+		for (let index = this.#frontier; index < this.#entries.length; index++) {
+			const entry = this.#entries[index]!;
+			const component = entry.component;
+			if (open.has(component)) {
+				behind = true;
+				continue;
+			}
+			if (!behind || entry.state !== "settled" || component instanceof FrozenTranscriptBlock) continue;
+			if (isUsageRowBlock(component)) continue;
+			const rows = this.#measure(entry, width).rows;
+			if (rows.some(row => TERMINAL.isImageLine(row))) continue;
+			const frozen = new FrozenTranscriptBlock(rows, width, isCompact(component));
+			this.#frameRows.delete(entry);
+			this.#childStartRows.delete(component);
+			component.dispose?.();
+			entry.component = frozen;
+			entry.mode = "mutable";
+			entry.stableRows = EMPTY_STABLE_ROWS;
+			entry.renderedStableByWidth = new Map();
+			entry.stableRowCountByWidth = new Map();
+			entry.stableFrozen = false;
+			// `#entries` mirrors `children` index for index.
+			this.children[index] = frozen;
+		}
+	}
+
+	/**
+	 * Cut the next page of the bounded offer. A page holds whole rows of the
+	 * retired blocks, rewrapped when the terminal is narrower than they render.
+	 * With `recompose`, a page that draws an image composes the blocks again
+	 * first: a frame's image budget transmits only the images that pass
+	 * observed, so a page made from cached rows would place graphics whose data
+	 * never reaches the terminal. After {@link invalidate} any page does. The
+	 * acknowledged rows are then found again in the new render, which a
+	 * cell-size change can make taller or shorter above them. A page of text
+	 * alone is cut from the measured rows, so paging a block costs its height.
+	 */
+	#boundedPage(width: number, recompose: boolean): HistoryBatch {
+		const offer = this.#boundedOffer!;
+		let cut = this.#boundedCut(offer, width);
+		if (offer.stale || (recompose && rowsDrawImage(offer.rows, offer.consumed, cut))) {
+			const rendered = this.#rerenderOffered(offer.renderWidth);
+			if (rendered !== undefined) {
+				offer.consumed = relocateConsumedRows(offer.rows, offer.consumed, rendered.rows);
+				offer.rows = rendered.rows;
+				offer.ranges = atomicHistoryRanges(rendered.rows);
+			}
+			offer.stale = false;
+			cut = this.#boundedCut(offer, width);
+		}
+		const start = offer.consumed;
+		const wraps = this.#boundedWraps(offer, width);
+		const source = offer.rows.slice(start, cut);
+		const rows = source.some(wraps) ? wrapTextWithAnsi(source.join("\n"), Math.max(1, width)) : source;
+		offer.current = { id: offer.current?.id ?? this.#nextBatchId++, rows, kind: "append", sourceRows: cut - start };
+		return offer.current;
+	}
+
+	/** Whether a row of the bounded offer rewraps at `width`, narrower than the blocks render. */
+	#boundedWraps(offer: BoundedOffer, width: number): (row: string) => boolean {
+		const narrower = width < offer.renderWidth;
+		return row => narrower && !TERMINAL.isImageLine(row) && visibleWidth(row) > width;
+	}
+
+	/** Where the next page of the bounded offer ends: `maxRows` rows on, never inside an atomic range. */
+	#boundedCut(offer: BoundedOffer, width: number): number {
+		const wraps = this.#boundedWraps(offer, width);
+		const start = offer.consumed;
+		let cut = start;
+		let height = 0;
+		while (cut < offer.rows.length) {
+			const row = offer.rows[cut]!;
+			const rows = wraps(row) ? wrapTextWithAnsi(row, Math.max(1, width)).length : 1;
+			if (cut > start && height + rows > offer.maxRows) break;
+			height += rows;
+			cut++;
+		}
+		// Ranges are sorted and disjoint, so the one that can hold the cut is the first that ends after it.
+		const ranges = offer.ranges;
+		let low = 0;
+		let high = ranges.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (ranges[middle]!.end > cut) high = middle;
+			else low = middle + 1;
+		}
+		const range = ranges[low];
+		if (range !== undefined && range.start < cut) cut = range.start > start ? range.start : range.end;
+		return cut;
 	}
 
 	/** Recompose the unacknowledged batch so a discarded TUI frame can be rendered again. */
 	rerenderOfferedBatch(width: number): HistoryBatch | undefined {
+		if (this.#boundedOffer) return this.#boundedPage(width, true);
+		return this.#rerenderOffered(width);
+	}
+
+	#rerenderOffered(width: number): HistoryBatch | undefined {
 		const offered = this.#offered;
 		if (offered === undefined) return undefined;
 		let rows: readonly string[];
@@ -921,7 +1528,7 @@ export class TranscriptContainer extends Container {
 			const added = after.slice(before.length);
 			rows = offered.lead ? ["", ...added] : added;
 		} else if (offered.kind === "commit") {
-			const retirement = this.#renderRange(this.#frontier, offered.end, width, this.#historyEnd);
+			const retirement = this.#renderRange(offered.start, offered.end, width, this.#historyAbove(offered.start));
 			rows = retirement.rows;
 			const head = offered.split ? this.#entries[offered.end] : undefined;
 			if (head !== undefined && offered.split !== undefined) {
@@ -963,7 +1570,13 @@ export class TranscriptContainer extends Container {
 		return offered.batch;
 	}
 
-	#peekBatch(width: number, capacity: number, policy: RetirementPolicy): HistoryBatch | undefined {
+	#peekBatch(
+		width: number,
+		capacity: number,
+		policy: RetirementPolicy,
+		maxRows?: number,
+		endLimit?: number,
+	): HistoryBatch | undefined {
 		this.#syncEntries();
 		this.#settleFinalized();
 		if (this.#offered !== undefined) return this.#offered.batch;
@@ -997,7 +1610,8 @@ export class TranscriptContainer extends Container {
 		// append path below needs the exact live height to size its emission,
 		// and only runs while a streaming head pins retirement. Heights include
 		// the separator below each block, and above the first one if history owes it.
-		const lead = this.#owedLead(live, width);
+		// A flush retires up to its limit whatever fits, so it measures nothing here.
+		const lead = policy === "flush" ? -1 : this.#owedLead(live, width);
 		let tailRows = 0;
 		let liveRows = 0;
 		let keep = 0;
@@ -1008,7 +1622,7 @@ export class TranscriptContainer extends Container {
 		let boundaryGap = 0;
 		// The first live block fits; only the blank history owes it does not.
 		let leadOnly = false;
-		for (let cursor = live.length - 1; cursor >= 0; cursor--) {
+		for (let cursor = policy === "flush" ? -1 : live.length - 1; cursor >= 0; cursor--) {
 			const candidate = live[cursor]!;
 			const rows = this.#liveBlock(candidate.entry, candidate.index, width).rows.length;
 			if (rows > 0) {
@@ -1038,7 +1652,7 @@ export class TranscriptContainer extends Container {
 		if (leadOnly && policy === "pressure" && this.#liveCount() < MAX_LIVE_BLOCKS) {
 			// Retire just that blank: every block's rows are still on screen.
 			const batch: HistoryBatch = { id: this.#nextBatchId++, rows: [""], kind: "append" };
-			this.#offered = { batch, kind: "commit", end: this.#frontier, historyEnd: undefined };
+			this.#offered = { batch, kind: "commit", start: this.#frontier, end: this.#frontier, historyEnd: undefined };
 			this.#pinnedFrontier = undefined;
 			return batch;
 		}
@@ -1074,7 +1688,7 @@ export class TranscriptContainer extends Container {
 		if (this.#liveCount() >= MAX_LIVE_BLOCKS) {
 			limit = Math.max(limit, this.#frontier + (this.#liveCount() - (MAX_LIVE_BLOCKS - 1)));
 		}
-		if (policy === "flush") limit = this.#entries.length;
+		if (policy === "flush") limit = Math.min(this.#entries.length, endLimit ?? this.#entries.length);
 		// The block straddling the top edge commits only the rows that left the
 		// screen; the rest stays live, so a later shrink of the chrome or the
 		// tail refills the screen from live rows instead of opening a band no
@@ -1109,17 +1723,20 @@ export class TranscriptContainer extends Container {
 		}
 		this.#pinnedFrontier = undefined;
 		pushLoopPhase("ui.transcript-retire");
+		let start: number;
 		let rows: string[];
 		let historyEnd: RowsAbove;
 		let reached: number;
 		try {
-			// Shutdown must hand over the full prefix; a live frame stops at the
-			// budget and offers the rest on the next frames.
+			// Shutdown hands over the whole eligible prefix, or under a cap its
+			// newest whole blocks; a live frame stops at the budget and offers the
+			// rest on the next frames.
+			start = maxRows === undefined ? this.#frontier : this.#flushTail(end, width, maxRows);
 			const retirement = this.#renderRange(
-				this.#frontier,
+				start,
 				end,
 				width,
-				this.#historyEnd,
+				this.#historyAbove(start),
 				policy === "flush" ? undefined : RETIREMENT_BUDGET_MS,
 			);
 			rows = retirement.rows;
@@ -1133,6 +1750,9 @@ export class TranscriptContainer extends Container {
 			}
 		} finally {
 			popLoopPhase();
+		}
+		if (start > this.#frontier) {
+			logger.debug("Capped history flush skipped older blocks", { skippedBlocks: start - this.#frontier });
 		}
 		// With `completeScrollback`, a streaming block left at the top edge sends
 		// the stable rows that no longer fit along with the blocks above it.
@@ -1170,6 +1790,7 @@ export class TranscriptContainer extends Container {
 		const batch: HistoryBatch = { id: this.#nextBatchId++, rows, kind: "append" };
 		this.#offered = {
 			batch,
+			start,
 			end: reached,
 			kind: "commit",
 			split: split?.split,
@@ -1207,6 +1828,19 @@ export class TranscriptContainer extends Container {
 
 	/** Acknowledges exactly the most recently offered append, commit, or replay transaction. */
 	acknowledgeFinalizedBatch(id: number): void {
+		const bounded = this.#boundedOffer;
+		if (bounded) {
+			if (bounded.current?.id !== id) return;
+			bounded.consumed += bounded.current.sourceRows;
+			bounded.current = undefined;
+			if (bounded.consumed < bounded.rows.length) {
+				if (this.#offered) this.#offered.batch = { ...this.#offered.batch, rows: [] };
+				return;
+			}
+			this.#boundedOffer = undefined;
+			this.acknowledgeFinalizedBatch(bounded.underlyingId);
+			return;
+		}
 		const offered = this.#offered;
 		if (offered === undefined || offered.batch.id !== id) return;
 		if (offered.kind === "append") {
@@ -1236,6 +1870,29 @@ export class TranscriptContainer extends Container {
 		}
 		this.#offered = undefined;
 		if (this.#replayRequested) this.#startReplay();
+	}
+
+	/** Drop acknowledged components from a transient history emitter, keeping its separator state. */
+	discardCommitted(): void {
+		this.#syncEntries();
+		if (this.#offered || this.#frontier === 0) return;
+		const count = this.#frontier;
+		for (let index = 0; index < count; index++) {
+			const component = this.#entries[index]!.component;
+			component.dispose?.();
+			this.#childStartRows.delete(component);
+		}
+		this.children.splice(0, count);
+		this.#entries.splice(0, count);
+		this.#frontier = 0;
+		this.#pinnedFrontier = undefined;
+		this.#lastViewportSpans = [];
+		this.#frameRows.clear();
+		this.#nativeBlocks = [];
+		this.#nativeNode = undefined;
+		this.#nativeRuns = NO_RUNS;
+		this.#syncedChildren = undefined;
+		this.releaseRenderCaches();
 	}
 
 	/**
@@ -1626,6 +2283,43 @@ export class TranscriptContainer extends Container {
 	}
 
 	/**
+	 * Where a capped flush of `[frontier, end)` starts: at the oldest block from
+	 * which every block through `end`, with its packed separators and any blank
+	 * the batch opens or closes with, fits in `maxRows` rows. The batch never
+	 * starts inside a block: a direct-placement image draws from its last row,
+	 * moving the cursor up over the rows it reserved, and cut off from them it
+	 * would paint over whatever precedes the batch. The newest non-empty block
+	 * stays whole even when it alone passes `maxRows`. The walk measures
+	 * newest-first and stops at the first block that does not fit, so the only
+	 * older block it renders is that one.
+	 */
+	#flushTail(end: number, width: number, maxRows: number): number {
+		let rows = 0;
+		let below: boolean | undefined;
+		for (let index = end - 1; index >= this.#frontier; index--) {
+			const entry = this.#entries[index]!;
+			const height = this.#liveBlock(entry, index, width).rows.length;
+			if (height === 0) continue;
+			const compact = isCompact(entry.component);
+			const gap = below === undefined ? this.#closingSeparator(compact, end, width) : separatorRows(compact, below);
+			const lead = separatorRows(this.#historyAbove(index), compact);
+			if (below !== undefined && rows + height + gap + lead > maxRows) return index + 1;
+			rows += height + gap;
+			below = compact;
+		}
+		return this.#frontier;
+	}
+
+	/** Rows above a retirement range, including a partly emitted frontier that a cap skips. */
+	#historyAbove(start: number): RowsAbove {
+		const head = this.#entries[this.#frontier];
+		if (start > this.#frontier && head !== undefined && (head.split !== undefined || head.emitted > 0)) {
+			return isCompact(head.component);
+		}
+		return this.#historyEnd;
+	}
+
+	/**
 	 * Compose entries `[start, end)` as one ordered retirement payload below
 	 * rows ending as `above` says, without the separator the last block owes
 	 * what follows (see {@link #closeRange}).
@@ -1654,9 +2348,14 @@ export class TranscriptContainer extends Container {
 			// full render of the block's stable prefix) is skipped for them. This
 			// keeps a complete-ledger replay at one render per block. These rows go
 			// to native scrollback, where nothing can repaint them.
-			const rendered = renderForScrollback(() =>
-				index === start ? this.#renderEntry(entry, width) : trimBlankEdges(entry.component.render(width)),
-			);
+			const measured =
+				this.#reuseMeasuredRows && this.#frameRowsWidth === width ? this.#frameRows.get(entry) : undefined;
+			const rendered =
+				measured !== undefined && !measured.images
+					? measured.rows
+					: renderForScrollback(() =>
+							index === start ? this.#renderEntry(entry, width) : trimBlankEdges(entry.component.render(width)),
+						);
 			const emittedRows = index === start ? this.#emittedRowCount(entry, width) : 0;
 			const block = rendered.slice(emittedRows);
 			reached = index + 1;
@@ -1679,19 +2378,21 @@ export class TranscriptContainer extends Container {
 	 * lead row (see {@link #owedLead}) draws it unless that block packs.
 	 */
 	#closeRange(rows: string[], above: RowsAbove, next: number, width: number): RowsAbove {
-		if (above === undefined) return undefined;
-		if (above) {
-			for (let index = next; index < this.#entries.length; index++) {
-				const entry = this.#entries[index]!;
-				if (this.#liveBlock(entry, index, width).rows.length === 0) continue;
-				if (isCompact(entry.component)) return above;
-				rows.push("");
-				return undefined;
-			}
-			return above;
-		}
+		if (this.#closingSeparator(above, next, width) === 0) return above;
 		rows.push("");
 		return undefined;
+	}
+
+	/** The closing blank, shared by range rendering and the capped flush's row count. */
+	#closingSeparator(above: RowsAbove, next: number, width: number): number {
+		if (above === undefined) return 0;
+		if (!above) return 1;
+		for (let index = next; index < this.#entries.length; index++) {
+			const entry = this.#entries[index]!;
+			if (this.#liveBlock(entry, index, width).rows.length === 0) continue;
+			return separatorRows(above, isCompact(entry.component));
+		}
+		return 0;
 	}
 
 	/** The committed ledger and the head rows already in history, and what that history ends with. */
@@ -1728,6 +2429,9 @@ export class TranscriptContainer extends Container {
 				if (entry.emitted !== entry.stableRows.length) return;
 				if (this.#renderStablePrefix(entry, entry.emitted, width).length !== rendered.length) return;
 			}
+			// Advancing a fully emitted head closes that block, but no batch has
+			// written the separator the next block may need yet.
+			if (entry.split !== undefined || entry.emitted > 0) this.#historyEnd = isCompact(entry.component);
 			this.#retireEntry(entry);
 			this.#frontier++;
 		}

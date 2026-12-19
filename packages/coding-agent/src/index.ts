@@ -41,18 +41,22 @@ export * from "./sdk";
 export * from "./session/agent-session";
 // Auth and model registry
 export * from "./session/auth-storage";
+export * from "./session/entry-patches";
 export * from "./session/indexed-session-storage";
 export * from "./session/messages";
 export * from "./session/redis-session-storage";
 export * from "./session/session-context";
 export * from "./session/session-dump-format";
 export * from "./session/session-entries";
+export * from "./session/session-history-error";
 export * from "./session/session-listing";
 export * from "./session/session-loader";
 export * from "./session/session-manager";
 export * from "./session/session-migrations";
+export type * from "./session/session-reducers";
 export * from "./session/session-storage";
 export * from "./session/sql-session-storage";
+export * from "./session/tool-result-prunes";
 export * from "./task/executor";
 export type * from "./task/types";
 export type {

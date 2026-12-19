@@ -609,6 +609,36 @@ describe("pr://.../diff family", () => {
 		// One row services all three variants — `gh pr diff` runs once.
 		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
+
+	it("a resource resolved through the router keeps its decoded diff copy across a collection", async () => {
+		const authKey = resolveGithubCacheAuthKey();
+		expect(authKey).toBeDefined();
+		putCached({
+			authKey,
+			repo: "owner/example",
+			kind: "pr-diff",
+			number: 77,
+			includeComments: false,
+			payload: { unified: "", files: parsePrUnifiedDiff(diffText).files },
+			rendered: diffText,
+			fetchedAt: Date.now(),
+		});
+		const textSpy = vi.spyOn(github, "text").mockRejectedValue(new Error("a warm read must not run gh"));
+		const router = InternalUrlRouter.instance();
+
+		const resource = await router.resolve("pr://owner/example/77/diff/all");
+		// Keep only a `WeakRef` to the shared copy's payload: a strong reference would keep the copy alive itself.
+		const shared = new WeakRef(getCached<object>("owner/example", "pr-diff", 77, false, authKey)!.payload);
+		// A `WeakRef` keeps its target alive until the current task ends; yield one so the collection can free it.
+		await Bun.sleep(0);
+		Bun.gc(true);
+
+		const held = shared.deref();
+		expect(held).toBeDefined();
+		expect(getCached("owner/example", "pr-diff", 77, false, authKey)?.payload).toBe(held);
+		expect(textSpy).not.toHaveBeenCalled();
+		expect(resource.content).toBe(diffText);
+	});
 });
 
 describe("issue://.../diff rejection", () => {

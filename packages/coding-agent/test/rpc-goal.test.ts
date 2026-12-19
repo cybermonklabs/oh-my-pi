@@ -14,6 +14,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { isSessionSettled, type SessionSettleState } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { settleFlags } from "./helpers/settle-session";
 
 function nextMacrotask(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -440,6 +441,8 @@ describe("RpcGoalController continuation gate", () => {
 		let threadResumes = 0;
 		const preservedActive: boolean[] = [];
 		const transcript = { id: "t1" };
+		// AgentSession's settle waits resolve once their flag clears, at once when it already has.
+		const settle = settleFlags();
 		const session = {
 			settings: Settings.isolated({ "goal.continuationModes": ["rpc"] }),
 			// Provider-facing id pinned by the host: must not be used to detect a session change.
@@ -466,11 +469,36 @@ describe("RpcGoalController continuation gate", () => {
 				appendModeChange: (mode: string) => journal.push(`${transcript.id}:mode:${mode}`),
 				appendCustomEntry: (type: string) => journal.push(`${transcript.id}:${type}`),
 			},
-			isDisposed: false,
-			isSessionTransitioning: false,
-			isStreaming: false,
-			hasAdmittedSubmission: false,
-			queuedMessageCount: 0,
+			get isDisposed(): boolean {
+				return settle.isDisposed;
+			},
+			set isDisposed(value: boolean) {
+				settle.isDisposed = value;
+			},
+			get isSessionTransitioning(): boolean {
+				return settle.get("isSessionTransitioning");
+			},
+			set isSessionTransitioning(value: boolean) {
+				settle.set("isSessionTransitioning", value);
+			},
+			get isStreaming(): boolean {
+				return settle.get("isStreaming");
+			},
+			set isStreaming(value: boolean) {
+				settle.set("isStreaming", value);
+			},
+			get hasAdmittedSubmission(): boolean {
+				return settle.get("hasAdmittedSubmission");
+			},
+			set hasAdmittedSubmission(value: boolean) {
+				settle.set("hasAdmittedSubmission", value);
+			},
+			get queuedMessageCount(): number {
+				return settle.queuedMessageCount;
+			},
+			set queuedMessageCount(value: number) {
+				settle.queuedMessageCount = value;
+			},
 			hasPendingAsyncWork: () => false,
 			settleAsyncWork: async () => {},
 			getPlanModeState: () => undefined,
@@ -508,6 +536,10 @@ describe("RpcGoalController continuation gate", () => {
 			},
 			promptCustomMessage: (message: { customType: string }) => admit(message.customType),
 			waitForIdle: () => idle.promise,
+			waitForAdmittedSubmissions: () => settle.whenCleared("hasAdmittedSubmission"),
+			waitForStreamEnd: () => settle.whenCleared("isStreaming"),
+			waitForSessionTransition: () => settle.whenCleared("isSessionTransitioning"),
+			waitForQueueDrain: () => settle.whenQueueDrained(),
 		};
 		let dropped = 0;
 		const controller = new RpcGoalController(session as unknown as RpcGoalSession, () => dropped++);

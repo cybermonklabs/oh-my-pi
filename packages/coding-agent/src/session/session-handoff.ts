@@ -1,13 +1,7 @@
 /** Handoff document generation. Committing the document as a compaction entry is owned by SessionMaintenance. */
 
 import * as path from "node:path";
-import {
-	type Agent,
-	type AgentMessage,
-	resolveTelemetry,
-	type StreamFn,
-	type ThinkingLevel,
-} from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { generateHandoffFromContext, renderHandoffPrompt } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -43,18 +37,24 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	/**
+	 * The route a side request of the session's conversation goes to: the router's choice from the session's
+	 * requested model (not the route that served the last run), made before the request is built (it waits within
+	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`). It throws, and nothing is sent, when no route can serve
+	 * and the requested model lacks more than a key (the turn's own tests pass it over).
+	 */
+	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
 	model(): Model | undefined;
-	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
 	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
 	setSkipPostTurnMaintenance(timestamp: number | undefined): void;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	deobfuscateFromProvider(text: string): string;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
+	missingInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[];
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -117,10 +117,12 @@ export class SessionHandoff {
 		try {
 			throwIfHandoffAborted(handoffSignal);
 
-			const model = this.#host.model();
-			if (!model) {
+			if (!this.#host.model()) {
 				throw new Error("No model selected for handoff");
 			}
+			// The handoff starts from the requested model, as the next run does, and is built for the route chosen
+			// for it before anything is built.
+			const model = await this.#host.chooseSideRoute(handoffSignal);
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
@@ -141,8 +143,10 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const history = this.#host.agent.state.messages;
 			const handoffSnapshot: AgentMessage[] = [
-				...this.#host.agent.state.messages,
+				...history,
+				...this.#host.missingInstructionSectionNotices(history),
 				{
 					role: "user",
 					content: [{ type: "text", text: handoffPromptText }],
@@ -151,13 +155,10 @@ export class SessionHandoff {
 				},
 			];
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
-			// Base system prompt, not a per-turn `before_agent_start` hook override —
-			// the document seeds the post-compaction context and must not carry
-			// prompt-specific hook state.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-			);
+			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
+			// live turn sent, so the request reads the turn's cached system prompt and conversation; built for the
+			// route chosen above.
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model });
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
@@ -166,6 +167,10 @@ export class SessionHandoff {
 					preferWebsockets: false,
 					serviceTier: this.#host.effectiveServiceTier(model),
 					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
+					// The live turn's thinking settings: providers key the cached conversation on them (Anthropic's
+					// thinking parameters, OpenAI's `reasoning.effort`). The side stream adds the main loop's budgets.
+					reasoning: this.#host.agent.state.thinkingLevel,
+					disableReasoning: this.#host.agent.state.disableReasoning,
 					initiatorOverride: "agent",
 					signal: handoffSignal,
 				},
@@ -181,11 +186,6 @@ export class SessionHandoff {
 						return stream.result();
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),
-					// Honor the user's /model thinking selection on the handoff path.
-					// Clamped per-model inside generateHandoffFromContext via
-					// resolveCompactionEffort so unsupported-effort models don't trip
-					// requireSupportedEffort.
-					thinkingLevel: this.#host.thinkingLevel(),
 				},
 			);
 			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
@@ -237,7 +237,9 @@ export class SessionHandoff {
 			throw error;
 		} finally {
 			sourceSignal?.removeEventListener("abort", onSourceAbort);
-			this.#handoffAbortController = undefined;
+			if (this.#handoffAbortController === handoffAbortController) {
+				this.#handoffAbortController = undefined;
+			}
 		}
 	}
 }

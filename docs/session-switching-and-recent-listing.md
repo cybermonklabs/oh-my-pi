@@ -34,9 +34,10 @@ There are two different listing pipelines:
 
 1. `getRecentSessions(sessionDir, limit = 4)` (welcome/summary view)
    - Lists files and sorts by `mtime` descending.
-   - Uses the `history.db` session-title index to avoid reading indexed files.
-   - For files without an indexed title, uses the same prefix/tail scan and assistant-detection fallback as full listings, skips untitled empty stubs, and backfills discovered titles into the index.
+   - On file storage, an indexed title selects a header check: one 4 KiB prefix for an ordinary indexed row. A file whose current load adopts no header is not listed, and the current adopted title controls its name.
+   - Files without an indexed title, and indexed files whose adopted header has no title, use the same prefix/tail scan and assistant-detection fallback as full listings, skip untitled empty stubs, and backfill discovered titles into the index.
    - Understands current fixed-width title-slot files and legacy header-first files.
+   - File adoption keeps the original three-argument `readTextSlices` contract, so older subclasses need no BOM-argument forwarding. Strict lookup uses physical `readStoredSlices` windows separately; a streamed blank first line also needs a physical window because display decoding can hide its leading BOM.
    - Returns lightweight `RecentSessionInfo` (`path`, `name`, `timeAgo`).
 
 2. `SessionManager.list(...)` / `SessionManager.listAll()` (resume pickers and ID matching)
@@ -47,6 +48,7 @@ There are two different listing pipelines:
    - The underlying scans sort by `modified` descending; manager APIs put pinned sessions first. Stat-keyed scan results are cached; large listings use bounded parallel workers.
 
 Picker callers use `listForPicker(...)` / `listAllForPicker()`, which also drop untitled empty stubs unless pinned. Titles or discoverable first prompts preserve zero-turn sessions; tail lifecycle status prevents an answered session from being mistaken for an empty stub. Explicit ID resolution keeps the unfiltered scan.
+Whole-id candidate selection reads only each candidate file's first 4 KiB, with no tail window or line scan, so a match there has no lifecycle status; archive and continuation checks keep their own reads (see [session-operations-export-share-fork-resume.md](session-operations-export-share-fork-resume.md)).
 
 Normal per-directory scans repair the newest orphaned `.bak` created by the EPERM atomic-rewrite fallback when its primary JSONL is absent. `listSessionsReadOnly` is the non-mutating variant.
 
@@ -60,7 +62,7 @@ For recent summaries (`RecentSessionInfo`):
 
 For `SessionInfo` list entries:
 
-- `title` is the fixed title-slot value when present, otherwise `header.title`, otherwise the last compaction `shortSummary` seen in the prefix
+- `title` is the title the load adopts: the title slot's when present, otherwise the header's. An empty or whitespace-only title clears it, and a non-string header title is absent; compaction `shortSummary` never supplies a fallback.
 - `firstMessage` is first user message text discoverable from the prefix or `"(no messages)"`
 - the picker also shows modified time, file size, a `current` marker on the live session, lifecycle status (except `unknown`), fork marker, and cwd in all-projects scope
 
@@ -74,8 +76,8 @@ For `SessionInfo` list entries:
 4. Resolve stale pre-fix subagent breadcrumbs to their interactive parent session.
 5. If the breadcrumb's cwd differs, no longer exists, and no genuine current-cwd session takes precedence, re-root only when its recorded device/inode matches the current directory (`open` + `moveTo`). A deleted, unmounted, or cross-filesystem-moved project is not positive evidence of a rename.
 6. Otherwise use a breadcrumb whose cwd matches current cwd (and is within an explicit `sessionDir`, when supplied); for a cwd mismatch use the newest non-empty current-bucket session.
-7. Without a usable breadcrumb, choose the newest non-empty session by mtime; if none exists, create a new session.
-8. When the chosen session (including one re-rooted in step 5) went on in another file of its directory (a sibling whose header names it in `continuationOf`), open that copy instead and report it to `onSessionContinuation`. The session a breadcrumb names keeps the `--resume` rule (`findSessionContinuation`); a pick by mtime uses `findRecentSessionContinuation`, which looks at the linked copies in both directions.
+7. Without a usable breadcrumb, choose the newest non-empty session by mtime; if none exists, create a new session. This pick reads stored bytes again, without using the listing cache, and accepts only a header that meets the [stored-header rule](session.md#session-discovery-utilities).
+8. When the chosen session (including one re-rooted in step 5) went on in another file of its directory (a sibling whose header names it in `continuationOf`), open that copy instead and report it to `onSessionContinuation`. The session a breadcrumb names keeps the `--resume` rule (`findSessionContinuation`); a pick by mtime uses `findRecentSessionContinuation`, which looks at the linked copies in both directions. Its walk to a parent matches generated names in the directory listing and checks id-table candidates on SQL and Redis storage.
 
 Terminal ID derivation prefers TTY path and falls back to env-based identifiers (`ZELLIJ_PANE_ID`, `TMUX_PANE`, `CMUX_SURFACE_ID`, `KITTY_WINDOW_ID`, `WEZTERM_PANE`, `TERM_SESSION_ID`, `WT_SESSION`). Zellij IDs also include `ZELLIJ_SESSION_NAME` when present, with path separators normalized.
 
@@ -100,7 +102,7 @@ Breadcrumb writes are best-effort and non-fatal.
 
 Both modes follow the session's continuations: when its conversation went on in a sibling file whose header names it in `continuationOf`, the copy with the newest turn opens instead (unless the named file has turns that copy lacks) and a notice names both files. A file that no longer holds the session its generated name records was replaced under that session; it is followed by that name's id when it no longer parses, or, for a resume key that matched only the file name, when it holds another session.
 
-If a matched session's recorded cwd no longer exists, CLI prompts `Move (re-root) it into the current directory? [Y/n]`. Acceptance opens it and `moveTo(cwd)` relocates it; decline exits cleanly. A non-TTY cannot answer and raises `SessionResolutionError`.
+If a matched session's recorded cwd no longer exists, CLI prompts `Move (re-root) it into the current directory? [Y/n]`. Acceptance opens it and `moveTo(cwd)` relocates it; decline exits cleanly. A non-TTY cannot answer and raises `SessionResolutionError`. Under `--mode rpc`, `--mode rpc-ui` and `--mode acp` no question is asked, with or without a TTY: the session opens where it is stored, with the launch directory as its working directory. A session recorded in a since-removed worktree of the launch checkout's repository is moved into the launch directory without a question, in every mode.
 
 Otherwise the session is opened in its recorded project, including global matches; startup switches process cwd, reloads project-scoped settings/plugins, and re-resolves enabled models before constructing the agent. It does **not** fork merely because the match is cross-project.
 
@@ -191,6 +193,8 @@ Lifecycle/state transition:
 Failures after the snapshot restore the previous manager and runtime state, reconnect/reconcile it, and mark the bash transition failed. Cwd-policy rejection returns `false`; other failures rethrow. Mode-reconciliation and base-prompt-refresh failures on the success path are logged without rolling back the switch.
 
 The recorded model resolves as in startup resume: the first role/default candidate that is registered, enabled, and has credentials configured, retried once after a provider-scoped discovery refresh. When none resolves for a different session, the switch throws `Could not restore model <provider/id>` before `session_switch` and rolls back. A session created with `hasUI` and `allowSessionModelFallback` (the TUI) instead keeps its current model when `retry.modelFallback` is on, and reports `Could not restore model <provider/id>. Using <provider/id>` through `onModelFallback` or a `notice` event. A same-file reload keeps the current model. Callers that choose the model pass `model` (RPC `open_session`/`switch_session` with `provider`/`modelId`); collab replicas pass `keepModel`, since the host's state supplies theirs.
+
+The target's routing inputs come with it, as at startup resume: the candidates its model list gave its requested model (the latest `model-candidates` entry on the branch the switch restores; a sibling branch's list is not read) and the cooldowns it records (`model-cooldown` entries, each kept until its deadline). A model that a list made the requested one restores without a key, since its candidates serve while it has none; the list's first model matches it with its effort suffix, `:max` and `:auto` included, set apart from its id. The switch writes the requested model and the router serves it; a same-file reload writes the requested model and keeps the route that serves it until the next run's hook chooses. Candidates belong to the session: the target's replace the outgoing transcript's, and a target with none leaves the session with none. A rolled-back switch puts back the requested model, its candidates and the route the router last chose for them; the restored cooldowns stay, since a cooldown ends only at its deadline.
 
 ## UI state rebuild after interactive switch
 

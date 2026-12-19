@@ -27,20 +27,80 @@ class UnknownNotification:
     parse_error: str | None = field(default=None, kw_only=True)
 
 
+_JSON_SCALARS = (str, int, float, bool)
+
+
+def _json_container(value: object, path: str, pending: list[tuple[object, object]]) -> JsonValue:
+    """An empty container of `value`'s kind, queued in `pending` with `value` to fill it from."""
+    copy: JsonValue
+    if isinstance(value, list):
+        copy = []
+    elif isinstance(value, dict):
+        copy = {}
+    else:
+        raise ValueError(f"{path} must be JSON-serializable")
+    pending.append((value, copy))
+    return copy
+
+
 def decode_json(value: object, path: str) -> JsonValue:
-    """Deep-copies a JSON value, rejecting anything JSON cannot represent."""
-    if value is None or isinstance(value, (str, int, float, bool)):
+    """Deep-copies a JSON value, rejecting anything JSON cannot represent.
+
+    Copies by recursion, the fastest way for the values a frame holds; a value
+    nested deeper than recursion reaches (`get_tree` nests each session entry
+    two levels under its parent) is copied again with a stack of its own. The
+    copy is pure, so starting it again is safe.
+    """
+    try:
+        return _copy_json(value, path)
+    except RecursionError:
+        return _copy_json_deep(value, path)
+
+
+def _copy_json(value: object, path: str) -> JsonValue:
+    """`decode_json` by recursion."""
+    if value is None or isinstance(value, _JSON_SCALARS):
         return cast(JsonValue, value)
     if isinstance(value, list):
-        return [decode_json(item, path) for item in value]
+        return [_copy_json(item, path) for item in value]
     if isinstance(value, dict):
         cloned: JsonObject = {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ValueError(f"{path} must contain string keys")
-            cloned[key] = decode_json(item, path)
+            cloned[key] = _copy_json(item, path)
         return cloned
     raise ValueError(f"{path} must be JSON-serializable")
+
+
+def _copy_json_deep(value: object, path: str) -> JsonValue:
+    """`decode_json` with a stack of its own, for a value of any depth."""
+    scalars = _JSON_SCALARS
+    if value is None or isinstance(value, scalars):
+        return cast(JsonValue, value)
+    pending: list[tuple[object, object]] = []
+    copy = _json_container(value, path, pending)
+    while pending:
+        source, target = pending.pop()
+        if isinstance(source, list):
+            append = cast(list[object], target).append
+            for item in source:
+                append(
+                    item
+                    if item is None or isinstance(item, scalars)
+                    else _json_container(item, path, pending)
+                )
+            continue
+        members = cast(dict[str, object], target)
+        for key, item in cast(dict[object, object], source).items():
+            if not isinstance(key, str):
+                raise ValueError(f"{path} must contain string keys")
+            members[key] = (
+                item
+                if item is None or isinstance(item, scalars)
+                else _json_container(item, path, pending)
+            )
+    return copy
 
 
 def decode_json_object(value: object, path: str) -> JsonObject:
@@ -94,7 +154,9 @@ def array(item: Decoder[T]) -> Decoder[tuple[T, ...]]:
     def decode(value: object, path: str) -> tuple[T, ...]:
         if not isinstance(value, list):
             raise ValueError(f"{path} must be a list")
-        return tuple(item(element, f"{path}[{index}]") for index, element in enumerate(value))
+        return tuple(
+            item(element, f"{path}[{index}]") for index, element in enumerate(value)
+        )
 
     return decode
 
@@ -119,7 +181,9 @@ def scalar_or_array(item: Decoder[T]) -> Decoder[tuple[T, ...]]:
     as_array = array(item)
 
     def decode(value: object, path: str) -> tuple[T, ...]:
-        return as_array(value, path) if isinstance(value, list) else (item(value, path),)
+        return (
+            as_array(value, path) if isinstance(value, list) else (item(value, path),)
+        )
 
     return decode
 
@@ -143,18 +207,24 @@ def or_unknown(decode: Decoder[T]) -> Decoder[T | UnknownNotification]:
         try:
             return decode(value, path)
         except (TypeError, ValueError) as exc:
-            return UnknownNotification(decode_json_object(value, path), parse_error=str(exc))
+            return UnknownNotification(
+                decode_json_object(value, path), parse_error=str(exc)
+            )
 
     return lenient
 
 
-def required(payload: Mapping[str, object], key: str, decode: Decoder[T], path: str) -> T:
+def required(
+    payload: Mapping[str, object], key: str, decode: Decoder[T], path: str
+) -> T:
     if key not in payload:
         raise ValueError(f"{path}.{key} is required")
     return decode(payload[key], f"{path}.{key}")
 
 
-def optional(payload: Mapping[str, object], key: str, decode: Decoder[T], path: str) -> T | None:
+def optional(
+    payload: Mapping[str, object], key: str, decode: Decoder[T], path: str
+) -> T | None:
     value = payload.get(key)
     return None if value is None else decode(value, f"{path}.{key}")
 

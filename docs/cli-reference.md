@@ -84,33 +84,56 @@ Argument handling:
 | Flag                                    | Description                                                                                                                                                                                                                                                                                                   |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--continue`, `-c`                      | Continue the previous session.                                                                                                                                                                                                                                                                                |
-| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given.                                                                                                                                                                                                                             |
+| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A session whose ID is exactly the value wins over one whose ID or file name only starts with it. A whole session ID opens only a session whose header holds that ID (see below).                                            |
 | `--restore [id]`                        | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore). |
+| `--resume-in-cwd`                       | With a named `--resume` or `--restore`, use the launch directory for project settings, context, and tools. Keep the selected session at its existing storage path. Restored subagents that used the same project follow the launch directory. Subagents with a different working directory keep it.           |
 | `--fork <session>`                      | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md).                                                                                                                                                                   |
 | `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                        |
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                              |
+| `--session-id <uuid>`                   | Resume the session that holds this ID (a lowercase UUID), or start a new session under it, for a launcher that records the ID before the session starts. Refused, before any model call, while another running omp process has that session open.                                                             |
 | `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                       |
 | `--no-title`                            | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                           |
 
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
 persistence and cannot use `--no-session`. `--from-claude` and `--from-codex`
 are mutually exclusive and cannot be combined with `--continue`, `--resume`,
-or `--fork`.
+or `--fork`. `--session-id` selects its session itself, so it cannot be combined
+with any of these, nor with `--no-session` or `--mode acp`.
+
+A whole session ID (`8-4-4-4-12` hex digits) given to `--resume` or
+`--session-id` opens only a session whose header holds that ID. The lookup
+reads, in the launch directory's session directory first and then (without
+`--session-dir`) in each project directory under the sessions root, the file
+named `<time>_<id>.jsonl` for the ID and then the files whose names hold no ID
+(`current.jsonl`). On a session store with an id table (SQL storage, Redis
+storage) it also reads each file the table names for the ID, whatever its name
+says (a generated file named for another ID whose header holds this one), and
+the other project directories' files are only those the table names for the
+ID, so a file there that the table does not name is not found, and no walk of
+the sessions root is made. It reads no other file named for another ID. A file
+named for the ID that holds no session or another session never matches: when no
+other file holds the ID, `--resume <id>` fails with `Session "<id>" not found.`,
+and `--session-id <id>` opens the copy that continues the session the file was
+named for, when one exists in the launch directory's session directory (a
+replaced file in another project's directory is not followed). On file storage,
+without `--session-dir`, sessions moved out by `omp gc --archive` follow the
+same rule. See [session
+operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 
-| Flag                         | Description                                                                                                                |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `--model <id-or-role>` | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
-| `--smol <id>`                | Smol/fast model for lightweight tasks (or `PI_SMOL_MODEL`).                                                                |
-| `--slow <id>`                | Slow/reasoning model for thorough analysis (or `PI_SLOW_MODEL`).                                                           |
-| `--plan <id>`                | Plan model for architectural planning (or `PI_PLAN_MODEL`).                                                                |
-| `--models <a,b,c>`           | Comma-separated model patterns for `Ctrl+P` cycling.                                                                       |
-| `--provider <name>`          | Provider to use (legacy; prefer `--model`).                                                                                |
-| `--api-key <key>`            | API key (defaults to env vars).                                                                                            |
-| `--provider-session-id <id>` | Reuse a specific provider-side session id for continuity and cache scoping.                                                |
-| `--prompt-cache-key <key>`   | Override the provider prompt-cache key for this session.                                                                   |
-| `--service-tier <tier>`      | OpenAI service tier: `none`, `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast` (`none` omits `service_tier`). |
+| Flag                         | Description                                                                                                                                              |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--model <id-or-role>`       | Model or configured role to use (role: `slow` or `@slow`; fuzzy model match: `opus`, `gpt-5.2`; with a provider the id must be exact: `openai/gpt-5.2`). |
+| `--smol <id>`                | Smol/fast model for lightweight tasks (or `PI_SMOL_MODEL`).                                                                                              |
+| `--slow <id>`                | Slow/reasoning model for thorough analysis (or `PI_SLOW_MODEL`).                                                                                         |
+| `--plan <id>`                | Plan model for architectural planning (or `PI_PLAN_MODEL`).                                                                                              |
+| `--models <a,b,c>`           | Comma-separated model patterns for `Ctrl+P` cycling.                                                                                                     |
+| `--provider <name>`          | Provider to use (legacy; prefer `--model`).                                                                                                              |
+| `--api-key <key>`            | API key (defaults to env vars).                                                                                                                          |
+| `--provider-session-id <id>` | Reuse a specific provider-side session id for continuity and cache scoping.                                                                              |
+| `--prompt-cache-key <key>`   | Override the provider prompt-cache key for this session.                                                                                                 |
+| `--service-tier <tier>`      | OpenAI service tier: `none`, `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast` (`none` omits `service_tier`).                               |
 
 See [providers](./providers.md) and [models](./models.md) for model resolution.
 
@@ -136,22 +159,22 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 
 #### Tools, approvals, and runtime
 
-| Flag                       | Description                                                                                                                                                                                          |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: all).                                                                                                                                              |
-| `--no-tools`               | Disable all built-in tools.                                                                                                                                                                          |
-| `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                      |
-| `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                        |
-| `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
-| `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
-| `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
-| `--wait-async`             | Print mode: before exiting, wait for this run's background jobs and start another turn in the same session with each result (`async.printWake`). See [Headless / print mode](#headless--print-mode). |
-| `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
-| `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
-| `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
-| `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
-| `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                         |
-| `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                        |
+| Flag                       | Description                                                                                                                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: all).                                                                                                                                                                              |
+| `--no-tools`               | Disable all built-in tools.                                                                                                                                                                                                          |
+| `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                                                      |
+| `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                                                        |
+| `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                                                     |
+| `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                                                        |
+| `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                                                         |
+| `--wait-async`             | Print mode: before exiting, wait for this run's background jobs and start another turn in the same session with each result (`async.printWake`). See [Headless / print mode](#headless--print-mode).                                 |
+| `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                                                      |
+| `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run. |
+| `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                   |
+| `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                          |
+| `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                                                         |
+| `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                                                        |
 
 #### Extensions, hooks, skills, and rules
 
@@ -238,8 +261,14 @@ omp -p --wait-async --max-time 2h "Run the integration suite in the background a
 Incremental `message_update` events omit full partial-message snapshots; completed
 messages arrive in `message_end`, and opaque provider replay payloads are omitted.
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
-A run stopped by `--max-cost` exits with status `3`: the cap message goes to
-stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+When the model router blocks a prompt before any request (every candidate cooling
+past `retry.maxDelayMs`, or the chosen model cannot hold the context), text mode
+prints no answer, writes the stop reason to stderr, and both text and JSON modes
+exit with status `1` (JSON mode emits the `stop` on `agent_end`). With several
+inputs the last run decides: an input after the blocked prompt that starts no
+run (a local extension command) leaves the stop as the outcome. A run stopped
+by `--max-cost` exits with status `3`: the cap message goes to stderr (a
+`cost-gate` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
@@ -332,8 +361,70 @@ CMake build trees in the new worktree so their absolute paths name the new
 checkout. Tracked files inside excluded directories are restored from Git;
 when keeping changes, their live source contents and staged state are preserved.
 
+A clone carries only what the source tracks or ignores. A path the source
+neither tracks nor ignores is uncommitted work, carried only when keeping the
+source's changes. A directory below the root that holds a `.git` entry is
+another checkout (a submodule, a linked worktree, a cloned dependency) and is
+never carried, even inside an ignored directory: a submodule's directory is
+left empty, as `git worktree add` leaves it. A destination inside the source is
+not copied into itself. When keeping changes, the untracked files git reports
+below a directory holding a `.git` it treats as ordinary content (a tracked
+directory someone ran `git init` in, or a `.git` naming nothing) are carried;
+the `.git` itself is not.
+
 Clean clones also discard carried files that are untracked under the target
-commit's own ignore rules, after its tree and index have been written. Caches
-ignored by the target remain, even if the source did not ignore them. Nested
-repositories are preserved and symlinks are not followed. This target-ignore
+commit's own ignore rules, after its tree and index have been written; caches
+the target ignores remain. Symlinks are not followed. This target-ignore
 cleanup is skipped when keeping the source's uncommitted changes.
+
+`omp worktree add --lock [--reason <reason>]` locks the new worktree as
+`git worktree add --lock` does, so `git worktree prune` keeps its registration
+while the tree is out of reach. `worktree.lockReason` locks every worktree a
+`git worktree add` in bash creates through the clone rewrite with that reason,
+for setups whose `git` wrapper locks every add, since the rewrite runs omp in
+place of `git`; a command's own `--lock` keeps its own reason.
+
+A worktree add that fails removes its tree and its registration, as
+`git worktree add` does. While an add runs, its registration is locked
+(`locked initializing`, the lock git's own add holds), so `git worktree prune`
+and `omp worktree clear` leave it alone. An add killed or terminated midway
+leaves that locked registration and its partial tree. On Linux, where the
+filesystem keeps user extended attributes, another add of the same path then
+empties that tree (the directory stays) and removes the registration first, and
+says so, when it can tell both are still the stopped add's: nobody changed or
+removed its lock; its `HEAD` is still what the add wrote (or the add died before
+writing it) and has no reflog; the registration holds no refs of the worktree's
+own (`refs/worktree/*`, `refs/bisect/*`); the directory is the one the add made
+(same device and inode, and the random token the add set on it as an extended
+attribute); the tree holds no repository (no `.git` but the add's own gitfile at
+its root, and no bare repository, a directory holding `HEAD`, `objects` and
+`refs`, the root included, unless the commit the add checked out tracks that
+`HEAD`, as with a test fixture); and nothing is mounted in it (no entry in it is
+the root of a mount or on another mount than the tree's root, and no directory
+in it is on another device; a filesystem that gives its subvolumes devices of
+their own, such as btrfs, counts a subvolume as mounted). The mount ids come
+from `statx` (Linux 5.8 and later) or `/proc/self/fdinfo`; on a system that
+gives neither, or where reading them fails, that add refuses and names the
+cause. Before Linux 5.8, where `statx` gives no mount id, each entry's is read
+from `/proc/self/fdinfo`, a file's through an `O_PATH` descriptor, so a mounted
+file is refused too. A mount made while the tree is being emptied, or an entry
+the system will not remove (an NFS client's `.nfs…` name for a deleted file
+still open, an `EBUSY` from a FUSE daemon or an SMB server), stops the emptying
+there: the message names the entry and the error and says what the emptying did
+there (nothing, or a directory emptied and not removed, or one still holding
+entries it did not remove, or one a filesystem was mounted on after it was
+opened), what the emptying reached before it is gone, and the registration
+stays. Symlinks in the tree are removed, never followed. A tree more than 256
+directories deep is refused. Everything else the registration and the tree hold
+goes with them: any file written into the tree after the add stopped, anything
+staged there, and a merge or cherry-pick begun there. With
+`core.logAllRefUpdates=false`, a commit made there and left by a checkout back
+to the add's commit leaves no trace in `HEAD` and goes too. The token stays on
+the emptied directory. A directory made again in its place with `mkdir` never
+carries the token, even with the same inode; a copy that keeps extended
+attributes (`cp -a`, `tar --xattrs`) does. Otherwise that add refuses and names
+the registration, as git refuses a registered path; adds of other paths never
+touch it. Without user extended attributes (off Linux, or on a filesystem
+without them) the stopped add's tree is never emptied by a later add. On a
+filesystem that cannot lock files, an add goes on without its add-in-progress
+marker, and a killed one is never emptied by a later add.

@@ -2,8 +2,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { type AgentToolResult, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
+	defaultImageFetch,
 	type GeneratedImage,
 	generateImage,
 	type ImageGenerationRequest,
@@ -30,8 +31,10 @@ import { isAuthenticated, type ModelRegistry } from "../config/model-registry";
 import { settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { resolveReadPath, specialFileKind } from "./path-utils";
+import { pauseHeldFetch } from "./pause-held-fetch";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
 const MAX_IMAGE_SIZE = 35 * 1024 * 1024;
@@ -254,6 +257,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
 		return untilAborted(signal, async () => {
 			const sessionId = ctx.sessionManager.getSessionId();
+			// The generation budget bounds the provider, not a human's `/pause`:
+			// wait a pause out before arming it. One engaged once it runs is held at
+			// the fetch below and can still expire it, failing the tool call with a
+			// timeout, as a slow provider does.
+			await agentPauseGate.dispatchHold(signal)();
 			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 			const effectiveSettings = ctx.settings ?? settings;
 			const pool = roleCandidatePool("image", effectiveSettings, ctx.modelRegistry);
@@ -270,7 +278,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const failures: ProviderHttpError[] = [];
 			const skipped: string[] = [];
 			let inputImages: ImageGenerationRequest["inputImages"];
-			for (const model of candidates) {
+			// The candidate walk is one operation (`refusal-scope.ts`): after OpenAI refuses the prompt with
+			// `cyber_policy`, no other OpenAI or unknown-family image route gets it (`generateImage` reports each
+			// outcome to the model-call guards).
+			const refusalScope = newRefusalScope();
+			for (const model of refusalFilteredCandidates(candidates, candidate => candidate, refusalScope)) {
 				if (!isImageGenerationApi(model.api)) {
 					logger.warn("Skipping unsupported image model API", {
 						provider: model.provider,
@@ -333,13 +345,24 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						}
 					: undefined;
 				try {
-					const result = await generateImage(resolvedModel, request, {
-						apiKey,
-						fetch: ctx.fetch ?? fetch,
-						signal: requestSignal,
-						carrier: resolvedCarrier,
-						sessionId,
-					});
+					const result = await runInRefusalScope(
+						() =>
+							generateImage(resolvedModel, request, {
+								apiKey,
+								// A tool already running when `/pause` lands finishes, but its
+								// generation request waits for the resume, and reads the model-call
+								// guards again as it goes out; with no fetch from the caller, the
+								// held fetch is the image client's own default.
+								fetch: pauseHeldFetch(
+									ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier),
+									resolvedModel,
+								),
+								signal: requestSignal,
+								carrier: resolvedCarrier,
+								sessionId,
+							}),
+						refusalScope,
+					);
 					return buildToolResult(model, result);
 				} catch (error) {
 					if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;

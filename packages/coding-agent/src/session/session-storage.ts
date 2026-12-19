@@ -13,14 +13,25 @@ import {
 } from "@oh-my-pi/pi-utils/file-lock";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
+import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
+import type {
+	SessionStorageChunk,
+	SessionStorageFullRead,
+	SessionStorageIndexEntry,
+	SessionStorageReadTitle,
+} from "./indexed-session-storage";
+import type { SessionTitleSlotEntry } from "./session-entries";
+import { assertStoredSessionRange } from "./session-entry-ranges";
+import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
 	overlayTitleSlotContent,
 	parseTitleSlotFromContent,
+	parseTitleSlotLine,
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
@@ -138,6 +149,45 @@ export class SessionWriteConflictError extends Error {
 }
 
 /**
+ * A chunked read ({@link SessionStorage.readChunks}) met a session that a full
+ * write or a delete replaced after the read began, so the bytes it had yielded
+ * and the rest would mix two bodies. Reading the session again from its start
+ * sees one body.
+ */
+export class SessionReadConflictError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file ${JSON.stringify(path)} was replaced or removed while it was read; read it again.`);
+		this.name = "SessionReadConflictError";
+		this.path = path;
+	}
+}
+
+/**
+ * Times a reader of a stored transcript reads it again from its start after a
+ * {@link SessionReadConflictError}, before that error surfaces. Each retry
+ * streams again; none falls back to reading the transcript whole.
+ */
+export const RACED_READ_RETRIES = 3;
+
+/**
+ * Run `pass`, a read of a stored transcript from its start, and run it again
+ * after each {@link SessionReadConflictError}, at most
+ * {@link RACED_READ_RETRIES} more times. Any other error, and a conflict past
+ * the last retry, is thrown.
+ */
+export async function retryRacedRead<T>(pass: () => Promise<T>): Promise<T> {
+	for (let retries = 0; ; retries++) {
+		try {
+			return await pass();
+		} catch (error) {
+			if (!(error instanceof SessionReadConflictError) || retries >= RACED_READ_RETRIES) throw error;
+		}
+	}
+}
+
+/**
  * The file publish lock is held by another live writer, so freshness cannot
  * be established. Fail-closed: the staged rewrite is discarded without
  * publishing.
@@ -174,6 +224,144 @@ export class SessionLeaseLostError extends Error {
 		this.path = path;
 		this.sessionId = sessionId;
 	}
+}
+
+/**
+ * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
+ * now) ends when the store comes back, so a session waits for a write to land on the same store. A
+ * permission refusal (a directory or database the process may not write, a read-only mount) ends only
+ * when someone changes the permission, which no write of another session shows: the session starts, and
+ * only its own writes try again.
+ */
+type StoreRefusal = "outage" | "permission";
+
+/**
+ * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
+ * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
+ * closed or not answered; and a SQLite database that is full, or read-only.
+ */
+const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
+	ENOSPC: "outage",
+	EDQUOT: "outage",
+	EROFS: "permission",
+	EACCES: "permission",
+	EPERM: "permission",
+	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
+	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
+	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	SQLITE_FULL: "outage",
+	SQLITE_READONLY: "permission",
+};
+/**
+ * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
+ * read-only transaction (25006, a pooled backend left read-only), a full disk (53100), too many
+ * connections (53300), and a server that ends or refuses connections (57P01-57P03). PgBouncer forwards a
+ * server's login error to its clients with the server's SQLSTATE, except 57P03, for which they wait.
+ */
+const STORE_REFUSED_SQLSTATES: Record<string, true> = {
+	"25006": true,
+	"53100": true,
+	"53300": true,
+	"57P01": true,
+	"57P02": true,
+	"57P03": true,
+};
+/**
+ * PgBouncer sends every error of its own as SQLSTATE 08P01 (protocol violation), which PostgreSQL
+ * sends for a malformed message. These texts mean it cannot reach the server, has no room for the
+ * client or the query, lost the server connection mid-query, or is shutting down, for now; every other
+ * 08P01 is not a refusal. Read from PgBouncer's source at every release from 1.22.0 to 1.26.1; each
+ * text names the releases that send it and where it is in 1.26.1.
+ */
+const PGBOUNCER_REFUSALS: readonly string[] = [
+	// 1.22.0 and later, janitor.c:344: a query waited query_wait_timeout for a server.
+	"query_wait_timeout",
+	// 1.22.0 and later, janitor.c:369: a login waited client_login_timeout for a server that is down.
+	"client_login_timeout (server down)",
+	// Client limits: max_client_conn since 1.22.0 (client.c:1088), the per-database and per-user
+	// limits since 1.24.0 (client.c:478, :514).
+	"no more connections allowed (max_client_conn)",
+	"client connections exceeded (max_db_client_connections)",
+	"client connections exceeded (max_user_client_connections)",
+	// 1.22.0 and later, server.c:812: the server connection ended mid-query.
+	"server conn crashed?",
+	// 1.23.0 and later, janitor.c:340 and objects.c:811: a client waiting for a server while PgBouncer
+	// shuts down after its servers (SIGINT, SHUTDOWN WAIT_FOR_SERVERS).
+	"server shutting down",
+	// 1.25.0 and later, objects.c:2061: a login while PgBouncer shuts down.
+	"pooler is shutting down",
+];
+/**
+ * The start of the error a client gets while PgBouncer's logins to the server have been failing
+ * (server_login_retry, objects.c:888 in 1.26.1). 1.22.0 to 1.23.1 send "server login has been failing,
+ * try again later (server_login_retry)"; 1.24.0 and later "server login has been failing, cached error:
+ * <the last failed server connection's reason> (server_login_retry)". Outside a replication pool, a
+ * login the server rejects leaves the server's own error text as that reason (server.c:193-194 in
+ * 1.26.1), a wrong password's among them, so a write that meets this text reads as a store that is
+ * down, as with the 1.22.0 text. The clients waiting when the server rejects the login get the server's
+ * own SQLSTATE first (kill_pool_logins, server.c:74-117): 28P01 for a wrong password, which is no
+ * refusal, so a close that meets it is not held.
+ */
+const PGBOUNCER_LOGIN_RETRY = "server login has been failing";
+
+/** Whether PgBouncer's 08P01 text `message` is one of {@link PGBOUNCER_REFUSALS} or a login retry. */
+function isPgBouncerRefusal(message: string): boolean {
+	return message.startsWith(PGBOUNCER_LOGIN_RETRY) || PGBOUNCER_REFUSALS.includes(message);
+}
+
+/** A write conflict, a held publish lock and a lost lease are faults in who writes, never the store refusing. */
+function isWriterFault(error: unknown): boolean {
+	return (
+		error instanceof SessionWriteConflictError ||
+		error instanceof SessionLockError ||
+		error instanceof SessionLeaseLostError
+	);
+}
+
+/**
+ * Whether `error` is the session store refusing a write, as opposed to a fault in the write itself or
+ * in who writes. A session keeps its entries in memory through a refusal and writes them once the store
+ * accepts writes again (see {@link isSessionStoreOutage} for which refusals other sessions' writes end).
+ * A write conflict, a held publish lock, a lost lease, a database permission or schema error, a missing
+ * path, and every other error are not refusals. An error that wraps others counts by what it wraps: a failed
+ * repair (an `AggregateError`, such as `SessionPersistenceIndeterminateError`) is a refusal when the
+ * store refused one of the writes it met and none of them was a writer's fault, and an uncoded error is
+ * a refusal when its `cause` is (the SQL store's refused fence read).
+ */
+export function isSessionStoreWriteRefusal(error: unknown): boolean {
+	return refusalOf(error, 0) !== undefined;
+}
+
+/**
+ * Whether `error` is a refusal that ends when the store comes back (a full disk, a store that is down,
+ * busy or read-only for now), so a later write that lands on the same store is the time to try again.
+ * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`) is a refusal but not an outage.
+ */
+export function isSessionStoreOutage(error: unknown): boolean {
+	return refusalOf(error, 0) === "outage";
+}
+
+/** The kind of refusal `error` is, `depth` wrappers in; deeper than four is none. */
+function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
+	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return undefined;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		if (errors.some(isWriterFault)) return undefined;
+		const kinds = errors.map(inner => refusalOf(inner, depth + 1));
+		return kinds.includes("outage") ? "outage" : kinds.includes("permission") ? "permission" : undefined;
+	}
+	const { code } = error as { code?: unknown };
+	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
+	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
+	return code === "ERR_POSTGRES_SERVER_ERROR" && pgSqlStateRefusal(error) ? "outage" : undefined;
+}
+
+/** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
+function pgSqlStateRefusal(error: Error): boolean {
+	const { errno } = error as { errno?: unknown };
+	if (typeof errno !== "string") return false;
+	if (errno === "08P01") return isPgBouncerRefusal(error.message);
+	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 
 /** The process that holds a session's claim, as a waiting claimant is told. */
@@ -216,21 +404,39 @@ export function sessionLeaseRoot(file: string): { id: string; stem: string } | u
 
 /** How a caller holds a session's ownership claim; see {@link SessionStorage.claimSession}. */
 export interface SessionClaimOptions {
+	/**
+	 * The caller appends to the journal for as long as it holds the claim, so
+	 * it is the journal's one writer: a second writer in this process is
+	 * refused rather than admitted beside the first.
+	 */
+	writer?: boolean;
+	/**
+	 * Take a writer slot beside the writer that already holds this journal,
+	 * for a manager taking the journal over from it rather than opening the
+	 * session a second time ({@link SessionManager.cloneCurrentSession}).
+	 * Honoured only when the current writer appends to the same file: a second
+	 * writer on another path under one session id is the copy this refuses.
+	 * Each holder releases its own slot, so the journal reads live until the
+	 * last of them lets go.
+	 */
+	handover?: boolean;
 	/** Called when the claim is found not held, or, once held, lost to another holder. */
 	onLost?: () => void;
 }
 
-/** Options of {@link SessionStorage.acquireSessionClaim}. */
-export interface SessionAcquireOptions {
+/** Options of {@link SessionStorage.acquireSessionClaim}: a claim's, and how long to wait for another holder. */
+export interface SessionAcquireOptions extends SessionClaimOptions {
 	/**
 	 * While another process holds the claim, wait up to this long for its
-	 * lease to go or expire, then claim. Without it a held claim refuses at once.
+	 * lease to go or expire, then claim. Without it a held claim refuses at
+	 * once. A SQLite claim, an OS lock that names no lease, does neither:
+	 * either way it keeps trying the lock for a moment, and never tries it
+	 * again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
+	 * sql-session-storage.ts).
 	 */
 	waitMs?: number;
 	/** Called once, when the claim must wait, with the process that holds it. */
 	onWait?: (holder: SessionClaimHolder) => void;
-	/** Called when the claim, once held, is lost to another holder. */
-	onLost?: () => void;
 }
 
 /**
@@ -242,6 +448,27 @@ export interface SessionAcquireOptions {
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
+}
+
+/**
+ * What a scoped {@link SessionStorage.refresh} or {@link SessionStorage.load}
+ * reads: each directory of `dirs` with everything under it, at any depth,
+ * each path of `paths`, whether or not the store holds it, and each key
+ * prefix of `prefixes` (`<dir>/__advisor`, say): every path that starts with
+ * it, by one read of the same key range a directory reads, so the files of
+ * a directory that share a name prefix load without the rest of it. A
+ * directory reads the keys that start with its resolved path and a
+ * separator, and, when it is spelled otherwise (a relative session's
+ * artifacts directory, `./x`, `nested/../x`), the keys that start with it as
+ * spelled and a separator, where a session at that spelling writes its
+ * children; it answers for those alone. Another key spelled another way
+ * loads by its own key or by a prefix spelled as it is
+ * ({@link artifactsKeyPrefix} for a session's tree).
+ */
+export interface SessionStorageScope {
+	readonly dirs?: readonly string[];
+	readonly paths?: readonly string[];
+	readonly prefixes?: readonly string[];
 }
 
 export interface SessionStorage {
@@ -288,7 +515,7 @@ export interface SessionStorage {
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?(path: string, lines: readonly string[], options?: SessionStorageWriteOptions): void;
+	writeLinesSync?(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -298,6 +525,12 @@ export interface SessionStorage {
 	 */
 	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
 	statSync(path: string): SessionStorageStat;
+	/**
+	 * The stored byte length from a fresh backend read, before any display title overlay.
+	 * Indexed backends provide this so a writer compares its loaded size with the stored size, not the display size
+	 * {@link readTextFrom} reports.
+	 */
+	readStoredSize?(path: string): Promise<number>;
 	/**
 	 * Paths of the files directly inside `dir` (or, for a two-segment pattern
 	 * such as `"*\/*.jsonl"`, one directory below it) whose names match
@@ -317,11 +550,62 @@ export interface SessionStorage {
 	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
-	 * backend since this storage loaded it. Listing and lookup entry points
-	 * call it before they read that view. File and memory backends read the
-	 * live state already and omit it.
+	 * backend since this storage loaded it. Without `scope` it reads every
+	 * path the store holds (the callers that need every session: the
+	 * all-projects picker, {@link listAllSync}'s callers, gc); with one, only
+	 * the paths `scope` names, which the view then holds as loaded. Listing and
+	 * lookup entry points call it before they read that view. File and memory
+	 * backends read the live state already and omit it.
 	 */
-	refresh?(): Promise<void>;
+	refresh?(scope?: SessionStorageScope): Promise<void>;
+	/**
+	 * {@link refresh} of only what `scope` names that the synchronous view has
+	 * not loaded yet: a caller that needs a path or directory loaded, and not
+	 * read again, before a synchronous call on it. File and memory backends
+	 * omit it.
+	 */
+	load?(scope: SessionStorageScope): Promise<void>;
+	/**
+	 * Whether the synchronous calls ({@link existsSync}, {@link statSync}, the
+	 * listings, the synchronous writes) answer for `path`: on a key-indexed
+	 * store, whether it loaded `path`, a key prefix of it, a directory whose key range starts it, or every path. A
+	 * caller about to make such a call where it cannot wait (a synchronous
+	 * write) asks this first and {@link load}s what is missing before it calls.
+	 * File and memory backends omit it: they answer for every path.
+	 */
+	isLoaded?(path: string): boolean;
+	/**
+	 * Take one hold on what a {@link load} or {@link refresh} of `path` by its key gave: a session that opens
+	 * `path` holds it until it closes, and gives it back with {@link releasePath}. Key-indexed backends implement
+	 * it; file and memory backends, which keep no view, omit it.
+	 */
+	holdPath?(path: string): void;
+	/**
+	 * Give back one hold {@link holdPath} took. Once no session holds `path`, no directory load, key prefix load or
+	 * whole load covers it, no writer is open on it, no write of it is queued or in flight, and no claim of this
+	 * storage holds it, the storage keeps nothing of it: the synchronous calls stop answering for it (a later one
+	 * throws `SessionIndexScopeError` until `path` is loaded again). Wider loaded scopes retain their covered
+	 * metadata for complete listings. Key-indexed backends implement it; file and memory backends omit it.
+	 */
+	releasePath?(path: string): void;
+	/**
+	 * The keys directly inside the directory of `prefix` whose names start
+	 * with its last segment: the files a {@link load} of `prefixes: [prefix]`
+	 * read, visiting only the entries of that directory. `prefix` must be
+	 * loaded, by itself, with its directory or one above it, or whole; else
+	 * it throws `SessionIndexScopeError`. Only key-indexed backends implement
+	 * it; a caller without it lists the directory.
+	 */
+	listPrefixSync?(prefix: string): string[];
+	/**
+	 * Every key under `prefix` ({@link artifactsKeyPrefix} of a session's artifacts directory), at any depth and
+	 * exactly as spelled, whose name matches `pattern` (one segment, such as `"*.jsonl"` or `"*"`): one session's
+	 * stored tree, without the keys of another spelling of its directory. `prefix` must be loaded, by a {@link load}
+	 * of `prefixes: [prefix]`, a directory whose key range starts it, or whole; else it throws
+	 * `SessionIndexScopeError`. Key-indexed and memory backends implement it; file backends, where every spelling of
+	 * a directory is one directory, omit it, and a tree walk lists the directory there.
+	 */
+	listUnderSync?(prefix: string, pattern: string): string[];
 	/**
 	 * Every path the store holds, at any depth and under any root (custom
 	 * `--session` paths included). Only key-indexed backends implement it:
@@ -331,17 +615,107 @@ export interface SessionStorage {
 	 * key-indexed store never puts them on the local filesystem.
 	 */
 	listAllSync?(): string[];
+	/**
+	 * The stored files whose session header names `id`, compared in lower case,
+	 * each with its size and time, as the store's id table holds them: SQL and
+	 * Redis storage keep one row per stored file whose header names an id,
+	 * written by every write that sets the file's bytes from offset 0 and moved
+	 * and deleted with the file ({@link storedSessionId}). A row is a hint: one
+	 * an older build left can name a file that holds another session now, so a
+	 * caller reads each file's header before it counts. The rows are the
+	 * backend's: a write this storage queued and that has not landed is not
+	 * among them. `undefined` when the storage keeps no id table: a SQL store
+	 * that found none and may not make one, and file and memory storage, which
+	 * omit the method.
+	 */
+	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * {@link findPathsById} for the files whose header id starts with `prefix`,
+	 * read by a range of the id table's `session_id` index. That range holds
+	 * only for lower-case canonical ids, so `prefix` must be a lower-case prefix
+	 * of one ({@link isCanonicalSessionIdPrefix}); any other key answers
+	 * `undefined`, as a storage without the table does.
+	 */
+	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * {@link refresh} of `scope` and {@link findPathsById} of `id` as one operation, for a lookup that needs both
+	 * (a whole-id resume: the role's own directory, then the id table). The id is read afresh at every call, from
+	 * the same read of the store as the scope's rows, in which the store decides again whether its id table may be
+	 * read: no answer of an earlier call is kept. It answers as {@link findPathsById} does. Only a store that reads
+	 * both at once implements it (Redis storage, in one script); a caller without it makes the two calls.
+	 * If no id table may be read, `fallbackDirs` are refreshed in this operation too (the sessions root for a
+	 * global by-name fallback); they are not loaded when the id table is available.
+	 */
+	refreshAndFindPathsById?(
+		scope: SessionStorageScope,
+		id: string,
+		fallbackDirs?: readonly string[],
+	): Promise<SessionStorageIndexEntry[] | undefined>;
 
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
+	/**
+	 * With `view` `"stored"`, read the transcript for a session load through the
+	 * same whole-read boundary as the display view. A storage that lays a title
+	 * over its bytes returns the stored text with no overlay and the title
+	 * metadata from that same read. A storage with no separate title metadata
+	 * can ignore `view` and return its text as a string: those bytes are already
+	 * stored text. Wrappers must forward `view`, as for {@link readChunks}.
+	 */
+	readText(path: string, view: "stored"): Promise<string | SessionStorageFullRead>;
 	/**
 	 * Synchronous {@link readText}. Optional: `SessionManager` reads the file
 	 * back to keep another writer's entries when a synchronous rewrite meets
 	 * them, and reports the conflict instead on backends without it.
 	 */
 	readTextSync?(path: string): string;
-	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
-	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
+	/**
+	 * Synchronously read the UTF-8 bytes `[start, end)` of the file, or fewer
+	 * when it ends sooner. Optional: `SessionManager` reads back only what
+	 * another writer appended past the bytes it accounts for, and republishes
+	 * instead on backends without it.
+	 */
+	readTextRangeSync?(path: string, start: number, end: number): string;
+	/**
+	 * Read the requested UTF-8 byte windows from the head and tail of the file.
+	 * `keepBom` keeps a leading U+FEFF in the head as stored text; omitted, the
+	 * backend keeps its display decoding. A storage that lays a title over the
+	 * head lays it either way: a caller that judges the stored header reads
+	 * {@link readStoredSlices} where the storage has it.
+	 */
+	readTextSlices(path: string, prefixBytes: number, suffixBytes: number, keepBom?: boolean): Promise<[string, string]>;
+	/**
+	 * The file's first `prefixBytes` and last `suffixBytes` as stored, for a
+	 * caller that judges the stored header by the id row rule
+	 * ({@link storedSessionHeaderRecord}): the head decoded with a leading
+	 * U+FEFF kept and no title laid over it, the bytes the id rows are read
+	 * from. With them, from the same read, the title {@link readTextSlices}
+	 * lays over that head as the session's title slot, `undefined` when it lays
+	 * none. File storage implements this separately from its display read, so
+	 * legacy three-argument display overrides cannot change physical-header
+	 * validation. Other storage without title metadata can omit it when its
+	 * {@link readTextSlices} with `keepBom` reads the head as stored.
+	 */
+	readStoredSlices?(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]>;
+	/**
+	 * {@link readTextSlices}' head window of each of `paths`, keyed by path; a path the store does not hold is
+	 * left out. Optional: SQL reads many heads in one statement; Redis overlaps bounded per-path reads.
+	 * A caller of a storage without it reads each head with {@link readTextSlices}.
+	 */
+	readTextHeads?(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>>;
+	/**
+	 * The physical head window of each of `paths`, keyed by path, with a leading
+	 * U+FEFF kept and no title laid over it, as {@link readStoredSlices} reads it.
+	 * Missing paths are left out. Optional, separately from {@link readTextHeads}:
+	 * without it a caller reads each head through {@link readStoredSlices}, never
+	 * through a display-head method that may ignore a stored-view argument.
+	 * Wrappers that expose it must forward this capability too.
+	 */
+	readStoredHeads?(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>>;
 	/**
 	 * The UTF-8 text from byte `offset` to the end, and the size in bytes the
 	 * read observed; an offset at or past the end reads as `""`. Optional:
@@ -349,6 +723,66 @@ export interface SessionStorage {
 	 * cannot read from an offset.
 	 */
 	readTextFrom?(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }>;
+	/** Read only `[start, start + bytes)` as stored bytes, with no backend overfetch or title overlay. */
+	readBytesRange?(path: string, start: number, bytes: number): Promise<Uint8Array>;
+	/**
+	 * The file's bytes from byte `fromByte` (default 0) to its end, as chunks in
+	 * order, so a reader never holds the whole transcript. Iterating a missing
+	 * file rejects with ENOENT. Optional: callers on backends without it read the
+	 * whole text.
+	 */
+	readChunks?(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	/**
+	 * With `view` `"stored"`, for a reader that loads the transcript as a
+	 * session ({@link readText} with its `"stored"` view): a start record holding the title the
+	 * read without `view` lays over the head, then the bytes as stored, with no
+	 * title laid over them, all from one snapshot. A storage that lays no title
+	 * over its bytes gives the bytes of the read without `view`, with no start
+	 * record. With `maxBytes`, at most that many stored bytes from `fromByte`
+	 * (made whole by {@link byteLimit}'s rule), and the built-in storages
+	 * fetch none past them: file storage reads that range of one open file,
+	 * and SQL storage fetches no part that starts at or after the limit and of
+	 * the part that holds it only the bytes before it. Redis storage alone may
+	 * fetch up to 3 bytes past the limit, so that the last character of its
+	 * last window stays whole, and yields none of them. Indexed storage over
+	 * an SDK backend whose own read ignores the limit yields none past it
+	 * either, but that backend may fetch past it. Wrappers must forward `view`
+	 * and `maxBytes`.
+	 */
+	readChunks?(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * {@link readText} of `path`, read afresh by its key: the store is read whether or not this storage's view holds
+	 * the path, after this storage's own queued writes of it, and the view takes the path's stored size and time, or
+	 * its absence, from that same read, as {@link refresh} of `paths: [path]` would load them; a missing path
+	 * rejects with ENOENT. A caller that needs the view of the path fresh where it reads it (a session's open) makes
+	 * no other read for it. Only a key-indexed store whose reads give the size and time with the bytes implements it
+	 * (Redis storage), always with {@link readChunksRefreshing}.
+	 */
+	readTextRefreshing?(path: string): Promise<string>;
+	/**
+	 * With `view` `"stored"`, as {@link readText} with its `"stored"` view: the text as stored and the title the read
+	 * without `view` lays over its head, from the same read.
+	 */
+	readTextRefreshing?(path: string, view: "stored"): Promise<SessionStorageFullRead>;
+	/**
+	 * @internal Refreshing loader read: the whole text only below `maxBytes`; otherwise `undefined`, after
+	 * refreshing the stored size and time. Optional, and supplied only with `readChunksRefreshing`.
+	 * A missing file still throws ENOENT and other read errors still propagate.
+	 */
+	readTextRefreshingCapped?(path: string, maxBytes: number): Promise<string | undefined>;
+	/** @internal With `view` `"stored"`, the whole read as {@link readTextRefreshing} with that view gives it. */
+	readTextRefreshingCapped?(
+		path: string,
+		maxBytes: number,
+		view: "stored",
+	): Promise<SessionStorageFullRead | undefined>;
+	/**
+	 * {@link readChunks} of `path` from its start, read afresh by its key as {@link readTextRefreshing} reads it: the
+	 * view takes the path's stored size and time from the read's first window, before its first byte.
+	 */
+	readChunksRefreshing?(path: string): AsyncIterable<Uint8Array>;
+	/** With `view` `"stored"`, as {@link readChunks} with that view: the read's start record, then the stored bytes. */
+	readChunksRefreshing?(path: string, view: "stored"): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
@@ -359,7 +793,7 @@ export interface SessionStorage {
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?(path: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void>;
+	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
@@ -383,6 +817,15 @@ export interface SessionStorage {
 	 * holds a different session (another session was moved onto it), so the
 	 * caller's appends would land in that session's journal; `SessionManager`
 	 * then moves its session to a sibling instead of writing that file.
+	 *
+	 * `options.writer` claims as the journal's one writer: it is refused while
+	 * another writer in THIS process holds the session, so two session managers
+	 * can never append to one journal. The one exception is
+	 * {@link SessionClaimOptions.handover}, for a clone taking the same journal
+	 * over from the writer that holds it. Claims without `writer` (a transfer
+	 * guard held across an operation that then opens the session) keep sharing
+	 * the process's lease.
+	 *
 	 * Optional because only backends with a process-owned lock can tell that
 	 * another process writes a session. A backend that can learn only later
 	 * that the claim is not held (SQL storage on PostgreSQL or MySQL, whose
@@ -426,6 +869,15 @@ export interface SessionStorage {
 	 */
 	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
 	/**
+	 * Point this process's writer claim for `sessionId` at the file it appends
+	 * to now, after a move carried the journal to a new path. The claim is kept
+	 * (a move must not give the lease up for an instant), only its path
+	 * changes, so a liveness probe still reads the moved journal as the one a
+	 * session here is running rather than a copy of it. Optional, like
+	 * {@link claimSession}, whose claims it retargets.
+	 */
+	retargetWriterClaim?(sessionId: string, sessionPath: string): void;
+	/**
 	 * Give back every claim this process still holds through this storage, whoever took it, within the release's
 	 * bound: for a caller about to end the process by `process.exit`, which runs no asynchronous cleanup. A claim
 	 * found lost or never held deletes nothing. Only SQL storage implements it.
@@ -444,9 +896,47 @@ export interface SessionStorage {
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
 	 * driving a graceful shutdown does not exit while a fire-and-forget
-	 * `writeTextSync` publish is still on the wire.
+	 * `writeTextSync` publish is still on the wire. Rejects with a failure of
+	 * such a publish not reported before: one to `path`, or one to another
+	 * path while no write has landed on the store since it (it may be the
+	 * store refusing every write); with `path` omitted, the first to any path.
+	 * Once a later write lands, another session's failed write is never
+	 * reported to `path`'s drain.
 	 */
-	drain(): Promise<void>;
+	drain(path?: string): Promise<void>;
+	/**
+	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
+	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start
+	 * to wait (not a bound on what it queues), or once `signal` has fired; otherwise a promise that resolves once
+	 * enough of them settle or `signal` fires. An agent session waits before each model request and before each
+	 * tool result it appends, so a backend that falls behind slows the turns instead of holding their lines in
+	 * memory. Storage that never makes turns wait omits it.
+	 */
+	waitForAppendAdmission?(signal?: AbortSignal): Promise<void> | undefined;
+}
+
+/** The stored text and its display title from one read; a storage without title metadata reads its text as stored. */
+export async function readStoredText(storage: SessionStorage, file: string): Promise<SessionStorageFullRead> {
+	const read = await storage.readText(file, "stored");
+	return typeof read === "string" ? { text: read, title: undefined } : read;
+}
+
+/**
+ * `file`'s first `prefixBytes` and last `suffixBytes` as stored, and the
+ * title the storage lays over that head for display, from one read:
+ * {@link SessionStorage.readStoredSlices}, or, on a storage that lays no
+ * title over its bytes, its {@link SessionStorage.readTextSlices} with the
+ * leading U+FEFF kept.
+ */
+export async function readStoredSlices(
+	storage: SessionStorage,
+	file: string,
+	prefixBytes: number,
+	suffixBytes: number,
+): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+	if (storage.readStoredSlices) return storage.readStoredSlices(file, prefixBytes, suffixBytes);
+	const [head, tail] = await storage.readTextSlices(file, prefixBytes, suffixBytes, true);
+	return [head, tail, undefined];
 }
 
 // FinalizationRegistry to clean up leaked file descriptors
@@ -724,11 +1214,23 @@ function publishLockPid(content: string): number | undefined {
 
 /**
  * This process's ownership leases by session id, shared by every
- * `FileSessionStorage` instance: managers in one process share one lease per
- * session and only ever contend with other processes. The OS reclaims a lease
- * when its process exits, so a crashed owner never blocks a later claim.
+ * `FileSessionStorage` instance: one lease per session, so this process only
+ * ever contends with other processes for it. The OS reclaims a lease when its
+ * process exits, so a crashed owner never blocks a later claim.
+ *
+ * `writers` counts the holders that append to the journal while they hold it
+ * (see {@link SessionClaimOptions.writer}), and `writerPath` is the file that
+ * writer appends to. The lease is shared, the writer slot is not: one journal
+ * has one writer in this process, exactly as it has one across processes.
  */
-const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number }>();
+interface SessionLease {
+	lease: FileLockHandle;
+	holders: number;
+	writers: number;
+	writerPath?: string;
+}
+
+const sessionLeases = new Map<string, SessionLease>();
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
@@ -754,8 +1256,215 @@ function sessionOwnersDir(): string {
 	return testSessionOwnersDir() ?? getSessionOwnersDir();
 }
 
-/** Bytes read to find a header at claim time: the title slot plus a header line fit well inside. */
-const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
+/** Bytes read to find a header: the title slot plus a header line fit well inside. */
+export const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
+
+/**
+ * The session id in the header at the start of `prefix` (past the title
+ * slot), or `undefined` when the prefix holds no complete session header.
+ */
+export function sessionHeaderIdInPrefix(prefix: string): string | undefined {
+	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
+	const end = prefix.indexOf("\n");
+	if (end === -1) return undefined;
+	return sessionHeaderLineRecord(prefix.slice(0, end))?.id;
+}
+
+/** A session header line, parsed: a JSON object whose `type` is "session" and whose `id` is a string. */
+export type SessionHeaderRecord = Record<string, unknown> & { type: "session"; id: string };
+
+/** A session header line (without its newline), parsed, or `undefined` when it is no session header. */
+function sessionHeaderLineRecord(line: string): SessionHeaderRecord | undefined {
+	try {
+		const entry: unknown = JSON.parse(line);
+		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" && "id" in entry) {
+			return typeof entry.id === "string" ? (entry as SessionHeaderRecord) : undefined;
+		}
+	} catch {}
+	return undefined;
+}
+
+/**
+ * Most characters (UTF-16 code units) of an id that gets an id row: the
+ * store's own cap, the same on every engine and on Redis, so no id row
+ * depends on the engine. MySQL's `session_id` column is `VARCHAR(255)` to
+ * hold it. A header that names a longer id gets no row in any store.
+ */
+export const MAX_STORED_SESSION_ID_CHARS = 255;
+
+/**
+ * `id` as an id table holds it and an id read looks it up: its ASCII letters
+ * in lower case, every other character as it is, so Redis's scripts, whose
+ * `string.lower` folds ASCII alone, fold an id as SQL storage does.
+ */
+export function sessionIdKey(id: string): string {
+	return id.replace(/[A-Z]+/g, letters => letters.toLowerCase());
+}
+
+/**
+ * The key of `id`'s rows ({@link sessionIdKey}), or `undefined` for an id
+ * that gets no row: an empty one, one longer than
+ * {@link MAX_STORED_SESSION_ID_CHARS}, and one that some store cannot hold
+ * as it is, with a U+0000 (PostgreSQL's `text` refuses it) or a lone
+ * surrogate (UTF-8 has no form for it). A file whose header names such an id
+ * is stored as it is with no id table.
+ */
+export function sessionIdRowKey(id: string): string | undefined {
+	if (id === "" || id.length > MAX_STORED_SESSION_ID_CHARS || id.includes("\0") || !id.isWellFormed()) {
+		return undefined;
+	}
+	return sessionIdKey(id);
+}
+
+/**
+ * Most levels of arrays and objects a header line may nest and still give
+ * its file an id row: the cap of `cjson`, which Redis's scripts decode a
+ * header with (its `decode_max_depth`, a line nested deeper fails to decode
+ * there), and so the cap of every store.
+ */
+export const MAX_SESSION_HEADER_NESTING = 1000;
+
+/**
+ * Whether the arrays and objects of `line`, a JSON text, nest at most
+ * {@link MAX_SESSION_HEADER_NESTING} levels: brackets counted outside its
+ * strings. A line too short to hold more opening brackets is not scanned.
+ */
+function nestsWithinCap(line: string): boolean {
+	if (line.length <= MAX_SESSION_HEADER_NESTING) return true;
+	let depth = 0;
+	let inString = false;
+	for (let at = 0; at < line.length; at++) {
+		const code = line.charCodeAt(at);
+		if (inString) {
+			// A backslash escapes the next character: an escaped quote does not end the string.
+			if (code === 0x5c) at++;
+			else if (code === 0x22) inString = false;
+		} else if (code === 0x22) inString = true;
+		else if (code === 0x5b || code === 0x7b) {
+			if (++depth > MAX_SESSION_HEADER_NESTING) return false;
+		} else if (code === 0x5d || code === 0x7d) depth--;
+	}
+	return true;
+}
+
+/**
+ * The stored session header of a file whose bytes start with `head`, by the
+ * id row rule ({@link storedSessionHeader}): the header line, parsed, and the
+ * title slot before it, if any. `undefined` while `head` holds no whole
+ * header line within the window. `header` is `undefined` when the line is no
+ * session header (not a JSON object whose `type` is "session" with a string
+ * `id`) or nests its arrays and objects past the cap. The one parser of the
+ * stored header: the id rows, and every lookup or continuation search that
+ * decides which file opens, read a header by it.
+ */
+export function storedSessionHeaderRecord(
+	head: string,
+): { header: SessionHeaderRecord | undefined; slot: SessionTitleSlotEntry | undefined } | undefined {
+	// A character takes a byte at least, so the window's bytes lie within its first that many characters.
+	const cut = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
+	const window = cut.isWellFormed() ? cut : cut.toWellFormed();
+	const first = window.indexOf("\n");
+	if (first === -1) return undefined;
+	const firstLine = window.slice(0, first);
+	const slot = nestsWithinCap(firstLine) ? parseTitleSlotLine(firstLine) : undefined;
+	const start = slot ? first + 1 : 0;
+	const end = start === 0 ? first : window.indexOf("\n", start);
+	if (end === -1) return undefined;
+	// A character takes at most 3 bytes (a surrogate pair 4 for its two), so a short head needs no count.
+	if (
+		3 * (end + 1) > SESSION_HEADER_PREFIX_BYTES &&
+		Buffer.byteLength(window.slice(0, end + 1)) > SESSION_HEADER_PREFIX_BYTES
+	) {
+		return undefined;
+	}
+	const line = window.slice(start, end);
+	return { header: nestsWithinCap(line) ? sessionHeaderLineRecord(line) : undefined, slot };
+}
+
+/**
+ * The id row rule, one helper for every store and every path that sets a
+ * file's bytes (a full or streamed write, an append, a batch of appends):
+ * what the id table (SQL storage's `<table>_ids`, Redis storage's
+ * `<prefix>ids`) holds for a file whose bytes start with `head`. The header
+ * line is the file's first line, or its second when the first is a title
+ * slot ({@link parseTitleSlotLine}); only that line is read for the id, so
+ * the title slot's text never decides the row. The line counts only when its
+ * newline lies within the file's first {@link SESSION_HEADER_PREFIX_BYTES}
+ * bytes of UTF-8, measured as the stores measure offsets (`readSessionHeaderId`
+ * reads further, up to 1 MiB, so a longer header line is read there but gets
+ * no row). `undefined` while `head` holds no such whole line: it is cut
+ * short, or ends past that window. Else the row the file gets: the key of the
+ * id the line names ({@link sessionIdRowKey}), or no id when the line names
+ * none or one that gets no row, or nests its arrays and objects more than
+ * {@link MAX_SESSION_HEADER_NESTING} levels deep (a first line nested that
+ * deep is no title slot either). The rule reads the bytes the stores hold,
+ * not the text a writer passed: UTF-8 has no form for a lone surrogate,
+ * which every store writes as U+FFFD, so it reads one as U+FFFD too, and a
+ * full write, a streamed one and an append of the same text give one row.
+ * Redis's scripts read the bytes they hold by the same rule (`HEADER` in
+ * `redis-session-storage.ts`). The header is read by
+ * {@link storedSessionHeaderRecord}.
+ */
+export function storedSessionHeader(head: string): { id: string | undefined } | undefined {
+	const stored = storedSessionHeaderRecord(head);
+	if (stored === undefined) return undefined;
+	const id = stored.header?.id;
+	return { id: id === undefined ? undefined : sessionIdRowKey(id) };
+}
+
+/**
+ * The id a store's id table holds for a file whose bytes start with `head`
+ * ({@link storedSessionHeader}); `undefined` when the file gets no row.
+ */
+export function storedSessionId(head: string): string | undefined {
+	return storedSessionHeader(head)?.id;
+}
+
+/** A canonical session id whose every digit is 0: the tail that completes a prefix for {@link isCanonicalSessionIdPrefix}. */
+const CANONICAL_ID_TEMPLATE = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * Whether `prefix` is a prefix, of one character or more, of a canonical
+ * session id ({@link CANONICAL_SESSION_ID_RE}): lower-case hex digits, with a
+ * hyphen where a canonical id has one and nowhere else.
+ */
+export function isCanonicalSessionIdPrefix(prefix: string): boolean {
+	return (
+		prefix.length > 0 &&
+		prefix.length <= CANONICAL_ID_TEMPLATE.length &&
+		CANONICAL_SESSION_ID_RE.test(prefix + CANONICAL_ID_TEMPLATE.slice(prefix.length))
+	);
+}
+
+/**
+ * The upper bound, not included, of a key range that holds every id starting
+ * with `prefix`, a {@link isCanonicalSessionIdPrefix}: `prefix` without its
+ * trailing `f`s and hyphens, its last hex digit raised by one (`9` to `a`).
+ * The bound is lower-case hex with hyphens only where a canonical id has them,
+ * so code-point order and a locale such as `en_US.UTF-8`, which ignores a
+ * hyphen at its first level, order canonical ids against it alike.
+ * `undefined` when `prefix` holds only `f`s and hyphens: its range has no
+ * upper bound.
+ */
+export function canonicalSessionIdPrefixEnd(prefix: string): string | undefined {
+	let end = prefix.length;
+	while (end > 0 && (prefix[end - 1] === "f" || prefix[end - 1] === "-")) end--;
+	if (end === 0) return undefined;
+	const last = prefix.charCodeAt(end - 1);
+	return prefix.slice(0, end - 1) + (last === 0x39 ? "a" : String.fromCharCode(last + 1));
+}
+
+/**
+ * Bytes read first. The title slot is a fixed 256 and an ordinary header line
+ * is a few hundred more, so this answers every realistic file in one small
+ * read; a header line longer than this falls back to the bound above. The
+ * roster scan asks this of every transcript it meets, so the difference is a
+ * whole scan's worth of decoding.
+ */
+const SESSION_HEADER_FIRST_READ_BYTES = 8 * 1024;
+
+/** Reused across calls: reading a header never yields, so one buffer serves every read. */
+const sessionHeaderBuffer = Buffer.allocUnsafe(SESSION_HEADER_PREFIX_BYTES);
 
 /**
  * The session id in the header of the file at `sessionPath`, read
@@ -763,28 +1472,100 @@ const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
  * when there is no readable file or no header in that prefix.
  */
 function readSessionHeaderIdSync(sessionPath: string): string | undefined {
-	let prefix: string;
 	try {
 		const fd = fs.openSync(sessionPath, "r");
 		try {
-			const buf = Buffer.alloc(SESSION_HEADER_PREFIX_BYTES);
-			prefix = buf.toString("utf8", 0, fs.readSync(fd, buf, 0, buf.length, 0));
+			const read = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_FIRST_READ_BYTES, 0);
+			const id = sessionHeaderIdInPrefix(sessionHeaderBuffer.toString("utf8", 0, read));
+			// Only a file whose header line did not fit is read again.
+			if (id !== undefined || read < SESSION_HEADER_FIRST_READ_BYTES) return id;
+			const full = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_PREFIX_BYTES, 0);
+			return sessionHeaderIdInPrefix(sessionHeaderBuffer.toString("utf8", 0, full));
 		} finally {
 			fs.closeSync(fd);
 		}
 	} catch {
 		return undefined;
 	}
-	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
-	const end = prefix.indexOf("\n");
-	if (end === -1) return undefined;
+}
+
+/**
+ * Whether both paths name one file: the same journal reached through a
+ * symlinked session directory, a `--session-dir` that points into the same
+ * tree, or a hard link. Path equality answers the usual case, the inode pair
+ * the rest. A copy of a journal is a different file however much content it
+ * shares, so this — not {@link sessionJournalLiveness}, which is keyed by the
+ * session id both copies carry — is the test for "the journal that session is
+ * writing".
+ */
+export function isSameJournalFile(sessionPath: string, otherPath: string): boolean {
+	if (path.resolve(sessionPath) === path.resolve(otherPath)) return true;
 	try {
-		const entry: unknown = JSON.parse(prefix.slice(0, end));
-		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" && "id" in entry) {
-			return typeof entry.id === "string" ? entry.id : undefined;
-		}
-	} catch {}
-	return undefined;
+		const here = fs.statSync(sessionPath);
+		const there = fs.statSync(otherPath);
+		return here.ino === there.ino && here.dev === there.dev;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Where the agent loop that writes a journal runs: nowhere (`free`), in this
+ * process on this very file (`here`), in this process on another file that
+ * carries the same session id (`copy`), or in another omp process
+ * (`elsewhere`).
+ */
+export type SessionJournalLiveness = "free" | "here" | "copy" | "elsewhere";
+
+/**
+ * Whether a live agent loop writes the session in the journal at
+ * `sessionPath`, and where it runs. A `free` journal is a parked transcript:
+ * it can be reopened, revived, and offered to peers as revivable. Anything
+ * else belongs to a running session, so a registry ref derived from it would
+ * offer a running agent as a revivable transcript.
+ *
+ * Keyed by the session id in the header — the identity the ownership lease
+ * uses — so one journal reached through a symlink, a hard link, or after a
+ * move gives one answer. A plain copy of a live journal carries that same id,
+ * so it reads as live too; `copy` separates it from the journal this process
+ * actually writes, which `here` names, because only the latter is a session
+ * running here. Across processes the lease carries no path, so a copy of a
+ * journal another process runs is `elsewhere` like the original: nothing may
+ * run a second loop under a session id while the first loop holds it.
+ */
+export function sessionJournalLiveness(sessionPath: string): SessionJournalLiveness {
+	const id = readSessionHeaderIdSync(sessionPath);
+	if (id === undefined) return "free";
+	const held = sessionLeases.get(id);
+	// This process holds the lease. Only a writer is an agent loop appending to
+	// the journal — a transfer guard or a collab replica claim is not — and the
+	// lock below answers "held" for this process's own lease anyway.
+	if (held) {
+		if (held.writers === 0) return "free";
+		return held.writerPath !== undefined && isSameJournalFile(held.writerPath, sessionPath) ? "here" : "copy";
+	}
+	// Asked without taking the lease: a probe that took it would make a
+	// concurrent claim in another process fail, and it created and locked a
+	// sidecar in the owners directory for every journal it met — 62,891 of them
+	// on one box, and most of a roster scan's time (about 90 s for 2,400
+	// transcripts). Where the lock cannot be queried (Android), take it. On
+	// Windows the lease is a named mutex with no sidecar, and the query lists
+	// every named object on each call, so take it there too.
+	const leaseHeld = process.platform === "win32" ? null : isSessionLeaseHeld(id);
+	if (leaseHeld !== null) return leaseHeld ? "elsewhere" : "free";
+	let lease: FileLockHandle | null;
+	try {
+		lease = tryAcquireSessionLease(id);
+	} catch (err) {
+		// A lock this process cannot probe says nothing about the journal: keep
+		// the answer every caller had before the probe existed rather than hide
+		// a transcript behind a broken lock directory.
+		logger.debug("Session ownership lease probe failed", { sessionPath, error: toError(err).message });
+		return "free";
+	}
+	if (!lease) return "elsewhere";
+	lease.release();
+	return "free";
 }
 
 /**
@@ -800,16 +1581,24 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
 		? sessionId
 		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
 	const dir = sessionOwnersDir();
-	// Linux (abstract socket) and Windows (named mutex) locks never touch the
-	// filesystem; elsewhere the lock is a `flock` sidecar in that directory. The
-	// sidecars are empty and never removed: unlinking a flock file can split one
-	// lease between a holder of the old inode and a creator of a new one.
-	if (process.platform !== "linux" && process.platform !== "win32") {
+	// Windows (named mutex) locks never touch the filesystem; elsewhere the lock
+	// is a sidecar in that directory. The sidecars are empty and never removed:
+	// unlinking a lock file can split one lease between a holder of the old inode
+	// and a creator of a new one.
+	if (process.platform !== "win32") {
 		if (createDir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		// The test-run dir sits in the shared OS temp dir, where another local
 		// user could pre-create it or plant a symlink: refuse anything but a
-		// directory this user owns that nobody else can enter.
-		const st = fs.lstatSync(dir);
+		// directory this user owns that nobody else can enter. A probe of a
+		// directory nobody created yet still goes to the lock, which on Linux
+		// also sees a lease an older build holds as an abstract socket.
+		let st: fs.Stats;
+		try {
+			st = fs.lstatSync(dir);
+		} catch (err) {
+			if (!createDir && isEnoent(err)) return path.join(dir, name);
+			throw err;
+		}
 		const uid = process.getuid?.();
 		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
 			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
@@ -838,9 +1627,8 @@ export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null
 export function isSessionLeaseHeld(sessionId: string): boolean | null {
 	try {
 		return isFileLockHeld(sessionLeasePath(sessionId, false));
-	} catch (err) {
-		// No sidecar directory yet: nobody has ever claimed a session here.
-		return isEnoent(err) ? false : null;
+	} catch {
+		return null;
 	}
 }
 
@@ -861,21 +1649,82 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 	return report;
 }
 
-/** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
-const LINE_STREAM_CHUNK = 1 << 20;
+/** Approximate size (UTF-16 units synchronously, bytes through a sink or a spool read) buffered per write or read when streaming a body. */
+export const LINE_STREAM_CHUNK = 1 << 20;
+
+/**
+ * Write `lines` at `fd`'s position in chunks of about {@link LINE_STREAM_CHUNK}
+ * UTF-16 units, never holding their full concatenation, iterating them once.
+ * Returns the UTF-8 bytes written.
+ */
+export function writeLinesToDescriptorSync(fd: number, lines: Iterable<string>): number {
+	let bytes = 0;
+	let chunk = "";
+	const flush = (): void => {
+		const encoded = Buffer.from(chunk, "utf8");
+		fs.writeFileSync(fd, encoded);
+		bytes += encoded.byteLength;
+		chunk = "";
+	};
+	for (const line of lines) {
+		if (line.length >= LINE_STREAM_CHUNK) {
+			if (chunk.length > 0) flush();
+			chunk = line;
+			flush();
+			continue;
+		}
+		chunk += line;
+		if (chunk.length >= LINE_STREAM_CHUNK) flush();
+	}
+	if (chunk.length > 0) flush();
+	return bytes;
+}
+
+/**
+ * {@link writeLinesToDescriptorSync} through asynchronous writes, from offset 0
+ * of a new file, so the event loop runs while each chunk is written.
+ */
+export async function writeLinesToDescriptor(fd: number, lines: Iterable<string>): Promise<number> {
+	let bytes = 0;
+	let chunk = "";
+	const flush = async (): Promise<void> => {
+		const encoded = Buffer.from(chunk, "utf8");
+		chunk = "";
+		for (let offset = 0; offset < encoded.byteLength;) {
+			const written = await writeAt(fd, encoded.subarray(offset), bytes + offset);
+			if (written === 0) throw new Error(`A write to descriptor ${fd} stored no bytes at byte ${bytes + offset}`);
+			offset += written;
+		}
+		bytes += encoded.byteLength;
+	};
+	for (const line of lines) {
+		if (line.length >= LINE_STREAM_CHUNK) {
+			if (chunk.length > 0) await flush();
+			chunk = line;
+			await flush();
+			continue;
+		}
+		chunk += line;
+		if (chunk.length >= LINE_STREAM_CHUNK) await flush();
+	}
+	if (chunk.length > 0) await flush();
+	return bytes;
+}
+
+function writeAt(fd: number, buffer: Uint8Array, position: number): Promise<number> {
+	const { promise, resolve, reject } = Promise.withResolvers<number>();
+	fs.write(fd, buffer, 0, buffer.byteLength, position, (err, written) => {
+		if (err) reject(err);
+		else resolve(written);
+	});
+	return promise;
+}
 
 /** Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation. */
-function writeLinesToFileSync(target: string, lines: readonly string[]): void {
+function writeLinesToFileSync(target: string, lines: Iterable<string>): void {
 	const fd = fs.openSync(target, "w");
 	try {
-		let chunk = "";
-		for (const line of lines) {
-			chunk += line;
-			if (chunk.length < LINE_STREAM_CHUNK) continue;
-			fs.writeFileSync(fd, chunk);
-			chunk = "";
-		}
-		if (chunk.length > 0) fs.writeFileSync(fd, chunk);
+		writeLinesToDescriptorSync(fd, lines);
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -885,7 +1734,7 @@ function writeLinesToFileSync(target: string, lines: readonly string[]): void {
  * Async {@link writeLinesToFileSync} through a buffered Bun file sink.
  * `target` must be a fresh path: a sink does not truncate an existing file.
  */
-async function writeLinesToFile(target: string, lines: readonly string[]): Promise<void> {
+async function writeLinesToFile(target: string, lines: Iterable<string>): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
 		for (const line of lines) {
@@ -904,6 +1753,39 @@ async function writeLinesToFile(target: string, lines: readonly string[]): Promi
 		throw err;
 	}
 	await sink.end();
+}
+
+/** Most bytes one positioned read of {@link readFileWindow} reads: one chunk of a file read with a limit. */
+const FILE_WINDOW_READ_BYTES = 1024 * 1024;
+
+/**
+ * At most `limit` bytes of the file at `path` from byte `fromByte` (its whole
+ * part; a negative offset reads from byte 0), as chunks of at most
+ * {@link FILE_WINDOW_READ_BYTES}: positioned reads of one open handle
+ * ({@link readFileRange}), so every chunk comes from the file that handle
+ * opened and no byte past the limit is read. Not the stream of a slice: on
+ * Bun 1.3.14 a slice's stream over a file that continues past the slice
+ * either stays pending after delivering its bytes (macOS) or ignores the
+ * bound and streams the whole file (Windows). A missing file rejects with
+ * ENOENT, also with a limit of 0; the handle closes when the read ends,
+ * fails, or its consumer stops early.
+ */
+async function* readFileWindow(path: string, fromByte: number, limit: number): AsyncGenerator<Uint8Array> {
+	const handle = await fsp.open(path, "r");
+	try {
+		const start = Math.max(0, byteOffset(fromByte));
+		const end = start + limit;
+		for (let at = start; at < end;) {
+			const next = Math.min(end, at + FILE_WINDOW_READ_BYTES);
+			const bytes = await readFileRange(handle, at, next);
+			if (bytes.byteLength > 0) yield bytes;
+			// A short read is the file's end.
+			if (bytes.byteLength < next - at) return;
+			at = next;
+		}
+	} finally {
+		await handle.close();
+	}
 }
 
 export class FileSessionStorage implements SessionStorage {
@@ -1017,15 +1899,28 @@ export class FileSessionStorage implements SessionStorage {
 	 * Claim the process-owned gate at `gatePath` ({@link #osGatePath}) for
 	 * `fpath`, failing closed after the same bounded wait the lockfile claim
 	 * uses. The native handle keeps ownership, never the file content, so
-	 * suspension and SIGKILL cannot strand it as stealable.
+	 * suspension and SIGKILL cannot strand it as stealable. On Linux every
+	 * attempt but the last probes the gate first and claims only one the probe
+	 * finds free; the last attempt claims without the probe.
 	 */
 	#acquireOsPublishLock(fpath: string, gatePath: string): NativeFileLock {
 		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
 		for (;;) {
-			const gate = NativeFileLock.tryAcquire(gatePath);
-			if (gate.acquired) return gate;
-			gate.release();
-			if (Date.now() >= deadline) {
+			const lastAttempt = Date.now() >= deadline;
+			let held = false;
+			if (!lastAttempt && process.platform === "linux") {
+				try {
+					held = NativeFileLock.isHeld(gatePath);
+				} catch {
+					// The probe failed: the claim decides.
+				}
+			}
+			if (!held) {
+				const gate = NativeFileLock.tryAcquire(gatePath);
+				if (gate.acquired) return gate;
+				gate.release();
+			}
+			if (lastAttempt || (!held && Date.now() >= deadline)) {
 				throw new SessionLockError(fpath, "another writer holds the publish lock");
 			}
 			sleepSyncMs(SESSION_PUBLISH_LOCK_POLL_MS);
@@ -1191,9 +2086,9 @@ export class FileSessionStorage implements SessionStorage {
 	 * spy that intercepts {@link writeTextSync} still sees every full rewrite:
 	 * the lines are then joined and routed through it.
 	 */
-	writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
+	writeLinesSync(fpath: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		if (this.writeTextSync !== FileSessionStorage.prototype.writeTextSync) {
-			this.writeTextSync(fpath, lines.join(""), options);
+			this.writeTextSync(fpath, Array.from(lines).join(""), options);
 			return;
 		}
 		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
@@ -1301,12 +2196,31 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	readText(path: string): Promise<string> {
+	/** Both views read the same text: file storage keeps its title in the transcript itself. */
+	async readText(path: string, _view?: "stored"): Promise<string> {
+		// A `gc --archive` copy is a single gzip member; nothing can read it end-first.
+		if (isArchivedSessionPath(path)) return utf8Decoder.decode(await inflateArchivedBytes(path));
 		return Bun.file(path).text();
 	}
 
 	readTextSync(path: string): string {
 		return fs.readFileSync(path, "utf8");
+	}
+
+	readTextRangeSync(path: string, start: number, end: number): string {
+		const fd = fs.openSync(path, "r");
+		try {
+			const buffer = Buffer.allocUnsafe(Math.max(0, end - start));
+			let read = 0;
+			while (read < buffer.length) {
+				const n = fs.readSync(fd, buffer, read, buffer.length - read, start + read);
+				if (n === 0) break;
+				read += n;
+			}
+			return buffer.toString("utf8", 0, read);
+		} finally {
+			fs.closeSync(fd);
+		}
 	}
 
 	/** Cut by {@link byteWindow}; a negative offset reads nothing, as Bun's file slice from one always has here. */
@@ -1317,9 +2231,76 @@ export class FileSessionStorage implements SessionStorage {
 		return { text: utf8DecoderKeepingBom.decode(await Bun.file(path).slice(start, end).bytes()), size };
 	}
 
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	async readBytesRange(path: string, start: number, bytes: number): Promise<Uint8Array> {
+		assertStoredSessionRange(start, bytes);
+		const file = await fsp.open(path, "r");
+		try {
+			const buffer = new Uint8Array(bytes);
+			let read = 0;
+			while (read < bytes) {
+				const part = await file.read(buffer, read, bytes - read, start + read);
+				if (part.bytesRead === 0) break;
+				read += part.bytesRead;
+			}
+			return read === bytes ? buffer : buffer.subarray(0, read);
+		} finally {
+			await file.close();
+		}
+	}
+
+	/** The file's bytes from `fromByte` to its end, as the stream of the file (see {@link SessionStorage.readChunks}). */
+	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	/**
+	 * The stored view: file storage keeps its title in the transcript itself, so the bytes as stored are the bytes
+	 * the display view reads, with no start record; with `maxBytes`, only that many of them, by positioned reads of
+	 * one open file that stop at the limit ({@link readFileWindow}).
+	 */
+	readChunks(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<Uint8Array>;
+	readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<Uint8Array> {
+		if (view === "stored" && maxBytes !== undefined) return readFileWindow(path, fromByte, byteLimit(maxBytes));
+		const file = Bun.file(path);
+		// A read from the start streams the file itself, as every whole-file stream here does.
+		return (fromByte ? file.slice(fromByte) : file).stream();
+	}
+
+	async readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		keepBom = false,
+	): Promise<[string, string]> {
+		return this.#readTextSlices(path, prefixBytes, suffixBytes, keepBom ? utf8DecoderKeepingBom : utf8Decoder);
+	}
+
+	async readStoredSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+		const [head, tail] = await this.#readTextSlices(path, prefixBytes, suffixBytes, utf8DecoderKeepingBom);
+		return [head, tail, undefined];
+	}
+
+	async #readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		headDecoder: TextDecoder,
+	): Promise<[string, string]> {
+		// A gzip member cannot be read end-first, so an archived transcript is
+		// inflated whole and then windowed. Only the listing of an archive hits
+		// this; the live tree keeps the two bounded reads.
+		if (isArchivedSessionPath(path)) {
+			const bytes = await inflateArchivedBytes(path);
+			const head = headDecoder.decode(bytes.subarray(0, prefixBytes));
+			const tail =
+				suffixBytes > 0
+					? utf8DecoderKeepingBom.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes)))
+					: "";
+			return [head, tail];
+		}
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
-			utf8Decoder.decode(head),
+			headDecoder.decode(head),
 			utf8DecoderKeepingBom.decode(tail),
 		]);
 	}
@@ -1348,9 +2329,9 @@ export class FileSessionStorage implements SessionStorage {
 	 * subclass or spy that intercepts {@link writeTextAtomic} still sees every
 	 * full rewrite: the lines are then joined and routed through it.
 	 */
-	async writeLinesAtomic(fpath: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void> {
+	async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
 		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
-			return this.writeTextAtomic(fpath, lines.join(""), options);
+			return this.writeTextAtomic(fpath, Array.from(lines).join(""), options);
 		}
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
 	}
@@ -1540,16 +2521,34 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * The lease is an OS lock (abstract socket, named mutex, or `flock` sidecar
-	 * under ~/.omp/run/session-owners), so the kernel drops a dead owner's claim.
+	 * The lease is an OS lock (named mutex on Windows, otherwise an OFD or
+	 * `flock` lock on a sidecar under ~/.omp/run/session-owners), so the kernel
+	 * drops a dead owner's claim.
 	 * Never throws: a lock that cannot be taken for another reason counts as
 	 * owned, so it never moves a session off its file.
+	 *
+	 * A writer claim is refused while this process already has a writer on the
+	 * journal, so the caller is diverted to a sibling file exactly as a second
+	 * process is, instead of appending into a journal another session here is
+	 * writing.
 	 */
-	claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+	claimSession(sessionId: string, sessionPath: string, options?: SessionClaimOptions): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		const writer = options?.writer === true;
 		let held = sessionLeases.get(sessionId);
-		if (!held) {
+		if (held) {
+			// A handover takes a slot beside the writer of the SAME journal, and
+			// only that: the manager being cloned keeps appending until it moves
+			// on, and each of the two releases its own slot, so the journal reads
+			// live throughout. A writer on any other path under this session id
+			// is the copy the one-writer rule exists to refuse.
+			const handover =
+				options?.handover === true &&
+				held.writerPath !== undefined &&
+				isSameJournalFile(held.writerPath, sessionPath);
+			if (writer && held.writers > 0 && !handover) return null;
+		} else {
 			let lease: FileLockHandle | null;
 			try {
 				lease = tryAcquireSessionLease(sessionId);
@@ -1558,19 +2557,34 @@ export class FileSessionStorage implements SessionStorage {
 				return () => {};
 			}
 			if (!lease) return null;
-			held = { lease, holders: 0 };
+			held = { lease, holders: 0, writers: 0 };
 			sessionLeases.set(sessionId, held);
 		}
 		const claim = held;
 		claim.holders++;
+		if (writer) {
+			claim.writers++;
+			// One writer per journal, so one path: it tells a journal this
+			// process is running from a copy of it that shares the session id.
+			claim.writerPath = sessionPath;
+		}
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
+			if (writer) {
+				claim.writers--;
+				if (claim.writers === 0) claim.writerPath = undefined;
+			}
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);
 			claim.lease.release();
 		};
+	}
+
+	retargetWriterClaim(sessionId: string, sessionPath: string): void {
+		const held = sessionLeases.get(sessionId);
+		if (held && held.writers > 0) held.writerPath = sessionPath;
 	}
 
 	/**
@@ -1692,11 +2706,11 @@ export function sessionTreeStorage(session: {
  * covers none, and any other count covers its whole part (`Math.trunc`,
  * toward zero), so `1.5` covers one byte. An offset follows the same rule
  * through {@link byteOffset}. Every `readTextFrom` and `readSessionTextFrom`
- * (through {@link byteWindow}, and the SQL backend's `readFrom`, which gets
- * the whole numbers these give) cuts its window from these whole numbers,
- * never from a count or an offset as given; a window holds at most the
- * text's size besides. Every caller passes whole numbers, which these leave
- * as they are.
+ * (through {@link byteWindow}, and the SQL and Redis backends' `readFrom`,
+ * which get the whole numbers these give) cuts its window from these whole
+ * numbers, never from a count or an offset as given; a window holds at most
+ * the text's size besides. Every caller passes whole numbers, which these
+ * leave as they are.
  */
 export function byteLimit(maxBytes: number): number {
 	return maxBytes > 0 ? Math.trunc(maxBytes) : 0;
@@ -1711,7 +2725,7 @@ export function byteOffset(offset: number): number {
 export type NegativeByteOffset =
 	/** From the end of the text, as `Uint8Array.subarray` counts it: a read of the whole text (memory storage, a full read). */
 	| "from-end"
-	/** At byte 0, a window that ends at or before byte 0 holding nothing: a read of a titled session from a stored position (SQL storage). */
+	/** At byte 0, a window that ends at or before byte 0 holding nothing: a titled session's read from a stored position, on SQL storage and on Redis storage. */
 	| "from-start"
 	/** As a window that holds nothing: file storage, whose file slice reads nothing from a negative start. */
 	| "empty";
@@ -1767,12 +2781,145 @@ export async function readSessionTextFrom(
 	return { text: bytes.toString("utf8", start, end), size: bytes.length };
 }
 
+/**
+ * Bytes {@link readSessionLinesFrom} reads at once. A key-indexed backend may
+ * fetch more than the window: SQL fetches the rest of the stored part the
+ * window ends in, at most the window's length again (an appended line is one
+ * part of its own length).
+ */
+const TRANSCRIPT_WINDOW_BYTES = 8 * 1024 * 1024;
+
+/**
+ * {@link readSessionTextFrom} of a window of at most 8 MiB from `offset`, for
+ * a caller that tails a transcript: it keeps the complete lines and reads on
+ * from where they end, so a long transcript is never held whole. A window that
+ * stops short of the end with no newline in its second half is doubled until
+ * it has one, so the caller moves forward even when it starts up to half a
+ * window before the lines it has not seen (the Agent Hub viewer re-reads the
+ * end of what it rendered); only a line longer than half a window makes a
+ * window larger.
+ */
+export async function readSessionLinesFrom(
+	storage: SessionStorage,
+	filePath: string,
+	offset: number,
+): Promise<{ text: string; size: number }> {
+	for (let window = TRANSCRIPT_WINDOW_BYTES; ; window *= 2) {
+		const read = await readSessionTextFrom(storage, filePath, offset, window);
+		if (offset + window >= read.size || read.text.lastIndexOf("\n") >= read.text.length / 2) return read;
+	}
+}
+
 function matchesPatternSegment(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
 	if (pattern.startsWith("*.")) {
 		return name.endsWith(pattern.slice(1));
 	}
 	return name === pattern;
+}
+
+/** The unsent prompt draft a session keeps in its artifacts directory. */
+export const SESSION_DRAFT_NAME = "draft.txt";
+/** Beside the draft: the session file was written only so that the draft has a session to belong to. */
+export const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
+
+/**
+ * The key prefix of everything a store keeps under the artifacts directory `stem` of a session (its key without
+ * `.jsonl`): the stem as the session's key spells it, and a separator. A store that keeps keys as given holds one
+ * session's tree (its subagent transcripts, its draft) exactly under it, so `target.jsonl`, `./target.jsonl` and the
+ * absolute key they resolve to each have a tree of their own, though all three name one directory on disk.
+ */
+export function artifactsKeyPrefix(stem: string): string {
+	return stem.endsWith(path.sep) ? stem : `${stem}${path.sep}`;
+}
+
+/**
+ * The scope a {@link SessionStorage.refresh} or {@link SessionStorage.load} reads to hold the stored trees of the
+ * artifacts directories `stems` whole: each stem that is already its resolved path by its directory, as before, and
+ * any other by its own key prefix ({@link artifactsKeyPrefix}) alone, without the resolved range a directory load of
+ * it would read too.
+ */
+export function artifactsTreeScope(...stems: string[]): { dirs: string[]; prefixes: string[] } {
+	const dirs: string[] = [];
+	const prefixes: string[] = [];
+	for (const stem of stems) {
+		if (path.resolve(stem) === stem) dirs.push(stem);
+		else prefixes.push(artifactsKeyPrefix(stem));
+	}
+	return { dirs, prefixes };
+}
+
+/**
+ * The key of `name` in the artifacts directory `stem` of a session `storage` holds. On a store that keeps keys as
+ * given it is {@link artifactsKeyPrefix} and the name, so the child stays in its own session's tree: `path.join`
+ * drops a `./` and folds `nested/..`, which files the child in another key's tree. On file storage, where every
+ * spelling names one file, it is `path.join`, as before.
+ */
+export function artifactKey(storage: SessionStorage, stem: string, name: string): string {
+	return storage instanceof FileSessionStorage ? path.join(stem, name) : `${artifactsKeyPrefix(stem)}${name}`;
+}
+
+/**
+ * The artifacts directories whose stored key ranges a copy and a move of the tree under `stem` (a session's key
+ * without `.jsonl`) select on a store that keeps keys as given: `stem` as its key spells it, where every new child
+ * and draft is written ({@link artifactKey}); its lexical normalization (`path.normalize`: the spelling `path.join`
+ * gave a forked child and a draft); its absolute spelling (`path.resolve`: the key `SessionManager.open` gave a new
+ * child); and its path from the process's cwd. Spellings that name one range are read once, and an empty spelling
+ * (the path from the cwd of a stem that is the cwd itself) is never read, so no range holds every key; no store is
+ * scanned. A key spelled under the directory in any other way (`nested/../n/x.jsonl` for `./n`, or a bare relative
+ * key beside the stem `.`) is under none of them and stays where it is. A delete selects none of these: it takes
+ * the stem's own raw prefix, as it always has.
+ */
+export function artifactsTreeStems(stem: string): string[] {
+	const resolved = path.resolve(stem);
+	const stems: string[] = [];
+	const prefixes = new Set<string>();
+	for (const spelling of [stem, path.normalize(stem), resolved, path.relative(process.cwd(), resolved)]) {
+		if (spelling === "") continue;
+		const prefix = artifactsKeyPrefix(spelling);
+		if (prefixes.has(prefix)) continue;
+		prefixes.add(prefix);
+		stems.push(spelling);
+	}
+	return stems;
+}
+
+/** A stored key a copy or a move of a tree takes, and the rest of it past the prefix of the range it was read from. */
+export interface ArtifactsTreeKey {
+	key: string;
+	rest: string;
+}
+
+/**
+ * The stored keys a copy or a move of the tree under `stem` takes: every key `list` gives for the range of each of
+ * {@link artifactsTreeStems}, whichever session's key spells it, each with its rest past that range's prefix (where
+ * the copy or the move places it under the destination's own prefix). A draft or draft-only marker the session
+ * holds at its own key wins: another spelling's at the root of its range stays where it is. `list` answers one key
+ * prefix from what the storage loaded.
+ */
+export function artifactsTreeKeys(
+	storage: SessionStorage,
+	stem: string,
+	list: (prefix: string) => readonly string[],
+): ArtifactsTreeKey[] {
+	const selected = new Map<string, string>();
+	const heldOwn = new Set<string>();
+	for (const spelling of artifactsTreeStems(stem)) {
+		const prefix = artifactsKeyPrefix(spelling);
+		const keys = list(prefix);
+		if (spelling === stem) {
+			for (const key of keys) selected.set(key, key.slice(prefix.length));
+			for (const name of [SESSION_DRAFT_NAME, DRAFT_ONLY_SESSION_MARKER]) {
+				if (selected.has(artifactKey(storage, stem, name))) heldOwn.add(name);
+			}
+			continue;
+		}
+		for (const key of keys) {
+			const rest = key.slice(prefix.length);
+			if (!selected.has(key) && !heldOwn.has(rest)) selected.set(key, rest);
+		}
+	}
+	return [...selected].map(([key, rest]) => ({ key, rest }));
 }
 
 /**
@@ -2104,6 +3251,14 @@ export class MemorySessionStorage implements SessionStorage {
 		return childDirNames(path.resolve(dir), this.#files.keys());
 	}
 
+	listUnderSync(prefix: string, pattern: string): string[] {
+		const keys: string[] = [];
+		for (const key of this.#files.keys()) {
+			if (key.startsWith(prefix) && matchesPatternSegment(path.basename(key), pattern)) keys.push(key);
+		}
+		return keys;
+	}
+
 	listAllSync(): string[] {
 		return [...this.#files.keys()];
 	}
@@ -2112,7 +3267,8 @@ export class MemorySessionStorage implements SessionStorage {
 		return Promise.resolve(this.existsSync(path));
 	}
 
-	readText(path: string): Promise<string> {
+	/** Both views read the same text: memory storage keeps its title in the transcript itself. */
+	readText(path: string, _view?: "stored"): Promise<string> {
 		const entry = this.#files.get(path);
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
 		return Promise.resolve(materializeMemoryEntry(entry));
@@ -2122,6 +3278,26 @@ export class MemorySessionStorage implements SessionStorage {
 		const entry = this.#files.get(path);
 		if (!entry) throw memoryFileNotFound(path);
 		return materializeMemoryEntry(entry);
+	}
+
+	readTextRangeSync(path: string, start: number, end: number): string {
+		const entry = this.#files.get(path);
+		if (!entry) throw memoryFileNotFound(path);
+		const from = Math.max(0, Math.min(start, entry.size));
+		const to = Math.max(from, Math.min(end, entry.size));
+		let text = "";
+		for (let i = upperBound(entry.cumulativeBytes, from); i < entry.chunks.length; i++) {
+			const chunkStart = i === 0 ? 0 : entry.cumulativeBytes[i - 1];
+			if (chunkStart >= to) break;
+			const chunkEnd = entry.cumulativeBytes[i];
+			text += decodeChunkByteRange(
+				entry.chunks[i],
+				Math.max(from, chunkStart) - chunkStart,
+				Math.min(to, chunkEnd) - chunkStart,
+				chunkEnd - chunkStart,
+			);
+		}
+		return text;
 	}
 
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {

@@ -660,10 +660,10 @@ describe("InteractiveMode vibe mode toggle", () => {
 		if (!expectedModel) throw new Error("Expected an active session model");
 		const registry = VibeSessionRegistry.global();
 		let rehydrateCalled = false;
-		let activeModelDuringRehydrate: string | undefined;
+		let activeModelDuringRehydrate: string[] | undefined;
 		vi.spyOn(registry, "rehydrate").mockImplementation(async parent => {
 			rehydrateCalled = true;
-			activeModelDuringRehydrate = parent.getActiveModelString?.();
+			activeModelDuringRehydrate = parent.getRequestedModelPatterns?.();
 			return 0;
 		});
 
@@ -672,7 +672,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		// Rehydration must resolve workers against the reopened session's active
 		// model (so the `good`/pi/task worker tracks it), not the settings default.
 		expect(rehydrateCalled).toBe(true);
-		expect(activeModelDuringRehydrate).toBe(`${expectedModel.provider}/${expectedModel.id}`);
+		expect(activeModelDuringRehydrate).toEqual([`${expectedModel.provider}/${expectedModel.id}`]);
 	});
 
 	it("suspends the old scope without tombstones when switching to another vibe parent", async () => {

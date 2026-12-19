@@ -194,7 +194,7 @@ describe("Anthropic on-demand compaction requests", () => {
 		expect(compacting.payload.compaction).toEqual({ type: "summarize", instructions: "Record the findings." });
 		expect(compacting.payload.context_management).toBeUndefined();
 		expect(compacting.payload.stop_sequences).toBeUndefined();
-		expect(compacting.payload.tool_choice).toEqual({ type: "auto" });
+		expect(compacting.payload.tool_choice).toBeUndefined();
 		expect(compacting.payload.output_config).toMatchObject({ task_budget: { type: "tokens", total: 4096 } });
 		expect(JSON.stringify(compacting.payload.output_config)).not.toContain("remaining");
 		expect(compacting.beta).toContain("compact-2026-09-04");
@@ -226,7 +226,7 @@ describe("Anthropic on-demand compaction requests", () => {
 		expect(response.payload.compaction).toEqual({ type: "summarize" });
 		expect(response.payload.context_management).toBeUndefined();
 		expect(response.payload.stop_sequences).toBeUndefined();
-		expect(response.payload.tool_choice).toEqual({ type: "auto" });
+		expect(response.payload.tool_choice).toBeUndefined();
 		expect(response.payload.output_config).toEqual({ task_budget: { type: "tokens", total: 4096 } });
 	});
 

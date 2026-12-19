@@ -6,10 +6,12 @@ import * as path from "node:path";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageChunk,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	FileSessionStorage,
 	SessionLockError,
@@ -639,6 +641,26 @@ describe("FileSessionStorage line streaming", () => {
 		expect(seen).toEqual(["sync:a\nb\n", "atomic:c\nd\n"]);
 		expect(fs.readFileSync(sessionPath, "utf8")).toBe("c\nd\n");
 	});
+
+	it("streams the body it opened when another storage's atomic rewrite lands after the first chunk", async () => {
+		// If this regresses, a long file-backed session that another process compacts while it is loaded,
+		// copied or exported reads as the old transcript's first chunk followed by the new one's rest.
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		const body = (fill: string) => Array.from({ length: 4 }, () => `${fill.repeat((1 << 20) - 1)}\n`).join("");
+		const reader = new FileSessionStorage();
+		const writer = new FileSessionStorage();
+		await writer.writeTextAtomic(sessionPath, body("a"));
+
+		const chunks: Uint8Array[] = [];
+		for await (const chunk of reader.readChunks(sessionPath)) {
+			chunks.push(chunk);
+			if (chunks.length === 1) await writer.writeTextAtomic(sessionPath, `${body("b")}appended\n`);
+		}
+
+		expect(chunks.length).toBeGreaterThan(1);
+		expect(Buffer.concat(chunks).toString("utf8") === body("a")).toBe(true);
+		expect((await Bun.file(sessionPath).text()) === `${body("b")}appended\n`).toBe(true);
+	});
 });
 
 describe("FileSessionStorage.updateSessionTitle", () => {
@@ -700,12 +722,79 @@ describe("FileSessionStorage reads from an offset", () => {
 		const body = `${header}\n${record}\n`;
 		const rest = body.slice(body.indexOf("\uFEFF"));
 		const sessionPath = path.join(tempDir, "session.jsonl");
+		const archivePath = path.join(tempDir, "archived.jsonl.gz");
 		await Bun.write(sessionPath, body);
+		await Bun.write(archivePath, Bun.gzipSync(body));
 
 		expect({
 			from: await storage.readTextFrom(sessionPath, Buffer.byteLength(body) - Buffer.byteLength(rest)),
 			tail: (await storage.readTextSlices(sessionPath, 0, Buffer.byteLength(rest)))[1],
-		}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, tail: rest });
+			archivedTail: (await storage.readTextSlices(archivePath, 0, Buffer.byteLength(rest)))[1],
+		}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, tail: rest, archivedTail: rest });
+	});
+
+	// If this regresses, the history load of a resumed session on file storage reads the transcript past its cut,
+	// or a reader of a stored range gets bytes from outside it, or from two files.
+	it("reads a stored range with a limit by positioned reads of one open file that stop at the limit", async () => {
+		const storage = new FileSessionStorage();
+		// Two-byte characters over more than two of the read's 1 MiB windows: limits fall inside characters.
+		const body = `${"é".repeat(1_300_000)}\n`;
+		const bytes = Buffer.from(body);
+		const sessionPath = path.join(tempDir, "ranged.jsonl");
+		await Bun.write(sessionPath, body);
+		const open = fsp.open;
+		let opens = 0;
+		// Where each read of an open file ended, as asked.
+		let reach = 0;
+		const opened = vi.spyOn(fsp, "open").mockImplementation(async (...args: Parameters<typeof fsp.open>) => {
+			const handle = await open(...args);
+			opens++;
+			const read = handle.read.bind(handle);
+			const recorded = (buffer: Uint8Array, offset: number, length: number, position: number) => {
+				reach = Math.max(reach, position + length);
+				return read(buffer, offset, length, position);
+			};
+			vi.spyOn(handle, "read").mockImplementation(recorded as unknown as typeof handle.read);
+			return handle;
+		});
+		const results: unknown[] = [];
+		const wanted: unknown[] = [];
+		try {
+			for (const [fromByte, limit] of [
+				[0, 0],
+				[0, 1],
+				[0, 1024 * 1024 + 1],
+				[3, 2 * 1024 * 1024],
+				[bytes.length - 2, 7],
+				[bytes.length, 5],
+				[bytes.length + 9, 5],
+			] as const) {
+				opens = 0;
+				reach = 0;
+				const chunks = await Array.fromAsync(storage.readChunks(sessionPath, fromByte, "stored", limit));
+				results.push({
+					fromByte,
+					limit,
+					equal: Buffer.concat(chunks).equals(bytes.subarray(fromByte, fromByte + limit)),
+					opens,
+					withinLimit: reach <= fromByte + limit,
+				});
+				wanted.push({ fromByte, limit, equal: true, opens: 1, withinLimit: true });
+			}
+		} finally {
+			opened.mockRestore();
+		}
+		expect(results).toEqual(wanted);
+	});
+
+	it("rejects a stored range of a missing file with ENOENT, a limit of 0 included", async () => {
+		const storage = new FileSessionStorage();
+		const missing = path.join(tempDir, "missing.jsonl");
+		for (const limit of [0, 10]) {
+			await expect(Array.fromAsync(storage.readChunks(missing, 0, "stored", limit))).rejects.toMatchObject({
+				code: "ENOENT",
+			});
+		}
 	});
 });
 
@@ -718,7 +807,7 @@ describe("IndexedSessionStorage.updateSessionTitle", () => {
 		cwd: "/cwd",
 	})}\n`;
 
-	/** The title each reader of `storage` gives the session: its text, its head slice and its first line. */
+	/** The title each reader of `storage` gives the session: its text, its head slice, its head window and its first line. */
 	async function titlesOf(storage: IndexedSessionStorage): Promise<Record<string, string | undefined>> {
 		const titleOf = (text: string): string | undefined => parseTitleSlotLine(text.split("\n")[0] ?? "")?.title;
 		let firstLine = "";
@@ -729,13 +818,14 @@ describe("IndexedSessionStorage.updateSessionTitle", () => {
 		return {
 			readText: titleOf(await storage.readText(sessionPath)),
 			readTextSlices: titleOf((await storage.readTextSlices(sessionPath, 256, 0))[0]),
+			readTextFrom: titleOf((await storage.readTextFrom(sessionPath, 0, 256)).text),
 			scanLines: titleOf(firstLine),
 		};
 	}
 
 	/** `title` from every reader {@link titlesOf} asks. */
 	function everywhere(title: string): Record<string, string> {
-		return { readText: title, readTextSlices: title, scanLines: title };
+		return { readText: title, readTextSlices: title, readTextFrom: title, scanLines: title };
 	}
 
 	// If this regresses, a title update that fails after a newer one was queued puts the old title back over the
@@ -794,19 +884,169 @@ describe("IndexedSessionStorage.updateSessionTitle", () => {
 	});
 });
 
-describe("IndexedSessionStorage.readTextFrom", () => {
-	// If this regresses, a negative maxBytes past the 256-byte title slot on a backend using the readFull fallback
-	// passes a negative end index to Buffer.subarray and returns bytes from the body instead of an empty string.
-	it("clamps negative maxBytes to zero past the title slot on the readFull fallback", async () => {
-		const sessionPath = "/sessions/fallback-neg.jsonl";
-		const body = "a".repeat(1000);
-		const backend = new ControlledTitleUpdateBackend(sessionPath, body);
+/**
+ * A backend holding one session's stored bytes and title metadata under the
+ * index row `row`, which it reads whole only.
+ */
+class StoredSessionBackend implements SessionStorageBackend {
+	readonly bytes: Buffer;
+	readonly row: SessionStorageIndexEntry;
+	readonly title: SessionStorageReadTitle;
+
+	constructor(row: SessionStorageIndexEntry, content: string, title: SessionStorageReadTitle) {
+		this.row = row;
+		this.bytes = Buffer.from(content, "utf-8");
+		this.title = title;
+	}
+
+	init(): Promise<void> {
+		return Promise.resolve();
+	}
+	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
+		return Promise.resolve([this.row]);
+	}
+	readFull(path: string): Promise<SessionStorageFullRead | null> {
+		return Promise.resolve(path === this.row.path ? { text: this.bytes.toString("utf-8"), title: this.title } : null);
+	}
+	readSlices(): Promise<[string, string, undefined]> {
+		return Promise.resolve(["", "", undefined]);
+	}
+	writeFull(): Promise<void> {
+		return Promise.resolve();
+	}
+	append(): Promise<void> {
+		return Promise.resolve();
+	}
+	updateSessionTitle(): Promise<void> {
+		return Promise.resolve();
+	}
+	truncate(): Promise<void> {
+		return Promise.resolve();
+	}
+	remove(): Promise<void> {
+		return Promise.resolve();
+	}
+	move(): Promise<void> {
+		return Promise.resolve();
+	}
+}
+
+/** A {@link StoredSessionBackend} that also reads in chunks of `chunkBytes`, each a view of its stored bytes. */
+class ChunkedSessionBackend extends StoredSessionBackend {
+	readonly #chunkBytes: number;
+
+	constructor(row: SessionStorageIndexEntry, content: string, title: SessionStorageReadTitle, chunkBytes: number) {
+		super(row, content, title);
+		this.#chunkBytes = chunkBytes;
+	}
+
+	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
+		if (path !== this.row.path) throw Object.assign(new Error(`File not found: ${path}`), { code: "ENOENT" });
+		yield { title: this.title };
+		const end = maxBytes === undefined ? this.bytes.byteLength : Math.min(this.bytes.byteLength, fromByte + maxBytes);
+		for (let start = fromByte; start < end; start += this.#chunkBytes) {
+			yield this.bytes.subarray(start, Math.min(end, start + this.#chunkBytes));
+		}
+	}
+}
+
+/**
+ * A {@link ChunkedSessionBackend} whose `readChunks(path, fromByte)` predates the limit, as an SDK backend's may: it
+ * takes no `maxBytes` and reads to the end.
+ */
+class UnlimitedChunkedSessionBackend extends ChunkedSessionBackend {
+	override readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+		return super.readChunks(path, fromByte);
+	}
+}
+
+describe("IndexedSessionStorage.readChunks", () => {
+	const sessionPath = "/sessions/chunked.jsonl";
+	// The stored body carries an older title slot; every read lays the newer title the backend reads with it over it.
+	const title: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "t1" };
+	const renamedSlot = serializeTitleSlot(title);
+	const stored =
+		serializeTitleSlot({ title: "Stored", source: "auto", updatedAt: "t0" }) +
+		`${JSON.stringify({ type: "session", id: "session-id", timestamp: "t0", cwd: "/cwd" })}\n` +
+		`${JSON.stringify({ type: "custom", id: "c1", data: "café ".repeat(60) })}\n`;
+	const row: SessionStorageIndexEntry = { path: sessionPath, size: Buffer.byteLength(stored, "utf-8"), mtimeMs: 1 };
+
+	async function readAll(chunks: AsyncIterable<Uint8Array>): Promise<Buffer> {
+		const parts: Uint8Array[] = [];
+		for await (const chunk of chunks) parts.push(chunk);
+		return Buffer.concat(parts);
+	}
+
+	it("reads the bytes readText reads from each offset when 100-byte chunks split the title slot", async () => {
+		const backend = new ChunkedSessionBackend(row, stored, title, 100);
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
+		const readChunks = storage.readChunks;
+		if (!readChunks) throw new Error("Expected readChunks on storage whose backend reads in chunks");
+		const text = Buffer.from(await storage.readText(sessionPath), "utf-8");
+		// From the start, inside the slot, at its end, inside a two-byte character of the body, and at the end.
+		const offsets = [0, 150, SESSION_TITLE_SLOT_BYTES, text.indexOf("é") + 1, text.byteLength];
 
-		expect(await storage.readTextFrom(sessionPath, 300, -301)).toEqual({ text: "", size: 1000 });
-		expect(await storage.readTextFrom(sessionPath, 300, -1)).toEqual({ text: "", size: 1000 });
-		expect(await storage.readTextFrom(sessionPath, 10, -20)).toEqual({ text: "", size: 1000 });
+		const read = await Promise.all(offsets.map(offset => readAll(readChunks(sessionPath, offset))));
+
+		expect(text.subarray(0, SESSION_TITLE_SLOT_BYTES).toString("utf-8")).toBe(renamedSlot);
+		expect(read).toEqual(offsets.map(offset => text.subarray(offset)));
+		// The chunks the backend handed out keep the stored slot.
+		expect(backend.bytes.toString("utf-8")).toBe(stored);
+	});
+
+	it("is absent when the backend reads whole only, so callers read the text", async () => {
+		const storage = new IndexedSessionStorage(new StoredSessionBackend(row, stored, title));
+		await storage.initialize();
+
+		expect(storage.readChunks).toBeUndefined();
+		expect(await storage.readText(sessionPath)).toBe(renamedSlot + stored.slice(SESSION_TITLE_SLOT_BYTES));
+	});
+
+	// If this regresses, a caller of the stored view with a limit over an SDK backend whose readChunks predates the
+	// limit gets the stored bytes past it: a limit of 0 reads the rest of the body, and a cut inside a character
+	// reads on past the cut.
+	it("yields the read's title and no stored byte past maxBytes when the backend's two-argument readChunks ignores the limit", async () => {
+		const backend = new UnlimitedChunkedSessionBackend(row, stored, title, 100);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const readChunks = storage.readChunks;
+		if (!readChunks) throw new Error("Expected readChunks on storage whose backend reads in chunks");
+		// From inside the stored title slot, to a cut inside the body's first two-byte character, in the third chunk.
+		const fromByte = 150;
+		const cut = backend.bytes.indexOf("é") + 1 - fromByte;
+		const storedRead = async (limit: number) => {
+			const items = await Array.fromAsync(readChunks(sessionPath, fromByte, "stored", limit));
+			const bytes: Buffer = Buffer.concat(items.filter((item): item is Uint8Array => item instanceof Uint8Array));
+			return {
+				starts: items.filter(item => !(item instanceof Uint8Array)),
+				bytes,
+			};
+		};
+
+		expect({ none: await storedRead(0), cut: await storedRead(cut) }).toEqual({
+			none: { starts: [{ title }], bytes: Buffer.alloc(0) },
+			cut: { starts: [{ title }], bytes: backend.bytes.subarray(fromByte, fromByte + cut) },
+		});
+	});
+});
+
+describe("IndexedSessionStorage.readTextFrom", () => {
+	// If this regresses, a negative `maxBytes` at an offset past the 256-byte title slot reaches a fallback backend's
+	// `Buffer.subarray(offset, offset + maxBytes)` as a negative end index and returns bytes past `offset` instead of none.
+	it("clamps a negative maxBytes to zero on a fallback backend, before and past the title slot", async () => {
+		const sessionPath = "/sessions/window.jsonl";
+		const body = "a".repeat(1_000);
+		const storage = new IndexedSessionStorage(new ControlledTitleUpdateBackend(sessionPath, body));
+		await storage.initialize();
+
+		expect({
+			beforeSlot: await storage.readTextFrom(sessionPath, 10, -5),
+			pastSlot: await storage.readTextFrom(sessionPath, 300, -301),
+		}).toEqual({
+			beforeSlot: { text: "", size: 1_000 },
+			pastSlot: { text: "", size: 1_000 },
+		});
 	});
 });
 

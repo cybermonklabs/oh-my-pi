@@ -50,7 +50,7 @@ function makeModelRegistry(authStorage: AuthStorage, modelsPath: string, model: 
 
 function revivalParent(cwd: string): AgentSession {
 	return {
-		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
 		effectiveExtensionRoots: {
 			explicit: [],
 			mode: "explicit-only",

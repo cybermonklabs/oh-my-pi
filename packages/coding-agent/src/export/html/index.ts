@@ -293,6 +293,12 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 		if (isEnoent(err)) throw new Error(`File not found: ${inputPath}`);
 		throw err;
 	}
+	// The export shows every entry: those before a newest compaction's cut are read too.
+	await sm.loadHistory();
 
-	return exportSessionData(buildSessionData(sm), inputPath, sm.getStorage(), opts);
+	// Opening an archived (`.jsonl.gz`) session restores it, so the artifact
+	// tree — and the subagent transcripts in it — is at the live path, not
+	// beside the file the caller named.
+	const sessionFile = sm.getSessionFile() ?? inputPath;
+	return exportSessionData(buildSessionData(sm), sessionFile, sm.getStorage(), opts);
 }

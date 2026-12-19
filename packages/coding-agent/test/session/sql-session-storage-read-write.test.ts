@@ -9,11 +9,14 @@
  * default is still read-only. A read-only default the connection's start
  * parameters set, as a database or role default would, is honoured instead:
  * the store refuses every write there and writes nothing. A session that turns
- * that default off again writes there, as older releases did. A last test
+ * that default off again writes there, as older releases did. A last group
  * starts several stores at once on new tables, with the server's default left
  * as it is. Runs only when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
- * That URL must be a direct connection, not one through a transaction-mode
- * pooler, because the read-only tests set that default at session level.
+ * The first three groups run on a direct connection only: they set that
+ * default at session level or as a start parameter, which a transaction-mode
+ * pooler neither keeps nor passes on, so they skip under
+ * `OMP_TEST_SQL_POSTGRES_POOLER=transaction` (see
+ * `POSTGRES_TRANSACTION_POOLER`). The last group runs through a pooler too.
  * Every test uses its own tables and drops them when done.
  */
 import { SQL } from "bun";
@@ -21,7 +24,13 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { readStoredParts, readStoredSession } from "../helpers/sql-session-storage";
+import {
+	dropSessionStoreTables,
+	readOnlyDefault,
+	readStoredParts,
+	readStoredSession,
+} from "../helpers/sql-session-storage";
+import { POSTGRES_TRANSACTION_POOLER } from "./sql-session-lease-fixture";
 
 const url = process.env.OMP_TEST_SQL_POSTGRES_URL;
 
@@ -51,9 +60,7 @@ afterEach(async () => {
 	current = undefined;
 	if (!db) return;
 	try {
-		for (const name of [`${db.table}_parts`, `${db.table}_blobs`, db.table, db.scratch]) {
-			await db.other.unsafe(`DROP TABLE IF EXISTS ${name}`);
-		}
+		await dropSessionStoreTables(db.other, db.table, db.scratch);
 	} finally {
 		// Undo the test's session-level SET. Best effort: a RESET that fails on a
 		// broken connection must not hide the error that broke it.
@@ -77,21 +84,11 @@ async function connect(connection?: Record<string, string>): Promise<Db> {
 	return db;
 }
 
-function open(db: Db): Promise<SqlSessionStorage> {
-	return SqlSessionStorage.create({ client: db.client, table: db.table });
-}
-
-/**
- * `default_transaction_read_only` on the store's connection: `setting` is the
- * default new transactions start from, `reset_val` the one the session began
- * with (from the database, role, server or connection start), which a session
- * `SET` leaves alone.
- */
-async function readOnlyDefault(db: Db): Promise<{ setting: string; reset_val: string } | undefined> {
-	const rows = (await db.client.unsafe(
-		"SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
-	)) as Array<{ setting: string; reset_val: string }>;
-	return rows[0];
+/** A store on the table with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
+async function open(db: Db): Promise<SqlSessionStorage> {
+	const storage = await SqlSessionStorage.create({ client: db.client, table: db.table });
+	await storage.refresh();
+	return storage;
 }
 
 /** A read-only default this session set; the store overrides it. */
@@ -103,7 +100,7 @@ const SESSION_READ_ONLY = { setting: "on", reset_val: "off" };
  */
 async function setReadOnly(db: Db, statement = "SET default_transaction_read_only = on"): Promise<void> {
 	await db.client.unsafe(statement);
-	expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
+	expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
 	await expect(db.client.unsafe(`INSERT INTO ${db.scratch} (n) VALUES (1)`)).rejects.toMatchObject({
 		errno: "25006",
 	});
@@ -138,197 +135,201 @@ async function columns(db: Pick<Db, "other">, table: string): Promise<string[]> 
 	return rows.map(row => row.column_name);
 }
 
-describe.skipIf(!url)("SqlSessionStorage on a PostgreSQL connection whose transactions default to read-only", () => {
-	it("starts again on tables that exist", async () => {
-		const path = "/sessions/p/kept.jsonl";
-		const { db } = await readOnlyStore({ [path]: "kept\n" });
+// Direct connection only: every test sets the read-only default at session level on the store's one connection.
+describe.skipIf(!url || POSTGRES_TRANSACTION_POOLER)(
+	"SqlSessionStorage on a PostgreSQL connection whose transactions default to read-only",
+	() => {
+		it("starts again on tables that exist", async () => {
+			const path = "/sessions/p/kept.jsonl";
+			const { db } = await readOnlyStore({ [path]: "kept\n" });
 
-		const storage = await open(db);
+			const storage = await open(db);
 
-		expect(await storage.readText(path)).toBe("kept\n");
-		expect(await stored(db, path)).toBe("kept\n");
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("creates its tables", async () => {
-		const db = await connect();
-		await setReadOnly(db);
-
-		const storage = await open(db);
-
-		expect(await columns(db, db.table)).toEqual(SESSION_COLUMNS);
-		expect(await columns(db, `${db.table}_parts`)).toEqual(["content", "path", "start_offset"]);
-		const path = "/sessions/p/new.jsonl";
-		await storage.writeText(path, "new\n");
-		expect(await storage.readText(path)).toBe("new\n");
-		expect(await stored(db, path)).toBe("new\n");
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("migrates a session table from before titles and parts", async () => {
-		const db = await connect();
-		const path = "/sessions/p/old.jsonl";
-		const content = "old ✓\n";
-		await db.other.unsafe(
-			`CREATE TABLE ${db.table} (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL)`,
-		);
-		await db.other.unsafe(`INSERT INTO ${db.table} (path, content, mtime_ms) VALUES ($1, $2, 1)`, [path, content]);
-		await setReadOnly(db);
-
-		const storage = await open(db);
-
-		expect(await storage.readText(path)).toBe(content);
-		expect(storage.statSync(path).size).toBe(Buffer.byteLength(content));
-		expect(await columns(db, db.table)).toEqual(SESSION_COLUMNS);
-		const rows = (await db.other.unsafe(`SELECT byte_len FROM ${db.table} WHERE path = $1`, [path])) as Array<{
-			byte_len: number | bigint | string;
-		}>;
-		expect(Number(rows[0]?.byte_len)).toBe(Buffer.byteLength(content));
-		expect(await stored(db, path)).toBe(content);
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("appends through a writer", async () => {
-		const { db, storage } = await readOnlyStore();
-		const path = "/sessions/p/appended.jsonl";
-
-		const writer = storage.openWriter(path);
-		await writer.append("one\n");
-		await writer.append("two ✓\n");
-		await writer.close();
-
-		expect(await storage.readText(path)).toBe("one\ntwo ✓\n");
-		expect(await stored(db, path)).toBe("one\ntwo ✓\n");
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("appends through a writer when SET SESSION CHARACTERISTICS made the session read-only", async () => {
-		const db = await connect();
-		const storage = await open(db);
-		await setReadOnly(db, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
-		const path = "/sessions/p/characteristics.jsonl";
-
-		const writer = storage.openWriter(path);
-		await writer.append("one\n");
-		await writer.append("two ✓\n");
-		await writer.close();
-
-		expect(await storage.readText(path)).toBe("one\ntwo ✓\n");
-		expect(await stored(db, path)).toBe("one\ntwo ✓\n");
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("writes a session whole", async () => {
-		const { db, storage } = await readOnlyStore();
-		const path = "/sessions/p/written.jsonl";
-
-		await storage.writeText(path, "whole ✓\n");
-
-		expect(await storage.readText(path)).toBe("whole ✓\n");
-		expect(await stored(db, path)).toBe("whole ✓\n");
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("creates a session and replaces it at its size", async () => {
-		const { db, storage } = await readOnlyStore();
-		const path = "/sessions/p/atomic.jsonl";
-
-		await storage.writeTextAtomic(path, "first\n", { expectedSize: null });
-		expect(await stored(db, path)).toBe("first\n");
-		await storage.writeTextAtomic(path, "second ✓\n", { expectedSize: storage.statSync(path).size });
-
-		expect(await storage.readText(path)).toBe("second ✓\n");
-		expect(await stored(db, path)).toBe("second ✓\n");
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("truncates a session through a writer opened with flags w", async () => {
-		const path = "/sessions/p/truncated.jsonl";
-		const { db, storage } = await readOnlyStore({ [path]: "old\nlines\n" });
-
-		const writer = storage.openWriter(path, { flags: "w" });
-		await writer.append("fresh\n");
-		await writer.close();
-
-		expect(await storage.readText(path)).toBe("fresh\n");
-		expect(await stored(db, path)).toBe("fresh\n");
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-
-	it("updates a session's title", async () => {
-		const path = "/sessions/p/titled.jsonl";
-		const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
-		const { db, storage } = await readOnlyStore({
-			[path]: `${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`,
+			expect(await storage.readText(path)).toBe("kept\n");
+			expect(await stored(db, path)).toBe("kept\n");
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
 		});
 
-		await storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" });
+		it("creates its tables", async () => {
+			const db = await connect();
+			await setReadOnly(db);
 
-		await storage.refresh();
-		expect(JSON.parse((await storage.readText(path)).split("\n")[0])).toMatchObject({
-			type: "title",
-			title: "New",
-			source: "user",
-			updatedAt: "t2",
+			const storage = await open(db);
+
+			expect(await columns(db, db.table)).toEqual(SESSION_COLUMNS);
+			expect(await columns(db, `${db.table}_parts`)).toEqual(["content", "path", "start_offset"]);
+			const path = "/sessions/p/new.jsonl";
+			await storage.writeText(path, "new\n");
+			expect(await storage.readText(path)).toBe("new\n");
+			expect(await stored(db, path)).toBe("new\n");
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
 		});
-		const rows = (await db.other.unsafe(
-			`SELECT title, title_source, title_updated_at FROM ${db.table} WHERE path = $1`,
-			[path],
-		)) as Array<{ title: string; title_source: string; title_updated_at: string }>;
-		expect(rows[0]).toEqual({ title: "New", title_source: "user", title_updated_at: "t2" });
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
 
-	// Two kinds of write: `rename` first deletes any row at `to`, `renameNoReplace` never does.
-	for (const method of ["rename", "renameNoReplace"] as const) {
-		it(`moves a session through ${method}`, async () => {
-			const from = "/sessions/p/from.jsonl";
-			const to = "/sessions/q/to.jsonl";
-			const { db, storage } = await readOnlyStore({ [from]: "moved\n" });
+		it("migrates a session table from before titles and parts", async () => {
+			const db = await connect();
+			const path = "/sessions/p/old.jsonl";
+			const content = "old ✓\n";
+			await db.other.unsafe(
+				`CREATE TABLE ${db.table} (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL)`,
+			);
+			await db.other.unsafe(`INSERT INTO ${db.table} (path, content, mtime_ms) VALUES ($1, $2, 1)`, [path, content]);
+			await setReadOnly(db);
 
-			await storage[method](from, to);
+			const storage = await open(db);
+
+			expect(await storage.readText(path)).toBe(content);
+			expect(storage.statSync(path).size).toBe(Buffer.byteLength(content));
+			expect(await columns(db, db.table)).toEqual(SESSION_COLUMNS);
+			const rows = (await db.other.unsafe(`SELECT byte_len FROM ${db.table} WHERE path = $1`, [path])) as Array<{
+				byte_len: number | bigint | string;
+			}>;
+			expect(Number(rows[0]?.byte_len)).toBe(Buffer.byteLength(content));
+			expect(await stored(db, path)).toBe(content);
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+
+		it("appends through a writer", async () => {
+			const { db, storage } = await readOnlyStore();
+			const path = "/sessions/p/appended.jsonl";
+
+			const writer = storage.openWriter(path);
+			await writer.append("one\n");
+			await writer.append("two ✓\n");
+			await writer.close();
+
+			expect(await storage.readText(path)).toBe("one\ntwo ✓\n");
+			expect(await stored(db, path)).toBe("one\ntwo ✓\n");
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+
+		it("appends through a writer when SET SESSION CHARACTERISTICS made the session read-only", async () => {
+			const db = await connect();
+			const storage = await open(db);
+			await setReadOnly(db, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+			const path = "/sessions/p/characteristics.jsonl";
+
+			const writer = storage.openWriter(path);
+			await writer.append("one\n");
+			await writer.append("two ✓\n");
+			await writer.close();
+
+			expect(await storage.readText(path)).toBe("one\ntwo ✓\n");
+			expect(await stored(db, path)).toBe("one\ntwo ✓\n");
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+
+		it("writes a session whole", async () => {
+			const { db, storage } = await readOnlyStore();
+			const path = "/sessions/p/written.jsonl";
+
+			await storage.writeText(path, "whole ✓\n");
+
+			expect(await storage.readText(path)).toBe("whole ✓\n");
+			expect(await stored(db, path)).toBe("whole ✓\n");
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+
+		it("creates a session and replaces it at its size", async () => {
+			const { db, storage } = await readOnlyStore();
+			const path = "/sessions/p/atomic.jsonl";
+
+			await storage.writeTextAtomic(path, "first\n", { expectedSize: null });
+			expect(await stored(db, path)).toBe("first\n");
+			await storage.writeTextAtomic(path, "second ✓\n", { expectedSize: storage.statSync(path).size });
+
+			expect(await storage.readText(path)).toBe("second ✓\n");
+			expect(await stored(db, path)).toBe("second ✓\n");
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+
+		it("truncates a session through a writer opened with flags w", async () => {
+			const path = "/sessions/p/truncated.jsonl";
+			const { db, storage } = await readOnlyStore({ [path]: "old\nlines\n" });
+
+			const writer = storage.openWriter(path, { flags: "w" });
+			await writer.append("fresh\n");
+			await writer.close();
+
+			expect(await storage.readText(path)).toBe("fresh\n");
+			expect(await stored(db, path)).toBe("fresh\n");
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+
+		it("updates a session's title", async () => {
+			const path = "/sessions/p/titled.jsonl";
+			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
+			const { db, storage } = await readOnlyStore({
+				[path]: `${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`,
+			});
+
+			await storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" });
 
 			await storage.refresh();
-			expect(storage.existsSync(from)).toBe(false);
-			expect(await storage.readText(to)).toBe("moved\n");
-			expect(await stored(db, from)).toBeNull();
-			expect(await storedParts(db, from)).toEqual([]);
-			expect(await stored(db, to)).toBe("moved\n");
-			expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
+			expect(JSON.parse((await storage.readText(path)).split("\n")[0])).toMatchObject({
+				type: "title",
+				title: "New",
+				source: "user",
+				updatedAt: "t2",
+			});
+			const rows = (await db.other.unsafe(
+				`SELECT title, title_source, title_updated_at FROM ${db.table} WHERE path = $1`,
+				[path],
+			)) as Array<{ title: string; title_source: string; title_updated_at: string }>;
+			expect(rows[0]).toEqual({ title: "New", title_source: "user", title_updated_at: "t2" });
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
 		});
-	}
 
-	it("unlinks a session", async () => {
-		const path = "/sessions/p/unlinked.jsonl";
-		const { db, storage } = await readOnlyStore({ [path]: "gone\n" });
+		// Two kinds of write: `rename` first deletes any row at `to`, `renameNoReplace` never does.
+		for (const method of ["rename", "renameNoReplace"] as const) {
+			it(`moves a session through ${method}`, async () => {
+				const from = "/sessions/p/from.jsonl";
+				const to = "/sessions/q/to.jsonl";
+				const { db, storage } = await readOnlyStore({ [from]: "moved\n" });
 
-		await storage.unlink(path);
+				await storage[method](from, to);
 
-		await storage.refresh();
-		expect(storage.existsSync(path)).toBe(false);
-		expect(await stored(db, path)).toBeNull();
-		expect(await storedParts(db, path)).toEqual([]);
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
+				await storage.refresh();
+				expect(storage.existsSync(from)).toBe(false);
+				expect(await storage.readText(to)).toBe("moved\n");
+				expect(await stored(db, from)).toBeNull();
+				expect(await storedParts(db, from)).toEqual([]);
+				expect(await stored(db, to)).toBe("moved\n");
+				expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+			});
+		}
 
-	it("deletes a session with its artifacts", async () => {
-		// The delete also removes the artifacts directory from local disk.
-		using dir = TempDir.createSync("@omp-sql-read-write-");
-		const session = dir.join("s.jsonl");
-		const artifact = dir.join("s", "x.jsonl");
-		const { db, storage } = await readOnlyStore({ [session]: "session\n", [artifact]: "artifact\n" });
+		it("unlinks a session", async () => {
+			const path = "/sessions/p/unlinked.jsonl";
+			const { db, storage } = await readOnlyStore({ [path]: "gone\n" });
 
-		await storage.deleteSessionWithArtifacts(session);
+			await storage.unlink(path);
 
-		await storage.refresh();
-		for (const path of [session, artifact]) {
+			await storage.refresh();
 			expect(storage.existsSync(path)).toBe(false);
 			expect(await stored(db, path)).toBeNull();
 			expect(await storedParts(db, path)).toEqual([]);
-		}
-		expect(await readOnlyDefault(db)).toEqual(SESSION_READ_ONLY);
-	});
-});
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+
+		it("deletes a session with its artifacts", async () => {
+			// The delete also removes the artifacts directory from local disk.
+			using dir = TempDir.createSync("@omp-sql-read-write-");
+			const session = dir.join("s.jsonl");
+			const artifact = dir.join("s", "x.jsonl");
+			const { db, storage } = await readOnlyStore({ [session]: "session\n", [artifact]: "artifact\n" });
+
+			await storage.deleteSessionWithArtifacts(session);
+
+			await storage.refresh();
+			for (const path of [session, artifact]) {
+				expect(storage.existsSync(path)).toBe(false);
+				expect(await stored(db, path)).toBeNull();
+				expect(await storedParts(db, path)).toEqual([]);
+			}
+			expect(await readOnlyDefault(db.client)).toEqual(SESSION_READ_ONLY);
+		});
+	},
+);
 
 /**
  * A store's connection whose transactions default to read-only from its start
@@ -338,7 +339,7 @@ describe.skipIf(!url)("SqlSessionStorage on a PostgreSQL connection whose transa
  */
 async function connectReadOnlyAtStart(): Promise<Db> {
 	const db = await connect({ default_transaction_read_only: "on" });
-	expect(await readOnlyDefault(db)).toEqual({ setting: "on", reset_val: "on" });
+	expect(await readOnlyDefault(db.client)).toEqual({ setting: "on", reset_val: "on" });
 	await expect(db.client.unsafe(`INSERT INTO ${db.scratch} (n) VALUES (1)`)).rejects.toMatchObject({
 		errno: "25006",
 	});
@@ -360,49 +361,56 @@ async function storedCounts(db: Db): Promise<{ sessions: number; parts: number }
  * decision, so the store honours it: it refuses to start or write, and
  * nothing reaches the database.
  */
-describe.skipIf(!url)("a read-only default the connection's start sets is honoured", () => {
-	it("refuses to create its tables", async () => {
-		const db = await connectReadOnlyAtStart();
+// Direct connection only: the read-only default is the connection's start parameter.
+describe.skipIf(!url || POSTGRES_TRANSACTION_POOLER)(
+	"a read-only default the connection's start sets is honoured",
+	() => {
+		it("refuses to create its tables", async () => {
+			const db = await connectReadOnlyAtStart();
 
-		await expect(open(db)).rejects.toThrow("default_transaction_read_only");
+			await expect(open(db)).rejects.toThrow("default_transaction_read_only");
 
-		expect(await columns(db, db.table)).toEqual([]);
-		expect(await columns(db, `${db.table}_parts`)).toEqual([]);
-	});
+			expect(await columns(db, db.table)).toEqual([]);
+			expect(await columns(db, `${db.table}_parts`)).toEqual([]);
+		});
 
-	it("refuses to start on tables another client made", async () => {
-		const db = await connectReadOnlyAtStart();
-		await SqlSessionStorage.create({ client: db.other, table: db.table });
+		it("refuses to start on tables another client made", async () => {
+			const db = await connectReadOnlyAtStart();
+			await SqlSessionStorage.create({ client: db.other, table: db.table });
 
-		await expect(open(db)).rejects.toThrow("default_transaction_read_only");
+			await expect(open(db)).rejects.toThrow("default_transaction_read_only");
 
-		expect(await storedCounts(db)).toEqual({ sessions: 0, parts: 0 });
-	});
+			expect(await storedCounts(db)).toEqual({ sessions: 0, parts: 0 });
+		});
 
-	it("refuses an append through a writer on tables it does not create", async () => {
-		const db = await connectReadOnlyAtStart();
-		await SqlSessionStorage.create({ client: db.other, table: db.table });
-		const storage = await SqlSessionStorage.create({ client: db.client, table: db.table, createTable: false });
+		it("refuses an append through a writer on tables it does not create", async () => {
+			const db = await connectReadOnlyAtStart();
+			await SqlSessionStorage.create({ client: db.other, table: db.table });
+			const storage = await SqlSessionStorage.create({ client: db.client, table: db.table, createTable: false });
+			// A store loads no row when it opens: every row (a read), so the writer opens on the path.
+			await storage.refresh();
 
-		const writer = storage.openWriter("/sessions/p/appended.jsonl");
-		await expect(writer.append("refused\n")).rejects.toThrow("default_transaction_read_only");
-		await expect(writer.close()).rejects.toThrow("default_transaction_read_only");
+			const writer = storage.openWriter("/sessions/p/appended.jsonl");
+			await expect(writer.append("refused\n")).rejects.toThrow("default_transaction_read_only");
+			await expect(writer.close()).rejects.toThrow("default_transaction_read_only");
 
-		expect(await storedCounts(db)).toEqual({ sessions: 0, parts: 0 });
-	});
+			expect(await storedCounts(db)).toEqual({ sessions: 0, parts: 0 });
+		});
 
-	it("refuses to write a session whole on tables it does not create", async () => {
-		const db = await connectReadOnlyAtStart();
-		await SqlSessionStorage.create({ client: db.other, table: db.table });
-		const storage = await SqlSessionStorage.create({ client: db.client, table: db.table, createTable: false });
+		it("refuses to write a session whole on tables it does not create", async () => {
+			const db = await connectReadOnlyAtStart();
+			await SqlSessionStorage.create({ client: db.other, table: db.table });
+			const storage = await SqlSessionStorage.create({ client: db.client, table: db.table, createTable: false });
+			await storage.refresh();
 
-		await expect(storage.writeText("/sessions/p/written.jsonl", "refused\n")).rejects.toThrow(
-			"default_transaction_read_only",
-		);
+			await expect(storage.writeText("/sessions/p/written.jsonl", "refused\n")).rejects.toThrow(
+				"default_transaction_read_only",
+			);
 
-		expect(await storedCounts(db)).toEqual({ sessions: 0, parts: 0 });
-	});
-});
+			expect(await storedCounts(db)).toEqual({ sessions: 0, parts: 0 });
+		});
+	},
+);
 
 /** What a session that turned off a read-only default it started with reads. */
 const TURNED_OFF = { setting: "off", reset_val: "on" };
@@ -415,7 +423,7 @@ const TURNED_OFF = { setting: "off", reset_val: "on" };
 async function connectTurnedOff(): Promise<Db> {
 	const db = await connectReadOnlyAtStart();
 	await db.client.unsafe("SET default_transaction_read_only = off");
-	expect(await readOnlyDefault(db)).toEqual(TURNED_OFF);
+	expect(await readOnlyDefault(db.client)).toEqual(TURNED_OFF);
 	return db;
 }
 
@@ -424,7 +432,8 @@ async function connectTurnedOff(): Promise<Db> {
  * `setting` is off. That session made the decision, and older releases wrote
  * there, so the store writes.
  */
-describe.skipIf(!url)("a session that turns such a default off writes", () => {
+// Direct connection only: a start parameter sets the read-only default and a session-level SET turns it off.
+describe.skipIf(!url || POSTGRES_TRANSACTION_POOLER)("a session that turns such a default off writes", () => {
 	it("creates its tables", async () => {
 		const db = await connectTurnedOff();
 
@@ -432,7 +441,7 @@ describe.skipIf(!url)("a session that turns such a default off writes", () => {
 
 		expect(await columns(db, db.table)).toEqual(SESSION_COLUMNS);
 		expect(await columns(db, `${db.table}_parts`)).toEqual(["content", "path", "start_offset"]);
-		expect(await readOnlyDefault(db)).toEqual(TURNED_OFF);
+		expect(await readOnlyDefault(db.client)).toEqual(TURNED_OFF);
 	});
 
 	it("appends through a writer", async () => {
@@ -448,7 +457,7 @@ describe.skipIf(!url)("a session that turns such a default off writes", () => {
 		expect(await storage.readText(path)).toBe("one\ntwo ✓\n");
 		expect(await stored(db, path)).toBe("one\ntwo ✓\n");
 		expect(await storedParts(db, path)).toEqual(["one\n", "two ✓\n"]);
-		expect(await readOnlyDefault(db)).toEqual(TURNED_OFF);
+		expect(await readOnlyDefault(db.client)).toEqual(TURNED_OFF);
 	});
 
 	it("writes a session whole", async () => {
@@ -461,7 +470,7 @@ describe.skipIf(!url)("a session that turns such a default off writes", () => {
 		expect(await storage.readText(path)).toBe("whole ✓\n");
 		expect(await stored(db, path)).toBe("whole ✓\n");
 		expect(await storedParts(db, path)).toEqual(["whole ✓\n"]);
-		expect(await readOnlyDefault(db)).toEqual(TURNED_OFF);
+		expect(await readOnlyDefault(db.client)).toEqual(TURNED_OFF);
 	});
 });
 
@@ -497,12 +506,11 @@ describe.skipIf(!url)("SqlSessionStorage starting beside other stores on Postgre
 				expect(await columns({ other }, `${table}_parts`)).toEqual(["content", "path", "start_offset"]);
 			} finally {
 				try {
-					for (const name of [`${table}_parts`, `${table}_blobs`, table])
-						await other.unsafe(`DROP TABLE IF EXISTS ${name}`);
+					await dropSessionStoreTables(other, table);
 				} finally {
 					await Promise.all([...clients, other].map(client => client.end()));
 				}
 			}
 		}
-	});
+	}, 20_000);
 });

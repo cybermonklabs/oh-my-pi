@@ -11,8 +11,10 @@ import type { StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SessionReducerSnapshot } from "./session-reducers";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -38,6 +40,9 @@ export const EPHEMERAL_MODEL_CHANGE_ROLE = "fallback";
 
 /** A prewalk or plan-yolo handoff: restored on resume, passed over when looking up the assigned role. */
 export const PREWALK_MODEL_CHANGE_ROLE = "prewalk";
+
+/** `custom` type of the entry with the candidates a list gave the session's requested model (`ModelCandidates`). */
+export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
 
 export interface SessionHeader {
 	type: "session";
@@ -88,6 +93,11 @@ export interface NewSessionOptions {
 	additionalDirectories?: string[];
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
+	/**
+	 * Id for the new session, in place of a minted one: for a launcher that records the id
+	 * before the session starts. The caller makes sure no stored session holds it.
+	 */
+	sessionId?: string;
 }
 
 export interface SessionEntryBase {
@@ -108,6 +118,13 @@ export interface SessionEntryBase {
 	 * cleared leaf.
 	 */
 	activeLeafId?: string | null;
+	/**
+	 * Original entry id for a row copied by `SessionManager.appendEntryCopies`; a copy of a copy keeps
+	 * the same origin. Usage stays intact for branch readers. Journal-wide totals count the first entry
+	 * with each `copyOf ?? id`, including a fork's first copy when that fork excludes the original.
+	 * Older readers ignore this optional field and count both the original and its copy.
+	 */
+	copyOf?: string;
 }
 
 export interface SessionMessageEntry extends SessionEntryBase {
@@ -151,7 +168,7 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a retry-fallback model rather than the configured model. */
+	/** True when this transition selected a model other than the requested one: a retry-fallback model, or a model that replaced the requested one when the session started. */
 	resolvedModelIsFallback?: boolean;
 }
 
@@ -184,6 +201,89 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	 * compaction divider.
 	 */
 	warning?: string;
+	/**
+	 * What the entries before this compaction's cut give a resume, written with the entry
+	 * (`resume-record.ts`). Absent on entries older builds wrote, and where the record would
+	 * pass its size cap.
+	 */
+	resume?: ResumeRecord;
+}
+
+/**
+ * Format version of the {@link ResumeRecord} this build writes; a reader takes a record of its own version only.
+ * Version 1 is retired: its records could have lost rollback state and multi-key expiry boundaries, so a reader
+ * refuses them and reads complete history instead. Version 2 is retired: its `core.usage` state held the origins its
+ * totals counted as JSON text, about 6.8 stored bytes each; version 3 holds them packed (`PackedOrigins` in
+ * session-usage.ts), so a reader refuses a version 2 record and reads complete history instead.
+ */
+export const RESUME_RECORD_VERSION = 3;
+
+/**
+ * The state a resume derives from the entries before a compaction's cut (the first entry its
+ * context keeps), so that a resume can read the session header and the entries from the cut on
+ * alone. Its scope is every entry before the cut in file order, on every branch. "The path" is the
+ * branch the compaction was appended to, from the root to the compaction. It holds no byte offset.
+ */
+export interface ResumeRecord {
+	/** {@link RESUME_RECORD_VERSION} of the build that wrote it. */
+	version: number;
+	/** The id of the session it was written for, as the header names it: a reader refuses another session's. */
+	sessionId: string;
+	/** Digest of the carry rules extensions declared when it was built; a reader takes a record built under its own. */
+	rules: string;
+	/**
+	 * Masking on/off (`"off"` or `"on:<SHA-256 of sorted regex keys>"`) at build time; never a held value. A reader
+	 * refuses a record without it, at every masking setting.
+	 */
+	storeMaskRules: string;
+	/**
+	 * Each registered session reducer's state after the entries in the scope, bounded as the reducer declares, with the
+	 * digest of the reducers it was built under (`session-reducers.ts`): a reader under another digest takes none.
+	 */
+	reducers: SessionReducerSnapshot;
+	/** Build time in Unix milliseconds: a reader whose clock is behind it takes no state from it. */
+	builtAt: number;
+	/** Entries in the scope. */
+	entryCount: number;
+	/**
+	 * The id of the first entry from the cut on in file order (the compaction's first kept entry, or the compaction
+	 * itself where it keeps none): a resume folds the entries from it on onto the record's states.
+	 */
+	cutEntryId: string;
+	/**
+	 * The id of every entry in the scope, as a set a new entry id is checked against. Absent where it would take the
+	 * record past its size cap: the older entries are then loaded before an id is minted.
+	 */
+	ids?: ResumeIdSet;
+	/** The entries of the scope the extensions' carry rules keep (`carryOf` in cold-entry-policy.ts), in file order. */
+	carried: ResumeCarriedEntry[];
+}
+
+/** An entry a {@link ResumeRecord} carries. */
+export interface ResumeCarriedEntry {
+	/** The entry as its session line holds it, with the patches applied to it before the compaction. */
+	entry: SessionEntry;
+	/** Whether the entry lies on the path. */
+	onPath: boolean;
+}
+
+/**
+ * A scalable Bloom filter of entry ids: a list of filters, the first for 1024 ids and each later one for twice as
+ * many as the one before, each `bitsPerId` bits per id it can hold. An id it holds always reads as held; another
+ * reads as held in a full filter at about 0.8%, so a new id that reads as held is minted again. An id sets
+ * `hashes` bit positions in each filter it is added to (`resume-record.ts` gives the hash).
+ */
+export interface ResumeIdSet {
+	hashes: number;
+	bitsPerId: number;
+	filters: ResumeIdFilter[];
+}
+
+/** One filter of a {@link ResumeIdSet}: the ids it can hold, the ids added to it, and its bits in base64. */
+export interface ResumeIdFilter {
+	capacity: number;
+	count: number;
+	bits: string;
 }
 
 export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
@@ -273,6 +373,28 @@ export interface CredentialPinEntry extends SessionEntryBase {
 	hash: string;
 }
 
+/**
+ * The base prompt a session that parks holding a settings change withholds the change from, with each setting the
+ * change holds at the value that base was built with ({@link SessionInitEntry.heldChangeBase}).
+ */
+export interface HeldChangeBase {
+	/** The base prompt's blocks: what the session's requests sent while it held the change. */
+	systemPrompt: string[];
+	/** Each setting the change holds, by id, with the value the base was built with; `value` is absent when unset. */
+	settings: { id: string; value?: unknown }[];
+}
+
+/**
+ * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
+ * base: where the live texts of the base's instruction sections are ({@link SessionInitEntry.livePromptBuild}).
+ */
+export interface LivePromptBuild {
+	/** Digest of the base prompt the build stands beside, as a `system-prompt-digest` record gives it. */
+	promptDigest: string;
+	/** The build's blocks. */
+	build: string[];
+}
+
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */
 export interface SessionInitEntry extends SessionEntryBase {
 	type: "session_init";
@@ -318,6 +440,29 @@ export interface SessionInitEntry extends SessionEntryBase {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files, a seance consult and a `/tan` clone. */
+	spawnSpec?: SubagentSpawnSpec;
+	/**
+	 * The parent's top-level tool call the spawn was requested under (a `task` call, or the `eval`
+	 * call whose cell spawned it). `omp --restore` reads it to tell which cut-off call started a
+	 * subagent it relaunches. Absent on older files and on spawns no call made.
+	 */
+	spawnCallId?: string;
+	/**
+	 * Written as the session parks holding a settings change, whose `systemPrompt` is then the build that goes out
+	 * with the change: the base the change was withheld from. A cold revive sends that base instead when each setting
+	 * the change holds has the value the base was built with again (a sync set the change back while the session was
+	 * parked), so its prompt lists the tools and agents its settings give. Absent otherwise.
+	 */
+	heldChangeBase?: HeldChangeBase;
+	/**
+	 * Written as the session parks or ends while its base prompt keeps other bytes in place of its live build (a kept
+	 * restored transcript prompt, one a release kept as the base, or a `/tan` clone's copy of its parent's): that build
+	 * and the base's digest. A cold revive gets it beside the prompt it sends, so while its base has that digest the
+	 * instruction-section notices tell the live texts that build gives, not the stored prompt's. Absent otherwise; a
+	 * build that predates the field ignores it.
+	 */
+	livePromptBuild?: LivePromptBuild;
 }
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */
@@ -349,6 +494,10 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
+	tag?: string;
+	/** True when this custom message actually initiated a model turn (distinguishes it from a `triggerTurn: false` note). */
+	startedTurn?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
@@ -394,6 +543,113 @@ export function resolveSessionLeafId(entries: readonly SessionEntry[]): string |
 	const leafId = sessionEntryLeafId(last);
 	if (leafId === null || leafId === last.id || entries.some(entry => entry.id === leafId)) return leafId;
 	return lastSelfSelectedLeafId(entries);
+}
+
+/**
+ * The fence a path walk over a session read from a compaction's cut on meets (`SessionManager` after a resume that
+ * read only the entries from the newest compaction's first kept entry on): a walk that reaches an entry whose parent
+ * the session holds no entry for has reached the entries before the cut, and `crossed` throws rather than let the walk
+ * end there with a shorter path.
+ */
+export interface PathFence {
+	readonly crossed: (entry: SessionEntry) => never;
+}
+
+/**
+ * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
+ * parent cycles; the walk stops at the first repeat, so it is bounded. With `fence`, a walk that
+ * reaches an entry whose parent `byId` lacks throws through the fence ({@link PathFence}).
+ */
+export function branchPath(
+	leaf: SessionEntry,
+	byId: ReadonlyMap<string, SessionEntry>,
+	fence?: PathFence,
+): SessionEntry[] {
+	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
+	let current: SessionEntry | undefined = leaf;
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
+		path.push(current);
+		const parent: SessionEntry | undefined = current.parentId ? byId.get(current.parentId) : undefined;
+		if (fence && current.parentId && !parent) fence.crossed(current);
+		current = parent;
+	}
+	return path.reverse();
+}
+
+/**
+ * The branch a file's replay selects: the entries from the root to its active leaf (see {@link resolveSessionLeafId}).
+ * A caller that already resolved the leaf of these same entries passes it as `leafId`.
+ */
+export function activeBranch(
+	entries: readonly SessionEntry[],
+	leafId: string | null = resolveSessionLeafId(entries),
+): SessionEntry[] {
+	if (leafId === null) return [];
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const leaf = byId.get(leafId);
+	return leaf ? branchPath(leaf, byId) : [];
+}
+
+/**
+ * The phases a successful `todo` tool result records, or undefined: the
+ * snapshot the to-do list restores from. A `view` changes nothing and
+ * records none.
+ */
+function todoResultPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type !== "message") return undefined;
+	const message = entry.message;
+	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return undefined;
+	const details: unknown = message.details;
+	if (typeof details !== "object" || details === null) return undefined;
+	if ("op" in details && details.op === "view") return undefined;
+	return "phases" in details && Array.isArray(details.phases) ? details.phases : undefined;
+}
+
+/** `custom` type of the entry a user's edit of the to-do list appends: its `data.phases` is the whole list. */
+export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
+
+/**
+ * `custom` type of the entry that records whether the to-do HUD is dismissed
+ * or revealed for one canonical snapshot ({@link todoSnapshotPhases}), named
+ * by its entry id and the JSON text of its list.
+ */
+export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
+
+/**
+ * `custom` type of the entry a completed goal appends after its `mode_change`
+ * to `none`: its `data` holds the goal's objective, its token budget and the
+ * tokens and time it used (`objective`, `tokenBudget`, `tokensUsed`, `timeUsedSeconds`).
+ */
+export const GOAL_COMPLETED_CUSTOM_TYPE = "goal-completed";
+
+/**
+ * The phases a canonical to-do snapshot records, or undefined: a user's edit
+ * of the list ({@link USER_TODO_EDIT_CUSTOM_TYPE}) or a successful `todo`
+ * result ({@link todoResultPhases}). The to-do list restores from the newest
+ * one on the branch.
+ */
+export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
+		const data: unknown = entry.data;
+		const phases = typeof data === "object" && data !== null && "phases" in data ? data.phases : undefined;
+		return Array.isArray(phases) ? phases : undefined;
+	}
+	return todoResultPhases(entry);
+}
+
+/**
+ * The entries of `branch` after its latest `/clear` boundary ({@link ResetBoundaryEntry}), or `branch`
+ * itself when it has none: the history after `/clear`. The prompt starts here unless a later compaction
+ * kept context from before this boundary. The prune and shake passes handle that case on the whole branch.
+ * A compaction or other entry before it shapes nothing in this tail.
+ */
+export function entriesAfterLatestReset(branch: SessionEntry[]): SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[] {
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	return start === 0 ? branch : branch.slice(start);
 }
 
 /** Raw logical file entry after loaders strip any fixed-width title slot. */

@@ -29,6 +29,7 @@ import { EvalShadowCellSession } from "../eval/speculation/cell-session";
 import { runWithEvalShadowCell } from "../eval/speculation/runtime-context";
 import type {
 	EvalCellResult,
+	EvalHeldAgentResult,
 	EvalLanguage,
 	EvalStatusEvent,
 	EvalToolDetails,
@@ -72,6 +73,7 @@ import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings"
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout, cfgToolsSpeculativeExecutionEnabled } from "./settings";
+import { renderInputsSnapshot, sameRenderInputs } from "./render-inputs";
 
 /** Language tokens the eval tool accepts, in stable display order. */
 export type EvalLanguageToken = "py" | "js";
@@ -366,7 +368,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly loadMode = "essential";
 	readonly label = "Eval";
 	get description(): string {
-		return getEvalToolDescription(this.#descriptionOptions());
+		const options = this.#descriptionOptions();
+		// Compared with a copy of the options the description was rendered from, so a prelude or tool name list the
+		// embedder changes in place still renders it again.
+		if (!sameRenderInputs(this.#descriptionInputs, options)) {
+			this.#description = getEvalToolDescription(options);
+			this.#descriptionInputs = renderInputsSnapshot(options);
+		}
+		return this.#description;
 	}
 
 	/**
@@ -406,7 +415,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			autoProvision: cfgEvalAutoProvision.get(session.settings),
 			perCallModel,
 			perCallModelAdvertisement: perCallModel
-				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
+				? (session.advertisedPerCallModels?.() ??
+					getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry))
 				: undefined,
 			toolNames: session.getAdvertisedEvalToolNames?.(),
 			maxTimeout: cfgToolsMaxTimeout.get(session.settings),
@@ -426,8 +436,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		},
 	];
 	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
-		const langs = new Set(this.#enabledLanguages());
-		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
+		const langs = this.#enabledLanguages();
+		const key = langs.join(",");
+		if (this.#examplesKey !== key) {
+			const enabled = new Set(langs);
+			this.#cachedExamples = EvalTool.#examples.filter(ex => "call" in ex && enabled.has(ex.call.language));
+			this.#examplesKey = key;
+		}
+		return this.#cachedExamples;
 	}
 	get parameters(): typeof evalSchema {
 		const langs = this.#enabledLanguages();
@@ -477,6 +493,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 	#paramsKey?: string;
 	#cachedParams?: typeof evalSchema;
+	#descriptionInputs?: EvalToolDescriptionOptions;
+	#description = "";
+	// The examples by the enabled languages they were filtered for: one array per list, so the tool's per-tool key
+	// (and with it the declared-tools memo) stays the same while the list does.
+	#examplesKey?: string;
+	#cachedExamples: readonly ToolExample<typeof evalSchema.infer>[] = [];
 	readonly #shadowCells = new Map<string, EvalShadowCellSession>();
 	readonly #environmentModes: Partial<Record<EvalLanguage, "managed" | "project">> = {};
 
@@ -620,6 +642,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					sessionAbortController,
 					emitUpdate,
 					foreground,
+					toolCallId: _toolCallId,
 				}),
 			);
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
@@ -752,7 +775,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			throw waitResult.error;
 		}
 		if (waitResult.kind === "aborted") {
-			autoBgManager.cancel(jobId);
+			// The cell's job aborts with the call's own reason: a sync subagent the cell started
+			// stops or is cut off as the turn was.
+			autoBgManager.cancel(jobId, undefined, signal?.reason);
 			autoBgManager.releaseForegroundJob(jobId);
 			throw new ToolAbortError(latestText || "Eval cell aborted");
 		}
@@ -828,9 +853,21 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		emitUpdate?: (text: string, details: EvalToolDetails) => void;
 		/** Whether the call still waits on the cells; `out://` replies are drawn only then. */
 		foreground: () => boolean;
+		/** The `eval` call the cells run under: the spawns their bridged calls make record it as theirs. */
+		toolCallId: string;
 	}): Promise<AgentToolResult<EvalToolDetails | undefined>> {
-		const { session, cells, languages, notice, excludeWebP, signal, sessionAbortController, emitUpdate, foreground } =
-			options;
+		const {
+			session,
+			cells,
+			languages,
+			notice,
+			excludeWebP,
+			signal,
+			sessionAbortController,
+			emitUpdate,
+			foreground,
+			toolCallId,
+		} = options;
 		let outputSink: OutputSink | undefined;
 		let outputSummary: OutputSummary | undefined;
 		let outputDumped = false;
@@ -850,6 +887,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 			const images: ImageContent[] = [];
 			const replies: string[] = [];
+			// Subagents whose results the cells' bridged calls handed them, by id (the latest wins).
+			// The result records them, so `omp --restore` knows this parent already holds those results.
+			const agentResults = new Map<string, EvalHeldAgentResult>();
+			const onAgentResults = (results: EvalHeldAgentResult[]): void => {
+				for (const held of results) agentResults.set(held.id, held);
+			};
 
 			const cellResults: EvalCellResult[] = cells.map(cell => ({
 				index: cell.index,
@@ -991,6 +1034,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							outputSink!.push(chunk);
 						},
 						onReply,
+						onAgentResults,
+						spawnCallId: toolCallId,
 						onStatus: event => {
 							if (event.op === EVAL_TIMEOUT_PAUSE_OP) {
 								idle?.pause();
@@ -1103,6 +1148,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						languages,
 						cells: cellResults,
 						replies: replies.length > 0 ? replies : undefined,
+						agentResults: agentResults.size > 0 ? [...agentResults.values()] : undefined,
 						isError: true,
 					};
 					if (notice) details.notice = notice;
@@ -1133,6 +1179,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				languages,
 				cells: cellResults,
 				replies: replies.length > 0 ? replies : undefined,
+				agentResults: agentResults.size > 0 ? [...agentResults.values()] : undefined,
 			};
 			if (notice) details.notice = notice;
 

@@ -14,12 +14,14 @@ import {
 	type StopReason,
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
+import { clearErrorText } from "@oh-my-pi/pi-ai/error/error-text";
 import {
 	clearStreamingPartialJson,
 	kStreamingPartialJson,
 	type StreamingPartialJsonCarrier,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { notifyProviderResponse } from "@oh-my-pi/pi-ai/utils/provider-response";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
 
@@ -61,7 +63,12 @@ export type ProxyAssistantMessageEvent =
 	| {
 			type: "error";
 			reason: Extract<StopReason, "aborted" | "error">;
+			/** The failure's own text; decisions read it. */
 			errorMessage?: string;
+			/** `errorMessage` as the server's omp shows it, when that differs. Display only. */
+			errorDisplayMessage?: string;
+			/** Delay the failed response's headers asked for, in ms. */
+			errorRetryAfterMs?: number;
 			usage: AssistantMessage["usage"];
 			content?: AssistantMessage["content"];
 	  };
@@ -133,6 +140,8 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 		}
 
 		try {
+			// As a transport does: the dispatch hook runs as the request goes out, and a refusal it throws sends nothing.
+			await options.beforeDispatch?.();
 			response = await (options.fetch ?? fetch)(`${options.proxyUrl}/api/stream`, {
 				method: "POST",
 				headers: {
@@ -168,6 +177,10 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 				}
 				throw new Error(errorMessage);
 			}
+
+			// As a provider does once the request it sent is answered: an Agent behind the proxy takes its per-call
+			// record here, so a request stopped before the proxy answered it is no record.
+			await notifyProviderResponse(options, response, model);
 
 			let sawTerminalEvent = false;
 			for await (const event of readSseJson<ProxyAssistantMessageEvent>(
@@ -256,7 +269,7 @@ function processProxyEvent(
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			};
-			partial.errorMessage = undefined;
+			clearErrorText(partial);
 			partial.errorId = undefined;
 			partial.duration = undefined;
 			(partial as { stopReason?: string }).stopReason = undefined;
@@ -406,6 +419,8 @@ function processProxyEvent(
 		case "error":
 			partial.stopReason = proxyEvent.reason;
 			partial.errorMessage = proxyEvent.errorMessage;
+			partial.errorDisplayMessage = proxyEvent.errorDisplayMessage;
+			partial.errorRetryAfterMs = proxyEvent.errorRetryAfterMs;
 			partial.usage = proxyEvent.usage;
 			if (proxyEvent.content !== undefined) partial.content = proxyEvent.content;
 			else finalizeBufferedArguments(partial, partialJsonByIndex);

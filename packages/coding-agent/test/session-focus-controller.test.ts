@@ -1,15 +1,30 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Container } from "@oh-my-pi/pi-tui";
 import {
 	pickRecentFocusableAgentId,
 	SessionFocusController,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext, RenderInitialMessagesOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import * as path from "node:path";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { trackUserWaits } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/user-wait";
+import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 
 interface SessionStub {
 	session: AgentSession;
@@ -37,6 +52,7 @@ function makeSessionStub(opts: { isStreaming?: boolean } = {}): SessionStub {
 		},
 		async settleInFlightMessagePersistence() {},
 		activeToolExecutionUpdates: () => [],
+		activeUserWait: () => undefined,
 		getQueuedMessages: () => queue,
 	};
 	return {
@@ -72,8 +88,14 @@ interface Harness {
 	};
 }
 
-function makeHarness(options: { renderInitialMessages?: () => void | Promise<void> } = {}): Harness {
+function makeHarness(
+	options: {
+		renderInitialMessages?: (options?: RenderInitialMessagesOptions) => void | Promise<void>;
+		mainSession?: AgentSession;
+	} = {},
+): Harness {
 	const main = makeSessionStub();
+	const mainSession = options.mainSession ?? main.session;
 	const handledEvents: unknown[] = [];
 	const setSessionCalls: Array<[AgentSession, string | undefined]> = [];
 	const reloadTodoSessions: AgentSession[] = [];
@@ -84,9 +106,9 @@ function makeHarness(options: { renderInitialMessages?: () => void | Promise<voi
 	let mainUnsubscribe = 0;
 
 	const ctx = {
-		session: main.session,
+		session: mainSession,
 		get viewSession() {
-			return controller.target ?? main.session;
+			return controller.target ?? mainSession;
 		},
 		pendingMessagesContainer,
 		compactionQueuedMessages: [],
@@ -101,6 +123,7 @@ function makeHarness(options: { renderInitialMessages?: () => void | Promise<voi
 			resetTranscriptAnchors: () => {
 				resetTranscriptAnchors++;
 			},
+			adoptApprovalRecords() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
@@ -116,12 +139,12 @@ function makeHarness(options: { renderInitialMessages?: () => void | Promise<voi
 			// Mirror interactive-mode.ts: focus teardown disposes the pending block.
 			pendingMessagesContainer.disposeChildren();
 		},
-		renderInitialMessages: async () => {
+		renderInitialMessages: async (renderOptions?: RenderInitialMessagesOptions) => {
 			renderInitialMessages++;
-			await options.renderInitialMessages?.();
+			await options.renderInitialMessages?.(renderOptions);
 		},
 		reloadTodos: async (source?: AgentSession) => {
-			reloadTodoSessions.push(source ?? main.session);
+			reloadTodoSessions.push(source ?? mainSession);
 		},
 		updatePendingMessagesDisplay: () => uiHelpers.updatePendingMessagesDisplay(),
 		updateEditorBorderColor() {},
@@ -163,10 +186,103 @@ async function flushAsync(): Promise<void> {
 	for (let i = 0; i < 5; i++) await Promise.resolve();
 }
 
+/** Per-live-session auth/temp state, released after each test. */
+const liveSessionCleanups: Array<() => void> = [];
+
+afterEach(() => {
+	for (const release of liveSessionCleanups.splice(0)) release();
+});
+
+/**
+ * A real AgentSession, for the paths where a stub would only mirror the
+ * controller's own call back at it (an open `waitForUser` dialog).
+ */
+function createLiveSession(): AgentSession {
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const tempDir = TempDir.createSync("@pi-focus-user-wait-");
+	liveSessionCleanups.push(() => {
+		authStorage.close();
+		tempDir.removeSync();
+	});
+	const mock = createMockModel({ responses: [] });
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		convertToLlm,
+		streamFn: (target, context, options) => mock.stream(target, context, options),
+	});
+	return new AgentSession({
+		agent,
+		sessionManager: SessionManager.inMemory(),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+	});
+}
+
 describe("SessionFocusController", () => {
 	beforeAll(async () => {
 		// updatePendingMessagesDisplay renders through the global theme singleton.
 		await initTheme(false);
+	});
+
+	it("does not redraw a queued message already in pre-compaction history", async () => {
+		const manager = SessionManager.inMemory();
+		const historic = { role: "user" as const, content: "old prompt", timestamp: 12345 };
+		manager.appendMessage(historic);
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "old-call",
+			toolName: "bash",
+			content: [{ type: "text", text: "done" }],
+			isError: false,
+			timestamp: 12346,
+		});
+		manager.appendCompaction("summary", undefined, "", 100);
+		manager.appendMessage({ role: "user", content: "live tail", timestamp: 12347 });
+		const worker = makeSessionStub();
+		Object.assign(worker.session, {
+			sessionManager: manager,
+			buildTranscriptSessionContext: (options?: {
+				collapseCompactedHistory?: boolean;
+				includeTranscriptEntryIds?: boolean;
+			}) => manager.buildSessionContext({ transcript: true, ...options }),
+		});
+		let queued: Promise<void> | undefined;
+		let queuedTool: Promise<void> | undefined;
+		const toolStart = { type: "tool_execution_start", toolCallId: "old-call", toolName: "bash", args: {} };
+		const h = makeHarness({
+			renderInitialMessages: options => {
+				queued = worker.emit({ type: "message_end", message: { ...historic } });
+				queuedTool = worker.emit(toolStart);
+				options?.onCommit?.(
+					manager.buildSessionContext({
+						transcript: true,
+						collapseCompactedHistory: true,
+						includeTranscriptEntryIds: true,
+					}),
+				);
+			},
+		});
+		let chain = Promise.resolve();
+		h.ctx.eventController.runSerialized = run => {
+			const next = chain.then(run);
+			chain = next.catch(() => {});
+			return next;
+		};
+		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+
+		await h.controller.focusAgent("Worker");
+		await queued;
+		await queuedTool;
+		expect(h.handledEvents).not.toContainEqual(toolStart);
+		expect(h.handledEvents).not.toContainEqual({ type: "message_end", message: historic });
+		await worker.emit({ type: "message_end", message: { ...historic } });
+		expect(h.handledEvents).toContainEqual({ type: "message_end", message: historic });
+		await worker.emit(toolStart);
+		expect(h.handledEvents).toContainEqual(toolStart);
 	});
 
 	it("focusAgent retargets subscription, transcript anchors, and status line onto the worker session", async () => {
@@ -188,6 +304,33 @@ describe("SessionFocusController", () => {
 		const event = { type: "message_start", message: { role: "user" } };
 		await worker.emit(event);
 		expect(h.handledEvents).toEqual([event]);
+	});
+
+	it("replays the main session's unanswered dialog when focus returns to it", async () => {
+		// `user_wait_start` is published once, when the dialog opens. Focusing a
+		// subagent while an MCP sign-in (or any waitForUser) is unanswered and
+		// coming back before it settles must not leave the run reported as
+		// working or idle: the attach replays the session's own open wait.
+		const liveMain = createLiveSession();
+		const h = makeHarness({ mainSession: liveMain });
+		const worker = makeSessionStub();
+		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		const open = Promise.withResolvers<void>();
+		const prompt = "an MCP sign-in for linear";
+		const dialog = liveMain.waitForUser(() => open.promise, prompt);
+
+		await h.controller.focusAgent("Worker");
+		expect(h.handledEvents).toEqual([]);
+
+		await h.controller.unfocus();
+		expect(h.handledEvents).toEqual([{ type: "user_wait_start", prompt }]);
+
+		// The replayed bracket still closes through the live subscription.
+		open.resolve();
+		await dialog;
+		expect(h.handledEvents.at(-1)).toEqual({ type: "user_wait_end" });
+
+		await liveMain.dispose();
 	});
 
 	it("re-attaching the main session refreshes the todo HUD so it can't freeze at the pre-focus snapshot (#9571)", async () => {
@@ -766,6 +909,40 @@ describe("SessionFocusController", () => {
 		expect(h.controller.focusedAgentId).toBeUndefined();
 	});
 
+	it("stops buffering main-session events once its recovery replay fails", async () => {
+		let firstReplay = true;
+		const h = makeHarness({
+			renderInitialMessages: () => {
+				if (firstReplay) {
+					firstReplay = false;
+					throw new Error("worker replay failed");
+				}
+				throw new Error("main replay failed");
+			},
+		});
+		const worker = makeSessionStub();
+		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		await h.controller.focusAgent("Worker").catch(() => {});
+		const emitted: WeakRef<object>[] = [];
+		const emit = async (index: number): Promise<void> => {
+			const event = {
+				type: "message_start",
+				message: { role: "user", content: `AFTER-${index}`, timestamp: index },
+			};
+			emitted.push(new WeakRef(event));
+			await h.main.emit(event);
+		};
+		for (let index = 0; index < 1_000; index++) await emit(index);
+		expect(h.handledEvents).toHaveLength(1_000);
+		// Once handled, an event is not kept for a rebuild that is over: one per event would keep
+		// all 1,000. The few that stay are the dispatch chain's last ones and stale words Bun's
+		// conservative collector still finds (scattered indices, their count set by heap layout,
+		// not by how many events ran).
+		h.handledEvents.length = 0;
+		Bun.gc(true);
+		expect(emitted.filter(ref => ref.deref() !== undefined).length).toBeLessThanOrEqual(20);
+	});
+
 	it("does not overwrite a newer focus while recovering the main attachment", async () => {
 		const recoveryStarted = Promise.withResolvers<void>();
 		const recoveryReplay = Promise.withResolvers<void>();
@@ -792,6 +969,65 @@ describe("SessionFocusController", () => {
 		await firstFocus;
 		expect(h.controller.target).toBe(newer.session);
 		expect(h.pendingMessagesContainer.render(80).join("\n")).toContain("newer view stays active");
+	});
+
+	it("restores an unanswered approval's kind and operation when focus returns to it", async () => {
+		// The attach wipes the controller's per-call approval records, so the
+		// replayed `user_wait_start` is the only thing left that knows a person
+		// owes an approval. A frame that named only the wrapper's dialog method
+		// left the OSC 7501 record reporting a generic question, hiding which
+		// operation is being approved.
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const live = createLiveSession();
+		const ctx = createInteractiveModeContext({ session: live });
+		const events = new EventController(ctx);
+		ctx.eventController = events;
+		const registry = new AgentRegistry();
+		const worker = createInteractiveModeContext({
+			session: {
+				settleInFlightMessagePersistence: async () => {},
+				activeToolExecutionUpdates: () => [],
+				activeUserWait: () => undefined,
+			},
+		}).session;
+		registerSub(registry, "Worker", worker, MAIN_AGENT_ID);
+		const lifecycle = new AgentLifecycleManager(registry);
+		const focus = new SessionFocusController(ctx, registry, () => lifecycle);
+		Object.defineProperty(ctx, "viewSession", { get: () => focus.target ?? ctx.session, configurable: true });
+		const answered = Promise.withResolvers<"once">();
+		const ui = trackUserWaits({ approve: () => answered.promise } as unknown as ExtensionUIContext, (dialog, frame) =>
+			live.waitForUser(dialog, frame.prompt, { kind: frame.kind }),
+		);
+
+		try {
+			const approval = ui.approve?.({
+				full: "Allow tool: bash\nCommand: echo first",
+				compact: "Allow tool: bash — echo first",
+			});
+			// What the live subscription delivers while the dialog is open.
+			await events.handleEvent({ type: "agent_start" });
+			await events.handleEvent(live.activeUserWait()!);
+			expect(report).toHaveBeenLastCalledWith({
+				state: "blocked",
+				kind: "permission",
+				msg: "Allow tool: bash — echo first",
+			});
+
+			await focus.focusAgent("Worker");
+			await focus.unfocus();
+			expect(report).toHaveBeenLastCalledWith({
+				state: "blocked",
+				kind: "permission",
+				msg: "Allow tool: bash — echo first",
+			});
+
+			answered.resolve("once");
+			await approval;
+		} finally {
+			focus.dispose();
+			report.mockRestore();
+			await live.dispose();
+		}
 	});
 });
 

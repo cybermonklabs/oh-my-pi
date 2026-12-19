@@ -18,16 +18,18 @@ use std::{borrow::Cow, fmt::NumBuffer, sync::Arc};
 use bstr::{BStr, BString, ByteSlice};
 
 use super::{
-	Cx, Kernel, arith,
+	Cx, Kernel, arith, dynvars,
 	proc::{Atom, Vproc},
 	quote,
 	state::{self, Level, Var, VarEdit},
 };
 use crate::bash::{
 	diag::Diag,
+	engine::{Refusal, TextError},
 	event::WaitKey,
 	ir::{
-		CaseIr, ComsubForm, OpIr, ParamIr, ParamRef, Part, ReplaceIr, SubIr, Unit, Word, WordKind,
+		CaseIr, ComsubForm, OpIr, Opcode, ParamIr, ParamRef, Part, ReplaceIr, SubIr, Unit, Word,
+		WordKind,
 	},
 	pattern::{PatOpts, Pattern},
 	store::{Attrs, Elem, OptId, StoreError, VarValue},
@@ -101,6 +103,9 @@ pub enum Stop {
 	/// A fatal expansion error (`${x?}`, `set -u`): a non-interactive shell
 	/// exits.
 	Fatal(Diag),
+	/// A process substitution needed a vpid and none is left: the command
+	/// fails as when the shell cannot fork ([`super::exec::fork_failure`]).
+	ForkFailed,
 	/// The state store failed.
 	Store(StoreError),
 }
@@ -177,12 +182,24 @@ pub struct Expander<'e, 'c> {
 	/// The command evaluating arithmetic here (`((` for `(( ))` and the
 	/// arith-`for` header): it prefixes non-fatal arithmetic warnings.
 	pub arith_cmd:  Option<&'static str>,
+	/// How many times a read of a missing element warns `name: bad array
+	/// subscript` ([`Self::var_value`]): bash's `@a` and `@A` look the
+	/// element up twice (`parameter_brace_transform`), every other
+	/// expansion once.
+	sub_looks:      u8,
+	/// The operator of the parameter expansion being read, for the
+	/// lookups a read of a special variable makes ([`dynvars::Site`]).
+	dyn_op:         dynvars::Op,
 	ifs:            IfsCache,
 	/// `set -f` and `shopt extglob`, looked up once per expansion.
 	glob_opts:      Option<GlobOpts>,
 	/// Spare field buffers (the previous command's words): a field takes
 	/// one, cleared, before it allocates, and an unused one goes back.
 	pub pool:       Vec<BString>,
+	/// The word being expanded is the value of an associative array's
+	/// keyed element (bash expands it as a string of its own): a `bad
+	/// substitution` in it names only the value.
+	assoc_value:    bool,
 }
 
 /// The cached value of `IFS` for one expansion (shared with the field
@@ -267,9 +284,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 			line,
 			sub_status: None,
 			arith_cmd: None,
+			sub_looks: 1,
+			dyn_op: dynvars::Op::Value,
 			ifs: IfsCache::Unknown,
 			glob_opts: None,
 			pool: Vec::new(),
+			assoc_value: false,
 		}
 	}
 
@@ -314,6 +334,21 @@ impl<'e, 'c> Expander<'e, 'c> {
 		f(self)?;
 		self.note(|| Atom::Done);
 		Ok(())
+	}
+
+	/// bash's lookup of a temporary assignment's `name` before its value is
+	/// expanded (`assign_in_env`): a special `RANDOM` or `SECONDS`, or the
+	/// one a reference `name` names ([`dynvars::named`]), at
+	/// [`dynvars::Site::Temp`]. Once although a park replays this
+	/// expansion, and decided on the first run: the value's expansion can
+	/// change what `name` names (`declare -n r; r=${r:=RANDOM}$(…) true`).
+	pub fn look_temp(&mut self, name: &[u8]) -> X<()> {
+		self.effect(|ex| {
+			if let Some(s) = dynvars::named(ex.k, ex.cx.store, ex.vp, name)? {
+				dynvars::look(ex.k, ex.cx, ex.vp, s.name(), dynvars::Site::Temp)?;
+			}
+			Ok(())
+		})
 	}
 
 	fn read_atom(&mut self, f: impl FnOnce(&mut Self) -> X<Val>) -> X<Val> {
@@ -566,6 +601,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				vp:       &mut *self.vp,
 				prefix:   self.arith_cmd,
 				expanded: false,
+				element:  dynvars::Site::ArithElement,
 			};
 			arith::eval(expanded, &mut env)
 		};
@@ -602,18 +638,87 @@ impl<'e, 'c> Expander<'e, 'c> {
 		} else {
 			None
 		};
-		let expanded = self.expand_arith_text(quoted.as_deref().unwrap_or(text))?;
+		let expanded =
+			self.expand_arith_text(quoted.as_deref().unwrap_or(text), super::TextKind::Arith)?;
 		Ok(Cow::Owned(expanded.into()))
 	}
 
+	/// `[[ -v name[sub] ]]`'s operand once its subscript is expanded here,
+	/// as bash's `-v` does again (`execute_cond_node` runs it with
+	/// `array_expand_once` off: `[[ -v 'a[$(echo 1)]' ]]` finds `a[1]`): an
+	/// index as arithmetic text, a key of an associative array (a declared
+	/// empty one, or one a name reference names, too) as a key, the result
+	/// backslash-quoted for the evaluator. Here the expansion can run a
+	/// command substitution and park, which the `[[ ]]` primary cannot.
+	/// Any other operand comes back as it is.
+	pub fn cond_v_operand(&mut self, operand: BString) -> X<BString> {
+		let (Some(open), true) = (operand.find_byte(b'['), operand.ends_with(b"]")) else {
+			return Ok(operand);
+		};
+		let (name, sub) = (&operand[..open], &operand[open + 1..operand.len() - 1]);
+		// Only a `$` or `` ` `` the words' expansion left unquoted is
+		// expanded here: one written in single quotes, or in the value of
+		// an expansion outside any subscript (`[[ -v $ref ]]`), which bash
+		// expands here too. A subscript's expansion, unquoted or in double
+		// quotes, came back backslash-quoted ([`Self::arith_operand`]): its
+		// value is the primary's to unquote, never expanded again.
+		let mut live = false;
+		let mut i = 0;
+		while i < sub.len() {
+			match sub[i] {
+				b'\\' => i += 2,
+				b'$' | b'`' => {
+					live = true;
+					break;
+				},
+				_ => i += 1,
+			}
+		}
+		if !live || !super::is_ident(name) {
+			return Ok(operand);
+		}
+		let target = match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
+			state::Deref::To { name: t, index: None } => Some(t),
+			_ => None,
+		};
+		let assoc = self.is_assoc(target.as_ref().map_or(name, |t| t.as_slice()))?;
+		let mut value = if assoc {
+			self.expand_arith_text(&subscript_as_arith_text(sub), super::TextKind::ArithUnquoted)?
+		} else {
+			BString::from(self.expand_text(sub)?.into_owned())
+		};
+		// An empty index evaluates to 0, as any empty arithmetic does
+		// (`[[ -v 'a[$(echo)]' ]]` asks for `a[0]`).
+		if !assoc && value.is_empty() {
+			value.push(b'0');
+		}
+		// Quoted as the words' expansion quotes a subscript's value (bash
+		// `sh_backslash_quote` with `expand_array_subscript`'s table).
+		let mut out = BString::from(name);
+		out.push(b'[');
+		for &c in value.iter() {
+			if matches!(c, b'[' | b']' | b'$' | b'`' | b'~' | b'\\' | b'\'' | b'"') {
+				out.push(b'\\');
+			}
+			out.push(c);
+		}
+		out.push(b']');
+		Ok(out)
+	}
+
 	/// An arithmetic operand of `[[ ]]` (`-eq` … `-ge`) or the `-v`
-	/// operand (bash `cond_expand_word` with `Q_ARITH`): one unquoted word,
-	/// neither split nor globbed, except that each unquoted subscript
-	/// (`name[…]`) is expanded on its own (no process substitution) and
-	/// comes back backslash-quoted for the evaluator (bash
-	/// `expand_array_subscript`): `assoc[$key]` with `key='x]'` is
-	/// `assoc[x\]]`. Without `quote` (`[[ -v ]]` under `assoc_expand_once`,
-	/// whose key is used as it is) the expansion comes back unquoted.
+	/// operand (bash `cond_expand_word` with `Q_ARITH`): one word, neither
+	/// split nor globbed, except that each subscript (a `[` with a matching
+	/// `]` and something between), unquoted or in double quotes, is
+	/// expanded on its own like an unquoted word (no process substitution)
+	/// and comes back backslash-quoted for the evaluator (bash
+	/// `expand_array_subscript`): `assoc[$key]` and `"assoc[$key]"` with
+	/// `key='x]'` are `assoc[x\]]`, and what a value holds is never
+	/// expanded again (`key='$(cmd)'` runs nothing). Only text written in
+	/// single quotes reaches the evaluator unquoted (`'a[$(cmd)]'` runs
+	/// `cmd` there). Without `quote` (`[[ -v ]]` under
+	/// `assoc_expand_once`, whose key is used as it is) the expansion comes
+	/// back unquoted.
 	pub fn arith_operand(&mut self, unit: &Arc<Unit>, w: &Word, quote: bool) -> X<BString> {
 		let src = unit
 			.nodes
@@ -635,57 +740,107 @@ impl<'e, 'c> Expander<'e, 'c> {
 						.position(|&c| c == b'\'')
 						.map_or(src.len(), |n| i + n + 2);
 				},
-				b'"' => i = skip_dquoted(src, i + 1).map_or(src.len(), |e| e + 1),
+				// bash expands a double-quoted part with `Q_ARITH` too, so a
+				// subscript in it is expanded and quoted as an unquoted one
+				// is; the text around it is double-quoted as before.
+				b'"' => {
+					let close = skip_dquoted(src, i + 1).unwrap_or(src.len());
+					// The double-quoted text not yet in `out`.
+					let mut piece = i + 1;
+					let mut j = i + 1;
+					while j < close {
+						match src[j] {
+							b'\\' => j += 2,
+							b'`' => j = skip_backquote(src, j + 1).map_or(close, |e| e + 1),
+							b'$' if matches!(src.get(j + 1), Some(b'(' | b'{' | b'[')) => {
+								let (open, end) = pair_of(src[j + 1]);
+								j = skip_pair(src, j + 2, open, end).map_or(close, |e| e + 1);
+							},
+							b'[' => match skip_pair(&src[..close], j + 1, b'[', b']') {
+								Some(end) if end > j + 1 => {
+									if piece == i + 1 {
+										out.extend_from_slice(&subscript_as_arith_text(&src[last..i]));
+									}
+									out.push(b'"');
+									out.extend_from_slice(&src[piece..=j]);
+									out.push(b'"');
+									self.push_subscript(&mut out, &src[j + 1..end], quote)?;
+									piece = end;
+									j = end + 1;
+								},
+								_ => j += 1,
+							},
+							_ => j += 1,
+						}
+					}
+					if piece != i + 1 {
+						out.push(b'"');
+						out.extend_from_slice(&src[piece..close.min(src.len())]);
+						out.push(b'"');
+						last = (close + 1).min(src.len());
+					}
+					i = close + 1;
+				},
 				b'`' => i = skip_backquote(src, i + 1).map_or(src.len(), |e| e + 1),
 				b'$' if matches!(src.get(i + 1), Some(b'(' | b'{' | b'[')) => {
 					let (open, close) = pair_of(src[i + 1]);
 					i = skip_pair(src, i + 2, open, close).map_or(src.len(), |e| e + 1);
 				},
-				b'[' if i > 0 && (src[i - 1].is_ascii_alphanumeric() || src[i - 1] == b'_') => {
-					match skip_pair(src, i + 1, b'[', b']') {
-						Some(end) if end > i + 1 => {
-							let sub = &src[i + 1..end];
-							let value = if sub
-								.iter()
-								.any(|c| matches!(c, b'$' | b'`' | b'\\' | b'"' | b'\''))
-							{
-								self.expand_arith_text(&subscript_as_arith_text(sub))?
-							} else {
-								BString::from(sub)
-							};
-							out.extend_from_slice(&subscript_as_arith_text(&src[last..=i]));
-							if quote {
-								push_quoted_subscript(&mut out, &value);
-							} else {
-								for &c in value.iter() {
-									// Escaped only for the arithmetic-text parse.
-									if matches!(c, b'$' | b'`' | b'"' | b'\\') {
-										out.push(b'\\');
-									}
-									out.push(c);
-								}
-							}
-							last = end;
-							i = end + 1;
-						},
-						_ => i += 1,
-					}
+				b'[' => match skip_pair(src, i + 1, b'[', b']') {
+					Some(end) if end > i + 1 => {
+						out.extend_from_slice(&subscript_as_arith_text(&src[last..=i]));
+						self.push_subscript(&mut out, &src[i + 1..end], quote)?;
+						last = end;
+						i = end + 1;
+					},
+					_ => i += 1,
 				},
 				_ => i += 1,
 			}
 		}
 		out.extend_from_slice(&subscript_as_arith_text(&src[last.min(src.len())..]));
-		self.expand_arith_text(&out)
+		self.expand_arith_text(&out, super::TextKind::ArithOperand)
 	}
 
-	/// Expand `text` parsed as arithmetic text.
-	fn expand_arith_text(&mut self, text: &[u8]) -> X<BString> {
+	/// Append the subscript `sub`, expanded as an unquoted word (bash
+	/// `expand_subscript_string`), to the arithmetic text `out`:
+	/// backslash-quoted for the evaluator when `quote`, else escaped only
+	/// for the arithmetic-text parse.
+	fn push_subscript(&mut self, out: &mut Vec<u8>, sub: &[u8], quote: bool) -> X<()> {
+		let expanded;
+		let value = if sub
+			.iter()
+			.any(|c| matches!(c, b'$' | b'`' | b'\\' | b'"' | b'\''))
+		{
+			expanded = self
+				.expand_arith_text(&subscript_as_arith_text(sub), super::TextKind::ArithUnquoted)?;
+			expanded.as_slice()
+		} else {
+			sub
+		};
+		if quote {
+			push_quoted_subscript(out, value);
+		} else {
+			for &c in value {
+				// Escaped only for the arithmetic-text parse.
+				if matches!(c, b'$' | b'`' | b'"' | b'\\') {
+					out.push(b'\\');
+				}
+				out.push(c);
+			}
+		}
+		Ok(())
+	}
+
+	/// Expand `text` parsed as arithmetic text of `kind` (`Arith`,
+	/// `ArithUnquoted` or `ArithOperand`).
+	fn expand_arith_text(&mut self, text: &[u8], kind: super::TextKind) -> X<BString> {
 		let unit = self
 			.k
 			.engine
 			.text_unit(
 				text,
-				super::TextKind::Arith,
+				kind,
 				self.vp_mode(),
 				self
 					.k
@@ -727,7 +882,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 							.iter()
 							.any(|c| matches!(c, b'$' | b'`' | b'\\' | b'"' | b'\''))
 						{
-							self.expand_arith_text(&subscript_as_arith_text(sub))?
+							self.expand_arith_text(
+								&subscript_as_arith_text(sub),
+								super::TextKind::ArithUnquoted,
+							)?
 						} else {
 							BString::from(sub)
 						};
@@ -939,7 +1097,16 @@ impl<'e, 'c> Expander<'e, 'c> {
 			.and_then(|v| v.as_scalar().map(BString::from));
 		Ok(match (v, user) {
 			(Some(v), _) => Some(v),
-			(None, b"") => Some(self.cx.host.user().home),
+			// bash `sh_get_home_dir`: the password database entry's home, `/`
+			// for a user without one.
+			(None, b"") => {
+				let home = self.cx.host.user().home;
+				Some(if home.is_empty() {
+					BString::from("/")
+				} else {
+					home
+				})
+			},
 			(None, _) => None,
 		})
 	}
@@ -956,7 +1123,16 @@ impl<'e, 'c> Expander<'e, 'c> {
 			Part::Lit(b) if inq => sink.lit(b, true),
 			Part::Lit(b) => Self::lit_text(sink, b, rhs),
 			Part::Quoted(b) => sink.lit(b, true),
-			Part::Param(p) => self.param(unit, p, sink, inq || p.quoted, rhs)?,
+			Part::Param(p) => {
+				// bash's `extract_dollar_brace_string` re-parses what the
+				// `${ … }` holds even where it does not expand it. The
+				// `${ … }` test first: `reports_due` reads every job, which a
+				// plain `$name` beside thousands of kept jobs must not pay.
+				if param_reparsed(unit, p) && super::killed::reports_due(self.vp) {
+					super::killed::expanded(self.k, self.cx, self.vp, self.line);
+				}
+				self.param(unit, p, sink, inq || p.quoted, rhs)?;
+			},
 			Part::Comsub { entry, kind, quoted, text } => {
 				let out = self.comsub(unit, *entry, *kind, *text)?;
 				sink.value(&out, inq || *quoted);
@@ -980,7 +1156,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 				let path = if let Some(Atom::Str(Some(p))) = self.replay() {
 					p
 				} else {
-					let p = super::exec::start_procsub(self.k, self.vp, self.cx, unit, *entry, *output);
+					super::killed::expanded(self.k, self.cx, self.vp, self.line);
+					let Some(p) =
+						super::exec::start_procsub(self.k, self.vp, self.cx, unit, *entry, *output)
+					else {
+						return Err(Stop::ForkFailed);
+					};
 					self.note(|| Atom::Str(Some(p.clone())));
 					p
 				};
@@ -991,10 +1172,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 				// (pathname expansion of its words goes through
 				// [`Self::decl_compound`] instead).
 				let mut out = Vec::with_capacity(elems.len());
-				self.compound(unit, elems, &mut out, None)?;
+				self.compound(unit, elems, &mut out, None, false)?;
 				sink.lit(&compound_text(&out), true);
 			},
-			Part::BadSubst(text) => return Err(Stop::Fail(Diag::BadSubst { text: text.clone() })),
+			Part::BadSubst(text, value) => {
+				return Err(Stop::Fail(Diag::BadSubst { text: self.bad_text(text, *value) }));
+			},
 			Part::Zsh(t) => self.zsh_word(t, WordKind::Plain, sink)?,
 			Part::AnsiC(raw) => {
 				let cs = super::locale::charset(self.k, self.cx.store, self.vp);
@@ -1013,6 +1196,11 @@ impl<'e, 'c> Expander<'e, 'c> {
 		Ok(())
 	}
 
+	/// A command substitution: its finished output on a replay, else
+	/// [`Stop::Sub`] to start it. `text` (`None` for a backquote) is what
+	/// bash re-parses in the shell first, through `shell_getc`
+	/// (`xparse_dolparen`): the background jobs a signal killed are reported
+	/// then ([`super::killed::expanded`]).
 	fn comsub(
 		&mut self,
 		unit: &Arc<Unit>,
@@ -1020,6 +1208,21 @@ impl<'e, 'c> Expander<'e, 'c> {
 		form: ComsubForm,
 		text: Option<u32>,
 	) -> X<BString> {
+		// A `$( )` with no command (`$()`, `$( )`, only comments or blank
+		// lines, empty backquotes) runs nothing: bash's `command_substitute`
+		// returns at once, without a fork, and leaves `$?` alone (`false;
+		// echo "$( )" $?` prints 1). So no vproc is made and nothing is
+		// logged; none is needed with no vpid left either. Only bash words
+		// come here: a zsh unit's words are `Part::Zsh`, whose `$( )` zsh
+		// forks for (zsh 5.9 under `ulimit -u 1`).
+		if form == ComsubForm::Fork
+			&& unit
+				.ops
+				.get(entry as usize)
+				.is_some_and(|op| op.code == Opcode::SubExit)
+		{
+			return Ok(BString::default());
+		}
 		// A word compiled as unable to park (no replay log) can still meet
 		// a command substitution in run-time text (a nameref's subscript,
 		// `declare -n r='a[$(cmd)]'`). The executor logs every finished
@@ -1032,19 +1235,48 @@ impl<'e, 'c> Expander<'e, 'c> {
 			self.cursor += usize::from(atom.is_some());
 			atom
 		};
-		match atom {
-			Some(Atom::Sub { out, status }) => {
-				self.sub_status = Some(status);
-				self.vp.status = status;
-				Ok(out)
-			},
-			_ => Err(Stop::Sub { unit: Arc::clone(unit), entry, form, text }),
+		if let Some(Atom::Sub { out, status }) = atom {
+			self.sub_status = Some(status);
+			self.vp.status = status;
+			Ok(out)
+		} else {
+			if text.is_some() {
+				super::killed::expanded(self.k, self.cx, self.vp, self.line);
+			}
+			Err(Stop::Sub { unit: Arc::clone(unit), entry, form, text })
 		}
 	}
 
 	// ---- parameters --------------------------------------------------------
 
+	/// One parameter expansion, its operator kept in [`Self::dyn_op`]
+	/// while it reads: a read of bash code's special `RANDOM` or `SECONDS`
+	/// makes the lookups bash makes for that operator.
 	fn param(
+		&mut self,
+		unit: &Arc<Unit>,
+		p: &ParamIr,
+		sink: &mut Sink<'_>,
+		quoted: bool,
+		rhs: bool,
+	) -> X<()> {
+		let op = match &p.op {
+			OpIr::Length => dynvars::Op::Length,
+			OpIr::Transform(b'a' | b'A') => dynvars::Op::Attrs,
+			OpIr::Substr { .. }
+			| OpIr::Trim { .. }
+			| OpIr::Replace { .. }
+			| OpIr::Case { .. }
+			| OpIr::Transform(_) => dynvars::Op::Operator,
+			_ => dynvars::Op::Value,
+		};
+		let outer = std::mem::replace(&mut self.dyn_op, op);
+		let res = self.param_op(unit, p, sink, quoted, rhs);
+		self.dyn_op = outer;
+		res
+	}
+
+	fn param_op(
 		&mut self,
 		unit: &Arc<Unit>,
 		p: &ParamIr,
@@ -1117,7 +1349,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				let names = self.read_atom(|ex| {
 					let vars =
 						state::scan(&ex.k.root, ex.cx.store, ex.vp, crate::bash::store::Table::Var)?;
-					let items = vars
+					let mut items: Vec<BString> = vars
 						.into_iter()
 						.filter_map(|(k, _)| match k {
 							crate::bash::store::KeyBuf::Var(n) if n.starts_with(prefix.as_slice()) => {
@@ -1126,6 +1358,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 							_ => None,
 						})
 						.collect();
+					// bash's dynamic variables this shell keeps no variable for.
+					dynvars::with_listed(ex.k, ex.cx.store, ex.vp, &mut items)?;
+					items.retain(|n| n.starts_with(prefix.as_slice()));
 					Ok(Val::List { items, star: false })
 				})?;
 				let items = match names {
@@ -1194,10 +1429,25 @@ impl<'e, 'c> Expander<'e, 'c> {
 					let name = name.clone();
 					let stored = value.clone();
 					let sub = key.as_ref().map(|k| k.as_slice());
+					// A reference with no target takes the value as the name
+					// it refers to (`declare -n r; ${r:=RANDOM}`), and bash
+					// expands to that name (the reference's own value), not
+					// the variable it now names: no `RANDOM` lookup.
+					let unset_ref = sub.is_none()
+						&& state::lookup_declared(&self.k.root, self.cx.store, self.vp, &name)?
+							.is_some_and(|v| {
+								v.attrs.contains(Attrs::NAMEREF) && v.attrs.contains(Attrs::INVISIBLE)
+							});
 					self.effect(|ex| ex.assign_scalar(&name, sub, stored))?;
 					// The value as stored: attributes may have changed it
 					// (`declare -i a; ${a:=4+3}` is 7).
-					let value = match self.read_atom(|ex| ex.var_value(&name, sub, false))? {
+					let value = match self.read_atom(|ex| {
+						if unset_ref {
+							Ok(Val::Str(value.clone()))
+						} else {
+							ex.var_value(&name, sub, false)
+						}
+					})? {
 						Val::Str(s) => s,
 						_ => value,
 					};
@@ -1224,7 +1474,15 @@ impl<'e, 'c> Expander<'e, 'c> {
 						None if *colon => BString::from("parameter null or not set"),
 						None => BString::from("parameter not set"),
 					};
-					return Err(Stop::Fatal(Diag::ParamUnset { name: Self::param_name(p), msg }));
+					// bash names the parameter as written: `x[$i]`, `u[@]`,
+					// `!v` (`parameter_brace_expand_error`).
+					let mut name = Self::unbound_name(unit, p, p.indirect);
+					match p.index {
+						Some(SubIr::At) => name.extend_from_slice(b"[@]"),
+						Some(SubIr::Star) => name.extend_from_slice(b"[*]"),
+						_ => {},
+					}
+					return Err(Stop::Fatal(Diag::ParamUnset { name, msg }));
 				}
 				self.push(sink, v, quoted, rhs)?;
 			},
@@ -1405,7 +1663,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 					None
 				};
 				let q = target.as_ref().unwrap_or(p);
-				let v = self.value(unit, q)?;
+				if matches!(*op, b'a' | b'A') {
+					self.sub_looks = 2;
+				}
+				let v = self.value(unit, q);
+				self.sub_looks = 1;
+				let v = v?;
 				// `set -u`: an unset value is an error, except that `@a` and
 				// `@A` of a whole variable need only some element
 				// (`declare -a a=([1]=x); ${a@a}` is fine, `${a@Q}`,
@@ -1417,8 +1680,54 @@ impl<'e, 'c> Expander<'e, 'c> {
 				let out = self.transform(q, v, *op)?;
 				self.push(sink, out, quoted, rhs)?;
 			},
+			OpIr::BadTransform(text, value, attrs) => {
+				// bash `parameter_brace_transform` without a valid operator.
+				// `set -u` comes first for an unset value, whatever the
+				// operator (`check_unset` exempts `$@` and `$*`). A null value
+				// (unset, or the empty list of `$@`, `$*` or `${a[@]}`) is
+				// nothing unless the operator starts with `a`/`A`; anything
+				// else is a bad substitution, fatal unless the shell is
+				// interactive.
+				let v = self.value(unit, p)?;
+				if matches!(v, Val::Unset) {
+					self.check_unset(unit, p)?;
+				}
+				let null = match &v {
+					Val::Unset => true,
+					Val::List { items, .. } => items.is_empty(),
+					Val::Str(_) => false,
+				};
+				if null && !attrs {
+					self.push(sink, v, quoted, rhs)?;
+					return Ok(());
+				}
+				let interactive = matches!(
+					state::record(
+						self.cx.store,
+						self.vp,
+						crate::bash::store::Key::Misc(crate::bash::store::MiscKey::Interactive)
+					)?,
+					Some(crate::bash::store::Record::Misc(v)) if v.as_slice() == b"1"
+				);
+				let diag = Diag::BadSubst { text: self.bad_text(text, *value) };
+				return Err(if interactive {
+					Stop::Fail(diag)
+				} else {
+					Stop::Fatal(diag)
+				});
+			},
 		}
 		Ok(())
+	}
+
+	/// What a `bad substitution` names: `text`, or in the value of an
+	/// associative array's keyed element the value only (from offset
+	/// `value` of the element's text).
+	fn bad_text(&self, text: &BString, value: Option<u32>) -> BString {
+		value
+			.filter(|_| self.assoc_value)
+			.and_then(|at| text.get(at as usize..))
+			.map_or_else(|| text.clone(), BString::from)
 	}
 
 	/// `${p-…}` and friends: `p` is unset (an empty list counts), or null
@@ -1627,7 +1936,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 		// arithmetic syntax error). Only such text differs from the word.
 		let src = word_source(unit, wi);
 		if src.iter().any(|c| matches!(c, b'\'' | b'\\')) {
-			let n = self.arith(src)?;
+			// An error of the text's own expansion (`$((1/0))` in it) is not
+			// the subscript's: bash reports it as such.
+			let text = self.expand_text(src)?;
+			let n = self.arith_eval(&text).map_err(subscript_error)?;
 			return Ok(BString::from(n.format_into(&mut NumBuffer::new())));
 		}
 		// bash expands no tilde-prefix in an arithmetic subscript (`${b[~]}`
@@ -1637,7 +1949,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 		let Sink::Scalar(text) = sink else {
 			return Ok(BString::default());
 		};
-		let n = self.arith_eval(&text)?;
+		let n = self.arith_eval(&text).map_err(subscript_error)?;
 		Ok(BString::from(n.format_into(&mut NumBuffer::new())))
 	}
 
@@ -1654,9 +1966,11 @@ impl<'e, 'c> Expander<'e, 'c> {
 			{
 				return Ok(BString::from(sub));
 			}
-			return self.expand_arith_text(&subscript_as_arith_text(sub));
+			return self
+				.expand_arith_text(&subscript_as_arith_text(sub), super::TextKind::ArithUnquoted);
 		}
-		let n = self.arith(sub)?;
+		let text = self.expand_text(sub)?;
+		let n = self.arith_eval(&text).map_err(subscript_error)?;
 		Ok(BString::from(n.format_into(&mut NumBuffer::new())))
 	}
 
@@ -1730,10 +2044,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 						.and_then(|s| s.parse().ok())
 						.unwrap_or(0);
 					// A scalar has only `[0]`; an unset or empty array reads as
-					// 0 without the warning `${e[-1]}` gives.
+					// 0 without the warning `${e[-1]}` gives. Bash code's
+					// special `RANDOM` and `SECONDS` are scalars.
+					let special = dynvars::visible(self.k, self.cx.store, self.vp, &name)?.is_some();
 					let (before, empty) =
 						match state::lookup(&self.k.root, self.cx.store, self.vp, &name)? {
-							None => (false, !is_dynamic(&name)),
+							None => (special, !is_dynamic(&name)),
 							Some(v) => match &v.value {
 								VarValue::Str(_) => (true, false),
 								_ => (v.next_index() > 0 && v.next_index() + n < 0, v.next_index() == 0),
@@ -1770,14 +2086,23 @@ impl<'e, 'c> Expander<'e, 'c> {
 
 	/// Run `f` on the value of `p` in place when `p` is a plain set scalar
 	/// reference (`$name` or `$1`, no subscript, not indirect, not a dynamic
-	/// variable) and no replay log is recorded; `None` otherwise (the
-	/// general path copies the value).
+	/// variable nor a name reference to `RANDOM` or `SECONDS`) and no replay
+	/// log is recorded; `None` otherwise (the general path copies the value).
 	fn with_scalar<R>(&mut self, p: &ParamIr, f: impl FnOnce(&[u8]) -> R) -> X<Option<R>> {
 		if self.record || p.indirect || p.index.is_some() {
 			return Ok(None);
 		}
 		match &p.param {
 			ParamRef::Var(name) if !is_dynamic(name) => {
+				// A reference to bash code's special `RANDOM` or `SECONDS`
+				// reads it as the name does ([`Self::var_value`]).
+				if state::may_be_nameref(&self.k.root, self.vp)
+					&& let state::Deref::To { name: target, index: None } =
+						state::deref(&self.k.root, self.cx.store, self.vp, name)?
+					&& dynvars::Special::of(&target).is_some()
+				{
+					return Ok(None);
+				}
 				Ok(state::lookup(&self.k.root, self.cx.store, self.vp, name)?
 					.and_then(Var::as_scalar)
 					.map(f))
@@ -1803,17 +2128,17 @@ impl<'e, 'c> Expander<'e, 'c> {
 		out: &mut Vec<CompoundElem>,
 		globs: Option<&mut Vec<(u32, BString)>>,
 	) -> X<()> {
-		if elems.first().is_some_and(|e| e.key.is_none()) {
-			let assoc = match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
-				state::Deref::Plain => self.is_assoc(name)?,
-				state::Deref::To { name: target, index: None } => self.is_assoc(&target)?,
-				_ => false,
-			};
-			if assoc {
-				return self.kvpair(unit, elems, false, out);
-			}
+		// bash re-parses the list (`parse_string_to_word_list`).
+		super::killed::reparsed(self.k, self.cx, self.vp, self.line);
+		let assoc = match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
+			state::Deref::Plain => self.is_assoc(name)?,
+			state::Deref::To { name: target, index: None } => self.is_assoc(&target)?,
+			_ => false,
+		};
+		if assoc && elems.first().is_some_and(|e| e.key.is_none()) {
+			return self.kvpair(unit, elems, false, out);
 		}
-		self.compound(unit, elems, out, globs)
+		self.compound(unit, elems, out, globs, assoc)
 	}
 
 	/// Key-value pair elements of an associative compound assignment, each
@@ -1889,7 +2214,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 	/// (`readonly a=($1)` with `$1` = `a b c` makes 3 elements). With
 	/// `globs`, the words needing pathname expansion are recorded as
 	/// `(index in out, pattern)` (unless `set -f`); run
-	/// [`super::glob::expand_compound_globs`] on them.
+	/// [`super::glob::expand_compound_globs`] on them. `assoc`: the target
+	/// is an associative array, whose keyed values bash expands as strings
+	/// of their own.
 	#[expect(
 		clippy::iter_with_drain,
 		reason = "the per-word buffers are drained to be reused for the next element"
@@ -1900,6 +2227,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 		elems: &[crate::bash::ir::ElemIr],
 		out: &mut Vec<CompoundElem>,
 		mut globs: Option<&mut Vec<(u32, BString)>>,
+		assoc: bool,
 	) -> X<()> {
 		// One word's fields and glob entries, reused across elements.
 		let mut words = Vec::new();
@@ -1907,8 +2235,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 		for e in elems {
 			if let Some(key) = e.key {
 				let key = self.scalar(unit, &unit.words[key as usize])?;
-				let value = self.scalar(unit, &unit.words[e.value as usize])?;
-				out.push(CompoundElem { key: Some(key), append: e.append, value });
+				let outer = std::mem::replace(&mut self.assoc_value, assoc);
+				let value = self.scalar(unit, &unit.words[e.value as usize]);
+				self.assoc_value = outer;
+				out.push(CompoundElem { key: Some(key), append: e.append, value: value? });
 				continue;
 			}
 			let w = &unit.words[e.value as usize];
@@ -1950,6 +2280,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 		let (Some(Part::Compound(elems)), WordKind::DeclArg) = (w.parts.last(), w.kind) else {
 			return Ok(false);
 		};
+		// bash re-parses the list (`parse_string_to_word_list`).
+		super::killed::reparsed(self.k, self.cx, self.vp, self.line);
 		let mut sink = Sink::Scalar(Vec::new());
 		for part in &w.parts[..w.parts.len() - 1] {
 			self.part(unit, part, &mut sink, false, false)?;
@@ -1969,7 +2301,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 		{
 			self.kvpair(unit, elems, true, out)?;
 		} else {
-			self.compound(unit, elems, out, Some(globs))?;
+			self.compound(unit, elems, out, Some(globs), assoc)?;
 		}
 		Ok(true)
 	}
@@ -2089,7 +2421,14 @@ impl<'e, 'c> Expander<'e, 'c> {
 				},
 				b'u' => {
 					let name = self.cx.host.user().name;
-					lit(&mut out, &name);
+					// bash `get_current_user_info`: a uid without a password
+					// database entry is named so.
+					let shown: &[u8] = if name.is_empty() {
+						b"I have no name!"
+					} else {
+						&name
+					};
+					lit(&mut out, shown);
 				},
 				b'h' | b'H' => {
 					let host = self.cx.host.hostname();
@@ -2242,13 +2581,20 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	/// The plain reference `${!v@op}` turns into: `name` taken from `v`'s
-	/// value; `None` when `v` is no plain variable or names no variable
-	/// name (the general indirection path handles those).
+	/// value; `None` when `v` is a name reference or no plain variable, or
+	/// names no variable name (the general indirection path handles those:
+	/// a reference's `${!r@op}` applies the operator to `${!r}`, the name it
+	/// refers to, and `@a`/`@A` describe the target).
 	fn indirect_target(&mut self, p: &ParamIr) -> X<Option<ParamIr>> {
 		let (ParamRef::Var(n), None) = (&p.param, &p.index) else {
 			return Ok(None);
 		};
 		let n = n.clone();
+		if state::lookup_declared(&self.k.root, self.cx.store, self.vp, &n)?
+			.is_some_and(|v| v.attrs.contains(Attrs::NAMEREF))
+		{
+			return Ok(None);
+		}
 		let Val::Str(target) = self.read_atom(|ex| ex.var_value(&n, None, false))? else {
 			return Ok(None);
 		};
@@ -2370,7 +2716,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				Val::Str(BString::from(self.vp.status.format_into(&mut NumBuffer::new())))
 			},
 			// The recorded `$$`: a nested shell (`bash -c` run in-engine)
-			// keeps its own in its overlay.
+			// keeps its own in its image.
 			ParamRef::ShellPid => match state::record(
 				self.cx.store,
 				self.vp,
@@ -2420,20 +2766,59 @@ impl<'e, 'c> Expander<'e, 'c> {
 		})
 	}
 
+	/// A read of bash code's special `RANDOM` or `SECONDS` (`index` 0, or
+	/// every element when `list`): the lookups bash 5.3.20 makes before
+	/// and after the read for this subscript and [`Self::dyn_op`]
+	/// ([`dynvars::Site::ExpandBefore`]), the read one lookup more. A
+	/// subscript other than 0 names no element.
+	fn special_value(&mut self, s: dynvars::Special, index: Option<&[u8]>, list: bool) -> X<Val> {
+		let sub = match index {
+			_ if list => dynvars::Sub::All,
+			None => dynvars::Sub::None,
+			Some(b"0") => dynvars::Sub::Zero,
+			Some(_) => dynvars::Sub::Other,
+		};
+		let e = dynvars::Expansion { sub, op: self.dyn_op };
+		for _ in 0..dynvars::Site::ExpandBefore(e).lookups() {
+			dynvars::lookup(self.k, self.cx, self.vp, s)?;
+		}
+		let value = dynvars::lookup(self.k, self.cx, self.vp, s)?;
+		for _ in 0..dynvars::Site::ExpandAfter(e).lookups() {
+			dynvars::lookup(self.k, self.cx, self.vp, s)?;
+		}
+		let text = BString::from(value.format_into(&mut NumBuffer::new()));
+		Ok(match sub {
+			dynvars::Sub::None | dynvars::Sub::Zero => Val::Str(text),
+			dynvars::Sub::Other => Val::Unset,
+			dynvars::Sub::All => Val::List { items: vec![text], star: false },
+		})
+	}
+
 	/// Value of variable `name` (element `index`, or every element when
 	/// `list`), including bash's dynamic variables.
 	fn var_value(&mut self, name: &[u8], index: Option<&[u8]>, list: bool) -> X<Val> {
+		if let Some(s) = dynvars::visible(self.k, self.cx.store, self.vp, name)? {
+			return self.special_value(s, index, list);
+		}
 		if let Some(v) = self.dynamic(name)? {
+			let n: i64 = index
+				.and_then(|i| std::str::from_utf8(i).ok()?.parse().ok())
+				.unwrap_or(0);
 			return Ok(match (v, list) {
 				(DynVal::Str(s), true) => Val::List { items: vec![s], star: false },
 				(DynVal::Str(s), false) if index.is_none_or(|i| i == b"0") => Val::Str(s),
+				// A scalar has no element to count back from.
+				(DynVal::Str(_), false) if n < 0 => {
+					self.warn_bad_sub(name);
+					Val::Unset
+				},
 				(DynVal::Str(_), false) => Val::Unset,
 				(DynVal::List(items), true) => Val::List { items, star: false },
 				(DynVal::List(items), false) => {
-					let i: i64 = index
-						.and_then(|i| std::str::from_utf8(i).ok()?.parse().ok())
-						.unwrap_or(0);
-					let i = if i < 0 { items.len() as i64 + i } else { i };
+					let i = if n < 0 { items.len() as i64 + n } else { n };
+					if i < 0 {
+						self.warn_bad_sub(name);
+					}
 					usize::try_from(i)
 						.ok()
 						.and_then(|i| items.get(i).cloned())
@@ -2471,10 +2856,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				if !self_ref {
 					return Ok(Val::Unset);
 				}
-				let global = match self.vp.overlay.as_ref().and_then(|ov| ov.vars.get(name)) {
-					Some(entry) => entry.clone(),
-					None => state::global(self.cx.store, name)?.cloned(),
-				};
+				let global = state::global_in(self.cx.store, self.vp, name)?.cloned();
 				return Ok(global
 					.filter(|v| !v.attrs.contains(Attrs::INVISIBLE) && !v.attrs.contains(Attrs::NAMEREF))
 					.map_or(Val::Unset, |v| plain_element(&v, index, list)));
@@ -2488,21 +2870,30 @@ impl<'e, 'c> Expander<'e, 'c> {
 				};
 				return self.var_value(&target, Some(key.as_slice()), false);
 			},
+			// A reference to bash code's special `RANDOM` or `SECONDS`
+			// reads it as the name does.
+			state::Deref::To { name: target, index: None } => {
+				if let Some(s) = dynvars::visible(self.k, self.cx.store, self.vp, &target)? {
+					return self.special_value(s, index, list);
+				}
+			},
 			state::Deref::To { .. } | state::Deref::Plain => {},
 		}
 		let Some(var) = state::lookup(&self.k.root, self.cx.store, self.vp, name)? else {
 			// A negative subscript of an unset (or declared, unset) array
 			// has no element to count back from: bash warns as for one
-			// past the start (`declare -ar c; ${c[-4]}`).
+			// past the start (`declare -ar c; ${c[-4]}`). Outside a function
+			// `FUNCNAME` is invisible but holds elements to count back from
+			// ([`hidden_funcname_len`](super::callstack::hidden_funcname_len)).
 			if !list
 				&& let Some(i) = index
 				&& i.starts_with(b"-")
 				&& !self.is_assoc(name)?
+				&& super::callstack::hidden_funcname_len(self.cx.store, self.vp, name)?
+					.is_none_or(|len| len + parse_index(i) < 0)
 			{
-				let msg = format!("{}: bad array subscript", name.as_bstr()).into();
-				self
-					.k
-					.diag(self.cx, self.vp, self.line, Diag::Usage { msg });
+				let shown = self.resolved_name(name)?;
+				self.warn_bad_sub(&shown);
 			}
 			return Ok(Val::Unset);
 		};
@@ -2522,20 +2913,59 @@ impl<'e, 'c> Expander<'e, 'c> {
 						.ok()
 						.and_then(|i| i.parse().ok())
 						.unwrap_or(0);
-					let n = if n < 0 { var.next_index() + n } else { n };
+					// bash counts a negative subscript back from the end of an
+					// array; a scalar has none, so it warns and expands to
+					// nothing (`x=abc; ${x[-1]}`), as for one before the start
+					// of an array (`${c[-4]}` of a 2-element array).
+					let n = match &var.value {
+						VarValue::Indexed(_) if n < 0 => var.next_index() + n,
+						_ => n,
+					};
 					if n < 0 {
-						// bash warns and expands to nothing (`${c[-4]}` of a
-						// 2-element array).
-						let msg = format!("{}: bad array subscript", name.as_bstr()).into();
-						self
-							.k
-							.diag(self.cx, self.vp, self.line, Diag::Usage { msg });
+						let shown = self.resolved_name(name)?;
+						self.warn_bad_sub(&shown);
 						return Ok(Val::Unset);
 					}
 					var.index(n)
 						.map_or(Val::Unset, |s| Val::Str(BString::from(s)))
 				}
 			},
+		})
+	}
+
+	/// bash's `name: bad array subscript` for a read of an element `name`
+	/// cannot have, once per lookup the expansion makes
+	/// ([`Self::sub_looks`]).
+	fn warn_bad_sub(&mut self, name: &[u8]) {
+		for _ in 0..self.sub_looks {
+			let msg = format!("{}: bad array subscript", name.as_bstr()).into();
+			self
+				.k
+				.diag(self.cx, self.vp, self.line, Diag::Usage { msg });
+		}
+	}
+
+	/// The variable `name` stands for: a name reference's target (bash
+	/// names it in messages), else `name`.
+	fn resolved_name(&mut self, name: &[u8]) -> X<BString> {
+		Ok(match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
+			state::Deref::To { name: target, index: None } => target,
+			_ => BString::from(name),
+		})
+	}
+
+	/// The variable `${name@a}` and `${name@A}` describe: a name reference's
+	/// target (bash's `find_variable` follows it); `None` when the reference
+	/// names no variable (none set, an array element, a loop).
+	fn described(&mut self, name: &[u8]) -> X<Option<BString>> {
+		if !state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)?
+			.is_some_and(|v| v.attrs.contains(Attrs::NAMEREF))
+		{
+			return Ok(Some(BString::from(name)));
+		}
+		Ok(match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
+			state::Deref::To { name: target, index: None } => Some(target),
+			_ => None,
 		})
 	}
 
@@ -2549,16 +2979,21 @@ impl<'e, 'c> Expander<'e, 'c> {
 
 	/// `${!name}` / `${!a[@]}`.
 	fn indirect(&mut self, unit: &Arc<Unit>, p: &ParamIr) -> X<Val> {
-		// `${!ref}` of a nameref is the name it refers to.
+		// `${!ref}` of a nameref is the name it refers to (bash looks that
+		// variable up: a special one's value function runs).
 		if let (ParamRef::Var(name), None) = (&p.param, &p.index)
 			&& state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)?
 				.is_some_and(|v| v.attrs.contains(Attrs::NAMEREF))
 		{
 			let name = name.clone();
 			return self.read_atom(|ex| {
-				Ok(state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, &name)?
+				let target = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, &name)?
 					.and_then(Var::as_scalar)
-					.map_or(Val::Unset, |s| Val::Str(BString::from(s))))
+					.map(BString::from);
+				if let Some(t) = &target {
+					dynvars::look(ex.k, ex.cx, ex.vp, t, dynvars::Site::Indirect)?;
+				}
+				Ok(target.map_or(Val::Unset, Val::Str))
 			});
 		}
 		// `${!a[@]}` lists the keys; with an operator (`${!v[@]@Q}`) it is an
@@ -2569,6 +3004,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			let name = name.clone();
 			let star = matches!(p.index, Some(SubIr::Star));
 			let v = self.read_atom(|ex| {
+				dynvars::look(ex.k, ex.cx, ex.vp, &name, dynvars::Site::Keys)?;
 				if let Some(table) = dynamic_table(&name) {
 					let items = ex.hash_table(table)?.into_iter().map(|(k, _)| k).collect();
 					return Ok(Val::List { items, star });
@@ -2591,7 +3027,14 @@ impl<'e, 'c> Expander<'e, 'c> {
 			quoted:   p.quoted,
 			braced:   p.braced,
 		};
-		let target = match self.value(unit, &direct)? {
+		let v = self.value(unit, &direct)?;
+		// bash looks a special variable up once more after its value.
+		if let (ParamRef::Var(n), None) = (&p.param, &p.index)
+			&& dynvars::Special::of(n).is_some()
+		{
+			self.effect(|ex| Ok(dynvars::look(ex.k, ex.cx, ex.vp, n, dynvars::Site::Indirect)?))?;
+		}
+		let target = match v {
 			Val::Str(s) => s,
 			Val::List { items, .. } => BString::from(items.join(&b' ')),
 			// bash: an unset variable cannot be followed (`a[7]: invalid
@@ -2670,13 +3113,17 @@ impl<'e, 'c> Expander<'e, 'c> {
 			b'U' => map_val(v, |s| BString::from(s.to_uppercase())),
 			b'L' => map_val(v, |s| BString::from(s.to_lowercase())),
 			b'u' => map_val(v, |s| case_convert(s, CaseIr::Upper, false, None)),
-			// Declared-but-unset variables keep their attributes here.
+			// Declared-but-unset variables keep their attributes here; a name
+			// reference's are its target's.
 			b'a' => {
-				let attrs = match &p.param {
-					ParamRef::Var(n) => {
-						state::lookup_declared(&self.k.root, self.cx.store, self.vp, n)?.map(attr_letters)
-					},
+				let target = match &p.param {
+					ParamRef::Var(n) => self.described(n)?,
 					_ => None,
+				};
+				let attrs = match target {
+					Some(t) => state::lookup_declared(&self.k.root, self.cx.store, self.vp, &t)?
+						.map(attr_letters),
+					None => None,
 				};
 				let attrs = attrs.unwrap_or_default();
 				// One copy per element of `${a[@]@a}`.
@@ -2687,7 +3134,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 					_ => Val::Str(attrs),
 				}
 			},
-			// bash `string_var_assignment` / `array_var_assignment`.
+			// bash `string_var_assignment` / `array_var_assignment`, of a name
+			// reference's target.
 			b'A' => match (&p.param, &p.index) {
 				(ParamRef::At | ParamRef::Star, _) => {
 					let Val::List { items, .. } = v else {
@@ -2700,21 +3148,26 @@ impl<'e, 'c> Expander<'e, 'c> {
 					}
 					Val::Str(out)
 				},
-				(ParamRef::Var(name), Some(SubIr::At | SubIr::Star)) => {
+				(ParamRef::Var(name), sub) => {
+					let Some(name) = self.described(name)? else {
+						return Ok(Val::Unset);
+					};
 					let Some(var) =
-						state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)?.cloned()
+						state::lookup_declared(&self.k.root, self.cx.store, self.vp, &name)?.cloned()
 					else {
 						return Ok(Val::Unset);
 					};
-					let mut out = Vec::new();
-					super::builtins::declare_line(name, Some(&var), &mut out);
-					Val::Str(BString::from(out))
-				},
-				(ParamRef::Var(name), _) => {
-					let Some(var) =
-						state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)?.cloned()
-					else {
-						return Ok(Val::Unset);
+					let whole = matches!(sub, Some(SubIr::At | SubIr::Star));
+					// A scalar's `${x[@]@A}` is its `${x@A}`.
+					if whole && !matches!(var.value, VarValue::Str(_)) {
+						let mut out = Vec::new();
+						super::builtins::declare_line(&name, Some(&var), &mut out);
+						return Ok(Val::Str(BString::from(out)));
+					}
+					let value = match v {
+						Val::Str(s) => Some(s),
+						Val::List { items, .. } if whole => items.into_iter().next(),
+						_ => None,
 					};
 					let letters = attr_letters(&var);
 					let mut out = BString::default();
@@ -2723,14 +3176,14 @@ impl<'e, 'c> Expander<'e, 'c> {
 						out.extend_from_slice(&letters);
 						out.push(b' ');
 					}
-					match v {
-						Val::Str(s) => {
-							out.extend_from_slice(name);
+					match value {
+						Some(s) => {
+							out.extend_from_slice(&name);
 							out.push(b'=');
 							out.extend_from_slice(&quote::single(&s));
 						},
-						_ if !letters.is_empty() => out.extend_from_slice(name),
-						_ => return Ok(Val::Unset),
+						None if !letters.is_empty() => out.extend_from_slice(&name),
+						None => return Ok(Val::Unset),
 					}
 					Val::Str(out)
 				},
@@ -2756,6 +3209,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 				else {
 					return Ok(Val::Unset);
 				};
+				// A scalar's one value, quoted as `@Q` quotes it.
+				if matches!(var.value, VarValue::Str(_)) {
+					return Ok(map_val(v, quote::single));
+				}
 				let assoc = matches!(var.value, VarValue::Assoc(_));
 				let pairs: Vec<(BString, BString)> = var.keys().into_iter().zip(var.values()).collect();
 				if op == b'K' {
@@ -2860,25 +3317,100 @@ fn hash_table(
 }
 
 /// bash's dynamic variables, computed on every read (`line` is `$LINENO`);
-/// `None` for any other name.
+/// `None` for any other name; for a value cell `unset` removed (a plain
+/// variable from then on, [`Kernel::cell_plain`]); and for a value cell a
+/// visible local or temporary of the name hides, which is that one's plain
+/// variable (`make_local_variable` and `assign_in_env` copy no value
+/// function), as for `RANDOM` and `SECONDS` ([`dynvars::visible`]). A
+/// value-cell variable keeps what was computed as its value, which
+/// `declare -p` and `set` list ([`dynvars::keep_cell`]).
 fn dynamic_value(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
-	vp: &Vproc,
+	vp: &mut Vproc,
+	line: u32,
+	name: &[u8],
+) -> Result<Option<DynVal>, StoreError> {
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& let Some(i) = dynvars::cell_index(name)
+		&& (k.cell_plain(vp, i)
+			|| state::lookup_declared_scoped(&k.root, cx.store, vp, name)?
+				.1
+				.is_some())
+	{
+		return Ok(None);
+	}
+	let v = dynamic_compute(k, cx, vp, line, name)?;
+	if let Some(v) = &v
+		&& dynvars::cell_attrs(name).is_some()
+	{
+		dynvars::keep_cell(k, cx.store, vp, name, v.to_value())?;
+	}
+	Ok(v)
+}
+
+/// `declare -p NAME` of bash's dynamic variable `name`: its lookup (a
+/// value-cell variable keeps the result, [`dynvars::keep_cell`]), and the
+/// variable to print for one that keeps none (the call-stack arrays,
+/// `PIPESTATUS` once a command's status is recorded). `None` for another
+/// name, in zsh code, and for a value cell (its record is printed).
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+pub fn look_dynamic(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<Option<Var>, StoreError> {
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Bash || !is_dynamic(name) {
+		return Ok(None);
+	}
+	if matches!(name, b"BASH_ARGC" | b"BASH_ARGV") {
+		super::callstack::read_base(k, cx.store, vp)?;
+	}
+	let line = super::exec::current_line(vp);
+	let v = dynamic_value(k, cx, vp, line, name)?;
+	if dynvars::cell_attrs(name).is_some() {
+		return Ok(None);
+	}
+	Ok(match v {
+		Some(v @ DynVal::List(_))
+			if !(name == b"PIPESTATUS" && matches!(&v, DynVal::List(l) if l.is_empty())) =>
+		{
+			Some(Var { attrs: Attrs::INDEXED, value: v.into_value() })
+		},
+		Some(v @ DynVal::Assoc(_)) => Some(Var { attrs: Attrs::ASSOC, value: v.into_value() }),
+		_ => None,
+	})
+}
+
+/// [`dynamic_value`] without the cell.
+fn dynamic_compute(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
 	line: u32,
 	name: &[u8],
 ) -> Result<Option<DynVal>, StoreError> {
 	Ok(Some(match name {
+		// Bash code's `RANDOM` and `SECONDS` are variables with value
+		// functions: [`Expander::var_value`] reads them while they are
+		// special ([`dynvars`]); after `unset` or an array assignment, or
+		// with a local or temporary of the name in scope, they are plain.
+		b"RANDOM" | b"SECONDS" if vp.mode.dialect() == crate::bash::ids::Dialect::Bash => {
+			return Ok(None);
+		},
 		b"RANDOM" => {
-			DynVal::Str(BString::from(k.next_random(cx.store).format_into(&mut NumBuffer::new())))
+			DynVal::Str(BString::from(k.next_random(cx, vp).format_into(&mut NumBuffer::new())))
 		},
 		b"SRANDOM" => DynVal::Str(BString::from(
 			((cx.host.random() & 0xffff_ffff) as u32).format_into(&mut NumBuffer::new()),
 		)),
-		b"SECONDS" => {
-			let s = cx.host.now_ns().saturating_sub(k.start_ns) / 1_000_000_000;
-			DynVal::Str(BString::from(s.format_into(&mut NumBuffer::new())))
-		},
+		b"SECONDS" => DynVal::Str(BString::from(
+			k.seconds_now(vp, cx.host.now_ns())
+				.format_into(&mut NumBuffer::new()),
+		)),
 		b"EPOCHSECONDS" => {
 			DynVal::Str(BString::from(cx.host.wall().secs.format_into(&mut NumBuffer::new())))
 		},
@@ -2891,7 +3423,22 @@ fn dynamic_value(
 		b"BASH_CMDS" => DynVal::Assoc(hash_table(k, cx, vp, crate::bash::store::Table::CmdHash)?),
 		b"BASH_ALIASES" => DynVal::Assoc(hash_table(k, cx, vp, crate::bash::store::Table::Alias)?),
 		b"DIRSTACK" => DynVal::List(super::builtins::dirstack::dirstack_value(cx.store, vp)?),
-		b"BASHPID" => DynVal::Str(BString::from(vp.vpid.0.format_into(&mut NumBuffer::new()))),
+		// bash: the shell's own process outside a subshell, `$$`; a
+		// subshell's own (here its vpid). A nested in-engine shell's `$$` is
+		// its vpid already. While a command's redirections are expanded in
+		// its child ([`Kernel::redirs_child_pid`]), the child's.
+		b"BASHPID" => DynVal::Str(match (k.redirs_child_pid, vp.parent) {
+			(Some(pid), _) => BString::from(pid.0.format_into(&mut NumBuffer::new())),
+			(None, None) => match state::record(
+				cx.store,
+				vp,
+				crate::bash::store::Key::Misc(crate::bash::store::MiscKey::ShellPid),
+			)? {
+				Some(crate::bash::store::Record::Misc(v)) => v.clone(),
+				_ => BString::from(k.shell_pid.format_into(&mut NumBuffer::new())),
+			},
+			(None, Some(_)) => BString::from(vp.vpid.0.format_into(&mut NumBuffer::new())),
+		}),
 		b"BASH_SUBSHELL" => {
 			DynVal::Str(BString::from(super::subshell_depth(vp).format_into(&mut NumBuffer::new())))
 		},
@@ -2945,6 +3492,35 @@ enum DynVal {
 	List(Vec<BString>),
 	/// `(key, value)` pairs in bash's hash-table order.
 	Assoc(Vec<(BString, BString)>),
+}
+
+impl DynVal {
+	/// The value as a variable holds it.
+	fn into_value(self) -> VarValue {
+		match self {
+			Self::Str(s) => VarValue::Str(s),
+			Self::List(items) => {
+				VarValue::Indexed(items.into_iter().zip(0i64..).map(|(v, i)| (i, v)).collect())
+			},
+			Self::Assoc(pairs) => VarValue::Assoc(pairs.into_iter().collect()),
+		}
+	}
+
+	/// [`Self::into_value`] of a copy.
+	fn to_value(&self) -> VarValue {
+		match self {
+			Self::Str(s) => VarValue::Str(s.clone()),
+			Self::List(items) => VarValue::Indexed(
+				items
+					.iter()
+					.cloned()
+					.zip(0i64..)
+					.map(|(v, i)| (i, v))
+					.collect(),
+			),
+			Self::Assoc(pairs) => VarValue::Assoc(pairs.iter().cloned().collect()),
+		}
+	}
 }
 
 /// The dynamic associative arrays: the table each one shows.
@@ -3348,6 +3924,84 @@ pub struct CompoundElem {
 	pub append: bool,
 	/// The value (one word of an unkeyed element).
 	pub value:  BString,
+}
+
+/// Whether bash re-parses text of `p` through its reader as it expands it,
+/// whether or not it expands that text: `extract_dollar_brace_string` hands
+/// each `$( )`, `${ ;}`, `${| ;}`, `<( )` and `>( )` of the `${ … }` to
+/// `xparse_dolparen`, and each `$( )` of `$(( ))` text through
+/// `extract_delimited_string`, at any depth of nested parameters; a
+/// backquote and `$(( ))` text without one are not ([`Part::Comsub`]'s
+/// `text`). So a job is reported before an operand bash does not expand
+/// (`${x:-$( )}` with `x` set).
+fn param_reparsed(unit: &Unit, p: &ParamIr) -> bool {
+	let index = match p.index {
+		Some(SubIr::Expr(w)) => Some(w),
+		_ => None,
+	};
+	let words: [Option<u32>; 2] = match &p.op {
+		OpIr::Default { word, .. } | OpIr::Assign { word, .. } | OpIr::Alt { word, .. } => {
+			[Some(*word), None]
+		},
+		OpIr::Error { word, .. } => [*word, None],
+		OpIr::Trim { pat, .. } => [Some(*pat), None],
+		OpIr::Replace { pat, rep, .. } => [Some(*pat), *rep],
+		OpIr::Case { pat, .. } => [*pat, None],
+		OpIr::None
+		| OpIr::Length
+		| OpIr::Indirect
+		| OpIr::PrefixNames { .. }
+		| OpIr::Substr { .. }
+		| OpIr::Transform(_)
+		| OpIr::BadTransform(..) => [None, None],
+	};
+	std::iter::once(index)
+		.chain(words)
+		.flatten()
+		.any(|w| word_reparsed(unit, w))
+}
+
+/// Whether word `w` of `unit` holds text bash re-parses ([`param_reparsed`]).
+fn word_reparsed(unit: &Unit, w: u32) -> bool {
+	unit.words.get(w as usize).is_some_and(|word| {
+		word.parts.iter().any(|part| match part {
+			Part::Comsub { text: Some(_), .. } | Part::ProcSub { .. } => true,
+			Part::Arith { text, .. } => arith_reparsed(text),
+			Part::Param(inner) => param_reparsed(unit, inner),
+			_ => false,
+		})
+	})
+}
+
+/// Whether `$(( ))` text `text` holds a `$( )`, `${ ;}` or `${| ;}`, which
+/// bash re-parses as it extracts the text (`extract_delimited_string`'s
+/// `SX_COMMAND` case); a backslash quotes the next byte, single quotes their
+/// text.
+fn arith_reparsed(text: &[u8]) -> bool {
+	let mut i = 0;
+	while let Some(&c) = text.get(i) {
+		match c {
+			b'\\' => i += 2,
+			b'\'' => {
+				i += 1
+					+ text[i + 1..]
+						.iter()
+						.position(|&b| b == b'\'')
+						.map_or(text.len(), |n| n + 1);
+			},
+			b'$' => {
+				match (text.get(i + 1), text.get(i + 2)) {
+					(Some(b'('), Some(b'(')) => {},
+					(Some(b'('), _) => return true,
+					(Some(b'{'), Some(b' ' | b'\t' | b'\n' | b'|')) => return true,
+					_ => {},
+				}
+				i += 1;
+			},
+			_ => i += 1,
+		}
+	}
+	false
 }
 
 /// The `(…)` text a declaration builtin re-reads: each value (and key)
@@ -3773,15 +4427,55 @@ fn lone_param(w: &Word) -> Option<&ParamIr> {
 	}
 }
 
+/// An indexed array subscript's arithmetic error is a subscript error, as
+/// bash's `array_expand_index` treats it: the same text, but bash runs
+/// `top_level_cleanup` before it jumps ([`Diag::ArithSubscript`]).
+fn subscript_error(e: Stop) -> Stop {
+	match e {
+		Stop::Fail(Diag::Arith { expr, msg, token }) => {
+			Stop::Fail(Diag::ArithSubscript { expr, msg, token })
+		},
+		Stop::Fatal(Diag::Arith { expr, msg, token }) => {
+			Stop::Fatal(Diag::ArithSubscript { expr, msg, token })
+		},
+		other => other,
+	}
+}
+
 /// Evaluate already-expanded arithmetic text (`let`, `declare -i`
-/// values, array subscripts set by builtins).
+/// values, array subscripts set by builtins). Under
+/// [`Ctx::arith_once`](super::builtins::Ctx::arith_once) a run again takes
+/// the first run's result instead, so the text's own assignments
+/// (`w++`) and `RANDOM` draws happen once; a result the first run did
+/// not reach (an error) is evaluated.
 pub fn arith_value(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &mut Vproc,
 	text: &[u8],
 ) -> Result<i64, Diag> {
-	let mut env = Vars { k, cx, vp, prefix: None, expanded: false };
+	let Some(replay) = k.arith_replay.as_mut().filter(|r| !r.inside) else {
+		return arith_eval(k, cx, vp, text);
+	};
+	if let Some(&n) = replay.values.get(replay.next) {
+		replay.next += 1;
+		return Ok(n);
+	}
+	replay.inside = true;
+	let res = arith_eval(k, cx, vp, text);
+	if let Some(replay) = k.arith_replay.as_mut() {
+		replay.inside = false;
+		if let Ok(n) = res {
+			replay.values.push(n);
+			replay.next += 1;
+		}
+	}
+	res
+}
+
+fn arith_eval(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, text: &[u8]) -> Result<i64, Diag> {
+	let mut env =
+		Vars { k, cx, vp, prefix: None, expanded: false, element: dynvars::Site::ArithElement };
 	arith::eval(text, &mut env).map_err(Diag::from)
 }
 
@@ -3817,7 +4511,7 @@ pub fn expand_subscript(
 	let mut ex = Expander::new(k, cx, vp, log, true, line);
 	ex.cursor = *cursor;
 	let res = if assoc {
-		ex.expand_arith_text(&subscript_as_arith_text(text))
+		ex.expand_arith_text(&subscript_as_arith_text(text), super::TextKind::ArithUnquoted)
 	} else {
 		ex.expand_text(text).map(|t| BString::from(t.into_owned()))
 	};
@@ -3832,7 +4526,8 @@ pub fn expand_subscript(
 /// and value, an unkeyed word split into fields; for an associative
 /// array (`assoc`) whose list starts without `[key]=`, each word expanded
 /// once and left unkeyed for the builtin to pair (bash defers to
-/// `assign_assoc_from_kvlist`).
+/// `assign_assoc_from_kvlist`). The inner `Err` is the parser's refusal of
+/// the text (bash's `parse_string_to_word_list` fails).
 ///
 /// `log`/`cursor` replay command substitutions as in
 /// [`expand_subscript`]: [`Stop::Sub`] parks the builtin, which re-runs.
@@ -3847,19 +4542,21 @@ pub fn compound_string(
 	cursor: &mut usize,
 	text: &[u8],
 	assoc: bool,
-) -> Result<Vec<CompoundElem>, Stop> {
+) -> Result<Result<Vec<CompoundElem>, TextError>, Stop> {
+	super::killed::reparsed(k, cx, vp, line);
 	let mode = super::exec::mode_of(vp);
-	let unit = k
-		.engine
-		.text_unit(
-			text,
-			super::TextKind::Compound,
-			mode,
-			k.mask.contains(crate::bash::event::EventKind::UnitCompiled),
-		)
-		.map_err(|e| Stop::Fail(Diag::Syntax { msg: e.msg }))?;
+	let unit = match k.engine.text_unit(
+		text,
+		super::TextKind::Compound,
+		mode,
+		k.mask.contains(crate::bash::event::EventKind::UnitCompiled),
+	) {
+		Ok(unit) => unit,
+		Err(e) if e.by == Refusal::Engine => return Err(Stop::Fail(Diag::Syntax { msg: e.msg })),
+		Err(e) => return Ok(Err(e)),
+	};
 	let Some(Part::Compound(elems)) = unit.words.last().and_then(|w| w.parts.first()) else {
-		return Ok(Vec::new());
+		return Ok(Ok(Vec::new()));
 	};
 	let mut out = Vec::with_capacity(elems.len());
 	let mut globs = Vec::new();
@@ -3868,7 +4565,7 @@ pub fn compound_string(
 	let res = if assoc && elems.first().is_some_and(|e| e.key.is_none()) {
 		ex.kvpair(&unit, elems, true, &mut out)
 	} else {
-		ex.compound(&unit, elems, &mut out, Some(&mut globs))
+		ex.compound(&unit, elems, &mut out, Some(&mut globs), assoc)
 	};
 	*cursor = ex.cursor;
 	res?;
@@ -3877,7 +4574,7 @@ pub fn compound_string(
 			what: "pathname expansion in a compound array value given as a string".into(),
 		}));
 	}
-	Ok(out)
+	Ok(Ok(out))
 }
 
 /// `((…))`'s evaluation of text with nothing to expand (no `$`, backquote,
@@ -3889,7 +4586,8 @@ pub fn arith_command(
 	vp: &mut Vproc,
 	text: &[u8],
 ) -> Result<i64, Diag> {
-	let mut env = Vars { k, cx, vp, prefix: Some("(("), expanded: false };
+	let mut env =
+		Vars { k, cx, vp, prefix: Some("(("), expanded: false, element: dynvars::Site::ArithElement };
 	arith::eval(text, &mut env).map_err(Diag::from)
 }
 
@@ -3903,7 +4601,7 @@ pub fn arith_let(
 	text: &[u8],
 	expanded: bool,
 ) -> Result<i64, Diag> {
-	let mut env = Vars { k, cx, vp, prefix: None, expanded };
+	let mut env = Vars { k, cx, vp, prefix: None, expanded, element: dynvars::Site::LetElement };
 	arith::eval(text, &mut env).map_err(Diag::from)
 }
 
@@ -3916,6 +4614,9 @@ struct Vars<'v, 'c> {
 	prefix:   Option<&'static str>,
 	/// The text is expanded already (`let` with `assoc_expand_once`).
 	expanded: bool,
+	/// The lookups an element assignment makes of a special variable
+	/// before it becomes a plain array: `let`'s or another evaluation's.
+	element:  dynvars::Site,
 }
 
 impl arith::Env for Vars<'_, '_> {
@@ -3939,6 +4640,7 @@ impl arith::Env for Vars<'_, '_> {
 			},
 			Err(Stop::Fail(d) | Stop::Fatal(d)) => d,
 			Err(Stop::Store(_)) => Diag::StoreFailed,
+			Err(Stop::ForkFailed) => Diag::ForkFailed,
 			Err(Stop::Sub { .. } | Stop::ZshSub { .. } | Stop::MathCall(_)) => Diag::Unsupported {
 				what: "command substitution in a subscript met during arithmetic evaluation".into(),
 			},
@@ -3963,13 +4665,16 @@ impl arith::Env for Vars<'_, '_> {
 		let line = super::exec::current_line(self.vp);
 		let mut log = Vec::new();
 		let mut ex = Expander::new(self.k, self.cx, self.vp, &mut log, false, line);
-		let diag = match ex.expand_arith_text(&subscript_as_arith_text(key)) {
+		let diag = match ex
+			.expand_arith_text(&subscript_as_arith_text(key), super::TextKind::ArithUnquoted)
+		{
 			Ok(v) => return Ok(v),
 			Err(Stop::Fail(Diag::Unbound { name }) | Stop::Fatal(Diag::Unbound { name })) => {
 				return Err(arith::Error::Unbound { name });
 			},
 			Err(Stop::Fail(d) | Stop::Fatal(d)) => d,
 			Err(Stop::Store(_)) => Diag::StoreFailed,
+			Err(Stop::ForkFailed) => Diag::ForkFailed,
 			Err(Stop::Sub { .. } | Stop::ZshSub { .. } | Stop::MathCall(_)) => Diag::Unsupported {
 				what: "command substitution in a subscript met during arithmetic evaluation".into(),
 			},
@@ -3995,28 +4700,58 @@ impl arith::Env for Vars<'_, '_> {
 		name: &[u8],
 		index: Option<&[u8]>,
 	) -> Result<Option<arith::Value>, arith::Error> {
-		// `$((RANDOM))`, `$((LINENO))`: dynamic variables are computed here
-		// too.
+		// Bash code's special `RANDOM` and `SECONDS` ([`dynvars`]).
+		match dynvars::visible(self.k, self.cx.store, self.vp, name) {
+			Ok(Some(s)) => return self.special_read(s, index),
+			Ok(None) => {},
+			Err(e) => return Err(self.store_failed(e)),
+		}
+		// `$((LINENO))`: dynamic variables are computed here too.
 		if is_dynamic(name) {
 			let line = super::exec::current_line(self.vp);
 			if let Ok(Some(v)) = dynamic_value(self.k, self.cx, self.vp, line, name) {
-				let text = match v {
-					DynVal::Str(s) => index.is_none_or(|i| i == b"0").then_some(s),
+				let n: i64 = index
+					.and_then(|i| std::str::from_utf8(i).ok()?.parse().ok())
+					.unwrap_or(0);
+				// A negative index counts back from the end of an array; a
+				// scalar has none (as for [`arith_element`]).
+				let (text, bad) = match v {
+					DynVal::Str(s) => (index.is_none_or(|i| i == b"0").then_some(s), n < 0),
 					DynVal::List(items) => {
-						let i: usize = index
-							.and_then(|i| std::str::from_utf8(i).ok()?.parse().ok())
-							.unwrap_or(0);
-						items.into_iter().nth(i)
+						let i = if n < 0 { items.len() as i64 + n } else { n };
+						(
+							usize::try_from(i)
+								.ok()
+								.and_then(|i| items.into_iter().nth(i)),
+							i < 0,
+						)
 					},
 					DynVal::Assoc(pairs) => {
 						let key = index.unwrap_or(b"0");
-						pairs
+						let v = pairs
 							.into_iter()
 							.find(|(k, _)| k.as_slice() == key)
-							.map(|(_, v)| v)
+							.map(|(_, v)| v);
+						(v, false)
 					},
 				};
+				if bad {
+					self.warn_bad_sub(name);
+				}
 				return Ok(text.map(|t| arith::Value::of(&t)));
+			}
+			// Outside a function `FUNCNAME` is invisible, but a negative
+			// subscript counts back from the elements it holds
+			// ([`hidden_funcname_len`](super::callstack::hidden_funcname_len)):
+			// `$((FUNCNAME[-1]))` in a script file reads an unset element,
+			// silently.
+			if let Some(i) = index
+				&& i.first() == Some(&b'-')
+				&& let Ok(Some(len)) =
+					super::callstack::hidden_funcname_len(self.cx.store, self.vp, name)
+				&& len + parse_index(i) >= 0
+			{
+				return self.unbound_checked(name, None);
 			}
 		}
 		// One walk for a variable that is no name reference (the common
@@ -4027,19 +4762,40 @@ impl arith::Env for Vars<'_, '_> {
 		let target = if declared.is_some_and(|v| v.attrs.contains(Attrs::NAMEREF)) {
 			state::deref(&self.k.root, self.cx.store, self.vp, name).unwrap_or(state::Deref::Plain)
 		} else {
-			let value = declared
-				.filter(|v| !v.attrs.contains(Attrs::INVISIBLE))
-				.and_then(|v| arith_element(v, index))
-				.map(arith::Value::of);
+			let unset = declared.is_none_or(|v| v.attrs.contains(Attrs::INVISIBLE));
+			let (text, bad) = arith_element(declared, index);
+			let value = text.map(arith::Value::of);
+			if bad {
+				// Under `set -u` an unset variable is the unbound error, not
+				// the warning (bash `expr_streval` checks it first).
+				if unset {
+					self.nounset_error(name)?;
+				}
+				self.warn_bad_sub(name);
+			}
 			return self.unbound_checked(name, value);
 		};
+		// A reference to a special variable reads it as the name does.
+		if let state::Deref::To { name: t, index: None } = &target {
+			match dynvars::visible(self.k, self.cx.store, self.vp, t) {
+				Ok(Some(s)) => return self.special_read(s, index),
+				Ok(None) => {},
+				Err(e) => return Err(self.store_failed(e)),
+			}
+		}
 		let (name, index) = deref_target(&target, name, index);
-		let var = state::lookup(&self.k.root, self.cx.store, self.vp, name)
+		let var = state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)
 			.ok()
 			.flatten();
-		let value = var
-			.and_then(|v| arith_element(v, index))
-			.map(arith::Value::of);
+		let unset = var.is_none_or(|v| v.attrs.contains(Attrs::INVISIBLE));
+		let (text, bad) = arith_element(var, index);
+		let value = text.map(arith::Value::of);
+		if bad {
+			if unset {
+				self.nounset_error(name)?;
+			}
+			self.warn_bad_sub(name);
+		}
 		self.unbound_checked(name, value)
 	}
 
@@ -4047,8 +4803,42 @@ impl arith::Env for Vars<'_, '_> {
 		let target =
 			state::deref(&self.k.root, self.cx.store, self.vp, name).unwrap_or(state::Deref::Plain);
 		let (name, index) = deref_target(&target, name, index);
+		// A negative index of bash's dynamic `LINENO`, `PIPESTATUS`, …
+		// counts back from its elements (a scalar's one).
+		let dynamic_next = match index {
+			Some(i) if i.first() == Some(&b'-') && is_dynamic(name) => {
+				dynamic_elements(self.k, self.cx, self.vp, name)
+					.ok()
+					.flatten()
+					.map(|(items, list)| if list { items.len() as i64 } else { 1 })
+			},
+			_ => None,
+		};
 		let mut buf = NumBuffer::new();
 		let text = value.format_into(&mut buf).as_bytes();
+		// bash's arithmetic assignment is `bind_int_variable`: it looks a
+		// special `RANDOM` or `SECONDS` up first (through a reference
+		// twice), then runs its assignment function as `NAME=` does; an
+		// element makes it a plain array first ([`dynvars`]).
+		let special = match dynvars::visible(self.k, self.cx.store, self.vp, name) {
+			Ok(s) => s.is_some(),
+			Err(e) => return Err(self.store_failed(e)),
+		};
+		if special {
+			let res = if index.is_some() {
+				dynvars::to_plain(self.k, self.cx, self.vp, name, Some(self.element))
+			} else {
+				let site = if matches!(target, state::Deref::To { .. }) {
+					dynvars::Site::NamerefAssign
+				} else {
+					dynvars::Site::ArithAssign
+				};
+				dynvars::look(self.k, self.cx, self.vp, name, site)
+			};
+			if let Err(e) = res {
+				return Err(self.store_failed(e));
+			}
+		}
 		let cur = state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)
 			.ok()
 			.flatten();
@@ -4065,6 +4855,52 @@ impl arith::Env for Vars<'_, '_> {
 			arith::Env::warn(self, Diag::InvalidIdent { name: BString::from(text) });
 			return Ok(());
 		}
+		if special && index.is_none() {
+			let lhs = super::builtins::Lhs { name, index: None, append: false };
+			let value = super::proc::AssignValue::Scalar(BString::from(text));
+			super::builtins::set_value(self.k, self.cx, self.vp, lhs, value, Level::Dynamic)
+				.map_err(|d| arith::Error::Expand { diag: Box::new(d) })?;
+			super::builtins::emit_assignment(self.k, self.cx, self.vp, name, Level::Dynamic);
+			return Ok(());
+		}
+		// A negative index counts back from the end of an indexed array; a
+		// scalar, declared but unset too, is its element 0 (bash's
+		// `assign_array_element` takes the variable `find_variable` finds,
+		// which may be invisible). Before an array's start, or of an
+		// unset variable, it names no element: bash reports `name[i]: bad
+		// array subscript` and assigns nothing.
+		let mut counted = NumBuffer::new();
+		let assoc = cur
+			.is_some_and(|v| matches!(v.value, VarValue::Assoc(_)) || v.attrs.contains(Attrs::ASSOC));
+		let index = match index {
+			Some(i) if i.first() == Some(&b'-') && !assoc => {
+				let n: i64 = std::str::from_utf8(i)
+					.ok()
+					.and_then(|s| s.parse().ok())
+					.unwrap_or(0);
+				let next = match cur {
+					// A name reference here names no variable (an unset one:
+					// `deref` gave `Plain`); bash's `find_variable` finds none,
+					// so the subscript names no element.
+					Some(v) if v.attrs.contains(Attrs::NAMEREF) => None,
+					Some(v) if matches!(v.value, VarValue::Str(_)) => Some(1),
+					Some(v) => Some(v.next_index()),
+					None => dynamic_next,
+				};
+				match next.map(|next| next + n) {
+					Some(j) if j >= 0 => Some(j.format_into(&mut counted).as_bytes()),
+					_ => {
+						let mut shown = BString::from(name);
+						shown.push(b'[');
+						shown.extend_from_slice(i);
+						shown.push(b']');
+						arith::Env::warn(self, Diag::BadSubscript { shown });
+						return Ok(());
+					},
+				}
+			},
+			other => other,
+		};
 		// In place where the variable is bound (`edit_var` at the dynamic
 		// level is where `lookup_declared` found it): the store gets the
 		// element or value, not a copy of the variable (an array element
@@ -4116,11 +4952,57 @@ impl arith::Env for Vars<'_, '_> {
 		self.k.arith_recent.get(text, self.k.engine.arith())
 	}
 
+	/// Whether `name` is an associative array, a declared empty one too;
+	/// a name reference answers for its target (`declare -n r=A;
+	/// $((r[@]))` reads `A`'s key `@`).
 	fn is_assoc(&mut self, name: &[u8]) -> bool {
-		state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)
+		let assoc = |v: &Var| matches!(v.value, VarValue::Assoc(_)) || v.attrs.contains(Attrs::ASSOC);
+		let Some((is_ref, is_assoc)) =
+			state::lookup_declared(&self.k.root, self.cx.store, self.vp, name)
+				.ok()
+				.flatten()
+				.map(|v| (v.attrs.contains(Attrs::NAMEREF), assoc(v)))
+		else {
+			return false;
+		};
+		if !is_ref {
+			return is_assoc;
+		}
+		match state::deref(&self.k.root, self.cx.store, self.vp, name) {
+			Ok(state::Deref::To { name: t, index: None }) => {
+				state::lookup_declared(&self.k.root, self.cx.store, self.vp, &t)
+					.ok()
+					.flatten()
+					.is_some_and(assoc)
+			},
+			_ => false,
+		}
+	}
+
+	fn check_set(&mut self, name: &[u8]) -> Result<(), arith::Error> {
+		if is_dynamic(name) {
+			// Outside a function `FUNCNAME` is invisible, so unset
+			// (`set -u; $((FUNCNAME[@]))` is `FUNCNAME: unbound variable`).
+			if matches!(
+				super::callstack::hidden_funcname_len(self.cx.store, self.vp, name),
+				Ok(Some(_))
+			) {
+				self.nounset_error(name)?;
+			}
+			return Ok(());
+		}
+		let target = match state::deref(&self.k.root, self.cx.store, self.vp, name) {
+			Ok(state::Deref::To { name: t, index: None }) => t,
+			_ => BString::from(name),
+		};
+		let unset = state::lookup_declared(&self.k.root, self.cx.store, self.vp, &target)
 			.ok()
 			.flatten()
-			.is_some_and(|v| matches!(v.value, VarValue::Assoc(_)) || v.attrs.contains(Attrs::ASSOC))
+			.is_none_or(|v| v.attrs.contains(Attrs::INVISIBLE));
+		if unset {
+			self.nounset_error(name)?;
+		}
+		Ok(())
 	}
 }
 
@@ -4140,21 +5022,42 @@ fn func_binds(
 	Ok(false)
 }
 
-/// The text of `v` (element `index`) arithmetic evaluates.
-fn arith_element<'v>(v: &'v Var, index: Option<&[u8]>) -> Option<&'v [u8]> {
-	match index {
-		None => v.as_scalar(),
-		Some(i) => {
-			if let VarValue::Assoc(_) = &v.value {
-				v.key(i)
-			} else {
-				let n: i64 = std::str::from_utf8(i)
-					.ok()
-					.and_then(|s| s.parse().ok())
-					.unwrap_or(0);
-				v.index(n)
-			}
+/// An evaluated subscript (decimal text) as a number; 0 when it is none.
+fn parse_index(i: &[u8]) -> i64 {
+	std::str::from_utf8(i)
+		.ok()
+		.and_then(|s| s.parse().ok())
+		.unwrap_or(0)
+}
+
+/// The text of `v` (element `index`) arithmetic evaluates, from the
+/// declared variable `v` (`None`: undeclared), and whether the index names
+/// no element bash can count back to: a negative index counts back from
+/// the end of an indexed array, but one before its start, or any of a
+/// scalar or an unset variable, reads as unset and bash warns `name: bad
+/// array subscript` (`array_value_internal`).
+fn arith_element<'v>(v: Option<&'v Var>, index: Option<&[u8]>) -> (Option<&'v [u8]>, bool) {
+	let assoc =
+		v.is_some_and(|v| matches!(v.value, VarValue::Assoc(_)) || v.attrs.contains(Attrs::ASSOC));
+	let v = v.filter(|v| !v.attrs.contains(Attrs::INVISIBLE));
+	let Some(i) = index else {
+		return (v.and_then(Var::as_scalar), false);
+	};
+	if assoc {
+		return (v.and_then(|v| v.key(i)), false);
+	}
+	let n: i64 = std::str::from_utf8(i)
+		.ok()
+		.and_then(|s| s.parse().ok())
+		.unwrap_or(0);
+	if n >= 0 {
+		return (v.and_then(|v| v.index(n)), false);
+	}
+	match v {
+		Some(v) if matches!(v.value, VarValue::Indexed(_)) && v.next_index() + n >= 0 => {
+			(v.index(v.next_index() + n), false)
 		},
+		_ => (None, true),
 	}
 }
 
@@ -4185,6 +5088,39 @@ fn assign_number(var: &mut Var, index: Option<&[u8]>, text: &[u8]) {
 }
 
 impl Vars<'_, '_> {
+	/// A read of bash code's special `RANDOM` or `SECONDS` in arithmetic:
+	/// one lookup, an element's one more first
+	/// ([`dynvars::Site::ArithElementRead`]); element 0 is the value,
+	/// another is unset.
+	fn special_read(
+		&mut self,
+		s: dynvars::Special,
+		index: Option<&[u8]>,
+	) -> Result<Option<arith::Value>, arith::Error> {
+		let before = if index.is_some() {
+			dynvars::Site::ArithElementRead.lookups()
+		} else {
+			0
+		};
+		let mut value = 0;
+		for _ in 0..=before {
+			value = match dynvars::lookup(self.k, self.cx, self.vp, s) {
+				Ok(v) => v,
+				Err(e) => return Err(self.store_failed(e)),
+			};
+		}
+		let value = index
+			.is_none_or(|i| i == b"0")
+			.then_some(arith::Value::Number(value));
+		self.unbound_checked(s.name(), value)
+	}
+
+	/// A failed store: the kernel takes the error, the evaluation fails.
+	fn store_failed(&mut self, e: StoreError) -> arith::Error {
+		self.k.fail(e);
+		arith::Error::Expand { diag: Box::new(Diag::StoreFailed) }
+	}
+
 	/// `value` as [`arith::Env::get`] returns it: an unset one is an error
 	/// under `set -u`, naming `name` (bash names the array for an unset
 	/// element).
@@ -4202,6 +5138,40 @@ impl Vars<'_, '_> {
 		}
 		Ok(value)
 	}
+
+	/// bash's `name: bad array subscript` for a read of an element `name`
+	/// cannot have.
+	fn warn_bad_sub(&mut self, name: &[u8]) {
+		arith::Env::warn(self, Diag::BadSubscript { shown: BString::from(name) });
+	}
+
+	/// Under `set -u`, the unbound error for the unset variable `name`.
+	fn nounset_error(&mut self, name: &[u8]) -> Result<(), arith::Error> {
+		if state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Nounset).unwrap_or(false) {
+			return Err(arith::Error::Unbound { name: BString::from(name) });
+		}
+		Ok(())
+	}
+}
+
+/// The elements of bash's dynamic variable `name` (`PIPESTATUS`,
+/// `FUNCNAME`, …; a dynamic scalar is its one element) and whether it is
+/// an array; `None` for any other name and for a dynamic associative one.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+pub fn dynamic_elements(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	name: &[u8],
+) -> Result<Option<(Vec<BString>, bool)>, StoreError> {
+	let line = super::exec::current_line(vp);
+	Ok(match dynamic_value(k, cx, vp, line, name)? {
+		Some(DynVal::Str(s)) => Some((vec![s], false)),
+		Some(DynVal::List(items)) => Some((items, true)),
+		Some(DynVal::Assoc(_)) | None => None,
+	})
 }
 
 #[cfg(test)]

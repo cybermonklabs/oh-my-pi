@@ -121,6 +121,50 @@ describe("RewindSelectorComponent", () => {
 		resetSettingsForTest();
 	});
 
+	it("releases the displayed components after the fullscreen selector closes", async () => {
+		const selector = makeSelector(() => {}, undefined, longEntriesWithBoundaryTool());
+		selector.handleInput("a");
+		// WeakRefs only: no strong reference to a block outlives this function.
+		const captureDisplayed = (): WeakRef<object>[] => {
+			const page = selector.describeScreen({
+				cols: 120,
+				reduceMotion: false,
+				dark: true,
+				supports: () => true,
+				feature: () => true,
+			});
+			const refs: WeakRef<object>[] = [];
+			let oldestShown = false;
+			for (const child of page.main) {
+				if (typeof child !== "object" || child === null || !("block" in child)) continue;
+				const block = child.block as { render(width: number): readonly string[] };
+				oldestShown ||= Bun.stripANSI(block.render(120).join("\n")).includes("prompt 0");
+				refs.push(new WeakRef(block));
+			}
+			if (!oldestShown) throw new Error("oldest transcript block was not constructed");
+			return refs;
+		};
+		const displayed = captureDisplayed();
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		selector.dispose();
+		// JSC scans the stack conservatively, so a stale pointer can keep any one block alive through
+		// every collection. A selector that kept its blocks keeps all of them, so count the survivors.
+		const allowed = Math.ceil(displayed.length / 100);
+		let alive = displayed.length;
+		for (let pass = 0; pass < 10 && alive > allowed; pass++) {
+			Bun.gc(true);
+			const next = Promise.withResolvers<void>();
+			setImmediate(next.resolve);
+			await next.promise;
+			alive = displayed.filter(ref => ref.deref() !== undefined).length;
+		}
+		expect(displayed.length).toBeGreaterThan(600);
+		expect(alive).toBeLessThanOrEqual(allowed);
+		expect(selector.targetCount).toBeGreaterThan(0);
+	});
+
 	it("steps past the startup tail into earlier history without splitting the cutoff tool exchange", () => {
 		const selected: string[] = [];
 		const entries = longEntriesWithBoundaryTool();

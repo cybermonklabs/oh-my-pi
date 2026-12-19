@@ -17,24 +17,24 @@ function freshSession(): SessionManager {
 }
 
 describe("SessionManager.isSessionOnDisk (issue #8860)", () => {
-	it("returns false for a fresh lazy session whose JSONL was never materialized", () => {
+	it("returns false for a fresh lazy session whose JSONL was never materialized", async () => {
 		const session = freshSession();
 		expect(session.getSessionId()).not.toBe("");
 		expect(session.getSessionFile()).toBeTruthy();
 		// The path is allocated up front, but no file exists yet.
-		expect(session.isSessionOnDisk()).toBe(false);
+		expect(await session.isSessionOnDisk()).toBe(false);
 	});
 
 	it("returns true once ensureOnDisk() materializes the session file", async () => {
 		const session = freshSession();
-		expect(session.isSessionOnDisk()).toBe(false);
+		expect(await session.isSessionOnDisk()).toBe(false);
 		await session.ensureOnDisk();
-		expect(session.isSessionOnDisk()).toBe(true);
+		expect(await session.isSessionOnDisk()).toBe(true);
 		expect(session.getSessionFile()).toBeTruthy();
 	});
 
-	it("stays false for an in-memory (non-persisting) session", () => {
+	it("stays false for an in-memory (non-persisting) session", async () => {
 		const session = SessionManager.inMemory();
-		expect(session.isSessionOnDisk()).toBe(false);
+		expect(await session.isSessionOnDisk()).toBe(false);
 	});
 });

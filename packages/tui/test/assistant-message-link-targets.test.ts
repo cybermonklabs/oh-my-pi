@@ -5,6 +5,7 @@ import {
 	type AssistantMessageHost,
 	assistantMessageLinkTargets,
 	createAssistantMessageComponent,
+	refreshAssistantMessageLinkTargets,
 } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
@@ -39,6 +40,35 @@ describe("assistantMessageLinkTargets", () => {
 		expect([...assistantMessageLinkTargets(message, targets)]).toEqual([
 			["local://report.md", "file:///tmp/report.md"],
 		]);
+	});
+
+	it("does not retain parsed destinations for a historical text block", async () => {
+		let reads = 0;
+		const block: TextContent = {
+			type: "text",
+			get text() {
+				reads++;
+				return "See [report](https://example.test/report).";
+			},
+		};
+		const host: AssistantMessageHost = {
+			viewSession: {},
+			effectiveHideThinkingBlock: false,
+			proseOnlyThinking: false,
+			expandThinkingBlocks: false,
+			assistantImagesVisible: true,
+			tableChartsVisible: true,
+			hideToolActivity: false,
+			toolOutputExpanded: false,
+			ui: { requestRender: () => {}, imageBudget: new ImageBudget(8, () => {}) },
+			resolveAssistantMessageLinkHrefs: async () => new Map(),
+		};
+		const message = assistant(block);
+		await refreshAssistantMessageLinkTargets(host, [message], { cacheTextBlocks: false });
+		const firstReads = reads;
+		await refreshAssistantMessageLinkTargets(host, [message], { cacheTextBlocks: false });
+		expect(firstReads).toBeGreaterThan(1);
+		expect(reads - firstReads).toBe(firstReads);
 	});
 });
 

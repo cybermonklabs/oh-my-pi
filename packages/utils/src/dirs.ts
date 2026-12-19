@@ -2,7 +2,10 @@
  * Centralized path helpers for omp config directories.
  *
  * Uses PI_CONFIG_DIR (default ".omp") for the config root and
- * PI_CODING_AGENT_DIR to override the agent directory.
+ * PI_CODING_AGENT_DIR to override the agent directory. OMP_CONFIG_ROOT, an
+ * absolute path, replaces the home-relative config root on every OS, and
+ * OMP_DOWNLOAD_ROOT names a second config root that holds only the
+ * version-fixed downloads (see getConfigRootOverride and downloadSubdir).
  *
  * On Linux, if XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME environment
  * variables are set, paths are redirected to XDG-compliant locations under
@@ -14,10 +17,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { __resetNativesDirForTests, getNativesDir, resolveAbsoluteDir } from "@oh-my-pi/pi-natives/natives-dir";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
-import { isBunTestRuntime } from "./test-runtime";
+import { isBunTestRunner, isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
 export const APP_NAME: string = "omp";
@@ -112,9 +116,30 @@ function readProfileFromEnvSafe(): string | undefined {
 	}
 }
 
-/** Profile-independent config root (~/.omp), shared by every omp profile. */
+/**
+ * `OMP_CONFIG_ROOT` from `env`: an absolute path that replaces `~/<PI_CONFIG_DIR>` as the
+ * config root, so every profile, the default agent directory, and all state, data and
+ * caches move under it. `~` is expanded; a relative or empty value is ignored.
+ */
+export function getConfigRootOverride(env: Record<string, string | undefined> = process.env): string | undefined {
+	return resolveAbsoluteDir(env.OMP_CONFIG_ROOT);
+}
+
+/** Profile-independent config root (~/.omp, or `OMP_CONFIG_ROOT`), shared by every omp profile. */
 export function getBaseConfigRoot(): string {
-	return path.join(os.homedir(), getConfigDirName());
+	return getConfigRootOverride() ?? path.join(os.homedir(), getConfigDirName());
+}
+
+/**
+ * `OMP_DOWNLOAD_ROOT`: a config root (laid out as `~/.omp` is) that holds omp's
+ * version-fixed downloads in place of the config root, so several config roots can
+ * share one copy. Only downloads whose bytes are fixed by their version live there: the
+ * Chromium build, the native addon and its grammars, the FastEmbed models and runtime, and
+ * the tiny models with their runtimes. `~` is expanded; a relative or empty value is ignored.
+ */
+function downloadSubdir(...subdir: string[]): string | undefined {
+	const root = resolveAbsoluteDir(process.env.OMP_DOWNLOAD_ROOT);
+	return root === undefined ? undefined : path.join(root, ...subdir);
 }
 
 function getProfileConfigRoot(profile: string | undefined): string {
@@ -589,11 +614,13 @@ export function __resetProfileSnapshotForTests(): void {
  * Test-only: rebuild profile + directory state from the current process env.
  * Production code keeps the module-load profile stable; tests that mutate
  * `setAgentDir`/`setProfile` need an exact restore point after they put env vars
- * back.
+ * back. The natives directory, fixed for the process at its first use, resolves
+ * again too.
  */
 export function __resetDirsFromEnvForTests(): void {
 	activeProfile = readProfileFromEnvSafe();
 	__resetProfileSnapshotForTests();
+	__resetNativesDirForTests();
 	refreshDirsFromEnv();
 }
 
@@ -669,6 +696,15 @@ export function getUpdateStateDir(): string {
 }
 
 /**
+ * Return account `uid`'s directory `<tmpdir>/<prefix>-<uid>` under the OS temp
+ * dir: accounts share `/tmp`, and a directory another account made first
+ * would refuse this one's files.
+ */
+export function getPrivateTempDir(prefix: string, uid: number | string): string {
+	return path.join(os.tmpdir(), `${prefix}-${uid}`);
+}
+
+/**
  * Get the logs directory (~/.omp/logs). `bun test` processes get
  * `<tmpdir>/omp-test-logs-<uid>` instead, so suites never write into the
  * developer's real logs; the uid suffix (as for the test session-owners dir)
@@ -700,6 +736,56 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
 }
 
 /**
+ * The roots holding the plugin state (plugins directory, marketplaces registry) that omp uses
+ * with the environment this process started with: the home config root and, when set,
+ * `$XDG_DATA_HOME/omp`. Captured at module load, like {@link RESOLVER_HOME}, so a home or XDG
+ * directory a test makes for itself afterwards is not taken for the developer's.
+ */
+const DEVELOPER_PLUGIN_STATE_ROOTS = [path.join(RESOLVER_HOME, getConfigDirName())];
+if (process.env.XDG_DATA_HOME) DEVELOPER_PLUGIN_STATE_ROOTS.push(path.join(process.env.XDG_DATA_HOME, APP_NAME));
+
+let testPluginStateRoot: string | undefined;
+
+/**
+ * Whether a plugin path names the developer's plugin state: it lies inside one of
+ * {@link DEVELOPER_PLUGIN_STATE_ROOTS} as spelled, or its directory lies inside one of them
+ * under another spelling (`getPluginsDir(home)` with a symlink to the home). Only the
+ * directory is resolved, not the path itself, because `~/.omp/plugins` may be a symlink out of
+ * the config root (into a dotfiles checkout) that is still the developer's.
+ */
+function isDeveloperPluginState(resolved: string): boolean {
+	if (DEVELOPER_PLUGIN_STATE_ROOTS.some(root => relativePathWithinNormalizedRoot(root, resolved) !== null)) {
+		return true;
+	}
+	const realDir = comparablePath(path.dirname(resolved), { throughMissing: true });
+	return DEVELOPER_PLUGIN_STATE_ROOTS.some(
+		root => relativePathWithinNormalizedRoot(comparablePath(root, { throughMissing: true }), realDir) !== null,
+	);
+}
+
+/**
+ * Keeps `bun test` processes out of the developer's plugin state. Plugin tests point
+ * PluginManager at a temp directory by spying on the getters below; a test body that outlives
+ * its test (a timeout) runs on after `afterEach` restored the spies, and its next install wrote
+ * the developer's `~/.omp/plugins`. So in a process Bun's test runner runs test files in
+ * ({@link isBunTestRunner}), a plugin path that names the developer's state
+ * ({@link isDeveloperPluginState}) becomes `subpath` in a directory of the process's own under
+ * the OS temp dir. Nothing creates that directory unless something writes plugin state there
+ * unmocked; the process removes it on `exit`, which a `bun test` process itself does not emit.
+ * Paths under a home or XDG directory the test made itself are left as they are, and so are a
+ * spawned child's: a test that marks a child with `PI_TEST_RUNTIME` chooses that child's HOME.
+ */
+function testPluginStatePath(resolved: string, subpath: string): string {
+	if (!isBunTestRunner() || !isDeveloperPluginState(resolved)) return resolved;
+	if (testPluginStateRoot === undefined) {
+		const root = path.join(os.tmpdir(), `omp-test-plugins-${process.pid}-${crypto.randomUUID()}`);
+		process.once("exit", () => fs.rmSync(root, { recursive: true, force: true }));
+		testPluginStateRoot = root;
+	}
+	return path.join(testPluginStateRoot, subpath);
+}
+
+/**
  * Get the plugins directory (~/.omp/plugins or its XDG equivalent).
  *
  * No-arg form (production callers) goes through the XDG-aware DirResolver so
@@ -707,13 +793,15 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
  * isolation: when it differs from `os.homedir()` it short-circuits the resolver
  * and returns `<home>/<configDir>/plugins` so tests with a temp HOME get a
  * deterministic path. Passing `os.homedir()` explicitly is identical to the
- * no-arg form — XDG semantics are preserved.
+ * no-arg form — XDG semantics are preserved. A `bun test` process gets a
+ * directory of its own in place of the developer's (see testPluginStatePath).
  */
 export function getPluginsDir(home?: string): string {
-	if (home !== undefined && home !== RESOLVER_HOME) {
-		return path.join(home, getConfigDirName(), "plugins");
-	}
-	return dirs.rootSubdir("plugins", "data");
+	const resolved =
+		home !== undefined && home !== RESOLVER_HOME
+			? path.join(home, getConfigDirName(), "plugins")
+			: dirs.rootSubdir("plugins", "data");
+	return testPluginStatePath(resolved, "plugins");
 }
 
 /** Where npm installs packages (~/.omp/plugins/node_modules). */
@@ -734,26 +822,6 @@ export function getPluginsLockfile(home?: string): string {
 /** Get the remote mount directory (~/.omp/remote). */
 export function getRemoteDir(): string {
 	return dirs.rootSubdir("remote", "data");
-}
-
-/**
- * Expand a leading `~` and require an absolute result. Returns `undefined` for
- * empty/whitespace input or a path that is still relative after expansion.
- *
- * Worktree bases and the natives directory are process-global: a worktree base
- * is consumed by both creation (PR checkout, task isolation) and cleanup
- * (`omp worktree`), and every launch extracts or loads the native addon from
- * the same natives directory. A relative value would resolve against whatever
- * cwd happened to launch `omp`, so those readers could disagree — we refuse it
- * rather than silently bind it to cwd.
- */
-function resolveAbsoluteDir(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed) return undefined;
-	let p = trimmed;
-	if (p === "~") p = os.homedir();
-	else if (p.startsWith("~/") || p.startsWith("~\\")) p = os.homedir() + p.slice(1);
-	return path.isAbsolute(p) ? path.normalize(p) : undefined;
 }
 
 let worktreesDirOverride: string | undefined;
@@ -805,9 +873,9 @@ export function getPythonGatewayDir(): string {
 	return dirs.agentSubdir(undefined, "python-gateway", "state");
 }
 
-/** Get the puppeteer sandbox directory (~/.omp/puppeteer). */
+/** Get the puppeteer sandbox directory, where the managed Chromium is downloaded (~/.omp/puppeteer; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getPuppeteerDir(): string {
-	return dirs.rootSubdir("puppeteer", "cache");
+	return downloadSubdir("puppeteer") ?? dirs.rootSubdir("puppeteer", "cache");
 }
 
 /** Get the browser relay extension install directory (~/.omp/browser-relay). */
@@ -818,6 +886,11 @@ export function getBrowserRelayDir(): string {
 /** Get the profile root for Chromium browsers the browser tool spawns via `app.path` (~/.omp/browser-profiles). */
 export function getBrowserProfilesDir(): string {
 	return dirs.rootSubdir("browser-profiles", "state");
+}
+
+/** Get the directory of saved browser storage states (~/.omp/browser-state). */
+export function getBrowserStateDir(): string {
+	return path.join(getBaseConfigRoot(), "browser-state");
 }
 
 /** Get DOCS_RS cache directory () */
@@ -898,14 +971,16 @@ export function getAvatarCacheDir(): string {
 	return dirs.rootSubdir(path.join("cache", "avatars"), "cache");
 }
 
-/** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed). */
+/** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getFastembedCacheDir(): string {
-	return dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
+	return downloadSubdir("cache", "fastembed") ?? dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
 }
 
-/** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime). */
+/** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getFastembedRuntimeDir(): string {
-	return dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache");
+	return (
+		downloadSubdir("cache", "fastembed-runtime") ?? dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache")
+	);
 }
 
 /**
@@ -917,10 +992,14 @@ export function getNativeGrammarsDir(): string {
 	return path.join(getNativesDir(), "grammars");
 }
 
-/** Get the natives directory. PI_NATIVES_DIR overrides the usual cache root; relative values are ignored. */
-export function getNativesDir(): string {
-	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR) ?? dirs.rootSubdir("natives", "cache");
-}
+/**
+ * The natives directory, one answer per process: the addon loader resolves it with the same
+ * function, at the first use, so the addon and the agent never name different directories,
+ * even after a `.env` file sets a directory variable. omp's children that are omp take it from
+ * a handoff (`NATIVES_DIR_HANDOFF_ENV_KEY`: `workerEnvFromParent`, `brokerEnvFromParent`,
+ * `ompDaemonSpecEnv`); other children resolve for themselves.
+ */
+export { getNativesDir };
 
 /** Get the stats database path (~/.omp/stats.db). */
 export function getStatsDbPath(): string {
@@ -981,9 +1060,17 @@ export function getModelDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "models.db", "data");
 }
 
-/** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models). */
+/**
+ * Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models). Its parent holds
+ * the version-keyed runtimes the tiny models run on. Without an explicit `agentDir`,
+ * `OMP_DOWNLOAD_ROOT` moves it to `<download root>/agent/cache/tiny-models`.
+ */
 export function getTinyModelsCacheDir(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, path.join("cache", "tiny-models"), "cache");
+	const tinyModels = path.join("cache", "tiny-models");
+	return (
+		(agentDir === undefined ? downloadSubdir("agent", tinyModels) : undefined) ??
+		dirs.agentSubdir(agentDir, tinyModels, "cache")
+	);
 }
 
 /** Get the document conversion cache directory (~/.omp/agent/cache/document-conversions; XDG default: $XDG_CACHE_HOME/omp/cache/document-conversions). */
@@ -1168,10 +1255,15 @@ export function getProviderInFlightRoot(): string {
 	return dirs.rootSubdir(path.join("run", "provider-inflight"), "state");
 }
 
-/** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */
+/**
+ * Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json).
+ * Adopts a legacy registry on first XDG resolution. A `bun test` process gets a registry of its
+ * own in place of the developer's (see testPluginStatePath).
+ */
 export function getMarketplacesRegistryPath(): string {
-	const registryPath = dirs.rootSubdir("marketplaces.json", "data");
-	adoptLegacyFile(path.join(dirs.configRoot, "marketplaces.json"), registryPath);
+	const resolved = dirs.rootSubdir("marketplaces.json", "data");
+	const registryPath = testPluginStatePath(resolved, "marketplaces.json");
+	if (registryPath === resolved) adoptLegacyFile(path.join(dirs.configRoot, "marketplaces.json"), registryPath);
 	return registryPath;
 }
 

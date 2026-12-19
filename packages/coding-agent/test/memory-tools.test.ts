@@ -37,6 +37,7 @@ import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain"
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -69,6 +70,7 @@ function makeConfig(overrides: Partial<HindsightConfig> = {}): HindsightConfig {
 		recallContextTurns: 1,
 		recallMaxQueryChars: 800,
 		recallPromptPreamble: "preamble",
+		recallCooldownMs: 60_000,
 		debug: false,
 		requestTimeoutMs: 30_000,
 		reflectTimeoutMs: 120_000,
@@ -113,7 +115,7 @@ function registerState(client: HindsightApi, settings?: Settings, opts: Register
 		config: makeConfig(opts.config),
 		session: {
 			sessionId: TEST_SESSION_ID,
-			sessionManager: { getEntries: () => [] } as never,
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [] } as never,
 			emitNotice: () => {},
 			getHindsightSessionState: () => registeredState,
 			...opts.sessionOverrides,
@@ -199,6 +201,7 @@ function registerMnemopiState(
 				resolver: () => async () => undefined,
 			} as never,
 			sessionManager: {
+				...sessionReducerReader(options.entries ?? (() => [])),
 				getEntries: options.entries ?? (() => []),
 				getBranch: options.entries ?? (() => []),
 				appendCustomEntry: () => "",
@@ -210,6 +213,9 @@ function registerMnemopiState(
 				options.listeners?.add(listener);
 				return () => options.listeners?.delete(listener);
 			},
+			// A state the backend installs binds its `/pause` holds to the session's disposal.
+			isDisposed: false,
+			addDisposer: () => {},
 		} as never,
 	});
 	setMnemopiSessionState(registeredMnemopiState.session as never, registeredMnemopiState);
@@ -375,18 +381,17 @@ describe("retain.execute", () => {
 		await registeredState?.flushRetainQueue();
 
 		expect(retainBatchSpy).toHaveBeenCalledTimes(2);
+		// One request per tag set, in the order of each set's first item; items keep the call's order.
 		const requests = retainBatchSpy.mock.calls.map(([, items]) =>
 			items.map(item => ({ content: item.content, tags: item.tags })),
 		);
-		expect(requests).toEqual(
-			expect.arrayContaining([
-				[
-					{ content: "pi uses tabs", tags: ["project:pi"] },
-					{ content: "pi builds with bun", tags: ["project:pi"] },
-				],
-				[{ content: "the user prefers zsh across projects", tags: undefined }],
-			]),
-		);
+		expect(requests).toEqual([
+			[
+				{ content: "pi uses tabs", tags: ["project:pi"] },
+				{ content: "pi builds with bun", tags: ["project:pi"] },
+			],
+			[{ content: "the user prefers zsh across projects", tags: undefined }],
+		]);
 	});
 
 	it("sends global and project items in one untagged request when the scope has no project tags", async () => {
@@ -501,23 +506,19 @@ describe("retain.execute", () => {
 		const [bankId, items, options] = retainBatchSpy.mock.calls[0];
 		expect(bankId).toBe("test-bank");
 		expect(options).toEqual(expect.objectContaining({ async: true }));
-		// Same-call items share a publication mtime, so their order within the batch is unspecified.
-		expect(items).toHaveLength(2);
-		expect(items).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({
-					content: "fact one",
-					metadata: { session_id: TEST_SESSION_ID },
-					tags: ["project:pi"],
-				}),
-				expect.objectContaining({
-					content: "fact two",
-					context: "user override",
-					metadata: { session_id: TEST_SESSION_ID },
-					tags: ["project:pi"],
-				}),
-			]),
-		);
+		expect(items).toEqual([
+			expect.objectContaining({
+				content: "fact one",
+				metadata: { session_id: TEST_SESSION_ID },
+				tags: ["project:pi"],
+			}),
+			expect.objectContaining({
+				content: "fact two",
+				context: "user override",
+				metadata: { session_id: TEST_SESSION_ID },
+				tags: ["project:pi"],
+			}),
+		]);
 		expect(await outboxEvents()).toEqual([]);
 	});
 
@@ -1208,10 +1209,12 @@ describe("Mnemopi backend lifecycle", () => {
 			sessionId: TEST_SESSION_ID,
 			settings,
 			modelRegistry,
-			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => "/tmp" },
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
 			subscribe: () => () => {},
+			isDisposed: false,
+			addDisposer: () => {},
 		} as never;
 		await mnemopiBackend.start({
 			session,
@@ -1580,7 +1583,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const childSession = {
 			sessionId: "child-session-id",
 			settings,
-			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => "/tmp" },
 			emitNotice: () => {},
 		} as never;
 		await mnemopiBackend.start({
@@ -1616,7 +1619,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const childSession = {
 			sessionId: "child-session-id",
 			settings,
-			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => "/tmp" },
 			emitNotice: () => {},
 			modelRegistry: {} as never,
 			getMnemopiSessionState: () => getMnemopiSessionState(childSession),
@@ -1952,6 +1955,33 @@ describe("recall.execute", () => {
 
 		const tool = MemoryRecallTool.createIf(makeSession(settings))!;
 		await expect(tool.execute("call-5", { query: "anything" })).rejects.toThrow(/HTTP 503/);
+	});
+
+	it("the recall tool neither waits for the pause nor ends it", async () => {
+		const settings = Settings.isolated({ "memory.backend": "hindsight" });
+		const client = new HindsightApi({ baseUrl: "http://localhost:8888" });
+		const recallSpy = vi.spyOn(HindsightApi.prototype, "recall").mockRejectedValue(new Error("HTTP 503"));
+		registerState(client, settings, {
+			sessionOverrides: {
+				sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getBranch: () => [] },
+			},
+		});
+		const state = registeredState!;
+		// The automatic recall fails, which starts the pause.
+		expect(await state.beforeAgentStartPrompt("Where is the deploy host?")).toBeUndefined();
+		expect(recallSpy).toHaveBeenCalledTimes(1);
+
+		recallSpy.mockResolvedValueOnce({ results: [{ text: "the deploy host is alpha-7", id: "1" }] } as never);
+		const tool = MemoryRecallTool.createIf(makeSession(settings))!;
+		const result = await tool.execute("call-pause", { query: "deploy host" });
+		expect(result.content[0]).toEqual({
+			type: "text",
+			text: expect.stringContaining("- the deploy host is alpha-7"),
+		});
+		expect(recallSpy).toHaveBeenCalledTimes(2);
+
+		expect(await state.beforeAgentStartPrompt("And the staging host?")).toBeUndefined();
+		expect(recallSpy).toHaveBeenCalledTimes(2);
 	});
 });
 

@@ -5,29 +5,24 @@
  * backend and each window read, and each answer it expects comes from one
  * reference, which cuts the text's bytes as every window read cuts them.
  *
- * Where the backends' reads gave different answers to one case before the
- * title moved into the read, each backend keeps its own: those answers are the
- * named exceptions in {@link EXCEPTIONS}, each with its reason. The cases of
- * untitled bodies pass unchanged on the commit before that move, except a
- * body that starts with a byte-order mark (a suffix or window read from an
- * offset on file and SQL storage, and a slice of memory storage, now keep its
- * U+FEFF as the text's own character), and Redis storage's windows from a
- * negative offset, which its own `readFrom` now places.
+ * Where the backends' reads give different answers to one case, each backend
+ * keeps its own: those answers are the named exceptions in
+ * {@link EXCEPTIONS}, each with its reason.
  *
  * A window's offset or limit that is not a whole number follows one rule on
  * every backend and window read (`byteOffset`, `byteLimit`): NaN or a limit
  * not above 0 covers no bytes, any other limit and any offset its whole part,
  * toward zero (an offset NaN as 0), before the read cuts its window. Every
- * caller passes whole numbers, so such a number is outside the rule that an
- * answer equals the one the commit before gave; one row of the window table
+ * caller passes whole numbers; one row of the window table
  * ({@link NOT_WHOLE_WINDOW}) shows the rule.
  *
  * Memory, file and SQLite storage always run, and Redis storage over a fake
- * client; PostgreSQL, MySQL (or MariaDB) and a Redis server when
- * `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and
- * `OMP_TEST_REDIS_URL` name one. Each backend's clients, files, table and
- * keys are released after its cases, each release tried whatever the others
- * did, and every case and hook has a timeout of its own.
+ * client (`test/helpers/fake-redis.ts`); PostgreSQL, MySQL (or
+ * MariaDB) and a Redis server when `OMP_TEST_SQL_POSTGRES_URL`,
+ * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name one. Each backend's
+ * clients, files, table and keys are released after its cases, each release
+ * tried whatever the others did, and every case and hook has a timeout of its
+ * own.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
@@ -56,6 +51,8 @@ const RENAMED: SessionTitleUpdate = {
 	updatedAt: "2026-11-27T00:00:02.000Z",
 };
 const CLEARED: SessionTitleUpdate = { title: "", source: "user", updatedAt: "2026-11-27T00:00:03.000Z" };
+/** A title slot without a time, which a store's write keeps as title metadata every read takes for none. */
+const UNTIMED: SessionTitleUpdate = { title: "X", updatedAt: "" };
 /** A header and an entry: longer than the title slot, without one. */
 const LONG = `${JSON.stringify({ type: "session", version: 3, id: "s", timestamp: "t", cwd: "/p" })}\n${JSON.stringify({ type: "custom", data: "x".repeat(300) })}\n`;
 
@@ -67,6 +64,8 @@ interface Body {
 	readonly retitle?: SessionTitleUpdate;
 	/** The store drops the title metadata it keeps beside the bytes, as a store from before that metadata left it. */
 	readonly forgetTitle?: true;
+	/** The value the store then keeps as the session's title metadata, one its reads take for none. */
+	readonly titleValue?: string;
 }
 
 const BODIES: readonly Body[] = [
@@ -88,6 +87,18 @@ const BODIES: readonly Body[] = [
 	},
 	{ id: "bom", name: "an untitled body that starts with a UTF-8 byte-order mark", written: "\uFEFFabc" },
 	{ id: "multibyte", name: "untitled multi-byte text", written: "aé漢😀z" },
+	{
+		id: "untimed",
+		name: "a body whose title slot has no time, kept as title metadata read as none",
+		written: `${serializeTitleSlot(UNTIMED)}${LONG}`,
+	},
+	{
+		id: "malformed",
+		name: "an untitled body whose title metadata is malformed",
+		written: LONG,
+		// Cut short before its closing brace: no JSON, though its text holds a time.
+		titleValue: '{"title":"X","updatedAt":"2026-11-27T00:00:01.000Z"',
+	},
 ];
 
 /** The text `readText` gives: the stored bytes, with the slot of the title the session was given over their head. */
@@ -137,9 +148,7 @@ const SQL_BACKENDS: readonly BackendName[] = ["sqlite", "postgres", "mysql"];
 const REDIS_BACKENDS: readonly BackendName[] = ["redis (fake)", "redis (server)"];
 const INDEXED_BACKENDS: readonly BackendName[] = [...SQL_BACKENDS, ...REDIS_BACKENDS];
 
-/**
- * The answers a backend gives that the reference does not, each kept, with why.
- */
+/** The answers a backend gives that the reference does not, each kept, with why. */
 const EXCEPTIONS: ReadonlyArray<{ backends: readonly BackendName[]; rules: Partial<Rules>; reason: string }> = [
 	{
 		backends: ["file"],
@@ -298,6 +307,11 @@ interface Store {
 	path(body: Body): string;
 	/** Drop the title metadata the store keeps for `path` beside its bytes (none where the title is the stored slot). */
 	forgetTitle(path: string): Promise<void>;
+	/**
+	 * Keep `value` as the title metadata for `path`, where the store keeps it as one value (the title hash of Redis
+	 * storage); a store that keeps none beside the bytes, or keeps it in columns of its own, is left as it is.
+	 */
+	holdTitleValue(path: string, value: string): Promise<void>;
 }
 
 function sessionPath(body: Body): string {
@@ -311,6 +325,7 @@ async function memoryStore(): Promise<Store> {
 		reopen: async () => storage,
 		path: sessionPath,
 		forgetTitle: async () => {},
+		holdTitleValue: async () => {},
 	};
 }
 
@@ -323,6 +338,7 @@ async function fileStore(cleanup: AsyncDisposableStack): Promise<Store> {
 		reopen: async () => new FileSessionStorage(),
 		path: body => dir.join(`${body.id}.jsonl`),
 		forgetTitle: async () => {},
+		holdTitleValue: async () => {},
 	};
 }
 
@@ -365,6 +381,7 @@ async function sqlStore(adapter: SqlSessionStorageAdapter, url: string, cleanup:
 				[path],
 			);
 		},
+		holdTitleValue: async () => {},
 	};
 }
 
@@ -401,6 +418,10 @@ async function redisStore(url: string | undefined, cleanup: AsyncDisposableStack
 		async forgetTitle(path) {
 			if (fake) await fake.hdel(`${prefix}title`, path);
 			else await first.send("HDEL", [`${prefix}title`, path]);
+		},
+		async holdTitleValue(path, value) {
+			if (fake) await fake.hset(`${prefix}title`, path, value);
+			else await first.send("HSET", [`${prefix}title`, path, value]);
 		},
 	};
 }
@@ -480,7 +501,11 @@ for (const backend of BACKENDS) {
 				if (body.retitle) await opened.writer.updateSessionTitle(path, body.retitle);
 			}
 			await opened.writer.drain();
-			for (const body of BODIES) if (body.forgetTitle) await opened.forgetTitle(opened.path(body));
+			for (const body of BODIES) {
+				const path = opened.path(body);
+				if (body.forgetTitle) await opened.forgetTitle(path);
+				if (body.titleValue !== undefined) await opened.holdTitleValue(path, body.titleValue);
+			}
 			reader = await opened.reopen();
 		}, 60_000);
 

@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, ThinkingContent } from "@oh-my-pi/pi-ai";
+import { Agent, type AgentMessage, type AgentTool, type AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Message, ThinkingContent, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import {
 	createMockModel,
 	type MockContent,
@@ -17,6 +17,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { RewindTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -25,6 +26,23 @@ const checkpointSchema = type({ goal: type("string") });
 const rewindSchema = type({ report: type("string") });
 
 const xdevWriteSchema = type({ path: type("string"), content: type("string") });
+
+const replyUsage: Usage = {
+	input: 100,
+	output: 1,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 101,
+	cost: { input: 0.01, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+};
+const taskUsage: Usage = {
+	input: 40,
+	output: 2,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 42,
+	cost: { input: 0.02, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.02 },
+};
 
 const xdevWriteTool: AgentTool<typeof xdevWriteSchema, unknown> = {
 	name: "write",
@@ -115,6 +133,7 @@ async function createHarness(
 	options?: {
 		onAgentEnd?: (willContinue: boolean | undefined) => void;
 		resolveFallbackTool?: (name: string) => AgentTool | undefined;
+		persisted?: boolean;
 	},
 ): Promise<Harness & { mock: MockModel }> {
 	const tempDir = TempDir.createSync("@pi-checkpoint-rewind-branch-");
@@ -145,7 +164,9 @@ async function createHarness(
 		resolveFallbackTool: options?.resolveFallbackTool,
 	});
 
-	const sessionManager = SessionManager.inMemory(tempDir.path());
+	const sessionManager = options?.persisted
+		? SessionManager.create(tempDir.path(), tempDir.join("sessions"))
+		: SessionManager.inMemory(tempDir.path());
 	let extensionRunner: ExtensionRunner | undefined;
 	if (options?.onAgentEnd) {
 		const runtime = new ExtensionRuntime();
@@ -322,6 +343,206 @@ describe("AgentSession checkpoint rewind branch context", () => {
 				.buildSessionContext()
 				.messages.some(message => message.role === "toolResult" && message.toolCallId === "task"),
 		).toBe(true);
+	});
+
+	it("counts the paid sibling assistant and task result once across a rewind and a durable reopen", async () => {
+		const taskTool: AgentTool<typeof checkpointSchema, unknown> = {
+			name: "task",
+			label: "Task",
+			description: "Run a subagent",
+			parameters: checkpointSchema,
+			async execute() {
+				return { content: [{ type: "text", text: "Completed work." }], details: { usage: taskUsage } };
+			},
+		};
+		const { session } = await createHarness(
+			[
+				{
+					content: [{ type: "toolCall", id: "checkpoint", name: "checkpoint", arguments: { goal: "inspect" } }],
+				},
+				{
+					content: [
+						signedThinking("Retain the sibling's work.", "sig_rewind"),
+						{ type: "toolCall", id: "rewind", name: "rewind", arguments: { report: "Investigated." } },
+						{ type: "toolCall", id: "task", name: "task", arguments: { goal: "complete work" } },
+					],
+					usage: replyUsage,
+				},
+				{ content: ["DONE"] },
+			],
+			[checkpointTool as AgentTool, rewindTool as AgentTool, taskTool as AgentTool],
+			{ persisted: true },
+		);
+		const manager = session.sessionManager;
+		let before: UsageStatistics | undefined;
+		const branchWithSummary = manager.branchWithSummary.bind(manager);
+		const observe = vi.spyOn(manager, "branchWithSummary").mockImplementation((...args) => {
+			before = manager.getUsageStatistics();
+			return branchWithSummary(...args);
+		});
+		try {
+			await session.prompt("Investigate with a paid subagent.");
+			await session.waitForIdle();
+		} finally {
+			observe.mockRestore();
+		}
+		if (!before) throw new Error("Expected usage before the rewind branch move");
+		const usage = manager.getUsageStatistics();
+		expect(usage).toMatchObject({ input: 140, output: 3, totalTokens: 143, subagentCost: 0.02 });
+		expect(usage.cost).toBeCloseTo(0.03);
+		expect(usage).toEqual(before);
+		expect(session.getSessionStats()).toMatchObject({
+			tokens: { input: 140, output: 3, total: 143 },
+			cost: usage.cost,
+		});
+		const branch = manager.getBranch();
+		const copiedAssistant = branch.find(
+			entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.usage.input === 100,
+		);
+		const copiedTask = branch.find(
+			entry =>
+				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "task",
+		);
+		for (const copy of [copiedAssistant, copiedTask]) {
+			if (!copy?.copyOf) throw new Error("Expected the persisted sibling's logical origin");
+			const original = manager.getEntry(copy.copyOf);
+			expect(original?.type).toBe("message");
+			expect(branch.some(entry => entry.id === original?.id)).toBe(false);
+		}
+		if (copiedAssistant?.type !== "message" || copiedAssistant.message.role !== "assistant") {
+			throw new Error("Expected the retained paid assistant");
+		}
+		expect(copiedAssistant.message.content).toEqual([
+			{ type: "toolCall", id: "task", name: "task", arguments: { goal: "complete work" } },
+		]);
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted rewind session");
+		const reopened = await SessionManager.open(file);
+		try {
+			expect(reopened.getUsageStatistics()).toEqual(usage);
+			expect(reopened.getBranch().map(entry => entry.copyOf)).toEqual(branch.map(entry => entry.copyOf));
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("keeps a copied assistant's origin and first-writes a task result supplied only at the turn boundary", async () => {
+		const boundary: {
+			onTurnEnd?: (
+				messages: AgentMessage[],
+				signal?: AbortSignal,
+				context?: AgentTurnEndContext,
+			) => Promise<void> | void;
+		} = {};
+		const installTurnEnd = Agent.prototype.setOnTurnEnd;
+		const capture = vi
+			.spyOn(Agent.prototype, "setOnTurnEnd")
+			.mockImplementationOnce(function (this: Agent, callback) {
+				boundary.onTurnEnd = callback;
+				installTurnEnd.call(this, callback);
+			});
+		const harness = await createHarness([], undefined, { persisted: true }).finally(() => capture.mockRestore());
+		const { session, mock } = harness;
+		if (!boundary.onTurnEnd) throw new Error("Expected the session's turn-boundary handler");
+		const manager = session.sessionManager;
+		const now = Date.now();
+		const user: AgentMessage = { role: "user", content: "Investigate.", timestamp: now };
+		const checkpointId = manager.appendMessage(user);
+		const assistant: AssistantMessage = {
+			role: "assistant",
+			api: mock.api,
+			provider: mock.provider,
+			model: mock.id,
+			content: [
+				{ type: "thinking", thinking: "Keep the result.", thinkingSignature: "sig_old" },
+				{ type: "toolCall", id: "rewind", name: "rewind", arguments: { report: "Investigated." } },
+				{ type: "toolCall", id: "task", name: "task", arguments: { goal: "complete work" } },
+			],
+			providerPayload: { type: "openaiResponsesHistory", items: [{ id: "old-provider-history" }] },
+			usage: replyUsage,
+			stopReason: "toolUse",
+			timestamp: now + 1,
+		};
+		const originalId = manager.appendMessage(assistant);
+		const original = manager.getEntry(originalId);
+		if (!original) throw new Error("Expected the paid assistant");
+		manager.branch(checkpointId);
+		manager.appendEntryCopies([original]);
+		const rewindResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "rewind",
+			toolName: "rewind",
+			content: [{ type: "text", text: "rewind requested" }],
+			details: { report: "Investigated.", rewound: true },
+			isError: false,
+			timestamp: now + 2,
+		};
+		const taskResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "task",
+			toolName: "task",
+			content: [{ type: "text", text: "Completed work." }],
+			details: { usage: taskUsage },
+			isError: false,
+			timestamp: now + 3,
+		};
+		// This host supplies the result at the boundary without an earlier message_end emission.
+		const messages: AgentMessage[] = [user, assistant, rewindResult, taskResult];
+		session.agent.replaceMessages(messages);
+		session.setCheckpointState({
+			checkpointEntryId: checkpointId,
+			checkpointMessageCount: 1,
+			startedAt: new Date(now).toISOString(),
+		});
+		await boundary.onTurnEnd(messages, undefined, {
+			message: assistant,
+			toolResults: [rewindResult, taskResult],
+			willContinue: false,
+		});
+		const branch = manager.getBranch();
+		const keptAssistant = branch.find(entry => entry.type === "message" && entry.message.role === "assistant");
+		const keptTask = branch.find(
+			entry =>
+				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "task",
+		);
+		if (!keptTask) throw new Error("Expected the first-written task result on the active branch");
+		expect(keptAssistant?.copyOf).toBe(originalId);
+		expect(keptAssistant?.type === "message" ? keptAssistant.message : undefined).toMatchObject({
+			content: [{ type: "toolCall", id: "task", name: "task", arguments: { goal: "complete work" } }],
+			providerPayload: undefined,
+			usage: replyUsage,
+		});
+		expect(keptTask?.copyOf).toBeUndefined();
+		expect(
+			manager
+				.getEntries()
+				.filter(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.toolCallId === "task",
+				),
+		).toHaveLength(1);
+		const usage = manager.getUsageStatistics();
+		expect(usage).toMatchObject({ input: 140, output: 3, totalTokens: 143, subagentCost: 0.02 });
+		expect(usage.cost).toBeCloseTo(0.03);
+		expect(session.getSessionStats().tokens).toMatchObject({ input: 140, output: 3, total: 143 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected the boundary result's session file");
+		const reopened = await SessionManager.open(file);
+		try {
+			expect(reopened.getUsageStatistics()).toEqual(usage);
+			expect(reopened.getEntry(keptAssistant?.id ?? "")?.copyOf).toBe(originalId);
+			expect(reopened.getEntry(keptTask.id)?.type).toBe("message");
+			expect(reopened.getBranch().some(entry => entry.id === keptTask.id)).toBe(true);
+			expect(reopened.getEntry(keptTask?.id ?? "")?.copyOf).toBeUndefined();
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	it("records the prompt a rewound sibling reply was produced under on the rewind branch", async () => {

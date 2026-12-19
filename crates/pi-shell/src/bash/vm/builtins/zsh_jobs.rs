@@ -244,6 +244,7 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 		ctx.usage("no job control in this shell.");
 		return done(1);
 	}
+	super::jobs::take_in_exits(ctx)?;
 	scanjobs(ctx, jobbing)?;
 	setcurjob(ctx.vp);
 	if func == JobFunc::Jobs {
@@ -363,23 +364,25 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 						out.extend_from_slice(b")\n");
 						jobctl::notice(ctx.k, ctx.vp, &out);
 					}
-					jobctl::give_terminal(ctx.k, ctx.cx, vpid);
-				}
-				if stopped {
-					ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Job(id), Signal::Cont);
-				}
-				if f == JobFunc::Fg {
+					// zsh `bin_fg` prints the job, then gives it the terminal
+					// (`attachtty`) and continues it: both wait behind the
+					// notices ([`Wait::fg`]).
 					let wait = Wait {
 						children: vec![vpid],
 						all:      false,
 						any:      false,
 						into:     None,
 						force:    false,
+						fg:       Some((vpid, stopped.then_some(id))),
 					};
 					return Ok(Outcome { status: 0, control: Control::Wait(wait) });
 				}
+				// The job line is out before the job runs on.
+				if stopped {
+					jobctl::continue_job(ctx.k, id);
+				}
 				if func == JobFunc::Disown {
-					delete(ctx.vp, job);
+					disown(ctx, job);
 				}
 			},
 			JobFunc::Jobs => print_listed(ctx, job, lng)?,
@@ -392,11 +395,26 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 						.map_or(0, |j| jobctl::group(ctx.k, j.vpid).unwrap_or_else(|| j.pid()));
 					ctx.usage(format!("warning: job is suspended, use `kill -CONT -{pid}' to resume"));
 				}
-				delete(ctx.vp, job);
+				disown(ctx, job);
 			},
 		}
 	}
 	done(retval)
+}
+
+/// zsh `disown` of job `number`: deleted, and no child of this shell any
+/// more (`wait` does not wait for it; [`crate::bash::vm::Kernel::disown`]).
+fn disown(ctx: &mut Ctx<'_, '_>, number: u32) {
+	if let Some(vpid) = ctx
+		.vp
+		.jobs
+		.get(number)
+		.filter(|j| !j.inherited)
+		.map(|j| j.vpid)
+	{
+		ctx.k.disown(ctx.cx.store, vpid);
+	}
+	delete(ctx.vp, number);
 }
 
 /// The values of zsh/parameter's `jobstates`, `jobtexts` or `jobdirs`
@@ -437,11 +455,13 @@ pub fn job_params(
 					};
 					let (whole, one) = match j.state {
 						JobState::Running => ("running", String::from("running")),
-						JobState::Stopped(sig) => ("suspended", String::from(jobctl::sigmsg(sig))),
+						JobState::Stopped(sig) => {
+							("suspended", String::from(jobctl::sigmsg(sig, platform)))
+						},
 						JobState::Done(0) => ("done", String::from("done")),
 						JobState::Done(status) => {
 							("done", match jobctl::death_signal(status, platform) {
-								Some(sig) => String::from(jobctl::sigmsg(sig)),
+								Some(sig) => String::from(jobctl::sigmsg(sig, platform)),
 								// zsh prints the raw wait status here.
 								None => format!("exit {}", status << 8),
 							})
@@ -462,7 +482,7 @@ pub fn suspend(ctx: &mut Ctx<'_, '_>, ops: &Ops) -> R {
 		ctx.usage("can't suspend login shell");
 		return done(1);
 	}
-	if crate::bash::vm::jobctl::suspend_shell(ctx.k, ctx.cx) {
+	if crate::bash::vm::jobctl::suspend_shell(ctx.k, ctx.cx, ctx.vp) {
 		return done(0);
 	}
 	let vpid = ctx.vp.vpid;

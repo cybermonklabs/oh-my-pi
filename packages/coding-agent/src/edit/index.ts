@@ -42,9 +42,11 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { type EditMode } from "@oh-my-pi/pi-tui/tools/edit";
+import { Memo } from "@oh-my-pi/pi-tui/native/memo";
 import { resolveEditMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
@@ -370,6 +372,9 @@ export class EditTool implements AgentTool<TInput> {
 	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
 	readonly #streamedArgs = new Map<string, string>();
+	readonly #description = new Memo<string>();
+	/** The custom wire format by the mode it was built for: one object per mode, so its identity follows the mode. */
+	readonly #customFormat = new Memo<{ syntax: "lark"; definition: string } | undefined>();
 
 	constructor(
 		private readonly session: ToolSession,
@@ -377,6 +382,17 @@ export class EditTool implements AgentTool<TInput> {
 	) {
 		this.#editMode = mode;
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		// A call that streamed its arguments but never executed (blocked, denied) and that the loop did not
+		// settle is closed by nothing else, and an open native session roots the resolver that captures this
+		// tool and its session. Over the maps alone: the session keeps this callback until it ends, and must
+		// not keep a tool the registry retired (an `edit.mode` change builds a new one) alive with it.
+		const sessions = this.#sessions;
+		const streamedArgs = this.#streamedArgs;
+		session.registerDisposeCallback?.(() => {
+			for (const open of sessions.values()) open.native.close();
+			sessions.clear();
+			streamedArgs.clear();
+		});
 	}
 
 	get mode(): EditMode {
@@ -387,7 +403,9 @@ export class EditTool implements AgentTool<TInput> {
 	}
 
 	get description(): string {
-		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
+		const mode = this.mode;
+		const model = this.session.getActiveModel?.();
+		return this.#description.get([mode, model?.editPromptVariant], () => resolveEditToolDescription(mode, model));
 	}
 
 	get parameters(): TInput {
@@ -412,8 +430,11 @@ export class EditTool implements AgentTool<TInput> {
 	}
 
 	get customFormat(): { syntax: "lark"; definition: string } | undefined {
-		const definition = editGrammar(this.mode);
-		return definition === null ? undefined : { syntax: "lark", definition };
+		const mode = this.mode;
+		return this.#customFormat.get([mode], () => {
+			const definition = editGrammar(mode);
+			return definition === null ? undefined : { syntax: "lark", definition };
+		});
 	}
 
 	get customWireName(): string | undefined {
@@ -502,17 +523,23 @@ export class EditTool implements AgentTool<TInput> {
 			this.#sessions.delete(oldestId);
 			this.#streamedArgs.delete(oldestId);
 		}
+		// Releases the session while this call still owns it: `execute` takes it out of the map when the
+		// edit begins, and a reopen or an eviction already closed it.
+		const release = (): void => {
+			if (this.#sessions.get(init.toolCallId) !== open) return;
+			this.#sessions.delete(init.toolCallId);
+			this.#streamedArgs.delete(init.toolCallId);
+			editSession.close();
+		};
 		return {
 			push: delta => editSession.push(delta),
 			end: args => {
 				editSession.finish();
 				this.#streamedArgs.set(init.toolCallId, JSON.stringify(args));
 			},
-			cancel: () => {
-				editSession.close();
-				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
-				this.#streamedArgs.delete(init.toolCallId);
-			},
+			cancel: release,
+			// The call is over; it never reached `execute` (blocked, denied, invalid, skipped) unless it is gone.
+			settle: release,
 		};
 	}
 
@@ -523,47 +550,64 @@ export class EditTool implements AgentTool<TInput> {
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
-		let open = this.#sessions.get(toolCallId);
+		// Serialized before the streamed session is taken over: a throw here leaves it to the loop's settle.
 		const argsJson = JSON.stringify(params);
-		if (open && this.#streamedArgs.get(toolCallId) !== argsJson) {
-			open.native.close();
-			this.#sessions.delete(toolCallId);
-			open = undefined;
-		}
+		let open = this.#sessions.get(toolCallId);
+		const streamedJson = this.#streamedArgs.get(toolCallId);
+		// The edit takes the streamed session over here, so the loop's settle of this call leaves it alone.
+		// From here this call closes it, however the call ends.
+		if (open) this.#sessions.delete(toolCallId);
 		this.#streamedArgs.delete(toolCallId);
-		if (open) {
-			// The streamed session was opened before any signal existed; URL targets
-			// resolved during apply honor this call's abort.
-			open.resolveContext.signal = signal;
-		} else {
-			// No deltas were streamed (non-streaming provider, inline recovery,
-			// Cursor batch frames), or a pre-execution hook revised the arguments:
-			// the parsed args are the whole effective payload.
-			open = this.#openSession(false, signal);
-			open.native.setArgsJson(argsJson);
-			open.native.finish();
-		}
-		const editSession = open.native;
-		const batch = getLspBatchRequest(context?.toolCall);
 		let outcome;
 		try {
-			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
-				(_error, request) => this.#write(request, signal),
-			);
-			if (outcome.isError && batch?.flush) {
-				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+			if (open && streamedJson !== argsJson) {
+				open.native.close();
+				open = undefined;
 			}
-		} catch (error) {
-			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
-			throw error;
+			if (open) {
+				// The streamed session was opened before any signal existed; URL targets
+				// resolved during apply honor this call's abort.
+				open.resolveContext.signal = signal;
+			} else {
+				// No deltas were streamed (non-streaming provider, inline recovery,
+				// Cursor batch frames), or a pre-execution hook revised the arguments:
+				// the parsed args are the whole effective payload.
+				open = this.#openSession(false, signal);
+				open.native.setArgsJson(argsJson);
+				open.native.finish();
+			}
+			const batch = getLspBatchRequest(context?.toolCall);
+			try {
+				outcome = await open.native.apply(
+					{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false, signal },
+					(_error, request) => this.#write(request, signal),
+				);
+				if (outcome.isError && batch?.flush) {
+					try {
+						await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+					} catch (error) {
+						// The flush can still fail on its own (an earlier batch file that
+						// cannot be read back, say); after a cancel, the cancel outcome, which
+						// names what this call changed, is the result.
+						if (outcome.errorKind !== "cancelled") throw error;
+						logger.debug("LSP batch flush after a cancelled edit failed", {
+							batchId: batch.id,
+							error: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
+			} catch (error) {
+				if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+				throw error;
+			}
 		} finally {
-			editSession.close();
-			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
-			this.#streamedArgs.delete(toolCallId);
+			open?.native.close();
 		}
 
 		if (outcome.isError) {
+			// No write began after the abort; the text names what this call's
+			// earlier writes changed.
+			if (outcome.errorKind === "cancelled") throw new ToolAbortError(outcome.text);
 			return {
 				content: [{ type: "text", text: outcome.text }],
 				details: { diff: "", errorKind: outcome.errorKind },
@@ -703,14 +747,27 @@ export class EditTool implements AgentTool<TInput> {
 	}
 
 	async #write(request: EditWriteRequest, signal?: AbortSignal): Promise<EditWriteResponse> {
+		// Last check before anything touches disk: an aborted call begins no
+		// write. Past it, `apply` does not interrupt the write; an abort that
+		// lands meanwhile is seen only where a step below checks the signal:
+		// - the ACP bridge route checks once more just before it calls the
+		//   client; an abort seen there fails the write ("Operation aborted"),
+		//   and nothing is written;
+		// - otherwise the change lands (on disk, or through the client), and the
+		//   LSP notice that follows it goes out even after the abort (bounded by
+		//   its own 2 s timeout): the write succeeds.
+		// A failed write ends the call as `write_failed`, naming no earlier
+		// file, or, in a call that closes an LSP batch, as the batch flush's
+		// error when that flush fails too. A write that succeeds is named by
+		// the next write's `cancelled` outcome; as the call's last write, the
+		// call succeeds.
+		if (signal?.aborted) return { written: "", cancelled: true };
 		if (request.op === "delete") {
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
 			if (this.session.enableLsp ?? true) {
-				await notifyWorkspaceWatchedFiles(
-					this.session.cwd,
-					[{ filePath: request.path, type: FileChangeType.Deleted }],
-					signal,
-				);
+				await notifyWorkspaceWatchedFiles(this.session.cwd, [
+					{ filePath: request.path, type: FileChangeType.Deleted },
+				]);
 			}
 			this.session.bumpFileMutationVersion?.(request.path);
 			const diagnostics =
@@ -737,14 +794,10 @@ export class EditTool implements AgentTool<TInput> {
 			if (mode !== undefined) await chmodMovedFile(request.moveTo, mode);
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
 			if (this.session.enableLsp ?? true) {
-				await notifyWorkspaceWatchedFiles(
-					this.session.cwd,
-					[
-						{ filePath: request.path, type: FileChangeType.Deleted },
-						{ filePath: request.moveTo, type: FileChangeType.Created },
-					],
-					signal,
-				);
+				await notifyWorkspaceWatchedFiles(this.session.cwd, [
+					{ filePath: request.path, type: FileChangeType.Deleted },
+					{ filePath: request.moveTo, type: FileChangeType.Created },
+				]);
 			}
 			this.session.bumpFileMutationVersion?.(request.path);
 			this.session.bumpFileMutationVersion?.(request.moveTo);

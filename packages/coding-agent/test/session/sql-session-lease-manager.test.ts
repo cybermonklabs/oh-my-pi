@@ -3,22 +3,43 @@
  * when it opens it, keeps writing through a stall of the database it cannot
  * confirm its claim through, and moves to a sibling at once when another
  * holder took the session over — unless the launcher named the session, which
- * then stops instead of writing a sibling. SQLite always; PostgreSQL and MySQL
- * when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * then stops instead of writing a sibling. A session it read from its newest
+ * compaction on reads the entries before the cut before such a move, so the
+ * sibling holds every entry. The exit record a session writes
+ * as it ends is logged as recorded only where the store holds it. SQLite
+ * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
+ * `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
-import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	SessionExclusiveStopError,
+	SessionManager,
+	type SessionPersistenceNotice,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { createAssistantMessage } from "../helpers/agent-session-setup";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
 import {
+	appendAsOlderBuild,
 	type GatedClient,
 	gatedClient,
 	LEASE_BACKENDS,
@@ -27,10 +48,14 @@ import {
 	openLeaseDb,
 	ROW_GUARD_MS,
 	ROW_LEASE_BACKENDS,
+	reserveWrapped,
+	STILL,
 	TcpProxy,
 	transcript,
 	until,
+	userTurn,
 } from "./sql-session-lease-fixture";
+import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, which no
@@ -39,15 +64,9 @@ import {
 const ID = "01a1f100-0000-7000-8000-000000000001";
 /** Short timings: a heartbeat every half second, an expiry in three. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
-/** Long lease timings for rows that age the holder's lease themselves instead of waiting for its expiry. */
-const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
 
 function sessionFile(db: LeaseDb): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
-}
-
-function userTurn(content: string) {
-	return { role: "user" as const, content, timestamp: Date.now() };
 }
 
 /** Open the session at `file` in `storage` as a resume does, claiming it, and collect its notices. */
@@ -60,6 +79,139 @@ async function resume(
 	manager.onPersistenceNotice(notice => notices.push(notice));
 	await manager.claimOpenedSession();
 	return { manager, notices };
+}
+
+/** A size-checked full write of a session: the size it stated, and, when the store refused it, the size the store held. */
+interface FullWrite {
+	expectedSize: number | null | undefined;
+	refusedAt?: number | null;
+}
+
+/** Every size-checked full write, synchronous or atomic, that `storage` takes of `file` from now on, in order. */
+function recordFullWrites(storage: SqlSessionStorage, file: string): FullWrite[] {
+	const writes: FullWrite[] = [];
+	const atomic = storage.writeLinesAtomic.bind(storage);
+	const sync = storage.writeLinesSync.bind(storage);
+	storage.writeLinesAtomic = async (target, lines, options) => {
+		if (target !== file) return atomic(target, lines, options);
+		const write: FullWrite = { expectedSize: options?.expectedSize };
+		writes.push(write);
+		try {
+			await atomic(target, lines, options);
+		} catch (err) {
+			if (err instanceof SessionWriteConflictError && err.path === file) write.refusedAt = err.actualSize;
+			throw err;
+		}
+	};
+	storage.writeLinesSync = (target, lines, options) => {
+		if (target !== file) return sync(target, lines, options);
+		const write: FullWrite = { expectedSize: options?.expectedSize };
+		writes.push(write);
+		try {
+			sync(target, lines, options);
+		} catch (err) {
+			if (err instanceof SessionWriteConflictError && err.path === file) write.refusedAt = err.actualSize;
+			throw err;
+		}
+	};
+	return writes;
+}
+
+/**
+ * The writes that follow a refused one without stating the size the store
+ * held when it refused: the refused size again, or any size not read back.
+ * Empty when every write after a refusal stated what the store held, and
+ * when nothing was refused or nothing followed a refusal.
+ */
+function retriesOfAStaleSize(writes: readonly FullWrite[]): FullWrite[] {
+	return writes.filter((write, index) => {
+		const before = writes[index - 1];
+		return before?.refusedAt !== undefined && write.expectedSize !== before.refusedAt;
+	});
+}
+
+/**
+ * A session a resume reads from its newest compaction's cut on: about 1.25 MiB with that compaction 300 KiB before
+ * its end, generated through `SessionManager` on file storage under `db`'s directory, then stored in `db` as a long
+ * session is, its first two lines whole and the rest in appends of about 64 KiB, by a store that claims nothing.
+ * Returns where it is stored.
+ */
+async function storeCompactedSession(db: LeaseDb): Promise<string> {
+	const generated = await generateSession(db.dir.join("generated"), 1.25 * MiB, { lastBefore: 300 * KiB });
+	const file = path.join(db.dir.path(), "sessions", "-project-", path.basename(generated.file));
+	const lines = (await Bun.file(generated.file).text()).split("\n");
+	const seeder = await db.open({ claims: false });
+	await seeder.writeText(file, `${lines.splice(0, 2).join("\n")}\n`);
+	const writer = seeder.openWriter(file);
+	let batch = "";
+	for (const line of lines) {
+		if (!line) continue;
+		batch += `${line}\n`;
+		if (batch.length < 64 * KiB) continue;
+		await writer.append(batch);
+		batch = "";
+	}
+	if (batch) await writer.append(batch);
+	await writer.close();
+	await seeder.drain();
+	return file;
+}
+
+/** The session at `file` in `db` as a read of it whole gives it: its id, the session its header names, its entries' ids. */
+async function readWhole(db: LeaseDb, file: string): Promise<{ id: string; parentSession?: string; ids: string[] }> {
+	const storage = await db.open({ claims: false });
+	Object.defineProperty(storage, "readChunks", { value: undefined });
+	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+	try {
+		return {
+			id: manager.getSessionId(),
+			parentSession: manager.getHeader()?.parentSession,
+			ids: manager.getEntries().map(entry => entry.id),
+		};
+	} finally {
+		await manager.close();
+	}
+}
+
+/**
+ * `client`, whose statements, its transactions' and a SQLite store's (which
+ * runs its own BEGIN on the client), wait right before the first one `pause`
+ * matches once the gate is closed, until the test opens it.
+ */
+function holdBefore(client: SqlSessionStorageClient, pause: RegExp): GatedClient {
+	let gate: PromiseWithResolvers<void> | undefined;
+	let reached = Promise.withResolvers<void>();
+	const held = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (gate && pause.test(query)) {
+				const waiting = gate;
+				gate = undefined;
+				reached.resolve();
+				await waiting.promise;
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	let open: (() => void) | undefined;
+	return {
+		client: {
+			options: client.options,
+			unsafe: held(client).unsafe,
+			transaction: callback => client.transaction(transaction => callback(held(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, held),
+		},
+		close() {
+			gate = Promise.withResolvers<void>();
+			open = gate.resolve;
+			reached = Promise.withResolvers<void>();
+		},
+		paused: () => reached.promise,
+		open() {
+			open?.();
+			open = undefined;
+		},
+	};
 }
 
 /** A path's name for a heap count: its two halves, joined only where a path is made, so no frame of a test holds the whole. */
@@ -176,7 +328,7 @@ async function moveSubagentPaths(
 	await storage.writeText(heldFrom, transcript("held-through-move", "its task"));
 	await storage.drain();
 	// A subagent session still open: the claim it holds on its transcript, as its manager takes it.
-	const release = await storage.acquireSessionClaim?.("held-through-move", heldFrom);
+	const release = await storage.acquireSessionClaim?.("held-through-move", heldFrom, { writer: true });
 	if (!release) throw new Error("the store refused the claim of a subagent transcript");
 
 	const closedDst = db.dir.join("outside", `${closedTo[0]}${closedTo[1]}.jsonl`);
@@ -274,7 +426,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		});
 
 		it(
-			"releases the claim a switch took when the session's file is emptied between the header read and the load",
+			"releases the claim and the writer slot a switch took when the session's file is emptied between the header read and the load",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open({ lease: STILL });
@@ -307,21 +459,78 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const newSession = manager.getSessionId() !== ID;
 				await manager.close();
 				await storage.drain();
+				// The writer slot: another writer of this store takes the old id at the copy only once the switch gave it back.
+				const writer = await storage.acquireSessionClaim?.(ID, copy, { writer: true, waitMs: 0 });
+				const writerSlotFree = typeof writer === "function";
+				writer?.();
+				await storage.drain();
 				await using other = await LeaseProcess.start(
 					{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
 					db.dir.join("other"),
 				);
 				// The first store still lives: a claim it leaked would refuse this one for the life of the process.
 				const claimed = await other.run({ op: "claim", sessionId: ID, path: copy });
-				expect({ newSession, otherProcessHolds: claimed.held }).toEqual({
+				expect({ newSession, writerSlotFree, otherProcessHolds: claimed.held }).toEqual({
 					newSession: true,
+					writerSlotFree: true,
 					otherProcessHolds: true,
 				});
 			},
 			ROW_GUARD_MS,
 		);
 
-		it("rejects a caller's rewrite computed before an older build appended, and keeps that build's turn", async () => {
+		// If this regresses, a session whose stored size moved under it states the refused size again on every later
+		// full write, each refused the same way, and none of its writes lands while the process lives. The row where
+		// nothing changed the file is the control: the same check passes when no write is refused.
+		for (const olderBuildAppended of [true, false]) {
+			it(`states the size the store holds, never a refused one, on each rewrite a caller asks for (${olderBuildAppended ? "after an older build appended" : "on a file nobody else wrote"})`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const { manager, notices } = await resume(storage, file);
+				manager.appendMessage(userTurn("mine before the change"));
+				await manager.flush();
+				if (olderBuildAppended) await appendAsOlderBuild(db, file, "older1", "the older build's turn");
+				const writes = recordFullWrites(storage, file);
+
+				// Two rewrites, as the close of a retry saga asked for one after each automatic retry.
+				const outcomes: string[] = [];
+				for (let attempt = 0; attempt < 2; attempt++) {
+					outcomes.push(
+						await manager.rewriteEntries().then(
+							() => "stored",
+							(err: unknown) => String(err),
+						),
+					);
+				}
+
+				const stored = await db.row(file);
+				expect({
+					outcomes,
+					refused: writes.filter(write => write.refusedAt !== undefined).length,
+					retriesOfAStaleSize: retriesOfAStaleSize(writes),
+					notices,
+					id: manager.getSessionId(),
+					kept: ["mine before the change", "the older build's turn"].map(text => stored?.content.includes(text)),
+					expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+				}).toEqual({
+					outcomes: ["stored", "stored"],
+					refused: olderBuildAppended ? 1 : 0,
+					retriesOfAStaleSize: [],
+					notices: [],
+					id: ID,
+					kept: [true, olderBuildAppended],
+					expectsWhatIsStored: true,
+				});
+				await manager.close();
+			});
+		}
+
+		// If this regresses, after a session listing reloads the store's index every entry is refused against the size
+		// this manager expects, which nothing reads again, and none reaches storage while the process lives.
+		it("keeps saving its entries after a session listing reloads the size an older build left", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -330,29 +539,264 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const { manager, notices } = await resume(storage, file);
 			manager.appendMessage(userTurn("mine before the change"));
 			await manager.flush();
-			const older = await db.open({ claims: false });
-			const writer = older.openWriter(file);
-			await writer.append(
-				`${JSON.stringify({ type: "message", id: "older1", parentId: null, timestamp: "2026-11-17T00:00:09.000Z", message: userTurn("the older build's turn") })}\n`,
-			);
-			await writer.close();
-			await older.drain();
+			await appendAsOlderBuild(db, file, "older1", "the older build's turn");
+			// What every session listing does before it lists.
+			await storage.refresh();
+			const writes = recordFullWrites(storage, file);
 
-			const rejected = await manager.rewriteEntries().then(
-				() => undefined,
-				(err: unknown) => err,
-			);
+			const outcomes: string[] = [];
+			for (const text of ["mine after the change", "and my next turn"]) {
+				manager.appendMessage(userTurn(text));
+				outcomes.push(
+					await manager.flush().then(
+						() => "stored",
+						(err: unknown) => String(err),
+					),
+				);
+			}
 
-			expect(rejected).toBeInstanceOf(SessionWriteConflictError);
+			const stored = await db.row(file);
 			expect({
+				outcomes,
+				refused: writes.filter(write => write.refusedAt !== undefined).length,
+				retriesOfAStaleSize: retriesOfAStaleSize(writes),
 				notices,
-				id: manager.getSessionId(),
-				kept: ((await db.row(file))?.content ?? "").includes("the older build's turn"),
-			}).toEqual({ notices: [], id: ID, kept: true });
-			await manager.close().catch(() => undefined);
+				kept: ["mine before the change", "the older build's turn", "mine after the change", "and my next turn"].map(
+					text => stored?.content.includes(text),
+				),
+				expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+			}).toEqual({
+				outcomes: ["stored", "stored"],
+				refused: 1,
+				retriesOfAStaleSize: [],
+				notices: [],
+				kept: [true, true, true, true],
+				expectsWhatIsStored: true,
+			});
+			await manager.close();
 		});
 
-		it("lets two managers of one store both write the session they opened", async () => {
+		// If this regresses, an entry recorded while the session's own full rewrite is publishing is checked against
+		// the body that rewrite already put in the store's index: it is refused, "Session persistence failed" is
+		// reported for a write nothing else changed, and the rewrite is superseded, so the entry waits for a later write.
+		it("appends an entry recorded during its own full rewrite once that rewrite lands, reporting no failure", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			let gate!: GatedClient;
+			const storage = await db.open({
+				lease: STILL,
+				// The size check that opens the swap of a full write, once its body is staged: the rewrite is publishing.
+				wrap: client => (gate = holdBefore(client, /^SELECT byte_len FROM/)).client,
+			});
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const { manager, notices } = await resume(storage, file);
+			manager.appendMessage(userTurn("mine before the rewrite"));
+			await manager.flush();
+			const failures: string[] = [];
+			manager.onPersistenceError(error => failures.push(error.message));
+			const turn = manager.getEntries().findLast(entry => entry.type === "message");
+			if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected the user turn");
+			turn.message.content = "pruned before the rewrite";
+			const writes = recordFullWrites(storage, file);
+
+			gate.close();
+			const rewrite = manager.rewriteEntries().then(
+				() => "stored",
+				(err: unknown) => String(err),
+			);
+			await gate.paused();
+			manager.appendMessage(userTurn("recorded during the rewrite"));
+			gate.open();
+			const outcome = await rewrite;
+			// What the store holds once its own queued writes land, before any later write of the session.
+			await storage.confirmWrites(file);
+			const withTheRewrite = (await db.row(file))?.content ?? "";
+			await manager.flush();
+			const stored = await db.row(file);
+
+			expect({
+				outcome,
+				failures,
+				notices,
+				writes,
+				landedWithTheRewrite: ["pruned before the rewrite", "recorded during the rewrite"].map(text =>
+					withTheRewrite.includes(text),
+				),
+				copies: stored?.content.split("recorded during the rewrite").length,
+				expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+			}).toEqual({
+				outcome: "stored",
+				failures: [],
+				notices: [],
+				writes: [{ expectedSize: writes[0]?.expectedSize }],
+				landedWithTheRewrite: [true, true],
+				// One copy: the text splits the transcript in two.
+				copies: 2,
+				expectsWhatIsStored: true,
+			});
+			await manager.close();
+		});
+
+		/**
+		 * `storage`, whose in-place write of `file`'s title slot fails once: after the writes queued for the file
+		 * settle, as the store's own title write waits for them, and after `before` runs.
+		 */
+		function failTitleSlotOnce(
+			storage: SqlSessionStorage,
+			file: string,
+			before: () => void | Promise<void> = () => undefined,
+		): void {
+			const update = storage.updateSessionTitle.bind(storage);
+			let failed = false;
+			storage.updateSessionTitle = async (target, title) => {
+				if (target !== file || failed) return update(target, title);
+				failed = true;
+				await storage.confirmWrites(file).catch(() => undefined);
+				await before();
+				throw new Error("the title slot write failed");
+			};
+		}
+
+		// If this regresses, a rename whose title-slot write falls back to a full rewrite settles before the recovery of
+		// a refused write publishes: it reports the rename as done although that recovery fails, or, when the fallback
+		// states a size while a recovery reads the stored one, the session moves to a sibling as replaced.
+		for (const { name, olderBuildAppends, recoveryPublishes, settled } of [
+			{
+				name: "the store refuses the fallback, and the recovery it hands the refusal to publishes",
+				olderBuildAppends: "after the rename's entry",
+				recoveryPublishes: true,
+				settled: { renamed: true, refusals: [true, false] },
+			},
+			{
+				name: "the store refuses the fallback, and the recovery it hands the refusal to fails",
+				olderBuildAppends: "after the rename's entry",
+				recoveryPublishes: false,
+				settled: { rejected: "Error: the recovery's publish failed", refusals: [true, false] },
+			},
+			{
+				// The store refuses the rename's own entry, so a recovery runs when the slot write fails.
+				name: "a recovery reads the stored size when the slot write fails",
+				olderBuildAppends: "before the rename",
+				recoveryPublishes: true,
+				settled: { renamed: true, refusals: [false, false] },
+			},
+		]) {
+			it(`settles a rename whose title-slot write falls back to a full rewrite with the recovery (${name})`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const { manager, notices } = await resume(storage, file);
+				manager.appendMessage(userTurn("mine before the change"));
+				// The first name gives the file its title slot, so the rename below writes that slot in place.
+				await manager.setSessionName("the first name", "user");
+				await manager.flush();
+				if (olderBuildAppends === "before the rename") {
+					await appendAsOlderBuild(db, file, "older1", "the older build's turn");
+					failTitleSlotOnce(storage, file);
+				} else {
+					failTitleSlotOnce(storage, file, () => appendAsOlderBuild(db, file, "older1", "the older build's turn"));
+				}
+				const writes = recordFullWrites(storage, file);
+				if (!recoveryPublishes) {
+					const atomic = storage.writeLinesAtomic.bind(storage);
+					storage.writeLinesAtomic = async (target, lines, options) => {
+						// The first full write is the refused fallback; the second is the recovery's publish.
+						if (target === file && writes.length === 1) {
+							writes.push({ expectedSize: options?.expectedSize });
+							throw new Error("the recovery's publish failed");
+						}
+						return atomic(target, lines, options);
+					};
+				}
+
+				// The full writes of the session, each refused or not, at the moment the rename settles.
+				const outcome = await manager.setSessionName("the second name", "user").then(
+					renamed => ({ renamed, refusals: writes.map(write => write.refusedAt !== undefined) }),
+					(err: unknown) => ({
+						rejected: String(err),
+						refusals: writes.map(write => write.refusedAt !== undefined),
+					}),
+				);
+				await storage.confirmWrites(file);
+				const stored = (await db.row(file))?.content ?? "";
+
+				expect({
+					outcome,
+					notices,
+					kept: recoveryPublishes
+						? ["the second name", "the older build's turn"].map(text => stored.includes(text))
+						: undefined,
+				}).toEqual({
+					outcome: settled,
+					notices: [],
+					kept: recoveryPublishes ? [true, true] : undefined,
+				});
+				await manager.close().catch(() => undefined);
+			});
+		}
+
+		// If this regresses, an entry recorded while a rename's fallback full rewrite publishes is not appended once that
+		// rewrite lands: it waits for the session's next append, flush or close, and a crash before then loses it.
+		it("appends an entry recorded during a rename's fallback full rewrite once that rewrite lands", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			let gate!: GatedClient;
+			const storage = await db.open({
+				lease: STILL,
+				// The size check that opens the swap of a full write, once its body is staged: the rewrite is publishing.
+				wrap: client => (gate = holdBefore(client, /^SELECT byte_len FROM/)).client,
+			});
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const { manager, notices } = await resume(storage, file);
+			manager.appendMessage(userTurn("mine before the rename"));
+			await manager.setSessionName("the first name", "user");
+			await manager.flush();
+			const failures: string[] = [];
+			manager.onPersistenceError(error => failures.push(error.message));
+			// Closed once the rename's own entry has landed, so the fallback rewrite is the write it holds.
+			const closed = Promise.withResolvers<void>();
+			failTitleSlotOnce(storage, file, () => {
+				gate.close();
+				closed.resolve();
+			});
+			const writes = recordFullWrites(storage, file);
+
+			const rename = manager.setSessionName("the second name", "user").then(
+				renamed => ({ renamed }),
+				(err: unknown) => ({ rejected: String(err) }),
+			);
+			await closed.promise;
+			await gate.paused();
+			manager.appendMessage(userTurn("recorded during the rename"));
+			gate.open();
+			const outcome = await rename;
+			// What the store holds once its own queued writes land, before any later write of the session.
+			await storage.confirmWrites(file);
+			const withTheRename = (await db.row(file))?.content ?? "";
+
+			expect({
+				outcome,
+				failures,
+				notices,
+				writes: writes.length,
+				landedWithTheRename: ["the second name", "recorded during the rename"].map(text =>
+					withTheRename.includes(text),
+				),
+			}).toEqual({
+				outcome: { renamed: true },
+				failures: [],
+				notices: [],
+				writes: 1,
+				landedWithTheRename: [true, true],
+			});
+			await manager.close();
+		});
+
+		it("moves a second manager of this process off a journal another manager here writes, as file storage does", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open();
 			const file = sessionFile(db);
@@ -365,18 +809,58 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			second.manager.appendMessage(userTurn("from the second"));
 			await second.manager.flush();
 
-			expect([first.manager.getSessionFile(), second.manager.getSessionFile()]).toEqual([file, file]);
-			expect([...first.notices, ...second.notices]).toEqual([]);
+			const moved = second.manager.getSessionFile() ?? "";
+			expect({
+				first: first.manager.getSessionFile(),
+				secondMoved: moved !== file,
+				reasons: [...first.notices, ...second.notices].map(notice => notice.reason),
+			}).toEqual({ first: file, secondMoved: true, reasons: ["open-elsewhere"] });
 			const content = (await db.row(file))?.content ?? "";
-			expect([content.includes("from the first"), content.includes("from the second")]).toEqual([true, true]);
+			expect([content.includes("from the first"), content.includes("from the second")]).toEqual([true, false]);
+			expect((await db.row(moved))?.content).toContain("from the second");
 			await first.manager.close();
 			await second.manager.close();
 		});
+
+		// If this regresses, a second manager that read the session from its newest compaction on moves to a sibling at
+		// its refused claim before it reads the entries before the cut: its first write then meets the history fence, and
+		// flush rejects with its entry in no row.
+		it("moves a second manager that read the session from its newest compaction on once it read the older entries", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = await storeCompactedSession(db);
+			const first = await resume(storage, file);
+			first.manager.appendMessage(userTurn("from the first"));
+			await first.manager.flush();
+			const before = await db.row(file);
+			const atOpen = await readWhole(db, file);
+			const second = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			expect(second.isHistoryLoaded()).toBe(false);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			second.onPersistenceNotice(notice => moves.push({ notice, loaded: second.isHistoryLoaded() }));
+
+			await second.claimOpenedSession();
+			const sibling = second.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			const appended = second.appendMessage(userTurn("from the second"));
+			await second.flush();
+
+			expect(await readWhole(db, sibling)).toEqual({
+				id: second.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, appended],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await first.manager.close();
+			await second.close();
+		}, 60_000);
 
 		// If this regresses, every subagent session closed while its parent stays open leaves its path in the store's
 		// lease records until the parent closes (a process that runs thousands of subagents under one parent grows with
 		// them), and a move of a closed subagent's path covers the destination with the parent's claim again, so a write
 		// there is refused with the parent's lease while a still held path's move keeps being covered.
+		// Limit: a path that moves while its session is still open stays in the parent's claim after that session
+		// closes, until the parent's claim ends. This case does not show that path leave the claim.
 		it("leaves no lease path of a closed subagent session in the parent's claim, and moves only a path the claim still holds", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
@@ -417,14 +901,17 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere.
+		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere,
+		// and the claim keeps the moved path until that release ends.
 		it(
 			"moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open({ lease: STILL });
 				const file = sessionFile(db);
-				const moved = db.dir.join("outside", "moved-while-released.jsonl");
+				const movedTo: PathMarker = ["moved-while-released-", randomTag()];
+				// Made where it is used, so no frame of the case holds the moved path through the heap count below.
+				const moved = (): string => db.dir.join("outside", `${movedTo[0]}${movedTo[1]}.jsonl`);
 				// A subagent transcript's path, which the session's name still puts under its claim.
 				const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
 				await storage.writeText(file, transcript(ID, "before"));
@@ -446,31 +933,36 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				});
 				let otherHoldsWhileSettling: boolean | undefined;
 				let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
+				let movedPathsHeld: number | undefined;
 				try {
 					release();
-					await until(() => settling, ROW_GUARD_MS, {
-						what: "the last release to wait for the claim's queued writes",
-					});
+					await until(() => settling, ROW_GUARD_MS);
 					otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
-					await storage.rename(file, moved);
+					await storage.rename(file, moved());
 					if (adapter !== "sqlite") {
 						await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-						// The moved file goes on holding the session's transcript, as the claim below expects.
+						// The moved file is written with the session's own transcript, as the move left it there.
 						writes = {
-							moved: await writeFenced(storage, moved, ID),
+							moved: await writeFenced(storage, moved(), ID),
 							artifact: await writeFenced(storage, artifact),
 						};
 					}
+					// With its rows and its index entry gone, only the claim, still settling its last release, could name
+					// the moved path: on SQLite, where no write is fenced, this count is what shows the path left it.
+					await removeRows(db, moved());
+					await storage.refresh();
+					[movedPathsHeld] = await settledPathCounts([{ marker: movedTo, atMost: 0 }]);
 				} finally {
 					pause.mockRestore();
 					settled.resolve();
 					await storage.drain();
 				}
-				const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved })).held;
+				const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved() })).held;
 
-				expect({ otherHoldsWhileSettling, writes, otherHoldsMoved }).toEqual({
+				expect({ otherHoldsWhileSettling, writes, movedPathsHeld, otherHoldsMoved }).toEqual({
 					otherHoldsWhileSettling: false,
 					writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
+					movedPathsHeld: 0,
 					otherHoldsMoved: true,
 				});
 			},
@@ -693,6 +1185,42 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			releaseNext?.();
 		});
 
+		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
+		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the
+		// entry the fence refused is in no row.
+		it("writes an entry the fence refused in a sibling that holds every entry, once it read the older entries", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = await storeCompactedSession(db);
+			const atOpen = await readWhole(db, file);
+			const { manager } = await resume(storage, file);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
+			const kept = manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			// The append of a session nobody else holds reads nothing before the cut.
+			expect(manager.isHistoryLoaded()).toBe(false);
+			const before = await db.row(file);
+			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+			expect(releaseNext).toBeFunction();
+
+			const refused = manager.appendMessage(userTurn("refused by the fence"));
+			await until(() => manager.getSessionId() !== atOpen.id);
+			await manager.flush();
+
+			const sibling = manager.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			expect(await readWhole(db, sibling)).toEqual({
+				id: manager.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, kept, refused],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await manager.close();
+			releaseNext?.();
+		}, 60_000);
+
 		it("reads the session again after an acquire when another holder wrote it since the open", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
@@ -770,8 +1298,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("keeps its claim through close's last publish, so nothing lands after another holder acquires the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's `WITH s AS (INSERT …`).
-			const sessionRowWrite = new RegExp(`^(?:WITH s AS \\()?INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(`);
+			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's one statement,
+			// `WITH size AS MATERIALIZED (SELECT byte_len FROM …`, which grows the row inside it).
+			const sessionRowWrite = new RegExp(
+				`^(?:INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(|WITH size AS MATERIALIZED \\(SELECT byte_len FROM (?:"[^"]+"\\.)?${db.table} )`,
+			);
 			const storage = await db.open({
 				lease: STILL,
 				wrap: client => {
@@ -865,5 +1396,106 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			});
 			release?.();
 		});
+	});
+}
+
+/** What the exit recorder logs about its record: that it was recorded, or that it failed. */
+const EXIT_RECORD_LOGS: Record<string, true> = { "Session exit recorded": true, "Failed to record session exit": true };
+
+/** Spy on the logger and return what it logged of {@link EXIT_RECORD_LOGS}. */
+function exitRecordLogs(): () => string[] {
+	const spies = [spyOn(logger, "debug"), spyOn(logger, "warn"), spyOn(logger, "error")];
+	return () =>
+		spies
+			.flatMap(spy => spy.mock.calls.map(call => call[0]))
+			.filter(message => Object.hasOwn(EXIT_RECORD_LOGS, message));
+}
+
+/** An agent session on `manager`: it registers the exit recorder, which a cleanup pass (a signal's) runs. */
+function agentSessionOn(manager: SessionManager): AgentSession {
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected built-in anthropic model to exist");
+	return new AgentSession({
+		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] }, convertToLlm }),
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),
+	});
+}
+
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	describe.skipIf(!url)(`the exit record of a session another holder took over (${adapter})`, () => {
+		const exclusive = process.env.OMP_SESSION_EXCLUSIVE;
+
+		afterEach(() => {
+			if (exclusive === undefined) delete process.env.OMP_SESSION_EXCLUSIVE;
+			else process.env.OMP_SESSION_EXCLUSIVE = exclusive;
+			vi.restoreAllMocks();
+		});
+
+		/**
+		 * A resumed session with a reply, wrapped in an agent session, whose
+		 * lease another store then takes over: the fence refuses its next write.
+		 */
+		async function takenOver(db: LeaseDb): Promise<{ session: AgentSession; file: string; release?: () => void }> {
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const { manager } = await resume(storage, file);
+			// The recorder writes a record only for a session that holds a reply.
+			manager.appendMessage(createAssistantMessage("done"));
+			const session = agentSessionOn(manager);
+			await manager.flush();
+			await db.ageLease(ID, STILL.expiryMs + 60_000);
+			const release = await (await db.open({ lease: STILL })).acquireSessionClaim?.(ID, file);
+			expect(release).toBeFunction();
+			return { session, file, release: release ?? undefined };
+		}
+
+		it("with OMP_SESSION_EXCLUSIVE=1, logs the record as failed when the fence refused it and the session stopped", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { session, file, release } = await takenOver(db);
+			const exits: unknown[] = [];
+			// The stop ends the process; here it only records that it would.
+			spyOn(process, "exit").mockImplementation(code => {
+				exits.push(code);
+				return undefined as never;
+			});
+			const logs = exitRecordLogs();
+			process.env.OMP_SESSION_EXCLUSIVE = "1";
+
+			// The pass a signal runs before the process ends: it runs the exit recorder.
+			await postmortem.cleanup();
+			await until(() => exits.length > 0);
+
+			expect({
+				logs: logs(),
+				exits,
+				inFile: ((await db.row(file))?.content ?? "").includes(SESSION_EXIT_CUSTOM_TYPE),
+				paths: await db.paths(),
+			}).toEqual({ logs: ["Failed to record session exit"], exits: [1], inFile: false, paths: [file] });
+			// After the stop, close rejects with it while storage lacks an entry: here the record whose refused write
+			// stopped the session.
+			await expect(session.dispose()).rejects.toBeInstanceOf(SessionExclusiveStopError);
+			release?.();
+		}, 30_000);
+
+		it("without OMP_SESSION_EXCLUSIVE, logs the record as recorded once the sibling the session moved to holds it", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { session, file, release } = await takenOver(db);
+			const logs = exitRecordLogs();
+			delete process.env.OMP_SESSION_EXCLUSIVE;
+
+			await postmortem.cleanup();
+
+			const siblings = (await db.paths()).filter(stored => stored !== file);
+			expect({
+				logs: logs(),
+				siblings: siblings.length,
+				inSibling: ((await db.row(siblings[0] ?? ""))?.content ?? "").includes(SESSION_EXIT_CUSTOM_TYPE),
+			}).toEqual({ logs: ["Session exit recorded"], siblings: 1, inSibling: true });
+			await session.dispose();
+			release?.();
+		}, 30_000);
 	});
 }

@@ -5,6 +5,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import localDoc from "../prompts/internal-urls/local.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
+import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import {
 	buildDirectoryResource,
 	containedRealPath,
@@ -240,7 +241,7 @@ function extractRelativePath(url: InternalUrl): string {
 export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS.Platform = process.platform): string {
 	const artifactsDir = options.getArtifactsDir?.();
 	if (artifactsDir) {
-		const candidate = path.resolve(artifactsDir, "local");
+		const candidate = path.resolve(artifactsDir, LOCAL_ROOT_DIR);
 		if (platform === "win32" && candidate.length >= WINDOWS_LOCAL_ROOT_MAX_CHARS) {
 			return shortLocalRoot(options);
 		}

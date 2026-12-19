@@ -3,6 +3,8 @@
 provider "aiand" {
 	default-model "moonshotai/kimi-k2.7-code"
 	env "AIAND_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.aiand.com"
 	dynamic-models-authoritative #true
 	discovery label="ai&"
 

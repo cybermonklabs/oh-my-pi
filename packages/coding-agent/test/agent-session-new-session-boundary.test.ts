@@ -124,7 +124,7 @@ describe("AgentSession.newSession boundary", () => {
 		const successorSessionFile = sessionManager.getSessionFile();
 		expect(successorSessionFile).toBeDefined();
 		expect(successorSessionFile).not.toBe(droppedSessionFile);
-		expect(sessionManager.isSessionOnDisk()).toBe(false);
+		expect(await sessionManager.isSessionOnDisk()).toBe(false);
 		expect(fs.existsSync(successorSessionFile!)).toBe(false);
 
 		// A zero-turn quit must not materialize the successor either.

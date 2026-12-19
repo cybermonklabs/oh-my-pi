@@ -15,7 +15,7 @@ import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -536,7 +536,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(
 		`omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 when an older build writes the file (${adapter})`,
 		() => {
-			// Through an append: a rewrite a caller asks for rejects a stale view instead (see the manager rows).
+			// Through an append; a rewrite a caller asks for recovers the same way (see the manager rows).
 			it("exits non-zero naming contested when an append and every full write meet a file an older build changed", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const session = await storedSession(db);

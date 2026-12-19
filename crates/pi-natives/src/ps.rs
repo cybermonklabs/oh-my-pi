@@ -100,6 +100,19 @@ impl Process {
 		self.inner.ppid()
 	}
 
+	/// The kernel's start mark of this process, read when it was pinned: on
+	/// Linux the boot id and the start in clock ticks since that boot
+	/// (`/proc/<pid>/stat` field 22); on macOS and Windows the start time the
+	/// kernel recorded. A pid recorded with its mark names that process
+	/// alone (one that reused the pid has another mark), whatever the wall
+	/// clock did since. `null` when the boot id cannot be read (no descriptor
+	/// left, a sandbox that hides it): no mark is known, which proves nothing
+	/// about the process.
+	#[napi(getter)]
+	pub fn start_mark(&self) -> Option<String> {
+		self.inner.start_mark()
+	}
+
 	/// Launch arguments for this process.
 	#[napi]
 	pub fn args(&self) -> Vec<String> {

@@ -151,13 +151,11 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		sessionSettings: Settings,
 		options: { conversation?: boolean; explicitMode?: boolean } = {},
 	): boolean {
-		return shouldEnterPlanModeOnStartup(
-			{
-				buildSessionContext: () => ({ messages: options.conversation ? [{}] : [] }) as never,
-				getEntries: () => (options.explicitMode ? [{ type: "mode_change" }] : []) as never,
-			},
-			sessionSettings,
-		);
+		const manager = SessionManager.inMemory();
+		if (options.conversation)
+			manager.appendMessage({ role: "user", content: "an existing conversation", timestamp: 0 });
+		if (options.explicitMode) manager.appendModeChange("none");
+		return shouldEnterPlanModeOnStartup(manager, sessionSettings);
 	}
 
 	it("enters plan mode at startup when the setting is enabled", async () => {

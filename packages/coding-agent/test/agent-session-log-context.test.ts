@@ -9,6 +9,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
 
 interface LogRecord {
 	message: string;
@@ -147,3 +148,49 @@ it("follows a session moved off a contended file to its new id", async () => {
 	const probes = (await readRecords(logsDir)).filter(record => record.message === "log-context probe");
 	expect(probes.map(record => record.sessionId)).toEqual([session.sessionId]);
 });
+
+/**
+ * Builds a session given a response hook, takes its agent's log context, and releases the session. Returns the log
+ * context with weak references to the session and the hook, made outside the test body so that no local of the test
+ * keeps either.
+ */
+async function releasedSessionLogContext(dir: string): Promise<{
+	logContext: Readonly<Record<string, unknown>> | undefined;
+	sessionId: string;
+	session: WeakRef<AgentSession>;
+	onResponse: WeakRef<object>;
+}> {
+	const auth = await AuthStorage.create(path.join(dir, "released-auth.db"));
+	const model = createMockModel({ responses: [{ content: ["released done"] }] });
+	auth.keys.setRuntime(model.provider, "test-key");
+	const onResponse = async () => {};
+	const session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: model.stream,
+		}),
+		sessionManager: SessionManager.inMemory(dir),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, path.join(dir, "released-models.yml")),
+		onResponse,
+	});
+	const logContext = session.agent.logContext;
+	const sessionId = session.sessionId;
+	await session.dispose();
+	auth.close();
+	return { logContext, sessionId, session: new WeakRef(session), onResponse: new WeakRef(onResponse) };
+}
+
+// Whatever holds a session's log context after the session is released (a timer set while its agent's records were
+// logged keeps the async context it was set in) must not hold the session, or what the session was built from.
+it("keeps only the session manager in the log context a released session leaves, which still names the session", async () => {
+	const dir = TempDir.createSync("@pi-session-log-context-released-");
+	cleanups.push(() => dir.remove());
+	const released = await releasedSessionLogContext(dir.path());
+
+	expect(await collected(released.session, COLLECT_DEADLINE_MS)).toBe(true);
+	expect(await collected(released.onResponse, COLLECT_DEADLINE_MS)).toBe(true);
+	// Read last, so the log context stays live through the collections above.
+	expect(released.logContext?.sessionId).toBe(released.sessionId);
+}, 60_000);

@@ -37,13 +37,16 @@
 //! **Cancellation.** A cancelled run is stopped through the engine's
 //! [`ControlHandle::cancel`](crate::bash::ControlHandle::cancel): first `TERM`
 //! (signal traps run, externals get `TERM`, status 143), then, if the run
-//! has not ended after [`TERM_GRACE`], `KILL` (no traps, status 137).
-//! Unwinding drops the externals the run waits for; the spawner sends their
-//! process groups `TERM` and `KILL` after [`TERM_GRACE`] in the background.
-//! The cancel request reaches the engine only from the driver, while the run
-//! it targets is still in flight, so a late cancel never leaks into the next
-//! command. What `nohup` started ([`crate::tools`]) is detached: neither a
-//! cancel nor closing the session ends it.
+//! has not ended after [`TERM_GRACE`](crate::host::TERM_GRACE), `KILL` (no
+//! traps, status 137). Unwinding drops the externals the run waits for; the
+//! spawner sends their process groups `TERM` and `KILL` after
+//! [`TERM_GRACE`](crate::host::TERM_GRACE) in the background. The cancel
+//! request reaches the engine only from the driver, while the run it targets is
+//! still in flight, so a late cancel never leaks into the next command. What
+//! `nohup` started ([`crate::tools`]) is detached: neither a cancel nor closing
+//! the session ends it. Background jobs an earlier command left running are not
+//! part of the cancelled one: a cancel spares them, but closing the session
+//! ends them.
 //!
 //! **Subshell jobs.** Unlike bash, a subshell's background jobs that run
 //! in-engine work (builtins, loops) end when the subshell exits
@@ -78,7 +81,7 @@ use crate::{
 		Step, ToolCall, VprocSel,
 		store::{Key, MiscKey, Record},
 	},
-	host::{PiHost, SpawnObserver, TERM_GRACE},
+	host::{PiHost, SpawnObserver},
 	sys::OutputDecoding,
 	tools::{ToolCalls, ToolConfig},
 	vfs::VfsFs,
@@ -118,6 +121,11 @@ pub struct SessionConfig {
 	/// ([`RunOptions::text_capture`]); `None` is the platform default
 	/// ([`crate::output_decode::external_output_decoding`]).
 	pub output_decoding: Option<Arc<dyn OutputDecoding>>,
+	/// How long a cancelled run's externals have between TERM and KILL, and
+	/// [`Session::run_with`] between its TERM and its KILL of the run:
+	/// pi's [`TERM_GRACE`](crate::host::TERM_GRACE), or what this session
+	/// was given (a test that drives what happens inside the grace).
+	pub term_grace:      Duration,
 }
 
 /// One command of a [`Session`].
@@ -349,11 +357,13 @@ impl Wake for Bell {
 /// session's runtime (see the module docs), and state persists between them.
 pub struct Session {
 	/// Requests for the driver; `None` once the session is closed.
-	jobs:     Option<flume::Sender<Request>>,
+	jobs:       Option<flume::Sender<Request>>,
 	/// Rings the driver's bell.
-	waker:    Waker,
-	children: Children,
-	image:    LatestImage,
+	waker:      Waker,
+	children:   Children,
+	image:      LatestImage,
+	/// [`SessionConfig::term_grace`].
+	term_grace: Duration,
 }
 
 impl Session {
@@ -385,13 +395,13 @@ impl Session {
 	}
 
 	fn start(config: SessionConfig, image: Option<&Image>) -> Result<Self, SessionError> {
-		let SessionConfig { env, cwd, fs, vfs, runtime, output_decoding } = config;
+		let SessionConfig { env, cwd, fs, vfs, runtime, output_decoding, term_grace } = config;
 		let (jobs, rx) = flume::unbounded();
 		let children = Children::default();
 		let bell = Arc::new(Bell::default());
 		let waker = Waker::from(Arc::clone(&bell));
 		let tools = ToolConfig::from_env(&env, vfs.clone(), runtime.clone());
-		let mut host = PiHost::new(fs, runtime.clone());
+		let mut host = PiHost::new(fs, runtime.clone(), term_grace);
 		if output_decoding.is_some() {
 			host.set_output_decoding(output_decoding);
 		}
@@ -435,7 +445,7 @@ impl Session {
 			image: image.clone(),
 		};
 		runtime.spawn(driver.serve());
-		Ok(Self { jobs: Some(jobs), waker, children, image })
+		Ok(Self { jobs: Some(jobs), waker, children, image, term_grace })
 	}
 
 	/// The session's state as of its last command boundary; see
@@ -488,9 +498,10 @@ impl Session {
 	/// Run one command to completion and report how it ended.
 	///
 	/// When `cancel` fires the run is stopped (`TERM`, then `KILL` after
-	/// [`TERM_GRACE`]) and the outcome says `cancelled`. Dropping the future
-	/// stops the run with `KILL`. A non-zero status (`exit 3`, `set -e`,
-	/// `nosuchcmd`) is an outcome, not an error: the session stays usable.
+	/// [`TERM_GRACE`](crate::host::TERM_GRACE)) and the outcome says
+	/// `cancelled`. Dropping the future stops the run with `KILL`. A non-zero
+	/// status (`exit 3`, `set -e`, `nosuchcmd`) is an outcome, not an error: the
+	/// session stays usable.
 	///
 	/// # Errors
 	///
@@ -528,7 +539,7 @@ impl Session {
 			Some(r)
 		} else {
 			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
+			if let Ok(r) = tokio::time::timeout(self.term_grace, &mut reply).await {
 				Some(r)
 			} else {
 				guard.raise(CancelLevel::KILL);
@@ -733,8 +744,8 @@ impl Driver {
 		};
 		if applied > 0 {
 			// A cancel that raced the run's natural end is still pending:
-			// apply it now (it ends background work too, as pi's cancel
-			// does), not at the start of the next command.
+			// apply it now (it ends the background jobs this run started
+			// too), not at the start of the next command.
 			match self.step(Budget { max_ops: 1, max_ns: u64::MAX }) {
 				Step::Done { run, status } => self.on_done(run, status),
 				Step::Call { id, call } => self.on_call(id, call),
@@ -790,7 +801,8 @@ impl Driver {
 	/// host callout ([`ToolCalls::on_done`]); nothing else submits scripts.
 	fn on_done(&mut self, run: RunId, status: i32) {
 		let signal = self.shell.exec_signal(run);
-		self.tools.on_done(run, status, signal);
+		let refusal = self.shell.exec_refusal(run);
+		self.tools.on_done(run, status, signal, refusal);
 	}
 
 	/// Start a host callout ([`crate::bash::Resolved::Tool`]).
@@ -848,9 +860,127 @@ impl Driver {
 	}
 }
 
+/// Test support: seeing a session's shell wait on output that a writer thread
+/// holds (fd 2 a full pipe on the writer-thread route).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod held {
+	use std::{
+		collections::HashSet,
+		time::{Duration, Instant},
+	};
+
+	/// The tids of this process's writer threads (`obash-write`, the
+	/// `BlockingWriter` of [`crate::sys::StdFile`]).
+	pub(crate) fn writer_threads() -> HashSet<u32> {
+		std::fs::read_dir("/proc/self/task")
+			.expect("this process's threads in /proc/self/task")
+			.flatten()
+			.filter(|task| {
+				std::fs::read_to_string(task.path().join("comm"))
+					.is_ok_and(|comm| comm.trim() == "obash-write")
+			})
+			.filter_map(|task| task.file_name().to_str()?.parse().ok())
+			.collect()
+	}
+
+	/// How many processes have this one as their parent, running or not yet
+	/// reaped. A scan that saw no process would count no child, so it must
+	/// see this process itself.
+	fn children() -> usize {
+		let me = std::process::id();
+		let (mut seen_me, mut children) = (false, 0);
+		for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
+			let Some(pid) = entry
+				.file_name()
+				.to_str()
+				.and_then(|name| name.parse::<u32>().ok())
+			else {
+				continue;
+			};
+			let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+				continue;
+			};
+			// `pid (comm) state ppid ...`; the name may hold spaces.
+			let ppid = stat
+				.rsplit_once(") ")
+				.and_then(|(_, rest)| rest.split(' ').nth(1)?.parse::<u32>().ok());
+			seen_me |= pid == me;
+			children += usize::from(ppid == Some(me));
+		}
+		assert!(seen_me, "/proc does not list this process ({me}), so it would show no child");
+		children
+	}
+
+	/// Each worker's park/unpark count, odd while the worker is parked with
+	/// no task to run (`RuntimeMetrics::worker_park_unpark_count`).
+	fn parks(runtime: &tokio::runtime::Handle) -> Vec<u64> {
+		let metrics = runtime.metrics();
+		(0..metrics.num_workers())
+			.map(|worker| metrics.worker_park_unpark_count(worker))
+			.collect()
+	}
+
+	/// `look`'s result once the shell is seen waiting on output a writer
+	/// thread holds: a writer thread not in `before` took that output, no
+	/// child process runs, and every worker of `runtime` (the session's
+	/// driver runs there) is parked before and after `look`, with no park or
+	/// unpark between. A shell that waits for that output to be out sleeps
+	/// there until the output is out; a shell that does not wait has by then
+	/// run what comes next. `Err` names what was seen last once 10 s pass.
+	fn once_the_shell_waits<T>(
+		runtime: &tokio::runtime::Handle,
+		before: &HashSet<u32>,
+		mut look: impl FnMut() -> T,
+	) -> Result<T, String> {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			let parked = parks(runtime);
+			let writer = !writer_threads().is_subset(before);
+			let children = children();
+			if parked.iter().all(|n| !n.is_multiple_of(2)) && writer && children == 0 {
+				let seen = look();
+				if parks(runtime) == parked {
+					return Ok(seen);
+				}
+			}
+			if Instant::now() >= deadline {
+				return Err(format!(
+					"the shell was never seen waiting on its held output within 10 s: worker \
+					 park/unpark counts {parked:?} (odd: parked), a new writer thread: {writer}, \
+					 {children} child processes"
+				));
+			}
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+
+	/// How long the shell must still be waiting once it is first seen
+	/// waiting. The held output stays held all that time, so a shell that
+	/// waits for it sleeps through it; a wait that gives up after a shorter
+	/// bound, or a park on something other than the held output, has run
+	/// what comes next by then. 2 s is the hold these tests had before they
+	/// waited for the event: their input, not a value the shell computes.
+	pub(crate) const STILL_WAITING: Duration = Duration::from_secs(2);
+
+	/// `look`'s result once the shell is first seen waiting on output a
+	/// writer thread holds ([`once_the_shell_waits`]), and again
+	/// [`STILL_WAITING`] later, with that output still held: `[first,
+	/// later]`. `Err` names what was seen last if the shell is never seen
+	/// waiting within 10 s.
+	pub(crate) fn while_the_shell_waits<T>(
+		runtime: &tokio::runtime::Handle,
+		before: &HashSet<u32>,
+		mut look: impl FnMut() -> T,
+	) -> Result<[T; 2], String> {
+		let first = once_the_shell_waits(runtime, before, &mut look)?;
+		std::thread::sleep(STILL_WAITING);
+		Ok([first, look()])
+	}
+}
+
 #[cfg(all(test, unix))]
 mod tests {
-	use std::{io, io::Read, os::unix::ffi::OsStrExt, time::Instant};
+	use std::{io, io::Read, os::unix::ffi::OsStrExt};
 
 	use super::*;
 	use crate::sys::StdFs;
@@ -867,6 +997,7 @@ mod tests {
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
 			output_decoding: None,
+			term_grace: crate::host::TERM_GRACE,
 		})
 		.unwrap()
 	}
@@ -913,9 +1044,12 @@ mod tests {
 		capture(session, RunOptions::new(command)).await
 	}
 
-	fn alive(pid: i32) -> bool {
-		// SAFETY: signal 0 only probes existence.
-		unsafe { libc::kill(pid, 0) == 0 }
+	/// A shell loop that ends once `go` exists, looking every 10 ms. The
+	/// interval stays: the `sleep` runs in the engine, not as a process, and
+	/// in `background_output_is_captured_when_waited_in_starting_run` the job
+	/// parked in it is the Blocked event the test waits for.
+	fn until_exists(go: &std::path::Path) -> String {
+		format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display())
 	}
 
 	/// Exercise tracing through the real engine, native tools, spawner and
@@ -957,7 +1091,11 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_descriptor_wrappers_keep_thin_handles_and_shared_identity() {
 		use crate::bash::{CmdTag, FdFlags, FdRef, Host, RunId, StdFd, Vpid};
-		let mut host = PiHost::new(Box::new(StdFs::default()), tokio::runtime::Handle::current());
+		let mut host = PiHost::new(
+			Box::new(StdFs::default()),
+			tokio::runtime::Handle::current(),
+			crate::host::TERM_GRACE,
+		);
 		host.set_event_sink(Some(Arc::new(crate::bash::trace::RunTrace::new(""))));
 		let (_reader, writer) = io::pipe().unwrap();
 		host.streams().install(
@@ -1103,6 +1241,19 @@ mod tests {
 		);
 	}
 
+	/// Output written while no command tags the fds (an arithmetic
+	/// command's diagnostic, an xtrace line of one) is visible output too:
+	/// the trace holds every byte the capture got.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_output_written_outside_a_simple_command_is_visible_output() {
+		let mut session = session();
+		let (captured, trace) =
+			trace_capture(&mut session, "(( 1/0 )); set -x; (( 2 )); set +x; echo after").await;
+		assert!(captured.stdout.contains("division by 0"), "{:?}", captured.stdout);
+		assert!(captured.stdout.contains("+ ((  2  ))"), "{:?}", captured.stdout);
+		assert_eq!(trace_output(&trace.snapshot()), captured.stdout);
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_shared_capture_preserves_external_stdout_stderr_interleaving() {
 		let mut session = session();
@@ -1194,13 +1345,17 @@ mod tests {
 	async fn trace_quiet_external_output_advances_revision_before_command_end() {
 		let mut session = session();
 		let gates = tempfile::tempdir().unwrap();
-		let next = gates.path().join("next");
-		let end = gates.path().join("end");
+		let (mut next, mut end) =
+			(crate::testkit::child::Gate::new(), crate::testkit::child::Gate::new());
+		next.link(&gates.path().join("next"));
+		end.link(&gates.path().join("end"));
+		// The second wait is the same as `AWAIT_GATE`, on fd 4.
 		let script = format!(
-			"/bin/sh -c 'printf first; while [ ! -e \"{}\" ]; do sleep 0.01; done; printf second; \
-			 while [ ! -e \"{}\" ]; do sleep 0.01; done'",
-			next.display(),
-			end.display()
+			"/bin/sh -c 'printf first; {}; printf second; while read -r _; do :; done <&4' 3< {} 4< \
+			 {}",
+			crate::testkit::child::AWAIT_GATE,
+			gates.path().join("next").display(),
+			gates.path().join("end").display()
 		);
 		let trace = Arc::new(crate::bash::trace::RunTrace::new(script.as_str()));
 		let options = RunOptions {
@@ -1212,7 +1367,7 @@ mod tests {
 			let first = loop {
 				if trace_output(&trace.snapshot()) == "first" {
 					let revision = trace.version();
-					std::fs::write(&next, []).unwrap();
+					next.open();
 					break revision;
 				}
 				tokio::task::yield_now().await;
@@ -1222,17 +1377,13 @@ mod tests {
 				if trace_output(&snapshot) == "firstsecond" {
 					assert!(trace.version() > first, "coalescing changes the poll revision");
 					assert!(snapshot.status.is_none(), "output is visible before CmdEnd/RunEnd");
-					std::fs::write(&end, []).unwrap();
+					end.open();
 					break;
 				}
 				tokio::task::yield_now().await;
 			}
 		};
-		let (captured, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-			tokio::join!(capture(&mut session, options), probe)
-		})
-		.await
-		.expect("live output callback");
+		let (captured, ()) = tokio::join!(capture(&mut session, options), probe);
 		assert_eq!(captured.stdout, "firstsecond");
 	}
 
@@ -1443,11 +1594,12 @@ mod tests {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
 		let gates = tempfile::tempdir().unwrap();
-		let gate = gates.path().join("finish");
+		let mut gate = crate::testkit::child::Gate::new();
+		gate.link(&gates.path().join("finish"));
 		let script = format!(
-			"timeout 1 /usr/bin/printf hi; /bin/sh -c 'while [ ! -e \"{}\" ]; do sleep 0.01; done'; \
-			 /usr/bin/false",
-			gate.display()
+			"timeout 1 /usr/bin/printf hi; /bin/sh -c '{}' 3< {}; /usr/bin/false",
+			crate::testkit::child::AWAIT_GATE,
+			gates.path().join("finish").display()
 		);
 		let trace = Arc::new(crate::bash::trace::RunTrace::new(script.as_str()));
 		let options = RunOptions {
@@ -1465,17 +1617,13 @@ mod tests {
 				{
 					assert_eq!(snapshot.status, None, "a tool child cannot complete the root snapshot");
 					assert_eq!(trace_output(&snapshot), "hi");
-					std::fs::write(&gate, []).unwrap();
+					gate.open();
 					break;
 				}
 				tokio::task::yield_now().await;
 			}
 		};
-		let (captured, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-			tokio::join!(capture(&mut session, options), probe)
-		})
-		.await
-		.expect("tool child finishes while the root waits");
+		let (captured, ()) = tokio::join!(capture(&mut session, options), probe);
 		assert_eq!(captured.outcome.status, 1);
 		let snapshot = trace.snapshot();
 		assert_eq!(snapshot.status, Some(1));
@@ -1494,10 +1642,18 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_old_background_tool_runs_cannot_claim_the_next_root() {
 		let mut session = session();
-		let (_, old) =
-			trace_capture(&mut session, "{ /bin/sleep 0.05; timeout 1 /usr/bin/printf old; } &").await;
+		let dir = tempfile::tempdir().unwrap();
+		let go = dir.path().join("go");
+		// The old job's tool call comes once the next run has started (it
+		// makes `go`), and that run waits for the job to end.
+		let job = format!("{{ {}; timeout 1 /usr/bin/printf old; }} &", until_exists(&go));
+		let (_, old) = trace_capture(&mut session, &job).await;
 		let old_version = old.version();
-		let (captured, next) = trace_capture(&mut session, "/bin/sleep 0.15; echo next").await;
+		let next_run = format!(": > '{}'; wait; echo next", go.display());
+		let (captured, next) =
+			tokio::time::timeout(Duration::from_secs(20), trace_capture(&mut session, &next_run))
+				.await
+				.expect("the next run's `wait` for the old job never ended");
 		assert_eq!(captured.stdout, "next\n");
 		assert_eq!(trace_output(&next.snapshot()), captured.stdout);
 		assert_eq!(old.version(), old_version);
@@ -1588,9 +1744,18 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_old_background_work_never_enters_a_successive_run() {
 		let mut session = session();
-		let (_, first) = trace_capture(&mut session, "(/bin/sleep 0.1; /usr/bin/printf old) &").await;
+		let dir = tempfile::tempdir().unwrap();
+		let go = dir.path().join("go");
+		// The old job writes once the next run has started (it makes `go`),
+		// and that run waits for the job to end.
+		let job = format!("({}; /usr/bin/printf old) &", until_exists(&go));
+		let (_, first) = trace_capture(&mut session, &job).await;
 		let first_version = first.version();
-		let (captured, second) = trace_capture(&mut session, "/bin/sleep 0.2; echo new").await;
+		let next_run = format!(": > '{}'; wait; echo new", go.display());
+		let (captured, second) =
+			tokio::time::timeout(Duration::from_secs(20), trace_capture(&mut session, &next_run))
+				.await
+				.expect("the next run's `wait` for the old job never ended");
 		assert_eq!(captured.stdout, "new\n");
 		assert_eq!(trace_output(&second.snapshot()), "new\n");
 		assert_eq!(first.version(), first_version, "closed run streams stop observing late output");
@@ -1645,25 +1810,73 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn background_output_stays_with_starting_run() {
-		for command in [
-			"(sleep 0.3; echo late) &",
-			"(sleep 0.3; /bin/echo late) &",
-			"{ sleep 0.3; echo late >&2; } &",
-		] {
+		let dir = tempfile::tempdir().unwrap();
+		for (i, job) in ["(GO; echo late) &", "(GO; /bin/echo late) &", "{ GO; echo late >&2; } &"]
+			.into_iter()
+			.enumerate()
+		{
+			// The job writes once the next run has started (it makes `go`),
+			// and that run waits for the job to end.
+			let go = dir.path().join(i.to_string());
+			let command = job.replace("GO", &until_exists(&go));
 			let mut s = session();
-			s.run(command, RunStdio::default(), CancellationToken::new())
+			s.run(&command, RunStdio::default(), CancellationToken::new())
 				.await
 				.unwrap();
-			let next = sh(&mut s, "sleep 1; echo second").await;
-			assert_eq!(next.stdout, "second\n", "{command}");
-			assert_eq!(next.stderr, "", "{command}");
+			let next_run = format!(": > '{}'; wait; echo second", go.display());
+			let next = tokio::time::timeout(Duration::from_secs(20), sh(&mut s, &next_run))
+				.await
+				.expect("the next run's `wait` for the job never ended");
+			assert_eq!(next.stdout, "second\n", "{job}");
+			assert_eq!(next.stderr, "", "{job}");
 		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn background_output_is_captured_when_waited_in_starting_run() {
+		/// Rings once the run's `wait` parks on the job and the job then
+		/// parks in its loop's `sleep 0.01`: with nothing left to run, the
+		/// shell parks too. Limit: a wake that reaches `Shell::step` before
+		/// its next turn (the driver stalled 10 ms or more right after the
+		/// job's park) lets the job see `go` with no park in between.
+		#[derive(Default)]
+		struct Parked {
+			waiting: AtomicBool,
+			rang:    tokio::sync::Notify,
+		}
+		impl EventSink for Parked {
+			fn mask(&self) -> EventMask {
+				EventMask::of(crate::bash::EventKind::Blocked)
+			}
+
+			fn event(&self, ev: &crate::bash::Event<'_>) {
+				use crate::bash::{EventData::Blocked, WaitKey};
+				match ev.data {
+					Blocked { key: WaitKey::Proc(_) } => self.waiting.store(true, Ordering::Release),
+					Blocked { key: WaitKey::Task(_) } if self.waiting.load(Ordering::Acquire) => {
+						self.rang.notify_one();
+					},
+					_ => {},
+				}
+			}
+		}
+
 		let mut s = session();
-		let c = sh(&mut s, "(sleep 0.1; echo job; echo error >&2) & wait").await;
+		let dir = tempfile::tempdir().unwrap();
+		let go = dir.path().join("go");
+		// The job writes once the run waits for it and the shell has parked.
+		let command = format!("({}; echo job; echo error >&2) & wait", until_exists(&go));
+		let parked = Arc::new(Parked::default());
+		let options = RunOptions { events: Some(parked.clone()), ..RunOptions::new(command) };
+		let release = async {
+			tokio::time::timeout(Duration::from_secs(20), parked.rang.notified())
+				.await
+				.expect("the run never parked waiting for its job");
+			std::fs::write(&go, "").unwrap();
+		};
+		let run = tokio::time::timeout(Duration::from_secs(20), capture(&mut s, options));
+		let (c, ()) = tokio::join!(run, release);
+		let c = c.expect("the run's `wait` for its job never ended");
 		assert_eq!((c.outcome.status, c.stdout.as_str(), c.stderr.as_str()), (0, "job\n", "error\n"));
 	}
 
@@ -1675,15 +1888,19 @@ mod tests {
 			stdout: Some(std::fs::File::from(std::os::fd::OwnedFd::from(writer))),
 			..RunStdio::default()
 		};
-		let outcome = tokio::time::timeout(
-			Duration::from_secs(1),
-			s.run("/bin/sleep 2 &", stdio, CancellationToken::new()),
-		)
-		.await
-		.expect("a background external holding stdout must not delay the run")
-		.unwrap();
+		// The job outlives the runner's bound: a run it delayed would hang the
+		// test until the runner fails it.
+		let command = format!(
+			"{} {} &",
+			crate::testkit::child::on_path("sleep"),
+			crate::testkit::child::LIFETIME.as_secs()
+		);
+		let outcome = s
+			.run(&command, stdio, CancellationToken::new())
+			.await
+			.unwrap();
 		assert_eq!(outcome.status, 0);
-		assert_eq!(sh(&mut s, "wait %1").await.outcome.status, 0);
+		assert_eq!(sh(&mut s, "kill %1; wait %1").await.outcome.status, 128 + libc::SIGTERM);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -1880,42 +2097,60 @@ mod tests {
 				(pid, ids)
 			}
 		};
-		let started = Instant::now();
+		// The sleep (600 s, `testkit::child::LIFETIME`) outlives the test
+		// runner's bound, so only the cancel ends it.
+		let sleep = format!("{} 600", crate::testkit::child::on_path("sleep"));
 		let (outcome, (pid, (pgid, sid, own_group))) =
-			tokio::join!(s.run("/bin/sleep 30", RunStdio::default(), cancel.clone()), probe);
+			tokio::join!(s.run(&sleep, RunStdio::default(), cancel.clone()), probe);
 		let outcome = outcome.unwrap();
 		assert!(outcome.cancelled);
+		// 143, not 137: the run ended on the cancel's TERM, inside the
+		// session's own grace, rather than by its KILL after it.
 		assert_eq!(outcome.status, 143);
-		assert!(started.elapsed() < Duration::from_secs(5), "cancel took {:?}", started.elapsed());
 		assert_eq!((pgid, sid), (pid, pid), "the external leads its own session");
 		assert_ne!(pgid, own_group);
 		assert!(children.pids().is_empty(), "no run in flight");
-		let gone = Instant::now();
-		while alive(pid) && gone.elapsed() < Duration::from_secs(3) {
+		// Waits as long as that takes: a sleep the cancel did not reach hangs
+		// the test until the runner's timeout.
+		while crate::sys::proc::info(pid)
+			.is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
+		{
 			tokio::time::sleep(Duration::from_millis(20)).await;
 		}
-		assert!(!alive(pid), "sleep {pid} survived the cancel");
 		// The session is still usable.
 		assert_eq!(sh(&mut s, "echo ok").await.stdout, "ok\n");
 	}
 
+	/// A cancel the TERM trap catches is escalated to KILL. The cancel comes
+	/// once the script says its trap is set: a cancel that reaches the run
+	/// before the `trap` command ends it by the TERM itself (143), and a
+	/// fixed 200 ms delay lost that race on a loaded machine.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trapped_term_escalates_to_kill() {
 		let mut s = session();
 		let cancel = CancellationToken::new();
+		let (reader, writer) = io::pipe().unwrap();
+		let stdio = RunStdio {
+			stdout: Some(std::fs::File::from(std::os::fd::OwnedFd::from(writer))),
+			..RunStdio::default()
+		};
 		let trigger = cancel.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(200)).await;
+		let armed = std::thread::spawn(move || {
+			let mut line = String::new();
+			let _ = io::BufRead::read_line(&mut io::BufReader::new(reader), &mut line);
 			trigger.cancel();
+			line
 		});
-		let started = Instant::now();
+		// The TERM trap loops for ever, so only the KILL ends the run (137); a
+		// cancel that never escalated would hang the test until the runner's
+		// bound.
 		let outcome = s
-			.run("trap 'while :; do :; done' TERM; while :; do :; done", RunStdio::default(), cancel)
+			.run("trap 'while :; do :; done' TERM; echo armed; while :; do :; done", stdio, cancel)
 			.await
 			.unwrap();
+		assert_eq!(armed.join().unwrap(), "armed\n", "the cancel came once the trap was set");
 		assert!(outcome.cancelled);
 		assert_eq!(outcome.status, 137);
-		assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
 	}
 
 	#[test]
@@ -1936,5 +2171,623 @@ mod tests {
 		assert!(check_signal_target(pid).is_ok());
 		child.kill().unwrap();
 		child.wait().unwrap();
+	}
+
+	/// The guard fails closed: with no descriptor left to read the process
+	/// table, a signal at the shell's parent is still refused (the kernel
+	/// names the parent), and so is one at any other process, with the
+	/// reason, since it may be an ancestor above. The unreadable case runs
+	/// in a child test process ([`crate::sys::proc::short_of_descriptors`]);
+	/// first, the control: with every process readable, the parent is
+	/// refused and the unrelated `sleep` is not.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn signals_are_refused_while_the_ancestors_cannot_be_read() {
+		use crate::{host::check_signal_target, sys::proc::short_of_descriptors};
+		let mut child = std::process::Command::new("sleep")
+			.arg("30")
+			.spawn()
+			.unwrap();
+		let pid = child.id();
+		// SAFETY: getppid has no preconditions.
+		let parent = unsafe { libc::getppid() };
+		let readable =
+			(check_signal_target(parent), check_signal_target(i32::try_from(pid).unwrap()));
+		let probed =
+			short_of_descriptors::run("session::tests::signal_target_with_no_descriptor_left", pid);
+		child.kill().unwrap();
+		child.wait().unwrap();
+		assert_eq!(readable.0.unwrap_err().kind(), io::ErrorKind::PermissionDenied, "the parent");
+		assert!(readable.1.is_ok(), "the unrelated sleep {pid}: {:?}", readable.1);
+		probed.unwrap();
+	}
+
+	/// Run by [`signals_are_refused_while_the_ancestors_cannot_be_read`] in
+	/// a child process with no descriptor left.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run in a child process by signals_are_refused_while_the_ancestors_cannot_be_read"]
+	fn signal_target_with_no_descriptor_left() {
+		use crate::{host::check_signal_target, sys::proc::short_of_descriptors};
+		let Some(sleep) = short_of_descriptors::pid() else {
+			return;
+		};
+		// SAFETY: getppid has no preconditions.
+		let parent = unsafe { libc::getppid() };
+		short_of_descriptors::leave_none();
+		let me = i32::try_from(std::process::id()).unwrap();
+		assert!(crate::sys::proc::info(me).is_none(), "/proc/{me}/stat could still be read");
+		assert!(crate::sys::proc::info(parent).is_none(), "/proc/{parent}/stat could still be read");
+		let err =
+			check_signal_target(parent).expect_err("the signal at the unreadable parent went through");
+		assert_eq!(err.to_string(), "refusing to signal the shell process");
+		let err = check_signal_target(sleep)
+			.expect_err("the signal went through while the ancestors were unread");
+		assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+		let said = format!(
+			"cannot read process {parent} to check it is not the shell's ancestor: Too many open \
+			 files"
+		);
+		assert_eq!(err.to_string(), said);
+	}
+
+	/// Without `/proc` (every read of `/proc/<pid>/stat` is `ENOENT`,
+	/// simulated) the shell cannot walk its own ancestors, so the guard has
+	/// nothing to check: a signal at any process but this one and its group
+	/// goes through, as in a shell without the guard.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn without_proc_the_guard_refuses_only_this_process() {
+		use crate::{host::check_signal_target, sys::proc::fail_reads};
+		let mut child = crate::testkit::child::dies_with_this_process(
+			std::process::Command::new("sleep").arg("600"),
+		)
+		.spawn()
+		.unwrap();
+		let pid = i32::try_from(child.id()).unwrap();
+		let me = i32::try_from(std::process::id()).unwrap();
+		let checked = {
+			let _absent = fail_reads(vec![(None, libc::ENOENT)]);
+			(check_signal_target(pid), check_signal_target(me), check_signal_target(0))
+		};
+		child.kill().unwrap();
+		child.wait().unwrap();
+		assert!(checked.0.is_ok(), "the sleep {pid}: {:?}", checked.0);
+		assert!(checked.1.is_err() && checked.2.is_err(), "this process and its group: {checked:?}");
+	}
+
+	/// With `/proc` mounted, an ancestor whose read fails with `ENOENT`
+	/// while a signal still reaches it (simulated for the shell's parent) is
+	/// unread, not gone: in our pid namespace that is a race with its exit or
+	/// a reuse of its pid, so every signal is refused, naming the pid and the
+	/// error.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_ancestor_read_enoent_while_proc_is_mounted_refuses_every_signal() {
+		use crate::{host::check_signal_target, sys::proc::fail_reads};
+		let mut child = crate::testkit::child::dies_with_this_process(
+			std::process::Command::new("sleep").arg("600"),
+		)
+		.spawn()
+		.unwrap();
+		let pid = i32::try_from(child.id()).unwrap();
+		// SAFETY: getppid has no preconditions.
+		let parent = unsafe { libc::getppid() };
+		let checked = {
+			let _unread = fail_reads(vec![(Some(parent), libc::ENOENT)]);
+			check_signal_target(pid)
+		};
+		child.kill().unwrap();
+		child.wait().unwrap();
+		let err = checked.expect_err("the signal went through while the parent was unread");
+		let said = format!(
+			"cannot read process {parent} to check it is not the shell's ancestor: No such file or \
+			 directory"
+		);
+		assert_eq!((err.kind(), err.to_string()), (io::ErrorKind::PermissionDenied, said));
+	}
+
+	/// [`crate::sys::proc::read`] proves a process out of reach only when no
+	/// signal of ours reaches it: a reaped child is, whatever the read said
+	/// (`ESRCH`, or a refusal: `ENOENT`, `EACCES`, `EPERM`); a refused read of
+	/// a running child we may signal is not (no `/proc`, another pid
+	/// namespace's, a set-user-ID child), nor is a failure that proves nothing
+	/// (`EMFILE`).
+	#[cfg(unix)]
+	#[test]
+	fn a_failed_read_proves_a_process_out_of_reach_only_when_no_signal_reaches_it() {
+		let mut child = std::process::Command::new("sleep")
+			.arg("30")
+			.spawn()
+			.unwrap();
+		let pid = i32::try_from(child.id()).unwrap();
+		let running = crate::sys::proc::read(pid);
+		let reach = |errno| crate::sys::proc::out_of_reach(pid, &io::Error::from_raw_os_error(errno));
+		let refused_while_running =
+			[libc::ENOENT, libc::EACCES, libc::EPERM, libc::EMFILE].map(reach);
+		child.kill().unwrap();
+		child.wait().unwrap();
+		assert!(matches!(&running, Ok(Some(found)) if found.pid == pid), "{running:?}");
+		assert_eq!(
+			refused_while_running, [false; 4],
+			"ENOENT, EACCES, EPERM, EMFILE for a running child"
+		);
+		for errno in [libc::ESRCH, libc::ENOENT, libc::EACCES, libc::EPERM] {
+			assert!(reach(errno), "errno {errno} for the reaped child");
+		}
+		assert!(!reach(libc::EMFILE), "EMFILE proves nothing, even for the reaped child");
+		assert!(matches!(crate::sys::proc::read(pid), Ok(None)), "the reaped child");
+	}
+
+	/// Runs `trap '' PIPE; echo y; echo "status=$?" >&2` with fd 1 a pipe
+	/// nothing reads, on the writer-thread route (the test's child process),
+	/// with or without a trace: what fd 2 got.
+	#[cfg(target_os = "linux")]
+	fn echo_into_a_pipe_whose_reader_is_gone(traced: bool) -> String {
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut s = session();
+			let (reader, writer) = io::pipe().unwrap();
+			drop(reader);
+			let (mut err_r, err_w) = io::pipe().unwrap();
+			let errors = std::thread::spawn(move || {
+				let mut e = String::new();
+				err_r.read_to_string(&mut e).unwrap();
+				e
+			});
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
+				stdout: Some(std::fs::File::from(std::os::fd::OwnedFd::from(writer))),
+				stderr: Some(std::fs::File::from(std::os::fd::OwnedFd::from(err_w))),
+			};
+			let script = "trap '' PIPE; echo y; echo \"status=$?\" >&2";
+			let events = if traced {
+				Some(Arc::new(crate::bash::trace::RunTrace::new(script)) as Arc<dyn EventSink>)
+			} else {
+				None
+			};
+			let options = RunOptions { events, ..RunOptions::new(script) };
+			tokio::time::timeout(
+				std::time::Duration::from_secs(10),
+				s.run_with(options, stdio, CancellationToken::new()),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("DEADLINE fired: the run did not return within 10 s"))
+			.unwrap();
+			errors.join().unwrap()
+		})
+	}
+
+	/// A builtin's write that a descriptor's writer thread took and that
+	/// then failed (nothing reads the pipe any more) fails that builtin: a
+	/// write ends only at its flush, so `echo` reports the write error and
+	/// exits 1, and the failure is never lost. The writer thread is forced
+	/// in this test's child process, as Darwin always uses it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_write_that_fails_after_its_hand_off_fails_its_builtin() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::a_write_that_fails_after_its_hand_off_fails_its_builtin"),
+			|| {
+				let errors = echo_into_a_pipe_whose_reader_is_gone(false);
+				assert!(errors.contains("status=1"), "echo's status: {errors:?}");
+				assert!(errors.contains("Broken pipe"), "echo reports its write error: {errors:?}");
+			},
+		);
+	}
+
+	/// The same under a trace, where the command's visible output fds are
+	/// tagged with the command ([`crate::bash::FdRef::with_tag`]): the tagged
+	/// fd hands the writer thread's mark back, so the failure still reaches
+	/// `echo`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_write_that_fails_after_its_hand_off_fails_its_builtin_under_a_trace() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_write_that_fails_after_its_hand_off_fails_its_builtin_under_a_trace"
+			),
+			|| {
+				let errors = echo_into_a_pipe_whose_reader_is_gone(true);
+				assert!(errors.contains("status=1"), "echo's status: {errors:?}");
+				assert!(errors.contains("Broken pipe"), "echo reports its write error: {errors:?}");
+			},
+		);
+	}
+
+	/// Runs `script` with fd 2 a full pipe, on the writer-thread route (the
+	/// test's child process), and fd 1 a regular file, which holds a
+	/// command's line as soon as the command wrote it. Nothing reads the pipe
+	/// until the shell is first seen waiting and again 2 s later
+	/// ([`held::while_the_shell_waits`]), so what a command hands to its
+	/// writer thread stays there: a later command's line on fd 1 at either
+	/// look shows that the later command ran before
+	/// the earlier command's output was out. Then the pipe is drained, and the
+	/// later command must run. With `traced`, the run has a trace. Returns
+	/// fd 1 while the pipe was held, fd 1 at the end, and what the drained
+	/// pipe held after its fill.
+	#[cfg(target_os = "linux")]
+	fn run_with_held_stderr(script: &str, traced: bool) -> (String, String, String) {
+		use std::os::fd::{AsRawFd, OwnedFd};
+
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(2)
+			.enable_all()
+			.build()
+			.unwrap();
+		let (mut held_r, held_w) = io::pipe().unwrap();
+		// SAFETY: `F_GETPIPE_SZ` takes no argument; `held_w` owns the fd.
+		let capacity =
+			usize::try_from(unsafe { libc::fcntl(held_w.as_raw_fd(), libc::F_GETPIPE_SZ) }).unwrap();
+		std::io::Write::write_all(&mut &held_w, &vec![b'q'; capacity]).unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let out = dir.path().join("out");
+		let out_w = std::fs::File::create(&out).unwrap();
+		let (driver, writers, seen) = (runtime.handle().clone(), held::writer_threads(), out.clone());
+		let held_thread = std::thread::spawn(move || {
+			let while_held = held::while_the_shell_waits(&driver, &writers, || {
+				std::fs::read_to_string(&seen).unwrap()
+			})
+			.map(|looks| looks.concat());
+			let mut all = Vec::new();
+			held_r.read_to_end(&mut all).unwrap();
+			(while_held, all)
+		});
+		runtime.block_on(async {
+			let mut s = session();
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
+				stdout: Some(out_w),
+				stderr: Some(std::fs::File::from(OwnedFd::from(held_w))),
+			};
+			let events = if traced {
+				Some(Arc::new(crate::bash::trace::RunTrace::new(script)) as Arc<dyn EventSink>)
+			} else {
+				None
+			};
+			let options = RunOptions { events, ..RunOptions::new(script) };
+			let run = s.run_with(options, stdio, CancellationToken::new());
+			let _ = tokio::time::timeout(std::time::Duration::from_secs(20), run).await;
+		});
+		drop(runtime);
+		let (while_held, all) = held_thread.join().unwrap();
+		let held = while_held.unwrap_or_else(|missed| panic!("{missed}"));
+		let end = std::fs::read_to_string(&out).unwrap();
+		(held, end, String::from_utf8_lossy(&all[capacity.min(all.len())..]).into_owned())
+	}
+
+	/// One held-stderr case in the test's own child process: `after` is
+	/// absent while fd 2 is held, when the shell is first seen waiting and
+	/// still 2 s later, and present once it drains, and the held text `held`
+	/// reached fd 2.
+	#[cfg(target_os = "linux")]
+	fn next_command_waits_for_held_stderr(test: &str, script: &str, held: &str) {
+		next_command_waits_for_held_stderr_traced(test, script, held, false);
+	}
+
+	/// [`next_command_waits_for_held_stderr`], with a trace when `traced`.
+	#[cfg(target_os = "linux")]
+	fn next_command_waits_for_held_stderr_traced(
+		test: &str,
+		script: &str,
+		held: &str,
+		traced: bool,
+	) {
+		crate::sys::in_blocking_writer_process(test, || {
+			let (while_held, end, drained) = run_with_held_stderr(script, traced);
+			assert!(
+				!while_held.contains("after"),
+				"the next command ran before the earlier command's output was out: {while_held:?}"
+			);
+			assert!(end.contains("after"), "the next command never ran once fd 2 drained: {end:?}");
+			assert!(drained.contains(held), "the held output never reached fd 2: {drained:?}");
+		});
+	}
+
+	/// A diagnostic (`Kernel::diag`, written by `flush_out`).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_diagnostic_keeps_the_next_command_from_running() {
+		next_command_waits_for_held_stderr(
+			concat!(module_path!(), "::a_held_diagnostic_keeps_the_next_command_from_running"),
+			"nosuchcmd; echo after",
+			"not found",
+		);
+	}
+
+	/// The same under a trace, where the command's stderr is tagged with the
+	/// command ([`crate::bash::FdRef::with_tag`]): the settle reaches the
+	/// tagged fd's file.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_diagnostic_under_a_trace_keeps_the_next_command_from_running() {
+		next_command_waits_for_held_stderr_traced(
+			concat!(
+				module_path!(),
+				"::a_held_diagnostic_under_a_trace_keeps_the_next_command_from_running"
+			),
+			"nosuchcmd; echo after",
+			"not found",
+			true,
+		);
+	}
+
+	/// An xtrace line, written by `flush_out` before the command it traces.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_xtrace_line_keeps_its_command_from_running() {
+		next_command_waits_for_held_stderr(
+			concat!(module_path!(), "::a_held_xtrace_line_keeps_its_command_from_running"),
+			"set -x; echo after",
+			"+ echo after",
+		);
+	}
+
+	/// `suspend`'s refusal (`extras::Refusal`).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_refusal_keeps_the_next_command_from_running() {
+		next_command_waits_for_held_stderr(
+			concat!(module_path!(), "::a_held_refusal_keeps_the_next_command_from_running"),
+			"suspend; echo after",
+			"suspend",
+		);
+	}
+
+	/// `fc -s`'s echo of the command it runs again.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_fc_echo_keeps_its_command_from_running() {
+		next_command_waits_for_held_stderr(
+			concat!(module_path!(), "::a_held_fc_echo_keeps_its_command_from_running"),
+			"history -s 'echo after'; fc -s",
+			"echo after",
+		);
+	}
+
+	/// A tool's message (`tools::Out`, `nohup` without an operand).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_tool_message_keeps_the_next_command_from_running() {
+		next_command_waits_for_held_stderr(
+			concat!(module_path!(), "::a_held_tool_message_keeps_the_next_command_from_running"),
+			"nohup; echo after",
+			"nohup",
+		);
+	}
+
+	/// A diagnostic of a failed redirection of a compound command, held on
+	/// the redirection's target, keeps the next command from running: the
+	/// restore puts fd 2 back (here `/dev/null`, which takes everything at
+	/// once) before the held entry settles, so the settle must wait on the
+	/// file that took the bytes (fd 3, the held pipe), not on fd 2.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_held_diagnostic_on_a_restored_fd_keeps_the_next_command_from_running() {
+		next_command_waits_for_held_stderr(
+			concat!(
+				module_path!(),
+				"::a_held_diagnostic_on_a_restored_fd_keeps_the_next_command_from_running"
+			),
+			"exec 3>&2 2>/dev/null; { :; } 2>&3 >/nonexistent/out; echo after",
+			"nonexistent",
+		);
+	}
+
+	/// Runs `script` with fd `gone` (1 or 2) a pipe nothing reads, on the
+	/// writer-thread route (the test's child process): what the other stream
+	/// got, and how many chunks the writer threads failed.
+	#[cfg(target_os = "linux")]
+	fn run_into_a_readerless_pipe(script: &str, gone: i32) -> (String, usize) {
+		use std::os::fd::OwnedFd;
+
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut s = session();
+			let (reader, readerless) = io::pipe().unwrap();
+			drop(reader);
+			let (mut other_r, other_w) = io::pipe().unwrap();
+			let other = std::thread::spawn(move || {
+				let mut text = String::new();
+				other_r.read_to_string(&mut text).unwrap();
+				text
+			});
+			let (stdout, stderr) = if gone == 1 {
+				(readerless, other_w)
+			} else {
+				(other_w, readerless)
+			};
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
+				stdout: Some(std::fs::File::from(OwnedFd::from(stdout))),
+				stderr: Some(std::fs::File::from(OwnedFd::from(stderr))),
+			};
+			tokio::time::timeout(
+				std::time::Duration::from_secs(10),
+				s.run(script, stdio, CancellationToken::new()),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("DEADLINE fired: the run did not return within 10 s"))
+			.unwrap();
+			let text = other.join().unwrap();
+			(text, crate::sys::CHUNKS_FAILED.load(std::sync::atomic::Ordering::SeqCst))
+		})
+	}
+
+	/// A builtin's output of four chunks stops at the first one that fails:
+	/// bash stops at its first failed `write(2)`. Handing off the rest sends
+	/// a FIFO's next reader the tail without the head, or blocks the builtin
+	/// on the tail before it reports the failure.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_builtin_stops_at_its_first_failed_chunk() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::a_builtin_stops_at_its_first_failed_chunk"),
+			|| {
+				let (errors, failed) = run_into_a_readerless_pipe(
+					"trap '' PIPE; big=$(printf '%0200000d' 0); echo \"$big\"; echo \"status=$?\" >&2",
+					1,
+				);
+				assert!(errors.contains("status=1"), "echo's status: {errors:?}");
+				assert_eq!(errors.matches("Broken pipe").count(), 1, "one write error: {errors:?}");
+				assert_eq!(failed, 1, "chunks handed off after the first one failed");
+			},
+		);
+	}
+
+	/// A diagnostic of two chunks (`Kernel::diag`, written by `flush_out`)
+	/// stops at the first one that fails, and the next command runs.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_diagnostic_stops_at_its_first_failed_chunk() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::a_diagnostic_stops_at_its_first_failed_chunk"),
+			|| {
+				let (out, failed) = run_into_a_readerless_pipe(
+					"big=$(printf '%070000d' 0); \"$big\"; echo \"after=$?\"",
+					2,
+				);
+				assert!(out.contains("after=127"), "the next command: {out:?}");
+				assert_eq!(failed, 1, "chunks handed off after the first one failed");
+			},
+		);
+	}
+
+	/// A tool's message of two chunks (`tools::Out`, `timeout`'s usage
+	/// error naming its operand) stops at the first one that fails, and the
+	/// next command runs.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_message_stops_at_its_first_failed_chunk() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::a_tool_message_stops_at_its_first_failed_chunk"),
+			|| {
+				let (out, failed) = run_into_a_readerless_pipe(
+					"timeout \"$(printf '%070000d' 0)x\" true; echo \"after=$?\"",
+					2,
+				);
+				assert!(out.contains("after=125"), "the next command: {out:?}");
+				assert_eq!(failed, 1, "chunks handed off after the first one failed");
+			},
+		);
+	}
+
+	/// Runs `script` with stdout a pipe the test filled with 'P's before the
+	/// run, so a write through a zsh multios tee on stdout stays in the tee's
+	/// queue; a reader starts 300 ms after the run did and reads to the end.
+	/// Returns what stdout got after the 'P's.
+	#[cfg(target_os = "linux")]
+	fn stdout_after_a_full_pipe(script: &str) -> Vec<u8> {
+		use std::{
+			io::Write,
+			os::fd::{AsRawFd, OwnedFd},
+		};
+
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut s = session();
+			let (mut out_r, out_w) = io::pipe().unwrap();
+			let mut out_w = std::fs::File::from(OwnedFd::from(out_w));
+			let fd = out_w.as_raw_fd();
+			// SAFETY: fcntl on a descriptor this test owns.
+			let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+			// SAFETY: as above.
+			unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+			let mut filled = 0;
+			loop {
+				match out_w.write(&[b'P'; 4096]) {
+					Ok(n) => filled += n,
+					Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+					Err(e) => panic!("filling stdout: {e}"),
+				}
+			}
+			// SAFETY: as above.
+			unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+			let reader = std::thread::spawn(move || {
+				std::thread::sleep(std::time::Duration::from_millis(300));
+				let mut got = Vec::new();
+				out_r.read_to_end(&mut got).unwrap();
+				got
+			});
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
+				stdout: Some(out_w),
+				stderr: Some(
+					std::fs::OpenOptions::new()
+						.write(true)
+						.open("/dev/null")
+						.unwrap(),
+				),
+			};
+			tokio::time::timeout(
+				std::time::Duration::from_secs(60),
+				s.run(script, stdio, CancellationToken::new()),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("the run did not return within 60 s"))
+			.unwrap();
+			drop(s);
+			let got = reader.join().unwrap();
+			assert!(
+				got.len() >= filled && got[..filled].iter().all(|&b| b == b'P'),
+				"stdout lost the {filled} 'P's the test wrote first"
+			);
+			got[filled..].to_vec()
+		})
+	}
+
+	// Failure mode: `syswrite` through a zsh multios tee counted what the
+	// tee had only queued as written and ended; the group's redirections
+	// closed the tee, and what its queue held was lost (with 1 MiB, 983,040
+	// of 1,048,576 bytes came out). A write through `FdRef::poll_write_out`
+	// now ends once every target of the tee has its bytes.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_syswrite_through_a_multios_tee_is_out_before_the_tee_closes() {
+		let got = stdout_after_a_full_pipe(
+			"emulate zsh -c 'zmodload zsh/system; { syswrite -o 1 END; } >&1 >/dev/null'",
+		);
+		assert_eq!(String::from_utf8_lossy(&got), "END");
+	}
+
+	// Failure mode: as above for `sysread -o`, which writes what it read
+	// through the same `FdRef::poll_write_out`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_sysread_writing_through_a_multios_tee_is_out_before_the_tee_closes() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("in");
+		std::fs::write(&path, "END").unwrap();
+		let got = stdout_after_a_full_pipe(&format!(
+			"emulate zsh -c 'zmodload zsh/system; {{ sysread -i 3 -o 1; }} 3<{} >&1 >/dev/null'",
+			path.display()
+		));
+		assert_eq!(String::from_utf8_lossy(&got), "END");
+	}
+
+	// Failure mode: a builtin's output written at once (`write_now`, a
+	// bash-mode `printf` with nothing queued before it) counted what a zsh
+	// multios tee had only queued as written, so it was never settled; the
+	// run ended, the shell's stdout (the tee `exec` made) closed, and the
+	// bytes were lost. A tee's write now has a mark, which hands the output
+	// to the staged writer that settles it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_builtin_written_at_once_through_a_multios_tee_is_out_before_the_run_ends() {
+		let got = stdout_after_a_full_pipe("emulate zsh -c 'exec >&1 >/dev/null'\nprintf %s END");
+		assert_eq!(String::from_utf8_lossy(&got), "END");
 	}
 }

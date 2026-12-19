@@ -13,6 +13,26 @@ const gpt4oMiniModel = getBundledModel("openai", "gpt-4o-mini") as Model<"openai
 // Reasoning model on api.openai.com (developer-role path)
 const o4MiniModel = getBundledModel("openai", "o4-mini") as Model<"openai-responses">;
 
+function gatewayModel(
+	provider: string,
+	id: string,
+	compat?: ModelSpec<"openai-responses">["compat"],
+): Model<"openai-responses"> {
+	return buildModel({
+		id,
+		name: id,
+		api: "openai-responses",
+		provider,
+		baseUrl: "https://gw.example/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 400_000,
+		maxTokens: 128_000,
+		compat,
+	});
+}
+
 function createSseResponse(): Response {
 	const events = [
 		{
@@ -134,6 +154,61 @@ describe("openai-responses system prompt routing", () => {
 			expect(body.instructions).toBe("Proxy reasoning prompt.");
 			const input = body.input as Array<{ role: string }>;
 			expect(input.every(m => m.role !== "developer" && m.role !== "system")).toBe(true);
+		});
+	});
+
+	// GPT-6.2 bills `instructions` at the full input rate every turn (openai/codex#62312).
+	describe("GPT-6.2+ on a Responses proxy (cacheable developer messages)", () => {
+		const DEVELOPER = [
+			{ role: "developer", content: "First." },
+			{ role: "developer", content: "Second." },
+		];
+		it.each([
+			["GPT-6.2 on a proxy uses developer role", gatewayModel("openai", "gpt-6.2-sol"), undefined, DEVELOPER],
+			[
+				"GPT-6.3 Astra on a proxy uses cacheable developer messages",
+				gatewayModel("openai", "gpt-6.3-astra"),
+				undefined,
+				DEVELOPER,
+			],
+			// Discovery seeds `supportsDeveloperRole: false` on proxies it cannot vouch for (LiteLLM);
+			// that default must not send the uncached field.
+			[
+				"GPT-6.2 keeps developer messages when discovery defaults the developer role off",
+				gatewayModel("openai", "gpt-6.2-sol", { supportsDeveloperRole: false }),
+				undefined,
+				DEVELOPER,
+			],
+			[
+				"a proxy opts GPT-6.3 Astra out with uncachedInstructions: false",
+				gatewayModel("openai", "gpt-6.3-astra", { uncachedInstructions: false }),
+				"First.\n\nSecond.",
+				[],
+			],
+			[
+				"a collapsed gpt-52-codex ID does not opt into the GPT-6.2 cache rule",
+				gatewayModel("openai", "gpt-52-codex"),
+				"First.\n\nSecond.",
+				[],
+			],
+			[
+				"a non-OpenAI model on the same proxy keeps instructions",
+				gatewayModel("vllm-openai", "glm-5.2"),
+				"First.\n\nSecond.",
+				[],
+			],
+		] as const)("%s", async (_label, model, instructions, roleMessages) => {
+			const body = await captureRequestBody(model, {
+				systemPrompt: ["First.", "Second."],
+				messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+			});
+
+			expect(body.instructions).toBe(instructions);
+			const input = body.input as Array<{ role?: string }>;
+			if (roleMessages.length) expect<unknown[]>(input.slice(0, roleMessages.length)).toEqual([...roleMessages]);
+			expect<unknown[]>(input.filter(item => item.role === "developer" || item.role === "system")).toEqual([
+				...roleMessages,
+			]);
 		});
 	});
 });

@@ -11,7 +11,7 @@
 //! Words print as the text bash stores for them: `\newline` removed, `$'…'`
 //! decoded and single-quoted, `$"…"` as `"…"`, command substitutions as
 //! bash re-prints them (`Comsub.text`), compound assignments with single
-//! spaces. zsh words ([`WordPart::Zsh`]) print as their untokenized,
+//! spaces. zsh words ([`Part::Zsh`]) print as their untokenized,
 //! unmetafied text; zsh-only constructs (`repeat`, `always`, anonymous
 //! functions, `&|`, `>>|`) print in zsh syntax.
 
@@ -1098,6 +1098,11 @@ pub fn parts_text(parts: Seq<'_, WordPart<'_>>, out: &mut Vec<u8>) {
 /// The text bash stores for one part of an unquoted word.
 pub fn one_part_text(p: WordPart<'_>, out: &mut Vec<u8>) {
 	part_text(p, out, Ctx::Plain);
+}
+
+/// The text bash stores for one part of the inside of `"…"`.
+pub fn dq_part_text(p: WordPart<'_>, out: &mut Vec<u8>) {
+	part_text(p, out, Ctx::Dq);
 }
 
 /// The text bash stores for an assignment.

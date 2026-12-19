@@ -9,7 +9,8 @@
  * `affectedRows` semantics: 0 when a matched row is unchanged, 1 when a row
  * is inserted, 2 when an upsert changes one. sql-session-storage-dialects.test.ts
  * covers the same replace against a live MySQL when `OMP_TEST_SQL_MYSQL_URL`
- * is set.
+ * is set. The same fake also drives a streamed full write's staging, whose
+ * staging path must fit MySQL's `VARCHAR(512)` path columns.
  */
 
 import { describe, expect, it, vi } from "bun:test";
@@ -20,6 +21,7 @@ import {
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { racingTitleUpdate } from "../helpers/sql-session-storage";
 
 interface FakeRow {
 	byteLen: number;
@@ -31,10 +33,21 @@ function mysqlResult(affectedRows: number, rows: unknown[] = []): SqlSessionStor
 	return Object.assign(rows, { affectedRows });
 }
 
-/** In-memory session rows and parts speaking just enough MySQL wire behavior for the test. */
-function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): string | undefined } {
+/**
+ * In-memory session rows and parts speaking just enough MySQL wire behavior for the test, `path`
+ * columns of `VARCHAR(512)` included; `partPaths` lists the path of every part inserted, in order.
+ * `put` sets a session row as another client's committed write does, and `row` reads one.
+ */
+function mysqlFake(): {
+	client: SqlSessionStorageClient;
+	stored(path: string): string | undefined;
+	partPaths: string[];
+	put(path: string, row: FakeRow): void;
+	row(path: string): FakeRow | undefined;
+} {
 	const rows = new Map<string, FakeRow>();
 	const parts = new Map<string, Map<number, string>>();
+	const partPaths: string[] = [];
 	const partsOf = (path: string): Map<number, string> => {
 		let byOffset = parts.get(path);
 		if (!byOffset) {
@@ -45,15 +58,26 @@ function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): s
 	};
 	const orderedParts = (path: string): Array<[number, string]> =>
 		[...(parts.get(path) ?? new Map<number, string>())].sort(([a], [b]) => a - b);
+	// Strict mode, MySQL's default, refuses a value longer than the column (ER_DATA_TOO_LONG).
+	const assertFits = (path: string): void => {
+		if ([...path].length > 512) throw Object.assign(new Error("Data too long for column 'path'"), { errno: 1406 });
+	};
 
 	const client: SqlSessionStorageClient = {
 		options: { adapter: "mysql" },
 		async unsafe(sql: string, values: unknown[] = []): Promise<SqlSessionStorageResult> {
+			// The id table, which this fake does not model: its login may not make it (ER_TABLEACCESS_DENIED_ERROR), so
+			// the store runs without it, and the column probe below finds none.
+			if (sql.startsWith("CREATE TABLE IF NOT EXISTS omp_session_files_ids ")) {
+				throw Object.assign(new Error("CREATE command denied to user for table 'omp_session_files_ids'"), {
+					errno: 1142,
+				});
+			}
 			if (sql.startsWith("CREATE TABLE") || sql.startsWith("ALTER TABLE")) return mysqlResult(0);
 			// A fresh table: the column probe finds nothing, so the store adds every column.
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
-			// Every fake row already carries its byte_len, so nothing needs a backfill.
-			if (sql.startsWith("SELECT 1 AS unmeasured")) return mysqlResult(0);
+			// The start that adds byte_len measures the rows written before it: this fresh table has none.
+			if (sql.startsWith("UPDATE omp_session_files SET byte_len = ")) return mysqlResult(0);
 			// The blob and reference tables' keys, as docs/session.md gives them.
 			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
 				return mysqlResult(
@@ -64,10 +88,17 @@ function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): s
 			if (sql.startsWith("SELECT 1 AS found FROM omp_session_files_parts")) {
 				return mysqlResult(0, orderedParts(values[0] as string).length > 0 ? [{ found: 1 }] : []);
 			}
-			// A title update's look for its row, made when MySQL counted no changed row.
+			// Whether a session row is at a path: a same-path move's look for its row.
 			if (sql === "SELECT path FROM omp_session_files WHERE path = ?") {
 				const path = values[0] as string;
 				return mysqlResult(0, rows.has(path) ? [{ path }] : []);
+			}
+			// A title update's look for its row, made when MySQL counted no changed row: the values the update sets.
+			if (sql === "SELECT title, title_source, title_updated_at, mtime_ms FROM omp_session_files WHERE path = ?") {
+				const row = rows.get(values[0] as string);
+				if (!row) return mysqlResult(0);
+				const [title, title_source, title_updated_at] = row.title;
+				return mysqlResult(0, [{ title, title_source, title_updated_at, mtime_ms: row.mtimeMs }]);
 			}
 			// The index load: each session's path, time and size.
 			if (sql.startsWith("SELECT path")) {
@@ -91,8 +122,23 @@ function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): s
 				const row = rows.get(values[0] as string);
 				return mysqlResult(0, row ? [{ byte_len: row.byteLen }] : []);
 			}
+			if (sql.startsWith("SELECT length(content) AS len")) {
+				const staged = orderedParts(values[0] as string);
+				return mysqlResult(
+					0,
+					staged.map(([, content]) => ({ len: Buffer.byteLength(content) })),
+				);
+			}
+			if (sql.startsWith("UPDATE omp_session_files_parts SET path")) {
+				const [dst, src] = values as [string, string];
+				const moved = parts.get(src);
+				parts.delete(src);
+				if (moved) parts.set(dst, moved);
+				return mysqlResult(moved?.size ?? 0);
+			}
 			if (sql.startsWith("INSERT IGNORE INTO omp_session_files ")) {
 				const [path, mtimeMs, title, source, updatedAt, byteLen] = values as [string, number, ...unknown[]];
+				assertFits(path);
 				if (rows.has(path)) return mysqlResult(0);
 				rows.set(path, { byteLen: byteLen as number, mtimeMs, title: [title, source, updatedAt] });
 				return mysqlResult(1);
@@ -105,6 +151,8 @@ function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): s
 					return mysqlResult(row && byteLen > 0 ? 1 : 0);
 				}
 				const [path, offset, content] = values as [string, number, string];
+				assertFits(path);
+				partPaths.push(path);
 				partsOf(path).set(offset, content);
 				return mysqlResult(1);
 			}
@@ -166,12 +214,17 @@ function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): s
 	};
 	return {
 		client,
+		partPaths,
 		stored: path =>
 			rows.has(path)
 				? orderedParts(path)
 						.map(([, content]) => content)
 						.join("")
 				: undefined,
+		put: (path, row) => {
+			rows.set(path, row);
+		},
+		row: path => rows.get(path),
 	};
 }
 
@@ -240,7 +293,8 @@ describe("SqlSessionStorage (MySQL no-op replace)", () => {
 const TITLE: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "2026-01-01T00:00:00.000Z" };
 
 // MySQL counts 0 changed rows both for a title update that matched no row and for one that set what the row
-// already held, so on 0 the store must look for the row before it reports the session gone.
+// already held, so on 0 the store must read the row before it reports the session gone: only a row holding every
+// value the update set counts as stored.
 describe("SqlSessionStorage (MySQL title update)", () => {
 	it("resolves a title update that MySQL counts as 0 changed rows when the row exists", async () => {
 		const { client, stored } = mysqlFake();
@@ -278,4 +332,70 @@ describe("SqlSessionStorage (MySQL title update)", () => {
 		});
 		expect(stored("/s/title-gone.jsonl")).toBeUndefined();
 	}, 10_000);
+
+	// If this regresses, a title update on MySQL that matched no row reports the title stored when another client
+	// created the session's row between the update and the store's look for it: the caller's title is never stored,
+	// and every reader shows the other client's.
+	const OTHER_ROWS: ReadonlyArray<{ differs: string; row: (update: FakeRow) => FakeRow }> = [
+		{ differs: "title", row: update => ({ ...update, title: ["Another title", update.title[1], update.title[2]] }) },
+		{ differs: "title source", row: update => ({ ...update, title: [update.title[0], "auto", update.title[2]] }) },
+		{
+			differs: "title time",
+			row: update => ({ ...update, title: [update.title[0], update.title[1], "2026-01-02T00:00:00.000Z"] }),
+		},
+		{ differs: "modification time", row: update => ({ ...update, mtimeMs: update.mtimeMs + 1 }) },
+	];
+	for (const { differs, row } of OTHER_ROWS) {
+		it(`rejects a title update with ENOENT, writing nothing, when MySQL counts 0 changed rows and another client created the row with another ${differs}`, async () => {
+			const { client, put, row: rowAt } = mysqlFake();
+			let created: FakeRow | undefined;
+			const storage = await SqlSessionStorage.create({
+				client: racingTitleUpdate(client, async (update, _query, values) => {
+					const result = await update();
+					const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
+					// Another client creates the session's row after the update matched none, before the store looks.
+					created = row({ byteLen: 0, mtimeMs, title: [title, source, updatedAt] });
+					put(path, created);
+					return result;
+				}),
+			});
+			const peer = await SqlSessionStorage.create({ client });
+			await storage.writeText("/s/taken.jsonl", BODY);
+			await peer.refresh();
+			await peer.unlink("/s/taken.jsonl");
+
+			await expect(storage.updateSessionTitle("/s/taken.jsonl", TITLE)).rejects.toMatchObject({ code: "ENOENT" });
+			expect({ raced: created !== undefined, row: rowAt("/s/taken.jsonl") }).toEqual({ raced: true, row: created });
+		}, 10_000);
+	}
+});
+
+describe("SqlSessionStorage (MySQL streamed rewrites)", () => {
+	// If this regresses, a session on MySQL storage whose path leaves no room for a staging path
+	// (longer than 473 characters) has its whole transcript decoded into one string at every full
+	// rewrite, or stages under a name past VARCHAR(512) and every full rewrite of it fails.
+	it("stages a streamed rewrite, under a hashed name of at most 512 characters when its staging path would not fit VARCHAR(512)", async () => {
+		const { client, stored, partPaths } = mysqlFake();
+		const storage = await SqlSessionStorage.create({ client });
+		const lines = ["title-slot-line\n", "header-line\n", "entry-one\n"];
+		const short = "/s/short.jsonl";
+		// 512 characters: its row fits, while `<path>#staging-<epoch>-<id>` would be 39 characters longer.
+		const long = `/s/${"l".repeat(512 - "/s/".length - ".jsonl".length)}.jsonl`;
+		const hash = new Bun.CryptoHasher("sha256").update(long).digest("hex");
+
+		for (const path of [short, long]) {
+			await storage.writeLinesAtomic(path, lines, { expectedSize: null });
+			expect(stored(path)).toBe(lines.join(""));
+		}
+		// Every part went in under a staging path that fits, and was swapped in from there.
+		expect(
+			partPaths.map(path => ({
+				name: path.replace(/#staging-\d{13}-[0-9a-f]{16}$/, "#staging-<epoch>-<id>"),
+				fits: [...path].length <= 512,
+			})),
+		).toEqual([
+			{ name: `${short}#staging-<epoch>-<id>`, fits: true },
+			{ name: `#omp-staging/${hash}#staging-<epoch>-<id>`, fits: true },
+		]);
+	});
 });

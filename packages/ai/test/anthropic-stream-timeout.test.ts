@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessagesClient, type AnthropicMessagesClientLike } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
@@ -658,6 +659,54 @@ describe("anthropic provider retry delays", () => {
 		expect(JSON.parse(JSON.stringify(result.content))).toEqual([{ type: "text", text: "recovered from tls retry" }]);
 	});
 
+	// Each pass of the provider loop sends again: the send reads the model-call guards right before it goes
+	// out, so a hold that begins during the backoff holds the retry and the call ends on the held error.
+	it.each([
+		["holds the retry when a model-call hold begins during its backoff", true, 1],
+		["retries when no hold begins (control)", false, 2],
+	])("%s", async (_label, holdDuringWait, expectedAttempts) => {
+		let attempt = 0;
+		const create = ((_body: unknown, requestOptions?: { signal?: AbortSignal }) => {
+			attempt += 1;
+			if (attempt === 1) {
+				return createRejectedAnthropicRequest(
+					new AIError.AnthropicApiError(
+						529,
+						'529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+						new Headers({ "retry-after": "1" }),
+					),
+				) as never;
+			}
+			return createAnthropicMockStream({
+				signal: requestOptions?.signal,
+				events: createSuccessfulAnthropicEvents("after backoff"),
+			}) as never;
+		}) as unknown as AnthropicMessagesClientLike["messages"]["create"];
+		const client = { messages: { create } } as AnthropicMessagesClientLike;
+		let held = false;
+		const removeGuard = addModelCallGuard({
+			refuse: candidate => (held && candidate.id === model.id ? "held: cyber_policy" : undefined),
+		});
+		try {
+			const result = await streamAnthropic(model, context, {
+				client,
+				providerRetryWait: async () => {
+					held = holdDuringWait;
+				},
+			}).result();
+
+			expect(attempt).toBe(expectedAttempts);
+			if (holdDuringWait) {
+				expect(result.stopReason).toBe("error");
+				expect(result.errorMessage).toContain("held: cyber_policy");
+			} else {
+				expect(result.stopReason).toBe("stop");
+			}
+		} finally {
+			removeGuard();
+		}
+	});
+
 	it("does not retry permanent TLS configuration failures", async () => {
 		let attempt = 0;
 		const create = ((_body: unknown) => {
@@ -918,5 +967,83 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		expect(calls).toBe(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(429);
+	});
+});
+
+describe("anthropic rate limit under a caller that can send the request elsewhere", () => {
+	// The org-wide per-minute cap as Anthropic (and a gateway in front of it)
+	// reports it: transient, so a caller with no other route keeps the retries.
+	const rateLimitBody = JSON.stringify({
+		type: "error",
+		error: {
+			type: "rate_limit_error",
+			message:
+				"This request would exceed your organization's rate limit of 10,000,000 input tokens per minute (org: test-org, model: claude-sonnet-4-5). Reduce the prompt length or the maximum tokens requested, or try again later.",
+		},
+	});
+
+	function countingFetch(respond: (request: number) => Response): { calls: { count: number }; fetch: FetchImpl } {
+		const calls = { count: 0 };
+		const fetch: FetchImpl = async () => respond(++calls.count);
+		return { calls, fetch };
+	}
+
+	function rateLimited(): Response {
+		return new Response(rateLimitBody, { status: 429, headers: { "retry-after": "2" } });
+	}
+
+	it("returns a 429 after one request, with its retry-after, when retryRateLimits is false", async () => {
+		const { calls, fetch } = countingFetch(rateLimited);
+		const providerRetryWait = vi.fn(async () => {});
+
+		const result = await streamAnthropic(model, context, {
+			fetch,
+			providerRetryWait,
+			retryRateLimits: false,
+		}).result();
+
+		expect(calls.count).toBe(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		// The caller's own recovery reads the wait from the message's retry delay.
+		expect(result.errorRetryAfterMs).toBe(2_000);
+	});
+
+	it("keeps resending a 429 for a caller that does not set retryRateLimits", async () => {
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		const { calls, fetch } = countingFetch(rateLimited);
+		const providerRetryWait = vi.fn(async (_delayMs: number, _signal: AbortSignal | undefined) => {});
+
+		const result = await streamAnthropic(model, context, { fetch, providerRetryWait }).result();
+
+		expect(calls.count).toBe(11);
+		expect(providerRetryWait.mock.calls.map(call => call[0])).toEqual([
+			2000, 2000, 2000, 4000, 8000, 8000, 8000, 8000, 8000, 8000,
+		]);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+	});
+
+	it("still resends a 529 overload when retryRateLimits is false", async () => {
+		const { calls, fetch } = countingFetch(request =>
+			request === 1
+				? new Response('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', {
+						status: 529,
+						headers: { "retry-after": "1" },
+					})
+				: createAnthropicSseResponse("after overload"),
+		);
+		const providerRetryWait = vi.fn(async () => {});
+
+		const result = await streamAnthropic(model, context, {
+			fetch,
+			providerRetryWait,
+			retryRateLimits: false,
+		}).result();
+
+		expect(calls.count).toBe(2);
+		expect(providerRetryWait).toHaveBeenCalledWith(1_000, undefined);
+		expect(result.stopReason).toBe("stop");
 	});
 });

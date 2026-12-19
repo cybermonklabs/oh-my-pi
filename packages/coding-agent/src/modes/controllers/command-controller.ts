@@ -26,6 +26,7 @@ import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-ut
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { classifyTerminalMultiplexer } from "@oh-my-pi/pi-tui/terminal-multiplexer";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
@@ -484,7 +485,9 @@ export class CommandController {
 	async handleDebugTranscriptCommand(): Promise<void> {
 		try {
 			const width = Math.max(1, this.ctx.ui.terminal.columns);
-			const renderedLines = this.ctx.chatContainer.render(width).map(line => replaceTabs(Bun.stripANSI(line)));
+			const renderedLines = (await this.ctx.renderCompleteTranscript(width)).map(line =>
+				replaceTabs(Bun.stripANSI(line)),
+			);
 			const rendered = renderedLines.join("\n").trimEnd();
 			if (!rendered) {
 				this.ctx.showError("No messages to dump yet.");
@@ -585,6 +588,18 @@ export class CommandController {
 	}
 
 	async handleSessionCommand(): Promise<void> {
+		// The info counts every entry: those before the newest compaction's cut are read first.
+		const sessionManager = this.ctx.session.sessionManager;
+		if (sessionManager.isHistoryLoaded?.() === false) {
+			try {
+				await sessionManager.loadHistory();
+			} catch (error: unknown) {
+				this.ctx.showError(
+					`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				return;
+			}
+		}
 		const stats = this.ctx.session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -1053,7 +1068,8 @@ export class CommandController {
 		if (action === "reset" || action === "clear") {
 			try {
 				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				await this.ctx.session.refreshBaseSystemPrompt();
+				// The cleared recall must not go out again in a request whose context lost it.
+				await this.ctx.session.withdrawMemoryRecall();
 				this.ctx.showStatus("Memory data cleared and system prompt refreshed.");
 			} catch (error) {
 				this.ctx.showError(`Memory clear failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1470,7 +1486,7 @@ export class CommandController {
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
-		const previousSessionId = this.ctx.sessionManager.isSessionOnDisk()
+		const previousSessionId = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
@@ -1568,9 +1584,10 @@ export class CommandController {
 
 		try {
 			const activeProfile = dependencies.getActiveProfile();
-			const activeModel = this.ctx.session.model;
+			// The child asks for the model this session asked for (`@upstream` pin kept), not the route serving it.
+			const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 			if (activeProfile) childArgs.push("--profile", activeProfile);
-			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
+			if (requestedModel) childArgs.push("--model", formatModelStringWithRouting(requestedModel));
 			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
 			if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
 			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
@@ -1639,7 +1656,7 @@ export class CommandController {
 	 */
 	async #forkIntoTernPane(): Promise<boolean> {
 		const tern = resolveTernPane();
-		if (!tern || !this.ctx.sessionManager.isSessionOnDisk()) return false;
+		if (!tern || !(await this.ctx.sessionManager.isSessionOnDisk())) return false;
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		try {
 			try {
@@ -1804,6 +1821,9 @@ export class CommandController {
 					error: worktree.cloneError,
 				});
 			}
+			for (const note of worktree.notes ?? []) {
+				this.ctx.showWarning(`Worktree ${worktree.path}: ${note}`);
+			}
 			if (!(await this.#relocateSession(worktree.path))) return false;
 			created = worktree;
 			const cleanup = worktree.keptChanges
@@ -1840,6 +1860,7 @@ export class CommandController {
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
+		if (this.ctx.sessionManager.isHistoryLoaded?.() === false) await this.ctx.sessionManager.loadHistory();
 
 		const previousState = this.ctx.sessionManager.captureState();
 		try {
@@ -2103,14 +2124,32 @@ export class CommandController {
 		this.ctx.ui.requestRender();
 	}
 
+	/**
+	 * The session's `message` entries, as `/compact` and `/handoff` count them before they refuse a session with fewer
+	 * than two. A session read from its newest compaction on reads the entries before the cut first
+	 * (`SessionManager.loadHistory`): a promise of the count then, undefined, with the error shown, when that read fails.
+	 */
+	#messageCountForCommand(): number | Promise<number | undefined> {
+		const sessionManager = this.ctx.sessionManager;
+		const countMessages = () => sessionManager.getEntries().filter(entry => entry.type === "message").length;
+		if (sessionManager.isHistoryLoaded()) return countMessages();
+		return sessionManager.loadHistory().then(countMessages, (error: unknown) => {
+			this.ctx.showError(
+				`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return undefined;
+		});
+	}
+
 	async handleCompactCommand(
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
-		const entries = this.ctx.sessionManager.getEntries();
-		const messageCount = entries.filter(e => e.type === "message").length;
+		const counted = this.#messageCountForCommand();
+		const messageCount = typeof counted === "number" ? counted : await counted;
+		if (messageCount === undefined) return "failed";
 
 		if (messageCount < 2) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");
@@ -2132,9 +2171,17 @@ export class CommandController {
 				beforeFlush,
 				mode,
 				options.readerModel,
+				options.origin,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(
+			customInstructions,
+			false,
+			beforeFlush,
+			mode,
+			options?.readerModel,
+			options?.origin,
+		);
 	}
 
 	/**
@@ -2206,9 +2253,15 @@ export class CommandController {
 		// `executeCompaction` calls the hook right before it flushes the queue; "Nothing to compact"
 		// returns before both, so the held follow-ups are released here instead.
 		let compactionFlushes = false;
-		await this.handleCompactCommand(request.instructions, request.mode, () => {
-			compactionFlushes = true;
-		});
+		// A person's `/compact`, queued for the next yield: input from outside the session.
+		await this.handleCompactCommand(
+			request.instructions,
+			request.mode,
+			() => {
+				compactionFlushes = true;
+			},
+			{ origin: "outside" },
+		);
 		if (!compactionFlushes) await this.ctx.flushCompactionQueue({ willRetry: false });
 	}
 
@@ -2250,6 +2303,12 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
 		readerModel?: Model,
+		/**
+		 * `"outside"` only from a person's action (`/compact`, a queued `/compact`, a model switch, plan
+		 * approve-and-compact); a `/loop` compaction passes none, and an extension's `ctx.compact()` keeps
+		 * its own `CompactOptions.origin`. The session's compaction gets it.
+		 */
+		origin?: CompactOptions["origin"],
 	): Promise<CompactionOutcome> {
 		if (this.ctx.loadingAnimation) {
 			this.ctx.loadingAnimation.stop();
@@ -2289,14 +2348,12 @@ export class CommandController {
 			// The slash path passes `mode` positionally; the extension path carries
 			// it inside the options object. Either source wins over no mode.
 			const effectiveMode = mode ?? baseOptions?.mode;
-			const options =
-				baseOptions || effectiveMode || readerModel
-					? {
-							...baseOptions,
-							...(effectiveMode ? { mode: effectiveMode } : {}),
-							...(readerModel ? { readerModel } : {}),
-						}
-					: undefined;
+			const options = {
+				...baseOptions,
+				...(effectiveMode ? { mode: effectiveMode } : {}),
+				...(readerModel ? { readerModel } : {}),
+				...(origin ? { origin } : {}),
+			};
 			await this.ctx.session.compact(instructions, options);
 
 			compactingLoader.stop();
@@ -2342,8 +2399,9 @@ export class CommandController {
 			return;
 		}
 
-		const entries = this.ctx.sessionManager.getEntries();
-		const messageCount = entries.filter(e => e.type === "message").length;
+		const counted = this.#messageCountForCommand();
+		const messageCount = typeof counted === "number" ? counted : await counted;
+		if (messageCount === undefined) return;
 
 		if (messageCount < 2) {
 			this.ctx.showWarning("Nothing to hand off (no messages yet)");
@@ -2369,7 +2427,7 @@ export class CommandController {
 		try {
 			// Handoff generation runs as a oneshot request; the document is then
 			// committed as a compaction entry on this session.
-			const result = await this.ctx.session.handoff(customInstructions);
+			const result = await this.ctx.session.handoff(customInstructions, { origin: "outside" });
 
 			if (!result) {
 				this.ctx.showError("Handoff cancelled");

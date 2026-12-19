@@ -31,7 +31,7 @@ import type {
 	GhRepoViewData,
 	GithubInput,
 } from "./gh-types";
-import { type CacheStatus, getOrFetchView, resolveGithubCacheAuthKey } from "./github-cache";
+import { type CacheLookupResult, getOrFetchView, resolveGithubCacheAuthKey } from "./github-cache";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
 export const GH_REPO_FIELDS = [
@@ -490,13 +490,7 @@ export interface PrViewLookupOptions {
 	cacheAuthKey?: string | null;
 }
 
-export interface ViewLookupResult<T> {
-	rendered: string;
-	sourceUrl: string | undefined;
-	payload: T;
-	status: CacheStatus;
-	fetchedAt: number;
-}
+export type ViewLookupResult<T> = CacheLookupResult<T>;
 
 export async function fetchIssueViewFresh(
 	cwd: string,
@@ -563,10 +557,8 @@ export async function getOrFetchIssue(options: IssueViewLookupOptions): Promise<
 		}
 	}
 
-	const doFetch = () => fetchIssueViewFresh(options.cwd, repo, identifier, includeComments, options.signal);
-
 	if (!repo || cacheNumber === undefined) {
-		const fresh = await doFetch();
+		const fresh = await fetchIssueViewFresh(options.cwd, repo, identifier, includeComments, options.signal);
 		return { ...fresh, status: "miss", fetchedAt: Date.now() };
 	}
 
@@ -577,7 +569,8 @@ export async function getOrFetchIssue(options: IssueViewLookupOptions): Promise<
 		includeComments,
 		settings: options.settings,
 		authKey,
-		fetchFresh: doFetch,
+		signal: options.signal,
+		fetchFresh: signal => fetchIssueViewFresh(options.cwd, repo, identifier, includeComments, signal),
 	});
 	return {
 		rendered: lookup.rendered,
@@ -596,7 +589,6 @@ export async function getOrFetchIssue(options: IssueViewLookupOptions): Promise<
 export async function getOrFetchPr(options: PrViewLookupOptions): Promise<ViewLookupResult<GhPrViewData>> {
 	const includeComments = options.includeComments ?? true;
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;
-	const doFetch = () => fetchPrViewFresh(options.cwd, options.repo, options.number, includeComments, options.signal);
 	const lookup = await getOrFetchView<GhPrViewData>({
 		repo: options.repo,
 		kind: "pr",
@@ -604,7 +596,8 @@ export async function getOrFetchPr(options: PrViewLookupOptions): Promise<ViewLo
 		includeComments,
 		settings: options.settings,
 		authKey,
-		fetchFresh: doFetch,
+		signal: options.signal,
+		fetchFresh: signal => fetchPrViewFresh(options.cwd, options.repo, options.number, includeComments, signal),
 	});
 	return {
 		rendered: lookup.rendered,

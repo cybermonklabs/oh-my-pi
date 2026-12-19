@@ -1,8 +1,45 @@
 const BUN_TEST_ENTRY_PATTERN = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
 
-/** True when the process is an explicitly marked test child or Bun is running a test entrypoint. */
+/**
+ * True when the process is an explicitly marked test child or Bun is running a test entrypoint.
+ *
+ * A process a test spawns, such as an omp CLI, has a production entrypoint, so only the
+ * `PI_TEST_RUNTIME=1` marker it inherits makes it a test child. In this repository a
+ * `bun test` started at the root or in a workspace with tests preloads
+ * `scripts/test-preload.ts`, which puts that marker in the environment every child inherits.
+ */
 export function isBunTestRuntime(): boolean {
 	if (Bun.env.PI_TEST_RUNTIME === "1") return true;
 	const hasTestEnvironment = Bun.env.BUN_ENV === "test" || Bun.env.NODE_ENV === "test";
 	return hasTestEnvironment && BUN_TEST_ENTRY_PATTERN.test(Bun.main);
+}
+
+/**
+ * Whether Bun's test runner runs this process, as Bun itself reports it: its test hooks accept a
+ * registration only inside the runner, and `afterAll()` throws ("Cannot use afterAll() outside of
+ * the test runner") anywhere else, such as a child a test spawns with `PI_TEST_RUNTIME=1`.
+ * `isBunTestRuntime()` cannot tell: `bun test` runs a file named on its command line whatever the
+ * name, and keeps a `NODE_ENV` the caller set. `Bun.jest` is the hook API `bun:test` exports,
+ * reached through the global so a bundler need not resolve `bun:test`. The hook does nothing.
+ * Read when this module loads, in the runner's collection phase, so a test body that outlives
+ * its test still sees the answer.
+ */
+const BUN_TEST_RUNNER = ((): boolean => {
+	try {
+		const jest: unknown = Reflect.get(Bun, "jest");
+		if (typeof jest !== "function") return false;
+		const hooks: unknown = jest(Bun.main);
+		if (!hooks || typeof hooks !== "object" || !("afterAll" in hooks) || typeof hooks.afterAll !== "function") {
+			return false;
+		}
+		hooks.afterAll(() => {});
+		return true;
+	} catch {
+		return false;
+	}
+})();
+
+/** True in a process Bun's test runner runs test files in (see {@link BUN_TEST_RUNNER}). */
+export function isBunTestRunner(): boolean {
+	return BUN_TEST_RUNNER;
 }

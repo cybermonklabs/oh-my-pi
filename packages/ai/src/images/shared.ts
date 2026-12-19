@@ -43,8 +43,11 @@ export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<
 
 export function errorMessage(rawText: string): string {
 	try {
-		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } };
-		return parsed.detail ?? parsed.error?.message ?? rawText;
+		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string; code?: unknown } };
+		const message = parsed.detail ?? parsed.error?.message ?? rawText;
+		// The provider's code (`cyber_policy`, say) stays in the text, which is how the error is classified.
+		const code = parsed.error?.code;
+		return typeof code === "string" && code.length > 0 && !message.includes(code) ? `${code}: ${message}` : message;
 	} catch {
 		return rawText;
 	}

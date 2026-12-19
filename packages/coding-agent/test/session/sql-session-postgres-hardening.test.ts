@@ -24,14 +24,15 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import {
+	cliDatabase,
 	type LeaseDb,
 	openLeaseDb,
-	reserveWrapped,
 	TcpProxy,
 	transcript,
 	until,
 	type WireRecord,
 } from "./sql-session-lease-fixture";
+import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
 // The heartbeat runs on the store's own interval timer, in real time; the
 // timings below keep that wait to a fraction of a second.
@@ -43,6 +44,7 @@ const PARTS_TABLE = "omp_session_files_parts";
 const LEASE_TABLE = "omp_session_leases";
 const BLOBS_TABLE = "omp_session_files_blobs";
 const REFS_TABLE = "omp_session_files_refs";
+const IDS_TABLE = "omp_session_files_ids";
 
 /** The columns of the store's tables and their declared types. */
 const DECLARED: Record<string, Record<string, string>> = {
@@ -102,6 +104,21 @@ const NONE: ReadonlySet<string> = new Set();
 const READ_OPENING = pgOpening("read", NONE);
 /** The openings the store may begin a transaction with; each locks `search_path` to `pg_catalog, pg_temp`. */
 const OPENINGS: readonly string[] = [pgOpening("write", NONE), READ_OPENING];
+/**
+ * An append's check of the read-only default, after its opening: on a read-only default the session keeps it casts
+ * the store's mark to an integer, which fails (SQLSTATE 22P02), before the append's fence runs.
+ */
+const READ_ONLY_CHECK =
+	"SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' " +
+	"THEN 'omp_read_only_default' ELSE '0' END AS integer) FROM pg_catalog.pg_settings " +
+	"WHERE name = 'default_transaction_read_only'";
+/** How an append's first round trip begins: the write opening, then the read-only check, in one simple query. */
+const APPEND_BEGUN = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
+
+/** Whether `sql` is an append's first round trip: {@link APPEND_BEGUN}, and for a claim the fence after it. */
+function opensAppend(sql: string): boolean {
+	return sql === APPEND_BEGUN || sql.startsWith(`${APPEND_BEGUN}; `);
+}
 
 /** The table a relation argument names, from its qualified spelling `"public".<name>`. */
 function tableOf(values: unknown[] | undefined): string {
@@ -159,7 +176,6 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 				? [{ oid: "1", kind: "i", name: `public.${LEASE_TABLE}_holder`, on_table: `public.${LEASE_TABLE}` }]
 				: [];
 		}
-		if (sql.startsWith("SELECT 1 AS unmeasured FROM")) return [{ unmeasured: 1 }];
 		if (sql.includes("RETURNING holder")) return values?.includes(OTHER_ID) ? [] : [{ holder: "fake" }];
 		if (sql.startsWith("SELECT host, pid,")) return [{ host: "elsewhere", pid: 1, stale: 0 }];
 		// No other holder's fresh lease of a session the store did not claim; its own row of one it did.
@@ -170,6 +186,11 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		// The index load: each session's path, time and size.
 		if (sql.startsWith("SELECT path, mtime_ms, byte_len")) {
 			return (server.indexed ?? []).map(path => ({ path, mtime_ms: 1, byte_len: 0 }));
+		}
+		if (sql.startsWith("SELECT path FROM") && sql.includes(" OR (")) {
+			return (values ?? [])
+				.filter(value => typeof value === "string" && value.endsWith(".jsonl"))
+				.map(path => ({ path }));
 		}
 		if (sql.startsWith("SELECT path FROM")) return [{ path: "exists" }];
 		if (sql.startsWith("SELECT byte_len FROM")) return [{ byte_len: server.sizes?.[String(values?.[0])] ?? 0 }];
@@ -184,11 +205,21 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len")) {
 			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), ...untitled }];
 		}
+		// An append: values path, the expected size (null for no check), mtime, then the bytes' length. The row grows
+		// from the size the check expected, or else from the size the table holds.
+		if (sql.startsWith("WITH size AS MATERIALIZED ")) {
+			const expected = values?.[1] ?? null;
+			const from = expected ?? server.sizes?.[String(values?.[0])] ?? 0;
+			return [{ size: expected, byte_len: Number(from) + Number(values?.[3]), locked: null }];
+		}
 		return [];
 	};
 	const handle = (transaction: number | null): SqlSessionStorageTransaction => ({
 		async unsafe(sql, values): Promise<SqlSessionStorageResult> {
 			sent.push({ sql, values, transaction });
+			// A simple query of several statements (an opening, an append's first round trip) answers one result each.
+			if (values === undefined && sql.includes("; "))
+				return sql.split("; ").map(statement => answer(statement, values));
 			return answer(sql, values);
 		},
 	});
@@ -229,7 +260,7 @@ function unlockedStatements(sent: readonly Sent[]): string[] {
 		byTransaction.set(statement.transaction, statements);
 	}
 	for (const statements of byTransaction.values()) {
-		const opened = statements.findIndex(statement => OPENINGS.includes(statement.sql));
+		const opened = statements.findIndex(statement => OPENINGS.includes(statement.sql) || opensAppend(statement.sql));
 		for (const [index, statement] of statements.entries()) {
 			if (opened < 0 || index < opened) problems.push(`before the opening: ${statement.sql}`);
 		}
@@ -256,12 +287,14 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		const storage = await SqlSessionStorage.create({
 			// The append below is checked against the size the full write left.
 			client: recordingPostgres(sent, {
-				indexed: [moved],
+				indexed: [moved, `${moved.slice(0, -6)}/Child.jsonl`],
 				sizes: { [file]: Buffer.byteLength(transcript(ID, "full write")) },
 			}),
 			claims: true,
 			lease: { expiryMs: 2000, heartbeatMs: 20 },
 		});
+		// A store loads no row when it opens; every row, as a store that loaded them when it opened did.
+		await storage.refresh();
 		// A store on tables that lack their columns and the lease index adds them.
 		await SqlSessionStorage.create({ client: recordingPostgres(sent, { empty: true }), claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, file);
@@ -316,22 +349,38 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT byte_len FROM/,
 			/ON CONFLICT \(path\) DO NOTHING RETURNING path$/,
 			/^WITH gone AS \(DELETE FROM/,
+			/^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.\S+ WHERE path = \$1 /,
 		];
 		expect(kinds.filter(kind => !sent.some(statement => kind.test(statement.sql))).map(String)).toEqual([]);
 		expect(unlockedStatements(sent)).toEqual([]);
-		// The holder token is always a bound parameter: every comparison with it names a placeholder.
+		// The holder token is a bound parameter: every comparison with it names a placeholder, but in an append's
+		// first round trip, a simple query that binds no value, where it comes after the opening as a literal of its
+		// own form, 32 lower-case hex digits.
+		const holderLiteral = /\bholder\s*(?:=|<>)\s*'/;
 		expect(
 			sent
-				.filter(statement => /\bholder\s*(?:=|<>)\s*(?![\s$]|excluded\.holder\b)/.test(statement.sql))
+				.filter(statement => /\bholder\s*(?:=|<>)\s*(?![\s$']|excluded\.holder\b)/.test(statement.sql))
+				.map(s => s.sql),
+		).toEqual([]);
+		expect(
+			sent
+				.filter(statement => holderLiteral.test(statement.sql))
+				.filter(
+					statement =>
+						!opensAppend(statement.sql) || /\bholder\s*(?:=|<>)\s*'(?![0-9a-f]{32}')/.test(statement.sql),
+				)
 				.map(s => s.sql),
 		).toEqual([]);
 		expect(sent.some(statement => statement.sql.includes(" AND holder = $"))).toBe(true);
+		expect(sent.some(statement => opensAppend(statement.sql) && holderLiteral.test(statement.sql))).toBe(true);
 	});
 
 	it("sends each data read in a read transaction of its own: the read opening, the read, then COMMIT", async () => {
 		const file = `/sessions/p/2026-11-17T00-00-00-000Z_${ID}.jsonl`;
 		const sent: Sent[] = [];
 		const storage = await SqlSessionStorage.create({ client: recordingPostgres(sent, { indexed: [file] }) });
+		// Every row loaded first, so each read below is the read alone, not a load of its path too.
+		await storage.refresh();
 		const reads: Array<[string, () => Promise<unknown>]> = [
 			["readText", () => storage.readText(file)],
 			["readTextSlices", () => storage.readTextSlices(file, 64, 64)],
@@ -408,6 +457,16 @@ function urlAs(db: LeaseDb, role: string): string {
 	return url.toString();
 }
 
+/**
+ * The statements that make login `role` and make the test's own login a member of it, so the test may act as
+ * the role with SET ROLE and the clean-up may end the role's connections and drop what it owns: a login with
+ * CREATEROLE and no superuser holds only ADMIN OPTION on a role it makes (PostgreSQL 16 and later), and SET
+ * ROLE, pg_terminate_backend and DROP OWNED BY need membership in the role.
+ */
+function createLogin(role: string): string[] {
+	return [`CREATE ROLE ${role} LOGIN`, `GRANT ${role} TO CURRENT_USER`];
+}
+
 /** Session {@link ID}'s path in `db`'s directory. */
 function sessionPath(db: LeaseDb): string {
 	return `${db.dir.path()}/sessions/p/2026-11-17T00-00-00-000Z_${ID}.jsonl`;
@@ -460,11 +519,11 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	try {
 		await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
 		for (const table of without) await owner.unsafe(`DROP TABLE ${table}`);
-		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, LEASE_TABLE].filter(
+		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, IDS_TABLE, LEASE_TABLE].filter(
 			table => !without.includes(table),
 		);
 		for (const statement of [
-			`CREATE ROLE ${agent} LOGIN`,
+			...createLogin(agent),
 			`GRANT CONNECT ON DATABASE ${database} TO ${agent}`,
 			`GRANT USAGE ON SCHEMA public TO ${agent}`,
 			`GRANT SELECT, INSERT, UPDATE, DELETE ON ${kept.join(", ")} TO ${agent}`,
@@ -555,11 +614,11 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		// The CLI's path, which reads the variable.
 		const refused = await outcome(login.open("0"));
 		// The store the CLI builds for =0 (resolveSessionStorage makes its own client), with every statement it sends.
-		const sent: string[] = [];
+		const sent: SentStatement[] = [];
 		const client = new SQL(login.agentUrl);
 		const recorded = await outcome(
 			SqlSessionStorage.create({
-				client: recording(client as unknown as SqlSessionStorageClient, sent),
+				client: recordingClient(client as unknown as SqlSessionStorageClient, sent),
 				claims: true,
 				createTable: false,
 			}),
@@ -570,7 +629,7 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		expect({
 			refusal: refused.includes(tableCheck) ? tableCheck : refused,
 			recorded: recorded.includes(tableCheck) ? tableCheck : recorded,
-			creates: sent.filter(sql => /\bCREATE\b/i.test(sql)),
+			creates: sent.filter(({ sql }) => /\bCREATE\b/i.test(sql)),
 			made: await login.exists(PARTS_TABLE),
 		}).toEqual({ refusal: tableCheck, recorded: tableCheck, creates: [], made: false });
 	}, 60_000);
@@ -581,14 +640,22 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
  * `openings` began: on a connection before its first opening, or after the
  * `COMMIT` or `ROLLBACK` that ended one and before the next; and an opening
  * sent inside a transaction. Each opening locks `search_path` to
- * `pg_catalog, pg_temp`. Tracked per connection, in the order sent.
+ * `pg_catalog, pg_temp`; an append's first round trip begins with one, then
+ * the read-only read, in the same simple query. Tracked per connection, in
+ * the order sent.
  */
 function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): string[] {
 	const problems: string[] = [];
 	const open = new Map<number, boolean>();
+	const begins = (text: string): boolean =>
+		openings.has(text) ||
+		[...openings].some(opening => {
+			const begun = `${opening}; ${READ_ONLY_CHECK}`;
+			return text === begun || text.startsWith(`${begun}; `);
+		});
 	for (const { connection, protocol, sql } of record.statements) {
 		const text = sql.trim();
-		if (openings.has(text)) {
+		if (begins(text)) {
 			if (open.get(connection)) problems.push(`connection ${connection} (${protocol}), an opening in a transaction`);
 			open.set(connection, true);
 		} else if (!open.get(connection)) {
@@ -664,29 +731,12 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 	}, 60_000);
 });
 
-/** `client` with every statement it, its transactions and its reserved connections send pushed onto `sent`, in order. */
-function recording(client: SqlSessionStorageClient, sent: string[]): SqlSessionStorageClient {
-	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-		unsafe(sql, values) {
-			sent.push(sql);
-			return executor.unsafe(sql, values);
-		},
-	});
-	return {
-		options: client.options,
-		unsafe: wrap(client).unsafe,
-		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
-		end: () => client.end?.() ?? Promise.resolve(),
-		...reserveWrapped(client, wrap),
-	};
-}
-
 /** How many times `sent` took the database-wide start-up lock, and how many tables and indexes it made. */
-function startUpLocks(sent: readonly string[]): { locks: number; creates: number } {
+function startUpLocks(sent: readonly SentStatement[]): { locks: number; creates: number } {
 	return {
-		locks: sent.filter(sql => /^SELECT pg_advisory_xact_lock\(\d+\)$/.test(sql)).length,
+		locks: sent.filter(({ sql }) => /^SELECT pg_advisory_xact_lock\(\d+\)$/.test(sql)).length,
 		creates: sent.reduce(
-			(count, sql) => count + (sql.match(/\bCREATE (TABLE|INDEX) IF NOT EXISTS\b/g)?.length ?? 0),
+			(count, { sql }) => count + (sql.match(/\bCREATE (TABLE|INDEX) IF NOT EXISTS\b/g)?.length ?? 0),
 			0,
 		),
 	};
@@ -696,14 +746,15 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 	// Every store start-up on a database queues on one advisory lock; a busy database makes each turn there slow.
 	it("takes the database-wide start-up lock once to make missing tables, and not at all on tables that exist", async () => {
 		await using db = await openLeaseDb("postgres", pgUrl ?? "");
-		const first: string[] = [];
-		await db.open({ wrap: client => recording(client as unknown as SqlSessionStorageClient, first) });
-		const again: string[] = [];
-		await db.open({ wrap: client => recording(client as unknown as SqlSessionStorageClient, again) });
+		const first: SentStatement[] = [];
+		await db.open({ wrap: client => recordingClient(client, first) });
+		const again: SentStatement[] = [];
+		await db.open({ wrap: client => recordingClient(client, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// The session, parts, blob, reference and lease tables, and the reference and lease tables' indexes.
-			first: { locks: 1, creates: 7 },
+			// Six tables, the session and parts path indexes, the reference and lease indexes,
+			// and the id table's two indexes (on session_id and on path COLLATE "C").
+			first: { locks: 1, creates: 12 },
 			again: { locks: 0, creates: 0 },
 		});
 	});
@@ -711,12 +762,18 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 
 describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects", () => {
 	it("never runs a function or an operator another login planted in public", async () => {
-		await using db = await openLeaseDb("postgres", pgUrl ?? "");
+		// A database of its own: `public.*(numeric,integer)`, `public.=(oid,regclass)`, `public.convert_to` and
+		// `public.substr` must be the very names the store's statements would meet, so no suffix can set them
+		// apart. In a database shared with other test workers, their own unqualified SQL (the lease fixture's
+		// `extract(epoch from clock_timestamp()) * 1000`, an `oid = regclass` compare) runs these objects and
+		// writes this case's log, and two workers planting them at once collide on the names.
+		await using scratch = await cliDatabase("postgres", pgUrl ?? "");
+		await using db = await openLeaseDb("postgres", scratch.dsn);
 		const attacker = `shadow_attacker_${process.pid}`;
 		const log = `public.shadow_log_${process.pid}`;
 		await db.sql(`CREATE TABLE ${log} (what TEXT)`);
 		await db.sql(`GRANT INSERT, SELECT ON ${log} TO PUBLIC`);
-		await db.sql(`CREATE ROLE ${attacker} LOGIN`);
+		for (const statement of createLogin(attacker)) await db.sql(statement);
 		await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${attacker}`);
 		const planter = new SQL(urlAs(db, attacker));
 		const record = (what: string) => `INSERT INTO ${log} VALUES ('${what}')`;
@@ -955,7 +1012,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			statements: (db, log) => [
 				plantedLogger(log),
 				`GRANT EXECUTE ON FUNCTION public.planted_logged_${process.pid}(text) TO PUBLIC`,
-				`CREATE ROLE ${planter}`,
+				...createLogin(planter),
 				`GRANT USAGE, CREATE ON SCHEMA public TO ${planter}`,
 				`GRANT REFERENCES ON ${db.table} TO ${planter}`,
 				`SET ROLE ${planter}; CREATE TABLE public.planted_fkref_${process.pid} (path text REFERENCES ${db.table} (path) ON DELETE CASCADE); CREATE FUNCTION public.planted_fkref_trg_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM public.planted_logged_${process.pid}('referencing table trigger'); RETURN OLD; END $$; CREATE TRIGGER planted BEFORE DELETE ON public.planted_fkref_${process.pid} FOR EACH ROW EXECUTE FUNCTION public.planted_fkref_trg_${process.pid}(); RESET ROLE`,
@@ -992,10 +1049,10 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				// The store made the tables as this login, which owns them, and plants as their owner.
 				await (await db.open()).drain();
 				for (const statement of plant.statements(db, log)) await db.sql(statement);
-				await db.sql(`CREATE ROLE ${storeRole} LOGIN`);
+				for (const statement of createLogin(storeRole)) await db.sql(statement);
 				await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${storeRole}`);
 				await db.sql(
-					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.leaseTable} TO ${storeRole}`,
+					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.leaseTable} TO ${storeRole}`,
 				);
 				const client = new SQL(urlAs(db, storeRole));
 				let outcome: string;

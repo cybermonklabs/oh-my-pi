@@ -35,8 +35,8 @@ use std::{
 
 use async_trait::async_trait;
 use napi::{
-	Status,
-	bindgen_prelude::{Promise, Result},
+	Env, Status,
+	bindgen_prelude::{Promise, PromiseRaw, Result, Unknown},
 	threadsafe_function::{ThreadsafeFunction, UnknownReturnValue},
 };
 use napi_derive::napi;
@@ -45,7 +45,10 @@ use pi_edit::{
 	diff_string::{BlockContextSource, generate_diff_string},
 	modes::{hashline, sloppy},
 	path_policy::{RecoveryGlob, canonical_key},
-	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
+	session::{
+		ApplyOutcome, ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest,
+		WriteResponse,
+	},
 	store,
 	stream_json::snapshot_from_text,
 	text::normalize_to_lf,
@@ -55,7 +58,10 @@ use pi_walker::{
 	walk::{self, Action, Options},
 };
 
-use crate::memory::{self, Settled, native_work};
+use crate::{
+	memory::{self, Settled, native_work},
+	task,
+};
 
 fn parse_mode(mode: &str) -> Result<EditMode> {
 	EditMode::parse(mode)
@@ -204,13 +210,27 @@ pub struct EditWriteResponse {
 	pub written:          String,
 	/// `FileDiagnosticsResult` serialized by the host; opaque here.
 	pub diagnostics_json: Option<String>,
+	/// The host did not begin this write because the call was cancelled, and
+	/// touched nothing; `apply` then reports the call as cancelled.
+	pub cancelled:        Option<bool>,
 }
 
 /// Apply-time knobs.
-#[napi(object)]
-pub struct EditApplyRequest {
+#[napi(object, object_to_js = false)]
+pub struct EditApplyRequest<'env> {
 	pub lsp_batch_id: Option<String>,
 	pub lsp_flush:    bool,
+	/// Abort signal of the tool call. Once it fires, `apply` hands no further
+	/// write to the host writer, and a call stopped that way ends as
+	/// `cancelled`, naming what the call's earlier writes changed. `apply` does
+	/// not interrupt a write the host has already begun, and the call ends as
+	/// that write's result: if the host fails it, `write_failed` with the
+	/// host's error, naming no earlier file; if it succeeds, it is named by the
+	/// cancel at the next write, or, as the call's last write, the call
+	/// succeeds. A write handed over just before the abort can still reach the
+	/// writer after it: a writer that must start nothing after the abort checks
+	/// its own signal first and returns `cancelled: true`.
+	pub signal:       Option<Unknown<'env>>,
 }
 
 /// One file's apply outcome.
@@ -281,7 +301,7 @@ impl EditStore {
 	}
 
 	/// Read `absolutePath` from disk and record it; null when the file is
-	/// unreadable or larger than 4 MiB.
+	/// unreadable or larger than 4 MiB, or the store is closed.
 	#[napi]
 	pub fn record_snapshot_file(
 		&self,
@@ -367,6 +387,12 @@ impl EditStore {
 	pub fn clear(&self) {
 		self.inner.clear();
 	}
+
+	/// Empty the store and drop every later write: its owner released it.
+	#[napi]
+	pub fn close(&self) {
+		self.inner.close();
+	}
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -376,9 +402,10 @@ impl EditStore {
 type PreviewCallback = ThreadsafeFunction<EditPreviewBatch, UnknownReturnValue>;
 type WriterCallback = ThreadsafeFunction<EditWriteRequest, Promise<EditWriteResponse>>;
 
-/// Weak so a session awaiting GC never keeps the event loop alive: every call
+/// Weak so an open session never keeps the event loop alive: every call
 /// happens while the pump's preview callback or `apply`'s pending promise
-/// holds it.
+/// holds it. The host still roots the JS function for as long as this exists,
+/// so the session drops it once closed or applied (`Shared::release_resolver`).
 type ResolverCallback =
 	ThreadsafeFunction<String, Promise<EditUrlResolution>, String, Status, true, true>;
 
@@ -415,13 +442,29 @@ struct Shared {
 	applying:    AtomicBool,
 	wake:        flume::Sender<()>,
 	/// Host internal-URL resolver; without one, misses surface as errors.
-	resolve_url: Option<ResolverCallback>,
+	/// Taken when the session ends: the JS function it roots captures the
+	/// caller's tool and session, which must not wait for this wrapper's
+	/// finalizer (the function itself reaches the wrapper).
+	resolve_url: parking_lot::Mutex<Option<Arc<ResolverCallback>>>,
 }
 
 impl Shared {
 	fn enqueue(&self, op: ArgOp) {
 		self.queue.lock().push(op);
 		let _ = self.wake.try_send(());
+	}
+
+	/// The resolver while the session is live; a pass keeps its clone for its
+	/// own duration.
+	fn resolver(&self) -> Option<Arc<ResolverCallback>> {
+		self.resolve_url.lock().clone()
+	}
+
+	/// Stop rooting the host's resolver function. Passes already running
+	/// finish with their clone.
+	fn release_resolver(&self) {
+		let resolver = self.resolve_url.lock().take();
+		drop(resolver);
 	}
 
 	/// Drop the session's cached file reads, URL answers, and argument buffer
@@ -445,11 +488,44 @@ impl Shared {
 		true
 	}
 
-	/// Stop previews ahead of `apply`, which takes over the session.
-	fn begin_apply(&self) {
+	/// Stop previews ahead of `apply`, which takes over the session until the
+	/// returned claim drops.
+	fn begin_apply(self: &Arc<Self>) -> ApplyClaim {
 		self.applying.store(true, Ordering::Release);
 		self.closed.store(true, Ordering::Release);
 		let _ = self.wake.try_send(());
+		ApplyClaim { shared: Arc::clone(self) }
+	}
+
+	/// The pump's last step: a session that closed while the pump held its lock
+	/// (so `close()` or a dropped claim could not take it) is released here,
+	/// unless an apply owns it.
+	async fn release_after_pump(&self) {
+		if !self.closed.load(Ordering::Acquire) || self.applying.load(Ordering::Acquire) {
+			return;
+		}
+		let mut session = self.session.lock().await;
+		if !self.applying.load(Ordering::Acquire) {
+			self.queue.lock().clear();
+			Self::release(&mut session);
+		}
+	}
+
+	/// End the session: stop previews, and release the resolver and buffers
+	/// unless an apply owns them (its claim releases them when it drops). A
+	/// busy lock otherwise belongs to a preview pass, which releases on its way
+	/// out once it observes `closed`.
+	fn close(&self) {
+		self.closed.store(true, Ordering::Release);
+		let _ = self.wake.try_send(());
+		if self.applying.load(Ordering::Acquire) {
+			return;
+		}
+		self.release_resolver();
+		if let Ok(mut session) = self.session.try_lock() {
+			self.queue.lock().clear();
+			Self::release(&mut session);
+		}
 	}
 
 	/// One preview computation under the session lock (blocking pool): the
@@ -480,14 +556,39 @@ impl Shared {
 	}
 }
 
+/// What `apply` owns from `begin_apply` on: the session's arguments and the
+/// host's resolver. Dropped however the apply ends (an outcome, a panic in the
+/// worker, or a worker that never started), it stops rooting the resolver and
+/// drops the buffers. A preview pass that holds the lock at that moment sees
+/// the session unclaimed and the pump releases it on its way out.
+struct ApplyClaim {
+	shared: Arc<Shared>,
+}
+
+impl Drop for ApplyClaim {
+	fn drop(&mut self) {
+		self.shared.release_resolver();
+		self.shared.queue.lock().clear();
+		self.shared.applying.store(false, Ordering::Release);
+		if let Ok(mut session) = self.shared.session.try_lock() {
+			Shared::release(&mut session);
+		}
+	}
+}
+
 /// Bridges the host writer callback into the engine's writer trait.
 struct TsfnWriter {
-	tsfn: WriterCallback,
+	tsfn:   WriterCallback,
+	/// The call's abort signal: no write is handed to the host once it fired.
+	cancel: task::CancelToken,
 }
 
 #[async_trait]
 impl EditWriter for TsfnWriter {
 	async fn write(&self, request: WriteRequest) -> EditResult<WriteResponse> {
+		if self.cancel.aborted() {
+			return Err(EditError::Cancelled { written: Vec::new() });
+		}
 		let op = if request.move_to.is_some() {
 			"move"
 		} else {
@@ -502,16 +603,41 @@ impl EditWriter for TsfnWriter {
 			flush_lsp:    request.flush_lsp,
 			lsp_batch_id: request.lsp_batch_id,
 		};
+		// Between the check above and the host running the write, the JS thread
+		// can abort the signal; only the host can see that, so a host that must
+		// start nothing after the abort checks its own signal (EditTool's writer
+		// does). A write the host has begun is awaited to its end, never
+		// dropped: only the host knows whether its bytes landed.
 		let promise = self
 			.tsfn
 			.call_async(Ok(payload))
 			.await
 			.map_err(|err| EditError::Writer(err.reason))?;
 		let response = promise.await.map_err(|err| EditError::Writer(err.reason))?;
+		if response.cancelled == Some(true) {
+			return Err(EditError::Cancelled { written: Vec::new() });
+		}
 		Ok(WriteResponse {
 			written:          response.written,
 			diagnostics_json: response.diagnostics_json,
 		})
+	}
+}
+
+/// `work`'s output, or `None` once the call's abort signal fired first. The
+/// abort is set from the JS thread, so it is seen even after this future
+/// was not polled for a while. Dropping `work` stops it here.
+async fn unless_cancelled<T>(
+	cancel: &task::CancelToken,
+	work: impl Future<Output = T>,
+) -> Option<T> {
+	if cancel.aborted() {
+		return None;
+	}
+	tokio::select! {
+		biased;
+		_ = cancel.wait() => None,
+		output = work => Some(output),
 	}
 }
 
@@ -654,7 +780,7 @@ impl EditSession {
 			closed: AtomicBool::new(false),
 			applying: AtomicBool::new(false),
 			wake,
-			resolve_url,
+			resolve_url: parking_lot::Mutex::new(resolve_url.map(Arc::new)),
 		});
 		if let Some(on_preview) = on_preview {
 			napi::bindgen_prelude::spawn(preview_pump(Arc::clone(&shared), rx, on_preview));
@@ -682,108 +808,141 @@ impl EditSession {
 
 	/// Stage and apply the finished edit through `writer`. Never rejects for
 	/// engine failures: those come back as `isError` outcomes carrying the
-	/// model-facing message.
+	/// model-facing message. Once `request.signal` fires, no further write is
+	/// handed to `writer`, and a call stopped that way ends as `cancelled`,
+	/// naming what the call's earlier writes changed. `apply` does not
+	/// interrupt a write already handed over (see `EditApplyRequest.signal` for
+	/// how it ends the call, and for what a writer must check itself).
 	#[napi]
-	pub async fn apply(
+	pub fn apply<'env>(
 		&self,
-		request: EditApplyRequest,
+		env: &'env Env,
+		request: EditApplyRequest<'env>,
 		#[napi(ts_arg_type = "(error: Error | null, request: EditWriteRequest) => \
 		                      Promise<EditWriteResponse>")]
 		writer: WriterCallback,
-	) -> Result<EditApplyOutcome> {
-		self.shared.begin_apply();
-		let shared = Arc::clone(&self.shared);
-		let mut session = shared.session.lock().await;
-		shared.drain_into(&mut session);
-		let writer = TsfnWriter { tsfn: writer };
+	) -> Result<PromiseRaw<'env, EditApplyOutcome>> {
+		let cancel = task::CancelToken::new(None, request.signal);
 		let request =
 			ApplyRequest { lsp_batch_id: request.lsp_batch_id, lsp_flush: request.lsp_flush };
-		// Apply never reuses preview-time answers (resolved before approval,
-		// without this call's abort signal): every URL target the payload names
-		// is asked again, in one pass, before the first stage.
-		let mut resolved = HashSet::new();
-		if let Some(resolver) = &shared.resolve_url {
-			for url in session.begin_apply_url_targets() {
-				let resolution = resolve_one(resolver, &url).await;
-				resolved.insert(url.clone());
-				session.provide(url, resolution);
-			}
-		}
-		// Missing paths are answered before staging for real, so no write is
-		// ever retried. Misses the payload projection did not predict surface
-		// before the first write, so a retry is safe; each one follows a newly
-		// resolved URL or recovered path, bounding attempts by distinct URLs and
-		// paths + 1.
-		let mut recovered = HashSet::new();
-		let outcome = loop {
-			let mut missing = session.apply_recovery_misses();
-			missing.retain(|authored| recovered.insert(authored.clone()));
-			if !missing.is_empty() {
-				for (authored, answer) in recover_all(&shared.cwd, missing).await {
-					session.provide_recovery(authored, answer);
-				}
-				continue;
-			}
-			let outcome = session.apply(request.clone(), &writer).await;
-			if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
-				&& let Some(resolver) = &shared.resolve_url
-				&& resolve_misses(&mut session, resolver, &mut resolved).await
-			{
-				continue;
-			}
-			break outcome;
-		};
-		Shared::release(&mut session);
-		drop(session);
-		Ok(match outcome {
-			Ok(outcome) => EditApplyOutcome {
-				text:       outcome.text,
-				files:      outcome
-					.files
-					.into_iter()
-					.map(|file| EditFileOutcome {
-						path:               file.absolute.to_string_lossy().into_owned(),
-						display_path:       file.display,
-						op:                 file.op.as_str().to_owned(),
-						move_to:            file.move_to.map(|p| p.to_string_lossy().into_owned()),
-						diff:               file.diff,
-						first_changed_line: file.first_changed_line,
-						old_text:           file.old_text,
-						new_text:           file.new_text,
-						snapshots_pruned:   file.snapshots_pruned,
-						diagnostics_json:   file.diagnostics_json,
-						warnings:           file.warnings,
-						text:               file.text,
-						parse_regressed:    file.parse_regressed,
-					})
-					.collect(),
-				is_error:   false,
-				error_kind: None,
-			},
-			Err(err) => EditApplyOutcome {
-				error_kind: Some(err.kind().to_owned()),
-				text:       err.to_string(),
-				files:      Vec::new(),
-				is_error:   true,
-			},
+		// Claimed here, not in the worker: a `close()` between this call and the
+		// worker's first poll must leave the arguments and the resolver to the
+		// apply that was already handed them. The worker owns the claim; a
+		// worker that never runs drops it with the future.
+		let claim = self.shared.begin_apply();
+		let shared = Arc::clone(&self.shared);
+		task::future(env, "edit.apply", async move {
+			// Declared first, dropped last: after the session lock, however this
+			// ends.
+			let _claim = claim;
+			let mut session = shared.session.lock().await;
+			shared.drain_into(&mut session);
+			let writer = TsfnWriter { tsfn: writer, cancel: cancel.clone() };
+			let outcome = apply_locked(&shared, &mut session, &writer, request, &cancel).await;
+			Ok(outcome_to_js(outcome))
 		})
 	}
 
 	/// Stop the preview pump and release buffers.
 	#[napi]
 	pub fn close(&self) {
-		self.shared.closed.store(true, Ordering::Release);
-		let _ = self.shared.wake.try_send(());
-		// While `apply` runs it owns the buffers and releases them itself. A
-		// busy lock otherwise belongs to a preview pass, which releases on its
-		// way out once it observes `closed`.
-		if self.shared.applying.load(Ordering::Acquire) {
-			return;
+		self.shared.close();
+	}
+}
+
+/// The JS shape of an apply's result.
+fn outcome_to_js(outcome: EditResult<ApplyOutcome>) -> EditApplyOutcome {
+	match outcome {
+		Ok(outcome) => EditApplyOutcome {
+			text:       outcome.text,
+			files:      outcome
+				.files
+				.into_iter()
+				.map(|file| EditFileOutcome {
+					path:               file.absolute.to_string_lossy().into_owned(),
+					display_path:       file.display,
+					op:                 file.op.as_str().to_owned(),
+					move_to:            file.move_to.map(|p| p.to_string_lossy().into_owned()),
+					diff:               file.diff,
+					first_changed_line: file.first_changed_line,
+					old_text:           file.old_text,
+					new_text:           file.new_text,
+					snapshots_pruned:   file.snapshots_pruned,
+					diagnostics_json:   file.diagnostics_json,
+					warnings:           file.warnings,
+					text:               file.text,
+					parse_regressed:    file.parse_regressed,
+				})
+				.collect(),
+			is_error:   false,
+			error_kind: None,
+		},
+		Err(err) => EditApplyOutcome {
+			error_kind: Some(err.kind().to_owned()),
+			text:       err.to_string(),
+			files:      Vec::new(),
+			is_error:   true,
+		},
+	}
+}
+
+/// [`EditSession::apply`]'s work under the session lock: answer the URL
+/// targets and missing paths, then stage and write. A wait on the host or on
+/// the working tree ends as soon as `cancel` fires, and `writer` begins no
+/// write after it.
+async fn apply_locked(
+	shared: &Shared,
+	session: &mut Session,
+	writer: &TsfnWriter,
+	request: ApplyRequest,
+	cancel: &task::CancelToken,
+) -> EditResult<ApplyOutcome> {
+	let cancelled = || EditError::Cancelled { written: Vec::new() };
+	// Apply never reuses preview-time answers (resolved before approval,
+	// without this call's abort signal): every URL target the payload names
+	// is asked again, in one pass, before the first stage.
+	let mut resolved = HashSet::new();
+	let resolver = shared.resolver();
+	if let Some(resolver) = &resolver {
+		for url in session.begin_apply_url_targets() {
+			let resolution = unless_cancelled(cancel, resolve_one(resolver, &url))
+				.await
+				.ok_or_else(cancelled)?;
+			resolved.insert(url.clone());
+			session.provide(url, resolution);
 		}
-		if let Ok(mut session) = self.shared.session.try_lock() {
-			self.shared.queue.lock().clear();
-			Shared::release(&mut session);
+	}
+	// Missing paths are answered before staging for real, so no write is
+	// ever retried. Misses the payload projection did not predict surface
+	// before the first write, so a retry is safe; each one follows a newly
+	// resolved URL or recovered path, bounding attempts by distinct URLs and
+	// paths + 1.
+	let mut recovered = HashSet::new();
+	loop {
+		let mut missing = session.apply_recovery_misses();
+		missing.retain(|authored| recovered.insert(authored.clone()));
+		if !missing.is_empty() {
+			let answers = unless_cancelled(cancel, recover_all(&shared.cwd, missing))
+				.await
+				.ok_or_else(cancelled)?;
+			for (authored, answer) in answers {
+				session.provide_recovery(authored, answer);
+			}
+			continue;
 		}
+		let outcome = session.apply(request.clone(), writer).await;
+		if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
+			&& let Some(resolver) = &resolver
+		{
+			let progressed =
+				unless_cancelled(cancel, resolve_misses(session, resolver, &mut resolved))
+					.await
+					.ok_or_else(cancelled)?;
+			if progressed {
+				continue;
+			}
+		}
+		return outcome;
 	}
 }
 
@@ -792,12 +951,26 @@ impl EditSession {
 /// session closed. One callback is in flight at a time so the JS event
 /// loop's consumption rate backpressures preview work.
 async fn preview_pump(shared: Arc<Shared>, rx: flume::Receiver<()>, on_preview: PreviewCallback) {
+	pump_previews(&shared, &rx, &on_preview).await;
+	shared.release_after_pump().await;
+}
+
+async fn pump_previews(
+	shared: &Arc<Shared>,
+	rx: &flume::Receiver<()>,
+	on_preview: &PreviewCallback,
+) {
 	while rx.recv_async().await.is_ok() {
 		while rx.try_recv().is_ok() {}
 		if shared.closed.load(Ordering::Acquire) {
 			return;
 		}
-		let Some(batch) = settled_preview(&shared).await else {
+		let Some(batch) = settled_preview(shared).await else {
+			// A pass that stopped because the session closed ends the pump: no
+			// wake may follow.
+			if shared.closed.load(Ordering::Acquire) {
+				return;
+			}
 			continue;
 		};
 		// Held until the delivery below has converted and released the batch
@@ -849,7 +1022,8 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 		let Ok(Some(Pass { batch, mut urls, mut paths })) = pass else {
 			return None;
 		};
-		if shared.resolve_url.is_some() {
+		let resolver = shared.resolver();
+		if resolver.is_some() {
 			urls.retain(|url| resolved.insert(url.clone()));
 		} else {
 			urls.clear();
@@ -859,7 +1033,7 @@ async fn settled_preview(shared: &Arc<Shared>) -> Option<PreviewBatch> {
 			return Some(batch);
 		}
 		let mut url_answers = Vec::with_capacity(urls.len());
-		if let Some(resolver) = &shared.resolve_url {
+		if let Some(resolver) = &resolver {
 			for url in urls {
 				let resolution = resolve_one(resolver, &url).await;
 				url_answers.push((url, resolution));
@@ -1273,7 +1447,7 @@ mod tests {
 			closed: AtomicBool::new(false),
 			applying: AtomicBool::new(false),
 			wake,
-			resolve_url: None,
+			resolve_url: parking_lot::Mutex::new(None),
 		};
 		let args = serde_json::json!({
 			"input": patch,
@@ -1289,9 +1463,9 @@ mod tests {
 	/// single shared `closed` flag.
 	#[tokio::test]
 	async fn preview_pass_keeps_buffers_when_apply_closed_the_session() {
-		let shared = shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH);
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
 		let mut session = shared.session.lock().await;
-		shared.begin_apply();
+		let _claim = shared.begin_apply();
 		assert!(shared.preview_pass(&mut session).is_none());
 		assert!(shared.queue.lock().is_empty(), "the pass drained the queue");
 		let batch = session.preview();
@@ -1307,5 +1481,133 @@ mod tests {
 		shared.closed.store(true, Ordering::Release);
 		assert!(shared.preview_pass(&mut session).is_none());
 		assert!(session.preview().files.is_empty());
+	}
+
+	/// The worker that runs an apply first polls after `apply()` returned to
+	/// JS, where the edit tool can close the session at once. That close must
+	/// leave the apply its arguments.
+	#[tokio::test]
+	async fn a_close_before_the_apply_worker_starts_keeps_its_arguments() {
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
+		let claim = shared.begin_apply();
+		shared.close();
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		assert_eq!(session.preview().files.len(), 1, "the apply still has its patch");
+		drop(session);
+		drop(claim);
+	}
+
+	/// A claim that drops without its worker running (a scheduling failure,
+	/// a panic in the worker) releases the session it claimed.
+	#[tokio::test]
+	async fn a_dropped_apply_claim_releases_the_session() {
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
+		drop(shared.begin_apply());
+		assert!(shared.queue.lock().is_empty(), "the queued arguments are dropped");
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		assert!(session.preview().files.is_empty(), "nothing is left to apply");
+	}
+
+	/// A claim that drops while a preview pass holds the lock cannot release
+	/// the session itself; the pump does on its way out.
+	#[tokio::test]
+	async fn the_pump_releases_a_session_a_claim_dropped_while_a_pass_held_it() {
+		let shared = Arc::new(shared_with_finished_patch(&std::env::temp_dir(), ADD_PATCH));
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		drop(shared.begin_apply());
+		assert_eq!(session.preview().files.len(), 1, "the busy lock kept the buffers");
+		drop(session);
+		shared.release_after_pump().await;
+		assert!(shared.session.lock().await.preview().files.is_empty());
+	}
+
+	/// Writes each staged file to disk itself, in place of the host's callback.
+	struct DiskWriter;
+
+	#[async_trait]
+	impl EditWriter for DiskWriter {
+		async fn write(&self, request: WriteRequest) -> EditResult<WriteResponse> {
+			let written = request.content.unwrap_or_default();
+			std::fs::write(&request.absolute, &written)
+				.map_err(|err| EditError::Writer(err.to_string()))?;
+			Ok(WriteResponse { written, diagnostics_json: None })
+		}
+	}
+
+	/// The edit tool's apply is a task on the same runtime as the shell. A
+	/// shell builtin that keeps writing to its output pipe while nothing
+	/// drains it (the run's output channel is full and never read) must not
+	/// hold that runtime's only worker in a write that waits in the kernel:
+	/// then the apply is never polled, and the edit never lands. The bound
+	/// runs on this thread.
+	#[cfg(unix)]
+	#[test]
+	fn an_edit_applies_while_a_shell_writes_to_a_full_output_pipe() {
+		use std::time::{Duration, Instant};
+
+		const BOUND: Duration = Duration::from_secs(10);
+		let tree = Scratch::new("full-pipe");
+		tree.write("src/a.ts", "old\n");
+		let host = napi::tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		let (chunks, undrained) = flume::bounded::<String>(1);
+		host.spawn(async move {
+			let options = pi_shell::ShellRunOptions {
+				command: "while :; do echo 0123456789abcdefghi; done".to_owned(),
+				..Default::default()
+			};
+			let cancel = pi_shell::cancel::CancelToken::new(Some(20_000));
+			let _ = pi_shell::Shell::new(None)
+				.run(options, Some(chunks), cancel)
+				.await;
+		});
+		// The output reader parks on the full channel; from then on nothing
+		// drains the pipe, and the builtin fills it within milliseconds.
+		let start = Instant::now();
+		while !undrained.is_full() {
+			assert!(start.elapsed() < BOUND, "the shell wrote nothing");
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		// Then the builtin's write waits for room: nothing on the runtime can
+		// run, and its only worker parks (its park/unpark count is odd while
+		// it is parked). A write that waited in the kernel would hold the
+		// worker instead; the runtime is then left behind, as below.
+		let metrics = host.metrics();
+		let parked = || !metrics.worker_park_unpark_count(0).is_multiple_of(2);
+		let start = Instant::now();
+		let mut idle = parked();
+		while !idle && start.elapsed() < BOUND {
+			std::thread::sleep(Duration::from_millis(1));
+			idle = parked();
+		}
+		if !idle {
+			drop(undrained);
+			host.shutdown_background();
+			panic!(
+				"the runtime's only worker never went idle: the shell's write to the full pipe held it"
+			);
+		}
+		let shared = Arc::new(shared_with_finished_patch(&tree.0, UPDATE_PATCH));
+		let (done_tx, done_rx) = std::sync::mpsc::channel();
+		host.spawn(async move {
+			let _claim = shared.begin_apply();
+			let mut session = shared.session.lock().await;
+			shared.drain_into(&mut session);
+			let outcome = session.apply(ApplyRequest::default(), &DiskWriter).await;
+			let _ = done_tx.send(outcome.map(|_| ()).map_err(|err| err.to_string()));
+		});
+		let outcome = done_rx.recv_timeout(BOUND);
+		drop(undrained);
+		host.shutdown_background();
+		let outcome = outcome
+			.unwrap_or_else(|_| panic!("DEADLINE fired: the apply did not return within {BOUND:?}"));
+		assert_eq!(outcome, Ok(()));
+		assert_eq!(std::fs::read_to_string(tree.0.join("src/a.ts")).unwrap(), "new\n");
 	}
 }

@@ -2,10 +2,13 @@
  * Generate session titles using a smol, fast model.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -15,7 +18,8 @@ import {
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
-import { writeTerminalSequence } from "@oh-my-pi/pi-tui";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
+import { getActiveTerminal, writeTerminalSequence } from "@oh-my-pi/pi-tui";
 import { isNativeRendering, onNativeRenderingChange } from "@oh-my-pi/pi-tui/native/state";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { SPINNER_FRAMES } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -25,6 +29,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import { collectOnlineTinyCandidates, expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
+import { isReduceMotion } from "@oh-my-pi/pi-tui/reduce-motion";
 import type { Settings } from "../config/settings";
 import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
@@ -179,6 +184,30 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 }
 
 /**
+ * Hold a title request until the process-global pause gate releases.
+ *
+ * `/pause` freezes every agent loop at its next model or tool call, but title
+ * generation runs outside `agentLoop`, so the gate never saw it: a paused
+ * session kept calling the provider. Holding beats declining — a caller reads
+ * a null title as a refusal and can spend a second, context-based request on
+ * it later, and a session paused through its first turn would stay unnamed in
+ * the resume list — and costs nothing, because every caller already runs this
+ * in the background. `signal` releases the wait without releasing the gate, so
+ * disposal and interrupts still cancel the request, and the abort checks that
+ * follow each call site handle it.
+ *
+ * Each call site tests {@link agentPauseGate.paused} itself rather than
+ * delegating the test to this function: awaiting it unconditionally would cost
+ * a running session a microtask, and the automatic title request must already
+ * be in flight when a prompt resolves — `test/slash-commands/rename.test.ts`
+ * asserts exactly that, and fails on the extra tick.
+ */
+async function holdUntilResumed(signal: AbortSignal | undefined, sessionId: string | undefined): Promise<void> {
+	logger.debug("title-generator: held by the pause gate", { sessionId, reason: "paused" });
+	await agentPauseGate.waitUntilResumed(signal);
+}
+
+/**
  * Receives each title request the provider billed, for the caller's usage
  * ledger. Must not throw: accounting never fails a title.
  */
@@ -246,6 +275,9 @@ export async function generateSessionTitle(
 		);
 	}
 
+	// The local worker bills nothing, but `/pause` means nothing new starts.
+	if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
+	if (signal?.aborted) return null;
 	// A local role selection is an explicit no-billing boundary. If the worker
 	// fails (download missing, runtime crash, abort, or no output), leave the
 	// session untitled rather than advancing into a paid fallback candidate.
@@ -332,8 +364,53 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// The candidate loop is one operation: after OpenAI refuses the title input with `cyber_policy`, no other OpenAI
+	// candidate gets it (`refusal-scope.ts`).
+	const refusalScope = newRefusalScope();
 
-	for (const model of models) {
+	// Walk the models in order. A model with a usable later model fast-fails its
+	// rate limit and the walk moves on; the last usable model keeps its provider
+	// retries. The look-ahead only decides that: each model's own attempt reads
+	// its key again, so a key that became available after the look-ahead (or one
+	// that was revoked since) is judged as it is when the request is sent.
+	const resolveKey = async (model: Model): Promise<string | undefined> => {
+		try {
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
+			}
+			const key = await registry.getApiKey(model, sessionId, { signal });
+			signal?.throwIfAborted();
+			return key;
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("title-generator: credential lookup failed", {
+				provider: model.provider,
+				id: model.id,
+				error: String(error),
+			});
+			return undefined;
+		}
+	};
+	// Each attempt judges its later models as they are now: an answer from an
+	// earlier attempt's look-ahead may have changed since. A model the
+	// operation's refusal scope drops is no successor.
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (const later of refusalFilteredCandidates(models.slice(from), candidate => candidate, refusalScope)) {
+			if (await resolveKey(later)) return true;
+		}
+		return false;
+	};
+
+	for (const [step, model] of refusalFilteredCandidates(
+		models.entries(),
+		([, candidate]) => candidate,
+		refusalScope,
+	)) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -342,6 +419,10 @@ async function generateTitleOnlineWithModels(
 			model: modelName,
 		};
 		logger.debug("title-generator: start", modelContext);
+		// `agentLoop` polls the pause gate before every model call; a title
+		// request runs outside that loop, so poll it here too, per attempt: a
+		// fallback candidate must not call a provider either.
+		if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
 
 		if (signal?.aborted) {
 			logger.debug("title-generator: aborted before attempt", {
@@ -352,15 +433,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await resolveKey(model);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -376,6 +449,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			// A later model that can serve makes a resend of a rate limit here pure
+			// latency: fast-fail and move on. The last usable model keeps its retries.
+			const nextModelUsable = supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1));
+			signal?.throwIfAborted();
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -385,42 +462,57 @@ async function generateTitleOnlineWithModels(
 			const messages: Message[] = [{ role: "user", content: userMessage, timestamp: Date.now() }];
 			if (model.supportsAssistantPrefill) messages.push(titlePrefill(model));
 
-			const response = await retryTransientCompletion(
-				async () => {
-					const message = await completeSimple(
-						model,
-						{
-							systemPrompt,
-							messages,
+			const response = await runInRefusalScope(
+				() =>
+					retryTransientCompletion(
+						async () => {
+							// The provider boundary, re-tested per attempt: the credential
+							// resolution above and this wrapper's backoff both await, so a
+							// `/pause` entered after the check at the top of this loop would
+							// otherwise let the request — or its retry — start under the hold.
+							if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
+							const message = await completeSimple(
+								model,
+								{
+									systemPrompt,
+									messages,
+								},
+								{
+									apiKey: registry.resolver(model, sessionId),
+									sessionId,
+									maxTokens,
+									disableReasoning: true,
+									// Greedy decode: titling is extraction, not generation. Backends that
+									// default temperature high (e.g. Ollama's 0.8) otherwise garble names
+									// from the message ("hashline" → "HasHroshi"). Providers whose models
+									// reject sampling params drop this via `supportsSamplingParams`.
+									temperature: 0,
+									metadata,
+									// Every request the completion layer puts on the wire —
+									// this one, a thinking-loop re-sample, an attempt with a
+									// rotated credential — holds here, immediately before the
+									// transport, where no credential or header await follows.
+									beforeDispatch: agentPauseGate.dispatchHold(signal),
+									signal,
+									retryRateLimits: nextModelUsable ? false : undefined,
+								},
+							);
+							// Every attempt that reached the provider was billed, failures included,
+							// so a transient retry must not discard the attempt it replaced. Reporting
+							// is best-effort: accounting can never fail the title.
+							try {
+								onUsage?.(message);
+							} catch (err) {
+								logger.debug("title-generator: usage report failed", {
+									...modelContext,
+									error: err instanceof Error ? err.message : String(err),
+								});
+							}
+							return message;
 						},
-						{
-							apiKey: registry.resolver(model, sessionId),
-							sessionId,
-							maxTokens,
-							disableReasoning: true,
-							// Greedy decode: titling is extraction, not generation. Backends that
-							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
-							// from the message ("hashline" → "HasHroshi"). Providers whose models
-							// reject sampling params drop this via `supportsSamplingParams`.
-							temperature: 0,
-							metadata,
-							signal,
-						},
-					);
-					// Every attempt that reached the provider was billed, failures included,
-					// so a transient retry must not discard the attempt it replaced. Reporting
-					// is best-effort: accounting can never fail the title.
-					try {
-						onUsage?.(message);
-					} catch (err) {
-						logger.debug("title-generator: usage report failed", {
-							...modelContext,
-							error: err instanceof Error ? err.message : String(err),
-						});
-					}
-					return message;
-				},
-				{ signal, provider: model.provider },
+						{ signal, provider: model.provider, retryRateLimits: nextModelUsable ? false : undefined },
+					),
+				refusalScope,
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {
@@ -437,7 +529,7 @@ async function generateTitleOnlineWithModels(
 					...modelContext,
 					reason: "provider-response-error",
 					stopReason: response.stopReason,
-					errorMessage: response.errorMessage,
+					errorMessage: errorDisplayText(response),
 				});
 				continue;
 			}
@@ -994,6 +1086,7 @@ function stopTerminalTitleSpinner(): void {
 function startTerminalTitleSpinner(): void {
 	if (
 		isNativeRendering() ||
+		isReduceMotion() ||
 		isStaticTitleHost() ||
 		terminalTitleRuntime.disposed ||
 		terminalTitleRuntime.timer ||
@@ -1004,6 +1097,12 @@ function startTerminalTitleSpinner(): void {
 		return;
 
 	terminalTitleRuntime.timer = setInterval(() => {
+		// Nothing displays this terminal, so its title is not on any screen: the
+		// frame would be an OSC write nobody can read. Established emptiness
+		// only — `undefined` (no multiplexer, failed probe) keeps animating.
+		// The state separator still rewrites on every real transition, so a
+		// re-attached pane shows the right title at once.
+		if (getActiveTerminal()?.hasAudience === false) return;
 		terminalTitleRuntime.frame =
 			(terminalTitleRuntime.frame + 1) % TERMINAL_TITLE_SPINNER_STYLES[terminalTitleRuntime.style].length;
 		// An extension override is frame-independent; the sink would dedupe it anyway.
@@ -1107,6 +1206,12 @@ export function initTerminalTitleState(): void {
 		else if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
 		emitTerminalTitle();
 	});
+}
+
+export function applyTerminalTitleReduceMotion(): void {
+	if (isReduceMotion()) stopTerminalTitleSpinner();
+	else if (terminalTitleRuntime.enabled && terminalTitleRuntime.state === "working") startTerminalTitleSpinner();
+	emitTerminalTitle();
 }
 
 /**

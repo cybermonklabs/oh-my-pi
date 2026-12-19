@@ -27,6 +27,7 @@ import type {
 	AgentType,
 	DailyActivityPoint,
 	FrustrationCounts,
+	MessageErrorUpdate,
 	MessageStats,
 	MessageStatsInput,
 	ToolCallStats,
@@ -99,7 +100,9 @@ export function currentDb(): Database | null {
 const BACKFILL_COMPLETE = "complete";
 const BACKFILL_PENDING = "pending";
 const USER_MESSAGES_BACKFILL_KEY = "user_messages_v10";
-const USER_MESSAGE_LINKS_REPAIR_KEY = "user_message_links_v1";
+// v2: replies are linked past the non-message entries (system-prompt digest,
+// extension notices, side-model usage) the agent writes before them.
+const USER_MESSAGE_LINKS_REPAIR_KEY = "user_message_links_v2";
 // v2: the parser also records the served service tier per message, so a full
 // re-parse fills `service_tier` and re-derives ultrafast premium counts that the
 // v1 pass (priority only) left at zero.
@@ -150,6 +153,24 @@ const SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY = "spotlight_v5_arg_tokens";
 // count only with the arm that shipped. Every transcript that can hold
 // Spotlight entries is re-parsed once by the new rules.
 const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
+// Rows derived from an entry before an `entry_patch` record set its fields (a
+// tail read that stored the entry's rows, then met the record) are derived
+// again once, from entries carrying those fields. Only files modified since
+// the code that writes the records was committed can hold one, so older
+// cursors stay put. A cursor written before the parser tracked replies holds no
+// reply state; its next parse rebuilds that state from the transcript prefix
+// (`REPLY_VERSION` in parser.ts), so it needs no backfill of its own.
+const ENTRY_PATCH_BACKFILL_KEY = "entry_patch_v1";
+const ENTRY_PATCH_SINCE_MS = Date.parse("2026-11-15T13:34:58Z");
+// A reader that ignored `copyOf` stored a marked recovery copy as a call of its
+// own, and the `origin` migration gives such a row its own entry id: with that
+// migration, and never again, the files modified since the floor are derived
+// again once, so the copy's row yields to its call's first stored row. No
+// journal holds `copyOf` before the build that first writes it. The floor
+// precedes that build, so no older file holds a marked copy and older
+// cursors stay put.
+const ORIGIN_BACKFILL_KEY = "messages_origin_v1";
+const ORIGIN_SINCE_MS = Date.parse("2026-12-06T07:53:12Z");
 function shouldResetBackfill(value: string | undefined): boolean {
 	return value !== BACKFILL_COMPLETE && value !== BACKFILL_PENDING;
 }
@@ -214,6 +235,7 @@ export async function initDb(): Promise<Database> {
 			cost_unpriced INTEGER NOT NULL DEFAULT 0,
 			agent_type TEXT NOT NULL DEFAULT 'main',
 			service_tier TEXT,
+			origin TEXT,
 			UNIQUE(session_file, entry_id)
 		);
 
@@ -426,6 +448,20 @@ export async function initDb(): Promise<Database> {
 		db.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
 	}
 	const messageColumns = db.query("PRAGMA table_info(messages)").all() as { name: string }[];
+	// Keep physical ids for request details and links; a recovery copy bills its original call.
+	// Nullable so older builds, which name their INSERT columns, can still write this database.
+	if (!messageColumns.some(column => column.name === "origin")) {
+		const database = db;
+		database.transaction(() => {
+			database.run("ALTER TABLE messages ADD COLUMN origin TEXT");
+			database.run("UPDATE messages SET origin = entry_id");
+			reparseModifiedSince(database, ORIGIN_BACKFILL_KEY, ORIGIN_SINCE_MS);
+		})();
+	}
+	// The rows an older writer stored after the migration, without origins: each sync repairs their sessions from
+	// their journals (`prepareSessionSync`). After a repair whose journals were readable, the index is empty until such
+	// a writer runs again; the rows of a deleted journal cannot be reconciled and stay in it.
+	db.run("CREATE INDEX IF NOT EXISTS idx_messages_origin_missing ON messages(session_file) WHERE origin IS NULL");
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
 		db.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
 	}
@@ -535,11 +571,12 @@ export async function initDb(): Promise<Database> {
 	backfillMissingCatalogCosts(db);
 	backfillNoCacheInputCosts(db);
 	backfillForkDuplicates(db);
-	backfillSpotlight(db, SPOTLIGHT_BACKFILL_KEY);
+	reparseModifiedSince(db, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
 	reparseSpotlightSessions(db, SPOTLIGHT_EDITS_BACKFILL_KEY);
 	reparseSpotlightSessions(db, SPOTLIGHT_NEEDS_BACKFILL_KEY);
 	reparseSpotlightSessions(db, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
-	backfillSpotlight(db, SPOTLIGHT_TOGGLE_BACKFILL_KEY);
+	reparseModifiedSince(db, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseModifiedSince(db, ENTRY_PATCH_BACKFILL_KEY, ENTRY_PATCH_SINCE_MS);
 	ensureRollupSchema(db);
 	return db;
 }
@@ -777,18 +814,21 @@ function backfillNoCacheInputCosts(database: Database): void {
 }
 
 /**
- * Re-parse, once per key, the transcripts that can hold Spotlight entries
- * (modified since {@link SPOTLIGHT_SINCE_MS}) by dropping their cursors; every
- * older cursor stays, so this never triggers a full-history re-parse. The next
- * sync rebuilds those files from byte zero, replacing their Spotlight rows.
- * Keys: {@link SPOTLIGHT_BACKFILL_KEY} (the tables are new),
- * {@link SPOTLIGHT_TOGGLE_BACKFILL_KEY} (the experiment became a toggle).
+ * Re-parse, once per key, the transcripts modified since `sinceMs` by dropping
+ * their cursors; every older cursor stays, so this never triggers a
+ * full-history re-parse. The next sync rebuilds those files from byte zero,
+ * replacing their rows. Keys: {@link SPOTLIGHT_BACKFILL_KEY} (the Spotlight
+ * tables are new), {@link SPOTLIGHT_TOGGLE_BACKFILL_KEY} (the experiment became
+ * a toggle), both since {@link SPOTLIGHT_SINCE_MS}; {@link ENTRY_PATCH_BACKFILL_KEY}
+ * (entries carry their records' fields) since {@link ENTRY_PATCH_SINCE_MS};
+ * {@link ORIGIN_BACKFILL_KEY} (rows carry their call's origin) since {@link ORIGIN_SINCE_MS}, run by the
+ * migration that adds the origin column.
  */
-function backfillSpotlight(database: Database, key: string): void {
+function reparseModifiedSince(database: Database, key: string, sinceMs: number): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
 	if (row?.value === BACKFILL_COMPLETE) return;
 	database.transaction(() => {
-		database.query("DELETE FROM file_offsets WHERE last_modified >= ?").run(SPOTLIGHT_SINCE_MS);
+		database.query("DELETE FROM file_offsets WHERE last_modified >= ?").run(sinceMs);
 		database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, BACKFILL_COMPLETE);
 	})();
 }
@@ -1002,6 +1042,8 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 					const toolById = new Map(tools.map(row => [row.tool_call_id, row]));
 					const absentMessages = new Set(messageById.keys());
 					const absentUsers = new Set(userById.keys());
+					// A retraction clears a stored link, so it and each later link of its prompt apply as well.
+					const retracted = new Set<string>();
 					const absentTools = new Set(toolById.keys());
 					const stats = result.stats.filter(row => {
 						if (messageById.get(row.entryId) !== row.timestamp) return true;
@@ -1025,9 +1067,14 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 						userStats,
 						toolCalls,
 						// A reused ID needs fresh linkage after its old identity is removed.
-						userLinks: result.userLinks.filter(
-							row => absentUsers.has(row.entryId) || userById.get(row.entryId)?.model == null,
-						),
+						userLinks: result.userLinks.filter(row => {
+							if (row.model === null) retracted.add(row.entryId);
+							return (
+								retracted.has(row.entryId) ||
+								absentUsers.has(row.entryId) ||
+								userById.get(row.entryId)?.model == null
+							);
+						}),
 						toolResults: result.toolResults.filter(
 							row => absentTools.has(row.toolCallId) || toolById.get(row.toolCallId)?.result_chars == null,
 						),
@@ -1077,6 +1124,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 		// Remove replaced rows before choosing new fork owners, then write each table once per batch.
 		changes +=
 			insertMessageStats(parsedRows(writes, result => result.stats)) +
+			updateMessageErrors(parsedRows(writes, result => result.messageErrors)) +
 			insertUserMessageStats(parsedRows(writes, result => result.userStats)) +
 			updateUserMessageLinks(parsedRows(writes, result => result.userLinks)) +
 			insertToolCalls(parsedRows(writes, result => result.toolCalls)) +
@@ -1110,8 +1158,29 @@ export function getDataVersion(): number | null {
 	return db.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? null;
 }
 
+/**
+ * Start a sync: drop the cursors of the sessions holding a row that an older writer stored without its
+ * origin, so this sync derives them again as for any lost cursor. Each row gets its origin, and a marked
+ * copy's row yields to its call's first stored row. Reads only the partial index of such rows; after a
+ * repair whose journals were readable, it is empty until an older writer runs again. The repair has two
+ * limits. A copy written before `copyOf` existed carries no marker, so its row stays a call of its own. A
+ * deleted journal cannot be derived again, so its rows keep their NULL origin and their usage and stay in the
+ * index: each later sync finds them again without reading another journal or dropping another session's
+ * cursor for them. Returns whether a reconciliation replay is pending.
+ */
 export function prepareSessionSync(): boolean {
-	return Boolean(db?.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
+	if (!db) return false;
+	const database = db;
+	const sessions = database
+		.query<{ session_file: string }, []>("SELECT DISTINCT session_file FROM messages WHERE origin IS NULL")
+		.all();
+	if (sessions.length > 0) {
+		const drop = database.query("DELETE FROM file_offsets WHERE session_file = ?");
+		database.transaction(() => {
+			for (const { session_file } of sessions) drop.run(session_file);
+		})();
+	}
+	return Boolean(database.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
 }
 
 export function completeSessionSync(reconcile: boolean): void {
@@ -1121,18 +1190,14 @@ export function completeSessionSync(reconcile: boolean): void {
 /**
  * Insert message stats into the database.
  *
- * Forked / branched sessions (see `SessionManager.fork()` and
- * `createBranchedSession()` in `@oh-my-pi/pi-coding-agent`) deep-copy a parent
- * session's entries into a new JSONL — same `entry_id`, `timestamp`, `model`,
- * `provider`, token counts, and `responseId`. The `UNIQUE(session_file,
- * entry_id)` constraint alone keys each row by file, so without the guard
- * below the same provider request would land twice and inflate every
- * aggregate. The {@link ChunkedInsert} fork guard skips inserts whose
- * `(entry_id, timestamp)` already exists under a different `session_file` —
- * first-write-wins across the lineage. Same-file re-syncs still hit the
- * `ON CONFLICT(session_file, entry_id)` upsert below, which re-derives the
- * stored cost (orchestration-aware) and keeps `premium_requests` monotonic, so
- * a forced re-parse repairs historical `premium_requests` and cost fix-ups.
+ * Forks retain physical entry ids; recovery copies have new ids but the same
+ * logical origin (`copyOf ?? id`). The fork guard counts `(origin, timestamp)`
+ * once, both across transcripts and between copies in one transcript: the
+ * first stored row owns the call. Its physical-row discriminator still allows
+ * a re-sync of the stored entry to upsert cost and premium requests. A NULL
+ * origin comes from an older writer and means `entry_id`, as it did before the
+ * column existed; when a later insert names the origin of such a row, the row
+ * that was stored second is deleted.
  */
 export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	if (!db) return 0;
@@ -1142,6 +1207,7 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		columns: [
 			"session_file",
 			"entry_id",
+			"origin",
 			"folder",
 			"model",
 			"provider",
@@ -1167,8 +1233,10 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"agent_type",
 			"service_tier",
 		],
-		identity: ["entry_id", "timestamp"],
+		identity: ["COALESCE(origin, entry_id)", "timestamp"],
+		rowIdentity: "entry_id",
 		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
+			origin = excluded.origin,
 			premium_requests = MAX(messages.premium_requests, excluded.premium_requests),
 			cost_input = excluded.cost_input,
 			cost_output = excluded.cost_output,
@@ -1183,12 +1251,14 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		for (const s of stats) {
 			const { cost, unpriced } = resolveStoredCost(s);
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
+			const origin = s.origin ?? s.entryId;
 			writer.add(
 				s.sessionFile,
-				[s.entryId, s.timestamp],
+				[origin, s.timestamp],
 				[
 					s.sessionFile,
 					s.entryId,
+					origin,
 					s.folder,
 					s.model,
 					s.provider,
@@ -1218,6 +1288,32 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		}
 		return writer.finish();
 	});
+}
+
+/**
+ * Write the final error that a discard marker records to the request row of
+ * the discarded message. The session wrote that message before a retry cap set
+ * the error, so the row stored from the message's own entry does not carry it.
+ *
+ * Returns the number of rows actually updated.
+ */
+export function updateMessageErrors(updates: Iterable<MessageErrorUpdate>): number {
+	if (!db) return 0;
+
+	const stmt = db.query(`
+		UPDATE messages
+		   SET error_message = ?
+		 WHERE session_file = ? AND entry_id = ? AND error_message IS NOT ?
+	`);
+
+	let updated = 0;
+	atomically(db, () => {
+		for (const row of updates) {
+			const result = stmt.run(row.errorMessage, row.sessionFile, row.entryId, row.errorMessage);
+			if (result.changes > 0) updated++;
+		}
+	});
+	return updated;
 }
 
 /**
@@ -1537,23 +1633,24 @@ function backfillForkDuplicates(database: Database): void {
 }
 
 /**
- * One-shot wipe of `file_offsets` to force `parseSessionFile` to re-parse
- * every session from byte zero. We don't touch `user_messages`; the parser
- * now emits a `UserMessageLink` for every assistant->parent pair, and the
- * guarded `updateUserMessageLinks` UPDATE fixes any row whose `model` was
- * left NULL by the old in-pass-only linking logic. Idempotent: gated by a
- * sentinel row in `meta`.
+ * Re-parse, once, every session holding a user message without a responding
+ * model, by dropping its cursor; the next sync re-reads it from byte zero and
+ * the guarded `updateUserMessageLinks` UPDATE fills each row whose reply is now
+ * found. Every other cursor stays, so this never re-parses the whole history.
  */
 function repairUserMessageLinks(database: Database): void {
-	const row = database.query("SELECT value FROM meta WHERE key = ?").get(USER_MESSAGE_LINKS_REPAIR_KEY) as
-		| { value: string }
-		| undefined;
-	if (!shouldResetBackfill(row?.value)) return;
-
-	database.run("DELETE FROM file_offsets");
-	database
-		.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
-		.run(USER_MESSAGE_LINKS_REPAIR_KEY, BACKFILL_PENDING);
+	const row = database
+		.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
+		.get(USER_MESSAGE_LINKS_REPAIR_KEY);
+	if (row?.value === BACKFILL_COMPLETE) return;
+	database.transaction(() => {
+		database.run(
+			"DELETE FROM file_offsets WHERE session_file IN (SELECT session_file FROM user_messages WHERE model IS NULL)",
+		);
+		database
+			.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+			.run(USER_MESSAGE_LINKS_REPAIR_KEY, BACKFILL_COMPLETE);
+	})();
 }
 
 /**
@@ -1588,7 +1685,6 @@ export function markSessionBackfillsComplete(): void {
 		for (const key of [
 			USER_MESSAGES_BACKFILL_KEY,
 			TOOL_CALLS_BACKFILL_KEY,
-			USER_MESSAGE_LINKS_REPAIR_KEY,
 			PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY,
 			COST_REINGEST_BACKFILL_KEY,
 			COST_UNPRICED_BACKFILL_KEY,
@@ -1670,16 +1766,24 @@ export function insertUserMessageStats(stats: Iterable<UserMessageStats>): numbe
 export function updateUserMessageLinks(links: Iterable<UserMessageLink>): number {
 	if (!db) return 0;
 
-	const stmt = db.query(`
+	const link = db.query(`
 		UPDATE user_messages
 		   SET model = ?, provider = ?
 		 WHERE session_file = ? AND entry_id = ? AND model IS NULL
 	`);
+	const retract = db.query(`
+		UPDATE user_messages
+		   SET model = NULL, provider = NULL
+		 WHERE session_file = ? AND entry_id = ? AND model IS NOT NULL
+	`);
 
 	let updated = 0;
 	atomically(db, () => {
-		for (const link of links) {
-			const result = stmt.run(link.model, link.provider, link.sessionFile, link.entryId);
+		for (const row of links) {
+			const result =
+				row.model === null
+					? retract.run(row.sessionFile, row.entryId)
+					: link.run(row.model, row.provider, row.sessionFile, row.entryId);
 			if (result.changes > 0) updated++;
 		}
 	});

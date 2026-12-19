@@ -5,7 +5,7 @@ import type { Settings } from "../config/settings";
 import eagerTaskPrompt from "../prompts/system/eager-task.md" with { type: "text" };
 import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
 import midRunTodoNudgePrompt from "../prompts/system/mid-run-todo-nudge.md" with { type: "text" };
-import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
+import { isTodoPhase, todoReducer } from "../tools/todo";
 import { type TodoItem, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -72,6 +72,11 @@ export interface TodoTrackerHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/**
+	 * The settings the declarations the requests send were written for: under a held settings change, the values the
+	 * bound prompt and the kept tool definitions were sent with (`AgentSession.requestSettings`).
+	 */
+	requestSettings(): Settings;
 	model(): Model | undefined;
 	agentKind(): "main" | "sub";
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
@@ -116,7 +121,7 @@ export class TodoTracker {
 
 	/** Rehydrates todo phases from the current transcript branch. */
 	syncFromBranch(): void {
-		this.setPhases(getLatestTodoPhasesFromEntries(this.#host.sessionManager.getBranch()));
+		this.setPhases(this.#host.sessionManager.readReducer(todoReducer, undefined).phases);
 	}
 
 	/** Returns a defensive clone suitable for snapshots and branch state. */
@@ -364,7 +369,8 @@ export class TodoTracker {
 		};
 		return {
 			toolRefs: { task: wireName("task"), todo: wireName("todo") },
-			taskBatch: cfgTaskBatch.get(this.#host.settings),
+			// The `task` definition the model reads: a held `task.batch` change keeps its batch field as sent.
+			taskBatch: cfgTaskBatch.get(this.#host.requestSettings()),
 		};
 	}
 

@@ -1288,6 +1288,9 @@ fn create_runtime() -> Runtime {
   {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
+    if let Some(&worker_threads) = DEFAULT_RT_WORKER_THREADS.get() {
+      builder.worker_threads(worker_threads);
+    }
     // A Tokio worker polls tasks other threads spawned or woke and may hold a stale memory size.
     #[cfg(all(tokio_unstable, napi_wasi_threads, not(napi_wasi_no_heap_sync)))]
     builder.on_before_task_poll(|_| crate::on_thread_handoff());
@@ -1365,6 +1368,25 @@ pub fn create_custom_tokio_runtime(rt: Runtime) {
 
 #[cfg(all(feature = "tokio_rt", feature = "noop"))]
 pub fn create_custom_tokio_runtime(_: Runtime) {}
+
+/// Scheduler worker count for the built-in runtime, as set by
+/// [`set_default_tokio_worker_threads`]. Unset keeps Tokio's one per CPU.
+#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+static DEFAULT_RT_WORKER_THREADS: OnceLock<usize> = OnceLock::new();
+
+#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+/// Give the built-in Tokio runtime `worker_threads` scheduler workers instead
+/// of Tokio's one per CPU, which it starts all at once. Module registration
+/// builds that runtime, so call this from `#[module_init]`, which runs first.
+/// It spawns nothing, so it is safe while the dynamic-loader lock is held. The
+/// first call wins; a runtime given to [`create_custom_tokio_runtime`] ignores
+/// it.
+pub fn set_default_tokio_worker_threads(worker_threads: usize) {
+  let _ = DEFAULT_RT_WORKER_THREADS.set(worker_threads.max(1));
+}
+
+#[cfg(all(feature = "tokio_rt", feature = "noop"))]
+pub fn set_default_tokio_worker_threads(_: usize) {}
 
 #[cfg(not(feature = "noop"))]
 /// Start the async runtime.

@@ -328,6 +328,28 @@ describe("persisted agent model attribution", () => {
 		expect(history?.metrics?.cost).toBeCloseTo(0.3);
 	});
 
+	it("counts copied model calls once in lifetime cost while retaining the copied branch's metrics", async () => {
+		using tempDir = TempDir.createSync("@omp-history-copied-usage-");
+		const usageRecord: Record<string, unknown> = JSON.parse(
+			modelUsage("warm", "a1", 0.2, "2026-08-07T11:01:00.000Z"),
+		);
+		const replyRecord: Record<string, unknown> = JSON.parse(
+			assistant("a1", "si", SONNET, "stop", [{ type: "text", text: "answer" }], 0.5),
+		);
+		const registry = await historyFor(tempDir.path(), "Copied", [
+			...transcriptHead(),
+			JSON.stringify(replyRecord),
+			JSON.stringify(usageRecord),
+			JSON.stringify({ ...replyRecord, id: "a2", parentId: "si", copyOf: "a1" }),
+			JSON.stringify({ ...usageRecord, id: "warm2", parentId: "a2", copyOf: "warm" }),
+			JSON.stringify({ ...usageRecord, id: "warm3", parentId: "warm2", copyOf: "warm" }),
+		]);
+		const history = registry.get("Copied")?.history;
+		expect(history?.directCost).toBeCloseTo(0.7);
+		// Only the copied answer is on this branch; it still supplies its original context and model facts.
+		expect(history?.metrics).toMatchObject({ requests: 1, cost: 0.5, tokens: 30 });
+	});
+
 	it("clears cold leaf-scoped metrics when a late usage record marks no active leaf", async () => {
 		using tempDir = TempDir.createSync("@omp-cleared-active-leaf-");
 		const registry = await historyFor(tempDir.path(), "Branching", [

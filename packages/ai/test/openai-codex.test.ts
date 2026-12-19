@@ -345,6 +345,17 @@ describe("openai-codex reasoning effort wire mapping", () => {
 		const none = await transformRequestBody({ model: gpt56.id }, gpt56, { reasoningEffort: "none" });
 		expect(none.reasoning?.effort).toBe("none");
 	});
+
+	it("sends a pro alias's reasoning mode only while its row reasons", async () => {
+		const pro = { ...createCodexModel("gpt-5.6-sol"), reasoningMode: "pro" as const };
+		const reasons = await transformRequestBody({ model: pro.id }, pro, {});
+		const silent = await transformRequestBody(
+			{ model: pro.id },
+			{ ...pro, reasoning: false, thinking: undefined },
+			{},
+		);
+		expect([reasons.reasoning, silent.reasoning]).toEqual([{ mode: "pro" }, undefined]);
+	});
 });
 
 describe("openai-codex error parsing", () => {
@@ -412,6 +423,6 @@ describe("openai-codex error parsing", () => {
 			provider: "openai-codex",
 			model: "gpt-5.6-sol",
 		});
-		expect(extractProviderRetryHint("openai-codex", result.message)).toBe(expectedHintMs);
+		expect(extractProviderRetryHint("openai-codex", result.message, result.retryAfterMs)).toBe(expectedHintMs);
 	});
 });

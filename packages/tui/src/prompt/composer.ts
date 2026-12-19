@@ -10,6 +10,8 @@ import { ProcessTerminal, type Terminal } from "../terminal";
 import {
 	type Component,
 	Container,
+	type HistoryBatch,
+	type HistoryFlushOptions,
 	type RenderTimer,
 	type ResizeScrollbackMode,
 	type TerminalFramePlan,
@@ -155,6 +157,17 @@ export interface ComposerStartOptions {
 	readonly deferInput?: boolean;
 }
 
+/** Incremental historical rows offered until the terminal acknowledges each batch. */
+export interface HistoricalReplay {
+	/**
+	 * The next batch, `null` once the prefix is written, or `undefined` while it
+	 * is still preparing (resolving links, rasterizing a figure).
+	 */
+	peek(width: number): HistoryBatch | null | undefined;
+	acknowledge(id: number): void;
+	dispose(): void;
+}
+
 /**
  * Mount slot below the editor: the startup status line, then the session-aware
  * one. ANSI only: a TSP terminal has no status strip, the composer carries the
@@ -257,6 +270,9 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 	// container clears/swaps; the composer translates them into one monotonic
 	// sequence the terminal's accepted-id watermark can trust.
 	#nextHistoryId = 1;
+	#historicalReplay: HistoricalReplay | undefined;
+	#historicalReplayFactory: (() => HistoricalReplay) | undefined;
+	#historyTailAfterPrefix = false;
 	#offeredHistory:
 		| {
 				id: number;
@@ -264,6 +280,7 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 				kind: "append" | "replay";
 				source:
 					| "header"
+					| { history: HistoricalReplay; historyId: number }
 					| {
 							transcript: TranscriptContainer;
 							transcriptId?: number;
@@ -275,7 +292,8 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		| undefined;
 	#historyReplayRequested = false;
 	#headerReplayPending = false;
-	#historyFlush = false;
+	/** The stop-time flush in progress, if any; its `maxRows` caps the rows it emits. */
+	#historyFlush: HistoryFlushOptions | undefined;
 	// The welcome header retires to terminal history exactly once, after the
 	// intro settles; until then it renders as mutable viewport chrome.
 	#headerRetired = false;
@@ -522,6 +540,9 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		// Rows the chrome above its floor displaces are clipped from the top by
 		// the `drop` slice below; they stay live until the chrome shrinks. With
 		// `completeScrollback` none are held back.
+		// While a historical prefix is still being written above it, no block of
+		// the live tail can retire: show its newest rows instead of one row each.
+		transcript.clipOverflow = this.#historicalReplay !== undefined;
 		const active = transcript.renderViewport(width, Math.max(0, rows - before.length - belowFloor), frame);
 		const activeSpans: ViewportClickSpan[] = [];
 		for (const span of transcript.getLastViewportSpans()) {
@@ -800,6 +821,49 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		this.#endLinkHints();
 	}
 
+	/** Replace the historical prefix being emitted before the live transcript. */
+	setHistoricalReplay(replay: HistoricalReplay | undefined, factory?: () => HistoricalReplay): void {
+		if (this.#historicalReplay === replay && this.#historicalReplayFactory === factory) return;
+		this.#dropOfferedHistoricalBatch();
+		this.#historicalReplay?.dispose();
+		this.#historicalReplay = replay;
+		this.#historicalReplayFactory = factory;
+		if (!replay && !factory) this.#historyTailAfterPrefix = false;
+		this.ui.requestRender();
+	}
+
+	/** Forget an offered batch of the historical prefix, so no frame writes it. */
+	#dropOfferedHistoricalBatch(): void {
+		const source = this.#offeredHistory?.source;
+		if (source !== undefined && source !== "header" && "history" in source) this.#offeredHistory = undefined;
+	}
+
+	/** Whether a historical prefix is still being prepared or emitted. */
+	hasPendingHistoricalReplay(): boolean {
+		return this.#historicalReplay !== undefined;
+	}
+
+	/**
+	 * Stop writing a historical prefix still being prepared or emitted, and say
+	 * whether there was one. A stop that resumes with start() (an external
+	 * editor, a suspend) calls this instead of flushing it: writing the rest
+	 * would hold the terminal back for as long as the whole prefix takes, so the
+	 * owner rebuilds the transcript after start().
+	 */
+	abandonPendingHistory(): boolean {
+		if (this.#historicalReplay === undefined) return false;
+		this.#stopHistoricalReplay();
+		this.#historyTailAfterPrefix = false;
+		return true;
+	}
+
+	#stopHistoricalReplay(): void {
+		this.#dropOfferedHistoricalBatch();
+		this.#historicalReplay?.dispose();
+		this.#historicalReplay = undefined;
+		this.#historicalReplayFactory = undefined;
+	}
+
 	/** Acknowledges one accepted header, replay, or transcript batch. */
 	acknowledgeHistory(id: number): void {
 		const offered = this.#offeredHistory;
@@ -807,6 +871,8 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		if (offered.source === "header") {
 			this.#headerRetired = true;
 			this.#retiredHeaderRows = offered.rows;
+		} else if ("history" in offered.source) {
+			offered.source.history.acknowledge(offered.source.historyId);
 		} else {
 			if (offered.source.transcriptId !== undefined) {
 				offered.source.transcript.acknowledgeFinalizedBatch(offered.source.transcriptId);
@@ -818,7 +884,7 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		}
 		this.#offeredHistory = undefined;
 		if (this.#historyReplayRequested) this.#startHistoryReplay();
-		if (offered.kind === "replay") {
+		if (offered.kind === "replay" || (offered.source !== "header" && "history" in offered.source)) {
 			this.ui.requestRender();
 		}
 	}
@@ -847,6 +913,16 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 
 	/** Replays committed presentation without changing logical retirement state. */
 	beginHistoryReplay(): void {
+		if (
+			this.#historicalReplayFactory &&
+			this.#offeredHistory?.source !== undefined &&
+			this.#offeredHistory.source !== "header" &&
+			"history" in this.#offeredHistory.source
+		) {
+			this.#offeredHistory = undefined;
+			this.#startHistoryReplay();
+			return;
+		}
 		if (this.#offeredHistory !== undefined) {
 			this.#historyReplayRequested = true;
 			return;
@@ -854,9 +930,14 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		this.#startHistoryReplay();
 	}
 
-	/** Forces every currently eligible finalized prefix to retire before stop. */
-	beginHistoryFlush(): void {
-		this.#historyFlush = true;
+	/**
+	 * Forces every currently eligible finalized prefix to retire before stop.
+	 * A historical prefix still being written stops instead: at an exit the
+	 * session file holds it, and a handoff abandons it before any flush (see
+	 * {@link abandonPendingHistory}).
+	 */
+	beginHistoryFlush(options?: HistoryFlushOptions): void {
+		this.#historyFlush = options ?? {};
 		// A pending replay would re-render and re-stream the entire committed
 		// ledger during shutdown; the terminal already holds that history, so
 		// flush emits only genuinely un-retired rows. An already offered batch
@@ -866,9 +947,26 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		for (const child of this.#runtimeChildren) {
 			if (child instanceof TranscriptContainer) child.cancelReplay();
 		}
+		if (this.#historicalReplay !== undefined) {
+			// Draining the rest of the prefix would write it in one synchronous
+			// burst, past the exit row cap. The tail it was to precede is older
+			// than the rows a capped flush keeps; a full flush still writes it.
+			this.#stopHistoricalReplay();
+			if (options?.maxRows !== undefined) this.#historyTailAfterPrefix = false;
+		}
+	}
+
+	/** Ends the stop-time flush, so frames after `start()` resumes retire by pressure again. */
+	endHistoryFlush(): void {
+		this.#historyFlush = undefined;
 	}
 
 	#startHistoryReplay(): void {
+		if (this.#historicalReplayFactory) {
+			this.#historicalReplay?.dispose();
+			this.#historicalReplay = this.#historicalReplayFactory();
+		}
+		this.#historyTailAfterPrefix = this.#historicalReplay !== undefined;
 		this.#headerReplayPending = this.#headerRetired && (this.#retiredHeaderRows?.length ?? 0) > 0;
 		this.#historyReplayRequested = false;
 		for (const child of this.#runtimeChildren) {
@@ -957,7 +1055,7 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 			};
 		}
 		if (this.#headerReplayPending) {
-			const transcriptReplay = transcript.peekReplayBatch(width);
+			const transcriptReplay = this.#historicalReplay ? undefined : transcript.peekReplayBatch(width);
 			// A replay follows a scrollback clear, so the header recomposes at
 			// the new width exactly like transcript entries do. An empty
 			// recompose (welcome unmounted after retirement) falls back to the
@@ -991,7 +1089,12 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 				// Only the comparison below reads the height, so the walk stops at
 				// the budget instead of rendering every replayed block (#12933).
 				const liveRows = transcript.liveRowCount(width, Math.max(0, rows - renderedHeader.length - chromeRows));
-				if (!this.#historyFlush && renderedHeader.length + chromeRows + liveRows <= rows) return undefined;
+				if (
+					this.#historyFlush === undefined &&
+					!this.#historicalReplay &&
+					renderedHeader.length + chromeRows + liveRows <= rows
+				)
+					return undefined;
 				this.#offeredHistory = {
 					id: this.#nextHistoryId++,
 					rows: [...renderedHeader, ""],
@@ -1007,8 +1110,38 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 			this.#headerRetired = true;
 			this.#retiredHeaderRows = [];
 		}
+		if (this.#historicalReplay) {
+			const replay = this.#historicalReplay;
+			const batch = replay.peek(width);
+			if (batch === undefined) return undefined;
+			if (batch === null) {
+				replay.dispose();
+				this.#historicalReplay = undefined;
+			} else {
+				this.#offeredHistory = {
+					id: this.#nextHistoryId++,
+					rows: batch.rows,
+					kind: "append",
+					source: { history: replay, historyId: batch.id },
+				};
+				return { id: this.#offeredHistory.id, rows: this.#offeredHistory.rows, kind: "append" };
+			}
+		}
+		if (this.#historyTailAfterPrefix) {
+			this.#historyTailAfterPrefix = false;
+			const tailReplay = transcript.peekReplayBatch(width);
+			if (tailReplay) {
+				this.#offeredHistory = {
+					id: this.#nextHistoryId++,
+					rows: tailReplay.rows,
+					kind: "append",
+					source: { transcript, transcriptId: tailReplay.id, header: "none" },
+				};
+				return { id: this.#offeredHistory.id, rows: this.#offeredHistory.rows, kind: "append" };
+			}
+		}
 		const batch = this.#historyFlush
-			? transcript.peekFlushBatch(width)
+			? transcript.peekFlushBatch(width, this.#historyFlush.maxRows)
 			: transcript.peekFinalizedBatch(width, Math.max(0, rows - chromeRows));
 		if (batch === undefined) return undefined;
 		this.#offeredHistory = {
@@ -1032,7 +1165,15 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 			offered.rows = rows.length > 0 ? [...rows, ""] : [];
 			return;
 		}
-		const transcript = offered.source.transcript.rerenderOfferedBatch(width);
+		if ("history" in offered.source) {
+			const batch = offered.source.history.peek(width);
+			if (batch && batch.id === offered.source.historyId) offered.rows = batch.rows;
+			return;
+		}
+		const transcript =
+			this.#historicalReplay && offered.source.transcriptId === undefined
+				? undefined
+				: offered.source.transcript.rerenderOfferedBatch(width);
 		if (offered.source.header === "none") {
 			if (transcript !== undefined) offered.rows = transcript.rows;
 			return;
