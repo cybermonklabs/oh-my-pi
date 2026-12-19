@@ -542,7 +542,10 @@ this list:
   Completions list, below), so it never answers for the vendor, for another endpoint or for the
   other list. A first start with no cache and no answer offers the catalog. Once the
   endpoint has answered, a failed refresh, or a restart while its list is down, keeps offering
-  the last list it gave.
+  the last list it gave. For `anthropic` and `openai` at a gateway that list is read under the
+  rules above each time it is offered, so a list an earlier omp cached under its own rules is
+  offered under these; `google`'s Chat Completions list is cached under a name no earlier omp
+  wrote.
 - A running session asks the endpoint again 30 minutes after each online refresh, and updates the
   active model in place when its description changed. The cached list is fresh for 30 minutes.
 - Changing the provider's `baseUrl` or key at runtime drops the old endpoint's list at once; the
@@ -632,10 +635,6 @@ These are what the rules above do not cover today.
 - A model that only a gateway's list names, such as `openai/gpt-5.6-cyber`, is not offered on a
   cold start whose `/models` request fails, even where it was offered before: with no cached
   list, the catalog is offered.
-- A list cached by an earlier omp for built-in `anthropic` or `google` at a gateway is offered as
-  that build stored it, from startup until the gateway next answers: the rules on whose rows are
-  the provider's own apply when a list arrives. `openai`'s names (`chat-latest` in, `gpt-live-`
-  out) apply to a cached list too.
 
 ### Provider-model cache and static fingerprint
 

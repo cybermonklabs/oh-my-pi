@@ -383,7 +383,7 @@ const GATEWAY_BARE_FAMILY: Readonly<Record<string, string>> = Object.freeze({
  */
 function ownsGatewayListing(
 	providerId: string,
-	model: ModelSpec<Api>,
+	model: Pick<ModelSpec<Api>, "id" | "requestModelId">,
 	namespacesByName: ReadonlyMap<string, readonly string[]>,
 	chatCompletions: boolean,
 ): boolean {
@@ -439,6 +439,32 @@ const GATEWAY_LISTED_ROW_RULES: Readonly<
 });
 
 /**
+ * The built-ins whose ownership rule (`ownsGatewayListing`) the roster applies again each time it
+ * reads a gateway list (`ModelRegistry#endpointRoster`), so a list an earlier build cached under
+ * its own rules is offered under these: anthropic, whose rule is cheap there (a bare row ends at its
+ * family check, a namespaced one at a namespace or bundled-id lookup). openai's names are applied
+ * on every read too (`GATEWAY_LISTED_ROW_RULES`). google's rule would classify each bare row on
+ * every read, and its Chat Completions list has a cache name no earlier build wrote.
+ */
+const GATEWAY_OWNERSHIP_ON_READ: Readonly<Record<string, true>> = Object.freeze({ anthropic: true });
+
+/** The namespaces each name is listed under (`vertex_ai/medlm-large` maps `medlm-large` to `vertex_ai`), by every id a row is listed or sent as. */
+function listedNamespacesByName(
+	models: Iterable<Pick<ModelSpec<Api>, "id" | "requestModelId">>,
+): Map<string, string[]> {
+	const namespacesByName = new Map<string, string[]>();
+	for (const model of models) {
+		for (const id of new Set([model.id, model.requestModelId ?? model.id])) {
+			const slash = id.indexOf("/");
+			if (slash <= 0) continue;
+			const name = id.slice(slash + 1);
+			namespacesByName.set(name, [...(namespacesByName.get(name) ?? []), id.slice(0, slash)]);
+		}
+	}
+	return namespacesByName;
+}
+
+/**
  * The rows of an endpoint's list that a built-in provider there offers. `gateway`: the provider is
  * one of `GATEWAY_PROVIDER_IDS` at an address that is not its vendor's, so only its own rows are
  * its (`ownsGatewayListing`). Any other provider, and any of the three at its own endpoint, keeps
@@ -462,17 +488,7 @@ function offeredGatewayRows(
 	declared: ReadonlySet<string> = new Set(),
 ): ModelSpec<Api>[] {
 	const listedRowRule = gateway ? GATEWAY_LISTED_ROW_RULES[providerId] : undefined;
-	const namespacesByName = new Map<string, string[]>();
-	if (gateway) {
-		for (const model of models) {
-			for (const id of new Set([model.id, model.requestModelId ?? model.id])) {
-				const slash = id.indexOf("/");
-				if (slash <= 0) continue;
-				const name = id.slice(slash + 1);
-				namespacesByName.set(name, [...(namespacesByName.get(name) ?? []), id.slice(0, slash)]);
-			}
-		}
-	}
+	const namespacesByName = gateway ? listedNamespacesByName(models) : new Map<string, string[]>();
 	const offered: ModelSpec<Api>[] = [];
 	for (const model of models) {
 		const isDeclared =
@@ -2397,14 +2413,14 @@ export class ModelRegistry {
 	 * model an extension registers for it, plus every model models config declares for it.
 	 *
 	 * At a gateway (`#atGateway`) the list is the account of what the address serves, so it is read
-	 * by the gateway's rules. A listed row the provider's own names leave out
-	 * (`GATEWAY_LISTED_ROW_RULES`) is not offered unless models config declares it: a list cached
-	 * before those names held, by an earlier build, is read under them. A declared model sets that
-	 * model's metadata when the gateway lists it, under either spelling the gateway uses for it, and
-	 * adds nothing when the gateway does not list it. An exact selector still finds such a model
-	 * (`find`). A declared model whose own `baseUrl` sends it to another address is not that
-	 * gateway's to list, so it stays offered. Undefined while no answer stands, so the catalog is
-	 * offered.
+	 * by the gateway's rules, also when an earlier build cached it under its own: a listed row that
+	 * openai's names leave out (`GATEWAY_LISTED_ROW_RULES`), or that is not anthropic's own
+	 * (`GATEWAY_OWNERSHIP_ON_READ`), is not offered unless models config declares it. A declared
+	 * model sets that model's metadata when the gateway lists it, under either spelling the gateway
+	 * uses for it, and adds nothing when the gateway does not list it. An exact selector still finds
+	 * such a model (`find`). A declared model whose own `baseUrl` sends it to another address is not
+	 * that gateway's to list, so it stays offered. Undefined while no answer stands, so the catalog
+	 * is offered.
 	 */
 	#endpointRoster(providerId: string): ReadonlySet<string> | undefined {
 		const listed = this.#runtimeAuthoritativeProviders.has(providerId)
@@ -2421,15 +2437,18 @@ export class ModelRegistry {
 			return ids;
 		}
 		const listedRowRule = GATEWAY_LISTED_ROW_RULES[providerId];
-		const declared = listedRowRule ? this.#declaredAtEndpoint(providerId) : undefined;
+		const providerRows = listed.filter(row => row.provider === providerId);
+		const namespacesByName =
+			GATEWAY_OWNERSHIP_ON_READ[providerId] === true ? listedNamespacesByName(providerRows) : undefined;
+		const declared = listedRowRule || namespacesByName ? this.#declaredAtEndpoint(providerId) : undefined;
 		// Every spelling the gateway lists a kept row under: its id, and the listed id it is sent as.
 		const listedSpellings = new Set<string>();
-		for (const row of listed) {
-			if (row.provider !== providerId) continue;
+		for (const row of providerRows) {
 			const wire = row.requestModelId ?? row.id;
-			if (listedRowRule && declared && !listedRowRule(row) && !declared.has(row.id) && !declared.has(wire)) {
-				continue;
-			}
+			const kept =
+				(!listedRowRule || listedRowRule(row)) &&
+				(!namespacesByName || ownsGatewayListing(providerId, row, namespacesByName, false));
+			if (!kept && !declared?.has(row.id) && !declared?.has(wire)) continue;
 			ids.add(row.id);
 			listedSpellings.add(row.id);
 			listedSpellings.add(wire);
