@@ -933,6 +933,83 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		});
 	});
 
+	/**
+	 * A session whose first request streams while the person runs `/again`, then accepts its refusal and fails. The
+	 * command queues `NOTE`, a custom follow-up, through `pi.sendMessage`: while its handler runs, or from a timer it
+	 * leaves behind, which fires once the handler has returned but before the request is refused.
+	 */
+	async function customFollowUpFromCommandDuringRefusedRun(sender: "command" | "timer of a command") {
+		const NOTE = "CUSTOM-FOLLOW-UP-FROM-A-COMMAND";
+		const sessionManager = SessionManager.inMemory();
+		const runtime = new ExtensionRuntime();
+		const timerSent = Promise.withResolvers<void>();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				const send = () =>
+					pi.sendMessage({ customType: "command-note", content: NOTE, display: false }, { deliverAs: "followUp" });
+				pi.registerCommand("again", {
+					handler: async () => {
+						if (sender === "command") return send();
+						setTimeout(() => void send().finally(() => timerSent.resolve()), 0);
+					},
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"command-custom-messages",
+		);
+		const { session, requests } = createSession({
+			sessionManager,
+			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+			respond: (current, count) => {
+				if (count > 1) return reply("Answered");
+				const recordRefusal = current.primaryRunRefusalRecorder();
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => stream.push({ type: "start", partial: assistant([]) }));
+				void (async () => {
+					await current.prompt("/again");
+					if (sender === "timer of a command") await timerSent.promise;
+					recordRefusal(REFUSAL);
+					stream.push({ type: "error", reason: "error", error: assistant([], "error") });
+				})();
+				return stream;
+			},
+		});
+		await initializeExtensions(session, {
+			mode: "rpc",
+			drainSends: false,
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+		return { session, requests, NOTE };
+	}
+
+	// Control: a custom follow-up the person's command queues while it runs is that person's input, whatever its
+	// attribution: a run that ends refused does not withhold it, and it goes out in a fresh run. Failure mode: the
+	// refusal withholds it as the agent's own input.
+	it("still delivers a custom follow-up the person's command queues during the refused run in a fresh run", async () => {
+		const { requests, NOTE } = await customFollowUpFromCommandDuringRefusedRun("command");
+		expect({ requests: requests.length, carried: requests[1]?.includes(NOTE) }).toEqual({
+			requests: 2,
+			carried: true,
+		});
+	});
+
+	// A timer the command left behind is no longer the person's command: its custom follow-up is the extension's input,
+	// withheld by the refusal; the next explicit prompt's run carries it once, after that prompt's turn. Failure mode: it
+	// goes out after the refusal.
+	it("withholds a custom follow-up from a timer the person's command left behind during the refused run", async () => {
+		const { session, requests, NOTE } = await customFollowUpFromCommandDuringRefusedRun("timer of a command");
+		expect(requests).toHaveLength(1);
+
+		await session.prompt("Go on");
+		await session.waitForIdle();
+		expect(requests.slice(1).join("\n").split(NOTE).length - 1).toBe(1);
+	});
+
 	// The prompt path holds every prompt from inside the session after the refused run: the shape an extension's plan
 	// review pick or refinement, its `sendUserInput` and its prompt to another agent submit (`origin: "inside"`). Idle or
 	// while the refused run's end still holds the session, the prompt waits for the next explicit prompt. Failure mode:
