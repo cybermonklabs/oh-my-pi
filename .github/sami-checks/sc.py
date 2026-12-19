@@ -5091,10 +5091,12 @@ def selftest():
     #   device`): a skip form before a colon after any text, a mark; mixed-case: `sKiPpEd: no device`, a mark;
     # - retry-joined-digit: the write `calling helper for case 7` joined bun's excerpt line 1 (`... case 71 | export
     #   function helper(skipped = false) {`): the excerpt starts at the digits that make its number, and the write keeps its
-    #   `7`; retry-joined-digit-one-line: the same with an excerpt of one line, whose number is the line of bun's first
-    #   frame, and the write `skipped: no cache for case 7`, a mark;
+    #   `7`; bun's own lines that say skip (`skipped = false`, `the backup was skipped`) stay, marks, so the row reads
+    #   UNKNOWN; retry-joined-digit-one-line: the same with an excerpt of one line, whose number is the line of bun's first
+    #   frame, and the write `skipped: no cache for case 7`, a mark, beside bun's lines that say skip;
     # - frames-paren-path: the test file is in a directory `work (copy)`: bun's frames `at query (.../work
-    #   (copy)/case.test.ts:5:12)` end the error, and its message `query skipped: no rows` is taken out;
+    #   (copy)/case.test.ts:5:12)` end the error, which is taken out, but its excerpt line and message that say `query
+    #   skipped: no rows` stay, marks, so the row reads UNKNOWN;
     # - retry-at-time, retry-at-meeting, retry-at-offset: the attempt that passed printed, right after the failed attempt's
     #   stack, `    at device check: skipped: no device until 08:30:00`, `    at the meeting, skipped: no room at
     #   10:30:00` or `  at offset 0x10 (skipped: no map) 0x10:20:30`: prose that ends in colon-numbers, no frame, so a mark;
