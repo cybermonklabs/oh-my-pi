@@ -17,20 +17,39 @@
                            junit.xml), then one line per test
   pc.py report RESULTS BUILDS OUT
                            the verdicts as markdown on stdout, plus OUT/summary.md,
-                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed
+                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed.
+                           verdicts.tsv names, per group, missing_legs (each leg whose results
+                           are incomplete: no results, no JUnit report for a repeat, cut short by
+                           its deadline, or records that contradict themselves), missing_why (each
+                           such leg and why) and read_runs (each planned leg and the JUnit sub-runs
+                           of it the verdict read, `leg=s,s;leg=`; none for a leg it discarded or a
+                           group with no test list), so a reader of the legs' own reports reads
+                           only what the verdict read. A plant comparison with no catch seen is
+                           UNKNOWN only where a missing result could still hold one (a test with
+                           no verdict, or hidden in a partition no leg gave a list for, whose other
+                           side could still give a catch), and names the side that lacks it
 
 Verdicts follow the PP109 classifier (scratch-pp109-run.sh), read from nextest's test list
 and JUnit report instead of libtest's text. Per tree, platform and user, over every repeat:
   TIMEOUT  a test the filter selects ran past the per-test time bound and nextest ended it
            (nextest's own TIMEOUT status, with the test named)
   FAIL     a test the filter selects failed in some repeat
+           (either one also when some leg of the group left incomplete results: a failure in
+           a leg that reported decides the group, and the verdict names each such leg)
+  UNKNOWN  some leg of the group left incomplete results (no test list, or no JUnit report for
+           one of its repeats) and no test failed or timed out in the legs that reported; the
+           legs are named
   UNKNOWN  the leg was cut short by its deadline (leg.sh stops nextest in time for it to write
            its report before the job limit) with no failure in the repeats it finished; the
            repeat it stopped is never counted
   UNKNOWN  the filter selected no test that runs here (none, or only #[ignore] ones), no test
-           list, a repeat with no JUnit report (build failed, crash, job ended), a selected
-           test missing from a report or unable to start, a reported test the list did not
-           select
+           list from any leg, a repeat with no JUnit report from any leg (build failed, crash,
+           job ended), a selected test missing from a report or unable to start, a reported
+           test the list did not select (pc.py verdict)
+  A leg whose JUnit report holds a test its own list did not select, or names one test twice
+  in a repeat the verdict reads, contradicts itself: the report discards every status it
+  reports, and names the leg as one whose results are incomplete. A duplicate only in the
+  repeat a deadline stopped is not read, so it leaves the finished repeats standing.
   FLAKY    every selected test passed in every repeat, some only on a nextest retry
   PASS     every selected test passed on its first try in every repeat, at least one ran;
            #[ignore] tests are counted apart, never as a pass or a failure
@@ -205,6 +224,25 @@ def junit_runs(path):
     return dict(runs)
 
 
+def junit_duplicates(path):
+    """The (sub-run index, (binary id, test name)) keys that junit_runs meets more than once in one
+    JUnit report, by its own identity (a suite's @stress-N or 0; the case's classname, else the suite
+    name less @stress-N). junit_runs keeps the last of them, which a reader of the cases cannot tell
+    apart, so a report that has any contradicts itself. Empty for a report that does not parse."""
+    seen, dups = set(), set()
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return dups
+    for suite in root.iter("testsuite"):
+        m = STRESS.search(suite.get("name", ""))
+        index = int(m.group(1)) if m else 0
+        for case in suite.iter("testcase"):
+            k = (index, (case.get("classname") or STRESS.sub("", suite.get("name", "")), case.get("name", "")))
+            (dups if k in seen else seen).add(k)
+    return dups
+
+
 def list_sets(path):
     """(runnable, ignored) test sets the filter selects, from `nextest list --run-ignored all`."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -219,19 +257,39 @@ def list_sets(path):
     return runnable, ignored
 
 
-def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
+# Why a leg's results are incomplete (group_results' missing, verdicts.tsv's missing_why). A leg its
+# deadline cut short is named in missing_why, and its own text is the verdict's cut-short note.
+LEG_NO_RESULTS = "left no results"
+LEG_CUT = "was cut short by its deadline"
+LEG_OTHER_LEG = "has a meta.env that names another leg"
+LEG_EXTRA = "reported tests its own list did not select"
+LEG_LIST_DIFFERS = "has a test list that differs from another leg's"
+LEG_SHARES = "has a test list that shares tests with another partition's"
+LEG_DUP = "reported a test twice in one repeat"
+
+
+def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, missing=None, hidden=None):
     """One group's verdict: one tree, platform and user over every repeat.
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
+    missing: {leg: why its results are incomplete} (group_results). A failure or timeout in the
+    legs that reported still decides the verdict and names them; with none the group is UNKNOWN.
+    A leg its deadline cut short is named by the cut-short note instead. A repeat counts as done
+    only when every selected test has a status in it. hidden: hidden_legs' legs (the partitions no
+    leg gave a list for); None counts every leg that left no results as hiding its partition.
     Returns (verdict line, {key: per-test row}).
     """
     if not listed:
         return "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=?", {}
     n_ign = len(ignored)
+    told = [f"leg {n} {why}" for n, why in sorted((missing or {}).items()) if why != LEG_CUT]
+    inc = "incomplete: " + "; ".join(told)
     if not runnable:
+        if told:
+            return f"UNKNOWN ({inc}; the legs that reported select no test that runs here) run=0 ignored={n_ign}", {}
         return f"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored={n_ign}", {}
     rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0} for key in runnable}
-    no_report, extra = [], set()
+    no_report, extra, done = [], set(), 0
     for i in range(1, repeat + 1):
         got = reports.get(i)
         if got is None:
@@ -241,6 +299,7 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
             continue
         ran = {k: v for k, v in got.items() if v != "SKIPPED"}
         extra |= set(ran) - runnable
+        done += runnable <= set(ran)
         for key in runnable:
             status = ran.get(key)
             rows[key]["MISSING" if status is None else status] += 1
@@ -265,13 +324,25 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
         return ", ".join(sorted(f"{b} {n}" for (b, n), t in tests.items() if t["verdict"] == v)[:5])
 
     tail = f"run={len(runnable)} ignored={n_ign}"
-    done = repeat - len(no_report)
-    cut = f"cut short by the leg's deadline after {done} of {repeat} repeats; the repeat it stopped is not counted"
-    # A failure in a finished repeat stands even when the leg was cut short.
+    # A repeat is done when every planned partition finished it. A partition no leg gave a list for
+    # hides its tests, so the repeats done cannot be counted from the lists read.
+    hides = bool(hidden) if hidden is not None else LEG_NO_RESULTS in (missing or {}).values()
+    if hides:
+        cut = (f"cut short by the leg's deadline; how many of the {repeat} repeats every partition finished is not known, "
+               "since a leg left no test list; the repeat it stopped is not counted")
+    else:
+        cut = f"cut short by the leg's deadline after {done} of {repeat} repeats; the repeat it stopped is not counted"
+    # A failure in a finished repeat stands even when the leg was cut short, and in a leg that
+    # reported even when another leg left no results: what is known to fail decides the group.
+    after = (f" ({inc})" if told else "") + (f" ({cut})" if cut_short else "")
     if counts["TIMEOUT"]:
-        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
+        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}{after}", tests
     if counts["FAIL"]:
-        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
+        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}{after}", tests
+    if told:
+        said = ("no test failed in the legs that reported" if any(got is not None for got in reports.values())
+                else "no leg reported a test result")
+        return f"UNKNOWN ({inc}; {said}) {tail}" + (f" ({cut})" if cut_short else ""), tests
     if cut_short:
         return f"UNKNOWN ({cut}) {tail}", tests
     if no_report:
@@ -351,18 +422,26 @@ def verdict(d):
 
 
 def group_results(results_dir, platform, tree, who, members, repeat, images):
-    """(runnable, ignored, reports, listed, cut, notes) of one tree, platform and user over its legs.
+    """(runnable, ignored, reports, listed, cut, notes, missing, read) of one tree, platform and
+    user over its legs.
 
     The legs of one partition run the same tests (their lists must agree); the partitions'
-    lists must not share a test, and the group's tests are their union. A repeat has a report
-    only when every partition reported it, and its statuses are the partitions' together.
+    lists must not share a test, and the group's tests are their union. Each leg's statuses are
+    checked against its own list first: a leg whose report holds a test its list did not select
+    contradicts itself, and none of its statuses is read. A repeat's statuses are those of every
+    partition that reported it; it has no report only when none did. missing: {leg: why} for each
+    leg whose results are incomplete (no test list, no JUnit report for one of its repeats, cut
+    short by its deadline) or contradict themselves (the LEG_* texts). No list from any leg is no
+    test list. read: {leg: the JUnit sub-run indices (nextest's @stress-N, 0 for a plain run) whose
+    statuses the verdict read}, empty for a leg none of whose statuses it read.
     """
     parts = defaultdict(list)
     for leg in members:
         parts[leg.get("partition", 1)].append(leg)
-    runnable, ignored, notes = set(), set(), []
-    reports = {i: {} for i in range(1, repeat + 1)}
-    listed, cut = True, False
+    runnable, ignored, notes, missing = set(), set(), [], {}
+    read = {leg["leg"]: [] for leg in members}
+    reports = {i: None for i in range(1, repeat + 1)}
+    listed, cut, any_list = True, False, False
     for part, legs in sorted(parts.items()):
         pr = pi = None
         preps = {}
@@ -373,30 +452,122 @@ def group_results(results_dir, platform, tree, who, members, repeat, images):
                 images[platform].add(meta["image"])
             if d.is_dir() and [meta.get(k) for k in ("platform", "tree", "who", "leg")] != [platform, tree, who, str(leg["leg"])]:
                 listed = False
+                missing[leg["leg"]] = LEG_OTHER_LEG
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
                 continue
             r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"])
-            preps.update(reps)
-            cut = cut or leg_cut
             if note:
                 notes.append(f"leg {leg['leg']}: {note}")
             if r is None:
-                listed = False
-            elif pr is None:
+                preps.update(reps)
+                missing[leg["leg"]] = LEG_NO_RESULTS
+                continue
+            extra = {k for got in reps.values() if got for k, v in got.items() if v != "SKIPPED"} - r
+            # A duplicate counts only in a repeat the verdict reads: one in the repeat a deadline stopped
+            # (not read) leaves the finished repeats standing.
+            dups = {(i, k) for i, k in (junit_duplicates(d / "junit.xml") if (d / "junit.xml").is_file() else set())
+                    if reps.get(leg["offset"] + i + 1) is not None}
+            if extra or dups:
+                reps = dict.fromkeys(reps)
+                missing[leg["leg"]] = LEG_EXTRA if extra else LEG_DUP
+                notes.append(f"leg {leg['leg']}: its JUnit report holds "
+                             + (f"{len(extra)} tests its list did not select" if extra else f"{len(dups)} test(s) twice in one repeat")
+                             + ", so none of its statuses is read")
+            elif leg_cut:
+                cut = True
+                missing[leg["leg"]] = LEG_CUT
+            elif None in reps.values():
+                gaps = [i for i, got in sorted(reps.items()) if got is None]
+                missing[leg["leg"]] = (f"left no JUnit report for repeat {','.join(map(str, gaps[:10]))}"
+                                       + ("..." if len(gaps) > 10 else ""))
+            preps.update(reps)
+            read[leg["leg"]] = [s for s in range(leg["count"]) if reps.get(leg["offset"] + s + 1) is not None]
+            if pr is None:
                 pr, pi = r, ig
             elif (r, ig) != (pr, pi):
                 listed = False
+                missing[leg["leg"]] = LEG_LIST_DIFFERS
                 notes.append(f"leg {leg['leg']}: its test list differs from another leg's")
         if pr is not None:
+            any_list = True
             if runnable & pr or ignored & pi:
                 listed = False
+                missing.update((leg["leg"], LEG_SHARES) for leg in legs)
                 notes.append(f"partition {part}: its test list shares tests with another partition's")
             runnable |= pr
             ignored |= pi
         for i in range(1, repeat + 1):
             got = preps.get(i)
-            reports[i] = None if got is None or reports[i] is None else {**reports[i], **got}
-    return runnable, ignored, reports, listed, cut, notes
+            if got is not None:
+                reports[i] = {**(reports[i] or {}), **got}
+    if not (listed and any_list):
+        read = dict.fromkeys(read, [])  # a group with no usable test list read no status at all
+    return runnable, ignored, reports, listed and any_list, cut, notes, missing, read
+
+
+def hidden_legs(missing, members):
+    """The legs of each partition no leg of which gave a test list (every leg's reason is that it
+    left no results): that partition's tests are not in the group's tests at all. A leg with no
+    results whose partition another leg listed hides nothing."""
+    parts = defaultdict(list)
+    for leg in members:
+        parts[leg.get("partition", 1)].append(leg["leg"])
+    return sorted(n for legs in parts.values() if all(missing.get(n) == LEG_NO_RESULTS for n in legs) for n in legs)
+
+
+def plant_open(tp, th, plant_missing, head_missing, plant_hidden, head_hidden, head_line, passing):
+    """Why a plant comparison that saw no catch is not "not caught", or "" when it is: the missing
+    results that could still hold a catch (a test that fails at the plant and passes at head).
+
+    tp, th: {key: per-test row} at the plant and at head; plant_missing, head_missing: group_results'
+    missing; plant_hidden, head_hidden: hidden_legs' legs of each side; head_line: the head group's
+    verdict line (None for no head group). A test with no verdict on one side, or hidden there (a
+    partition of that side with no list from any leg, or head read none), could fail at the plant
+    or pass at head. It counts only where its other side could still give a catch: a test failing
+    at head, one head never selected while every head partition gave its list, or one passing at
+    the plant, never does."""
+    p_hidden = bool(plant_hidden)
+    h_hidden = bool(head_hidden) or head_line is None or head_line.startswith("UNKNOWN (no test list")
+    hidden_plant, plant_side, head_side, both = [], [], [], []
+    for k in sorted(set(tp) | set(th)):
+        pv, hv = tp.get(k, {}).get("verdict"), th.get(k, {}).get("verdict")
+        p_fail, h_pass = pv in ("FAIL", "TIMEOUT"), hv in passing
+        p_open = pv == "UNKNOWN" if k in tp else p_hidden
+        h_open = hv == "UNKNOWN" if k in th else h_hidden
+        if not ((p_fail or p_open) and (h_pass or h_open)) or (p_fail and h_pass):
+            continue
+        if p_open and k not in tp:
+            hidden_plant.append(k)
+        elif p_open and h_open:
+            both.append(k)
+        elif p_open:
+            plant_side.append(k)
+        else:
+            head_side.append(k)
+
+    def names(ks):
+        return ", ".join(f"{k[0]} {k[1]}" for k in ks[:10]) + (", ..." if len(ks) > 10 else "")
+
+    def legs(missing, every=False):
+        return "; ".join(f"leg {n} {w}" for n, w in sorted(missing.items()) if every or w == LEG_NO_RESULTS)
+
+    def hid(ns):
+        return "; ".join(f"leg {n} {LEG_NO_RESULTS}" for n in ns)
+
+    why = []
+    if hidden_plant or (p_hidden and h_hidden):
+        why.append(f"at the plant, {hid(plant_hidden)}")
+    if p_hidden and h_hidden:
+        why.append(f"at head, {hid(head_hidden) or head_line or 'no head verdict'}")
+    if plant_side:
+        why.append(f"at the plant, {len(plant_side)} test(s) have no verdict: {names(plant_side)}")
+    if head_side:
+        gone = [k for k in head_side if k not in th]
+        why.append(f"at head, {len(head_side)} test(s) that fail at the plant have no verdict: {names(head_side)}"
+                   + (f" ({legs(head_missing, every=True) or head_line or 'no head verdict'})" if gone else ""))
+    if both:
+        why.append(f"at head and at the plant, {len(both)} test(s) have no verdict: {names(both)}")
+    return "; ".join(why)
 
 
 def report(results_dir, builds_dir, out_dir):
@@ -466,19 +637,22 @@ def report(results_dir, builds_dir, out_dir):
     groups = defaultdict(list)
     for leg in legs:
         groups[(leg["platform"], leg["tree"], leg["who"])].append(leg)
-    verdict_rows, test_rows, group_tests, group_lines = [], [], {}, {}
+    verdict_rows, test_rows, group_tests, group_lines, group_missing = [], [], {}, {}, {}
     md.append("## Verdicts")
     md.append("")
     md.append("| platform | tree | user | verdict |")
     md.append("|---|---|---|---|")
     for (platform, tree, who), members in groups.items():
-        runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat, images)
-        line, tests = classify(runnable, ignored, reports, repeat, listed, cut)
+        runnable, ignored, reports, listed, cut, notes, missing, read = group_results(results_dir, platform, tree, who, members, repeat, images)
+        line, tests = classify(runnable, ignored, reports, repeat, listed, cut, missing, hidden=hidden_legs(missing, members))
         if notes:
             line += " (" + "; ".join(notes) + ")"
         group_tests[(platform, tree, who)] = tests
         group_lines[(platform, tree, who)] = line
-        verdict_rows.append((platform, tree, who, line))
+        group_missing[(platform, tree, who)] = missing
+        verdict_rows.append((platform, tree, who, line, ",".join(map(str, sorted(missing))),
+                             "; ".join(f"leg {n} {why}" for n, why in sorted(missing.items())),
+                             ";".join(f"{n}={','.join(map(str, runs))}" for n, runs in sorted(read.items()))))
         md.append(f"| {platform} | {tree} | {who} | {line} |")
         for (binary, test), t in sorted(tests.items()):
             test_rows.append((platform, tree, who, binary, test, t["verdict"], f"{t['passed']}/{t['of']}",
@@ -487,18 +661,25 @@ def report(results_dir, builds_dir, out_dir):
 
     # The run passes when head and base pass everywhere and, with a plant, the plant is caught
     # everywhere: some test fails or times out at the plant and passes at head.
-    caught = {}
+    caught, unsure = {}, {}
     for (platform, tree, who), line in group_lines.items():
         if tree != "plant":
             if not line.startswith(passing):
                 ok = False
             continue
         th, tp = group_tests.get((platform, "head", who), {}), group_tests[(platform, tree, who)]
-        if line.startswith("UNKNOWN") or not tp:
+        if not tp:
             caught[(platform, who)] = None  # nothing usable ran at the plant: not a blind test
-        else:
-            caught[(platform, who)] = sorted(k for k, t in tp.items()
-                                             if t["verdict"] in ("FAIL", "TIMEOUT") and th.get(k, {}).get("verdict") in passing)
+            continue
+        keys = sorted(k for k, t in tp.items() if t["verdict"] in ("FAIL", "TIMEOUT") and th.get(k, {}).get("verdict") in passing)
+        caught[(platform, who)] = keys
+        if keys:
+            continue
+        pm, hm = group_missing[(platform, tree, who)], group_missing.get((platform, "head", who), {})
+        why = plant_open(tp, th, pm, hm, hidden_legs(pm, groups[(platform, tree, who)]),
+                         hidden_legs(hm, groups.get((platform, "head", who), [])), group_lines.get((platform, "head", who)), passing)
+        if why:
+            caught[(platform, who)], unsure[(platform, who)] = None, why
     if any(not keys for keys in caught.values()):
         ok = False
 
@@ -532,7 +713,7 @@ def report(results_dir, builds_dir, out_dir):
                              + ("" if not keys else ": " + ", ".join(f"`{k[0]} {k[1]}`" for k in keys[:20])))
     def plant_line(platform, who, keys):
         if keys is None:
-            return f"- {platform} {who}: PLANT UNKNOWN: {group_lines[(platform, 'plant', who)]}"
+            return f"- {platform} {who}: PLANT UNKNOWN: {unsure.get((platform, who)) or group_lines[(platform, 'plant', who)]}"
         if not keys:
             return f"- {platform} {who}: PLANT NOT CAUGHT: no test fails at the plant and passes at head"
         return (f"- {platform} {who}: PLANT CAUGHT by {len(keys)} test(s) that fail at the plant and pass at head: "
@@ -549,7 +730,7 @@ def report(results_dir, builds_dir, out_dir):
                                     + (", and every plant was caught." if caught else ".")
                                     if ok else "not PASS (see the verdicts and comparisons above)."))
     with open(out_dir / "verdicts.tsv", "w", encoding="utf-8") as f:
-        f.write("platform\ttree\tuser\tverdict\n")
+        f.write("platform\ttree\tuser\tverdict\tmissing_legs\tmissing_why\tread_runs\n")
         for r in verdict_rows:
             f.write("\t".join(r) + "\n")
     with open(out_dir / "tests.tsv", "w", encoding="utf-8") as f:
@@ -823,7 +1004,7 @@ def classifier_selftest():
 
 def partition_selftest():
     """Two partitions of one group: disjoint lists read as one; a shared test, or a partition
-    with no report, is UNKNOWN."""
+    with no report and no failure elsewhere, is UNKNOWN."""
     rows = []
     with tempfile.TemporaryDirectory() as d:
         def leg(n, part, tests, kinds=None):
@@ -838,8 +1019,8 @@ def partition_selftest():
                     "partition": part, "partitions": 2}
 
         def verdict(members):
-            r, ig, reps, listed, cut, notes = group_results(d, "macos", "head", "user", members, 1, defaultdict(set))
-            return classify(r, ig, reps, 1, listed, cut)[0] + (" (" + "; ".join(notes) + ")" if notes else "")
+            r, ig, reps, listed, cut, notes, missing, _ = group_results(d, "macos", "head", "user", members, 1, defaultdict(set))
+            return classify(r, ig, reps, 1, listed, cut, missing)[0] + (" (" + "; ".join(notes) + ")" if notes else "")
 
         a, b = leg(1, 1, ["a::x", "a::y"], ["pass", "pass"]), leg(2, 2, ["b::z"], ["fail"])
         rows.append(("two partitions, one failure", "FAIL (1 failed: pi-shell b::z) run=3", verdict([a, b])))
@@ -849,11 +1030,277 @@ def partition_selftest():
         rows.append(("partitions that share a test", "UNKNOWN (no test list", verdict([a, b])))
         b = leg(2, 2, ["b::z"])
         (Path(d) / "pc-results-macos-head-user-2" / "junit.xml").unlink()
-        rows.append(("a partition with no report", "UNKNOWN (no JUnit report for repeat 1)", verdict([a, b])))
+        rows.append(("a partition with no report", "UNKNOWN (incomplete: leg 2 left no JUnit report for repeat 1; no test failed in the legs that reported) run=3", verdict([a, b])))
     bad = 0
     for name, want, got in rows:
         print(f"{'OK      ' if got.startswith(want) else 'MISMATCH'} partitions: {name}: {got}")
         bad |= not got.startswith(want)
+    return int(bad)
+
+
+def incomplete_selftest():
+    """A group whose legs are not all present, read through the report: a failed test in a leg
+    that ran decides it (FAIL or TIMEOUT, naming the test and each leg whose results are
+    incomplete); with no failure it stays UNKNOWN, naming the legs; a complete group names none.
+    missing_legs and missing_why name every leg that left incomplete results, a leg its deadline
+    cut short and a leg whose records contradict themselves too."""
+    rows = []
+    with tempfile.TemporaryDirectory() as d:
+        def leg(res, n, part, tests, kinds=None, offset=0, partitions=3, count=1, tree="head", meta="",
+                report_runs=None, names=None):
+            """A leg's folder under res and its plan row. tests None: no folder; kinds (one list per
+            repeat, a kind per test) None: listed, no JUnit report. report_runs: the JUnit report's
+            sub-runs as [(test, kind)] lists instead. names: the leg number its meta.env gives."""
+            if tests is not None:
+                f = Path(res) / f"pc-results-macos-{tree}-user-{n}"
+                f.mkdir(parents=True)
+                (f / "meta.env").write_text(f"platform=macos\ntree={tree}\nwho=user\nleg={names or n}\nlist_exit=0\n{meta}",
+                                            encoding="utf-8")
+                (f / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                    t: {"ignored": False, "filter-match": {"status": "matches"}} for t in tests}}}}), encoding="utf-8")
+                runs = report_runs if report_runs is not None else (
+                    None if kinds is None else [list(zip(tests, k_)) for k_ in kinds])
+                if runs is not None:
+                    (f / "junit.xml").write_bytes(_junit([[("pi-shell", t, k) for t, k in r] for r in runs]))
+            return {"platform": "macos", "runner": "macos-15", "tree": tree, "build": "head", "who": "user",
+                    "leg": n, "offset": offset, "count": count, "partition": part, "partitions": partitions}
+
+        def run(name, legs, repeat=1, plant=()):
+            """(exit, {tree: its verdict row}, tests.tsv rows, summary.md) of the report over these legs;
+            plant: the planted tree's legs, when the run has a plant."""
+            res, builds, out = (Path(d) / name / x for x in ("results", "builds", "out"))
+            res.mkdir(parents=True, exist_ok=True)
+            (builds / "pc-build-macos-head").mkdir(parents=True)
+            (builds / "pc-build-macos-head" / "build.env").write_text(
+                f"sha={'c' * 40}\nexit=0\n" + (f"plant_tree={'t' * 40}\nplant_exit=0\n" if plant else ""), encoding="utf-8")
+            plan = [leg(res, *a) if isinstance(a, tuple) else leg(res, **a) for a in legs]
+            plan += [leg(res, **dict(a, tree="plant")) for a in plant]
+            saved = dict(os.environ)
+            os.environ.update({
+                "PC_REPEAT": str(repeat), "PC_LEGS": str(repeat), "PC_LEGS_JSON": json.dumps(plan),
+                "PC_BUILDS_JSON": json.dumps([{"platform": "macos", "runner": "macos-15", "tree": "head"}]),
+                "PC_HEAD": "c" * 40, "PC_BASE": "", "PC_PLANT": "p" * 40 if plant else "", "PC_PLANT_TREE": "t" * 40,
+                "PC_CRATES": "pi-shell", "PC_FILTER": "all()",
+                "PC_RETRIES": "1", "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false"})
+            with open(os.devnull, "w") as null:
+                stdout, sys.stdout = sys.stdout, null
+                try:
+                    rc = report(res, builds, out)
+                finally:
+                    sys.stdout = stdout
+                    os.environ.clear()
+                    os.environ.update(saved)
+            verdicts = [l.split("\t") for l in (out / "verdicts.tsv").read_text(encoding="utf-8").splitlines()]
+            tests = [l.split("\t") for l in (out / "tests.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+            return (rc, {r[1]: dict(zip(verdicts[0], r)) for r in verdicts[1:]}, tests,
+                    (out / "summary.md").read_text(encoding="utf-8"))
+
+        def row(name, want, got_line, want_rc, rc, want_missing=None, verdicts=None, exact=False, want_why=None, want_read=None):
+            v = verdicts or {}
+            ok = (got_line == want if exact else got_line.startswith(want)) and rc == want_rc
+            if want_missing is not None:
+                ok = ok and v.get("missing_legs") == want_missing
+            if want_why is not None:
+                ok = ok and v.get("missing_why") == want_why
+            if want_read is not None:
+                ok = ok and v.get("read_runs") == want_read
+            rows.append((name, ok, f"exit {rc}, missing_legs {v.get('missing_legs')!r}, missing_why {v.get('missing_why')!r}, "
+                                   f"read_runs {v.get('read_runs')!r}: {got_line}"))
+
+        def test_row(t, name):
+            return next((" ".join(r[5:7]) for r in t if r[4] == name), "no row")
+
+        a_pass = (1, 1, ["a::x", "a::y"], [["pass", "pass"]])
+        b_fail = (2, 2, ["b::z"], [["fail"]])
+        c_gone = (3, 3, None)
+        rc, vs, t, _ = run("fail", [a_pass, b_fail, c_gone])
+        row("a missing leg and a failed test in a leg that ran: FAIL, naming the test and the leg",
+            "FAIL (1 failed: pi-shell b::z) run=3 ignored=0 (incomplete: leg 3 left no results)", vs["head"]["verdict"], 1, rc, "3",
+            vs["head"], want_why="leg 3 left no results")
+        row("  the failed test's own row", "FAIL 0/1", test_row(t, "b::z"), 1, rc)
+        rc, vs, _, _ = run("unknown", [a_pass, (2, 2, ["b::z"], [["pass"]]), c_gone])
+        row("a missing leg and no failure: UNKNOWN, naming the leg",
+            "UNKNOWN (incomplete: leg 3 left no results; no test failed in the legs that reported) run=3 ignored=0",
+            vs["head"]["verdict"], 1, rc, "3", vs["head"])
+        rc, vs, _, _ = run("timeout", [a_pass, (2, 2, ["b::z"], [["timeout"]]), c_gone])
+        row("a missing leg and a test past its time bound: TIMEOUT, naming the leg",
+            "TIMEOUT (1 past the time bound: pi-shell b::z) run=3 ignored=0 (incomplete: leg 3 left no results)",
+            vs["head"]["verdict"], 1, rc, "3", vs["head"])
+        rc, vs, t, _ = run("nojunit", [a_pass, b_fail, (3, 3, ["c::w"])])
+        row("a leg that listed its tests and left no JUnit report, beside a failure: FAIL, naming the leg",
+            "FAIL (1 failed: pi-shell b::z) run=4 ignored=0 (incomplete: leg 3 left no JUnit report for repeat 1)",
+            vs["head"]["verdict"], 1, rc, "3", vs["head"], want_why="leg 3 left no JUnit report for repeat 1")
+        row("  its tests read UNKNOWN, not run", "UNKNOWN 0/1", test_row(t, "c::w"), 1, rc)
+        rc, vs, _, _ = run("repeats", [dict(n=1, part=1, tests=["a::x", "a::y"], kinds=[["pass", "fail"]], partitions=1),
+                                       dict(n=2, part=1, tests=None, offset=1, partitions=1)], repeat=2)
+        row("one partition over two legs, the second missing, a failure in the first: FAIL, naming the leg",
+            "FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (incomplete: leg 2 left no results)", vs["head"]["verdict"], 1, rc, "2",
+            vs["head"])
+        rc, vs, _, _ = run("none", [(1, 1, None), (2, 2, None), c_gone])
+        row("every leg missing: UNKNOWN, no test list", "UNKNOWN (no test list", vs["head"]["verdict"], 1, rc, "1,2,3", vs["head"],
+            want_why="leg 1 left no results; leg 2 left no results; leg 3 left no results")
+        # A leg its deadline cut short covers fewer repeats than the plan: its failure in a finished
+        # repeat stands, the repeat it stopped is done only where every partition reported it, and
+        # the leg is named, so a reader of verdicts.tsv sees the coverage is incomplete.
+        cut = [dict(n=1, part=1, tests=["a::x"], kinds=[["fail"], ["pass"]], partitions=2, count=2, meta="cancelled=deadline\n"),
+               dict(n=2, part=2, tests=["b::z"], kinds=[["pass"], ["pass"]], partitions=2, count=2)]
+        rc, vs, t, _ = run("cut", cut, repeat=2)
+        row("a leg cut short in repeat 2 after a failure in repeat 1: FAIL, repeat 2 not done, the leg named, its sub-run 2 not read",
+            "FAIL (1 failed: pi-shell a::x) run=2 ignored=0 (cut short by the leg's deadline after 1 of 2 repeats",
+            vs["head"]["verdict"], 1, rc, "1", vs["head"], want_why="leg 1 was cut short by its deadline", want_read="1=0;2=0,1")
+        # A whole partition with no list: no repeat covered every planned partition, and how many did
+        # is not known, so the count is not given.
+        rc, vs, _, _ = run("cut-gone", [cut[0], dict(n=2, part=2, tests=None, partitions=2, count=2)], repeat=2)
+        row("a cut leg beside a partition that left no results: the repeats done are not counted against the lists read",
+            "FAIL (1 failed: pi-shell a::x) run=1 ignored=0 (incomplete: leg 2 left no results) (cut short by the leg's deadline; "
+            "how many of the 2 repeats every partition finished is not known, since a leg left no test list",
+            vs["head"]["verdict"], 1, rc, "1,2", vs["head"], want_read="1=0;2=")
+        # A leg with no results whose partition another leg listed hides no test: the count is given.
+        rc, vs, _, _ = run("cut-split", [cut[0], dict(n=2, part=2, tests=["b::z"], kinds=[["pass"]], partitions=2, count=1),
+                                         dict(n=3, part=2, tests=None, offset=1, partitions=2, count=1)], repeat=2)
+        row("a cut leg beside a leg with no results whose partition another leg listed: the repeats done are counted",
+            "FAIL (1 failed: pi-shell a::x) run=2 ignored=0 (incomplete: leg 3 left no results) (cut short by the leg's deadline "
+            "after 1 of 2 repeats", vs["head"]["verdict"], 1, rc, "1,3", vs["head"])
+        rc, vs, _, _ = run("cut-pass", [dict(cut[0], kinds=[["pass"], ["pass"]]), cut[1]], repeat=2)
+        row("a leg cut short with no failure: UNKNOWN, cut short after 1 of 2 repeats, the leg named",
+            "UNKNOWN (cut short by the leg's deadline after 1 of 2 repeats", vs["head"]["verdict"], 1, rc, "1", vs["head"],
+            want_why="leg 1 was cut short by its deadline")
+        # A leg whose JUnit report holds a test its own list did not select contradicts itself: none
+        # of its statuses is read, so no failure is pinned on a test another leg lists.
+        rc, vs, t, _ = run("contradicts", [dict(n=1, part=1, tests=["a::x"], report_runs=[[("b::z", "fail")]], partitions=2),
+                                           dict(n=2, part=2, tests=["b::z"], partitions=2)])
+        row("a leg that reports a test its list did not select, beside a leg with no report: UNKNOWN, no failure pinned",
+            "UNKNOWN (incomplete: leg 1 reported tests its own list did not select; leg 2 left no JUnit report for repeat 1; "
+            "no leg reported a test result) run=2 ignored=0", vs["head"]["verdict"], 1, rc, "1,2", vs["head"], want_read="1=;2=")
+        row("  the test it reported is not a FAIL", "UNKNOWN 0/1", test_row(t, "b::z"), 1, rc)
+        # A leg whose meta.env names another leg: the group reads no test list, and the leg is named
+        # as contradictory, not as a leg that left no results.
+        rc, vs, _, _ = run("names", [a_pass, b_fail, dict(n=3, part=3, tests=["c::w"], kinds=[["pass"]], names=9)])
+        row("a leg whose meta.env names another leg, beside a failure: UNKNOWN, named as contradictory",
+            "UNKNOWN (no test list", vs["head"]["verdict"], 1, rc, "3", vs["head"], want_why="leg 3 has a meta.env that names another leg",
+            want_read="1=;2=;3=")
+        # A leg whose report names one test twice in one repeat contradicts itself too: which of the
+        # two cases counts is not known, so none of its statuses is read.
+        rc, vs, _, _ = run("duplicate", [dict(n=1, part=1, tests=["a::x"], report_runs=[[("a::x", "pass"), ("a::x", "fail")]], partitions=2),
+                                         dict(n=2, part=2, tests=["b::z"], kinds=[["pass"]], partitions=2)])
+        row("a leg that reports a test twice in one repeat: UNKNOWN, none of its statuses read",
+            "UNKNOWN (incomplete: leg 1 reported a test twice in one repeat; no test failed in the legs that reported) run=2 ignored=0",
+            vs["head"]["verdict"], 1, rc, "1", vs["head"], want_read="1=;2=0")
+        # A duplicate only in the repeat a deadline stopped: that repeat is not read, so the finished
+        # repeat's failure stands (GPT's two-repeat probe of 856f769c, which read UNKNOWN there).
+        rc, vs, _, _ = run("duplicate-cut", [dict(n=1, part=1, tests=["a::x"], count=2, partitions=2, meta="cancelled=deadline\n",
+                                                  report_runs=[[("a::x", "fail")], [("a::x", "pass"), ("a::x", "pass")]]),
+                                             dict(n=2, part=2, tests=["b::z"], kinds=[["pass"], ["pass"]], count=2, partitions=2)],
+                           repeat=2)
+        row("a duplicate only in the repeat a deadline stopped: the finished repeat's failure stands, FAIL",
+            "FAIL (1 failed: pi-shell a::x) run=2 ignored=0 (cut short by the leg's deadline after 1 of 2 repeats",
+            vs["head"]["verdict"], 1, rc, "1", vs["head"], want_read="1=0;2=0,1")
+        # A plant: a catching test seen in an incomplete plant group is a catch; with no catching test
+        # seen and a plant leg missing, the comparison is UNKNOWN, never NOT CAUGHT.
+        head3 = [a_pass, b_fail, (3, 3, ["c::w"], [["pass"]])]
+        p_a, p_b = dict(n=1, part=1, tests=["a::x", "a::y"], kinds=[["pass", "pass"]]), dict(n=2, part=2, tests=["b::z"], kinds=[["fail"]])
+        rc, vs, _, md = run("plant-unknown", head3, plant=[p_a, p_b, dict(n=3, part=3, tests=None)])
+        row("an incomplete plant group whose only failure fails at head too: PLANT UNKNOWN, naming the plant side",
+            "- macos user: PLANT UNKNOWN: at the plant, leg 3 left no results",
+            next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc, "3", vs["plant"])
+        rc, vs, _, md = run("plant-caught", head3, plant=[dict(p_a, kinds=[["fail", "pass"]]), p_b, dict(n=3, part=3, tests=None)])
+        row("an incomplete plant group with a test that fails there and passes at head: PLANT CAUGHT",
+            "- macos user: PLANT CAUGHT by 1 test(s)", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"),
+            1, rc, "3", vs["plant"])
+        rc, vs, _, md = run("plant-not-caught", head3, plant=[p_a, p_b, dict(n=3, part=3, tests=["c::w"], kinds=[["pass"]])])
+        row("a complete plant group with no catching test: PLANT NOT CAUGHT",
+            "- macos user: PLANT NOT CAUGHT", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc,
+            "", vs["plant"])
+        # The same at head: a head leg with no results could hold the catching test.
+        p_c = dict(n=3, part=3, tests=["c::w"], kinds=[["fail"]])
+        rc, vs, _, md = run("plant-head-gone", [a_pass, b_fail, c_gone], plant=[p_a, p_b, p_c])
+        row("a complete plant group beside a head group with a leg that left no results: PLANT UNKNOWN, naming head",
+            "- macos user: PLANT UNKNOWN: at head, 1 test(s) that fail at the plant have no verdict: pi-shell c::w",
+            next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc, "", vs["plant"])
+        rc, vs, _, md = run("plant-head-whole", head3, plant=[p_a, p_b, p_c])
+        row("the same with the head group complete: PLANT CAUGHT by the test in that leg (the control)",
+            "- macos user: PLANT CAUGHT by 1 test(s)", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"),
+            1, rc, "", vs["plant"])
+        # Missing evidence counts only where it could change the answer: a complete plant that passed
+        # everywhere has no catching failure whatever head is missing; a head test with no verdict that
+        # fails at the plant could be a catch even when every head leg reported.
+        rc, vs, _, md = run("plant-all-pass", [a_pass, b_fail, c_gone],
+                            plant=[p_a, dict(p_b, kinds=[["pass"]]), dict(p_c, kinds=[["pass"]])])
+        row("a complete plant group that passed beside an incomplete head group: PLANT NOT CAUGHT",
+            "- macos user: PLANT NOT CAUGHT", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc,
+            "", vs["plant"])
+        rc, vs, _, md = run("plant-head-case", [a_pass, b_fail, dict(n=3, part=3, tests=["c::w", "c::v"], report_runs=[[("c::v", "pass")]])],
+                            plant=[p_a, p_b, dict(n=3, part=3, tests=["c::w", "c::v"], kinds=[["fail", "pass"]])])
+        row("a head test with no verdict, in legs that all reported, that fails at the plant: PLANT UNKNOWN, naming head",
+            "- macos user: PLANT UNKNOWN: at head, 1 test(s) that fail at the plant have no verdict: pi-shell c::w",
+            next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc, "", vs["plant"])
+        # Each missing result counts only where it could change the comparison.
+        head_open = [a_pass, b_fail, dict(n=3, part=3, tests=["c::w", "c::v"], report_runs=[[("c::w", "pass")]])]
+        rc, vs, _, md = run("plant-both-open", head_open,
+                            plant=[p_a, p_b, dict(n=3, part=3, tests=["c::w", "c::v"], report_runs=[[("c::w", "pass")]])])
+        row("a test with no verdict at head and at the plant beside a failure at both: PLANT UNKNOWN, naming both sides",
+            "- macos user: PLANT UNKNOWN: at head and at the plant, 1 test(s) have no verdict: pi-shell c::v",
+            next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc, "", vs["plant"])
+        rc, vs, _, md = run("plant-new-test", head3, plant=[p_a, p_b, dict(n=3, part=3, tests=["c::w", "c::new"], kinds=[["pass", "fail"]])])
+        row("a failing test that only the plant selects, head complete: PLANT NOT CAUGHT",
+            "- macos user: PLANT NOT CAUGHT", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc,
+            "", vs["plant"])
+        # A leg that left no results hides nothing when another leg of its partition supplied the
+        # partition's list (one partition over two repeat legs, the second missing): a failing test
+        # only the plant selects still cannot pass at head.
+        rc, vs, _, md = run("plant-split-partition",
+                            [dict(n=1, part=1, tests=["a::x"], kinds=[["fail"]], partitions=1),
+                             dict(n=2, part=1, tests=None, offset=1, partitions=1)], repeat=2,
+                            plant=[dict(n=1, part=1, tests=["a::x", "c::new"], kinds=[["fail", "fail"]], partitions=1),
+                                   dict(n=2, part=1, tests=["a::x", "c::new"], kinds=[["fail", "fail"]], offset=1, partitions=1)])
+        row("a head leg with no results whose partition another leg listed: a plant-only failing test is PLANT NOT CAUGHT",
+            "- macos user: PLANT NOT CAUGHT", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc,
+            "", vs["plant"])
+        # A whole partition with no list at both sides could hide a catch: both sides are named.
+        rc, vs, _, md = run("plant-both-hidden",
+                            [dict(n=1, part=1, tests=["a::x"], kinds=[["fail"]], partitions=2), dict(n=2, part=2, tests=None, partitions=2)],
+                            plant=[dict(n=1, part=1, tests=["a::x"], kinds=[["fail"]], partitions=2),
+                                   dict(n=2, part=2, tests=None, partitions=2)])
+        row("a partition with no list at head and at the plant: PLANT UNKNOWN, naming both sides",
+            "- macos user: PLANT UNKNOWN: at the plant, leg 2 left no results; at head, leg 2 left no results",
+            next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc, "2", vs["plant"], exact=True)
+        p_b_open = dict(n=2, part=2, tests=["b::z"])
+        rc, vs, _, md = run("plant-open-fails-at-head", head3, plant=[p_a, p_b_open, dict(n=3, part=3, tests=["c::w"], kinds=[["pass"]])])
+        row("a plant test with no verdict that fails at head anyway: PLANT NOT CAUGHT",
+            "- macos user: PLANT NOT CAUGHT", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc,
+            "2", vs["plant"])
+        rc, vs, _, md = run("plant-open-passes-at-head", [a_pass, (2, 2, ["b::z"], [["pass"]]), (3, 3, ["c::w"], [["pass"]])],
+                            plant=[p_a, p_b_open, dict(n=3, part=3, tests=["c::w"], kinds=[["pass"]])])
+        row("the same test passing at head (the control): PLANT UNKNOWN, naming the plant",
+            "- macos user: PLANT UNKNOWN: at the plant, 1 test(s) have no verdict: pi-shell b::z",
+            next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc, "2", vs["plant"])
+        # A head group that reads UNKNOWN (a leg left no results, no failure) does not override
+        # decisive per-test evidence: a catch seen is a catch, and a complete plant that passed
+        # everywhere holds none.
+        head_gone = [a_pass, (2, 2, ["b::z"], [["pass"]]), c_gone]
+        rc, vs, _, md = run("plant-caught-head-unknown", head_gone, plant=[p_a, p_b, dict(p_c, kinds=[["pass"]])])
+        row("a catch seen beside a head group that reads UNKNOWN for an unrelated missing leg: PLANT CAUGHT",
+            "- macos user: PLANT CAUGHT by 1 test(s)", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"),
+            1, rc, "", vs["plant"])
+        rc, vs, _, md = run("plant-pass-head-unknown", head_gone, plant=[p_a, dict(p_b, kinds=[["pass"]]), dict(p_c, kinds=[["pass"]])])
+        row("a complete plant that passed everywhere beside a head group that reads UNKNOWN: PLANT NOT CAUGHT",
+            "- macos user: PLANT NOT CAUGHT", next((l for l in md.splitlines() if "macos user: PLANT" in l), "no plant line"), 1, rc,
+            "", vs["plant"])
+        rc, vs, _, _ = run("no-report", [(1, 1, ["a::x"])])
+        row("a lone leg with a list and no JUnit report: UNKNOWN, no leg reported a result",
+            "UNKNOWN (incomplete: leg 1 left no JUnit report for repeat 1; no leg reported a test result) run=1 ignored=0",
+            vs["head"]["verdict"], 1, rc, "1", vs["head"], want_read="1=")
+        rc, vs, _, _ = run("complete", head3)
+        row("a complete group with a failure names no missing leg",
+            "FAIL (1 failed: pi-shell b::z) run=4 ignored=0", vs["head"]["verdict"], 1, rc, "", vs["head"], exact=True, want_why="",
+            want_read="1=0;2=0;3=0")
+        rc, vs, _, _ = run("pass", [a_pass, (2, 2, ["b::z"], [["pass"]]), (3, 3, ["c::w"], [["pass"]])])
+        row("a complete group that passed exits 0", "PASS (4 passed in 1 of 1 repeats) run=4 ignored=0", vs["head"]["verdict"], 0, rc,
+            "", vs["head"], exact=True, want_why="")
+    bad = 0
+    for name, ok, got in rows:
+        print(f"{'OK      ' if ok else 'MISMATCH'} incomplete: {name}: {got}")
+        bad |= not ok
     return int(bad)
 
 
@@ -881,7 +1328,7 @@ def scope_selftest():
 
 
 def selftest():
-    bad = classifier_selftest() | scope_selftest() | partition_selftest()
+    bad = classifier_selftest() | scope_selftest() | partition_selftest() | incomplete_selftest()
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")

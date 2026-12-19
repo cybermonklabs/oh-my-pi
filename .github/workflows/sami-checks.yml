@@ -313,6 +313,7 @@ jobs:
       seed_control: ${{ steps.plan.outputs.seed_control }}
     steps:
       # .github/workflows: the plan reads each job's needs: from sami-checks.yml.
+      # .github/platform-checks: the selftest builds a platform fixture with pc.py's own report.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -325,6 +326,7 @@ jobs:
             .github/sami-checks
             .github/sami
             .github/workflows
+            .github/platform-checks
       - name: Controls of the counters, the plan and the summary (hand-made inputs)
         run: python3 tool/.github/sami-checks/sc.py selftest
       # The release this candidate carries: the newest `sami release CutN` commit in its history

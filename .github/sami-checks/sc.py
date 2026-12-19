@@ -66,8 +66,8 @@ binary whose exit is neither 0 nor 101, a nextest run whose exit is neither 0 no
 with no JUnit report or no summary line, a command the time bound or a signal ended, a clippy run
 whose exit is neither 0 nor 101 or whose control was not caught, a clippy run that did not lint
 every unit of its crate (each such unit is named; a finding it did read still fails it), a
-platform the platform report
-gives no verdict for, a memory bench that did not build, did not end on its own or printed no
+platform the platform report gives no verdict for, or whose failures are all known while a leg
+or a test of it was not read, a memory bench that did not build, did not end on its own or printed no
 target line, and a unit the plan expects that no job reported, or that two jobs reported,
 are UNKNOWN, and so is every row they belong to unless another unit of it failed (a fault outranks
 a unit that could not be read). A test that passed after printing a skip marker
@@ -97,6 +97,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -754,7 +755,68 @@ def nextest_attempts(flaky, rerun, out):
     return ["fail"] * rerun
 
 
-def junit_cases(path):
+def stress_index(suite_name):
+    """A suite's nextest sub-run: N for a name ending `@stress-N`, else 0. N has at most six digits
+    and no leading zero, as read_runs numbers it (no plan has a million repeats); a longer number
+    raises ValueError, so a report no sub-run of which can be numbered is not read."""
+    m = re.search(r"@stress-([0-9]+)$", suite_name)
+    if not m:
+        return 0
+    if not re.fullmatch(r"0|[1-9][0-9]{0,5}", m.group(1)):
+        raise ValueError(f"a suite's sub-run number {m.group(1)[:20]!r}{'...' if len(m.group(1)) > 20 else ''} is beyond any plan")
+    return int(m.group(1))
+
+
+def junit_sub_runs(path):
+    """The nextest sub-runs that have a <testcase> in a JUnit report, numbered as pc.py's junit_runs
+    numbers them: a suite's stress_index, and a suite counts when it holds a case at any depth.
+    OSError for no report, ET.ParseError for one that does not parse, ValueError for a sub-run
+    number beyond any plan."""
+    root = ET.parse(path).getroot()
+    found = set()
+    for suite in root.iter("testsuite"):
+        if any(True for _ in suite.iter("testcase")):
+            found.add(stress_index(suite.get("name", "")))
+    return found
+
+
+def case_suites(case, parent):
+    """The <testsuite> elements that hold case at any depth, innermost first (parent: each element's
+    parent). pc.py's junit_runs walks every suite's cases at any depth, so each of these suites owns
+    the case: under its stress_index sub-run, and (for a case with no classname) under its name."""
+    found, p = [], parent.get(case)
+    while p is not None:
+        if p.tag == "testsuite":
+            found.append(p)
+        p = parent.get(p)
+    return found
+
+
+def junit_case_faults(path, runs):
+    """What keeps the cases of these sub-runs of a JUnit report from being read as pc.py's report
+    read them, one line each: a case whose `time` is not a number (a case that does not parse,
+    whatever a timing reader shows for it), and a case with no classname held by more than one
+    suite (pc.py names it by each suite that holds it, this reader by one, so it cannot be matched
+    to the producer's name). Empty for cases that can be read. Sub-runs and ownership as junit_cases;
+    OSError, ET.ParseError and ValueError as junit_sub_runs."""
+    root = ET.parse(path).getroot()
+    parent = {c: p for p in root.iter() for c in p}
+    faults = []
+    for case in root.iter("testcase"):
+        suites = case_suites(case, parent)
+        if not {stress_index(s.get("name", "")) for s in suites} & set(runs):
+            continue
+        name = case.get("name", "?")
+        try:
+            float(case.get("time") or 0)
+        except ValueError:
+            faults.append(f"case {name[:80]} has a time that is not a number")
+        if not case.get("classname") and len(suites) > 1:
+            faults.append(f"case {name[:80]} has no classname and sits in {len(suites)} nested suites")
+    return faults
+
+
+def junit_cases(path, runs=None):
     """(full name, kind, seconds, output, (retries, first failure, nextest's retry elements)) of
     each <testcase> once. bun nests a <testsuite> per describe block, so walking every suite's
     cases would count a nested case once per enclosing suite. kind is ok, failed, skipped or flaky.
@@ -763,15 +825,31 @@ def junit_cases(path):
     failed every attempt) give `flaky` (failed, then passed: not a pass) and the retries' outcomes
     after the first attempt (nextest_attempts), with the first failure's message. A case with
     <failure> as well as flaky attempts (nextest's flaky-fail) is `failed`: the runner counted it
-    failed."""
+    failed. runs: only the cases of these nextest sub-runs, by pc.py's junit_runs rule: a case
+    belongs to the sub-run (stress_index) of every suite that holds it at any depth, so a case in
+    `<binary>@stress-1` inside a plain suite is a case of sub-runs 1 and 0; None for every case. A
+    case is yielded once however many of runs it belongs to."""
     root = ET.parse(path).getroot()
     parent = {c: p for p in root.iter() for c in p}
+
+    def suite_of(case):
+        p = parent.get(case)
+        return p if p is not None and p.tag == "testsuite" else None
+
+    def sub_runs(case):
+        return {stress_index(s.get("name", "")) for s in case_suites(case, parent)}
+
     for case in root.iter("testcase"):
+        if runs is not None and not sub_runs(case) & set(runs):
+            continue
         name = case.get("name", "?")
         cls = case.get("classname", "")
         if not cls:
-            p = parent.get(case)
-            cls = p.get("name", "") if p is not None and p.tag == "testsuite" else ""
+            # As pc.py names it when one suite holds the case: that suite's name less its
+            # @stress-N. A case in nested suites pc.py names by each; junit_case_faults leaves its
+            # leg unread.
+            s = suite_of(case)
+            cls = re.sub(r"@stress-[0-9]+$", "", s.get("name", "")) if s is not None else ""
         full = f"{cls}::{name}" if cls and not name.startswith(cls) else name
         t = float(case.get("time") or 0)
         failed = [e for e in case if e.tag in ("failure", "error")]
@@ -1269,7 +1347,23 @@ def platform_results(pc_dir, commit):
     under pc_dir. The verdict is the report's own, for the head tree and the runner's user: PASS
     reads PASS; FAIL, TIMEOUT and FLAKY read FAIL with each test that did not pass named; any
     other verdict, a report of another commit, or a platform it gives no verdict for reads UNKNOWN.
-    An UNKNOWN names the head build's failure on that platform, when its build record
+    A test the report could not read (verdict UNKNOWN) and each leg its missing_legs names (with
+    missing_why: no results, no report for a repeat, cut short by its deadline, or contradictory
+    records; such a leg's tests the report may not even list) are in unread, never among
+    the failures: the summary reads a unit with unread items UNKNOWN when its failures are all
+    known. A failure's retries (and the tests' timings) come only from the legs and JUnit sub-runs
+    the verdict read (verdicts.tsv's read_runs), each leg from the folder pc.py read for it
+    (pc_dir/pc-results-<platform>-head-user-<leg>, at that depth only, named by the folder; a
+    meta.env anywhere else is ignored), read whole, by pc.py's case ownership and naming. A leg
+    read_runs names that is not read whole here (no folder, a record naming another leg, no JUnit
+    report, one that does not parse or numbers a sub-run beyond any plan, a sub-run missing from
+    it, or a case of it that does not parse or cannot be matched to the name pc.py gave it), a current
+    row with no read_runs or one that is empty, has an empty segment, does not parse or names a leg
+    twice, and a report from before that column all give no retry (retries_unread: a failure that
+    needs one to be known reads UNKNOWN in the summary, an unlisted failure stays FAIL); the leg or
+    the fault is unread, as is a leg read_runs names with no sub-run, and a malformed
+    read_runs turns a PASS UNKNOWN. An
+    UNKNOWN names the head build's failure on that platform, when its build record
     (pc-build-<platform>-head) shows one, with the first compiler error."""
     where = {}
     for dirpath, _, names in os.walk(pc_dir):
@@ -1285,17 +1379,27 @@ def platform_results(pc_dir, commit):
     report = os.path.dirname(where["verdicts.tsv"][0])
     summary = "\n".join(read_lines(os.path.join(report, "summary.md")) or ())
     verdicts = read_tsv(os.path.join(report, "verdicts.tsv"))
+    verdict_cols = ((read_lines(os.path.join(report, "verdicts.tsv")) or [""])[0]).split("\t")
     tests = read_tsv(os.path.join(report, "tests.tsv"))
     if verdicts is None or tests is None:
         return unknown("the platform checks' report has no verdicts.tsv or tests.tsv to read")
     m = re.search(r"^\| head \| `([0-9a-f]{40})` \|$", summary, re.M)
     if not m or m.group(1) != commit:
         return unknown(f"the platform checks' report is of head {m.group(1) if m else '(none named)'}, not {commit}")
+    # The legs are the folders pc.py read, pc_dir/pc-results-<platform>-head-user-<leg>, each named
+    # by its folder. A meta.env anywhere else (another name, the same name at another depth) is no
+    # leg pc.py read: it is ignored, as retry evidence and for every row. A record in a leg folder
+    # that does not name that folder's platform, tree, user and leg leaves the leg not read here.
     legs = {}
+    root = os.path.normpath(pc_dir)
     for path in where.get("meta.env", ()):
+        d = os.path.dirname(path)
+        named = re.fullmatch(r"pc-results-([a-z0-9]+)-head-user-([0-9]+)", os.path.basename(d))
+        if not named or os.path.normpath(os.path.dirname(d)) != root:
+            continue
         kv = read_kv(path)
-        if (kv.get("tree"), kv.get("who")) == ("head", "user"):
-            legs.setdefault(kv.get("platform"), []).append((kv, os.path.dirname(path)))
+        if (kv.get("platform"), kv.get("tree"), kv.get("who"), kv.get("leg")) == (named.group(1), "head", "user", named.group(2)):
+            legs.setdefault(named.group(1), []).append((kv, d))
 
     def build_failure(p):
         for path in where.get("build.env", ()):
@@ -1314,34 +1418,139 @@ def platform_results(pc_dir, commit):
     out = []
     for p in PLATFORMS:
         key = lambda row: (row.get("platform"), row.get("tree"), row.get("user")) == (p, "head", "user")
-        lines = [v.get("verdict", "") for v in verdicts if key(v)]
-        if len(lines) != 1:
+        rows = [v for v in verdicts if key(v)]
+        if len(rows) != 1:
             bf = build_failure(p)
-            out.append(result(p, unit, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(lines)} verdicts "
+            out.append(result(p, unit, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(rows)} verdicts "
                               f"for the head on {p}, not 1" + (f"; {bf}" if bf else "")))
             continue
-        line = lines[0]
+        line = rows[0].get("verdict", "")
         mine = [t for t in tests if key(t)]
         # A failure is named as the JUnit report names the test (binary::test), so the known-failure
-        # list can name it. A timeout, or a test with no verdict, gets its verdict after the name, so no
-        # entry makes it KNOWN. Its retries are nextest's own, in the same run (the shared reader,
+        # list can name it. A timeout gets its verdict after the name, so no entry makes it KNOWN. A
+        # test with no verdict is no failure: it is unread, with each leg that left no results. Its
+        # retries are nextest's own, in the same run (the shared reader,
         # junit_cases: a <flakyFailure> attempt that then passed is a fail then a pass; each
         # <rerunFailure> is a fail), one record each, scope own-process, over every repeat of every
         # leg: failure_reason gives a flaky entry its reason only when one of them passed.
-        bad = []
+        bad, not_read = [], []
         for t in mine:
-            v = t.get("verdict")
-            if v != "PASS":
-                bad.append(f"{t.get('binary')}::{t.get('test')}" + ("" if v in ("FAIL", "FLAKY") else f" ({v})"))
-        times, retries, unrecorded = [], {}, []
-        for _, d in legs.get(p, ()):
-            try:
-                cases = list(junit_cases(os.path.join(d, "junit.xml")))
-            except (OSError, ET.ParseError):
+            v, name = t.get("verdict"), f"{t.get('binary')}::{t.get('test')}"
+            if v in ("FAIL", "FLAKY"):
+                bad.append(name)
+            elif v == "UNKNOWN":
+                not_read.append(name)
+            elif v != "PASS":
+                bad.append(f"{name} ({v})")
+        # Each leg whose results are incomplete, as missing_why names it (a report from before that
+        # column names the leg only).
+        legs_out = [n for n in (rows[0].get("missing_legs") or "").split(",") if n]
+        why = [w for w in (rows[0].get("missing_why") or "").split("; ") if w]
+        unread_items = [f"in the platform checks, {w}" for w in why] or [
+            f"in the platform checks, leg {n}'s results are incomplete" for n in legs_out]
+        if not_read:
+            unread_items.append(f"{len(not_read)} test(s) the platform checks could not read: "
+                                + ", ".join(sorted(not_read)[:12]) + (", ..." if len(not_read) > 12 else ""))
+        # The legs' own reports are read only where the verdict read them (read_runs: each leg and its
+        # JUnit sub-runs), and each such leg whole, sub-run by sub-run: a leg the report discarded as
+        # contradictory, or the repeat a deadline stopped, gives no retry and no timing, so evidence
+        # the verdict rejected cannot make a failure KNOWN. A leg the report read that is not read
+        # whole here (no folder, a record naming another leg, no JUnit report, one that does not
+        # parse, a sub-run missing from it, or a case of it that does not parse or cannot be matched
+        # to the name pc.py gave it) gives nothing and is unread (retries_unread: a failure
+        # that needs a retry to be known is not known). A current report (its header has read_runs)
+        # whose row lacks it, or gives it empty, with an empty segment or in another form, gives no
+        # retry either: the fault is unread, a failure the report established stays FAIL, and a PASS
+        # reads UNKNOWN. A report from before that column is read whole for its tests' names and
+        # timings but gives no retry at all (retries_unread).
+        pc_unread = list(unread_items)
+        read_runs = rows[0].get("read_runs")
+        accepted, runs_fault, retries_unread = {}, "", ""
+        if "read_runs" not in verdict_cols:
+            accepted = None
+            retries_unread = "the platform checks' report names no read_runs, so no retry evidence was read"
+        elif read_runs is None:
+            runs_fault = "the platform checks' verdicts.tsv row has no read_runs field"
+        elif not read_runs:
+            runs_fault = "the platform checks' verdicts.tsv row has an empty read_runs field (pc.py names every leg)"
+        else:
+            # A leg or sub-run number as pc.py writes one: no leading zero, at most six digits (no
+            # plan has a million legs or repeats), so every number read converts safely.
+            num = r"(?:0|[1-9][0-9]{0,5})"
+            for part in read_runs.split(";"):
+                m = re.fullmatch(rf"({num})=((?:{num}(?:,{num})*)?)", part)
+                if not m:
+                    accepted, runs_fault = {}, f"the platform checks' read_runs does not parse: {read_runs[:200]!r}"
+                    break
+                if m.group(1) in accepted:
+                    accepted, runs_fault = {}, f"the platform checks' read_runs names leg {m.group(1)} twice: {read_runs[:200]!r}"
+                    break
+                accepted[m.group(1)] = {int(s) for s in filter(None, m.group(2).split(","))}
+        if runs_fault:
+            unread_items.append(f"in the platform checks, {runs_fault}")
+            retries_unread = f"{runs_fault}, so no retry evidence was read"
+        whole, not_whole, parsed = [], [], {}
+        by_leg = {kv.get("leg"): (kv, d) for kv, d in legs.get(p, ())}
+        for n, subs in sorted((accepted or {}).items(), key=lambda x: int(x[0])):
+            if not subs:
                 continue
+            if n not in by_leg:
+                not_whole.append((n, "no folder for it here, or its record names another leg"))
+                continue
+            try:
+                missing_subs = subs - junit_sub_runs(os.path.join(by_leg[n][1], "junit.xml"))
+            except OSError:
+                not_whole.append((n, "no JUnit report"))
+                continue
+            except ET.ParseError:
+                not_whole.append((n, "its JUnit report does not parse"))
+                continue
+            except ValueError:
+                not_whole.append((n, "its JUnit report numbers a sub-run beyond any plan"))
+                continue
+            if missing_subs:
+                not_whole.append((n, f"sub-run(s) {', '.join(map(str, sorted(missing_subs)))} missing from its JUnit report"))
+                continue
+            # Read whole: every case of those sub-runs, parsed and matched to the name pc.py gave it
+            # (junit_case_faults: a case whose time is not a number, or a classname-less case in
+            # nested suites, leaves the leg unread, not dropped without a word, whatever a timing
+            # reader would show for it).
+            try:
+                faults = junit_case_faults(os.path.join(by_leg[n][1], "junit.xml"), subs)
+                parsed[n] = list(junit_cases(os.path.join(by_leg[n][1], "junit.xml"), subs))
+            except (OSError, ET.ParseError, ValueError) as err:
+                not_whole.append((n, f"a case of its JUnit report does not parse ({type(err).__name__})"))
+                continue
+            if faults:
+                not_whole.append((n, "a case of its JUnit report cannot be read as pc.py read it: " + "; ".join(faults[:3])
+                                  + ("; ..." if len(faults) > 3 else "")))
+                continue
+            whole.append(by_leg[n])
+        for n, why_not in not_whole:
+            unread_items.append(f"in the platform checks, leg {n} was not read here ({why_not})")
+        # A leg read_runs names with no sub-run is a leg the report did not read. missing_legs names
+        # such a leg when its own results were missing or contradictory, but not every leg of a group
+        # with no usable test list (LEG_LIST_DIFFERS and LEG_SHARES name only the legs at fault, and
+        # pc.py then reads no leg of it); a leg missing_legs does not name is unread all the same.
+        for n, subs in sorted((accepted or {}).items(), key=lambda x: int(x[0])):
+            if not subs and n not in legs_out:
+                unread_items.append(f"in the platform checks, leg {n}: read_runs names no sub-run of it, and missing_legs "
+                                    "does not name it")
+        if not_whole:
+            retries_unread = "; ".join(f"leg {n} of the platform checks was not read here ({w})" for n, w in not_whole) + \
+                ", so its retries were not read"
+        times, retries, unrecorded = [], {}, []
+        for kv, d in legs.get(p, ()) if accepted is None else whole:
+            if accepted is not None:
+                cases = parsed[kv.get("leg")]
+            else:
+                try:
+                    cases = list(junit_cases(os.path.join(d, "junit.xml")))
+                except (OSError, ET.ParseError, ValueError):
+                    continue
             times += [(c[0], c[2]) for c in cases if c[1] != "skipped"]
             of = len({c[0] for c in cases if c[1] != "skipped"})
-            for c in cases:
+            for c in cases if accepted is not None else ():
                 outcomes, first, elements = c[4]
                 # Each of nextest's retry elements has its record, as parse_junit requires: else the
                 # reading of them is broken, and the case would read without its retries.
@@ -1355,15 +1564,23 @@ def platform_results(pc_dir, commit):
         ign = re.search(r"\bignored=(\d+)", line)
         status = {"PASS": "PASS", "FAIL": "FAIL", "TIMEOUT": "FAIL", "FLAKY": "FAIL"}.get(line.split(" ", 1)[0], "UNKNOWN")
         note = line if status == "UNKNOWN" else ""
-        if (status == "PASS" and (bad or not mine)) or (status == "FAIL" and not bad):
+        if (status == "PASS" and (bad or pc_unread or not mine)) or (status == "FAIL" and not bad):
             status, note = "UNKNOWN", f"the verdict ({line}) and the report's test list disagree"
         if unrecorded:
             status, note = "UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])
+        if runs_fault and status == "PASS":
+            status, note = "UNKNOWN", runs_fault
+        elif status == "PASS" and accepted and any(not s for s in accepted.values()):
+            # pc.py passes a group only when every leg reported; a leg it read no sub-run of beside a
+            # PASS is a contradiction in the report.
+            status, note = "UNKNOWN", ("the platform checks' read_runs names a leg the report read no sub-run of "
+                                       f"beside a PASS: {read_runs[:200]!r}")
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
-        out.append(result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
-                          int(ign.group(1)) if ign else 0, bad, times, note,
-                          retries={f: retries[f] for f in bad if retries.get(f)}))
+        out.append(dict(result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad) - len(not_read), len(bad),
+                               int(ign.group(1)) if ign else 0, bad, times, note,
+                               retries={f: retries[f] for f in bad if retries.get(f)}), unread=unread_items,
+                        **({"retries_unread": retries_unread} if retries_unread else {})))
     return out
 
 
@@ -2297,7 +2514,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                  "0/101), when a passing test printed a skip marker and passed as no other user (even when every "
                  "failure of the unit is known), when a clean clippy crate's planted control was not caught, when "
                  "clippy did not lint a unit of its crate (each one named: a finding it read still fails it), when the "
-                 "platform checks gave its platform no verdict, when cargo fmt listed no target root or rustfmt could "
+                 "platform checks gave its platform no verdict (or left a leg or a test of it unread while every failure "
+                 "is known), when cargo fmt listed no target root or rustfmt could "
                  "not read a file, when rustfmt's places could not be sorted by its run at the upstream base, or when "
                  "no job (or more than one) reported it; its "
                  "row is then UNKNOWN too, unless another of its units failed: a failure outranks a unit that could not "
@@ -2348,7 +2566,15 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     else:
                         r.update(status="PASS", note=f"{len(r['self_skipped'])} test(s) skipped themselves as {r['who']} and passed as {', '.join(others)}")
             # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
-            # itself here, passed as no other user and is not a known skip makes it UNKNOWN.
+            # itself here, passed as no other user and is not a known skip makes it UNKNOWN, and so
+            # does a platform leg or test the platform checks could not read (unread).
+            # A platform report with no read_runs gave no retry evidence (retries_unread): a failure on
+            # the list whose entry is `flaky:` needs a retry that passed, so it is not known either way.
+            if (r["status"] == "FAIL" and r["failures"] and r.get("retries_unread")
+                    and all(known_reason(known, key, r["who"], r["unit"], f) is not None for f in r["failures"])
+                    and any((known_reason(known, key, r["who"], r["unit"], f) or "").startswith("flaky: ") for f in r["failures"])):
+                r = dict(r, status="UNKNOWN", note=f"every failure is on the known-failure list, but {r['retries_unread']}, "
+                                                   "and a `flaky:` entry needs a retry that passed")
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
                 if unlisted:
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unlisted)} test(s) skipped themselves here "
@@ -2356,6 +2582,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 elif r.get("not_linted"):
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(r['not_linted'])} unit(s) of the crate "
                                                        "were not linted, each named below")
+                elif r.get("unread"):
+                    r = dict(r, status="UNKNOWN", note="every failure is known, but " + "; ".join(r["unread"]))
                 else:
                     r = dict(r, status="KNOWN")
             rs.append(r)
@@ -2386,6 +2614,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         for r in rs:
             if r["status"] == "UNKNOWN":
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNKNOWN: {r['note']}")
+            else:
+                details.extend(f"- **{title}** `{r['unit']}` ({r['who']}): not read: {u}" for u in r.get("unread", []))
             # A unit that counts its findings (breakdown: the builtins-lint row, thousands of them)
             # lists the first of each kind here; its section below counts them all by lint and file.
             cap = LISTED_PER_KIND if "breakdown" in r else None
@@ -2547,7 +2777,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     lines.append("")
     # A known entry whose test passed, or that its unit no longer has, is listed for removal, and the
     # summary fails until it is removed: the list only shrinks. An entry whose unit did not report is
-    # neither: it stays, and so does a `*` entry while any unit of its row did not report. A flaky
+    # neither: it stays, and so does a `*` entry while any unit of its row did not report, and an
+    # entry of a unit with anything unread (a platform leg with incomplete results, or a test the
+    # platform checks could not read), whose test may be in what was not read. A flaky
     # entry (its reason starts `flaky: `) is not listed when its test passed. A `skips: ` entry is
     # listed when its test ran without skipping itself, or printed no skip line that starts so.
     def entry_results(row, who, unit):
@@ -2558,7 +2790,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     stale = []
     for (row, who, unit, test), why in sorted(known.items()):
         rs, where = entry_results(row, who, unit)
-        if not rs or any(r is None or r["status"] == "UNKNOWN" or test in r["failures"] for r in rs):
+        if not rs or any(r is None or r["status"] == "UNKNOWN" or r.get("unread") or test in r["failures"] for r in rs):
             continue
         names = {n for r in rs for n, _ in r["tests"]}
         if test in names and why.startswith("flaky: "):
@@ -2567,8 +2799,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                      + f" (listed for: {why})")
     for (row, who, unit, test), entries in sorted(skips.items()):
         rs, where = entry_results(row, who, unit)
-        if not rs or any(r is None or (r["status"] == "UNKNOWN" and not r.get("skip_only")) or test in r["failures"]
-                         for r in rs):
+        if not rs or any(r is None or (r["status"] == "UNKNOWN" and not r.get("skip_only")) or r.get("unread")
+                         or test in r["failures"] for r in rs):
             continue
         names = {n for r in rs for n, _ in r["tests"]}
         printed = [line for r in rs for line in r.get("skip_lines", {}).get(test, [])]
@@ -3197,7 +3429,8 @@ def selftest():
 
     def pc_report(head, verdicts):
         write("pc/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{head}` |\n| base | `-` |\n")
-        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\n" + "".join(f"{p}\thead\tuser\t{v}\n" for p, v in verdicts))
+        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\tmissing_legs\tmissing_why\tread_runs\n"
+              + "".join(f"{p}\thead\tuser\t{v}\t\t\t1=0\n" for p, v in verdicts))
 
     write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
           "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-shell\ta::y\tTIMEOUT\t0/1\t0\t0\t1\t0\n")
@@ -3222,6 +3455,178 @@ def selftest():
     pc_report("d" * 40, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
     check("platform report of another commit", {r["status"] for r in platform_results(pc, commit)}, {"UNKNOWN"})
     check("no platform report", {r["status"] for r in platform_results(os.path.join(d, "nopc"), commit)}, {"UNKNOWN"})
+    # A group some leg of which left incomplete results (verdicts.tsv's missing_legs, each named in
+    # missing_why, a leg its deadline cut short too): a failure in the legs that reported stands,
+    # named; each such leg is in unread, which keeps a unit whose failures are all known from KNOWN.
+    # A test the report could not read (verdict UNKNOWN) is unread as well, never a failure.
+    def pc_group(line, missing, tests, why=None):
+        write("pc/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n| base | `-` |\n")
+        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\tmissing_legs" + ("" if why is None else "\tmissing_why")
+              + f"\nmacos\thead\tuser\t{line}\t{missing}" + ("" if why is None else f"\t{why}") + "\n")
+        write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+              + "".join(f"macos\thead\tuser\tpi-shell\t{t}\t{v}\t{int(v == 'PASS')}/1\t0\t{int(v == 'FAIL')}\t0\t{int(v == 'UNKNOWN')}\n"
+                        for t, v in tests))
+        r = platform_results(pc, commit)[0]
+        return r["status"], r["failures"], r.get("unread"), r["passed"], r["failed"]
+
+    check("platform FAIL with a leg that left no results: FAIL, its failure named, the leg unread",
+          pc_group("FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (incomplete: leg 3 left no results)", "3",
+                   [("a::x", "PASS"), ("a::y", "FAIL")], "leg 3 left no results"),
+          ("FAIL", ["pi-shell::a::y"], ["in the platform checks, leg 3 left no results"], 1, 1))
+    check("platform FAIL beside a test the report could not read: that test is unread, not a failure",
+          pc_group("FAIL (1 failed: pi-shell a::y) run=4 ignored=0 (incomplete: leg 3 left no JUnit report for repeat 1)", "3",
+                   [("a::x", "PASS"), ("a::y", "FAIL"), ("c::w", "UNKNOWN"), ("c::v", "UNKNOWN")],
+                   "leg 3 left no JUnit report for repeat 1"),
+          ("FAIL", ["pi-shell::a::y"], ["in the platform checks, leg 3 left no JUnit report for repeat 1",
+                                        "2 test(s) the platform checks could not read: pi-shell::c::v, pi-shell::c::w"], 1, 1))
+    check("platform UNKNOWN with a leg that left no results names the leg",
+          pc_group("UNKNOWN (incomplete: leg 3 left no results; no test failed in the legs that reported) run=2 ignored=0", "3",
+                   [("a::x", "PASS"), ("a::y", "PASS")], "leg 3 left no results"),
+          ("UNKNOWN", [], ["in the platform checks, leg 3 left no results"], 2, 0))
+    check("platform FAIL with a leg its deadline cut short: FAIL, the cut leg unread",
+          pc_group("FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (cut short by the leg's deadline after 1 of 2 repeats; "
+                   "the repeat it stopped is not counted)", "1", [("a::x", "PASS"), ("a::y", "FAIL")], "leg 1 was cut short by its deadline"),
+          ("FAIL", ["pi-shell::a::y"], ["in the platform checks, leg 1 was cut short by its deadline"], 1, 1))
+    check("platform FAIL with missing_legs and no missing_why (an older report) still reads the leg unread",
+          pc_group("FAIL (1 failed: pi-shell a::y) run=2 ignored=0", "3", [("a::x", "PASS"), ("a::y", "FAIL")]),
+          ("FAIL", ["pi-shell::a::y"], ["in the platform checks, leg 3's results are incomplete"], 1, 1))
+    check("platform FAIL of a complete group reads nothing unread",
+          pc_group("FAIL (1 failed: pi-shell a::y) run=2 ignored=0", "", [("a::x", "PASS"), ("a::y", "FAIL")], ""),
+          ("FAIL", ["pi-shell::a::y"], [], 1, 1))
+    # Evidence that cannot be a leg pc.py read is ignored, and a fault in the evidence never turns a
+    # failure the report established into UNKNOWN: a malformed read_runs leaves the failure FAIL with
+    # the fault unread (no retry is read, so nothing on the list needing one is KNOWN), and turns a
+    # PASS UNKNOWN. A current report (its header has read_runs) whose row lacks the field, names a
+    # leg with no `=`, names a leg twice, is empty or only delimiters, or names a leg or sub-run
+    # with more digits than any plan, is malformed; `1=` (a leg the report read no sub-run of) is
+    # not, but it cannot go with a PASS, which pc.py gives only when every leg reported.
+    def two_rows(rr_mac="1=0", rr_win="1=0", junit_mac=None, junit_win=None, missing_mac=("", "")):
+        """platform_results over GPT's control: macOS FAIL (a::y failed), Windows PASS, one leg each."""
+        write("pc/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n| base | `-` |\n")
+        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\tmissing_legs\tmissing_why\tread_runs\n"
+              f"macos\thead\tuser\tFAIL (1 failed: pi-shell a::y) run=2 ignored=0\t{missing_mac[0]}\t{missing_mac[1]}\t{rr_mac}\n"
+              f"windows\thead\tuser\tPASS (1 passed in 1 of 1 repeats) run=1 ignored=0\t\t\t{rr_win}\n")
+        write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+              "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-shell\ta::y\tFAIL\t0/1\t0\t1\t0\t0\n"
+              "windows\thead\tuser\tpi-shell\tw::x\tPASS\t1/1\t0\t0\t0\t0\n")
+        # Each passing attempt's kept output, as pc.py writes it beside the report (a reader of it
+        # sees a plain pass; one that does not read it ignores the file).
+        write("pc/pc-report/passes.json", json.dumps([{"platform": p, "tree": "head", "user": "user", "binary": "pi-shell", "test": n,
+                                                       "outputs": ["running 1 test\n"]} for p, n in (("macos", "a::x"), ("windows", "w::x"))]))
+        for p, cases, given in (("macos", [("a::x", ""), ("a::y", '<failure message="x"/>')], junit_mac),
+                                ("windows", [("w::x", "")], junit_win)):
+            os.makedirs(os.path.join(pc, f"pc-results-{p}-head-user-1"), exist_ok=True)
+            write(f"pc/pc-results-{p}-head-user-1/meta.env", f"platform={p}\ntree=head\nwho=user\nleg=1\nrun_exit=0\nrun_seconds=5\n")
+            jx = os.path.join(pc, f"pc-results-{p}-head-user-1", "junit.xml")
+            text = given if given is not None else ('<testsuites><testsuite name="pi-shell">' + "".join(
+                f'<testcase classname="pi-shell" name="{n}" time="1">{inner}</testcase>' for n, inner in cases) + "</testsuite></testsuites>")
+            if text == "absent":
+                if os.path.exists(jx):
+                    os.remove(jx)
+            else:
+                write(f"pc/pc-results-{p}-head-user-1/junit.xml", text)
+        return {r["row"]: r for r in platform_results(pc, commit)}
+
+    def leg_unread(r):
+        return any("leg 1" in u and "not read" in u for u in r.get("unread", [])) and bool(r.get("retries_unread"))
+
+    rows_got = two_rows()
+    check("platform rows of GPT's control: macOS FAIL, Windows PASS, nothing unread",
+          [(rows_got[p]["status"], rows_got[p].get("unread")) for p in ("macos", "windows")], [("FAIL", []), ("PASS", [])])
+    os.makedirs(os.path.join(pc, "stray"))
+    write("pc/stray/meta.env", "tree=head\nwho=user\nleg=1\n")
+    rows_got = two_rows()
+    check("a head meta.env outside any leg folder, naming no platform, changes no row: macOS FAIL, Windows PASS",
+          [(rows_got[p]["status"], "stray" in rows_got[p]["note"] + str(rows_got[p].get("unread"))) for p in ("macos", "windows")],
+          [("FAIL", False), ("PASS", False)])
+    os.remove(os.path.join(pc, "stray", "meta.env"))
+    os.rmdir(os.path.join(pc, "stray"))
+    # A leg read whole, sub-run by sub-run: a leg folder whose JUnit report is absent, does not
+    # parse, or lacks a sub-run read_runs names is unread, and gives no retry (retries_unread).
+    for what, kw in (("is absent", dict(junit_mac="absent")), ("does not parse", dict(junit_mac="<testsuites><testsuite")),
+                     ("lacks a sub-run read_runs names", dict(rr_mac="1=0,1"))):
+        r = two_rows(**kw)["macos"]
+        check(f"platform FAIL whose leg's JUnit report {what}: still FAIL, the leg unread, no retry read",
+              (r["status"], leg_unread(r), r["retries"]), ("FAIL", True, {}))
+    r = two_rows(junit_win="absent")["windows"]
+    check("platform PASS whose leg's JUnit report is absent: still PASS, the leg unread", (r["status"], leg_unread(r)), ("PASS", True))
+    for what, rr in (("does not parse", "1=0;x=1"), ("has no read_runs field", None), ("is a bare leg number", "1"),
+                     ("names a leg twice", "1=0;1=1"), ("is empty", ""), ("is only a delimiter", ";")):
+        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\tmissing_legs\tmissing_why\tread_runs\n"
+              "macos\thead\tuser\tFAIL (1 failed: pi-shell a::y) run=2 ignored=0" + ("" if rr is None else f"\t\t\t{rr}") + "\n"
+              "windows\thead\tuser\tPASS (1 passed in 1 of 1 repeats) run=1 ignored=0" + ("" if rr is None else f"\t\t\t{rr}") + "\n")
+        got = {x["row"]: x for x in platform_results(pc, commit)}
+        check(f"platform read_runs that {what}: an unlisted failure stays FAIL with the fault unread, a PASS reads UNKNOWN",
+              (got["macos"]["status"], any("read_runs" in u for u in got["macos"].get("unread", [])), bool(got["macos"].get("retries_unread")),
+               got["windows"]["status"], "read_runs" in got["windows"]["note"]), ("FAIL", True, True, "UNKNOWN", True))
+    # A leg read_runs names with no sub-run is one the report did not read: with a FAIL from the legs
+    # that reported (as CI's lost leg read `1=;2=0;3=0`) the failure stands and the leg is unread by
+    # missing_why; with a PASS it is a contradiction (pc.py passes a group only when every leg
+    # reported), so the PASS reads UNKNOWN. A leg the report read whose files did not arrive leaves
+    # the report's PASS standing (above): the report recorded that it read the leg.
+    r = two_rows(rr_mac="1=0;2=", missing_mac=("2", "leg 2 left no results"))["macos"]
+    check("platform FAIL with `2=` for a leg that left no results: FAIL, its failure named, the leg unread, leg 1's evidence read",
+          (r["status"], r["failures"], r["unread"], bool(r.get("retries_unread"))),
+          ("FAIL", ["pi-shell::a::y"], ["in the platform checks, leg 2 left no results"], False))
+    rows_got = two_rows(rr_win="1=")
+    check("platform PASS whose read_runs names a leg the report read no sub-run of: UNKNOWN, named",
+          (rows_got["windows"]["status"], "read_runs" in rows_got["windows"]["note"]), ("UNKNOWN", True))
+    # A leg or sub-run number with more digits than any plan (4,301 digits passes the regex and
+    # exceeds Python's int-from-string limit): a malformed read_runs, so the established failure
+    # stands with its failure named, and nothing raises.
+    for what, rr in (("a leg number", "1=0;" + "9" * 4301 + "="), ("a sub-run number", "1=0," + "9" * 4301)):
+        try:
+            r = two_rows(rr_mac=rr)["macos"]
+            got = (r["status"], r["failures"], any("read_runs" in u for u in r["unread"]))
+        except Exception as err:  # the check is that nothing escapes; name whatever did
+            got = repr(err)[:120]
+        check(f"platform read_runs with {what} of 4,301 digits: the failure stays FAIL, named, the fault unread",
+              got, ("FAIL", ["pi-shell::a::y"], True))
+    # The sub-runs of a leg's JUnit report are numbered as pc.py's junit_runs numbers them: a suite
+    # holding cases at any depth counts under its own @stress-N. An enclosing suite @stress-1 around
+    # the plain suite makes the report hold sub-runs 0 and 1, so read_runs `1=0,1` reads the leg whole.
+    case_xml = ('<testcase classname="pi-shell" name="a::x" time="1"/>'
+                '<testcase classname="pi-shell" name="a::y" time="1"><failure message="x"/></testcase>')
+    r = two_rows(rr_mac="1=0,1", junit_mac=f'<testsuites><testsuite name="pi-shell@stress-1"><testsuite name="pi-shell">{case_xml}'
+                                          '</testsuite></testsuite></testsuites>')["macos"]
+    check("platform leg whose JUnit report nests its cases in a suite @stress-1: sub-runs 0 and 1 both there, the leg read",
+          (r["status"], r["unread"]), ("FAIL", []))
+    # A @stress-N suffix with more digits than any plan (4,301 raises in int()) is a report no sub-run
+    # of which can be numbered: the leg is unread, and the failure the report established stands.
+    try:
+        r = two_rows(junit_mac=f'<testsuites><testsuite name="wrapper@stress-{"9" * 4301}"><testsuite name="pi-shell">{case_xml}'
+                               '</testsuite></testsuite></testsuites>')["macos"]
+        got = (r["status"], r["failures"], leg_unread(r))
+    except Exception as err:  # the check is that nothing escapes; name whatever did
+        got = repr(err)[:120]
+    check("platform leg whose JUnit report has a @stress suffix of 4,301 digits: FAIL, its failure named, the leg unread",
+          got, ("FAIL", ["pi-shell::a::y"], True))
+    # The bound itself, not Python's int limit: a suffix of seven digits, or with a leading zero,
+    # numbers no sub-run any plan has, beside a plain suite that holds the sub-run read_runs names.
+    for suffix in ("1000000", "01"):
+        r = two_rows(junit_mac=f'<testsuites><testsuite name="pi-shell">{case_xml}</testsuite>'
+                               f'<testsuite name="pi-shell@stress-{suffix}"><testcase classname="pi-shell" name="a::x" time="1"/>'
+                               '</testsuite></testsuites>')["macos"]
+        check(f"platform leg whose JUnit report has a suite @stress-{suffix}: FAIL, the leg unread as numbering a sub-run beyond any plan",
+              (r["status"], r["failures"], any("leg 1" in u and "beyond any plan" in u for u in r["unread"])),
+              ("FAIL", ["pi-shell::a::y"], True))
+    # Case ownership, as pc.py's junit_runs has it: a case belongs to the sub-run of every suite that
+    # holds it at any depth. A plain suite around `pi-shell@stress-1`: pc.py reads its cases as
+    # sub-run 0 (and 1), and with read_runs `1=0` they are the cases of sub-run 0 here too, so the
+    # failure's retry (one <rerunFailure>) and the passing test's time are read.
+    r = two_rows(junit_mac='<testsuites><testsuite name="pi-shell"><testsuite name="pi-shell@stress-1">'
+                           '<testcase classname="pi-shell" name="a::x" time="1"/>'
+                           '<testcase classname="pi-shell" name="a::y" time="1"><failure message="x"/><rerunFailure message="x"/></testcase>'
+                           '</testsuite></testsuite></testsuites>')["macos"]
+    check("platform leg whose cases sit in a suite @stress-1 inside a plain suite: read as sub-run 0, the failure's retry read",
+          (r["status"], r["unread"], [x["outcome"] for x in r["retries"].get("pi-shell::a::y", [])]), ("FAIL", [], ["fail"]))
+    # A case whose time does not parse, in a leg whose sub-runs are all there: the leg's cases cannot
+    # all be read, so the leg is unread and gives no retry; the failure the report established stays.
+    r = two_rows(junit_mac='<testsuites><testsuite name="pi-shell"><testcase classname="pi-shell" name="a::x" time="1"/>'
+                           '<testcase classname="pi-shell" name="a::y" time="x"><failure message="x"/></testcase>'
+                           '</testsuite></testsuites>')["macos"]
+    check("platform leg with a case whose time does not parse: FAIL, its failure named, the leg unread, no retry read",
+          (r["status"], r["failures"], leg_unread(r), r["retries"]), ("FAIL", ["pi-shell::a::y"], True, {}))
 
     # The rustfmt row: one workspace's `cargo fmt --all --check -v`, in the shape cargo prints it (the
     # target roots, the rustfmt command, then `Diff in` and the lines of each place).
@@ -4504,6 +4909,62 @@ def selftest():
                                 "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
     rc, out = summary()
     check("a listed platform failure is KNOWN", ("| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), (True, 0))
+    # The same known failure in a group some leg of which left no results: that leg could hold
+    # anything, so the unit is UNKNOWN (exit 2), as the group reads with no failure; KNOWN needs
+    # every leg read. A failure not on the list still fails it.
+    json.dump(dict(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
+                          failures=["pi-shell::a::y"], tests=[("pi-shell::a::y", 1.0), ("pi-shell::a::x", 1.0)]),
+                   unread=["in the platform checks, leg 3 left no results"]),
+              open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a listed platform failure beside a leg that left no results is UNKNOWN, not KNOWN",
+          ("| macOS: pi-shell, platform checks | **UNKNOWN** |" in out,
+           "every failure is known, but in the platform checks, leg 3 left no results" in out, rc), (True, True, 2))
+    json.dump(dict(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
+                          failures=["pi-shell::a::y"], tests=[("pi-shell::a::y", 1.0), ("pi-shell::a::x", 1.0)]),
+                   unread=["in the platform checks, leg 1 was cut short by its deadline"]),
+              open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a listed platform failure in a group with a leg its deadline cut short is UNKNOWN, not KNOWN",
+          ("| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, rc), (True, 2))
+    json.dump(dict(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=2,
+                          failures=["pi-shell::a::y", "pi-shell::a::w"], tests=[("pi-shell::a::x", 1.0)]),
+                   unread=["in the platform checks, leg 3 left no results"]),
+              open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("an unlisted platform failure beside a leg that left no results is FAIL, the leg named",
+          ("| macOS: pi-shell, platform checks | **FAIL** |" in out,
+           "not read: in the platform checks, leg 3 left no results" in out, rc), (True, True, 1))
+    # A known entry whose test was not read (in a leg with no results, or a test that could not
+    # start) is not listed for removal: only a test seen passing, or gone from a unit read whole, is.
+    open(known_file, "w").write("macos\trunner\tpi-shell\tpi-shell::a::y\tmacOS's own bash\n"
+                                "macos\trunner\tpi-shell\tpi-shell::a::v\tmacOS's own bash\n"
+                                "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    json.dump(dict(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
+                          failures=["pi-shell::a::y"], tests=[("pi-shell::a::y", 1.0), ("pi-shell::a::x", 1.0)]), unread=[]),
+              open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a known entry whose test a complete group does not have is listed for removal (the control)",
+          ("| macOS: pi-shell, platform checks | **KNOWN** |" in out, "`pi-shell::a::v`: no longer in its unit" in out, rc),
+          (True, True, 1))
+    json.dump(dict(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
+                          failures=["pi-shell::a::y"], tests=[("pi-shell::a::y", 1.0), ("pi-shell::a::x", 1.0)]),
+                   unread=["in the platform checks, leg 3 left no results"]),
+              open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a known entry whose test sat in a leg that left no results is not listed for removal",
+          ("| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, "pi-shell::a::v`:" in out,
+           "Known-failure entries to remove" in out, rc), (True, False, False, 2))
+    json.dump(dict(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
+                          failures=["pi-shell::a::y"], tests=[("pi-shell::a::y", 1.0), ("pi-shell::a::x", 1.0), ("pi-shell::a::v", 0.0)]),
+                   unread=["1 test(s) the platform checks could not read: pi-shell::a::v"]),
+              open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a known entry whose test could not start is not listed as passed",
+          ("| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, "pi-shell::a::v`: passed" in out,
+           "Known-failure entries to remove" in out, rc), (True, False, False, 2))
+    open(known_file, "w").write("macos\trunner\tpi-shell\tpi-shell::a::y\tmacOS's own bash\n"
+                                "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
     json.dump(result("macos", PLATFORM_CRATES, "runner", "FAIL", "100", 1, passed=1, failed=1,
                      failures=["pi-shell::a::y (TIMEOUT)"], tests=[("pi-shell::a::x", 1.0)]),
               open(os.path.join(res, "macos.json"), "w"))
@@ -4518,7 +4979,8 @@ def selftest():
         leg = os.path.join(d, name, "pc-results-macos-head-user-1")
         os.makedirs(leg)
         write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
-        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
+        write(f"{name}/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\tmissing_legs\tmissing_why\tread_runs\n"
+              f"macos\thead\tuser\t{line}\t\t\t1={','.join(map(str, range(len(cases))))}\n")
         write(f"{name}/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
               f"macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0\n"
               "macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\tPASS\t2/2\t0\t0\t0\t0\n")
@@ -4570,6 +5032,224 @@ def selftest():
            f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it: skip" in out,
            "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
           (["skip"], True, True, 1))
+    # Retries are read only from what the platform report read (verdicts.tsv's read_runs): a leg it
+    # discarded as contradictory, or the repeat a deadline stopped, gives no retry, so a passing
+    # retry there cannot make a failure KNOWN. Through pc.py's own report, then platform_results.
+    pc_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "platform-checks", "pc.py")
+    zb = "pi-shell::zle_widgets_pty"
+
+    def pc_e2e(name, repeat, legs, extra_dirs=(), classname=True):
+        """legs: (n, partition, count, tests, sub-runs, extra meta.env lines); a sub-run is a list of
+        (test, inner xml), or (suite name, that list) to name its suite. classname False writes cases
+        with none (the suite name gives the binary). tests may be {binary: [tests]} for a list of more
+        than one binary, and sub-runs a string for the leg's whole JUnit report as written. extra_dirs:
+        (folder, meta.env, junit.xml) that no plan names, written beside the legs."""
+        plan = []
+        for n, part, count, tests, runs, extra in legs:
+            os.makedirs(os.path.join(d, name, f"pc-results-macos-head-user-{n}"))
+            write(f"{name}/pc-results-macos-head-user-{n}/meta.env",
+                  f"platform=macos\ntree=head\nwho=user\nleg={n}\noffset=0\ncount={count}\npartition={part}/2\n"
+                  f"list_exit=0\nrun_exit=100\nrun_seconds=60\n{extra}")
+            write(f"{name}/pc-results-macos-head-user-{n}/list.json", json.dumps({"rust-suites": {b: {"testcases": {
+                t: {"ignored": False, "filter-match": {"status": "matches"}} for t in ts}}
+                for b, ts in (tests if isinstance(tests, dict) else {zb: tests}).items()}}))
+            if isinstance(runs, str):
+                write(f"{name}/pc-results-macos-head-user-{n}/junit.xml", runs)
+            else:
+                named = [r if isinstance(r, tuple) else (zb + (f"@stress-{i}" if count > 1 else ""), r) for i, r in enumerate(runs)]
+                cls = f' classname="{zb}"' if classname else ""
+                write(f"{name}/pc-results-macos-head-user-{n}/junit.xml", "<testsuites>" + "".join(
+                    f'<testsuite name="{suite}">' + "".join(f'<testcase{cls} name="{t}" time="1">{inner}</testcase>' for t, inner in cases)
+                    + "</testsuite>" for suite, cases in named) + "</testsuites>")
+            plan.append({"platform": "macos", "runner": "macos-15", "tree": "head", "build": "head", "who": "user", "leg": n,
+                         "offset": 0, "count": count, "partition": part, "partitions": 2})
+        os.makedirs(os.path.join(d, f"{name}-builds", "pc-build-macos-head"))
+        write(f"{name}-builds/pc-build-macos-head/build.env", f"sha={commit}\nexit=0\n")
+        for folder, meta_text, xml in extra_dirs:
+            os.makedirs(os.path.join(d, name, folder))
+            write(f"{name}/{folder}/meta.env", meta_text)
+            write(f"{name}/{folder}/junit.xml", xml)
+        env = dict(os.environ, PC_REPEAT=str(repeat), PC_LEGS=str(repeat), PC_LEGS_JSON=json.dumps(plan), PC_BUILDS_JSON=json.dumps(
+            [{"platform": "macos", "runner": "macos-15", "tree": "head"}]), PC_HEAD=commit, PC_BASE="", PC_PLANT="", PC_CRATES="pi-shell",
+            PC_FILTER="all()", PC_RETRIES="1", PC_TIMEOUT_MINUTES="10", PC_AS_ROOT="false", PC_FLAKY_PASSES="false")
+        ran = subprocess.run([sys.executable, pc_py, "report", os.path.join(d, name), os.path.join(d, f"{name}-builds"),
+                              os.path.join(d, name, "pc-report")], env=env, capture_output=True, text=True)
+        if not os.path.isfile(os.path.join(d, name, "pc-report", "verdicts.tsv")):
+            fails.append(f"{name}: pc.py report ({pc_py}) wrote no verdicts.tsv: exit {ran.returncode}, {ran.stderr.strip()[-300:]}")
+        r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit)}["macos"]
+        json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+        return r, summary()
+
+    # Each pass keeps libtest's own line, as a real leg's kept output does.
+    ran1 = "<system-out>running 1 test\n</system-out>"
+    passed_retry = [("transposes", flaky_pass + ran1), ("other", ran1)]
+    r, (rc, out) = pc_e2e("pce1", 1, [(1, 1, 1, ["transposes"], [[("transposes", failed_twice)]], ""),
+                                      (2, 2, 1, ["other"], [passed_retry], "")])
+    check("a passing retry only in a leg the report discarded as contradictory makes no failure KNOWN: FAIL, exit 1",
+          (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])], f"FAILED {t}: **NEW**" in out,
+           "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc), ("FAIL", ["fail"], True, True, 1))
+    r, (rc, out) = pc_e2e("pce2", 2, [(1, 1, 2, ["transposes"], [[("transposes", failed_twice)], [("transposes", flaky_pass + ran1)]],
+                                       "cancelled=deadline\n"),
+                                      (2, 2, 2, ["other"], [[("other", ran1)], [("other", ran1)]], "")])
+    check("a passing retry only in the repeat a deadline stopped makes no failure KNOWN: FAIL, exit 1",
+          (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])], f"FAILED {t}: **NEW**" in out,
+           "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc), ("FAIL", ["fail"], True, True, 1))
+    r, (rc, out) = pc_e2e("pce3", 2, [(1, 1, 2, ["transposes"], [[("transposes", failed_twice)], [("transposes", flaky_pass + ran1)]], ""),
+                                      (2, 2, 2, ["other"], [[("other", ran1)], [("other", ran1)]], "")])
+    check("a passing retry in a repeat the report read counts (the control): every leg read, KNOWN, exit 0",
+          (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])], f"FAILED {t}: KNOWN" in out,
+           "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), ("FAIL", ["fail", "pass"], True, True, 0))
+    # The legs read are the folders pc.py read (pc-results-<platform>-head-user-<leg> under the
+    # results root), each named by its folder: a meta.env anywhere else (a base leg's folder, the
+    # same name one level down, a folder of no planned leg) is no leg pc.py read. It gives no retry
+    # and changes no row: the failure the report established stays FAIL, exit 1.
+    stray_meta = "platform=macos\ntree=head\nwho=user\nleg=1\noffset=0\ncount=1\npartition=1/2\nlist_exit=0\nrun_exit=0\nrun_seconds=1\n"
+    stray_xml = f'<testsuites><testsuite name="{zb}"><testcase classname="{zb}" name="transposes" time="1">{flaky_pass + ran1}</testcase></testsuite></testsuites>'
+    for name, folder, what in (("pce4", "pc-results-macos-base-user-1", "a base leg's folder"),
+                               ("pce8", "stray/pc-results-macos-head-user-1", "a same-named leg folder one level down"),
+                               ("pce5", "pc-results-macos-head-user-2", "the folder of no planned leg, its record naming leg 1")):
+        r, (rc, out) = pc_e2e(name, 1, [(1, 1, 1, ["transposes"], [[("transposes", failed_twice)]], ""),
+                                        (2, 2, 1, ["other"], [[("other", ran1)]], "")] if name != "pce5" else
+                              [(1, 1, 1, ["transposes"], [[("transposes", failed_twice)]], "")],
+                              extra_dirs=[(folder, stray_meta, stray_xml)])
+        check(f"{what} whose meta.env claims head leg 1: no retry from it, no row changed, FAIL, exit 1",
+              (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])], r["unread"],
+               "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc), ("FAIL", ["fail"], [], True, 1))
+    # The leg only one level down (gh run download -p without merging nests each artifact): it is
+    # not the folder pc.py read, so it gives no retry. read_runs names leg 1's sub-runs and no folder
+    # here has them: the leg is unread and its retries unknown, so a failure known as `flaky:`
+    # (needing a passing retry) reads UNKNOWN, neither KNOWN nor a fault found.
+    shutil.copytree(os.path.join(d, "pce3"), os.path.join(d, "pce9"))
+    os.rename(os.path.join(d, "pce9", "pc-results-macos-head-user-1"), os.path.join(d, "pce9", "nest"))
+    os.makedirs(os.path.join(d, "pce9", "pc-results-macos-head-user-1"))
+    os.rename(os.path.join(d, "pce9", "nest"), os.path.join(d, "pce9", "pc-results-macos-head-user-1", "pc-results-macos-head-user-1"))
+    r = {x["row"]: x for x in platform_results(os.path.join(d, "pce9"), commit)}["macos"]
+    json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a leg read_runs names whose folder is not here: no retry, the leg unread, UNKNOWN, exit 2 (pce3 read flat is KNOWN, exit 0)",
+          (r["status"], r["retries"].get(tn, []), any("leg 1" in u and "not read" in u for u in r.get("unread", [])),
+           "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, rc), ("FAIL", [], True, True, 2))
+    # The same leg with its folder and meta.env here but no JUnit report: it was not read either.
+    shutil.copytree(os.path.join(d, "pce3"), os.path.join(d, "pce13"))
+    os.remove(os.path.join(d, "pce13", "pc-results-macos-head-user-1", "junit.xml"))
+    r = {x["row"]: x for x in platform_results(os.path.join(d, "pce13"), commit)}["macos"]
+    json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a leg whose folder arrived without its JUnit report: no retry, the leg unread, UNKNOWN, exit 2",
+          (r["status"], r["retries"].get(tn, []), any("leg 1" in u and "not read" in u for u in r.get("unread", [])),
+           "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, "leg 1 of the platform checks was not read" in out, rc),
+          ("FAIL", [], True, True, True, 2))
+    # A leg read_runs names with no sub-run that missing_legs does not name (a report pc.py could not
+    # write) is not read either: the summary does not call the unit KNOWN, though every failure is
+    # listed and leg 1 gives its passing retry (pce3 read whole is KNOWN, exit 0).
+    shutil.copytree(os.path.join(d, "pce3"), os.path.join(d, "pce14"))
+    vt = os.path.join(d, "pce14", "pc-report", "verdicts.tsv")
+    lines = open(vt).read().splitlines()
+    open(vt, "w").write("\n".join(lines[:1] + [re.sub(r"\t[^\t]*$", "\t1=0,1;2=", l) for l in lines[1:]]) + "\n")
+    r = {x["row"]: x for x in platform_results(os.path.join(d, "pce14"), commit)}["macos"]
+    json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a leg read_runs names with no sub-run and missing_legs does not name: unread, the unit not KNOWN, exit 2",
+          (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])], any("leg 2" in u for u in r.get("unread", [])),
+           "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), ("FAIL", ["fail", "pass"], True, False, 2))
+    # The same leg with one case's time unparsable (its sub-runs all there): it is not read whole, so
+    # its passing retry is not read and the summary does not call the unit KNOWN (the code before read
+    # FAIL, exit 1, with nothing unread, while that leg was dropped silently).
+    shutil.copytree(os.path.join(d, "pce3"), os.path.join(d, "pce15"))
+    jx = os.path.join(d, "pce15", "pc-results-macos-head-user-1", "junit.xml")
+    text = open(jx).read()
+    assert 'time="1"' in text, "pce15: pce3's leg 1 report has no time attribute to spoil"
+    open(jx, "w").write(text.replace('time="1"', 'time="1x"', 1))
+    r = {x["row"]: x for x in platform_results(os.path.join(d, "pce15"), commit)}["macos"]
+    json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a leg one of whose cases has a time that does not parse: unread, no retry, the unit not KNOWN, exit 2",
+          (r["status"], r["retries"].get(tn, []), any("leg 1" in u and "not read" in u for u in r.get("unread", [])),
+           "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), ("FAIL", [], True, False, 2))
+    # A case with no classname inside nested suites: pc.py names it by each suite that holds it (here
+    # pi-shell::outer::transposes, FLAKY, in sub-run 0), this reader by its direct suite (the binary
+    # of `<zb>@stress-1`, so it would read as tn, whose own case failed). It cannot be matched to the
+    # producer's name, so its leg is unread: its passing retry is never credited to tn, and the unit
+    # is not KNOWN (it read KNOWN, exit 0, before), though pc.py accepted the leg (read_runs 1=0).
+    outer = "pi-shell::outer"
+    nested_xml = (f'<testsuites><testsuite name="{outer}"><testsuite name="{zb}@stress-1">'
+                  f'<testcase name="transposes" time="1">{flaky_pass + ran1}</testcase></testsuite>'
+                  f'<testcase classname="{zb}" name="transposes" time="1"><failure message="x"/></testcase>'
+                  '</testsuite></testsuites>')
+    open(known_file, "w").write(flaky_entry + f"macos\trunner\tpi-shell\t{outer}::transposes\tthe host\n"
+                                "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    r, (rc, out) = pc_e2e("pce16", 1, [(1, 1, 1, {outer: ["transposes"], zb: ["transposes"]}, nested_xml, ""),
+                                       (2, 2, 1, ["other"], [[("other", ran1)]], "")])
+    rr = [l.split("\t")[-1] for l in open(os.path.join(d, "pce16", "pc-report", "verdicts.tsv")).read().splitlines()[1:]]
+    check("a classname-less case in nested suites, which pc.py accepts: the leg unread, no retry for tn, not KNOWN, exit 2",
+          (rr, r["status"], sorted(r["failures"]), r["retries"].get(tn, []),
+           any("leg 1" in u and "not read" in u for u in r.get("unread", [])), "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc),
+          (["1=0;2=0"], "FAIL", sorted([f"{outer}::transposes", tn]), [], True, False, 2))
+    # The same case alone (Claude's probe): pc.py names it pi-shell::outer::transposes in sub-run 0,
+    # which its list does not select, so pc.py discards the leg (LEG_EXTRA, read_runs `1=`), and this
+    # reader never reads it.
+    alone_xml = (f'<testsuites><testsuite name="{outer}"><testsuite name="{zb}@stress-1">'
+                 f'<testcase name="transposes" time="1">{flaky_pass + ran1}</testcase></testsuite></testsuite></testsuites>')
+    r, (rc, out) = pc_e2e("pce17", 1, [(1, 1, 1, ["transposes"], alone_xml, ""), (2, 2, 1, ["other"], [[("other", ran1)]], "")])
+    rr = [l.split("\t")[-1] for l in open(os.path.join(d, "pce17", "pc-report", "verdicts.tsv")).read().splitlines()[1:]]
+    check("the same case alone: pc.py discards the leg (its list does not select the name it gives), read_runs 1=, unread, exit 2",
+          (rr, r["status"], r["retries"], any("reported tests its own list did not select" in u for u in r.get("unread", [])),
+           "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), (["1=;2=0"], "UNKNOWN", {}, True, False, 2))
+    open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    # A passing row with a leg not read: no known entry is listed for removal on that evidence (its
+    # test is in the report's inventory, only the leg's timings are missing), and the run exits 0.
+    r, (rc, out) = pc_e2e("pce12", 1, [(1, 1, 1, ["transposes"], [[("transposes", ran1)]], ""),
+                                       (2, 2, 1, ["other"], [[("other", ran1)]], "")])
+    check("a passing row with every leg read lists no flaky entry for removal (the control), exit 0",
+          (r["status"], "Known-failure entries to remove" in out, rc), ("PASS", False, 0))
+    os.remove(os.path.join(d, "pce12", "pc-results-macos-head-user-1", "meta.env"))
+    r = {x["row"]: x for x in platform_results(os.path.join(d, "pce12"), commit)}["macos"]
+    json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a passing row with a leg not read lists no entry for removal, stays PASS, exit 0",
+          (r["status"], "no longer in its unit" in out, "Known-failure entries to remove" in out, rc), ("PASS", False, False, 0))
+    # A meta.env that names no leg or no platform outside any leg folder is ignored likewise.
+    for name, extra, what in (("pce10", "platform=macos\ntree=head\nwho=user\n", "no leg"),
+                              ("pce11", "tree=head\nwho=user\nleg=1\n", "no platform")):
+        r, (rc, out) = pc_e2e(name, 1, [(1, 1, 1, ["transposes"], [[("transposes", failed_twice)]], ""),
+                                        (2, 2, 1, ["other"], [[("other", ran1)]], "")],
+                              extra_dirs=[("stray", extra, stray_xml)])
+        check(f"a head meta.env with {what} outside any leg folder: ignored, the real leg's retry only, FAIL, exit 1",
+              (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])], "stray" in r["note"] + str(r["unread"]),
+               "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc), ("FAIL", ["fail"], False, True, 1))
+    # One case identity on both sides. A suite named @stress-bad is sub-run 0 to pc.py, where it names
+    # the test a second time: the leg contradicts itself and none of it is read (no retry credited).
+    r, (rc, out) = pc_e2e("pce6", 1, [(1, 1, 1, ["transposes"], [(zb, [("transposes", flaky_pass + ran1)]),
+                                                                 (f"{zb}@stress-bad", [("transposes", failed_twice)])], ""),
+                                      (2, 2, 1, ["other"], [[("other", ran1)]], "")])
+    check("a test named twice in one sub-run (a suite @stress-bad beside its plain suite): UNKNOWN, the leg named, no retry read",
+          (r["status"], "reported a test twice in one repeat" in r["note"] or any("twice" in u for u in r.get("unread", [])),
+           r["retries"], "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, rc), ("UNKNOWN", True, {}, True, 2))
+    # A stress case with no classname is named by its suite less @stress-N, on both sides.
+    r, (rc, out) = pc_e2e("pce7", 2, [(1, 1, 2, ["transposes"], [[("transposes", failed_twice)], [("transposes", flaky_pass + ran1)]], ""),
+                                      (2, 2, 2, ["other"], [[("other", ran1)], [("other", ran1)]], "")], classname=False)
+    check("stress cases with no classname keep their retries: KNOWN, exit 0",
+          (r["status"], [x["outcome"] for x in r["retries"].get(tn, [])], "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc),
+          ("FAIL", ["fail", "pass"], True, 0))
+    # A report from before read_runs: its retries are not read, so a failure whose known entry is
+    # `flaky:` (it needs a passing retry) reads UNKNOWN, not KNOWN, whatever the raw reports hold.
+    os.makedirs(os.path.join(d, "pcold", "pc-report"))
+    os.makedirs(os.path.join(d, "pcold", "pc-results-macos-head-user-1"))
+    write("pcold/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
+    write("pcold/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\tmissing_legs\nmacos\thead\tuser\tFAIL (1 failed: x) run=2 ignored=0\t\n")
+    write("pcold/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+          f"macos\thead\tuser\t{zb}\ttransposes\tFAIL\t1/2\t0\t1\t0\t0\nmacos\thead\tuser\t{zb}\tother\tPASS\t2/2\t0\t0\t0\t0\n")
+    write("pcold/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n")
+    write("pcold/pc-results-macos-head-user-1/junit.xml", "<testsuites>" + "".join(
+        f'<testsuite name="{zb}@stress-{i}"><testcase classname="{zb}" name="transposes" time="1">{c}</testcase>'
+        f'<testcase classname="{zb}" name="other" time="1">{ran1}</testcase></testsuite>'
+        for i, c in enumerate([failed_twice, flaky_pass + ran1])) + "</testsuites>")
+    r = {x["row"]: x for x in platform_results(os.path.join(d, "pcold"), commit)}["macos"]
+    json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a report with no read_runs column: no retry read, a flaky-listed failure reads UNKNOWN, exit 2",
+          (r["status"], r["retries"], "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, "no read_runs" in out, rc),
+          ("FAIL", {}, True, True, 2))
     # A case with nextest's retry elements and no record of them is UNKNOWN by name (the reading of the
     # elements planted broken, as for parse_junit).
     g = globals()
