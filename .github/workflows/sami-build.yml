@@ -18,8 +18,9 @@ name: Build sami branch
 #      the lock current and builds.
 #   3. Fast-forward sami to exactly that commit.
 #   4. The push to sami runs only publish; it never rebuilds. Releases use
-#      that run's attested archives and complete attested notes, unchanged.
-#      See publish's shared-action limitation and manual procedure below.
+#      that run's attested archives, their sidecars and complete attested
+#      notes, unchanged. See publish's shared-action limitation and manual
+#      procedure below.
 # For a pushed sami commit that carries this file and
 # .github/sami/release-candidate.sh as they are here: with no green
 # release-candidate run of that commit, publish fails and publishes nothing. An
@@ -292,12 +293,13 @@ jobs:
     if: ${{ !cancelled() && github.ref != 'refs/heads/sami' && needs.version.result == 'success' && needs.bazel_lock.outputs.lock != 'regenerated' }}
     cache-mode: write
     # Each leg sets the id of its own mise-* artifact, which the attest job
-    # downloads by id. The other leg's output is empty, and an empty output
-    # is not set and does not clear the first leg's value (GitHub's workflow
-    # syntax, "Using Job Outputs in a Matrix Job").
+    # downloads by id. The other legs' outputs are empty, and an empty output
+    # is not set and does not clear the value its own leg set (GitHub's
+    # workflow syntax, "Using Job Outputs in a Matrix Job").
     outputs:
       mise-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}
       mise-darwin-arm64-artifact-id: ${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
+      mise-linux-arm64-artifact-id: ${{ matrix.target == 'linux-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
     env:
       # The release build cache. The restore and save steps must name the
       # same paths. The bounds keep one entry per target small next to
@@ -308,12 +310,14 @@ jobs:
       # to release-candidate saves a new entry per target (the key ends in the
       # commit, and GitHub never overwrites a key), and release_cache_prune
       # then deletes the entries it supersedes. So on release-candidate the
-      # cache holds one entry per target, about 1.40 GB for linux-x64 and
-      # 0.95 GB for darwin-arm64 (about 2.35 GB), and up to twice that in the
-      # minutes between a save and the prune; sami, where nothing is built,
-      # holds none. Without the prune the ref would gain about 2.35 GB a
-      # push, and past 10 GB GitHub deletes the least recently used entries
-      # of every workflow in the repository.
+      # cache holds one entry per target: 1.69 GB for linux-x64 and 1.64 GB
+      # for darwin-arm64 (gh cache list, 2026-12-16), and linux-arm64's, which
+      # no run had saved when that target was added; each is held to the
+      # bounds below. It holds up to twice that in the minutes between a save
+      # and the prune; sami, where nothing is built, holds none. Without the
+      # prune the ref would gain an entry per target each push, and past
+      # 10 GB GitHub deletes the least recently used entries of every
+      # workflow in the repository.
       RELEASE_CACHE_PATHS: |
         ~/.cache/omp-release-bazel
         ~/.cargo/registry/index
@@ -334,6 +338,14 @@ jobs:
           - runner: macos-15
             target: darwin-arm64
             native_targets: darwin-arm64
+          # linux-arm64 builds on GitHub's arm64 runner, so the smoke test
+          # below runs the binary on the architecture it ships for. Its addon
+          # is //:natives-linux-arm64, the one upstream's omp-linux-arm64
+          # carries (upstream cross-builds it on x64, then smoke-tests the
+          # binary on ubuntu-24.04-arm).
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            native_targets: linux-arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -441,8 +453,8 @@ jobs:
           if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
           (cd release && "${sum[@]}" "${asset}.tar.gz" >"${asset}.tar.gz.sha256")
           cat "release/${asset}.tar.gz.sha256"
-      # The attest job attests these files, by this artifact's id, once both
-      # legs have uploaded them.
+      # The attest job attests these files, by this artifact's id, once every
+      # leg has uploaded them.
       - name: Upload the archive and its sidecar
         id: upload-mise
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -530,17 +542,17 @@ jobs:
 
   attest:
     # The only job that can sign: no other job, and not the workflow, holds
-    # id-token: write. It attests the archives and their sidecars that both
-    # legs of release_binary uploaded, and the release notes carry uploaded,
-    # once all three succeeded, and runs no repository code: no checkout and
-    # no run step, only actions/download-artifact and
+    # id-token: write. It attests the archives and their sidecars that the
+    # three legs of release_binary uploaded, and the release notes carry
+    # uploaded, once all four succeeded, and runs no repository code: no
+    # checkout and no run step, only actions/download-artifact and
     # actions/attest-build-provenance, pinned by commit. It downloads the
-    # three artifacts by the ids their upload steps gave: a job of this run
+    # four artifacts by the ids their upload steps gave: a job of this run
     # can delete an artifact and upload another under its name, but not
     # under its id, so what it attests is what carry and release_binary
     # uploaded. Each file has its own attest step, so a missing file fails
     # this job and the candidate run is red before sami moves. Harness cases
-    # W39 to W67
+    # W39 to W67 and W70 to W72
     # (.github/sami/tests/run.sh) keep it so. It runs only on a push to
     # release-candidate, so the public transparency log gets no trial entries.
     # This if: does not keep a dispatch run's files out of a release: GitHub
@@ -567,7 +579,7 @@ jobs:
       - name: Download the archives and the release notes
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }},${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }}
+          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }},${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }},${{ needs.release_binary.outputs.mise-linux-arm64-artifact-id }}
           path: ${{ runner.temp }}/attest
       # One step per file: a subject-path that matches no file fails its
       # step ("Could not find subject at path", actions/attest's
@@ -589,6 +601,14 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/attest/mise-darwin-arm64/*.tar.gz.sha256
+      - name: Attest the linux-arm64 archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/attest/mise-linux-arm64/*.tar.gz
+      - name: Attest the linux-arm64 sidecar
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/attest/mise-linux-arm64/*.tar.gz.sha256
       - name: Attest the release notes
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -671,15 +691,15 @@ jobs:
   publish:
     # A push to sami runs only this job, and it builds nothing. It takes the
     # green sami-build run of release-candidate at the same commit, downloads
-    # that run's archives and release notes, and publishes them only after
-    # .github/sami/release-candidate.sh checks that each one is a file that
-    # run attested (its attest job, on the push, signed by sami-build.yml at
-    # refs/heads/release-candidate) and that there is exactly one archive per
-    # release target. A red release_binary or attest leaves the candidate
-    # run red, so no run is found and nothing is published; sami-checks.yml's
-    # run, the Rust tests among it, is not read. The checkout has the tags:
-    # the check names the newest release, which the candidate's notes must
-    # name.
+    # that run's archives, their sidecars and the release notes, and
+    # publishes them only after .github/sami/release-candidate.sh checks that
+    # each one is a file that run attested (its attest job, on the push,
+    # signed by sami-build.yml at refs/heads/release-candidate) and that there
+    # is exactly one archive and its sidecar per release target. A red
+    # release_binary or attest leaves the candidate run red, so no run is
+    # found and nothing is published; sami-checks.yml's run, the Rust tests
+    # among it, is not read. The checkout has the tags: the check names the
+    # newest release, which the candidate's notes must name.
     # The complete UTF-8 release body is the verified carry-notes.md file:
     # Previous release first, then Automated build and Commit information,
     # carry findings and disclosures. No prefix or suffix may be added.
@@ -687,15 +707,16 @@ jobs:
     # support both tag-first creation and body_path without shell interpolation.
     # Until both are available, use the approved manual procedure:
     # 1. Download the same candidate run's artifacts and run the checks above
-    #    on the exact built commit. Use the two archives and carry-notes.md
-    #    copied into candidate/publish/ by release-candidate.sh verify.
+    #    on the exact built commit. Use the archives, their sidecars and
+    #    carry-notes.md copied into candidate/publish/ by release-candidate.sh
+    #    verify.
     # 2. Compare the release tag's peeled commit with that exact built commit.
     #    If the tag exists elsewhere, stop; never move an existing tag. If it
     #    is absent, create it at that exact commit before creating the release.
     # 3. Use a token authorized for workflow-changing releases. With $tag from
     #    verify's tag output and $pub the directory of its notes_path output:
-    #    gh release create "$tag" "$pub/"*.tar.gz --verify-tag \
-    #      --title "sami build $tag" --notes-file "$pub/carry-notes.md"
+    #    gh release create "$tag" "$pub/"*.tar.gz "$pub/"*.tar.gz.sha256 \
+    #      --verify-tag --title "sami build $tag" --notes-file "$pub/carry-notes.md"
     # 4. If the job published a wrong body, record that ORIGINAL body's SHA256
     #    BEFORE replacing it with:
     #    gh release edit "$tag" --notes-file "$pub/carry-notes.md"
@@ -720,7 +741,7 @@ jobs:
     env:
       CANDIDATE_BRANCH: release-candidate
       # release_binary's matrix targets: one archive of each is published.
-      RELEASE_TARGETS: linux-x64 darwin-arm64
+      RELEASE_TARGETS: linux-x64 darwin-arm64 linux-arm64
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

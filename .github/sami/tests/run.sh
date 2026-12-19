@@ -1883,9 +1883,9 @@ ccrun CC-legacy-reason-required 2 bad-allow
 # takes the artifacts its upload steps made, not whatever a job of this run
 # uploaded under their names later. Its if: is exactly the push to
 # release-candidate test; its one block-style artifact-ids line names exactly
-# carry's notes-artifact-id and release_binary's two mise-*-artifact-id
+# carry's notes-artifact-id and release_binary's three mise-*-artifact-id
 # outputs, which are those jobs' upload steps' artifact ids; and each of the
-# five release files (two archives, two sidecars, the notes) has an
+# seven release files (three archives, three sidecars, the notes) has an
 # attest-build-provenance step of its own whose one subject-path names it,
 # with no step if: and no continue-on-error, so a missing file fails the
 # job; and it has no line that is not a key, which YAML would fold into the
@@ -2030,7 +2030,7 @@ cache_lint() {
 					echo "attest has continue-on-error, so a failed attest step would not fail the job: $(printf '%s\n' "$coe" | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }')"
 					ok=0
 				fi
-				# The download's artifact-ids name the three ids the upload steps
+				# The download's artifact-ids name the four ids the upload steps
 				# gave, each once and by its needs output, in one block-style line
 				# with no quote and no #: inside quotes, " #" is part of the value
 				# (download-artifact reads "<id> #" as <id>), not a comment.
@@ -2043,7 +2043,7 @@ cache_lint() {
 					ok=0
 				else
 					bad="$(printf '%s\n' "$idl" | sed -E 's/^ +artifact-ids[[:space:]]*:[[:space:]]*//' | tr ',' '\n' | awk '
-						BEGIN { want["needs.carry.outputs.notes-artifact-id"]; want["needs.release_binary.outputs.mise-linux-x64-artifact-id"]; want["needs.release_binary.outputs.mise-darwin-arm64-artifact-id"] }
+						BEGIN { want["needs.carry.outputs.notes-artifact-id"]; want["needs.release_binary.outputs.mise-linux-x64-artifact-id"]; want["needs.release_binary.outputs.mise-darwin-arm64-artifact-id"]; want["needs.release_binary.outputs.mise-linux-arm64-artifact-id"] }
 						{ sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
 						/^\$\{\{[ \t]*needs\.[A-Za-z0-9_-]+\.outputs\.[A-Za-z0-9_-]+[ \t]*\}\}$/ { n = $0; sub(/^\$\{\{[ \t]*/, "", n); sub(/[ \t]*\}\}$/, "", n); if (n in want) seen[n]++; else print "OTHER\t" $0; next }
 						{ print "LITERAL\t" $0 }
@@ -2057,7 +2057,8 @@ cache_lint() {
 				# Those outputs are the artifact ids of the upload steps.
 				for d in "carry	      notes-artifact-id: \${{ steps.upload-notes.outputs.artifact-id }}	upload-notes" \
 					"release_binary	      mise-linux-x64-artifact-id: \${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise" \
-					"release_binary	      mise-darwin-arm64-artifact-id: \${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise"; do
+					"release_binary	      mise-darwin-arm64-artifact-id: \${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise" \
+					"release_binary	      mise-linux-arm64-artifact-id: \${{ matrix.target == 'linux-arm64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise"; do
 					IFS=$'\t' read -r dj dl ds <<<"$d"
 					awk -v j="  $dj:" '$0 == j { on = 1; next } on && (/^  [A-Za-z_][A-Za-z0-9_-]*:$/ || /^[^ #]/) { exit } on' "$wf" >"$scratch/out.yml"
 					if ! grep -qxF "$dl" "$scratch/out.yml" || ! awk -v id="        id: $ds" 'function f() { if (hit && !done) { printf "%s", s; done = 1 } s = ""; hit = 0 } /^      - / { f() } { s = s $0 "\n"; if ($0 == id) hit = 1 } END { f() }' "$scratch/out.yml" | grep -qE '^        uses: actions/upload-artifact@[0-9a-f]{40}( +#.*)?$'; then
@@ -2082,13 +2083,13 @@ cache_lint() {
 					{ s = s $0 "\n"; l[++k] = $0 }
 					END { flush() }')"
 				bad="$(printf '%s\n' "$subj" | awk -F'\t' '
-					BEGIN { t = "${{ runner.temp }}/attest/"; want[t "mise-linux-x64/*.tar.gz"]; want[t "mise-linux-x64/*.tar.gz.sha256"]; want[t "mise-darwin-arm64/*.tar.gz"]; want[t "mise-darwin-arm64/*.tar.gz.sha256"]; want[t "release-notes/carry-notes.md"] }
+					BEGIN { t = "${{ runner.temp }}/attest/"; want[t "mise-linux-x64/*.tar.gz"]; want[t "mise-linux-x64/*.tar.gz.sha256"]; want[t "mise-darwin-arm64/*.tar.gz"]; want[t "mise-darwin-arm64/*.tar.gz.sha256"]; want[t "mise-linux-arm64/*.tar.gz"]; want[t "mise-linux-arm64/*.tar.gz.sha256"]; want[t "release-notes/carry-notes.md"] }
 					$1 == "MULTI" { print "MULTI\t" $2; next }
 					$1 == "PATH" { if ($2 in want) seen[$2]++; else print "EXTRA\t" $2 }
 					END { for (w in want) if (seen[w] != 1) print "MISSING\t" w "\t" (seen[w] + 0) }')"
 				printf '%s\n' "$bad" | awk -F'\t' '
 					$1 == "MULTI" { sub(/^ +/, "", $2); printf "attest has an attest-build-provenance step that does not give one subject-path on its line, so a missing file might not fail it: [%s]\n", $2 }
-					$1 == "EXTRA" { printf "attest attests [%s], which is not one of the release'"'"'s five files\n", $2 }
+					$1 == "EXTRA" { printf "attest attests [%s], which is not one of the release'"'"'s seven files\n", $2 }
 					$1 == "MISSING" { printf "attest has %d attest steps of its own for [%s], not 1, so that file could be missing and the run still green\n", $3, $2 }'
 				[ -z "$bad" ] || ok=0
 			fi
@@ -2099,7 +2100,7 @@ cache_lint() {
 				echo "release_cache_prune: no action; no listed interpreter or downloader, git, ./, ../ or .github/ path or GITHUB_WORKSPACE; each gh call names actions/caches or gh cache outside a comment"
 			fi
 			if [ "$ok" = 1 ] && [ "$job" = attest ]; then
-				echo "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' three ids; one attest step per release file"
+				echo "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' four ids; one attest step per release file"
 			fi
 		fi
 		[ "$ok" = 1 ] || rc=1
@@ -2238,15 +2239,17 @@ wlint W38-release-binary-save-on-sami 1 'release_binary saves a cache on an even
 # permission other than read or none. attest runs only on a push to
 # release-candidate (W54 without the event test, W55 with ||), downloads
 # exactly the upload steps'
-# three ids by their needs outputs (W56 another output, W57 a literal id),
-# which are the upload steps' artifact ids (W60), and attests each release
-# file in a step of its own with one path (W58 two paths in one step, W59 the
-# notes' step gone), with no step skipped by an if: (W61) or let fail by
-# continue-on-error (W62), no line that YAML would fold into the if: (W63),
-# the artifact-ids (W64) or a subject-path (W65), and no quote or # on the
-# artifact-ids line (W66 " #,<id>" inside quotes, W67 the quoted value
-# continued on a line that starts with #).
-wlint W39-attest-rule 0 "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' three ids; one attest step per release file" '' ''
+# four ids by their needs outputs (W56 another output, W57 a literal id,
+# W71 the linux-arm64 id left out), which are the upload steps' artifact ids
+# (W60, W72 release_binary without its linux-arm64 output), and attests each
+# release file in a step of its own with one path (W58 two paths in one step,
+# W59 the notes' step gone, W70 the linux-arm64 archive's step gone), with no
+# step skipped by an if: (W61) or let fail by continue-on-error (W62), no
+# line that YAML would fold into the if: (W63), the artifact-ids (W64) or a
+# subject-path (W65), and no quote or # on the artifact-ids line (W66
+# " #,<id>" inside quotes, W67 the quoted value continued on a line that
+# starts with #).
+wlint W39-attest-rule 0 "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' four ids; one attest step per release file" '' ''
 wlint W40-attest-checkout 1 'attest uses an action other than actions/download-artifact and actions/attest-build-provenance pinned by commit, so it could run member code: \[      - uses: actions/checkout@' 's|^      - name: Download the archives and the release notes$|      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n&|' ''
 wlint W41-attest-run-step 1 'attest has a run step, so it could run member code: \[      - run: bash \.github/sami/carry-check\.sh\]' 's|^      - name: Download the archives and the release notes$|      - run: bash .github/sami/carry-check.sh\n&|' ''
 wlint W42-attest-download-of-another-run 1 'attest names another run, repository or token, so it could attest files this run did not build: \[          run-id: 1\]' '/^  attest:$/,/^  release_cache_prune:$/s|^          path: \${{ runner.temp }}/attest$|&\n          run-id: 1|' ''
@@ -2275,6 +2278,9 @@ wlint W64-attest-artifact-ids-folded 1 'attest has a line that is not a key, whi
 wlint W65-attest-subject-path-folded 1 'attest has a line that is not a key, which YAML folds into the value of the key above it: \[            ,\$\{\{ runner\.temp \}\}/attest/mise-\*/\*\.tar\.gz\]' 's|^          subject-path: \${{ runner.temp }}/attest/release-notes/carry-notes.md$|&\n            ,${{ runner.temp }}/attest/mise-*/*.tar.gz|' ''
 wlint W66-attest-artifact-ids-quoted-hash 1 "attest's artifact-ids line has a quote or a #, and inside quotes \" #\" is part of the value, so this lint cannot read which ids it downloads: \\[          artifact-ids: \"\\\$\\{\\{ needs\\.carry\\.outputs\\.notes-artifact-id \\}\\},.* #,12345\"\\]" '/^  attest:$/,/^  release_cache_prune:$/s/^          artifact-ids: \(.*\)$/          artifact-ids: "\1 #,12345"/' ''
 wlint W67-attest-artifact-ids-quoted-hash-folded 1 "attest's artifact-ids line has a quote or a #, and inside quotes \" #\" is part of the value, so this lint cannot read which ids it downloads: \\[          artifact-ids: \"\\\$\\{\\{ needs\\.carry\\.outputs\\.notes-artifact-id \\}\\},.*artifact-id \\}\\}\\]" '/^  attest:$/,/^  release_cache_prune:$/s/^          artifact-ids: \(.*\)$/          artifact-ids: "\1\n            #,12345"/' ''
+wlint W70-attest-linux-arm64-archive-step-gone 1 'attest has 0 attest steps of its own for \[\$\{\{ runner\.temp \}\}/attest/mise-linux-arm64/\*\.tar\.gz\], not 1, so that file could be missing and the run still green' '/^      - name: Attest the linux-arm64 archive$/,/^          subject-path: .*mise-linux-arm64\/\*\.tar\.gz$/d' ''
+wlint W71-attest-artifact-ids-without-linux-arm64 1 "attest's artifact-ids do not name \\[\\\$\\{\\{ needs\\.release_binary\\.outputs\\.mise-linux-arm64-artifact-id \\}\\}\\] exactly once" 's/,\${{ needs\.release_binary\.outputs\.mise-linux-arm64-artifact-id }}$//' ''
+wlint W72-release-binary-without-linux-arm64-output 1 "release_binary does not give attest its upload step's artifact id: it lacks \\[      mise-linux-arm64-artifact-id: " '/^      mise-linux-arm64-artifact-id: /d' ''
 
 # --- the candidate branch's name -------------------------------------------------
 # candidate_lint <dir>: every place that names the branch a release candidate

@@ -36,6 +36,21 @@ if [ "$1" = api ]; then cat "$STUB_RUNS"; exit 0; fi
 echo "stub gh: unexpected $*" >&2; exit 3
 GH
 chmod +x "$W/bin/gh"
+# sha256sum is the real one, except that with STUB_SWAP=<basename> the first
+# call that names that file replaces its bytes, before it hashes them
+# (STUB_SWAP_WHEN=before) or after (after): as another process could while
+# verify checks the file.
+REAL_SHA256SUM="$(command -v sha256sum)"; export REAL_SHA256SUM STUB_SWAP_DONE="$W/swapped"
+cat > "$W/bin/sha256sum" <<'SHA'
+#!/usr/bin/env bash
+hit=""
+for a in "$@"; do [ -n "${STUB_SWAP:-}" ] && [ "${a##*/}" = "$STUB_SWAP" ] && [ ! -e "$STUB_SWAP_DONE" ] && hit="$a"; done
+if [ -n "$hit" ] && [ "${STUB_SWAP_WHEN:-before}" = before ]; then : > "$STUB_SWAP_DONE"; printf 'replaced\n' > "$hit"; fi
+"$REAL_SHA256SUM" "$@"; rc=$?
+if [ -n "$hit" ] && [ "${STUB_SWAP_WHEN:-before}" = after ]; then : > "$STUB_SWAP_DONE"; printf 'replaced\n' > "$hit"; fi
+exit "$rc"
+SHA
+chmod +x "$W/bin/sha256sum"
 # The fixture repository reads no user or system git config: tag.gpgsign or
 # commit.gpgsign there would refuse or sign its tags and commits.
 export PATH="$W/bin:$PATH" STUB_LOG="$W/ghlog" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
@@ -45,13 +60,14 @@ git commit -q --allow-empty -m prev && git tag v18.18.6-sami.20261123-024918 && 
 git commit -q --allow-empty -m cand && SHA=$(git rev-parse HEAD)
 TAG=v18.18.7-sami.20261123-090000
 setup() { # fresh candidate dir
+  unset STUB_REFUSE STUB_OTHER STUB_PLANT STUB_RUN STUB_FOREIGN STUB_DISPATCH STUB_SIGNER_REF STUB_EMPTY STUB_GARBLED STUB_TWO STUB_SPLIT STUB_SPLIT2 STUB_SPLIT3 STUB_MUTATE STUB_SWAP STUB_SWAP_WHEN; rm -f "$STUB_SWAP_DONE"
   export RUNNER_TEMP="$W/rt"; rm -rf "$RUNNER_TEMP"; mkdir -p "$RUNNER_TEMP/candidate/release-notes"
   for t in linux-x64 darwin-arm64; do d="$RUNNER_TEMP/candidate/mise-$t"; mkdir -p "$d"; a="omp-$TAG-$t.tar.gz"
     head -c 4096 /dev/urandom > "$d/$a"; (cd "$d" && sha256sum "$a" > "$a.sha256"); done
   printf 'Previous release: v18.18.6-sami.20261123-024918 (%s).\n\nnotes body\n' "${PREVC:0:12}" > "$RUNNER_TEMP/candidate/release-notes/carry-notes.md"
   export GITHUB_OUTPUT="$W/out"; : > "$GITHUB_OUTPUT"; export GITHUB_STEP_SUMMARY="$W/sum"; : > "$GITHUB_STEP_SUMMARY"
   export GITHUB_REPOSITORY=o/r GITHUB_SHA="$SHA" CANDIDATE_BRANCH=release-candidate RUN_ID=4242 RELEASE_TARGETS="linux-x64 darwin-arm64"
-  unset STUB_REFUSE STUB_OTHER STUB_PLANT STUB_RUN STUB_FOREIGN STUB_DISPATCH STUB_SIGNER_REF STUB_EMPTY STUB_GARBLED STUB_TWO STUB_SPLIT STUB_SPLIT2 STUB_SPLIT3 STUB_MUTATE; : > "$STUB_LOG"
+  : > "$STUB_LOG"
 }
 case_() { # name want(0|1) msg-regex  -- runs verify in the repo
   local name="$1" want="$2" msg="$3" out rc ok=1
@@ -67,6 +83,18 @@ if grep -q "^tag=$TAG$" "$GITHUB_OUTPUT"; then
 else
   echo "FAIL V0-output-tag"; failn=$((failn+1))
 fi
+# The publisher gets each archive and its sidecar, byte for byte, by name, and
+# nothing else; publish/ holds them and the notes' copy, which body_path names.
+pub_ok() {
+  local d="$RUNNER_TEMP/candidate/publish" t f got want=""
+  for t in linux-x64 darwin-arm64; do want+="$d/omp-$TAG-$t.tar.gz"$'\n'"$d/omp-$TAG-$t.tar.gz.sha256"$'\n'; done
+  got="$(sed -n '/^files<<CANDIDATE_FILES_[0-9a-f]*$/,/^CANDIDATE_FILES_[0-9a-f]*$/p' "$GITHUB_OUTPUT" | sed '1d;$d')"
+  [ "$got" = "${want%$'\n'}" ] || return 1
+  got="$(cd "$d" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | paste -sd ' ' -)" || return 1
+  [ "$got" = "carry-notes.md omp-$TAG-darwin-arm64.tar.gz omp-$TAG-darwin-arm64.tar.gz.sha256 omp-$TAG-linux-x64.tar.gz omp-$TAG-linux-x64.tar.gz.sha256" ] || return 1
+  for t in linux-x64 darwin-arm64; do for f in "omp-$TAG-$t.tar.gz" "omp-$TAG-$t.tar.gz.sha256"; do cmp -s -- "$RUNNER_TEMP/candidate/mise-$t/$f" "$d/$f" || return 1; done; done
+}
+pub_ok && echo "PASS V0-publishes-archives-and-sidecars" || { echo "FAIL V0-publishes-archives-and-sidecars"; failn=$((failn+1)); }
 grep -c -- '--source-ref refs/heads/release-candidate' "$STUB_LOG" | sed 's/^/INFO verify calls with source-ref: /'
 grep -c -- '--deny-self-hosted-runners' "$STUB_LOG" | sed 's/^/INFO verify calls with deny-self-hosted: /'
 if [ "$(grep -c -- '--cert-identity https://github.com/o/r/.github/workflows/sami-build.yml@refs/heads/release-candidate ' "$STUB_LOG")" = 5 ]; then
@@ -114,6 +142,16 @@ setup; export STUB_GARBLED="carry-notes.md"; case_ V21-answer-jq-cannot-read 1 '
 # The notes change after gh verify accepted them: the copy that would be the
 # release body no longer has the digest of the verified bytes.
 setup; export STUB_MUTATE="carry-notes.md"; case_ V22-notes-changed-after-attestation 1 'the copy of carry-notes.md has sha256 [0-9a-f]{64}, not [0-9a-f]{64}'
+# A NUL in the sidecar's name field: bash drops it when it reads the line, so
+# the bytes, not the line bash reads, must be the checksum line.
+setup; d="$RUNNER_TEMP/candidate/mise-linux-x64"; a="omp-$TAG-linux-x64.tar.gz"; h="$(sha256sum "$d/$a" | cut -d ' ' -f 1)"; printf '%s  omp-%s\0-linux-x64.tar.gz\n' "$h" "$TAG" > "$d/$a.sha256"; case_ V24-sidecar-with-a-nul 1 'linux-x64\.tar\.gz\.sha256 is not exactly one line'
+# A sidecar replaced at the first point verify hashes it, before or after that
+# hash, is refused and nothing is handed to the publisher (the bytes it
+# publishes are the bytes it checked).
+setup; export STUB_SWAP="omp-$TAG-linux-x64.tar.gz.sha256" STUB_SWAP_WHEN=before; case_ V22-sidecar-replaced-before-its-checks 1 'linux-x64\.tar\.gz\.sha256 is not exactly one line'
+grep -q '^files' "$GITHUB_OUTPUT" && { echo "FAIL V22-nothing-published"; failn=$((failn+1)); } || echo "PASS V22-nothing-published"
+setup; export STUB_SWAP="omp-$TAG-darwin-arm64.tar.gz.sha256" STUB_SWAP_WHEN=after; case_ V23-sidecar-replaced-while-checked 1 'darwin-arm64\.tar\.gz\.sha256 changed while it was checked'
+grep -q '^files' "$GITHUB_OUTPUT" && { echo "FAIL V23-nothing-published"; failn=$((failn+1)); } || echo "PASS V23-nothing-published"
 # find
 fcase() { # name want msg json
   local name="$1" want="$2" msg="$3" out rc ok=1; printf '%s' "$4" > "$W/runs.json"; export STUB_RUNS="$W/runs.json"
