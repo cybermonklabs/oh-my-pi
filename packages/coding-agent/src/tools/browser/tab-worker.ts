@@ -1653,26 +1653,14 @@ async function createTrackedPage(
 	attach: { nearTargetId?: string } | undefined,
 	reportTarget: (targetId: string) => void,
 ): Promise<Page> {
-	let targetId: string;
-	if (attach) {
-		// Attached browsers may have no page or browser target yet. Create through
-		// the root CDP connection; the relay also uses nearTargetId to choose Chrome.
-		const params: Protocol.Target.CreateTargetRequest & { nearTargetId?: string } = {
-			url: "about:blank",
-			background: true,
-			nearTargetId: attach.nearTargetId,
-		};
-		({ targetId } = await browserConnection(browser).send("Target.createTarget", params));
-		reportTarget(targetId);
-	} else {
-		const session = await browser.target().createCDPSession();
-		try {
-			({ targetId } = await session.send("Target.createTarget", { url: "about:blank" }));
-			reportTarget(targetId);
-		} finally {
-			await session.detach().catch(() => undefined);
-		}
-	}
+	// Create through the root CDP connection: an attached browser may have no page or browser target yet, and
+	// `Browser#target()` can name another client's browser target (see createBrowserSession). The relay also uses
+	// nearTargetId to choose Chrome.
+	const params: Protocol.Target.CreateTargetRequest & { nearTargetId?: string } = attach
+		? { url: "about:blank", background: true, nearTargetId: attach.nearTargetId }
+		: { url: "about:blank" };
+	const { targetId } = await browserConnection(browser).send("Target.createTarget", params);
+	reportTarget(targetId);
 	const existing = browser.targets().find(target => privateTargetId(target) === targetId);
 	const target =
 		existing ??
@@ -2474,7 +2462,9 @@ export class WorkerCore {
 
 	async #browserHasTarget(browser: Browser, targetId: string): Promise<unknown> {
 		try {
-			return await browserConnection(browser).send("Target.getTargetInfo", { targetId });
+			const reply = await browserConnection(browser).send("Target.getTargetInfo", { targetId });
+			// The omp relay answers an id it does not have with its own browser target.
+			return reply.targetInfo.targetId === targetId ? reply : undefined;
 		} catch {
 			return undefined;
 		}

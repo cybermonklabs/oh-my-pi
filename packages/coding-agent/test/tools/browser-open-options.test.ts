@@ -20,6 +20,7 @@ import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import type { Browser, Page } from "puppeteer-core";
+import { chromiumWithDepartedClient, targetIdOf } from "../helpers/departed-browser-target";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -144,7 +145,13 @@ describe("browser open options CDP helpers", () => {
 			send,
 			detach: async () => undefined,
 		};
-		const browser = { target: () => ({ createCDPSession: async () => session }) } as unknown as Browser;
+		// The root connection names its own browser target; downloads are heard on a session attached to it.
+		const browser = {
+			_connection: {
+				send: async () => ({ targetInfo: { targetId: "own-browser-target", type: "browser" } }),
+				createSession: async () => session,
+			},
+		} as unknown as Browser;
 		const page = { frames: () => [{ _id: "frame" }], browserContext: () => ({}) } as unknown as Page;
 		const downloads = new DownloadManager(browser, page, "tab", { perTab, relay: false, notice: () => true });
 		const complete = async (
@@ -850,4 +857,48 @@ await Promise.withResolvers().promise;`;
 		tempDirs.push(path.dirname(download.path));
 		expect(await Bun.file(download.path).text()).toBe("export payload");
 	});
+
+	it("tracks downloads on a connection whose first listed browser target belongs to a client that left", async () => {
+		// A tab worker's connection lists the browser targets of the clients connected before it, another tab's
+		// worker's among them; once that tab closes, `Browser#target()` can name a target Chromium no longer has.
+		const payload = new TextEncoder().encode("download payload\n");
+		const server = Bun.serve({
+			port: 0,
+			fetch(request) {
+				if (new URL(request.url).pathname === "/file") {
+					return new Response(payload, {
+						headers: {
+							"content-type": "application/octet-stream",
+							"content-disposition": 'attachment; filename="fixture.bin"',
+						},
+					});
+				}
+				return new Response('<a id="download" href="/file">download</a>', {
+					headers: { "content-type": "text/html" },
+				});
+			},
+		});
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-download-test-"));
+		tempDirs.push(directory);
+		const departed = await chromiumWithDepartedClient();
+		try {
+			const page = await departed.browser.newPage();
+			await page.goto(server.url.href);
+			const downloads = new DownloadManager(departed.browser, page, targetIdOf(page.target()), {
+				perTab: true,
+				relay: false,
+				notice: () => true,
+			});
+			await downloads.enable(directory);
+			const waiting = downloads.wait();
+			await page.click("#download");
+			const download = await waiting;
+			expect(download.path).toBe(path.join(directory, "fixture.bin"));
+			expect(download.bytes).toBe(payload.byteLength);
+			await downloads.close();
+		} finally {
+			await departed.close();
+			server.stop(true);
+		}
+	}, 60_000);
 });

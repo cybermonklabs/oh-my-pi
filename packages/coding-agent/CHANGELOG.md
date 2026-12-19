@@ -113,6 +113,8 @@
 
 ### Fixed
 
+- Fixed browser tab opens and download waits failing with `No target with given id found` on a Chromium that another omp tab (or a tab worker replaced during a slow start) had just disconnected from: the browser-level session they opened went through puppeteer's `Browser#target()`, which can name another client's browser target; the tab worker now sends those commands on its root connection, and opens its download and user-agent sessions on its own browser target
+- Fixed a browser tab's forced close leaving its page open, and closing several tabs at once making later closes fail with `Browser target is not found`: the close opened a browser-target session per call, through puppeteer's `Browser#target()`, and now runs on the root CDP connection (port of [#19206](https://github.com/can1357/oh-my-pi/pull/19206) by [@tuschla](https://github.com/tuschla))
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

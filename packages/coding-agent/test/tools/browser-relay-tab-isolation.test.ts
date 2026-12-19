@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,7 +33,7 @@ import {
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
-import puppeteer, { type Browser, type Page, type Protocol } from "puppeteer-core";
+import puppeteer, { Browser, Connection, type Page, type Protocol } from "puppeteer-core";
 import { type FixtureRelayExtension, prepareRelayExtension } from "./browser-relay-fixture";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -1462,6 +1462,42 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 			await retried?.close();
 			await failed.close();
 			await page.close().catch(() => undefined);
+			await releaseBrowser(launched, { kill: true });
+		}
+	}, 30_000);
+
+	it("fails at once for a target that is gone from a relay, which answers an unknown id with its own target", async () => {
+		const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		if (!("browser" in launched)) throw new Error("Expected Chromium");
+		// The omp relay answers `Target.getTargetInfo` for an id it does not have with its own browser target.
+		const send = Connection.prototype.send;
+		const relayLike = spyOn(Connection.prototype, "send").mockImplementation(function (
+			this: Connection,
+			...args: Parameters<Connection["send"]>
+		) {
+			const [method, params] = args;
+			if (method === "Target.getTargetInfo" && (params as { targetId?: string } | undefined)?.targetId === "gone")
+				return Promise.resolve({ targetInfo: { targetId: "relay-browser", type: "browser" } }) as never;
+			return send.apply(this, args);
+		});
+		const waits = spyOn(Browser.prototype, "waitForTarget");
+		const worker = startWorker({
+			mode: "attach",
+			browserWSEndpoint: launched.wsEndpoint,
+			safeDir: getPuppeteerDir(),
+			uploadDir: "/tmp/omp-uploads-test",
+			page: { kind: "borrowed", targetId: "gone" },
+		});
+		try {
+			const outcome = await worker.outcome;
+			if (outcome.type !== "init-failed") throw new Error("Expected the attach to fail");
+			expect(outcome.error.message).toContain("Target gone is no longer available on the attached browser");
+			// No wait for a target the browser does not have.
+			expect(waits).not.toHaveBeenCalled();
+		} finally {
+			relayLike.mockRestore();
+			waits.mockRestore();
+			await worker.close();
 			await releaseBrowser(launched, { kill: true });
 		}
 	}, 30_000);
