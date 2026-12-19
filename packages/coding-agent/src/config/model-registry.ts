@@ -2846,12 +2846,17 @@ export class ModelRegistry {
 		};
 	}
 
+	/**
+	 * `readFor`, given only by an account read (`#rereadAccountRoster`), collects the credential the pass resolves
+	 * for each provider; the pass lands nothing when a provider's credential has changed by its commit.
+	 */
 	async #refreshRuntimeDiscoveries(
 		strategy: ModelRefreshStrategy,
 		providerFilter?: ReadonlySet<string>,
+		readFor?: Map<string, string | undefined>,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter);
+			await this.#runRuntimeDiscoveries(strategy, providerFilter, readFor);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -2862,7 +2867,11 @@ export class ModelRegistry {
 		}
 	}
 
-	async #runRuntimeDiscoveries(strategy: ModelRefreshStrategy, providerFilter?: ReadonlySet<string>): Promise<void> {
+	async #runRuntimeDiscoveries(
+		strategy: ModelRefreshStrategy,
+		providerFilter?: ReadonlySet<string>,
+		readFor?: Map<string, string | undefined>,
+	): Promise<void> {
 		// One cache connection for the whole pass: every provider manager reads
 		// (and may write) its row, which would otherwise reopen the database each time.
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
@@ -2883,7 +2892,7 @@ export class ModelRegistry {
 		const generations = new Map(this.#endpointGenerations);
 		const [configuredDiscoveryResults, landedBuiltInDiscovery] = await Promise.all([
 			configuredDiscoveriesPromise,
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, generations),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, generations, readFor),
 		]);
 		// Before merges ran in slices, a pass committed in the step in which its
 		// fetches resolved, so passes committed in the order their fetches resolved.
@@ -2950,6 +2959,10 @@ export class ModelRegistry {
 					: this.#applyHardcodedModelPolicies(discovered.map(merge));
 				if (epoch !== this.#compositionEpoch) continue;
 				await earlierCommits;
+				if (epoch !== this.#compositionEpoch) continue;
+				// An account read lands only for the credential it read for: after a login to another account or a
+				// logout, its list is the previous credential's.
+				if (readFor && !(await this.#credentialsStillCurrent(readFor))) return;
 				if (epoch !== this.#compositionEpoch) continue;
 				const snapshotChange = this.#commitRuntimeDiscoveries(
 					builtInDiscovery,
@@ -3382,6 +3395,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		generations: ReadonlyMap<string, number>,
+		readFor?: Map<string, string | undefined>,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
@@ -3389,6 +3403,7 @@ export class ModelRegistry {
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
+			readFor,
 		);
 		if (managerOptions.length === 0) {
 			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
@@ -3484,6 +3499,19 @@ export class ModelRegistry {
 		}
 	}
 
+	/** Whether each provider's discovery credential is still the one a pass resolved for it (`readFor`). */
+	async #credentialsStillCurrent(readFor: ReadonlyMap<string, string | undefined>): Promise<boolean> {
+		for (const [providerId, key] of readFor) {
+			const cacheProviderId = isCredentialScopedModelCacheProvider(providerId)
+				? undefined
+				: this.#resolveStartupModelCacheProviderId(providerId);
+			if ((await this.#resolveBuiltInDiscoveryApiKey(providerId, "offline", cacheProviderId, false)) !== key) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	/**
 	 * Resolve the GCP project id for Gemini CLI quota discovery from the stored
 	 * OAuth credential matched to the token in use. Used only as a fallback for
@@ -3502,6 +3530,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
+		readFor?: Map<string, string | undefined>,
 	): Promise<ModelManagerOptions<Api>[]> {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
@@ -3601,6 +3630,9 @@ export class ModelRegistry {
 				);
 			}),
 		);
+		for (const [index, descriptor] of standardProviderDescriptors.entries()) {
+			readFor?.set(descriptor.providerId, standardProviderKeys[index]);
+		}
 		const specialKeys = await Promise.all(
 			enabledSpecialProviderDescriptors.map(async descriptor => {
 				while (sliceExpired()) await nextSlice();
@@ -5048,7 +5080,7 @@ export class ModelRegistry {
 	 */
 	#rereadAccountRoster(providerName: string): void {
 		if (this.#owner) return;
-		const read = this.#refreshRuntimeDiscoveries("offline", new Set([providerName])).catch(error => {
+		const read = this.#refreshRuntimeDiscoveries("offline", new Set([providerName]), new Map()).catch(error => {
 			logger.warn("reading an account's model list again failed", {
 				provider: providerName,
 				error: error instanceof Error ? error.message : String(error),

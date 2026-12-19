@@ -553,6 +553,47 @@ describe("ModelRegistry runtime source cleanup", () => {
 			await registry.awaitBackgroundRefresh();
 			expect(registry.find(provider, "extension-cached")).toBeUndefined();
 		});
+
+		for (const read of ["an unload", "a registration that returns it"] as const) {
+			for (const change of ["a login to another account", "a logout"] as const) {
+				test(`the account read that ${read} starts lands nothing when ${change} comes first`, async () => {
+					using tempDir = TempDir.createSync("@omp-model-registry-held-read-");
+					const { registry, ids } = await accountsAtEndpoints(tempDir);
+					registry.registerProvider(provider, { baseUrl: gateway }, "ext://a");
+					await registry.awaitBackgroundRefresh();
+					// Hold the account read where it looks up account one's key.
+					const reached = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const peek = authStorage.keys.peek.bind(authStorage.keys);
+					let held = false;
+					const spy = vi.spyOn(authStorage.keys, "peek").mockImplementation(async (id, options) => {
+						const key = await peek(id, options);
+						if (id === provider && key === apiKey && !held) {
+							held = true;
+							reached.resolve();
+							await release.promise;
+						}
+						return key;
+					});
+					try {
+						if (read === "an unload") registry.clearSourceRegistrations("ext://a");
+						else registry.registerProvider(provider, { baseUrl: ownEndpoint }, "ext://b");
+						await reached.promise;
+						const login = change === "a login to another account";
+						authStorage.keys.setRuntime(provider, login ? otherAccountKey : "");
+						await registry.refreshProvider(provider, "offline");
+						const before = ids();
+						release.resolve();
+						await registry.awaitBackgroundRefresh();
+						const current = login ? ["account-1-endpoint-0"] : [];
+						expect({ before, after: ids() }).toEqual({ before: current, after: current });
+					} finally {
+						release.resolve();
+						spy.mockRestore();
+					}
+				});
+			}
+		}
 	});
 
 	test("extension rebinding discards discoveries removed from the model config", async () => {
