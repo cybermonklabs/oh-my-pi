@@ -283,7 +283,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 				recordRefusal?.(REFUSAL);
 		});
 
-		await session.prompt("Write some Rust code").catch(() => {});
+		await session.prompt("Write some Rust code", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect({ requests: requests.length, abortPending: session.isTtsrAbortPending }).toEqual({
@@ -301,7 +301,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 				count > 1 ? reply("Fixed") : unwrapReply(options?.signal),
 		});
 
-		await session.prompt("Write some Rust code");
+		await session.prompt("Write some Rust code", { origin: "outside" });
 		await session.waitForIdle();
 
 		expect(requests).toHaveLength(2);
@@ -381,7 +381,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			if (event.type === "ttsr_triggered") triggered.push(...event.rules.map(rule => rule.name));
 		});
 
-		await session.prompt("Write both files").catch(() => {});
+		await session.prompt("Write both files", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect({ requests: mock.calls.length, triggered }).toEqual({ requests: 1, triggered: [] });
@@ -400,7 +400,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			},
 		});
 
-		await session.prompt("Write some Rust code").catch(() => {});
+		await session.prompt("Write some Rust code", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect({ requests: requests.length, delivered: requests.some(request => request.includes(RULE_TEXT)) }).toEqual({
@@ -425,7 +425,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			ttsrManager: ttsr("always"),
 			respond: async (current, count, _model, _context, options) => {
 				if (count === 1) {
-					await current.followUp("Also check the tests");
+					await current.followUp("Also check the tests", undefined, { origin: "outside" });
 					return unwrapReply(options?.signal);
 				}
 				if (count === 2) {
@@ -470,12 +470,12 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const { session, requests } = createSession({
 			respond: async (current, count) => {
 				if (count > 1) return reply("Checked");
-				await current.followUp("Also check the tests");
+				await current.followUp("Also check the tests", undefined, { origin: "outside" });
 				return refuse(current);
 			},
 		});
 
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect({
@@ -494,7 +494,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			const { session, requests } = createSession({
 				respond: (current, count) => (count > 1 ? reply("Answered") : refuse(current)),
 			});
-			await session.prompt("Answer").catch(() => {});
+			await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 			await session.waitForIdle();
 			expect(requests).toHaveLength(1);
 
@@ -530,7 +530,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			},
 		});
 
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect({ requests: requests.length, relayed: requests[1]?.includes("A relayed request") }).toEqual({
@@ -540,7 +540,8 @@ describe("automatic continuations after a run's accepted refusal", () => {
 	});
 
 	// The same relayed message after an extension's own next-turn trigger in the same run: the relayed trigger takes its
-	// own turn, which carries both messages. Failure mode: it rides the automatic trigger's turn, which the refusal drops.
+	// own turn, which carries only the relayed message; the extension's note waits for the person's next prompt. Failure
+	// modes: the relayed message rides the automatic trigger's turn, which the refusal drops, or its turn carries the note.
 	it("starts the relayed message's turn when an automatic next-turn trigger came first", async () => {
 		const { session, requests } = createSession({
 			respond: async (current, count) => {
@@ -557,14 +558,21 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			},
 		});
 
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect({
 			requests: requests.length,
 			relayed: requests[1]?.includes("A relayed request"),
 			note: requests[1]?.includes("An extension's note"),
-		}).toEqual({ requests: 2, relayed: true, note: true });
+		}).toEqual({ requests: 2, relayed: true, note: false });
+
+		await session.prompt("Go on", { origin: "outside" });
+		await session.waitForIdle();
+		expect({ requests: requests.length, note: requests[2]?.split("An extension's note").length - 1 }).toEqual({
+			requests: 3,
+			note: 1,
+		});
 	});
 
 	// An extension's next-turn message (no origin) and a message a tool defers are input the session queued itself: sent
@@ -594,7 +602,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 				},
 			});
 
-			await session.prompt("Answer").catch(() => {});
+			await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 			await session.waitForIdle();
 
 			expect(requests).toHaveLength(1);
@@ -658,10 +666,10 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			reportRuntimeError: () => {},
 		});
 		armed = true;
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		if (sender !== "agent_end listener") {
-			await session.prompt("/again");
+			await session.prompt("/again", { origin: "outside" });
 			if (sender === "timer of a command") await timerSent.promise;
 		}
 		await session.waitForIdle();
@@ -678,7 +686,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			const { session, requests, NOTE } = await refusedWithSender(sender);
 			expect(requests).toHaveLength(1);
 
-			await session.prompt("Go on");
+			await session.prompt("Go on", { origin: "outside" });
 			await session.waitForIdle();
 			expect({ requests: requests.length, carried: requests[1]?.includes(NOTE) }).toEqual({
 				requests: 2,
@@ -706,7 +714,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			const { session, requests, NOTE } = await refusedWithSender(sender, "sendUserMessage");
 			expect(requests).toHaveLength(1);
 
-			await session.prompt("Go on");
+			await session.prompt("Go on", { origin: "outside" });
 			await session.waitForIdle();
 			expect({ requests: requests.length, carried: requests[1]?.includes(NOTE) }).toEqual({
 				requests: 2,
@@ -764,7 +772,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => stream.push({ type: "start", partial: assistant([]) }));
 				void (async () => {
-					if (sender === "person") await current.followUp(NOTE);
+					if (sender === "person") await current.followUp(NOTE, undefined, { origin: "outside" });
 					else await queued.promise;
 					recordRefusal(REFUSAL);
 					stream.push({ type: "error", reason: "error", error: assistant([], "error") });
@@ -778,7 +786,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			reportSendError: () => {},
 			reportRuntimeError: () => {},
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		return { session, requests, NOTE };
 	}
@@ -799,7 +807,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			queued: [...queued.steering, ...queued.followUp].filter(text => text === NOTE).length,
 		}).toEqual({ requests: 1, queued: 1 });
 
-		await session.prompt("Go on");
+		await session.prompt("Go on", { origin: "outside" });
 		await session.waitForIdle();
 		expect(requests.slice(1).join("\n").split(NOTE).length - 1).toBe(1);
 	});
@@ -876,7 +884,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 							body: NOTE,
 							ts: Date.now(),
 						});
-					else if (sender === "command during the run") await current.prompt("/again");
+					else if (sender === "command during the run") await current.prompt("/again", { origin: "outside" });
 					else if (sender !== "command after the run") await queued.promise;
 					recordRefusal(REFUSAL);
 					stream.push({ type: "error", reason: "error", error: assistant([], "error") });
@@ -890,10 +898,10 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			reportSendError: () => {},
 			reportRuntimeError: () => {},
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		if (sender === "command after the run") {
-			await session.prompt("/again");
+			await session.prompt("/again", { origin: "outside" });
 			await session.waitForIdle();
 		}
 		return { session, requests, NOTE };
@@ -908,7 +916,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			const { session, requests, NOTE } = await asideAroundRefusedRun(sender);
 			expect(requests).toHaveLength(1);
 
-			await session.prompt("Go on");
+			await session.prompt("Go on", { origin: "outside" });
 			await session.waitForIdle();
 			expect({ requests: requests.length, carried: requests[1]?.split(NOTE).length - 1 }).toEqual({
 				requests: 2,
@@ -968,7 +976,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => stream.push({ type: "start", partial: assistant([]) }));
 				void (async () => {
-					await current.prompt("/again");
+					await current.prompt("/again", { origin: "outside" });
 					if (sender === "timer of a command") await timerSent.promise;
 					recordRefusal(REFUSAL);
 					stream.push({ type: "error", reason: "error", error: assistant([], "error") });
@@ -982,7 +990,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			reportSendError: () => {},
 			reportRuntimeError: () => {},
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		return { session, requests, NOTE };
 	}
@@ -1005,7 +1013,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const { session, requests, NOTE } = await customFollowUpFromCommandDuringRefusedRun("timer of a command");
 		expect(requests).toHaveLength(1);
 
-		await session.prompt("Go on");
+		await session.prompt("Go on", { origin: "outside" });
 		await session.waitForIdle();
 		expect(requests.slice(1).join("\n").split(NOTE).length - 1).toBe(1);
 	});
@@ -1019,14 +1027,14 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const { session, requests } = createSession({
 			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		await session.prompt(PICK, { origin: "inside" });
 		await session.waitForIdle();
 		expect(requests).toHaveLength(1);
 
-		await session.prompt("Go on");
+		await session.prompt("Go on", { origin: "outside" });
 		await session.waitForIdle();
 		expect({ requests: requests.length, carried: requests[1]?.includes(PICK) }).toEqual({
 			requests: 2,
@@ -1042,7 +1050,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const { session, requests } = createSession({
 			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		await session.abort();
 
@@ -1058,7 +1066,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const { session, requests } = createSession({
 			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		await session.newSession();
 
@@ -1076,14 +1084,14 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const { session, requests } = createSession({
 			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		await session.prompt("LEADING-INPUT", { origin: "inside", followUps: ["BATCH-FOLLOW-UP"] });
 		await session.waitForIdle();
 		expect(requests).toHaveLength(1);
 
-		await session.prompt("Go on");
+		await session.prompt("Go on", { origin: "outside" });
 		await session.waitForIdle();
 		const carried = requests.slice(1).join("\n");
 		expect({
@@ -1145,7 +1153,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			respond: () => reply("Parent answered"),
 		});
 		try {
-			await parent.session.prompt("/assign");
+			await parent.session.prompt("/assign", { origin: "outside" });
 			if (caller === "timer of a command") await timerRan.promise;
 			await child.session.waitForIdle();
 			return { requests: child.requests, HELD, TASK };
@@ -1188,7 +1196,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 					return count > 2 ? reply("Woken") : unwrapThenNote();
 				},
 			});
-			await session.prompt("Write some Rust code").catch(() => {});
+			await session.prompt("Write some Rust code", { origin: "outside" }).catch(() => {});
 			await session.waitForIdle();
 
 			if (wake === "a peer's IRC message") {
@@ -1246,7 +1254,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			},
 		});
 
-		await session.prompt("Do the task").catch(() => {});
+		await session.prompt("Do the task", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect(requests).toHaveLength(1);
@@ -1286,7 +1294,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			},
 		});
 
-		await session.prompt("Fix sample.txt").catch(() => {});
+		await session.prompt("Fix sample.txt", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		expect(requests).toHaveLength(1);
@@ -1352,7 +1360,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		session.agent.subscribe(event => {
 			if (refuse && event.type === "turn_end" && event.toolResults.length > 0) recordRefusal?.(REFUSAL);
 		});
-		await session.prompt("Take a note").catch(() => {});
+		await session.prompt("Take a note", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		return { requests: requests.length, compactions };
 	}
@@ -1424,10 +1432,10 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			if (event.type === "manual_compaction_start") compactions++;
 		});
 		armed = true;
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		if (caller !== "agent_end listener") {
-			await session.prompt("/shrink");
+			await session.prompt("/shrink", { origin: "outside" });
 			if (caller === "timer of a command") await timerRan.promise;
 		}
 		await session.waitForIdle();
@@ -1460,7 +1468,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		session.subscribe(event => {
 			if (event.type === "manual_compaction_start") compactions++;
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		await session.compact(undefined, { origin: "outside" }).catch(() => {});
 		expect(compactions).toBe(1);
@@ -1513,9 +1521,9 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			reportSendError: () => {},
 			reportRuntimeError: () => {},
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
-		await session.prompt("/move");
+		await session.prompt("/move", { origin: "outside" });
 		if (caller === "timer of a command") await timerRan.promise;
 		await session.waitForIdle();
 		return summarizedMoves;
@@ -1538,7 +1546,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const { session, requests } = createSession({
 			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 
 		const dispatched = await session.promptCustomMessage({
@@ -1604,9 +1612,9 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		session.subscribe(event => {
 			if (event.type === "manual_compaction_start") compactions++;
 		});
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
-		await session.prompt("/shrink");
+		await session.prompt("/shrink", { origin: "outside" });
 		if (caller === "timer of a command") await timerRan.promise;
 		await session.waitForIdle();
 		return compactions;
@@ -1665,7 +1673,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			.spyOn(session, "runEphemeralTurn")
 			.mockResolvedValue({ replyText: "" } as Awaited<ReturnType<AgentSession["runEphemeralTurn"]>>);
 		session.enableIdleMaintenance();
-		await session.prompt("Answer").catch(() => {});
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
 		await session.waitForIdle();
 		return { session, requests, recaps: () => recap.mock.calls.length, idleCompactions: () => idleCompactions };
 	}
@@ -1677,7 +1685,7 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		await Bun.sleep(1_500);
 		expect(recaps()).toBe(0);
 
-		await session.prompt("Go on");
+		await session.prompt("Go on", { origin: "outside" });
 		await session.waitForIdle();
 		await Bun.sleep(1_500);
 		expect(recaps()).toBe(1);

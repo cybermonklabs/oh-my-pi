@@ -104,7 +104,7 @@ function recordMemoryRefusals(): Error[] {
 async function expectUsableAfter(advised: AgentSession, requests: string[], laterPrompt: string): Promise<void> {
 	const before = requests.length;
 	const messagesBefore = advised.messages.length;
-	await advised.prompt(laterPrompt);
+	await advised.prompt(laterPrompt, { origin: "outside" });
 	expect(
 		requests
 			.slice(before)
@@ -1120,7 +1120,7 @@ describe("advisor memory context", () => {
 				expect(requests).toHaveLength(0);
 				expectMemoryRefusal(outcome, advised);
 			}
-			await advised.prompt("Recover without an override.");
+			await advised.prompt("Recover without an override.", { origin: "outside" });
 			expect(requests.at(-1)).not.toContain("CLEARED-OVERRIDE-MEMORY");
 			expect(requests.at(-1)).not.toContain("KEEP-OVERRIDE");
 		},
@@ -1217,7 +1217,7 @@ describe("advisor memory context", () => {
 		expect(repair.refused).toBe(1);
 		expect(advised.agent.hasQueuedMessages()).toBe(true);
 		repair.failing = false;
-		await advised.followUp("Resume after publication.");
+		await advised.followUp("Resume after publication.", undefined, { origin: "outside" });
 		await advised.waitForIdle();
 		const delivered = requests.slice(1);
 		expect(delivered.length).toBeGreaterThan(0);
@@ -1325,7 +1325,7 @@ describe("advisor memory context", () => {
 			});
 
 			repair.failing = false;
-			await advised.prompt("Explicit request after the refusal.");
+			await advised.prompt("Explicit request after the refusal.", { origin: "outside" });
 			await advised.waitForIdle();
 			expect({ delivered: deliveries(advised, LIVE_STEER), queued: advised.getQueuedMessages().steering }).toEqual({
 				delivered: 1,
@@ -1793,7 +1793,7 @@ describe("advisor memory context", () => {
 			);
 
 			repair.mode = "pass";
-			await advised.prompt("Explicit request after the refusal.");
+			await advised.prompt("Explicit request after the refusal.", { origin: "outside" });
 			await advised.waitForIdle();
 			expect({
 				delivered: deliveries(advised, QUEUED_FOLLOW_UP),
@@ -1887,6 +1887,8 @@ describe("advisor memory context", () => {
 					attribution: "agent",
 					timestamp: Date.now(),
 				}),
+				// A background job's result: outside input, which starts a turn of its own after a refused run.
+				outside: true,
 			});
 			await advised.yieldQueue.enqueueWithReceipt(kind, "Background result after the refusal.");
 		},
@@ -1928,7 +1930,7 @@ describe("advisor memory context", () => {
 		}).toEqual({ started: !held, carried: false, queued: [text] });
 
 		const explicitFrom = requests.length;
-		await advised.prompt("Explicit request after the automatic run.");
+		await advised.prompt("Explicit request after the automatic run.", { origin: "outside" });
 		await advised.waitForIdle();
 		expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
 			delivered: 1,
@@ -2092,7 +2094,7 @@ describe("advisor memory context", () => {
 					delivered: [0, 0],
 				});
 
-				await advised.prompt("Explicit request releases the refreshed cohort.");
+				await advised.prompt("Explicit request releases the refreshed cohort.", { origin: "outside" });
 				await advised.waitForIdle();
 				expect({
 					queued: queuedOf(advised, queue),
@@ -2167,7 +2169,7 @@ describe("advisor memory context", () => {
 				queued: queuedOf(advised, queue),
 			}).toEqual({ started: true, carried: false, queued: [text] });
 
-			await advised.prompt("Explicit request after the background turn.");
+			await advised.prompt("Explicit request after the background turn.", { origin: "outside" });
 			await advised.waitForIdle();
 			expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
 				delivered: 1,
@@ -2253,7 +2255,7 @@ describe("advisor memory context", () => {
 			queued: [text],
 		});
 
-		await advised.prompt("Explicit request after the continuation.");
+		await advised.prompt("Explicit request after the continuation.", { origin: "outside" });
 		await advised.waitForIdle();
 		expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
 			delivered: 1,
@@ -2300,7 +2302,7 @@ describe("advisor memory context", () => {
 					queued: [text],
 				});
 
-				await advised.prompt("Explicit request after the scheduled drain.");
+				await advised.prompt("Explicit request after the scheduled drain.", { origin: "outside" });
 				await advised.waitForIdle();
 				expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
 					delivered: 1,
@@ -2557,7 +2559,7 @@ describe("advisor memory context", () => {
 				queued: queuedOf(advised, queue),
 			}).toEqual({ started: true, carried: false, retained: true, queued: [text] });
 
-			await advised.prompt("Explicit request after the wake.");
+			await advised.prompt("Explicit request after the wake.", { origin: "outside" });
 			await advised.waitForIdle();
 			expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
 				delivered: 1,
@@ -2581,7 +2583,7 @@ describe("advisor memory context", () => {
 			queued: [text],
 		});
 
-		await advised.prompt("Explicit request after the promotion.");
+		await advised.prompt("Explicit request after the promotion.", { origin: "outside" });
 		await advised.waitForIdle();
 		expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, "steering") }).toEqual({
 			delivered: 1,
@@ -2589,7 +2591,9 @@ describe("advisor memory context", () => {
 		});
 	});
 
-	it("keeps unrelated automatic input eligible when queued after refusal before restoration", async () => {
+	// Automatic input queued while the refused run unwinds has no authority: it waits with the refused input for the
+	// next explicit request, which carries each once. Failure mode: the automatic input starts a run after the refusal.
+	it("holds unrelated automatic input queued after refusal before restoration for the next explicit request", async () => {
 		tempDir = TempDir.createSync("@pi-memory-refused-unrelated-before-restore-");
 		const old = "REFUSED-BEFORE-UNRELATED-INPUT";
 		const fresh = "UNRELATED-INPUT-BEFORE-RESTORATION";
@@ -2628,11 +2632,17 @@ describe("advisor memory context", () => {
 				carriedOld: requests.slice(1).some(request => request.includes(old)),
 				carriedFresh: requests.slice(1).some(request => request.includes(fresh)),
 				queued: advised.getQueuedMessages().followUp,
-			}).toEqual({ carriedOld: false, carriedFresh: true, queued: [old] });
+			}).toEqual({ carriedOld: false, carriedFresh: false, queued: [old] });
 
-			await advised.prompt("Explicit request after restoration.");
+			const explicitFrom = requests.length;
+			await advised.prompt("Explicit request after restoration.", { origin: "outside" });
 			await advised.waitForIdle();
-			expect(deliveries(advised, old)).toBe(1);
+			expect({
+				old: deliveries(advised, old),
+				fresh: requests.slice(explicitFrom).some(request => request.includes(fresh)),
+				heldFresh: advised.messages.filter(message => message.role === "custom" && message.content === fresh)
+					.length,
+			}).toEqual({ old: 1, fresh: true, heldFresh: 1 });
 		} finally {
 			restore.resolve();
 		}
@@ -2650,7 +2660,7 @@ describe("advisor memory context", () => {
 		let submitted: Promise<void> | undefined;
 		const refused = Promise.withResolvers<void>();
 		afterMemoryRefusal(() => {
-			submitted ??= live.session?.followUp(explicit);
+			submitted ??= live.session?.followUp(explicit, undefined, { origin: "outside" });
 			refused.resolve();
 		});
 		const { advised, requests, running } = await startRefusedInput("followUp", QUEUED_FOLLOW_UP, {
@@ -2867,7 +2877,7 @@ describe("advisor memory context", () => {
 			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
 			if (lane === "tool loop") expect(advised.messages.some(message => message.role === "toolResult")).toBe(true);
 			repair.failing = false;
-			await advised.prompt("After publication.");
+			await advised.prompt("After publication.", { origin: "outside" });
 			expect(requests).toHaveLength(2);
 			expect(requests[1]).not.toContain("CLEARED-LOOP-MEMORY");
 		},
@@ -2919,7 +2929,7 @@ describe("advisor memory context", () => {
 		});
 		expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
 		repair.failing = false;
-		await advised.prompt("After publication.");
+		await advised.prompt("After publication.", { origin: "outside" });
 		expect(requests).toHaveLength(2);
 		expect(requests[1]).not.toContain("CLEARED-FALLBACK-MEMORY");
 		expect(advised.model?.id).toBe(model.id);
@@ -3124,7 +3134,7 @@ describe("advisor memory context", () => {
 			});
 			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
 
-			await advised.prompt("Explicit request after the refusal.");
+			await advised.prompt("Explicit request after the refusal.", { origin: "outside" });
 			await advised.waitForIdle();
 			expect(requests).toHaveLength(sentBeforeRefusal + 1);
 			expect(requests.at(-1)).not.toContain(marker);
@@ -3229,7 +3239,7 @@ describe("advisor memory context", () => {
 			model: model.id,
 		});
 
-		await advised.prompt("Explicit request after the refusal.");
+		await advised.prompt("Explicit request after the refusal.", { origin: "outside" });
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).toContain("Refused at capture.");
 		expect(requests[0]).not.toContain("CLEARED-CAPTURE-MEMORY");
@@ -3380,7 +3390,7 @@ describe("advisor memory context", () => {
 				stopReason: last?.role === "assistant" ? last.stopReason : last?.role,
 			}).toEqual({ requests: 0, retryStarts: 0, model: model.id, stopReason: "error" });
 
-			await advised.prompt("Explicit request after the refusal.");
+			await advised.prompt("Explicit request after the refusal.", { origin: "outside" });
 			expect(requests).toHaveLength(1);
 			expect(requests[0]).toContain("Refused turn.");
 			expect(advised.model?.id).toBe(model.id);
@@ -3465,7 +3475,7 @@ describe("advisor memory context", () => {
 				told,
 			}).toEqual({ requests: 0, retryStarts: 0, model: model.id, stopReason: "error", told: 1 });
 
-			await advised.prompt("Explicit request after the refusal.");
+			await advised.prompt("Explicit request after the refusal.", { origin: "outside" });
 			expect(requests).toHaveLength(1);
 			expect(requests[0]).toContain("Refused turn.");
 		});
@@ -4213,7 +4223,9 @@ describe("advisor memory context", () => {
 			session = advised;
 			advised.setAdvisorEnabled(false);
 			const send = (text: string) =>
-				lane === "primary" ? advised.prompt(text) : advised.runEphemeralTurn({ promptText: text, tools: false });
+				lane === "primary"
+					? advised.prompt(text, { origin: "outside" })
+					: advised.runEphemeralTurn({ promptText: text, tools: false });
 			clearDuringPayload = () => localBackend.clear(tempDir.path(), tempDir.path(), advised);
 			const outcome = await outcomeOf(send("Built before the clear."));
 			expect(wire).toHaveLength(0);
@@ -4242,6 +4254,36 @@ describe("advisor memory context", () => {
 		expect(advised.cacheWarmingStatus?.state).toBe("scheduled");
 		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
 		expect(advised.cacheWarmingStatus?.state).toBe("inactive");
+	});
+
+	// Failure mode: the prompt-cache warmer keeps the replay of a request a run answered scheduled after the next run's
+	// request was refused, so the replay, a model call, fires although no request followed the refusal.
+	it("stops warming the cache once a run ends refused", async () => {
+		tempDir = TempDir.createSync("@pi-memory-cache-warmer-refused-");
+		captureProviderWire(4_096);
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "WARMED-MEMORY");
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+			"providers.cacheWarming": "idle",
+		});
+		session = advised;
+		advised.setAdvisorEnabled(false);
+		advised.setThinkingLevel("off");
+		await advised.prompt("Warm this prompt.", { origin: "outside" });
+		await advised.waitForIdle();
+		expect(advised.cacheWarmingStatus?.state).toBe("scheduled");
+
+		// The next run's request is refused by its dispatch hold, which the run records as its own refusal.
+		const refusal = new RangeError("refused before the request");
+		advised.agent.streamFn = async () => {
+			advised.primaryRunRefusalRecorder()(refusal);
+			throw refusal;
+		};
+		await advised.prompt("Next request.", { origin: "outside" }).catch(() => {});
+		await advised.waitForIdle();
+		expect(advised.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+		// Stopped by the refusal, not by another stop of the warmer.
+		expect(advised.cacheWarmingStatus).toMatchObject({ state: "inactive", reason: "agent run refused" });
 	});
 
 	// Failure mode: after a failed switch, Hindsight or Mnemopi recall and mental models drop what the source session had

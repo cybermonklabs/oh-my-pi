@@ -107,7 +107,7 @@ export interface SecurityStartInput {
 export interface SecurityScanSession {
 	prompt(
 		text: string,
-		options?: { expandPromptTemplates?: boolean; synthetic?: boolean; userInitiated?: boolean },
+		options?: { expandPromptTemplates?: boolean; synthetic?: boolean; userInitiated?: boolean; hostTurn?: boolean },
 	): Promise<boolean>;
 	waitForIdle(): Promise<void>;
 	/** True while a background job owned by the session (e.g. a detached `task` worker) can still wake it. */
@@ -648,6 +648,8 @@ export class SecurityCoordinator {
 					expandPromptTemplates: false,
 					synthetic: true,
 					userInitiated: false,
+					// The scan drives its own session: its request is a host turn.
+					hostTurn: true,
 				});
 				await session.waitForIdle();
 				// With `async.enabled`, `task` workers run as background jobs and the coordinator

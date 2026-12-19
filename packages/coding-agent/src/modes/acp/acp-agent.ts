@@ -1837,7 +1837,11 @@ export class AcpAgent implements Agent {
 		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			// An ACP client's steering: input from outside the session.
+			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+				queue,
+				origin: "outside",
+			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits

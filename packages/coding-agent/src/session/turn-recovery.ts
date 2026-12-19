@@ -569,8 +569,8 @@ export interface TurnRecoveryHost {
 		shouldContinue?: () => boolean;
 		onSkip?: () => void;
 		onError?: (error: unknown) => void;
-		/** An explicit call's continuation, which starts a fresh run whatever the previous run's refusal. */
-		freshRun?: true;
+		/** An explicit call's continuation, which starts a run whatever the previous run's refusal. */
+		afterRefusal?: "explicit";
 	}): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
@@ -5095,7 +5095,7 @@ export class TurnRecovery {
 		this.#continuingCommittedText = false;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1, freshRun: true });
+		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1, afterRefusal: "explicit" });
 
 		return true;
 	}

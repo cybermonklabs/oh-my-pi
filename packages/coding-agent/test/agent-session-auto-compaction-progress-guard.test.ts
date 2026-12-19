@@ -1355,6 +1355,79 @@ describe("AgentSession auto-compaction progress guard", () => {
 		);
 	});
 
+	// Failure mode: a speculative compaction is a model call no request asked for; it goes on after the run it started
+	// in ends refused.
+	it("cancels a running speculative compaction when a run ends refused", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
+		cfgCompactionEnabled.set(session.settings, true);
+		cfgCompactionAsyncEnabled.set(session.settings, true);
+		cfgCompactionThresholdTokens.set(session.settings, 150_000);
+		cfgCompactionKeepRecentTokens.set(session.settings, 1);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = false;
+		const handoffStarted = Promise.withResolvers<void>();
+		const handoffResult = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			handoffStarted.resolve();
+			return handoffResult.promise;
+		});
+		const usage = (input: number) => ({
+			input,
+			output: 1_000,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: input + 1_000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+		const speculativeTrigger = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "working" }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic" as const,
+			model: "claude-sonnet-4-5",
+			stopReason: "stop" as const,
+			usage: usage(143_000),
+			timestamp: Date.now(),
+		};
+		sessionManager.appendMessage(speculativeTrigger);
+		session.agent.emitExternalEvent({ type: "message_end", message: speculativeTrigger });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [speculativeTrigger] });
+		await handoffStarted.promise;
+		await session.waitForIdle();
+		expect(session.compactionSpeculation).toBe("running");
+
+		// The next run's request is refused by its dispatch hold, which the run records as its own refusal.
+		let speculationAtEnd: string | undefined;
+		const ended = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "agent_end") {
+				speculationAtEnd = session.compactionSpeculation;
+				ended.resolve();
+			}
+		});
+		try {
+			session.agent.emitExternalEvent({ type: "agent_start" });
+			session.primaryRunRefusalRecorder()(new Error("held for review"));
+			const refusedTurn = {
+				...speculativeTrigger,
+				content: [],
+				stopReason: "error" as const,
+				errorMessage: "held for review",
+				usage: usage(0),
+				timestamp: speculativeTrigger.timestamp + 1,
+			};
+			sessionManager.appendMessage(refusedTurn);
+			session.agent.emitExternalEvent({ type: "message_end", message: refusedTurn });
+			await scheduler.yield();
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [refusedTurn] });
+			await ended.promise;
+			expect(speculationAtEnd).toBe("idle");
+		} finally {
+			handoffResult.resolve("speculative handoff");
+			await session.waitForIdle();
+		}
+	});
+
 	it("resumes length recovery when overlapping speculation fails before agent_end", async () => {
 		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
 		cfgCompactionEnabled.set(session.settings, true);

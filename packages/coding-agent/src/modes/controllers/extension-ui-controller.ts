@@ -28,7 +28,7 @@ import type {
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
-import { extensionCompactOptions, runExtensionCompact } from "../../extensibility/extensions/compact-handler";
+import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
@@ -1721,7 +1721,13 @@ export class ExtensionUiController {
 		this.ctx.present(errorText);
 	}
 	async #handleInteractiveCompact(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
-		await this.ctx.executeCompaction(extensionCompactOptions(instructionsOrOptions), false);
+		// An extension's compaction is never an explicit host request.
+		await this.ctx.executeCompaction(
+			typeof instructionsOrOptions === "object"
+				? { ...instructionsOrOptions, origin: undefined }
+				: instructionsOrOptions,
+			false,
+		);
 	}
 
 	async #compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {

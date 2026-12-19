@@ -266,7 +266,7 @@ async function idle(f: Fixture): Promise<void> {
 }
 
 async function prompt(f: Fixture, text = "Answer this request."): Promise<void> {
-	await f.session.prompt(text);
+	await f.session.prompt(text, { origin: "outside" });
 	await idle(f);
 }
 
@@ -316,7 +316,7 @@ async function verifyRefused(
 	// Check that refused feedback does not leak into the next user request.
 	if (answer !== "observe") {
 		// Checking the next provider request does not require recovery of the prior failed reply.
-		await f.session.prompt("Answer a new user request.", { skipCompactionCheck: true });
+		await f.session.prompt("Answer a new user request.", { skipCompactionCheck: true, origin: "outside" });
 		await idle(f);
 		expect(requestContains(f, callsAtEnd, "Answer a new user request.")).toBe(true);
 		expect(requestContains(f, callsAtEnd, HIDDEN)).toBe(false);
@@ -1880,7 +1880,7 @@ it.each(["continue", "block"] as const)(
 			return reply(TARGET);
 		};
 		const f = await setup([steered, reply(FOLLOW_UP), reply(NEXT)], answer);
-		const running = f.session.prompt("Answer this request.");
+		const running = f.session.prompt("Answer this request.", { origin: "outside" });
 		await reached(opened.promise, "the reply's live steering");
 		invalidateMemoryPublication(f.session);
 		failMemoryRepairs({ once: true });
@@ -1897,7 +1897,7 @@ it.each(["continue", "block"] as const)(
 			queued: [LIVE_STEER],
 		});
 
-		await f.session.prompt("Answer a new user request.");
+		await f.session.prompt("Answer a new user request.", { origin: "outside" });
 		await idle(f);
 		expect({
 			request: requestContains(f, 1, "Answer a new user request."),

@@ -8,6 +8,12 @@ export interface YieldDispatcher<P> {
 	build(survivors: P[]): AgentMessage | null;
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
 	skipIdleFlush?: boolean;
+	/**
+	 * Entries are outside input (a background job's result or notice): while {@link YieldQueueOptions.insideHeld} holds,
+	 * an idle flush still delivers them, and entries of other kinds stay queued. Their idle messages are recorded in
+	 * {@link YieldQueue.outsideMessages}.
+	 */
+	outside?: boolean;
 }
 
 export interface YieldQueueOptions {
@@ -19,6 +25,8 @@ export interface YieldQueueOptions {
 	 * writes them to the transcript later, and each one's commit or discard hook settles its receipt there.
 	 */
 	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "deferred">;
+	/** Whether an idle flush delivers only {@link YieldDispatcher.outside} kinds' entries; the rest stay queued. */
+	insideHeld?(): boolean;
 	/** Runs `run` as host-scheduled work, passing the signal that cancels it. */
 	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>): void;
 }
@@ -29,6 +37,7 @@ interface StoredDispatcher {
 	isStale?: (entry: unknown) => boolean;
 	build: (survivors: unknown[]) => AgentMessage | null;
 	skipIdleFlush?: boolean;
+	outside?: boolean;
 }
 
 interface StoredEntry {
@@ -54,6 +63,8 @@ export class YieldQueue {
 	readonly #options: YieldQueueOptions;
 	readonly #dispatchers = new Map<string, StoredDispatcher>();
 	readonly #entries = new Map<string, StoredEntry[]>();
+	/** The idle messages built from {@link YieldDispatcher.outside} kinds' entries. */
+	readonly outsideMessages = new WeakSet<AgentMessage>();
 	#idleFlushPending = false;
 
 	constructor(options: YieldQueueOptions) {
@@ -65,6 +76,7 @@ export class YieldQueue {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
 			build: survivors => dispatcher.build(survivors as P[]),
 			...(dispatcher.skipIdleFlush ? { skipIdleFlush: true } : {}),
+			...(dispatcher.outside ? { outside: true } : {}),
 		};
 		this.#dispatchers.set(kind, stored);
 		return () => {
@@ -147,8 +159,9 @@ export class YieldQueue {
 			this.#idleFlushPending = false;
 		}
 		const idleMessages: BuiltMessage[] = [];
+		const insideHeld = mode === "idle" && this.#options.insideHeld?.() === true;
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (mode === "idle" && dispatcher.skipIdleFlush) continue;
+			if (mode === "idle" && (dispatcher.skipIdleFlush || (insideHeld && !dispatcher.outside))) continue;
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
 			const built = this.#build(kind, dispatcher, entries);
@@ -164,6 +177,7 @@ export class YieldQueue {
 					logger.warn("Yield queue streaming dispatch failed", { kind, error });
 				}
 			} else {
+				if (dispatcher.outside) this.outsideMessages.add(built.message);
 				idleMessages.push(built);
 			}
 		}

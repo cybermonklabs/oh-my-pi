@@ -68,6 +68,8 @@ export interface RpcSkillCommandOptions {
 	 * accounting.
 	 */
 	origin?: InputOrigin;
+	/** Internal: the skill prompt starts a run of its own input only after a refused run ({@link PromptOptions.hostTurn}). */
+	hostTurn?: boolean;
 }
 
 /**
@@ -110,6 +112,7 @@ export async function runRpcSkillCommand(
 			onPromptAdmitted,
 			onPromptQueued: options.onPromptQueued,
 			origin,
+			hostTurn: options.hostTurn,
 			inputAdmission,
 			throwOnDrop: options.throwOnDrop,
 		},

@@ -726,6 +726,7 @@ describe("TanCommandController", () => {
 		expect(stub.clone.prompt).toHaveBeenCalledWith("/review-shot", {
 			attribution: "user",
 			images: [screenshot],
+			origin: "outside",
 		});
 		expect(stub.appendMessage.mock.calls.slice(1).map(([message]) => message)).toEqual([
 			expect.objectContaining({ role: "developer" }),

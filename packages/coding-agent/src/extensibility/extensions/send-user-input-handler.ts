@@ -73,7 +73,10 @@ export function headlessSlashCommandHost(
 	};
 }
 
-type UserInputRoute = Pick<PromptOptions, "tag" | "origin" | "inputAdmission" | "prepareInput" | "images"> & {
+type UserInputRoute = Pick<
+	PromptOptions,
+	"tag" | "origin" | "hostTurn" | "inputAdmission" | "prepareInput" | "images"
+> & {
 	streamingBehavior: NonNullable<PromptOptions["streamingBehavior"]>;
 };
 
@@ -108,10 +111,15 @@ export async function sendSessionUserInput(
 	if (prepareInput && session.hasRunInProgress) prepareInput(true);
 	try {
 		// Keep the origin read inside admission cleanup in case its getter throws.
+		const origin = options?.origin;
+		// An extension relaying a person's text (`origin: "outside"`) sends outside input through the extension API: as
+		// with `sendUserMessage`, it starts a run of its own input only and releases nothing a refusal held back.
+		const relayed = origin === "outside";
 		const route: UserInputRoute = {
 			streamingBehavior,
 			tag,
-			origin: options?.origin,
+			origin: relayed ? undefined : origin,
+			hostTurn: relayed || undefined,
 			inputAdmission: admission,
 			prepareInput,
 		};

@@ -821,9 +821,9 @@ describe("AgentSession queue_update events", () => {
 			["at the send, with undefined", 2, undefined],
 		] as const)("keeps a steer the hold refused %s for the next explicit request", async (_name, at, refusal) => {
 			const { target, calls, ends, opened } = steeredSession({ hold: refusingOnce(at, refusal) });
-			const running = target.prompt("start");
+			const running = target.prompt("start", { origin: "outside" });
 			await opened;
-			await target.steer("use tabs");
+			await target.steer("use tabs", undefined, { origin: "outside" });
 			await running;
 			await target.waitForIdle();
 
@@ -834,7 +834,7 @@ describe("AgentSession queue_update events", () => {
 				recorded: 0,
 			});
 
-			await target.prompt("next");
+			await target.prompt("next", { origin: "outside" });
 			await target.waitForIdle();
 			expect(calls).toHaveLength(2);
 			expect(occurrences(calls[1], "use tabs")).toBe(1);
@@ -853,10 +853,10 @@ describe("AgentSession queue_update events", () => {
 					hold: refusingOnce(at, new Error("held for review")),
 					steeredCall: 2,
 				});
-				await target.prompt("start");
-				await target.followUp("check the tests");
+				await target.prompt("start", { origin: "outside" });
+				await target.followUp("check the tests", undefined, { origin: "outside" });
 				await opened;
-				await target.steer("use tabs");
+				await target.steer("use tabs", undefined, { origin: "outside" });
 				await target.waitForIdle();
 
 				expect({ calls: calls.length, ends, ...steerState(target) }).toEqual({
@@ -866,7 +866,7 @@ describe("AgentSession queue_update events", () => {
 					recorded: 0,
 				});
 
-				await target.prompt("next");
+				await target.prompt("next", { origin: "outside" });
 				await target.waitForIdle();
 				expect(calls).toHaveLength(3);
 				expect(occurrences(calls[2], "use tabs")).toBe(1);
@@ -878,13 +878,13 @@ describe("AgentSession queue_update events", () => {
 		// refused steer goes with that explicit input, once. The last request carries the whole transcript.
 		it("still starts a run for a new steer typed after the refusal", async () => {
 			const { target, calls, opened } = steeredSession({ hold: refusingOnce(2, new Error("held for review")) });
-			const running = target.prompt("start");
+			const running = target.prompt("start", { origin: "outside" });
 			await opened;
-			await target.steer("use tabs");
+			await target.steer("use tabs", undefined, { origin: "outside" });
 			await running;
 			await target.waitForIdle();
 
-			await target.steer("also lint");
+			await target.steer("also lint", undefined, { origin: "outside" });
 			await target.waitForIdle();
 			const last = calls.at(-1) ?? [];
 			expect({
@@ -922,9 +922,9 @@ describe("AgentSession queue_update events", () => {
 					hold: refusingOnce(2, new Error("held for review")),
 					later: [...later],
 				});
-				const running = target.prompt("start");
+				const running = target.prompt("start", { origin: "outside" });
 				await opened;
-				await target.steer("use tabs");
+				await target.steer("use tabs", undefined, { origin: "outside" });
 				await running;
 				await target.waitForIdle();
 
@@ -936,7 +936,7 @@ describe("AgentSession queue_update events", () => {
 					...steerState(target),
 				}).toEqual({ calls: runs, carried: 0, queued: ["use tabs"], recorded: 0 });
 
-				await target.prompt("next");
+				await target.prompt("next", { origin: "outside" });
 				await target.waitForIdle();
 				expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
@@ -961,10 +961,10 @@ describe("AgentSession queue_update events", () => {
 					return refusal.promise;
 				},
 			});
-			const running = target.prompt("start");
+			const running = target.prompt("start", { origin: "outside" });
 			await opened;
-			await target.followUp("check the tests");
-			await target.steer("use tabs");
+			await target.followUp("check the tests", undefined, { origin: "outside" });
+			await target.steer("use tabs", undefined, { origin: "outside" });
 			await parked.promise;
 			target.suppressAutoResumeUntilPrompt();
 			refusal.reject(new Error("held for review"));
@@ -995,9 +995,9 @@ describe("AgentSession queue_update events", () => {
 			["ended normally", "stop"],
 		] as const)("delivers a steer the server declined on its own when the response %s", async (_name, declined) => {
 			const { target, calls, opened } = steeredSession({ hold: () => {}, declined });
-			const running = target.prompt("start");
+			const running = target.prompt("start", { origin: "outside" });
 			await opened;
-			await target.steer("use tabs");
+			await target.steer("use tabs", undefined, { origin: "outside" });
 			await running;
 			await target.waitForIdle();
 
@@ -1020,9 +1020,9 @@ describe("AgentSession queue_update events", () => {
 					return late.promise;
 				},
 			});
-			const running = target.prompt("start");
+			const running = target.prompt("start", { origin: "outside" });
 			await opened;
-			await target.steer("use tabs");
+			await target.steer("use tabs", undefined, { origin: "outside" });
 			await parked.promise;
 			await target.abort();
 			late.reject("held for review");
@@ -1037,9 +1037,9 @@ describe("AgentSession queue_update events", () => {
 		/** Leaves a steer queued that the hold refused at its live send: withheld from every run until explicit input. */
 		async function refuseSteer(later: MockHandler[] = []) {
 			const steered = steeredSession({ hold: refusingOnce(2, new Error("held for review")), later });
-			const running = steered.target.prompt("start");
+			const running = steered.target.prompt("start", { origin: "outside" });
 			await steered.opened;
-			await steered.target.steer("use tabs");
+			await steered.target.steer("use tabs", undefined, { origin: "outside" });
 			await running;
 			await steered.target.waitForIdle();
 			return steered;
@@ -1096,24 +1096,26 @@ describe("AgentSession queue_update events", () => {
 					const before = target.messages.length;
 					await target.resume({ origin });
 					await target.waitForIdle();
+					// A resume from inside the session is automatic: after the refused run it starts nothing, and its
+					// continue waits for the next explicit request.
 					const released = origin !== "inside";
 					expect({
 						ran: calls.length > 1,
 						carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 						...steerState(target),
 					}).toEqual({
-						ran: true,
+						ran: released,
 						carried: released,
 						queued: released ? [] : ["use tabs"],
 						recorded: released ? 1 : 0,
 					});
-					if (tail !== "unanswered prompt") {
+					if (released && tail !== "unanswered prompt") {
 						const directive = target.messages.slice(before).find(message => message.role === "developer");
 						expect(directive).toMatchObject({ role: "developer", userInitiated: true });
 					}
-					await target.prompt("Explicit request after resume.");
+					await target.prompt("Explicit request after resume.", { origin: "outside" });
 					await target.waitForIdle();
-					await target.prompt("Another request must not deliver the retained input twice.");
+					await target.prompt("Another request must not deliver the retained input twice.", { origin: "outside" });
 					await target.waitForIdle();
 					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 				},
@@ -1128,7 +1130,9 @@ describe("AgentSession queue_update events", () => {
 			const { target, calls } = await refuseSteer();
 			await target.steer("new automatic or explicit steer", undefined, { origin, attribution: "agent" });
 			await target.waitForIdle();
-			const released = origin !== "inside";
+			// Only a person's steer (`origin: "outside"`) carries authority after the refused run; one with no origin or
+			// from inside the session is automatic and waits, with the withheld steer, for the next explicit request.
+			const released = origin === "outside";
 			expect({
 				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 				...steerState(target),
@@ -1137,14 +1141,17 @@ describe("AgentSession queue_update events", () => {
 				queued: released ? [] : ["use tabs"],
 				recorded: released ? 1 : 0,
 			});
+			expect(recordedInput(target, "new automatic or explicit steer")).toEqual(
+				released ? [{ role: "user", attribution: "agent", userInitiated: undefined }] : [],
+			);
+			await target.prompt("Explicit request after steering.", { origin: "outside" });
+			await target.waitForIdle();
+			await target.prompt("Another explicit request after steering.", { origin: "outside" });
+			await target.waitForIdle();
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 			expect(recordedInput(target, "new automatic or explicit steer")).toEqual([
 				{ role: "user", attribution: "agent", userInitiated: undefined },
 			]);
-			await target.prompt("Explicit request after steering.");
-			await target.waitForIdle();
-			await target.prompt("Another explicit request after steering.");
-			await target.waitForIdle();
-			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 		});
 
 		it("delivers a vibe parent's streaming steer without releasing the worker's refused cohort", async () => {
@@ -1217,7 +1224,7 @@ describe("AgentSession queue_update events", () => {
 				});
 				await target.prompt("A person's explicit request after the parent agent's steer.", { origin: "outside" });
 				await target.waitForIdle();
-				await target.prompt("Another explicit request must not redeliver that cohort.");
+				await target.prompt("Another explicit request must not redeliver that cohort.", { origin: "outside" });
 				await target.waitForIdle();
 				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 			} finally {
@@ -1246,7 +1253,8 @@ describe("AgentSession queue_update events", () => {
 					await target.waitForIdle();
 					const released = origin === "outside";
 					// A message from inside the session after the refused run is held as a pending next-turn message:
-					// no model call, until the next explicit prompt takes it.
+					// no model call, until the next explicit prompt takes it. One from outside starts its own run, which
+					// leaves the withheld steer for the person's next prompt.
 					expect({
 						ran: calls.length > 1,
 						custom: customOccurrences(target),
@@ -1255,19 +1263,19 @@ describe("AgentSession queue_update events", () => {
 					}).toEqual({
 						ran: released,
 						custom: released ? ["idle origin-controlled request"] : [],
-						carried: released,
-						queued: released ? [] : ["use tabs"],
-						recorded: released ? 1 : 0,
+						carried: false,
+						queued: ["use tabs"],
+						recorded: 0,
 					});
 					const delivered = () =>
 						target.messages.find(
 							message => message.role === "custom" && message.content === "idle origin-controlled request",
 						);
 					if (released) expect(delivered()).toMatchObject({ role: "custom", attribution });
-					await target.prompt("Explicit request after custom delivery.");
+					await target.prompt("Explicit request after custom delivery.", { origin: "outside" });
 					await target.waitForIdle();
 					if (!released) expect(delivered()).toMatchObject({ role: "custom", attribution });
-					await target.prompt("Another explicit request after custom delivery.");
+					await target.prompt("Another explicit request after custom delivery.", { origin: "outside" });
 					await target.waitForIdle();
 					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 					expect(customOccurrences(target)).toEqual(["idle origin-controlled request"]);
@@ -1342,7 +1350,8 @@ describe("AgentSession queue_update events", () => {
 				carried: occurrences(calls.slice(1).flat(), "use tabs"),
 				...steerState(target),
 			}).toEqual({
-				delivered: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+				// The held idle steer has no authority: the peer's wake carries only its own message.
+				delivered: [],
 				carried: 0,
 				queued: ["use tabs"],
 				recorded: 0,
@@ -1350,13 +1359,16 @@ describe("AgentSession queue_update events", () => {
 			await target.prompt("Outside input after idle steering.", { origin: "outside" });
 			await target.waitForIdle();
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			expect(recordedInput(target, "held automatic steer")).toEqual([
+				{ role: "user", attribution: "agent", userInitiated: undefined },
+			]);
 		});
 
 		it.each([
 			["automatic synthetic input", undefined, true, false],
 			["explicit outside synthetic input", "outside", true, true],
 			["explicit inside synthetic input", "inside", true, false],
-			["ordinary unflagged input", undefined, false, true],
+			["ordinary unflagged input", undefined, false, false],
 		] as const)("preserves a held idle steer's provenance for %s", async (_label, origin, synthetic, released) => {
 			const { target, calls } = await refuseSteer();
 			let held = 0;
@@ -1392,18 +1404,23 @@ describe("AgentSession queue_update events", () => {
 				held,
 				taken,
 			}).toEqual({
-				delivered: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+				// Without authority the held idle steer waits for the next explicit request: the peer's wake carries
+				// only its own message.
+				delivered: released ? [{ role: "user", attribution: "agent", userInitiated: undefined }] : [],
 				carried: released,
 				queued: released ? [] : ["use tabs"],
 				recorded: released ? 1 : 0,
 				held: 1,
-				taken: 1,
+				taken: released ? 1 : 0,
 			});
 			await target.prompt("Outside input after provenance steering.", { origin: "outside" });
 			await target.waitForIdle();
-			await target.prompt("No duplicate retained input after provenance steering.");
+			await target.prompt("No duplicate retained input after provenance steering.", { origin: "outside" });
 			await target.waitForIdle();
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			expect(recordedInput(target, "held provenance steer")).toEqual([
+				{ role: "user", attribution: "agent", userInitiated: undefined },
+			]);
 		});
 
 		for (const via of ["prompt", "custom prompt", "custom message", "extension user message"] as const) {
@@ -1448,7 +1465,9 @@ describe("AgentSession queue_update events", () => {
 						const delivered = via.startsWith("custom")
 							? customOccurrences(target).filter(message => message === text).length
 							: recordedInput(target, text).length;
-						const released = origin === "outside";
+						// A person's prompt-family aside releases the withheld steer; outside input through the send API
+						// rides the run as its own input and leaves the steer for the person's next prompt.
+						const released = origin === "outside" && (via === "prompt" || via === "custom prompt");
 						expect({
 							delivered,
 							carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
@@ -1461,7 +1480,7 @@ describe("AgentSession queue_update events", () => {
 						});
 						await target.prompt("Outside input after streaming aside.", { origin: "outside" });
 						await target.waitForIdle();
-						await target.prompt("A later request must not redeliver the cohort.");
+						await target.prompt("A later request must not redeliver the cohort.", { origin: "outside" });
 						await target.waitForIdle();
 						expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 					} finally {
@@ -1472,9 +1491,9 @@ describe("AgentSession queue_update events", () => {
 			);
 		}
 
-		// An ordinary unflagged prompt is a person's request whatever its delivery. Failure mode: its streaming aside
-		// skips the release decision, so the input a refusal withheld waits for yet another request.
-		it("releases a refused cohort once for an ordinary unflagged streaming prompt aside", async () => {
+		// An unflagged prompt carries no authority: its streaming aside rides the wake's run as that run's input, and the
+		// input a refusal withheld waits for the person's next prompt. Failure mode: the aside releases the cohort.
+		it("keeps a refused cohort withheld for an unflagged streaming prompt aside", async () => {
 			const opened = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const { target, calls } = await refuseSteer([
@@ -1502,8 +1521,8 @@ describe("AgentSession queue_update events", () => {
 					delivered: recordedInput(target, text).length,
 					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 					...steerState(target),
-				}).toEqual({ delivered: 1, carried: true, queued: [], recorded: 1 });
-				await target.prompt("A later request must not redeliver the cohort.");
+				}).toEqual({ delivered: 1, carried: false, queued: ["use tabs"], recorded: 0 });
+				await target.prompt("A later request must not redeliver the cohort.", { origin: "outside" });
 				await target.waitForIdle();
 				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 			} finally {
@@ -1515,12 +1534,14 @@ describe("AgentSession queue_update events", () => {
 		it.each([
 			["inside", "inside"],
 			["ordinary", undefined],
+			["outside", "outside"],
 		] as const)("uses the leading prompt's %s origin for its follow-up batch", async (_label, origin) => {
 			const { target, calls } = await refuseSteer();
 			await target.prompt("leading batch input", { origin, followUps: ["batch follow-up input"] });
 			await target.waitForIdle();
-			const released = origin !== "inside";
-			// An inside leading prompt after the refused run is held with its batch for the next explicit request.
+			const released = origin === "outside";
+			// A leading prompt without authority after the refused run is held with its batch for the next explicit
+			// request.
 			const delivered = released ? [{ role: "user", attribution: "user", userInitiated: undefined }] : [];
 			expect({
 				leading: recordedInput(target, "leading batch input"),
@@ -1536,7 +1557,7 @@ describe("AgentSession queue_update events", () => {
 			});
 			await target.prompt("Outside input after follow-up batch.", { origin: "outside" });
 			await target.waitForIdle();
-			await target.prompt("Another explicit input after follow-up batch.");
+			await target.prompt("Another explicit input after follow-up batch.", { origin: "outside" });
 			await target.waitForIdle();
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 			expect({
@@ -1581,7 +1602,7 @@ describe("AgentSession queue_update events", () => {
 		});
 
 		it.each(["open", "submit"] as const)(
-			"releases a refused cohort for annotation %s only when it relays the person's overlay",
+			"starts a run for annotation %s only when it relays the person's overlay",
 			async method => {
 				const { target, calls } = await refuseSteer();
 				vi.spyOn(annotationFullscreen, "showTextReviewOverlay").mockResolvedValue({
@@ -1610,18 +1631,20 @@ describe("AgentSession queue_update events", () => {
 						: await annotations.submit({ source, notes: [{ note: "operator feedback" }], deliver: "send" });
 				await Promise.all(pending);
 				await target.waitForIdle();
-				const released = method === "open";
-				// The extension's own submit after the refused run is held for the next explicit request.
+				// The overlay a person opened relays their input from outside: it starts a run of its own, which leaves the
+				// withheld steer for the person's next prompt. The extension's own submit is held for the next explicit
+				// request.
+				const ownRun = method === "open";
 				const text = result?.text ?? "";
 				expect({
 					delivered: recordedInput(target, text),
 					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 					...steerState(target),
 				}).toEqual({
-					delivered: released ? [{ role: "user", attribution: "user", userInitiated: undefined }] : [],
-					carried: released,
-					queued: released ? [] : ["use tabs", text],
-					recorded: released ? 1 : 0,
+					delivered: ownRun ? [{ role: "user", attribution: "user", userInitiated: undefined }] : [],
+					carried: false,
+					queued: ownRun ? ["use tabs"] : ["use tabs", text],
+					recorded: 0,
 				});
 				await target.prompt("Outside input after annotation delivery.", { origin: "outside" });
 				await target.waitForIdle();
@@ -1721,7 +1744,7 @@ describe("AgentSession queue_update events", () => {
 				};
 				const startup = target.prompt("startup extension request", { origin: "inside" });
 				await opened.promise;
-				await target.steer("use tabs");
+				await target.steer("use tabs", undefined, { origin: "outside" });
 				await startup;
 				await target.waitForIdle();
 				expect(steerState(target)).toEqual({ queued: ["use tabs"], recorded: 0 });
@@ -1882,19 +1905,20 @@ describe("AgentSession queue_update events", () => {
 				recorded: carried,
 			});
 			if (!carried) {
-				await target.prompt("next");
+				await target.prompt("next", { origin: "outside" });
 				await target.waitForIdle();
 				expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 			}
 		});
 
-		// A custom steer a person queues (origin "outside") while a run the session started on its own streams (a peer's
-		// IRC wake) is explicit input: the withheld steer goes with it at that run's next steering poll, once. An agent's
-		// custom steer is not (control). Failure mode: the custom queue paths queue the steer without releasing the
-		// withheld one, which waits for yet another request.
+		// A custom steer a person queues through a prompt-family entry (origin "outside") while a run the session started
+		// on its own streams (a peer's IRC wake) is explicit input: the withheld steer goes with it at that run's next
+		// steering poll, once. Outside input through the send API rides the run as its own input and leaves the withheld
+		// steer for the person's next prompt, as an agent's custom steer does (control). Failure mode: the custom prompt
+		// path queues the steer without releasing the withheld one, which waits for yet another request.
 		it.each([
-			["a user's custom message", "user", "send", { origin: "outside" }, 1],
+			["a user's custom message", "user", "send", { origin: "outside" }, 0],
 			["a user's queued custom prompt", "user", "prompt", { origin: "outside" }, 1],
 			["an agent's custom message (control)", "agent", "send", {}, 0],
 		] as const)(
@@ -2040,16 +2064,18 @@ describe("AgentSession queue_update events", () => {
 			],
 		] as const)("keeps a withheld steer out of %s", async (_name, when, submit) => {
 			const { target, calls } = await submitAfterRefusal(when, submit);
+			// Idle after the refused run, the reminder starts no run: it waits for the next explicit request.
 			expect({
 				reminder: recordedInput(target, REMINDER).length,
 				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 				...steerState(target),
-			}).toEqual({ reminder: 1, carried: false, queued: ["use tabs"], recorded: 0 });
+			}).toEqual({ reminder: when === "idle" ? 0 : 1, carried: false, queued: ["use tabs"], recorded: 0 });
 
-			await target.prompt("next");
+			await target.prompt("next", { origin: "outside" });
 			await target.waitForIdle();
 			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			expect(recordedInput(target, REMINDER)).toHaveLength(1);
 		});
 
 		// A person's custom input carries the origin "outside" (the CLI's, RPC's and ACP's skill commands pass it). Custom
@@ -2090,7 +2116,7 @@ describe("AgentSession queue_update events", () => {
 					recorded: 0,
 				});
 
-				await target.prompt("next");
+				await target.prompt("next", { origin: "outside" });
 				await target.waitForIdle();
 				expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
@@ -2098,10 +2124,10 @@ describe("AgentSession queue_update events", () => {
 		);
 
 		// An extension's `sendUserMessage` or `sendUserInput` with no origin is the extension's own input: it goes out as
-		// the user's message, idle or queued during an automatic run, but releases nothing a refusal withheld until an
-		// explicit request does, once. With the origin "outside" (an extension relaying a person's turn) it releases the
-		// steer once (control). Failure mode: the extension's input releases the cohort as a person's typed prompt does,
-		// or the relayed person's input no longer does.
+		// the user's message queued during an automatic run, idle it is held, and it releases nothing a refusal withheld
+		// until an explicit request does, once. With the origin "outside" (an extension relaying a person's turn) either
+		// starts a run of its own input, which leaves the steer for the person's next prompt. Failure mode: the
+		// extension's input, relayed or not, releases the cohort as a person's typed prompt does.
 		it.each([
 			[
 				"user message sent idle",
@@ -2154,21 +2180,20 @@ describe("AgentSession queue_update events", () => {
 			],
 		] as const)("delivers an extension's %s", async (_name, when, origin, send) => {
 			const { target, calls } = await submitAfterRefusal(when, send);
-			const released = origin === "outside";
 			// Idle after the refused run, the extension's own input is held for the next explicit request: no run starts.
-			const held = !released && when === "idle";
+			const held = origin !== "outside" && when === "idle";
 			expect({
 				input: recordedInput(target, EXTENSION_INPUT),
 				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 				...steerState(target),
 			}).toEqual({
 				input: held ? [] : [{ role: "user", attribution: "user", userInitiated: undefined }],
-				carried: released,
-				queued: released ? [] : held ? ["use tabs", EXTENSION_INPUT] : ["use tabs"],
-				recorded: released ? 1 : 0,
+				carried: false,
+				queued: held ? ["use tabs", EXTENSION_INPUT] : ["use tabs"],
+				recorded: 0,
 			});
 
-			await target.prompt("next");
+			await target.prompt("next", { origin: "outside" });
 			await target.waitForIdle();
 			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
@@ -2423,7 +2448,7 @@ describe("AgentSession queue_update events", () => {
 							recorded: released ? 1 : 0,
 						});
 
-						await target.prompt("next");
+						await target.prompt("next", { origin: "outside" });
 						await target.waitForIdle();
 						expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 						expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
@@ -2475,7 +2500,7 @@ describe("AgentSession queue_update events", () => {
 							...steerState(target),
 						}).toEqual({ ran: false, refinement: 0, queued: ["use tabs", FEEDBACK], recorded: 0 });
 
-						await target.prompt("next");
+						await target.prompt("next", { origin: "outside" });
 						await target.waitForIdle();
 						expect({
 							steer: occurrences(calls.at(-1) ?? [], "use tabs"),
@@ -2536,7 +2561,7 @@ describe("AgentSession queue_update events", () => {
 						recorded: released ? 1 : 0,
 					});
 
-					await target.prompt("next");
+					await target.prompt("next", { origin: "outside" });
 					await target.waitForIdle();
 					expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
@@ -2572,7 +2597,7 @@ describe("AgentSession queue_update events", () => {
 					{ settings: { "retry.usageAwareFallback": true } },
 				);
 				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockResolvedValue(false);
-				await target.prompt("seed");
+				await target.prompt("seed", { origin: "outside" });
 				const entered = Promise.withResolvers<void>();
 				const settle = Promise.withResolvers<void>();
 				let attempts = 0;
@@ -2585,12 +2610,12 @@ describe("AgentSession queue_update events", () => {
 						throw value;
 					},
 				);
-				await target.followUp("old cohort");
+				await target.followUp("old cohort", undefined, { origin: "outside" });
 				try {
 					await entered.promise;
 					// The idle scheduler's usage check has refused before Agent opens a run; its onError is still pending.
 					expect(target.agent.state.isStreaming).toBe(false);
-					if (order === "before") await target.followUp("explicit release");
+					if (order === "before") await target.followUp("explicit release", undefined, { origin: "outside" });
 					settle.resolve();
 					await target.waitForIdle();
 					if (order === "after") {
@@ -2598,7 +2623,7 @@ describe("AgentSession queue_update events", () => {
 							attempts: 1,
 							queued: ["old cohort"],
 						});
-						await target.followUp("explicit release");
+						await target.followUp("explicit release", undefined, { origin: "outside" });
 						await target.waitForIdle();
 					}
 					const delivered = deliveredTexts(target);
@@ -2607,7 +2632,7 @@ describe("AgentSession queue_update events", () => {
 						old: delivered.filter(text => text === "old cohort").length,
 						explicit: delivered.filter(text => text === "explicit release").length,
 					}).toEqual({ queued: [], old: 1, explicit: 1 });
-					await target.prompt("check transcript");
+					await target.prompt("check transcript", { origin: "outside" });
 					expect(deliveredTexts(target).filter(text => text === "old cohort")).toHaveLength(1);
 				} finally {
 					settle.resolve();
@@ -2644,14 +2669,14 @@ describe("AgentSession queue_update events", () => {
 					},
 				});
 				const target = createSession([], "all", mock.stream, { settings: { "retry.usageAwareFallback": true } });
-				const running = target.prompt("running task");
+				const running = target.prompt("running task", { origin: "outside" });
 				try {
 					await opened.promise;
-					await target.followUp("old cohort");
+					await target.followUp("old cohort", undefined, { origin: "outside" });
 					armed = true;
 					answer.resolve();
 					await entered.promise;
-					if (order === "before") await target.followUp("explicit release");
+					if (order === "before") await target.followUp("explicit release", undefined, { origin: "outside" });
 					settle.resolve();
 					await running;
 					await target.waitForIdle();
@@ -2661,7 +2686,7 @@ describe("AgentSession queue_update events", () => {
 							failures: 1,
 							queued: ["old cohort"],
 						});
-						await target.followUp("explicit release");
+						await target.followUp("explicit release", undefined, { origin: "outside" });
 						await target.waitForIdle();
 					}
 					const delivered = deliveredTexts(target);
@@ -2688,7 +2713,7 @@ describe("AgentSession queue_update events", () => {
 					{ settings: { "retry.usageAwareFallback": true } },
 				);
 				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockResolvedValue(false);
-				await target.prompt("seed");
+				await target.prompt("seed", { origin: "outside" });
 				const entered = Promise.withResolvers<void>();
 				const allowOld = Promise.withResolvers<void>();
 				let checks = 0;
@@ -2701,10 +2726,10 @@ describe("AgentSession queue_update events", () => {
 					}
 					return false;
 				});
-				await target.followUp("old cohort");
+				await target.followUp("old cohort", undefined, { origin: "outside" });
 				try {
 					await entered.promise;
-					await target.followUp("explicit release");
+					await target.followUp("explicit release", undefined, { origin: "outside" });
 					// The scheduled check has not claimed Agent yet. This independent run's before-model error
 					// installs a newer ordinary-error hold, which the older healthy answer must not clear.
 					await target.agent.prompt("independent request");
@@ -2717,7 +2742,7 @@ describe("AgentSession queue_update events", () => {
 						),
 					}).toEqual({ queued: ["old cohort", "explicit release"], delivered: [] });
 
-					await target.followUp("release newer hold");
+					await target.followUp("release newer hold", undefined, { origin: "outside" });
 					await target.waitForIdle();
 					const delivered = deliveredTexts(target);
 					expect({
@@ -2757,16 +2782,16 @@ describe("AgentSession queue_update events", () => {
 					undefined,
 					{ tools: [probe.tool], settings: { "retry.usageAwareFallback": true } },
 				);
-				const running = target.prompt("running task");
+				const running = target.prompt("running task", { origin: "outside" });
 				try {
 					await probe.firstRunStarted;
-					await target.followUp("old cohort");
+					await target.followUp("old cohort", undefined, { origin: "outside" });
 					armed = true;
 					probe.releaseFirstRun();
 					// Follow-ups wait while the tool loop asks for its next model response; this is step 4,
 					// not the before-dequeue check exercised by the preceding regression.
 					await entered.promise;
-					if (order === "before") await target.followUp("explicit release");
+					if (order === "before") await target.followUp("explicit release", undefined, { origin: "outside" });
 					settle.resolve();
 					await running;
 					await target.waitForIdle();
@@ -2775,7 +2800,7 @@ describe("AgentSession queue_update events", () => {
 							failures: 1,
 							queued: ["old cohort"],
 						});
-						await target.followUp("explicit release");
+						await target.followUp("explicit release", undefined, { origin: "outside" });
 						await target.waitForIdle();
 					}
 					const delivered = deliveredTexts(target);
@@ -2806,7 +2831,7 @@ describe("AgentSession queue_update events", () => {
 				},
 			});
 			const target = createSession([], "all", mock.stream);
-			await target.prompt("seed");
+			await target.prompt("seed", { origin: "outside" });
 			const prepare = target.agent.prepareQueuedMessages;
 			if (!prepare) throw new Error("Expected queued preparation");
 			let attempts = 0;
@@ -2814,7 +2839,7 @@ describe("AgentSession queue_update events", () => {
 				if (++attempts === 1) throw new Error("ordinary preparation failure");
 				return prepare(...args);
 			};
-			await target.followUp("parked old cohort");
+			await target.followUp("parked old cohort", undefined, { origin: "outside" });
 			await target.waitForIdle();
 			expect({ attempts, queued: target.getQueuedMessages().followUp }).toEqual({
 				attempts: 1,
@@ -2831,13 +2856,13 @@ describe("AgentSession queue_update events", () => {
 			try {
 				await opened.promise;
 				expect(target.heldQueuedMessages).toHaveLength(1);
-				if (order === "before") await target.followUp("explicit release");
+				if (order === "before") await target.followUp("explicit release", undefined, { origin: "outside" });
 				finishWake.resolve();
 				await waking;
 				await target.waitForIdle();
 				if (order === "after") {
 					expect(target.getQueuedMessages().followUp).toEqual(["parked old cohort"]);
-					await target.followUp("explicit release");
+					await target.followUp("explicit release", undefined, { origin: "outside" });
 					await target.waitForIdle();
 				}
 				const delivered = deliveredTexts(target);

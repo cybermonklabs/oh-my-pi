@@ -2715,8 +2715,8 @@ async function driveSessionToResult(
 					else
 						await dispatchPrompt(
 							task,
-							// The parent's assignment is this session's explicit input, also after its refused run.
-							{ attribution: "agent", solutionSpace, userInitiated: true },
+							// The parent's assignment is a host turn: it starts this session's run also after its refused run.
+							{ attribution: "agent", solutionSpace, hostTurn: true },
 							"initial prompt",
 						);
 					break;

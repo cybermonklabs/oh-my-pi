@@ -1133,4 +1133,85 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls.length).toBe(2);
 		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
 	});
+
+	// Failure mode: an advisor review is a model call; the advisor reviews the work of a run whose next request was
+	// refused, after the refusal, although nobody asked for another request. The advisor's first review is still in
+	// flight when the refusal lands, so the run's second turn waits in its backlog until after the refusal.
+	it("starts no advisor review while the primary's last run stands refused, until the next explicit request", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const noopTool: AgentTool = {
+			name: "noop",
+			label: "Noop",
+			description: "Does nothing",
+			parameters: type({}),
+			execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "call_noop_1", name: "noop", arguments: {} }], stopReason: "toolUse" },
+				{ content: [{ type: "toolCall", id: "call_noop_2", name: "noop", arguments: {} }], stopReason: "toolUse" },
+				{ content: ["answered after the refusal"], stopReason: "stop" },
+			],
+		});
+		const firstReview = Promise.withResolvers<void>();
+		const releaseFirstReview = Promise.withResolvers<void>();
+		let reviews = 0;
+		const advisorMock = createMockModel({
+			handler: async () => {
+				if (++reviews === 1) {
+					firstReview.resolve();
+					await releaseFirstReview.promise;
+				}
+				return { content: [], stopReason: "stop" };
+			},
+		});
+		let modelCalls = 0;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [noopTool] },
+			// The run's third request is refused by its dispatch hold, which the run records as its own refusal.
+			streamFn: async (target, context, options) => {
+				if (++modelCalls === 3) {
+					await firstReview.promise;
+					session.primaryRunRefusalRecorder()(new RangeError("refused before the request"));
+					throw new RangeError("refused before the request");
+				}
+				return mock.stream(target, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "off",
+			"advisor.immuneTurns": 0,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+		});
+		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			advisorTools: [],
+			advisorStreamFn: advisorMock.stream,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+
+		await session.prompt("first request", { origin: "outside" }).catch(() => {});
+		await session.waitForIdle();
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+		expect(mock.calls).toHaveLength(2);
+		releaseFirstReview.resolve();
+		await session.waitForAdvisorCatchup(500);
+		// The review in flight at the refusal belongs to the run; the backlog behind it waits.
+		expect(advisorMock.calls).toHaveLength(1);
+
+		await session.prompt("next request", { origin: "outside" });
+		await session.waitForIdle();
+		await session.waitForAdvisorCatchup(1000);
+		expect(mock.calls).toHaveLength(3);
+		expect(advisorMock.calls.length).toBeGreaterThan(1);
+	});
 });

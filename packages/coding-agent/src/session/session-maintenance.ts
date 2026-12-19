@@ -572,6 +572,12 @@ export interface SessionMaintenanceHost {
 	/** Model fallback is disabled (a per-call `model` subagent) or held to one chain: no context promotion. */
 	modelFallbackDisabled?(): boolean;
 	isStreaming(): boolean;
+	/**
+	 * Whether the accepted refusal of the run that ended last holds back a compaction without authority: one that no
+	 * explicit request, no command the user invoked and no run start that passed its own check asked for (a speculative,
+	 * threshold or overflow compaction). It then sends nothing.
+	 */
+	refusalHoldsCompaction?(): boolean;
 	isGeneratingHandoff(): boolean;
 	promptGeneration(): number;
 	sessionId(): string;
@@ -2022,6 +2028,8 @@ export class SessionMaintenance {
 						},
 						compactionCandidates,
 						memoryRefusals.current,
+						// An explicit request's compaction (`origin: "outside"`, set for a command the user invoked too).
+						options?.origin === "outside",
 					);
 					// Every primary request has settled. A record on a resolved result belongs only to the
 					// optional display summary, not to the commit or its observers.
@@ -2744,6 +2752,8 @@ export class SessionMaintenance {
 		}
 		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings)) return;
 		if (this.isRewritingHistory) return;
+		// A speculation is a compaction no request asked for: none starts after a refused run.
+		if (this.#host.refusalHoldsCompaction?.() === true) return;
 		// Extensions that intercept compaction (cancel/replace) keep exact
 		// blocking semantics; a speculated result would bypass their veto.
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return;
@@ -2957,6 +2967,7 @@ export class SessionMaintenance {
 				},
 				candidates,
 				run.memoryRefusals,
+				false,
 			);
 			armed = {
 				result: {
@@ -4254,7 +4265,14 @@ export class SessionMaintenance {
 		options: SummaryOptions | undefined,
 		precomputedCandidates: Model[] | undefined,
 		memoryRefusals: DispatchRefusalRecord,
+		/** Whether an explicit request asked for this compaction, which the hold after a refused run lets through. */
+		authorized: boolean,
 	): Promise<CompactionResult> {
+		// The send's check: after a refused run a compaction without authority (a speculation, or one the refusal landed
+		// during) sends nothing.
+		if (!authorized && this.#host.refusalHoldsCompaction?.() === true) {
+			throw new CompactionCancelledError("Compaction waits for an explicit request after a refused run.");
+		}
 		throwIfRefused(memoryRefusals);
 		const memoryReady = await this.#host.prepareMemoryRequest(signal, memoryRefusals.refuse);
 		throwIfRefused(memoryRefusals);
@@ -5797,6 +5815,9 @@ export class SessionMaintenance {
 		willRetry: boolean,
 		options: AutoCompactionOptions,
 	): Promise<CompactionCheckResult> {
+		// The send's check: after a refused run an automatic compaction (threshold, overflow, idle) sends nothing, unless a
+		// run start that passed its own check makes it in its setup (`refusalHoldsCompaction`).
+		if (this.#host.refusalHoldsCompaction?.() === true) return COMPACTION_CHECK_NONE;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.

@@ -1366,7 +1366,8 @@ export class CollabHost {
 					.ensureLive(agentId)
 					.then(session => {
 						if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-						return session.prompt(trimmed, { streamingBehavior: "steer" });
+						// A writable peer is a person acting through the room: input from outside the session.
+						return session.prompt(trimmed, { streamingBehavior: "steer", origin: "outside" });
 					})
 					.catch(fail);
 				break;

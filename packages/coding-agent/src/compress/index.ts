@@ -233,9 +233,9 @@ async function compressFile(input: {
 	}
 }
 
-/** Send one prompt and wait for the agent to settle. */
+/** Send one prompt and wait for the agent to settle. The command drives its own session: each turn is a host turn. */
 async function turn(session: AgentSession, text: string): Promise<void> {
-	await session.prompt(text, { expandPromptTemplates: false, synthetic: true, userInitiated: false });
+	await session.prompt(text, { expandPromptTemplates: false, synthetic: true, userInitiated: false, hostTurn: true });
 	await session.waitForIdle();
 }
 

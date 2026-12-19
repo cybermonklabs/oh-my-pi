@@ -57,6 +57,11 @@ export class IrcBridge {
 	/** Queued broadcast legs and progress notes: they ask nothing of the recipient, so they
 	 *  inject at the next step boundary like any record but never cut a `wait` short. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
+	/**
+	 * The session's queued input that carries authority after a refused run, recorded where it is queued. An IRC
+	 * message is outside input and carries it; the session records the rest.
+	 */
+	readonly authorizedInput = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -334,6 +339,7 @@ export class IrcBridge {
 			timestamp: msg.ts,
 		};
 		if (peerMessage) this.#peerMessages.add(record);
+		this.authorizedInput.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (fromParent && !peerMessage) {
@@ -346,6 +352,7 @@ export class IrcBridge {
 					steering: true,
 				};
 				this.#parentSteers.add(steer);
+				this.authorizedInput.add(steer);
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);

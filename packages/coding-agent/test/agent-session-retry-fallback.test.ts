@@ -12164,8 +12164,8 @@ describe("AgentSession retry fallback", () => {
 			// checks it afresh after the first follow-up's preparation and refuses it: the run ends in one error turn,
 			// "Usage preflight blocked: reserve reached for …". No request goes out, and the refusal blocks the queue as
 			// 54e755b0's check does: no drain takes the second follow-up.
-			await session.followUp("A first user follow-up");
-			await session.followUp("A second user follow-up");
+			await session.followUp("A first user follow-up", undefined, { origin: "outside" });
+			await session.followUp("A second user follow-up", undefined, { origin: "outside" });
 			await session.waitForIdle();
 
 			expect(requested).toEqual([SONNET]);

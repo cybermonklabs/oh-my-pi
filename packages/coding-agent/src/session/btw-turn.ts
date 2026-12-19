@@ -123,5 +123,7 @@ export function runBtwTurn(
 		replyMaxBytes: Number.POSITIVE_INFINITY,
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,
+		// A `/btw` question (TUI or RPC) is the person's explicit request.
+		origin: "outside",
 	});
 }

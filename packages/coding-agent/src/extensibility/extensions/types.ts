@@ -563,16 +563,11 @@ export interface CompactOptions {
 	 */
 	readerModel?: Model;
 	/**
-	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction; unset for
-	 * compactions the session starts.
+	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction; unset for compactions the
+	 * session starts. After a refused run the session runs no compaction without it, unless a command the user invoked
+	 * asks for it while that command runs. Every host binding of an extension's `ctx.compact()` drops it.
 	 */
 	origin?: InputOrigin;
-	/**
-	 * Internal: the mark the host puts on an extension's `ctx.compact()` (`extensionCompactOptions`), with the
-	 * instructions the extension gave as a string. After a refused request the session starts no such compaction
-	 * until the next explicit request, unless a command the user invoked asks for it while that command runs.
-	 */
-	extensionRequest?: { instructions?: string };
 }
 
 /**
@@ -2604,9 +2599,10 @@ export interface SendUserInputOptions {
 	tag?: string;
 	/**
 	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
-	 * the extension's own input leaves it unset and counts as made inside the session. The prompt, skill or
-	 * command the text submits carries it, and only input from outside releases a steer or follow-up a
-	 * refusal withheld. It records the origin of the input and changes no attribution or user-turn accounting.
+	 * the extension's own input leaves it unset and counts as made inside the session. After a refused run,
+	 * relayed input starts a run of its own input only, as `sendUserMessage` with this origin does, and the input
+	 * that refusal held back waits for the person's next request; the extension's own input starts nothing. It
+	 * changes no attribution or user-turn accounting.
 	 */
 	origin?: InputOrigin;
 }

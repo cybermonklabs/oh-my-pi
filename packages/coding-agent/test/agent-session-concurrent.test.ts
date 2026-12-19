@@ -745,6 +745,59 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.queuedMessageCount).toBe(1);
 	});
 
+	// Failure mode: a side turn checks the refusal only at its entry, so one that started while the run streamed sends
+	// its request after that run ended refused.
+	it("stops an ephemeral turn whose preparation outlasts a run that ends refused before it sends", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const side = createMockModel({ handler: () => ({ content: ["Side answer"] }) });
+		const streaming = Promise.withResolvers<void>();
+		const refuse = Promise.withResolvers<void>();
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			// The run's request is refused by its dispatch hold, which the run records as its own refusal.
+			streamFn: async () => {
+				streaming.resolve();
+				await refuse.promise;
+				session.primaryRunRefusalRecorder()(new Error("held for review"));
+				throw new Error("held for review");
+			},
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: sharedModelRegistry,
+			sideStreamFn: side.stream,
+		});
+		const running = session.prompt("First request", { origin: "outside" }).catch(() => false);
+		await streaming.promise;
+
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const applyPendingPrompt = session.applyPendingPrompt.bind(session);
+		vi.spyOn(session, "applyPendingPrompt").mockImplementationOnce(async (...args) => {
+			preparing.resolve();
+			await release.promise;
+			return applyPendingPrompt(...args);
+		});
+		const turn = session
+			.runEphemeralTurn({ promptText: "Side question asked while the run streamed", tools: false })
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+		await preparing.promise;
+		refuse.resolve();
+		await running;
+		await session.waitForIdle();
+		release.resolve();
+		const outcome = await turn;
+
+		expect(side.calls).toHaveLength(0);
+		expect(String(outcome)).toContain("waits for your next request");
+	});
+
 	// Regression: a subscriber that fires the next prompt synchronously from the
 	// agent_end listener (the shape every wire transport ends up in — rpc-mode
 	// stdout subscriber, ACP bridge, Cursor exec) must not collide with the

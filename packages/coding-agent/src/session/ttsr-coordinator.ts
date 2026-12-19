@@ -70,6 +70,8 @@ export interface TtsrCoordinatorHost {
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
+	/** Whether the run that ended last accepted a refusal: no judge request starts until the next run. */
+	latestRunRefused(): boolean;
 	/** Delivers a judged-rule warning without interrupting the run. */
 	deliverRuleWarning(content: string, ruleNames: string[]): Promise<void>;
 	/** Changes when the session is replaced; verdicts from an older generation are dropped. */
@@ -607,6 +609,8 @@ export class TtsrCoordinator {
 		if (!manager) return;
 		const candidates = await manager.judgedCandidates(output.content, output.context);
 		if (candidates.length === 0) return;
+		// A judge request is a model call: none starts while the run that ended last stands refused.
+		if (this.#host.latestRunRefused()) return;
 		const judge = this.#host.ruleJudge();
 		if (!judge) return;
 		const flagged = await judgeRules(judge, output, candidates);

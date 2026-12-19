@@ -370,7 +370,8 @@ export class TanCommandController {
 							// it is a tangential fork — its parent owns the prior conversation;
 							// this agent must focus exclusively on the user's request.
 							injectContextSwitch();
-							await clone.prompt(trimmedWork, { attribution: "user", images });
+							// The person's `/tan` request: input from outside the clone.
+							await clone.prompt(trimmedWork, { attribution: "user", images, origin: "outside" });
 							await clone.waitForIdle();
 							while (clone.hasPendingAsyncWork()) {
 								if (signal.aborted) throw new Error("Aborted while settling descendant work");

@@ -546,10 +546,13 @@ export interface AgentSessionConfig {
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). `"inside"`: input made inside the session: its extensions,
  * loops, job results, queued drains, other agents. Origin changes neither attribution nor turn
- * accounting, and no input of either kind ends a route's cooldown: it ends at its deadline. Input
- * marked `"outside"` releases a steer or follow-up a refusal withheld; input marked `"inside"` does
- * not, and neither does synthetic, custom or extension input with no origin. An ordinary prompt,
- * steer, follow-up or continue with no origin keeps its ordinary release, whatever its delivery mode.
+ * accounting, and no input of either kind ends a route's cooldown: it ends at its deadline. After a
+ * run whose request was refused (or whose usage check denied it), only input with authority starts a
+ * model call: a person's prompt, steer or follow-up (`"outside"` through the prompt entries) carries
+ * the input that refusal held back once; outside input relayed through the extension send API, a
+ * host turn ({@link PromptOptions.hostTurn}) and a command the user invoked, while it runs, start a
+ * run of their own and release nothing. Input with no origin, or `"inside"`, is automatic: it waits
+ * for the next explicit request, whatever its attribution.
  */
 export type InputOrigin = "outside" | "inside";
 
@@ -567,7 +570,7 @@ export interface QueuedInputAdmission {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
-	/** Where this prompt came from; see {@link InputOrigin}, including its unflagged-input release rule. */
+	/** Where this prompt came from; see {@link InputOrigin}: without `"outside"` it is automatic after a refused run. */
 	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
@@ -617,6 +620,12 @@ export interface PromptOptions {
 	 * run after this session's refused run, still releasing nothing a refusal withheld.
 	 */
 	callerCommandCounts?: boolean;
+	/**
+	 * Internal: a turn the host sends on the session's own behalf (the task executor's assignment to its subagent, the
+	 * `omp compress` and security-scan drivers). After a refused run it starts a run of its own, releasing nothing the
+	 * refusal held back.
+	 */
+	hostTurn?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
@@ -688,7 +697,7 @@ export interface DroppedPrompt {
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
-	/** Where this follow-up came from; see {@link InputOrigin}, including its unflagged-input release rule. */
+	/** Where this follow-up came from; see {@link InputOrigin}: without `"outside"` it is automatic after a refused run. */
 	origin?: InputOrigin;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
@@ -702,7 +711,7 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
-	/** Where this steer came from; see {@link InputOrigin}, including its unflagged-input release rule. */
+	/** Where this steer came from; see {@link InputOrigin}: without `"outside"` it is automatic after a refused run. */
 	origin?: InputOrigin;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
@@ -899,6 +908,17 @@ export interface EphemeralTurnOptions {
 	servingRouteOnly?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
+	/**
+	 * `"outside"` marks an explicit host request (`/btw`, `/omfg`). After a refused run no other side turn starts, unless a
+	 * command the user invoked asks for it while it runs: it rejects before inference, also when the refusal lands before
+	 * it sends. Extension bindings drop it.
+	 */
+	origin?: InputOrigin;
+	/**
+	 * Internal: a side turn that starts no turn and serves no held continuation (a session title, a subagent completion
+	 * probe), so a refusal does not hold it. Extension bindings drop it.
+	 */
+	offPath?: boolean;
 }
 
 /** A side-turn response that is not appended to session history. */

@@ -166,6 +166,8 @@ export class OmfgController {
 					}
 				},
 				signal: request.abortController.signal,
+				// A person's `/omfg` is an explicit request.
+				origin: "outside",
 			});
 			if (this.#shouldStop(request)) return undefined;
 
