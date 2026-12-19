@@ -9,7 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { postmortem, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 
 // An id the startup catalog lacks may still come from an extension or account
@@ -68,6 +68,51 @@ describe("--provider with a model the startup catalog lacks", () => {
 		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(id => id === "proxy" || hasProvider(id));
 		expect(await deferredPattern(["--provider", "proxy", "--model", "some-model"])).toBe("proxy/some-model");
+	});
+
+	/** `--provider <provider> --model <model>` with `review` set: the pattern the launch defers, or its exit. */
+	async function providerLaunch(provider: string, model: string, stderr: string[] = []) {
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+			throw new Error(`buildSessionOptions exited with ${code}`);
+		});
+		vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+			throw new Error(`buildSessionOptions exited with ${code}`);
+		});
+		vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+			stderr.push(String(chunk));
+			return true;
+		});
+		return await buildSessionOptions(
+			parseArgs(["--provider", provider, "--model", model]),
+			[],
+			SessionManager.inMemory(),
+			modelRegistry,
+			Settings.isolated({
+				modelRoles: { review: `${provider}/${provider === "openai" ? "gpt-4o" : "claude-sonnet-4-5"}` },
+			}),
+		).then(
+			options => ({ modelPattern: options.modelPattern ?? null, model: options.model?.id ?? null }),
+			(error: unknown) => ({ exit: error instanceof Error ? error.message : String(error) }),
+		);
+	}
+
+	// A role alias names no id a provider may still list: `--provider p --model @review` fails at launch, as before
+	// 9899d758ded, instead of deferring `p/@review` and starting a session with no model, whose first prompt fails.
+	test("does not defer a role alias", async () => {
+		const stderr: string[] = [];
+		expect(await providerLaunch("anthropic", "@review", stderr)).toEqual({
+			exit: "buildSessionOptions exited with 1",
+		});
+		expect(stderr.join("")).toContain('Model "anthropic/@review" not found');
+	});
+
+	// A list that names a role alias beside an id still defers, as before, and starts on the list's model there.
+	test.each([
+		{ model: "gpt-4o-not-yet,@review", modelPattern: "openai/gpt-4o-not-yet,@review" },
+		{ model: "@review,gpt-4o", modelPattern: "openai/@review,gpt-4o" },
+	])("defers a list that names a role alias: $model", async ({ model, modelPattern }) => {
+		expect(await providerLaunch("openai", model)).toEqual({ modelPattern, model: null });
 	});
 });
 

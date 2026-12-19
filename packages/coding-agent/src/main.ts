@@ -56,6 +56,7 @@ import {
 	getModelMatchPreferences,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelRoleValue,
 	resolveModelScope,
 	type ScopedModel,
@@ -1866,6 +1867,9 @@ export async function buildSessionOptions(
 			if (
 				parsed.provider &&
 				!parsed.model.includes(":") &&
+				// A role alias names no id the provider may still list: it fails here, not at the first prompt. A list
+				// that names one beside an id defers, as before.
+				(parsed.model.includes(",") || resolveExplicitModelRole(parsed.model, activeSettings) === undefined) &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
