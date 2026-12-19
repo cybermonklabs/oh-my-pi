@@ -146,17 +146,17 @@ const ABORTED: unique symbol = Symbol("agent-loop-aborted");
 
 /**
  * Cap on consecutive re-samples triggered by a non-terminal stop
- * (`stopDetails.type === "pause_turn"`). Each continuation is a full model
- * request, so a backend that never stops pausing must not spin the loop
- * forever. Only progress resets it: a tool that began executing, or new input.
+ * (`stopDetails.type === "pause_turn"`) without an intervening tool call. Each
+ * continuation is a full model request, so a backend that never stops pausing
+ * must not spin the loop forever. Resets whenever a turn carries tool calls.
  */
 const MAX_PAUSED_TURN_CONTINUATIONS = 8;
 
 /**
  * Cap on consecutive "tool call failed" nudges for a turn that ended with raw
  * DeepSeek DSML tool-call markup in its text and no structured call. A model
- * that keeps leaking after this many corrections is left to yield. Only
- * progress resets it: a tool that began executing, or new input.
+ * that keeps leaking after this many corrections is left to yield. Resets
+ * whenever a turn carries tool calls.
  */
 const MAX_DSML_LEAK_NUDGES = 2;
 
@@ -164,28 +164,17 @@ const MAX_DSML_LEAK_NUDGES = 2;
  * Cap on consecutive re-samples after a `length` turn whose tool calls were cut. Each one pairs
  * the calls with `length` results and asks again; a model that keeps overrunning its output bound
  * would otherwise spin the loop. Past the cap the run ends on that `length` turn, so the caller's
- * own length recovery sees it. Progress resets it: a tool that began executing, new input, or
- * visible text in a reply with no tool call.
+ * own length recovery sees it. Progress resets the count: a tool that ran, visible text in a reply
+ * the output limit did not cut, or new input (a follow-up, steering, an aside). A pause with no
+ * visible text neither adds to the count nor resets it; it keeps its own cap.
  */
 const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
-
-/**
- * Cap on consecutive automatic continuations that make no progress, whatever asks for them: a cut
- * tool call, a pause, a DSML nudge, a soft tool requirement's forced turn, or a reply whose every call
- * was blocked or never started. Each kind also keeps its own cap. Progress restores it: a tool that
- * began executing, new input (a follow-up, steering, an aside), or visible text in a reply with no
- * tool call. It equals the pause cap, so a run of pauses alone (a chain of hosted web searches,
- * GitLab Duo checkpoints) keeps all of its continuations.
- */
-const MAX_NO_PROGRESS_CONTINUATIONS = MAX_PAUSED_TURN_CONTINUATIONS;
 
 /**
  * Cap on consecutive forced escalations for a single soft tool requirement.
  * A forced `toolChoice` guarantees the call, so this is purely defensive: if a
  * model somehow never satisfies the requirement, give up forcing rather than
- * spin the loop. Reset whenever the requirement id changes or clears; the shared
- * {@link MAX_NO_PROGRESS_CONTINUATIONS} budget is not, so a host that keeps changing the
- * id still runs out of forced turns.
+ * spin the loop. Reset whenever the requirement id changes or clears.
  */
 const MAX_SOFT_TOOL_ESCALATIONS = 3;
 
@@ -1328,14 +1317,6 @@ async function runLoopBody(
 		let pausedTurnContinuations = 0;
 		let cutToolCallContinuations = 0;
 		let dsmlLeakNudges = 0;
-		let noProgressContinuations = 0;
-		/** A tool that began executing, or new input, restarts every count of continuations without progress. */
-		const restartNoProgressCounts = (): void => {
-			noProgressContinuations = 0;
-			cutToolCallContinuations = 0;
-			pausedTurnContinuations = 0;
-			dsmlLeakNudges = 0;
-		};
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
 		// The host-owned state survives only a gate stop between Agent.prompt calls.
@@ -1422,8 +1403,8 @@ async function runLoopBody(
 						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 					}
 					pendingMessages = [];
-					// New input is progress.
-					restartNoProgressCounts();
+					// New input starts a fresh count of cut-call continuations.
+					cutToolCallContinuations = 0;
 				}
 
 				let preparedProviderCall: PreparedProviderCall;
@@ -1737,11 +1718,6 @@ async function runLoopBody(
 							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
 						);
 					}
-					if (noProgressContinuations >= MAX_NO_PROGRESS_CONTINUATIONS) {
-						throw new Error(
-							`Soft tool requirement '${softRequiredTool}' was not satisfied before the run spent its ${MAX_NO_PROGRESS_CONTINUATIONS} continuations without progress; aborting to avoid an unbounded force loop.`,
-						);
-					}
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
 					// skipped result and force the required tool next turn. This is the
@@ -1765,7 +1741,6 @@ async function runLoopBody(
 						});
 					}
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
-					noProgressContinuations++;
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
 				} else if (hasMoreToolCalls) {
@@ -1780,14 +1755,8 @@ async function runLoopBody(
 						[...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
-					if (executionResult.executionStarted) {
-						restartNoProgressCounts();
-					} else if (noProgressContinuations < MAX_NO_PROGRESS_CONTINUATIONS) {
-						// Every call was blocked or never started: asking again spends the shared budget.
-						noProgressContinuations++;
-					} else {
-						hasMoreToolCalls = false;
-					}
+					// A call that began executing is progress; one a hook blocked or that failed to prepare is not.
+					if (executionResult.executionStarted) cutToolCallContinuations = 0;
 
 					for (const result of toolResults) {
 						currentContext.messages.push(result);
@@ -1825,11 +1794,9 @@ async function runLoopBody(
 						message.stopReason === "length" &&
 						toolResults.length > 0 &&
 						!deadlinePassed &&
-						cutToolCallContinuations < MAX_CUT_TOOL_CALL_CONTINUATIONS &&
-						noProgressContinuations < MAX_NO_PROGRESS_CONTINUATIONS
+						cutToolCallContinuations < MAX_CUT_TOOL_CALL_CONTINUATIONS
 					) {
 						cutToolCallContinuations++;
-						noProgressContinuations++;
 						hasMoreToolCalls = true;
 					}
 				}
@@ -1840,29 +1807,23 @@ async function runLoopBody(
 					hasMoreToolCalls = false;
 				}
 
-				// Visible output in a reply with no tool call is progress the person sees: the shared budget
-				// and the cut count start again. Pauses and DSML nudges keep their counts, since they follow
-				// exactly such replies. A reply the soft gate rejects is no progress, whatever it shows, and
-				// text that takes no columns once whitespace is gone (zero-width characters) is not visible.
+				// Visible text the output limit did not cut is progress the person sees.
 				if (
-					toolCalls.length === 0 &&
-					!softNonCompliant &&
+					message.stopReason !== "length" &&
 					message.content.some(
-						block =>
-							block.type === "image" ||
-							(block.type === "text" && Bun.stringWidth(block.text.replace(/\s/g, "")) > 0),
+						block => block.type === "image" || (block.type === "text" && block.text.trim().length > 0),
 					)
 				) {
-					noProgressContinuations = 0;
 					cutToolCallContinuations = 0;
 				}
-				if (
-					toolCalls.length === 0 &&
+				if (toolCalls.length > 0) {
+					pausedTurnContinuations = 0;
+					dsmlLeakNudges = 0;
+				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
 					message.stopDetails?.type === "pause_turn" &&
-					pausedTurnContinuations < MAX_PAUSED_TURN_CONTINUATIONS &&
-					noProgressContinuations < MAX_NO_PROGRESS_CONTINUATIONS
+					pausedTurnContinuations < MAX_PAUSED_TURN_CONTINUATIONS
 				) {
 					// Non-terminal stop: the provider ended the response but not the turn
 					// (e.g. Codex `end_turn: false` on a commentary-only progress update).
@@ -1870,15 +1831,12 @@ async function runLoopBody(
 					// working; the next round folds steering/asides in like any other
 					// mid-work turn.
 					pausedTurnContinuations++;
-					noProgressContinuations++;
 					hasMoreToolCalls = true;
 				} else if (
-					toolCalls.length === 0 &&
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
 					dsmlLeakMessages.has(message) &&
-					dsmlLeakNudges < MAX_DSML_LEAK_NUDGES &&
-					noProgressContinuations < MAX_NO_PROGRESS_CONTINUATIONS
+					dsmlLeakNudges < MAX_DSML_LEAK_NUDGES
 				) {
 					// DeepSeek wrote its tool call as raw DSML text the healer could not
 					// recover (often missing the opening envelope). The markup was
@@ -1892,7 +1850,6 @@ async function runLoopBody(
 					);
 					if (nudge) additionalMessages.push(nudge);
 					dsmlLeakNudges++;
-					noProgressContinuations++;
 					hasMoreToolCalls = true;
 				}
 

@@ -1626,6 +1626,163 @@ describe("processResponsesStream: the max-output cut decision", () => {
 	const same = call("call_shared", "fc_same");
 	/** Two calls sharing call id and item id at output indexes 0 and 1: the first cut, the second whole. */
 	const sharedPair = [...cutAt(same, 0), ...finishedAt(same, 1, second)];
+	const other = '{"text":"other"}';
+	const wrong = '{"text":"WRONG"}';
+	type CustomCall = { type: "custom_tool_call"; id: string; call_id: string; name: string; input: string };
+	const customCall = (callId: string, id: string): CustomCall => ({
+		type: "custom_tool_call",
+		id,
+		call_id: callId,
+		name: "apply_patch",
+		input: "",
+	});
+	const customAdded = (item: CustomCall, index: number) => ({
+		type: "response.output_item.added",
+		output_index: index,
+		item: { ...item, status: "in_progress" },
+	});
+	const inputDelta = (key: Key, text: string) => ({
+		type: "response.custom_tool_call_input.delta",
+		...keyOf(key),
+		delta: text,
+	});
+	const inputDone = (key: Key, input: string) => ({
+		type: "response.custom_tool_call_input.done",
+		...keyOf(key),
+		input,
+	});
+	const customA = customCall("call_ca", "ct_a");
+	const customB = customCall("call_cb", "ct_b");
+	/** Custom call B at output index 1, finished by its own input and `input.done`. */
+	const customFinishedB = [
+		customAdded(customB, 1),
+		inputDelta({ index: 1, id: "ct_b" }, "patch b"),
+		inputDone({ index: 1, id: "ct_b" }, "patch b"),
+	];
+
+	// Each event or item below reaches a call by one key while it names another call by another key. Before
+	// the identity check the call ran with arguments that were not its own (C12 and B1 to B4 ran so on
+	// hotfix 3 too); now any such disagreement keeps the turn at length.
+	test.each([
+		{
+			name: "a call's blank .done, then a completed item at its output index that names another call (Claude C12)",
+			events: [
+				added(a, 0),
+				argsDone({ index: 0, id: "fc_a" }, ""),
+				itemDone(b, 0, { arguments: second, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a .done at the cut call's output index whose item id names the other call (Gemini B1)",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, cutSecond),
+				...finishedAt(b, 1, second),
+				argsDone({ index: 0, id: "fc_b" }, second),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a completed item at the cut call's output index that names the other call (Gemini B2)",
+			events: [
+				...cutAt(a, 0),
+				...finishedAt(b, 1, second),
+				itemDone(b, 0, { arguments: second, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a completed item at the cut call's output index with another item id and call id (Gemini B3)",
+			events: [
+				...cutAt(a, 0),
+				itemDone(call("call_wrong", "fc_wrong"), 0, { arguments: wrong, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a completed item with the cut call's item id and another call id (Gemini B4)",
+			events: [
+				...cutAt(a, 0),
+				itemDone(call("call_wrong", "fc_a"), 0, { arguments: wrong, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a call's own .done, then an item at its output index that names another call (Claude C9)",
+			events: [
+				...finishedAt(a, 0),
+				itemDone(b, 0, { arguments: second, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a call's own .done, then a statusless item at its output index that names another call (Claude C9s)",
+			events: [...finishedAt(a, 0), itemDone(b, 0, { arguments: second }), maxOutputIncomplete()],
+		},
+		{
+			name: "a call's own .done, then an item with no id and another call id at its output index (Claude C9d)",
+			events: [
+				...finishedAt(a, 0),
+				itemDone(call("call_b"), 0, { arguments: second, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "two finished calls, then an item with the first's item id and the second's call id (Claude C9c)",
+			events: [
+				...finishedAt(a, 0),
+				...finishedAt(b, 1, second),
+				itemDone(call("call_b", "fc_a"), 0, { arguments: other, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a delta at a call's output index whose item id names the other call",
+			events: [
+				added(a, 0),
+				...finishedAt(b, 1, second),
+				delta({ index: 0, id: "fc_b" }, first),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a delta with a call's item id and an output index the call did not open at",
+			events: [added(a, 0), delta({ index: 7, id: "fc_a" }, first), maxOutputIncomplete()],
+		},
+		{
+			name: "a custom-call input delta at a call's output index whose item id names the other call",
+			events: [
+				customAdded(customA, 0),
+				...customFinishedB,
+				inputDelta({ index: 0, id: "ct_b" }, "patch b"),
+				inputDone({ index: 0, id: "ct_a" }, ""),
+				{ type: "response.output_item.done", output_index: 0, item: { ...customA, status: "completed" } },
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a custom-call input.done at a call's output index whose item id names the other call",
+			events: [
+				customAdded(customA, 0),
+				...customFinishedB,
+				inputDone({ index: 0, id: "ct_b" }, "patch b"),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a finished call that a completed entry lists under its call id and another item id",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(call("call_a", "fc_other"), first, "completed")])],
+		},
+		{
+			name: "a finished call that a completed entry lists under its item id and another call id",
+			events: [...finishedAt(a, 0), maxOutputIncomplete([listed(call("call_other", "fc_a"), first, "completed")])],
+		},
+	])("ends a max-output turn at length when an event names another call: $name", async ({ events }) => {
+		const output = await decode(events);
+
+		expect(output.stopReason).toBe("length");
+	});
 
 	test.each([
 		{
@@ -1841,6 +1998,26 @@ describe("processResponsesStream: the max-output cut decision", () => {
 		{
 			name: "one finished call whose events name no call",
 			events: [added(call("call_a")), delta({}, first), argsDone({}, first), maxOutputIncomplete()],
+			args: [first],
+		},
+		{
+			name: "a call that its own completed item finishes, its events naming it by call id and fc_ call id",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "call_a" }, cutSecond),
+				argsDone({ index: 0, id: "fc_call_a" }, ""),
+				itemDone(a, 0, { arguments: first, status: "completed" }),
+				maxOutputIncomplete([listed(a, first, "completed")]),
+			],
+			args: [first],
+		},
+		{
+			name: "a call whose own .done and own completed item disagree: the .done's arguments win (Claude C7b)",
+			events: [
+				...finishedAt(a, 0),
+				itemDone(a, 0, { arguments: second, status: "completed" }),
+				maxOutputIncomplete(),
+			],
 			args: [first],
 		},
 	])("ends a max-output turn at toolUse: $name", async ({ events, args }) => {

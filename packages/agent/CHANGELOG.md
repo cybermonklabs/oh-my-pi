@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut. After that the run ends on that turn, so the session's own length recovery can handle it. Automatic continuations that make no progress (cut tool calls, paused replies, tool calls a hook blocks, forced turns for a soft tool requirement) also share a limit of 8 in a row.
+- The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut. After that the run ends on that turn, so the session's own length recovery can handle it. Known limits, each shipping in sami hotfix 3 as well (not a regression): text of only zero-width characters counts as visible, so it restarts the count; a reply with visible text and a tool call a hook blocks restarts it; and cuts that alternate with paused replies that show text are bounded by neither the cut cap nor the pause cap.
 
 ## [18.18.2] - 2026-11-08
 

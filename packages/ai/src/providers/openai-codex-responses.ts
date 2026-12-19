@@ -787,6 +787,8 @@ class CodexStreamRuntime {
 	whitespaceLoopRetries = 0;
 	/** The evidence each tool call's own events give for a max-output cut. */
 	cutRecorder = new ResponsesCutRecorder();
+	/** Calls whose last non-blank arguments `.done` named no item: it reached the latest item, maybe another call. */
+	keylessDone = new Set<ToolCall>();
 
 	constructor(initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -815,6 +817,7 @@ class CodexStreamRuntime {
 		this.nativeOutputItems.length = 0;
 		this.nativeOutputEntries.length = 0;
 		this.pendingSummaryDeltas.clear();
+		this.keylessDone.clear();
 		this.cutRecorder = new ResponsesCutRecorder();
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
@@ -850,14 +853,24 @@ class CodexStreamRuntime {
 		return this.currentEntry;
 	}
 	/**
-	 * Records a tool-call event that named no item: it reached {@link currentEntry}, which may be another
-	 * call than the one the event belongs to.
+	 * Notes a tool-call event routing bound to `block`. One that named no item reached {@link currentEntry},
+	 * which may be another call than the one the event belongs to; one that names another call's keys (its
+	 * `item_id`, an output `item`'s own `id` and `call_id`, its `output_index`) belongs to another call. An
+	 * output item with an id reaches only the open item with that id, so the id keys it.
 	 */
-	noteKeylessToolCallEvent(rawEvent: Record<string, unknown>): void {
-		const keyed =
-			(typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0) ||
-			(typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index));
-		if (!keyed) this.cutRecorder.routedWithoutKey();
+	noteToolCallRoute(
+		block: ToolCall,
+		rawEvent: Record<string, unknown>,
+		item?: { id?: unknown; call_id?: unknown },
+	): void {
+		const key = typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0 ? rawEvent.item_id : undefined;
+		const outputIndex =
+			typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index)
+				? Math.trunc(rawEvent.output_index)
+				: undefined;
+		const keyedByItem = typeof item?.id === "string" && item.id.length > 0;
+		if (!keyedByItem && key === undefined && outputIndex === undefined) this.cutRecorder.routedWithoutKey();
+		this.cutRecorder.routed(block, { key, itemId: item?.id, callId: item?.call_id, outputIndex });
 	}
 	queueSummaryDelta(entry: CodexOpenItem | null | undefined, delta: string): void {
 		if (entry?.block?.type !== "thinking" || delta.length === 0) return;
@@ -954,7 +967,7 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
 		if (entry.item.type !== "function_call" || entry.block?.type !== "toolCall") return undefined;
-		this.noteKeylessToolCallEvent(rawEvent);
+		this.noteToolCallRoute(entry.block, rawEvent);
 		accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
 		return undefined;
 	}
@@ -962,11 +975,19 @@ class CodexStreamRuntime {
 	handleToolCallArgumentsDone(rawEvent: Record<string, unknown>): void {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
-		this.noteKeylessToolCallEvent(rawEvent);
 		const args = (rawEvent as { arguments?: string }).arguments;
 		if (typeof args !== "string") return;
-		// Codex takes no arguments `.done` as proof that a call finished: its rows record none.
+		// Codex takes no arguments `.done` as proof that a call finished: its rows record none. So a `.done`
+		// carries no route note: a blank one leaves the call's deltas as they were, and a non-blank one
+		// consumes them, after which its call cannot prove itself finished at a cut.
 		finalizeToolCallArgumentsDone(entry.block, args);
+		// A `.done` wins over its call's own item only when it names the call; one that names no item reached the
+		// latest item, which can be another call.
+		const keyed =
+			(typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0) ||
+			(typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index));
+		if (keyed) this.keylessDone.delete(entry.block);
+		else this.keylessDone.add(entry.block);
 	}
 
 	handleCustomToolCallInputDelta(
@@ -981,7 +1002,7 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
 		if (entry.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return undefined;
-		this.noteKeylessToolCallEvent(rawEvent);
+		// No route note: Codex records no `input.done`, so a custom call never runs at a cut.
 		accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
 		return undefined;
 	}
@@ -989,7 +1010,6 @@ class CodexStreamRuntime {
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>): void {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
-		this.noteKeylessToolCallEvent(rawEvent);
 		const input = (rawEvent as { input?: string }).input;
 		if (typeof input !== "string") return;
 		finalizeCustomToolCallInputDone(entry.block, input);
@@ -2477,10 +2497,12 @@ class CodexStreamProcessor {
 		// most-recently-added block may belong to a sibling (#2619). Some Codex
 		// function/custom tool items omit `id`; in that case `output_index` still
 		// routes `output_item.done` to the block that received `output_item.added`.
+		// An item that has an id routes only by it: one whose id names no open item
+		// (a closed call's, or one never added) reaches no sibling by output index
+		// or as the latest item.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
-		const byItemId = itemId ? runtime.openItems.get(itemId) : undefined;
-		const entry = byItemId ?? runtime.openItemForEvent(rawEvent);
-		if (!byItemId && entry?.block?.type === "toolCall") runtime.noteKeylessToolCallEvent(rawEvent);
+		const entry = itemId ? (runtime.openItems.get(itemId) ?? null) : runtime.openItemForEvent(rawEvent);
+		if (entry?.block?.type === "toolCall") runtime.noteToolCallRoute(entry.block, rawEvent, item);
 		const nativeOutputItem = item as unknown as Record<string, unknown>;
 		if (entry) entry.nativeOutputItem = nativeOutputItem;
 		else runtime.nativeOutputItems.push(nativeOutputItem);
@@ -2528,16 +2550,21 @@ class CodexStreamProcessor {
 
 		if (item.type === "function_call") {
 			const partial = block?.type === "toolCall" ? block[kStreamingPartialJson] : undefined;
+			// A non-blank `.done` consumed the delta buffer (`partial` is gone), and its arguments win over the
+			// item's, as in the Responses decoder. An empty terminal item falls back to what `.delta`/`.done`
+			// already delivered.
 			const toolCall: ToolCall = {
 				type: "toolCall",
 				id: encodeResponsesToolCallId(item.call_id, item.id),
 				name: item.name,
-				// An empty terminal item falls back to what `.delta`/`.done` already delivered.
-				arguments: item.arguments
-					? parseToolCallArguments(item.arguments)
-					: block?.type === "toolCall" && !partial
+				arguments:
+					block?.type === "toolCall" &&
+					(partial === undefined || (!item.arguments && !partial)) &&
+					!(item.arguments && runtime.keylessDone.has(block))
 						? block.arguments
-						: parseToolCallArguments(partial),
+						: item.arguments
+							? parseToolCallArguments(item.arguments)
+							: parseToolCallArguments(partial),
 				...(item.namespace ? { namespace: item.namespace } : {}),
 			};
 			item.arguments = replayableToolCallArguments(item.arguments, toolCall.arguments);
