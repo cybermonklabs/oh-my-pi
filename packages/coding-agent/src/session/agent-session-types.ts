@@ -606,6 +606,17 @@ export interface PromptOptions {
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
+	/**
+	 * Internal: an automatic resubmission (the interactive `/loop` timer's) that the hold after a refused run drops
+	 * instead of keeping for the next explicit prompt: the prompt starts nothing, queues nothing and resolves `false`.
+	 */
+	dropWhenRefusalHeld?: boolean;
+	/**
+	 * Internal: a prompt sent on another session's behalf (an extension's `agents.prompt` to the agent it names). A
+	 * command the user invoked in that session, while it runs, makes this prompt explicit input here too: it starts a
+	 * run after this session's refused run, still releasing nothing a refusal withheld.
+	 */
+	callerCommandCounts?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */

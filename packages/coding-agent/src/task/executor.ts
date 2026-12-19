@@ -2712,7 +2712,13 @@ async function driveSessionToResult(
 			for (;;) {
 				try {
 					if (restore) await awaitAbortable(session.restoreInterruptedTurn(restoreSkipped));
-					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+					else
+						await dispatchPrompt(
+							task,
+							// The parent's assignment is this session's explicit input, also after its refused run.
+							{ attribution: "agent", solutionSpace, userInitiated: true },
+							"initial prompt",
+						);
 					break;
 				} catch (error) {
 					promptAttempts++;

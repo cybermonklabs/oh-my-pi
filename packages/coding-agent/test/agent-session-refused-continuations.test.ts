@@ -17,10 +17,12 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
+import type { ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createExtensionAgentActions, initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -218,6 +220,7 @@ function createSession(options: {
 	sessionManager?: SessionManager;
 	model?: Model<Api>;
 	settings?: Record<string, unknown>;
+	customCommands?: LoadedCustomCommand[];
 	/** Register `tools` with the session too, as a session that streams a tool's previews needs. */
 	registerTools?: true;
 }) {
@@ -247,6 +250,7 @@ function createSession(options: {
 		modelRegistry,
 		ttsrManager: options.ttsrManager,
 		extensionRunner: options.extensionRunner,
+		customCommands: options.customCommands,
 		toolRegistry: options.registerTools ? new Map(options.tools?.map(tool => [tool.name, tool])) : undefined,
 	});
 	session = created;
@@ -599,10 +603,14 @@ describe("automatic continuations after a run's accepted refusal", () => {
 
 	/**
 	 * A session whose first request is refused, with an extension that sends `NOTE` through `pi.sendMessage` with
-	 * `triggerTurn`: synchronously from its `agent_end` listener as the refused run ends, from its `/again` command
-	 * after that, or from a timer that command leaves behind. The extension's actions are the print and RPC hosts'.
+	 * `triggerTurn`, or through `pi.sendUserMessage`: synchronously from its `agent_end` listener as the refused run
+	 * ends, from its `/again` command after that, or from a timer that command leaves behind. The extension's actions
+	 * are the print and RPC hosts'.
 	 */
-	async function refusedWithSender(sender: "agent_end listener" | "command" | "timer of a command") {
+	async function refusedWithSender(
+		sender: "agent_end listener" | "command" | "timer of a command",
+		via: "sendMessage" | "sendUserMessage" = "sendMessage",
+	) {
 		const NOTE = "An extension's turn";
 		const sessionManager = SessionManager.inMemory();
 		const runtime = new ExtensionRuntime();
@@ -611,7 +619,12 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		const extension = await loadExtensionFromFactory(
 			pi => {
 				const send = () =>
-					pi.sendMessage({ customType: "extension-turn", content: NOTE, display: false }, { triggerTurn: true });
+					via === "sendMessage"
+						? pi.sendMessage(
+								{ customType: "extension-turn", content: NOTE, display: false },
+								{ triggerTurn: true },
+							)
+						: pi.sendUserMessage(NOTE);
 				pi.on("agent_end", () => {
 					if (sender !== "agent_end listener" || !armed) return;
 					armed = false;
@@ -681,6 +694,198 @@ describe("automatic continuations after a run's accepted refusal", () => {
 			requests: 2,
 			carried: true,
 		});
+	});
+
+	// An extension's `pi.sendUserMessage` with no outside origin starts a turn on an idle session; once the refused run
+	// is over that turn is an automatic continuation of it: the message waits for the next explicit prompt, from the
+	// refused run's `agent_end` listener as from a timer a command left behind. Failure mode: the send starts a new run
+	// after the refusal.
+	it.each(["agent_end listener", "timer of a command"] as const)(
+		"holds an extension's user message from a %s after the refused run for the next explicit prompt",
+		async sender => {
+			const { session, requests, NOTE } = await refusedWithSender(sender, "sendUserMessage");
+			expect(requests).toHaveLength(1);
+
+			await session.prompt("Go on");
+			await session.waitForIdle();
+			expect({ requests: requests.length, carried: requests[1]?.includes(NOTE) }).toEqual({
+				requests: 2,
+				carried: true,
+			});
+		},
+	);
+
+	// Control: a command the user invoked is new input after the refusal; the user message it sends while it runs starts
+	// a fresh run.
+	it("starts a fresh run for an extension's user message a user-invoked command sends after the refusal", async () => {
+		const { requests, NOTE } = await refusedWithSender("command", "sendUserMessage");
+		expect({ requests: requests.length, carried: requests[1]?.includes(NOTE) }).toEqual({
+			requests: 2,
+			carried: true,
+		});
+	});
+
+	// The prompt path holds every prompt from inside the session after the refused run: the shape an extension's plan
+	// review pick or refinement, its `sendUserInput` and its prompt to another agent submit (`origin: "inside"`). Idle or
+	// while the refused run's end still holds the session, the prompt waits for the next explicit prompt. Failure mode:
+	// the prompt starts a new run after the refusal.
+	it("holds a prompt from inside the session after the refused run for the next explicit prompt", async () => {
+		const PICK = "Refine the plan this way";
+		const { session, requests } = createSession({
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+
+		await session.prompt(PICK, { origin: "inside" });
+		await session.waitForIdle();
+		expect(requests).toHaveLength(1);
+
+		await session.prompt("Go on");
+		await session.waitForIdle();
+		expect({ requests: requests.length, carried: requests[1]?.includes(PICK) }).toEqual({
+			requests: 2,
+			carried: true,
+		});
+	});
+
+	// An abort with no run in flight (the interactive plan review aborts before it opens, then an extension picks) is no
+	// request: the refused run stays the latest run, and a prompt from inside the session is still held. Failure mode:
+	// the abort ends the hold and the pick starts a run after the refusal.
+	it("keeps holding a prompt from inside the session after an abort that follows the refused run", async () => {
+		const PICK = "Refine the plan this way";
+		const { session, requests } = createSession({
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+		await session.abort();
+
+		await session.prompt(PICK, { origin: "inside" });
+		await session.waitForIdle();
+		expect(requests).toHaveLength(1);
+	});
+
+	// Control: a new session discards the refused run's transcript and its holds, as it discards the input a refusal
+	// withheld; a prompt from inside the session runs there.
+	it("starts a run for a prompt from inside the session after a new session follows the refused run", async () => {
+		const PICK = "Refine the plan this way";
+		const { session, requests } = createSession({
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+		await session.newSession();
+
+		await session.prompt(PICK, { origin: "inside" });
+		await session.waitForIdle();
+		expect({ requests: requests.length, carried: requests[1]?.includes(PICK) }).toEqual({
+			requests: 2,
+			carried: true,
+		});
+	});
+
+	// A held prompt's follow-up batch is held with it: no drain sends the batch on its own, and the next explicit prompt
+	// carries the prompt before its batch. Failure mode: the batch starts a run after the refusal, ahead of its prompt.
+	it("holds a prompt from inside the session with its follow-up batch after the refused run", async () => {
+		const { session, requests } = createSession({
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+
+		await session.prompt("LEADING-INPUT", { origin: "inside", followUps: ["BATCH-FOLLOW-UP"] });
+		await session.waitForIdle();
+		expect(requests).toHaveLength(1);
+
+		await session.prompt("Go on");
+		await session.waitForIdle();
+		const carried = requests.slice(1).join("\n");
+		expect({
+			leading: carried.includes("LEADING-INPUT"),
+			batch: carried.includes("BATCH-FOLLOW-UP"),
+			order: carried.indexOf("LEADING-INPUT") < carried.indexOf("BATCH-FOLLOW-UP"),
+		}).toEqual({ leading: true, batch: true, order: true });
+	});
+
+	/**
+	 * A child session whose first request is refused and which holds a prompt from inside it, named in the registry,
+	 * and a parent session whose extension's `/assign` command prompts the child through `agents.prompt`, while it runs
+	 * or from a timer it leaves behind. Returns the child's requests.
+	 */
+	async function refusedChildAssigned(caller: "command" | "timer of a command") {
+		const HELD = "HELD-CHILD-INPUT";
+		const TASK = "PARENT-ASSIGNMENT";
+		const child = createSession({
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Child answered")),
+		});
+		await child.session.prompt("Child task").catch(() => {});
+		await child.session.waitForIdle();
+		await child.session.prompt(HELD, { origin: "inside" });
+		await child.session.waitForIdle();
+		const id = "refused-child";
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id,
+			displayName: id,
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: child.session,
+			status: "idle",
+		});
+		const timerRan = Promise.withResolvers<void>();
+		const sessionManager = SessionManager.inMemory();
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.registerCommand("assign", {
+					handler: async () => {
+						const assign = () => createExtensionAgentActions().agentsPrompt(id, TASK);
+						if (caller === "command") {
+							await assign();
+							return;
+						}
+						setTimeout(() => void assign().finally(() => timerRan.resolve()), 0);
+					},
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"parent-assign",
+		);
+		const parent = createSession({
+			sessionManager,
+			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+			respond: () => reply("Parent answered"),
+		});
+		try {
+			await parent.session.prompt("/assign");
+			if (caller === "timer of a command") await timerRan.promise;
+			await child.session.waitForIdle();
+			return { requests: child.requests, HELD, TASK };
+		} finally {
+			registry.unregister(id, ref);
+			await child.session.dispose();
+		}
+	}
+
+	// A command the user invoked in a parent session, while it runs, is that person's input for the agent it prompts:
+	// the child's run starts after its refused run, and the input the child withheld stays withheld. Failure mode: the
+	// child holds the person's assignment, or the assignment releases the child's withheld input.
+	it("starts a run in a refused child for an agents.prompt a parent's user command sends", async () => {
+		const { requests, HELD, TASK } = await refusedChildAssigned("command");
+		expect({
+			requests: requests.length,
+			task: requests[1]?.includes(TASK),
+			held: requests[1]?.includes(HELD),
+		}).toEqual({ requests: 2, task: true, held: false });
+	});
+
+	// Control: a timer the parent's command left behind is no longer the person's command: the child holds it.
+	it("holds an agents.prompt from a timer a parent's command left behind after the child's refused run", async () => {
+		const { requests } = await refusedChildAssigned("timer of a command");
+		expect(requests).toHaveLength(1);
 	});
 
 	// A peer's IRC message and a finished job's result that arrive after the refusal start a fresh run (plan v88); the
@@ -975,6 +1180,167 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		await session.compact(undefined, { origin: "outside" }).catch(() => {});
 		expect(compactions).toBe(1);
 	});
+
+	/**
+	 * A session whose first request is refused, with an extension whose `/move` command moves to the first entry with
+	 * a branch summary (`ctx.navigateTree(..., { summarize: true })`) while it runs, or from a timer it leaves behind.
+	 * The extension's `session_before_tree` answers with its own summary, so no summary request goes out;
+	 * `summarizedMoves` counts the summarized moves that started.
+	 */
+	async function refusedWithTreeMove(caller: "command" | "timer of a command") {
+		const sessionManager = SessionManager.inMemory();
+		const runtime = new ExtensionRuntime();
+		const timerRan = Promise.withResolvers<void>();
+		let summarizedMoves = 0;
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_before_tree", async event => {
+					if (!event.preparation.userWantsSummary) return undefined;
+					summarizedMoves++;
+					return { summary: { summary: "Summary of the left branch" } };
+				});
+				pi.registerCommand("move", {
+					handler: async (_args, ctx) => {
+						const target = sessionManager.getBranch()[0]?.id;
+						if (!target) return;
+						const move = () => ctx.navigateTree(target, { summarize: true }).catch(() => undefined);
+						if (caller === "command") {
+							await move();
+							return;
+						}
+						setTimeout(() => void move().finally(() => timerRan.resolve()), 0);
+					},
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"extension-tree-moves",
+		);
+		const { session } = createSession({
+			sessionManager,
+			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		await initializeExtensions(session, {
+			mode: "rpc",
+			drainSends: false,
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+		await session.prompt("/move");
+		if (caller === "timer of a command") await timerRan.promise;
+		await session.waitForIdle();
+		return summarizedMoves;
+	}
+
+	// A branch summary an extension asks for from a timer its command left behind, once the refused run is over, is an
+	// automatic model call for that run: the move waits for the next request. The command's own move, while it runs,
+	// is new user input and goes on. Failure mode: the summary starts after the refusal, or the command's is held.
+	it.each([
+		["timer of a command", 0],
+		["command", 1],
+	] as const)("counts the summarized tree moves a %s starts after the refused run: %p", async (caller, expected) => {
+		expect(await refusedWithTreeMove(caller)).toBe(expected);
+	});
+
+	// A custom prompt with no outside origin, such as the goal continuation the interactive and RPC hosts send, after
+	// the refused run is an automatic continuation of it: it starts no run and reports itself not dispatched (the goal
+	// continuation is scheduled again after the next run). Failure mode: the goal continuation starts a run.
+	it("starts no run for a goal continuation after the refused run", async () => {
+		const { session, requests } = createSession({
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+
+		const dispatched = await session.promptCustomMessage({
+			customType: "goal-continuation",
+			content: "Continue the goal",
+			display: false,
+		});
+		await session.waitForIdle();
+		expect({ dispatched, requests: requests.length }).toEqual({ dispatched: false, requests: 1 });
+	});
+
+	/**
+	 * A session whose first request is refused, with a custom command `/shrink` that compacts through its context while
+	 * it runs, or from a timer it leaves behind. The session either has an extension runner bound by the print and RPC
+	 * hosts, whose command context the custom command gets, or none: then the session builds the context itself. The
+	 * custom command's type leaves `compact` out; the context it receives carries it.
+	 */
+	async function refusedWithCustomCommand(caller: "command" | "timer of a command", runner: boolean) {
+		const timerRan = Promise.withResolvers<void>();
+		const shrink: LoadedCustomCommand = {
+			path: "shrink.ts",
+			resolvedPath: path.join(tempDir.path(), "shrink.ts"),
+			source: "project",
+			command: {
+				name: "shrink",
+				description: "Compact the session",
+				execute: async (_args, ctx) => {
+					const { compact } = ctx as unknown as Pick<ExtensionCommandContext, "compact">;
+					if (caller === "command") {
+						await compact().catch(() => {});
+						return undefined;
+					}
+					setTimeout(
+						() =>
+							void compact()
+								.catch(() => {})
+								.finally(() => timerRan.resolve()),
+						0,
+					);
+					return undefined;
+				},
+			},
+		};
+		const sessionManager = SessionManager.inMemory();
+		const runtime = new ExtensionRuntime();
+		const { session } = createSession({
+			sessionManager,
+			customCommands: [shrink],
+			extensionRunner: runner
+				? new ExtensionRunner([], runtime, tempDir.path(), sessionManager, modelRegistry)
+				: undefined,
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		if (runner) {
+			await initializeExtensions(session, {
+				mode: "rpc",
+				drainSends: false,
+				reportSendError: () => {},
+				reportRuntimeError: () => {},
+			});
+		}
+		let compactions = 0;
+		session.subscribe(event => {
+			if (event.type === "manual_compaction_start") compactions++;
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+		await session.prompt("/shrink");
+		if (caller === "timer of a command") await timerRan.promise;
+		await session.waitForIdle();
+		return compactions;
+	}
+
+	// A custom command the user runs is new input after the refusal, as an extension command is: the compaction it asks
+	// for while it runs starts. A timer it leaves behind is no longer the user's command, and its compaction waits.
+	// Failure mode: the running command's compaction is held, or the timer's starts after the refusal.
+	it.each([
+		["command", true, 1],
+		["command", false, 1],
+		["timer of a command", true, 0],
+		["timer of a command", false, 0],
+	] as const)(
+		"compacts from a custom command's %s (extension runner: %p) after the refused run: %p",
+		async (caller, runner, expected) => {
+			expect(await refusedWithCustomCommand(caller, runner)).toBe(expected);
+		},
+	);
 
 	/**
 	 * A session with idle maintenance (the recap after one idle second) whose first request answers with text, unless

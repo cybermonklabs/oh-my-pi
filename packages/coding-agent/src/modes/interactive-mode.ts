@@ -3532,8 +3532,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		// The loop, not a person, resubmits the prompt: input from inside the session, which releases nothing a
-		// refusal withheld. The person's own submission of the loop prompt keeps its `"outside"`.
-		this.onInputCallback(this.startPendingSubmission({ text: prompt, origin: "inside" }));
+		// refusal withheld, and which the session drops after a refused run. The person's own submission of the loop
+		// prompt keeps its `"outside"`.
+		const submission = this.startPendingSubmission({ text: prompt, origin: "inside" });
+		submission.loopResubmission = true;
+		this.onInputCallback(submission);
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */

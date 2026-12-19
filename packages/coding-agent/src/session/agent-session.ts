@@ -199,6 +199,7 @@ import type {
 	TreePreparation,
 } from "../extensibility/extensions";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
+import { runExtensionCompact } from "../extensibility/extensions/compact-handler";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
@@ -808,9 +809,9 @@ const IMAGE_DESCRIPTION_ADMISSION_TIMEOUT_MS = 20_000;
 /** Marks work running inside the deferred extension load so it never waits on itself. */
 const deferredExtensionLoadScope = new AsyncLocalStorage<true>();
 /**
- * Marks work that an extension command the user invoked runs, for its session ({@link AgentSession}
- * `#tryExecuteExtensionCommand`). The handler's end marks the token dead, so a timer or promise the command leaves
- * behind no longer counts as the command running.
+ * Marks work that an extension or custom command the user invoked runs, for its session ({@link AgentSession}
+ * `#tryExecuteExtensionCommand`, `#tryExecuteCustomCommand`). The handler's end marks the token dead, so a timer or
+ * promise the command leaves behind no longer counts as the command running.
  */
 const userCommandScope = new AsyncLocalStorage<{ readonly session: object; live: boolean }>();
 /**
@@ -1733,6 +1734,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * pushed its `agent_start`, until the session processes that `agent_start` and adopts it ({@link #openRunStopState}).
 	 */
 	#openedRunStopState: AgentRunStopState | undefined;
+	/**
+	 * The state a cancellation left that keeps an ended refused run's refusal ({@link #cancelPostPromptTasks}); explicit
+	 * input and a discarded transcript replace it ({@link #releaseWithheldQueuedMessages}).
+	 */
+	#cancelledRefusalStopState: AgentRunStopState | undefined;
 	/** The `agent_end` {@link #flushPendingAgentEnd} re-tagged non-terminal for a stranded IRC
 	 *  record or an admitted `triggerTurn` aside. A user interrupt that folds that turn away
 	 *  publishes it terminal ({@link #settleCancelledContinuation}), so a subscriber waiting for
@@ -8847,8 +8853,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#postPromptTasksAbortController = new AbortController();
 		this.#agentRunStopState.deferredEnd = undefined;
 		this.#agentRunStopState.hiddenContinuationEnd = undefined;
-		// No run owns the state a cancellation leaves: the next run opens its own ({@link #openRunStopState}).
-		this.#agentRunStopState = { runEnded: true };
+		// No run owns the state a cancellation leaves: the next run opens its own ({@link #openRunStopState}). A run
+		// that already ended on an accepted refusal stays the latest run until then, so its refusal records go with the
+		// state and the holds after a refused run ({@link #refusedRunHolds}) do not end with an abort.
+		const ended = this.#agentRunStopState;
+		const carried: AgentRunStopState =
+			ended.runEnded && firstRunRefusal(ended) !== undefined
+				? {
+						runEnded: true,
+						dispatchRefusals: ended.dispatchRefusals,
+						usagePreflightDenial: ended.usagePreflightDenial,
+					}
+				: { runEnded: true };
+		this.#agentRunStopState = carried;
+		this.#cancelledRefusalStopState = firstRunRefusal(carried) === undefined ? undefined : carried;
 		this.#ttsr.resolveResume();
 
 		const pendingTasks = Array.from(this.#postPromptTasks);
@@ -10969,12 +10987,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Explicit input submitted for a turn (a prompt that starts a run, a queued steer or follow-up of the host's or the
 	 * user's, a resume, a custom request a user makes): the input a refusal withheld ({@link #queuedMessageCohorts})
 	 * goes with it, in queue order, a steer as a next-run steer. Discarding a transcript also invalidates its holds.
+	 * Both also end the holds after a refused run that a cancellation carried ({@link #cancelPostPromptTasks}).
 	 */
 	#releaseWithheldQueuedMessages(): void {
 		this.#queuedMessageReleaseEpoch++;
 		this.#queuedMessageHoldEpoch++;
 		this.#queuedMessageDrainHold = undefined;
 		this.#queuedMessageCohorts = new WeakMap();
+		if (this.#agentRunStopState === this.#cancelledRefusalStopState) this.#agentRunStopState = { runEnded: true };
 	}
 
 	#releaseWithheldFor(origin: InputOrigin | undefined, automaticWithoutOrigin: boolean): void {
@@ -11050,6 +11070,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		withhold(this.agent.peekSteeringQueue());
 		withhold(this.agent.peekFollowUpQueue());
+	}
+
+	/**
+	 * Withholds `messages`, input from inside the session held after a refused run ({@link #holdsAfterRefusal}), from
+	 * every run, drain or continuation until explicit input releases it ({@link #releaseWithheldQueuedMessages}).
+	 */
+	#withholdUntilExplicitInput(messages: readonly AgentMessage[]): void {
+		const cohort: QueuedMessageCohort = {
+			releaseEpoch: this.#queuedMessageReleaseEpoch,
+			holdEpoch: this.#queuedMessageHoldEpoch,
+			withheld: true,
+		};
+		for (const message of messages) this.#queuedMessageCohorts.set(message, cohort);
 	}
 
 	#reconcileQueuedMessageDrain(): void {
@@ -13262,6 +13295,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Only explicit input releases what a refusal withheld: an ordinary prompt, or one from outside the session. A
 		// synthetic prompt with no origin (a reminder, a notice) and one from inside the session are automatic.
 		const releasesWithheld = releasesWithheldInput(options?.origin, options?.synthetic === true);
+		// After a refused run, input from inside the session that would start or join a turn (an extension's message or
+		// prompt, a plan review pick, a loop's resubmission) is an automatic continuation of that run, unless a command
+		// the user invoked sends it while it runs, or the caller marks it a deliberate action for this session (a resume,
+		// a parent's assignment to its subagent): it waits as a next-run steer that only explicit input releases.
+		const refusalHold =
+			options?.origin === "inside" &&
+			options.userInitiated !== true &&
+			this.#holdsAfterRefusal("inside", options.callerCommandCounts === true);
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -13282,7 +13323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 				// Try custom commands (TypeScript slash commands)
 				if (admission?.withdrawn) return false;
-				const customResult = await this.#tryExecuteCustomCommand(text, admission);
+				const customResult = await this.#tryExecuteCustomCommand(text, admission, releasesWithheld);
 				if (admission?.withdrawn) return false;
 				if (customResult !== null) {
 					if (customResult === "") {
@@ -13337,9 +13378,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// If streaming, queue via steer()/followUp()/aside based on option; an idle
 		// session holds a steer for its next run when asked to (PromptOptions.idleSteer).
 		const heldSteer = options?.streamingBehavior === "steer" && !this.isStreaming ? options.idleSteer : undefined;
-		if (this.isStreaming || heldSteer) {
+		if (this.isStreaming || heldSteer || refusalHold) {
 			this.#pendingRunSetups.delete(outcome);
-			const streamingBehavior = options?.streamingBehavior;
+			if (refusalHold && options?.dropWhenRefusalHeld) return false;
+			const streamingBehavior = refusalHold ? "steer" : options?.streamingBehavior;
 			if (!streamingBehavior) {
 				// Busy because the agent owns a turn: that turn supersedes the interrupted
 				// one (after compaction it is the queued-message drain). Busy only from
@@ -13357,25 +13399,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: options?.synthetic ? keywordNotices : this.#queuedPromptNotices(keywordNotices, admission),
 				rawText: typedText,
-				onPromptQueued: options?.onPromptQueued,
+				onPromptQueued: refusalHold
+					? queued => {
+							this.#withholdUntilExplicitInput(queued);
+							options?.onPromptQueued?.(queued);
+						}
+					: options?.onPromptQueued,
 				onPromptAdmitted: heldSteer
 					? () => {
 							onPromptQueuedAdmitted?.();
 							callSteerSender(heldSteer.onHeld, "Held steer callback");
 						}
-					: onPromptQueuedAdmitted,
+					: refusalHold
+						? () => {
+								// The follow-up batch rides the held prompt: it is withheld with it, not drained on its own.
+								const queuedBefore = new Set(this.agent.peekFollowUpQueue());
+								onPromptQueuedAdmitted?.();
+								this.#withholdUntilExplicitInput(
+									this.agent.peekFollowUpQueue().filter(message => !queuedBefore.has(message)),
+								);
+							}
+						: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
 				tag: options?.tag,
 				inputAdmission: admission,
 				inputEffects,
-				nextRun: heldSteer !== undefined,
+				nextRun: heldSteer !== undefined || refusalHold,
 				queueId: heldSteer?.queueId,
 				onTaken: heldSteer?.onTaken,
 				automatic: !releasesWithheld,
 			});
 			if (admission?.withdrawn) return false;
 			// A held steer starts no turn, so it claims nothing.
-			outcome.sessionClaimed = queued && !heldSteer;
+			outcome.sessionClaimed = queued && !heldSteer && !refusalHold;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -13600,6 +13656,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
+		// After a refused run, a custom prompt from inside the session (a goal continuation, an extension's skill) would
+		// be an automatic continuation of that run: it starts no run and reports itself not dispatched. A goal
+		// continuation is scheduled again after the next run.
+		if (!options?.queueOnly && this.#holdsAfterRefusal(options?.origin)) return false;
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		if (!options?.queueOnly && !this.isStreaming) this.#trackRunSetup(outcome, options?.inputAdmission);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, outcome), outcome);
@@ -15121,12 +15181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const result = await this.navigateTree(targetId, { summarize: options?.summarize });
 				return { cancelled: result.cancelled };
 			},
-			compact: async instructionsOrOptions => {
-				const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-				const options =
-					instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-				await this.compact(instructions, options);
-			},
+			compact: instructionsOrOptions => runExtensionCompact(this, instructionsOrOptions),
 			switchSession: async sessionPath => {
 				const success = await this.switchSession(sessionPath);
 				return { cancelled: !success };
@@ -15157,7 +15212,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
 	 * If the command returns void, returns empty string to indicate it was handled.
 	 */
-	async #tryExecuteCustomCommand(text: string, admission?: QueuedInputAdmission): Promise<string | null> {
+	async #tryExecuteCustomCommand(
+		text: string,
+		admission?: QueuedInputAdmission,
+		userInvoked = false,
+	): Promise<string | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -15182,11 +15241,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasQueuedMessages: baseCtx.hasPendingMessages,
 		} as unknown as CustomCommandContext;
 
+		const scope = userInvoked ? { session: this, live: true } : undefined;
 		try {
 			const args = parseCommandArgs(argsString);
 			// Commands that consult findScopedSettings, including /review, must see this
 			// session's cache kill switch instead of the default enabled cache.
-			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
+			const run = () => withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
+			const result = await (scope ? userCommandScope.run(scope, run) : run());
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
 			return result ?? "";
@@ -15202,6 +15263,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.error("Custom command failed", { commandName, error: err });
 			}
 			return ""; // Command was handled (with error)
+		} finally {
+			if (scope) scope.live = false;
 		}
 	}
 
@@ -16574,12 +16637,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Whether input from inside the session that asks for work once the latest run is over waits for the next explicit
 	 * request: a custom message's turn (held as a pending next-turn message) or an extension's compaction (not
 	 * started). It does after a refused run ({@link #refusedRunHolds}) unless the input comes from outside the session
-	 * or from a command the user invoked while it runs. Input sent while the refused run still goes on keeps its own
-	 * eligibility.
+	 * or from a command the user invoked while it runs: one of this session, or with `callerCommand` one of the session
+	 * the input is sent for ({@link PromptOptions.callerCommandCounts}). Input sent while the refused run still goes on
+	 * keeps its own eligibility.
 	 */
-	#holdsAfterRefusal(origin: InputOrigin | undefined): boolean {
+	#holdsAfterRefusal(origin: InputOrigin | undefined, callerCommand = false): boolean {
 		const command = userCommandScope.getStore();
-		return this.#refusedRunHolds() && origin !== "outside" && !(command?.live === true && command.session === this);
+		return (
+			this.#refusedRunHolds() &&
+			origin !== "outside" &&
+			!(command?.live === true && (callerCommand || command.session === this))
+		);
 	}
 
 	async #dispatchCustomMessage<T = unknown>(
@@ -21849,6 +21917,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<NavigateTreeResult> {
 		// Public and called by hosts directly (ACP, RPC, an extension's context): its branch summary is this
 		// session's model call, in its model-call scope, so the process's guards key it on this session.
+		// A branch summary an extension asks for (no outside origin) after a refused run, outside a command the user
+		// invoked while it runs, would be an automatic model call for that run: the move waits for the next request.
+		if (options.summarize && this.#holdsAfterRefusal(options.origin)) {
+			throw new Error("An extension's summarized tree move after a refused request waits for your next request.");
+		}
 		// A branch summary is an operation of its own (`refusal-scope.ts`); its side request reads this scope.
 		return this.#inLogContext(() => runInRefusalScope(() => this.#navigateTreeInScope(targetId, options)));
 	}

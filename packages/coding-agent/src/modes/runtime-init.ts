@@ -265,7 +265,12 @@ export function createExtensionAgentActions(
 			const resolvedId = resolveCurrent(id, getScopeSessionFile?.() ?? null);
 			if (!inScope(resolvedId)) throw new Error(`Agent "${id}" is not visible to this session.`);
 			const liveSession = await AgentLifecycleManager.global().ensureLive(resolvedId, coldRevive);
-			await liveSession.prompt(text, { streamingBehavior: agentOptions?.deliverAs ?? "steer", origin: "inside" });
+			await liveSession.prompt(text, {
+				streamingBehavior: agentOptions?.deliverAs ?? "steer",
+				origin: "inside",
+				// A command the user invoked in the extension's session, while it runs, is that person's input here too.
+				callerCommandCounts: true,
+			});
 		},
 	};
 }

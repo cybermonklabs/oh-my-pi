@@ -530,6 +530,8 @@ export async function submitInteractiveInput(
 					streamingBehavior,
 					followUps: input.followUps,
 					origin: input.origin,
+					// The loop's own resubmission is dropped after a refused run, not kept for the person's next prompt.
+					dropWhenRefusalHeld: input.loopResubmission === true,
 				});
 			} catch (error: unknown) {
 				mode.showError(error instanceof Error ? error.message : "Unknown error occurred");

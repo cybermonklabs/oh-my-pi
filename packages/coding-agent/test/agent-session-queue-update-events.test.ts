@@ -1520,16 +1520,18 @@ describe("AgentSession queue_update events", () => {
 			await target.prompt("leading batch input", { origin, followUps: ["batch follow-up input"] });
 			await target.waitForIdle();
 			const released = origin !== "inside";
+			// An inside leading prompt after the refused run is held with its batch for the next explicit request.
+			const delivered = released ? [{ role: "user", attribution: "user", userInitiated: undefined }] : [];
 			expect({
 				leading: recordedInput(target, "leading batch input"),
 				followUp: recordedInput(target, "batch follow-up input"),
 				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 				...steerState(target),
 			}).toEqual({
-				leading: [{ role: "user", attribution: "user", userInitiated: undefined }],
-				followUp: [{ role: "user", attribution: "user", userInitiated: undefined }],
+				leading: delivered,
+				followUp: delivered,
 				carried: released,
-				queued: released ? [] : ["use tabs"],
+				queued: released ? [] : ["use tabs", "leading batch input"],
 				recorded: released ? 1 : 0,
 			});
 			await target.prompt("Outside input after follow-up batch.", { origin: "outside" });
@@ -1537,6 +1539,10 @@ describe("AgentSession queue_update events", () => {
 			await target.prompt("Another explicit input after follow-up batch.");
 			await target.waitForIdle();
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			expect({
+				leading: recordedInput(target, "leading batch input").length,
+				followUp: recordedInput(target, "batch follow-up input").length,
+			}).toEqual({ leading: 1, followUp: 1 });
 		});
 
 		it("delivers an extension agents.prompt without releasing the named agent's refused cohort", async () => {
@@ -1554,19 +1560,21 @@ describe("AgentSession queue_update events", () => {
 			try {
 				await createExtensionAgentActions().agentsPrompt(id, "extension automatic assignment");
 				await target.waitForIdle();
+				// The extension's own prompt after the named agent's refused run is held for its next explicit request.
 				expect({
 					delivered: recordedInput(target, "extension automatic assignment"),
 					carried: occurrences(calls.slice(1).flat(), "use tabs"),
 					...steerState(target),
 				}).toEqual({
-					delivered: [{ role: "user", attribution: "user", userInitiated: undefined }],
+					delivered: [],
 					carried: 0,
-					queued: ["use tabs"],
+					queued: ["use tabs", "extension automatic assignment"],
 					recorded: 0,
 				});
 				await target.prompt("Outside input after extension assignment.", { origin: "outside" });
 				await target.waitForIdle();
 				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+				expect(recordedInput(target, "extension automatic assignment")).toHaveLength(1);
 			} finally {
 				registry.unregister(id, ref);
 			}
@@ -1603,19 +1611,22 @@ describe("AgentSession queue_update events", () => {
 				await Promise.all(pending);
 				await target.waitForIdle();
 				const released = method === "open";
+				// The extension's own submit after the refused run is held for the next explicit request.
+				const text = result?.text ?? "";
 				expect({
-					delivered: result?.text === undefined ? [] : recordedInput(target, result.text),
+					delivered: recordedInput(target, text),
 					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 					...steerState(target),
 				}).toEqual({
-					delivered: [{ role: "user", attribution: "user", userInitiated: undefined }],
+					delivered: released ? [{ role: "user", attribution: "user", userInitiated: undefined }] : [],
 					carried: released,
-					queued: released ? [] : ["use tabs"],
+					queued: released ? [] : ["use tabs", text],
 					recorded: released ? 1 : 0,
 				});
 				await target.prompt("Outside input after annotation delivery.", { origin: "outside" });
 				await target.waitForIdle();
 				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+				expect(recordedInput(target, text)).toHaveLength(1);
 			},
 		);
 
@@ -1852,18 +1863,30 @@ describe("AgentSession queue_update events", () => {
 		] as const)("%s", async (_name, attribution, origin, carried) => {
 			const { target, calls } = await refuseSteer();
 
-			await target.promptCustomMessage({ ...customPayload("custom request"), attribution }, origin);
+			const dispatched = await target.promptCustomMessage(
+				{ ...customPayload("custom request"), attribution },
+				origin,
+			);
 			await target.waitForIdle();
+			// With no origin after the refused run, the agent's custom prompt is not dispatched: no run starts.
 			expect({
+				dispatched,
 				calls: calls.length,
 				carried: occurrences(calls[1] ?? [], "use tabs"),
 				...steerState(target),
 			}).toEqual({
-				calls: 2,
+				dispatched: carried === 1,
+				calls: carried ? 2 : 1,
 				carried,
 				queued: carried ? [] : ["use tabs"],
 				recorded: carried,
 			});
+			if (!carried) {
+				await target.prompt("next");
+				await target.waitForIdle();
+				expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			}
 		});
 
 		// A custom steer a person queues (origin "outside") while a run the session started on its own streams (a peer's
@@ -2054,11 +2077,18 @@ describe("AgentSession queue_update events", () => {
 			"keeps a withheld steer out of a user-attributed %s without an origin",
 			async (_name, when, submit) => {
 				const { target, calls } = await submitAfterRefusal(when, submit);
+				// Idle after the refused run, a custom prompt with no origin is not dispatched: no run starts.
+				const notDispatched = when === "idle";
 				expect({
 					custom: customOccurrences(target),
 					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 					...steerState(target),
-				}).toEqual({ custom: [CUSTOM_REMINDER], carried: false, queued: ["use tabs"], recorded: 0 });
+				}).toEqual({
+					custom: notDispatched ? [] : [CUSTOM_REMINDER],
+					carried: false,
+					queued: ["use tabs"],
+					recorded: 0,
+				});
 
 				await target.prompt("next");
 				await target.waitForIdle();
@@ -2125,14 +2155,16 @@ describe("AgentSession queue_update events", () => {
 		] as const)("delivers an extension's %s", async (_name, when, origin, send) => {
 			const { target, calls } = await submitAfterRefusal(when, send);
 			const released = origin === "outside";
+			// Idle after the refused run, the extension's own input is held for the next explicit request: no run starts.
+			const held = !released && when === "idle";
 			expect({
 				input: recordedInput(target, EXTENSION_INPUT),
 				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 				...steerState(target),
 			}).toEqual({
-				input: [{ role: "user", attribution: "user", userInitiated: undefined }],
+				input: held ? [] : [{ role: "user", attribution: "user", userInitiated: undefined }],
 				carried: released,
-				queued: released ? [] : ["use tabs"],
+				queued: released ? [] : held ? ["use tabs", EXTENSION_INPUT] : ["use tabs"],
 				recorded: released ? 1 : 0,
 			});
 
@@ -2140,6 +2172,7 @@ describe("AgentSession queue_update events", () => {
 			await target.waitForIdle();
 			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			if (held) expect(occurrences(calls.at(-1) ?? [], EXTENSION_INPUT)).toBe(1);
 		});
 
 		// Controls: a deliberate action submitted as synthetic input (plan approval, the guided-goal and ratchet
@@ -2328,9 +2361,9 @@ describe("AgentSession queue_update events", () => {
 				// A plan review pick starts the next run: a refinement as a prompt, an approval as the plan-approved synthetic
 				// prompt. A person's pick in the review, or an extension's pick that says it relays a person's
 				// (`origin: "outside"`), is explicit input and releases the steer a refusal withheld, once. An extension's own
-				// pick, with no origin, is input from inside the session: its run goes out, but the steer stays withheld until
-				// an explicit request takes it, once. Failure mode: an extension's refinement releases the withheld steer as a
-				// person's prompt does, or a person's pick no longer does.
+				// pick, with no origin, is input from inside the session: after the refused run it starts no run and waits,
+				// with the withheld steer, for an explicit request that takes both, once. Failure mode: an extension's pick
+				// starts a run after the refusal or releases the withheld steer, or a person's pick no longer does.
 				it.each([
 					["an extension's refinement", "refine", undefined],
 					["an extension's approval", "keep", undefined],
@@ -2374,16 +2407,19 @@ describe("AgentSession queue_update events", () => {
 						await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
 						await target.waitForIdle();
 						const released = origin === "outside";
+						// An extension's own pick after the refused run is held for the next explicit request: no run starts.
+						const held = !released;
 						expect({
 							ran: calls.length > callsBefore,
 							refinement: recordedInput(target, FEEDBACK).length,
 							carried: occurrences(calls.slice(callsBefore).flat(), "use tabs") > 0,
 							...steerState(target),
 						}).toEqual({
-							ran: true,
-							refinement: pick === "keep" ? 0 : 1,
+							ran: !held,
+							refinement: held || pick === "keep" ? 0 : 1,
 							carried: released,
-							queued: released ? [] : ["use tabs"],
+							// The held plan-approved prompt is synthetic: queued, but not listed with the user's queued messages.
+							queued: released ? [] : pick === "refine" ? ["use tabs", FEEDBACK] : ["use tabs"],
 							recorded: released ? 1 : 0,
 						});
 
@@ -2391,6 +2427,61 @@ describe("AgentSession queue_update events", () => {
 						await target.waitForIdle();
 						expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 						expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+						if (held && pick === "refine") expect(recordedInput(target, FEEDBACK)).toHaveLength(1);
+						if (held && pick === "keep") expect(occurrences(calls.at(-1) ?? [], "Do the thing.")).toBe(1);
+					} finally {
+						mode.stop();
+					}
+				});
+
+				// The app submits a refinement through the interactive dispatch (`onInputCallback`, then
+				// `submitInteractiveInput`), as it does the loop's resubmission. An extension's own refinement after the
+				// refused run is held there for the next explicit request, not dropped as the loop's resubmission is (the
+				// `/loop` rows below are the control). Failure mode: the refinement is dropped, or starts a run.
+				it("holds an extension's refinement submitted through the interactive dispatch", async () => {
+					const { target, calls } = await refuseSteer();
+					const mode = new InteractiveMode(target, "test");
+					const submitted = Promise.withResolvers<SubmittedUserInput>();
+					mode.onInputCallback = input => submitted.resolve(input);
+					try {
+						const planFilePath = "local://PLAN.md";
+						await Bun.write(
+							resolveLocalUrlToPath(planFilePath, {
+								getArtifactsDir: () => target.sessionManager.getArtifactsDir(),
+								getSessionId: () => target.sessionManager.getSessionId(),
+							}),
+							"# Plan\n\nDo the thing.",
+						);
+						mode.planModeEnabled = true;
+						mode.planModePlanFilePath = planFilePath;
+						Object.defineProperty(target, "extensionRunner", {
+							configurable: true,
+							get: () => ({
+								emit: (event: { type: string; reviewId?: string }) => {
+									if (event.type === "plan_review_requested" && event.reviewId) {
+										mode.resolvePlanReview(event.reviewId, "refine", { feedback: FEEDBACK });
+									}
+									return Promise.resolve();
+								},
+							}),
+						});
+						const callsBefore = calls.length;
+						await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+						await submitInteractiveInput(mode, target, await submitted.promise);
+						await target.waitForIdle();
+						expect({
+							ran: calls.length > callsBefore,
+							refinement: recordedInput(target, FEEDBACK).length,
+							...steerState(target),
+						}).toEqual({ ran: false, refinement: 0, queued: ["use tabs", FEEDBACK], recorded: 0 });
+
+						await target.prompt("next");
+						await target.waitForIdle();
+						expect({
+							steer: occurrences(calls.at(-1) ?? [], "use tabs"),
+							refinement: occurrences(calls.at(-1) ?? [], FEEDBACK),
+							...steerState(target),
+						}).toEqual({ steer: 1, refinement: 1, queued: [], recorded: 1 });
 					} finally {
 						mode.stop();
 					}
@@ -2398,10 +2489,10 @@ describe("AgentSession queue_update events", () => {
 			});
 
 			// `/loop` repeats the prompt a person typed. The person's own submission of it is input from outside the
-			// session and releases the steer a refusal withheld, once (control). The loop's automatic resubmission after a
-			// turn is input from inside the session: its run goes out, but the steer stays withheld until an explicit
-			// request takes it, once. Failure mode: the loop's resubmission releases the withheld steer as the person's
-			// typed prompt does.
+			// session and releases the steer a refusal withheld, once (control). The loop's automatic resubmission after
+			// the refused run is dropped: no run, nothing queued from the loop, and the next explicit request takes only
+			// the withheld steer, once. Failure mode: the loop's resubmission starts a run, or waits for the person's next
+			// prompt.
 			it.each([
 				["the loop's automatic resubmission", "loop"],
 				["the person's typed loop prompt", "typed"],
@@ -2430,14 +2521,16 @@ describe("AgentSession queue_update events", () => {
 					await submitInteractiveInput(mode, target, input);
 					await target.waitForIdle();
 					const released = producer === "typed";
+					// After the refused run the loop's own resubmission is dropped: no run, nothing queued from the loop.
+					const dropped = producer === "loop";
 					expect({
 						ran: calls.length > callsBefore,
 						prompt: recordedInput(target, LOOP_PROMPT).length,
 						carried: occurrences(calls.slice(callsBefore).flat(), "use tabs") > 0,
 						...steerState(target),
 					}).toEqual({
-						ran: true,
-						prompt: 1,
+						ran: !dropped,
+						prompt: dropped ? 0 : 1,
 						carried: released,
 						queued: released ? [] : ["use tabs"],
 						recorded: released ? 1 : 0,
@@ -2447,6 +2540,7 @@ describe("AgentSession queue_update events", () => {
 					await target.waitForIdle();
 					expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+					if (dropped) expect(occurrences(calls.at(-1) ?? [], LOOP_PROMPT)).toBe(0);
 				} finally {
 					mode.stop();
 				}
