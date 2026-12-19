@@ -2801,6 +2801,37 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 			});
 
+			// A role whose only model has no key still owns that model, so its own `retry.fallbackChains` key decides the
+			// walk, at once and deferred: `[]` stops with the missing key, and `[Sonnet]` serves Sonnet. The walk read the
+			// role's model only among models with credentials (f4e81df6926), so it never matched the session's model and
+			// the `default` chain followed the role's: since fd83e877612 a model without a key walks a chain, and since
+			// 8cf606f8333 the launch records the role. openai has no key; `default` is Sonnet, which answers 503.
+			describe("a role whose only model has no key walks its own chain", () => {
+				const atOnce: Record<string, string> = { review: "gpt-4o" };
+				const deferred: Record<string, string> = { review: "@choices", choices: "missing-model,gpt-4o" };
+				const rows: { launch: string; chain: string[]; review: Record<string, string> }[] = [
+					{ launch: "at once", chain: [], review: atOnce },
+					{ launch: "deferred", chain: [], review: deferred },
+					{ launch: "at once", chain: [sonnet], review: atOnce },
+					{ launch: "deferred", chain: [sonnet], review: deferred },
+				];
+				test.each(rows)("$launch, review chain $chain", async ({ chain, review }) => {
+					expect(
+						await walkAfterFailure({
+							keys: ["anthropic", "google"],
+							roles: { default: sonnet, ...review },
+							chains: { review: chain, default: [gemini] },
+							model: sonnet,
+							launch: "@review",
+						}),
+					).toEqual(
+						chain.length === 0
+							? { role: "review", requests: [], error: "No API key found for openai." }
+							: { role: "review", requests: [sonnet, gemini] },
+					);
+				});
+			});
+
 			// A deferred role selected through the SDK (`createAgentSession({ modelPattern: "@review", modelRole })`)
 			// leaves its caller's `settings` as they were, as its resolved-at-once twin (`{ model, modelRole }`) does, so
 			// another session on the same settings keeps its `default` chain. A selection that wrote its model into the

@@ -41,6 +41,7 @@ import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
+	enabledProviderModels,
 	formatModelStringWithRouting,
 	normalizeModelPatternList,
 	resolveConfiguredModelPatterns,
@@ -2924,7 +2925,7 @@ export class TurnRecovery {
 	 * dropped: `anthropic/claude-sonnet-4-5,` is anthropic/claude-sonnet-4-5); an alias (`@default`), a bare id
 	 * (`gpt-4o`), a list (`openai/gpt-4.1,claude-sonnet-4-5`, whatever its first entry) or, for a role left
 	 * unset, the value it inherits (`smol` reads `default`), read as the session's requested model where the role's
-	 * patterns resolve to that model as startup resolves them (`resolveModelOverride`), that is, where the role
+	 * patterns resolve to that model as startup resolves them ({@link #resolveRole}), that is, where the role
 	 * supplied it. The role's chain key and its chain's first model are then read the same way for every spelling: its
 	 * own `retry.fallbackChains` key where it has one, an empty list stopping there, else the `default` chain. A role
 	 * whose patterns resolve to another model, or to none (a model chosen apart from the role, recorded under the
@@ -2947,12 +2948,27 @@ export class TurnRecovery {
 				: resolveExplicitModelRole(alias, this.#host.settings) !== undefined
 					? resolveConfiguredModelPatterns([alias], this.#host.settings)
 					: [];
-		const resolved = resolveModelOverride(patterns, this.#host.modelRegistry, this.#host.settings);
+		const resolved = this.#resolveRole(patterns);
 		if (!resolved.model || !modelsAreEqual(resolved.model, requested)) return configured;
 		return formatModelSelectorValue(
 			formatModelStringWithRouting(requested),
 			resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
 		);
+	}
+
+	/**
+	 * What a role's `patterns` name, in startup's order (`resolveCliModel`): among the models with credentials, else
+	 * among every model of an enabled provider. A role whose only model has no key still names that model, so it
+	 * still owns the session's model and its own `retry.fallbackChains` key decides the walk.
+	 */
+	#resolveRole(patterns: string[]) {
+		const keyed = resolveModelOverride(patterns, this.#host.modelRegistry, this.#host.settings);
+		if (keyed.model) return keyed;
+		const enabled = enabledProviderModels(
+			this.#host.modelRegistry.getAll(),
+			disabledProviderIds(this.#host.settings),
+		);
+		return resolveModelOverride(patterns, { getAvailable: () => enabled }, this.#host.settings);
 	}
 
 	/**
@@ -3581,16 +3597,16 @@ export class TurnRecovery {
 
 	/**
 	 * Live session role for chain lookup, provided its assignment still matches the active model, however
-	 * `modelRoles` spells it ({@link #ownRoleSelector}). Temporary switches record the `fallback` role; skipping
-	 * them keeps the assigned role (e.g. a subagent's own, possibly empty, chain) once the session is back on that
-	 * role's model.
+	 * `modelRoles` spells it ({@link #ownRoleSelector}), and also where that model has no key ({@link #resolveRole}).
+	 * Temporary switches record the `fallback` role; skipping them keeps the assigned role (e.g. a subagent's own,
+	 * possibly empty, chain) once the session is back on that role's model.
 	 */
 	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || !currentModel) return undefined;
 		const configured = this.#ownRoleSelector(role);
 		if (!configured) return undefined;
-		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
+		const resolved = this.#resolveRole([configured]);
 		return resolved.model && modelsAreEqual(resolved.model, currentModel) ? role : undefined;
 	}
 
