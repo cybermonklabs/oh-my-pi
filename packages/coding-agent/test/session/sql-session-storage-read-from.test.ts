@@ -67,8 +67,11 @@ class Db implements AsyncDisposable {
 		return client;
 	}
 
-	open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
-		return SqlSessionStorage.create({ client, table: this.table });
+	/** A store on the table with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
+	async open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
+		const storage = await SqlSessionStorage.create({ client, table: this.table });
+		await storage.refresh();
+		return storage;
 	}
 
 	/** Run `release` (a writer's close) among the database's releases, before the clients it uses end. */
@@ -533,6 +536,9 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 		cleanup.defer(() => sqlite.end());
 		const path = "/sessions/p/long.jsonl";
 		const seeded = await SqlSessionStorage.create({ client: sqlite });
+		// A store loads no row when it opens: every row, so the writer opens on the path and the counted reads below
+		// are the reads alone.
+		await seeded.refresh();
 		const lines = Array.from({ length: 2_000 }, (_, line) => `{"n":${line},"s":"${"😀".repeat(20)}"}\n`);
 		const writer = seeded.openWriter(path);
 		cleanup.defer(() => writer.close());
@@ -544,6 +550,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 
 		const { client, bytes } = countReturnedBytes(sqlite);
 		const storage = await SqlSessionStorage.create({ client });
+		await storage.refresh();
 		const before = bytes();
 		const tail = await readSessionTextFrom(storage, path, size - Buffer.byteLength(lastLine));
 		expect(tail).toEqual({ text: lastLine, size });
@@ -565,6 +572,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 		cleanup.defer(() => sqlite.end());
 		const path = "/sessions/p/long-titled.jsonl";
 		const seeded = await SqlSessionStorage.create({ client: sqlite });
+		await seeded.refresh();
 		// ASCII lines with no title slot of their own: the title's slot stands for their first bytes.
 		const lines = Array.from({ length: 2_000 }, (_, line) => `{"n":${line},"s":"${"x".repeat(80)}"}\n`);
 		const writer = seeded.openWriter(path);
@@ -577,6 +585,7 @@ describe("SqlSessionStorage offset reads fetch only what they return (sqlite)", 
 
 		const { client, bytes } = countReturnedBytes(sqlite);
 		const storage = await SqlSessionStorage.create({ client });
+		await storage.refresh();
 		const before = bytes();
 		const window = await readSessionTextFrom(storage, path, 100, 300);
 		expect(window).toEqual({ text: text.subarray(100, 400).toString("utf8"), size: text.byteLength });

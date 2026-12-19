@@ -130,12 +130,15 @@ class Db implements AsyncDisposable {
 		return client;
 	}
 
+	/** A store on the table with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
 	async open(options: { createTable?: boolean; client?: SqlClient } = {}): Promise<SqlSessionStorage> {
-		return SqlSessionStorage.create({
+		const storage = await SqlSessionStorage.create({
 			client: options.client ?? this.client,
 			table: this.table,
 			createTable: options.createTable,
 		});
+		await storage.refresh();
+		return storage;
 	}
 
 	/** Run fixture SQL written with `?` placeholders on any dialect. */

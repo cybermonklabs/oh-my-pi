@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import * as pruning from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -119,8 +120,10 @@ function interruptedSession(dir: string): Promise<string> {
 const PRUNABLE_RESULT_TEXT = `match line\n${BODY}`;
 /**
  * The kept entry a compaction names that is not on the branch: the context
- * cuts at the compaction itself, and the boundary the prune and shake passes
- * resolve from it is 0, so they walk the entries before the cut. (A compaction
+ * cuts at the compaction itself. The shake pass reads the whole branch, and
+ * the boundary it resolves from this id is 0, so it walks the entries before
+ * the cut. The post-turn prune pass reads the branch only from the cut on
+ * (`getBranchFromCut()`), so no entry before the cut reaches it. (A compaction
  * that keeps no entry, `firstKeptEntryId: ""`, cuts at itself for the passes
  * too, which then read nothing before it.)
  */
@@ -129,9 +132,8 @@ const KEPT_ENTRY_OFF_BRANCH = "kept-elsewhere";
 /**
  * A `grep` result flagged useless lies before the cut: a compaction that names
  * a kept entry off the branch ({@link KEPT_ENTRY_OFF_BRANCH}) cuts at itself,
- * and the prune boundary it gives resolves nowhere, so the next prune pass
- * blanks the result. Blanking replaces only its content; its large `details`
- * stay. `now` dates the turn.
+ * so a load with a cold store keeps the result cold. Blanking replaces only
+ * its content; its large `details` stay. `now` dates the turn.
  */
 function prunableResultSession(dir: string, now: number): Promise<string> {
 	const message = (id: string, parentId: string | null, body: unknown) => ({
@@ -336,6 +338,13 @@ describe("readers of the recent turns read no older body", () => {
 		if (r1?.type !== "message") throw new Error("r1 missing");
 		expect(isColdEntry(r1)).toBe(true);
 
+		// The post-turn prune pass reads the branch from the cut on, where `r1` is not: maintenance reads no body
+		// before the cut. The real pass gets the cold `r1` once, ahead of the entries it reads, with its own tokenizer
+		// and config: its selection blanks `r1`, and the setter, the prune record and the recooling act on it as on a
+		// result the pass found itself.
+		const realPrune = pruning.pruneSupersededToolResults;
+		const prune = vi.spyOn(pruning, "pruneSupersededToolResults");
+		prune.mockImplementationOnce((entries, tokenizer, config) => realPrune([r1, ...entries], tokenizer, config));
 		await finishTurnWithPrunePass(sessionManager, dir.path(), now);
 
 		expect(isColdEntry(r1)).toBe(true);

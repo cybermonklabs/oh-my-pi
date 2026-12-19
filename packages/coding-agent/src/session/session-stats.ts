@@ -30,6 +30,7 @@ import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types"
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { usageReducer } from "./session-usage";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -125,41 +126,6 @@ function isServerToolResult(block: AssistantMessage["content"][number]): boolean
 function correctedPromptTokens(assistant: AssistantMessage): number {
 	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
-}
-
-function isUsageWindowBoundary(entry: SessionEntry): boolean {
-	return (
-		entry.type === "message" ||
-		entry.type === "custom_message" ||
-		entry.type === "branch_summary" ||
-		entry.type === "compaction" ||
-		entry.type === "reset_boundary"
-	);
-}
-
-/** Model calls belonging to the same active transcript window as `agent.state.messages`. */
-function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
-	const latestCompaction = getLatestCompactionEntry(branch);
-	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
-	let resetIndex = -1;
-	for (let index = branch.length - 1; index > compactionIndex; index--) {
-		if (branch[index].type === "reset_boundary") {
-			resetIndex = index;
-			break;
-		}
-	}
-	let startIndex = 0;
-	if (resetIndex > compactionIndex) {
-		startIndex = resetIndex + 1;
-	} else if (latestCompaction) {
-		const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
-		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
-		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
-	}
-	for (let index = startIndex; index < branch.length; index++) {
-		const entry = branch[index];
-		if (entry.type === "model_usage") visit(entry.usage);
-	}
 }
 
 /** Computes session totals and tracks the in-flight context estimate. */
@@ -331,7 +297,7 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		for (const usage of this.#host.sessionManager.readReducer(usageReducer).activeModelUsage) addUsage(usage);
 		return tokens;
 	}
 
@@ -402,7 +368,7 @@ export class SessionStatsTracker {
 				}
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		for (const usage of this.#host.sessionManager.readReducer(usageReducer).activeModelUsage) addUsage(usage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionManager.getSessionId(),
@@ -445,7 +411,7 @@ export class SessionStatsTracker {
 		const pendingTokens =
 			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
 		const activeMessages = this.#host.agent.state.messages;
-		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), activeMessages);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), activeMessages);
 		const pending = this.#pendingContextSnapshot;
 		let usedTokens: number;
 		let anchored = true;
@@ -528,7 +494,7 @@ export class SessionStatsTracker {
 	/** Anchor answer included in the status figure, compared with another request's replay of it. */
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined {
 		const messages = this.#host.agent.state.messages;
-		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), messages);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), messages);
 		if (!anchor || !promptTokensOmitOutput(anchor.message.usage)) return undefined;
 		return {
 			message: messages[anchor.index],
@@ -584,7 +550,7 @@ export class SessionStatsTracker {
 	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
 		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
 
-		const branchEntries = this.#host.sessionManager.getBranchView();
+		const branchEntries = this.#host.sessionManager.getBranchFromCut();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {

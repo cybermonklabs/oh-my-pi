@@ -180,6 +180,7 @@ function createContext(overrides: ContextOptions = {}) {
 	const generateTitle = vi.fn(overrides.generateTitle ?? (async (_context: string) => null));
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const session = {
+		applyPendingPrompt: async (_reason: string) => {},
 		agent: { promptCacheKey: overrides.parentPromptCacheKey, normalizedTools: () => [] },
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		asyncJobManager: { register },

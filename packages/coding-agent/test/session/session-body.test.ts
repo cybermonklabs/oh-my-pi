@@ -12,7 +12,10 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	IndexedSessionStorage,
+	type SessionStorageChunk,
+} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
 	LINE_STREAM_CHUNK,
 	type SessionStorageWriteOptions,
@@ -1031,14 +1034,19 @@ describe("streamed full-write review regressions", () => {
 		}
 	});
 
-	it("stops a chunked read-back at the first chunk past the intended size, and confirms exact bytes", async () => {
+	// If this regresses, a failed small rewrite on a backend that reads in chunks reads back and hashes all
+	// of the body the backend holds, however large, after its size already shows the rewrite is not stored.
+	it("stops a chunked read-back at the first chunk past the intended size, and still confirms exact bytes", async () => {
+		/** A backend that reads its bodies back in chunks of four bytes, counting the chunks it reads. */
 		class ChunkedBackend extends StreamingMemoryBackend {
 			chunksRead = 0;
-			async *readChunks(file: string, fromByte: number): AsyncGenerator<Uint8Array> {
+			async *readChunks(file: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
+				yield { title: undefined };
 				const bytes = Buffer.from(this.sessions.get(file) ?? "");
-				for (let at = fromByte; at < bytes.length; at += 4) {
+				const end = maxBytes === undefined ? bytes.length : Math.min(bytes.length, fromByte + maxBytes);
+				for (let i = fromByte; i < end; i += 4) {
 					this.chunksRead++;
-					yield bytes.subarray(at, at + 4);
+					yield bytes.subarray(i, Math.min(end, i + 4));
 				}
 			}
 		}
@@ -1050,15 +1058,20 @@ describe("streamed full-write review regressions", () => {
 		const failure = new Error("write response lost");
 		vi.spyOn(backend, "writeFullStream").mockRejectedValue(failure);
 		try {
+			// Nine bytes, which the third chunk read back passes.
 			const intended = "new body\n";
+			// 250 chunks.
 			backend.sessions.set(target, "x".repeat(1000));
 			await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(failure);
-			expect(backend.chunksRead).toBe(3);
+			const chunksReadPastSize = backend.chunksRead;
 			backend.chunksRead = 0;
 			backend.sessions.set(target, intended);
 			await expect(storage.writeLinesAtomic(target, [intended])).resolves.toBeUndefined();
-			expect(backend.chunksRead).toBe(3);
-			expect(storage.statSync(target).size).toBe(Buffer.byteLength(intended));
+			expect({
+				chunksReadPastSize,
+				chunksReadExact: backend.chunksRead,
+				size: storage.statSync(target).size,
+			}).toEqual({ chunksReadPastSize: 3, chunksReadExact: 3, size: Buffer.byteLength(intended) });
 		} finally {
 			vi.restoreAllMocks();
 		}

@@ -27,29 +27,39 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { isRecord, toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
+import { mapWithConcurrencyLimit } from "../task/parallel";
 import {
 	parseSessionForkTrigger,
 	parseSessionOrigin,
 	type SessionEntry,
 	type SessionForkTrigger,
+	type SessionHeader,
 	type SessionOrigin,
 	resolveSessionLeafId,
 } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE, WHOLE_SESSION_ID_RE } from "./session-id-format";
 import { findArchivedSessionFiles } from "./session-archive";
-import { visitEntriesFromFile } from "./session-loader";
+import { readAdoptionSlices, readSessionHeaderId, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
+	isCanonicalSessionIdPrefix,
 	isSessionLeaseHeld,
 	RACED_READ_RETRIES,
+	readStoredSlices,
+	SESSION_HEADER_PREFIX_BYTES,
 	SessionReadConflictError,
 	retryRacedRead,
 	type SessionStorage,
 	type SessionStorageStat,
+	storedSessionHeaderRecord,
+	sessionIdRowKey,
+	sessionIdTableKey,
 } from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
+import { sortPinnedFirst } from "./session-pins";
+import { overlayTitleSlotPrefix, type SessionTitleUpdate, slottedTitle } from "./session-title-slot";
 import { overlapsWindow, type TimeWindow } from "./time-window";
 import { fillIndexedSessionCwds } from "./transcript-index";
 
@@ -92,7 +102,11 @@ export interface SessionInfo {
 	created: Date;
 	modified: Date;
 	messageCount: number;
-	/** Persisted assistant turns; zero means the agent never replied (0-turn session). */
+	/**
+	 * Persisted assistant turns; zero means the agent never replied (0-turn session).
+	 * A whole-id candidate scan in a project session directory leaves this unset when the file runs
+	 * past its first 4 KiB and the prefix holds no turn.
+	 */
 	assistantTurns?: number;
 	/** File size in bytes on disk; used for compact list rendering. */
 	size: number;
@@ -100,7 +114,8 @@ export interface SessionInfo {
 	allMessagesText: string;
 	/**
 	 * Coarse lifecycle status from the session's last persisted message. Optional:
-	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) leave it unset.
+	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) and the match a
+	 * whole session id finds in the session directories leave it unset.
 	 */
 	status?: SessionStatus;
 	/**
@@ -146,6 +161,16 @@ const SESSION_LIST_MAX_WORKERS = 16;
  * Negative results (unparseable files) are cached too, as `undefined` info.
  * Budget the retained metadata and text rather than a fixed number of paths:
  * most rows are small, but first prompts and search excerpts vary in size.
+ *
+ * A stat cannot tell a rewrite of the same size whose mtime matches: a
+ * shared store's mtime is the millisecond its writer chose, and another
+ * store's rewrite can choose the same one. So a scan that decides which file
+ * opens ({@link resolveResumableSession}, the continuation searches such as
+ * {@link findSessionContinuation}, {@link findMostRecentNonEmptySession})
+ * takes no hit and leaves the cache as it is: it scans `fresh`, reading each
+ * candidate's stored bytes again, with no title laid over their head, and
+ * judges the header by the rule the id rows use
+ * ({@link storedSessionHeaderRecord}), not by the listing's lenient read.
  */
 const SESSION_SCAN_CACHE_BYTES = 96 * 1024 * 1024;
 
@@ -566,6 +591,7 @@ interface SessionListHeader {
 	cwd?: string;
 	title?: string;
 	origin?: SessionOrigin;
+	hasTitleSlot: boolean;
 	parentSession?: string;
 	forkTrigger?: SessionForkTrigger;
 	branchOf?: string;
@@ -573,14 +599,15 @@ interface SessionListHeader {
 	timestamp?: string;
 }
 
-function normalizeTitleOverride(title: string | undefined): string | null | undefined {
-	if (title === undefined) return undefined;
+function normalizeTitleOverride(title: unknown): string | null | undefined {
+	if (typeof title !== "string") return undefined;
 	return title.trim() ? title : null;
 }
 
 function sessionListHeaderFromRecord(
-	record: Record<string, unknown> | undefined,
-	titleOverride?: string | null,
+	record: Record<string, unknown> | SessionHeader | undefined,
+	titleOverride: string | null | undefined,
+	hasTitleSlot: boolean,
 ): SessionListHeader | undefined {
 	if (record?.type !== "session" || typeof record.id !== "string") return undefined;
 	return {
@@ -592,6 +619,7 @@ function sessionListHeaderFromRecord(
 			titleOverride === null
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
+		hasTitleSlot,
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
 		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
 		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
@@ -600,48 +628,140 @@ function sessionListHeaderFromRecord(
 	};
 }
 
-function parseSessionListHeaderLine(line: string, titleOverride?: string | null): SessionListHeader | undefined {
-	if (extractStringProperty(line, "type") !== "session") return undefined;
-	const id = extractStringProperty(line, "id");
-	if (!id) return undefined;
-	return {
-		type: "session",
-		id,
-		cwd: extractStringProperty(line, "cwd"),
-		origin: parseSessionOrigin(extractStringProperty(line, "origin")),
-		title: titleOverride === null ? undefined : (titleOverride ?? extractStringProperty(line, "title")),
-		parentSession: extractStringProperty(line, "parentSession"),
-		forkTrigger: parseSessionForkTrigger(extractStringProperty(line, "forkTrigger")),
-		branchOf: extractStringProperty(line, "branchOf"),
-		continuationOf: extractStringProperty(line, "continuationOf"),
-		timestamp: extractStringProperty(line, "timestamp"),
-	};
+/**
+ * The header a scan that decides which file opens judges `file` by: its
+ * stored header, by the rule the id rows use ({@link storedSessionHeaderRecord}),
+ * from `head`, the file's first bytes as stored, or, when the header line
+ * does not end within them and the file is longer, from a read of the header
+ * window ({@link SESSION_HEADER_PREFIX_BYTES}). `undefined` when the file has
+ * none: its header line is no session header, or does not end within the
+ * window. Its title is the one the storage lays over the head for display
+ * (`title`, from the read that gave the head), as the listing reads it, and
+ * otherwise the stored title slot's; the title decides no header.
+ */
+async function storedListHeader(
+	file: string,
+	storage: SessionStorage,
+	head: string,
+	title: SessionTitleUpdate | undefined,
+	size: number,
+): Promise<SessionListHeader | undefined> {
+	let stored = storedSessionHeaderRecord(head);
+	if (stored === undefined && size > SESSION_LIST_PREFIX_BYTES) {
+		const [window, , windowTitle] = await readStoredSlices(storage, file, SESSION_HEADER_PREFIX_BYTES, 0);
+		stored = storedSessionHeaderRecord(window);
+		title = windowTitle;
+	}
+	if (!stored?.header) return undefined;
+	const slot = title ? slottedTitle(title) : stored.slot;
+	return sessionListHeaderFromRecord(stored.header, normalizeTitleOverride(slot?.title), slot !== undefined);
 }
 
-function parseSessionListHeader(
-	content: string,
-	entries: Array<Record<string, unknown>>,
-): SessionListHeader | undefined {
-	const firstEntry = entries[0];
-	const parsedSlotTitle = normalizeTitleOverride(
-		firstEntry?.type === "title" && typeof firstEntry.title === "string" ? firstEntry.title : undefined,
-	);
-	const parsedHeader = sessionListHeaderFromRecord(entries[firstEntry?.type === "title" ? 1 : 0], parsedSlotTitle);
-	if (parsedHeader) return parsedHeader;
+/**
+ * The adoption head a listing judges a file's identity from, with the title the storage lays over it for display,
+ * if any (see {@link readListSlices}). Strict lookup reads physical bytes separately.
+ */
+interface AdoptionListHead {
+	head: string;
+	title?: SessionTitleUpdate;
+}
 
-	let slotTitle: string | null | undefined;
-	let firstNonEmpty = true;
-	for (const rawLine of content.split(/\r?\n/)) {
-		const line = rawLine.trim();
-		if (!line) continue;
-		if (firstNonEmpty && extractStringProperty(line, "type") === "title") {
-			slotTitle = normalizeTitleOverride(extractStringProperty(line, "title"));
-			firstNonEmpty = false;
-			continue;
-		}
-		return parseSessionListHeaderLine(line, slotTitle);
+/**
+ * A listing's read of `file`: its first {@link SESSION_LIST_PREFIX_BYTES} and
+ * last `suffixBytes` for display, and the adoption head {@link listedHeader}
+ * judges its identity from. File storage uses its original three-argument
+ * display read, restoring a removed BOM only when another remains; this
+ * preserves legacy overrides and does not claim to recover physical bytes
+ * for strict lookup. Other backends keep their stored head and separate
+ * title, and may read the display head again when their BOM decoding differs.
+ */
+async function readListSlices(
+	storage: SessionStorage,
+	file: string,
+	suffixBytes: number,
+	size: number,
+): Promise<[content: string, suffix: string, adoption: AdoptionListHead]> {
+	const [head, suffix, title] = await readAdoptionSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes, size);
+	const adoption = { head, title };
+	if (head.startsWith("\uFEFF")) {
+		if (storage instanceof FileSessionStorage) return [head.slice(1), suffix, adoption];
+		const [content, shownSuffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+		return [content, shownSuffix, adoption];
 	}
-	return undefined;
+	return [title ? overlayTitleSlotPrefix(head, SESSION_LIST_PREFIX_BYTES, title) : head, suffix, adoption];
+}
+
+/**
+ * The header a listing shows `file` under. The load's parser decides both the
+ * identity and the title, including a physical slot, a late header title, and
+ * stream-specific byte-order marks. A title kept beside an indexed transcript
+ * overrides the stored slot just as during a load; a blank title clears the
+ * display name. The display parse cannot supply an identity or override the
+ * adopted title, even when it finds a different header or no header.
+ */
+async function listedHeader(
+	file: string,
+	storage: SessionStorage,
+	adoption: AdoptionListHead,
+	size: number,
+): Promise<SessionListHeader | undefined> {
+	const adopted = await sessionHeaderAdoption(file, storage, size, adoption.head, SESSION_LIST_PREFIX_BYTES);
+	const title = adoption.title ? slottedTitle(adoption.title).title : adopted.header?.title;
+	return sessionListHeaderFromRecord(
+		adopted.header,
+		normalizeTitleOverride(title) ?? null,
+		adoption.title !== undefined || adopted.titleSlot !== undefined,
+	);
+}
+
+/**
+ * The header {@link listedHeader} names `file` under, from one read of its first {@link SESSION_LIST_PREFIX_BYTES}
+ * bytes for adoption: no tail or line scan. Only a first record that does not end within them, or an ambiguous
+ * streamed blank first line, is read further. `undefined` when the load adopts no header or the file cannot be read.
+ */
+async function adoptedListHeader(
+	file: string,
+	storage: SessionStorage,
+	size: number,
+): Promise<SessionListHeader | undefined> {
+	try {
+		return await retryRacedRead(async () => {
+			const [head, , title] = await readAdoptionSlices(storage, file, SESSION_LIST_PREFIX_BYTES, 0, size);
+			return listedHeader(file, storage, { head, title }, size);
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A listing read's head (`content`, the first {@link SESSION_LIST_PREFIX_BYTES}) and tail window as a
+ * listing parses them: the head's entries, with the head's own `entry_patch` records and then the tail's
+ * applied, in file order (a tail that overlaps the head repeats some, which changes nothing). The header
+ * is the one its load adopts ({@link listedHeader}), or the stored one ({@link storedListHeader}).
+ */
+function parseListedHead(
+	content: string,
+	suffix: string,
+): { entries: Array<Record<string, unknown>>; tailRecords: EntryPatchRecord[] } {
+	const entries = parseJsonlLenient<Record<string, unknown>>(content);
+	const tailRecords = entryPatchRecordsIn(suffix);
+	applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
+	return { entries, tailRecords };
+}
+
+/**
+ * The title a listing shows: the header's; without one, unless the header has a title slot (a cleared slot
+ * suppresses the fallback), the short summary of the head's last compaction.
+ */
+function listedTitle(header: SessionListHeader, entries: Array<Record<string, unknown>>): string | undefined {
+	if (header.title !== undefined || header.hasTitleSlot) return header.title;
+	let shortSummary: string | undefined;
+	for (let i = 1; i < entries.length; i++) {
+		const entry = entries[i] as { type?: string; shortSummary?: string };
+		if (entry.type === "compaction" && typeof entry.shortSummary === "string") shortSummary = entry.shortSummary;
+	}
+	return shortSummary;
 }
 
 function getSessionListWorkerCount(fileCount: number): number {
@@ -653,53 +773,80 @@ function getSessionListWorkerCount(fileCount: number): number {
 	);
 }
 
-/** Session header from its 4 KB prefix alone; undefined when it cannot be read. */
-async function readSessionListHeader(file: string, storage: SessionStorage): Promise<SessionListHeader | undefined> {
-	try {
-		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
-		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content));
-	} catch {
-		return undefined;
-	}
+interface SessionScanOptions {
+	withStatus: boolean;
+	fresh?: boolean;
+	lineScan?: boolean;
 }
 
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
- * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
- * miss is recovered by one {@link SessionStorage.scanLines} pass.
+ * prefix, plus the 32 KB tail when `withStatus` is set; unless `lineScan` is
+ * false, a record the windows miss is recovered by one
+ * {@link SessionStorage.scanLines} pass. A full rewrite between two chunks of
+ * that pass fails it: the scan then runs again from a new stat, so every
+ * field of the result, and the stat it is cached under, come from one body.
+ * Without the pass, what the windows miss stays unknown: the prompt falls
+ * back as on a storage without `scanLines`, and `assistantTurns` is unset
+ * when the windows hold no turn of a file longer than the prefix.
+ *
+ * `entry_patch` records apply as follows. The records of the prefix and of
+ * the tail window apply to the entries the prefix holds and to the last turn
+ * the status reads. The records the line pass read, from the file's start to
+ * the line it stopped at, then the tail window's, apply to the prompt that
+ * pass finds. A record past the prefix that the tail window misses and the
+ * pass did not reach is not read. The text cut from the prefix's partial
+ * line, which the prompt falls back to when no pass finds one (a storage
+ * without `scanLines`, or a pass a full rewrite raced past the retries),
+ * takes no record. The search text holds the messages of the file's first
+ * 4 KB as stored, and the prompt the pass finds: a record that shortens an
+ * entry brings no later text into it.
  */
 async function scanSessionFile(
 	file: string,
 	storage: SessionStorage,
-	withStatus: boolean,
+	{ withStatus, fresh = false, lineScan = true }: SessionScanOptions,
 	knownStat?: SessionStorageStat,
 ): Promise<SessionInfo | undefined> {
 	let passes = 0;
 	try {
 		return await retryRacedRead(() => {
 			passes++;
-			return scanSessionFileOnce(
-				file,
-				storage,
-				withStatus,
-				passes === 1 ? knownStat : undefined,
-				passes > RACED_READ_RETRIES,
-			);
+			return scanSessionFileOnce(file, storage, withStatus, passes === 1 ? knownStat : undefined, {
+				lastPass: passes > RACED_READ_RETRIES,
+				fresh,
+				lineScan,
+			});
 		});
 	} catch {
 		return undefined;
 	}
 }
 
-/** Retry the complete scan after a raced line read, so its header, prompt and cache stamp describe one body. */
+/**
+ * One pass of {@link scanSessionFile}. A full rewrite that races its line
+ * scan fails the pass with `SessionReadConflictError`, except on the
+ * `lastPass`, which keeps the bounded windows' evidence instead. A `fresh`
+ * pass, for a scan that decides which file opens, reads the file's stored
+ * bytes whatever the cache holds for its stat (another store can rewrite a
+ * file to another session with its size and time unchanged), judges its
+ * header by the stored-header rule ({@link storedListHeader}) instead of the
+ * listing's lenient read, and caches nothing. Any other pass reads the
+ * display bytes for prompt and status, cached by stat. Its row names the file
+ * by the header and title its load adopts ({@link listedHeader}), judged from
+ * the adoption head ({@link readListSlices}). Without `lineScan` the pass
+ * reads the windows alone.
+ */
 async function scanSessionFileOnce(
 	file: string,
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat: SessionStorageStat | undefined,
-	lastPass: boolean,
+	options: { lastPass: boolean; fresh: boolean; lineScan: boolean },
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
+	// A key-indexed store answers the synchronous stat only for a path it loaded.
+	if (!knownStat) await storage.load?.({ paths: [file] });
 	try {
 		stat = knownStat ?? storage.statSync(file);
 	} catch {
@@ -707,28 +854,33 @@ async function scanSessionFileOnce(
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
-	// `withStatus` changes what a scan reads (tail window) and returns, so the
-	// two variants are cached under distinct keys.
-	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
-	const cached = validScanEntry(cache, cacheKey, stat);
+	// `withStatus` (the tail window) and `lineScan` (the line pass) change what a
+	// scan reads and returns, so each variant is cached under its own key.
+	const cacheKey = `${withStatus ? "s" : "h"}${options.lineScan ? "" : "w"}\0${file}`;
+	const cached = options.fresh ? undefined : validScanEntry(cache, cacheKey, stat);
 	if (cached) {
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
-		const [content, suffix] = await storage.readTextSlices(
-			file,
-			SESSION_LIST_PREFIX_BYTES,
-			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
-		);
+		const suffixBytes = withStatus ? SESSION_LIST_SUFFIX_BYTES : 0;
+		let content: string;
+		let suffix: string;
+		let title: SessionTitleUpdate | undefined;
+		let adoption: AdoptionListHead | undefined;
+		if (options.fresh) {
+			[content, suffix, title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+		} else {
+			[content, suffix, adoption] = await readListSlices(storage, file, suffixBytes, stat.size);
+		}
 		const { size, mtime } = stat;
-		const entries = parseJsonlLenient<Record<string, unknown>>(content);
-		const tailRecords = entryPatchRecordsIn(suffix);
-		applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
-		const header = parseSessionListHeader(content, entries);
+		const { entries, tailRecords } = parseListedHead(content, suffix);
+		const header = options.fresh
+			? await storedListHeader(file, storage, content, title, size)
+			: adoption && (await listedHeader(file, storage, adoption, size));
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
 			// until its stat identity changes.
-			cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
+			if (!options.fresh) cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
 			return undefined;
 		}
 
@@ -736,21 +888,16 @@ async function scanSessionFileOnce(
 		let assistantTurns = 0;
 		let firstMessage = "";
 		const allMessages: string[] = [];
-		let shortSummary: string | undefined;
 
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as {
 				type?: string;
 				message?: Message;
-				shortSummary?: string;
 				customType?: string;
 				attribution?: string;
 				details?: unknown;
 			};
 
-			if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
-				shortSummary = entry.shortSummary;
-			}
 			const invocation = firstMessage ? undefined : skillInvocation(entry);
 			if (invocation) {
 				firstMessage = invocation;
@@ -782,7 +929,7 @@ async function scanSessionFileOnce(
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
 		const needPrompt = !firstMessage;
 		const needTurn = assistantTurns === 0;
-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
+		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && options.lineScan) {
 			/** What one pass over the transcript's lines found: its first prompt and whether it holds a reply. */
 			const found: { prompt: string; promptEntry?: TurnEntry; turn: boolean } = { prompt: "", turn: false };
 			const scannedRecords: EntryPatchRecord[] = [];
@@ -839,7 +986,7 @@ async function scanSessionFileOnce(
 					await scanLines(file, recover);
 				} catch (error) {
 					if (error instanceof SessionReadConflictError) {
-						if (!lastPass) throw error;
+						if (!options.lastPass) throw error;
 						found.prompt = "";
 						found.promptEntry = undefined;
 						found.turn = false;
@@ -857,7 +1004,7 @@ async function scanSessionFileOnce(
 			id: header.id,
 			cwd: header.cwd ?? "",
 			origin: header.origin,
-			title: header.title ?? shortSummary,
+			title: listedTitle(header, entries),
 			parentSessionPath: header.parentSession,
 			forkTrigger: header.forkTrigger,
 			branchOf: header.branchOf,
@@ -865,7 +1012,8 @@ async function scanSessionFileOnce(
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
 			messageCount,
-			assistantTurns,
+			// Without the line pass a turn the windows miss is unknown, not absent.
+			assistantTurns: needTurn && size > SESSION_LIST_PREFIX_BYTES && !options.lineScan ? undefined : assistantTurns,
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
@@ -873,7 +1021,7 @@ async function scanSessionFileOnce(
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
-		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
+		if (!options.fresh) cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
 		return info;
 	} catch (error) {
 		if (error instanceof SessionReadConflictError) throw error;
@@ -901,22 +1049,138 @@ async function mapSessionFiles<F, T>(
 	return results;
 }
 
-async function collectSessionsFromFiles(
-	files: string[],
-	storage: SessionStorage,
-	withStatus: boolean,
+/** The rows `scan` returns for `files`, newest first, read by a bounded number of workers ({@link mapSessionFiles}). */
+async function collectSessions<F>(
+	files: readonly F[],
+	scan: (file: F) => Promise<SessionInfo | undefined>,
 ): Promise<SessionInfo[]> {
-	const sessions = await mapSessionFiles(files, file => scanSessionFile(file, storage, withStatus));
+	const sessions = await mapSessionFiles(files, scan);
 	return sessions.filter(session => session !== undefined).sort(compareNewestFirst);
 }
 
+/**
+ * The sessions `files` hold, newest first. `fresh` (a lookup that opens what it finds) reads each head as stored
+ * now, judges stored headers and caches nothing ({@link scanSessionFileOnce}); a listing keeps the cache. Without
+ * `lineScan` no line pass reads past the windows.
+ */
+function collectSessionsFromFiles(
+	files: string[],
+	storage: SessionStorage,
+	options: SessionScanOptions,
+): Promise<SessionInfo[]> {
+	return collectSessions(files, file => scanSessionFile(file, storage, options));
+}
+
 /** Newest `modified` first; ties break on `created`, then path, so every listing orders alike. */
-function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
+function compareNewestFirst(
+	a: Pick<SessionInfo, "modified" | "created" | "path">,
+	b: Pick<SessionInfo, "modified" | "created" | "path">,
+): number {
 	return (
 		b.modified.getTime() - a.modified.getTime() ||
 		b.created.getTime() - a.created.getTime() ||
 		b.path.localeCompare(a.path)
 	);
+}
+
+/**
+ * `files` with their stats, newest modification time first, by the whole milliseconds of `modified` that
+ * {@link compareNewestFirst} compares, or by `compare` when supplied. The stats come from the storage's
+ * synchronous stat, so no file is read. A file that is gone is left out.
+ */
+function statNewestFirstSync(
+	files: readonly string[],
+	storage: SessionStorage,
+	compare = (a: StatedSessionFile, b: StatedSessionFile) => b.stat.mtime.getTime() - a.stat.mtime.getTime(),
+): StatedSessionFile[] {
+	const stated: StatedSessionFile[] = [];
+	for (const file of files) {
+		try {
+			stated.push({ file, stat: storage.statSync(file) });
+		} catch {
+			// Gone since the listing.
+		}
+	}
+	return stated.sort(compare);
+}
+
+/** The index just past the files of `stated` from `start` on that share the modification time of `stated[start]`. */
+function timeGroupEnd(stated: readonly StatedSessionFile[], start: number): number {
+	const time = stated[start].stat.mtime.getTime();
+	let end = start + 1;
+	while (end < stated.length && stated[end].stat.mtime.getTime() === time) end++;
+	return end;
+}
+
+/**
+ * The sessions of `stated` from file `from` on, grouped by modification time and ordered as
+ * {@link collectSessionsFromFiles}. `needed` bounds each batch by the minimum number of files the caller
+ * must read to fill its remaining page, rounded up to whole time groups so ties keep their total order.
+ * Without a page, only the next time group is read. A file that is no session is left out.
+ */
+async function* sessionGroups(
+	stated: readonly StatedSessionFile[],
+	storage: SessionStorage,
+	withStatus: boolean,
+	from = 0,
+	fresh = false,
+	needed: () => number = () => 1,
+): AsyncGenerator<{ sessions: SessionInfo[]; start: number; end: number }> {
+	for (let start = from; start < stated.length;) {
+		let end = timeGroupEnd(stated, start);
+		const minimum = needed();
+		while (end < stated.length && end - start < minimum) end = timeGroupEnd(stated, end);
+		const batch = stated.slice(start, end);
+		const { results } = await mapWithConcurrencyLimit(
+			batch,
+			storage instanceof FileSessionStorage
+				? getSessionListWorkerCount(batch.length)
+				: Math.min(SESSION_LIST_MAX_WORKERS, batch.length),
+			({ file, stat }) => scanSessionFile(file, storage, { withStatus, fresh }, stat),
+		);
+		for (let groupStart = start; groupStart < end;) {
+			const groupEnd = timeGroupEnd(stated, groupStart);
+			const sessions = results
+				.slice(groupStart - start, groupEnd - start)
+				.filter((session): session is SessionInfo => session !== undefined);
+			yield { sessions: sessions.sort(compareNewestFirst), start: groupStart, end: groupEnd };
+			groupStart = groupEnd;
+		}
+		start = end;
+	}
+}
+
+/**
+ * The first {@link SESSION_LIST_PREFIX_BYTES} of each readable file, as stored,
+ * with a leading U+FEFF kept and no title projection: in batches where the storage
+ * supports {@link SessionStorage.readStoredHeads}, else through {@link readStoredSlices}
+ * for each file. A failed batch falls back to individual physical reads.
+ */
+async function readSessionHeads(files: readonly string[], storage: SessionStorage): Promise<Map<string, string>> {
+	if (storage.readStoredHeads) {
+		try {
+			return await storage.readStoredHeads(files, SESSION_LIST_PREFIX_BYTES);
+		} catch {
+			// Isolate unreadable files as the per-file path does.
+		}
+	}
+	const { results } = await mapWithConcurrencyLimit(
+		[...files],
+		getSessionListWorkerCount(files.length),
+		async file => {
+			try {
+				return (await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, 0))[0];
+			} catch {
+				return undefined;
+			}
+		},
+	);
+	const heads = new Map<string, string>();
+	for (let i = 0; i < files.length; i++) {
+		const head = results[i];
+		if (head !== undefined) heads.set(files[i], head);
+	}
+	return heads;
 }
 
 /**
@@ -990,8 +1254,17 @@ async function listSessionDirFiles(
 	siblingDirs: readonly string[] = [],
 ): Promise<string[]> {
 	// A shared store (`session.storage: sql`) may hold sessions another
-	// process wrote since this one loaded its view.
-	await storage.refresh?.();
+	// process wrote since this one loaded its view of these directories.
+	await storage.refresh?.({ dirs: [sessionDir, ...siblingDirs] });
+	return listLoadedSessionDirFiles(sessionDir, storage, siblingDirs);
+}
+
+/** {@link listSessionDirFiles} over directories the storage has already loaded. */
+async function listLoadedSessionDirFiles(
+	sessionDir: string,
+	storage: SessionStorage,
+	siblingDirs: readonly string[] = [],
+): Promise<string[]> {
 	await recoverOrphanedBackups(sessionDir, storage);
 	return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));
 }
@@ -1000,10 +1273,11 @@ async function scanSessionDir(
 	sessionDir: string,
 	storage: SessionStorage,
 	withStatus: boolean,
+	fresh = false,
 ): Promise<SessionInfo[]> {
 	try {
 		const files = await listSessionDirFiles(sessionDir, storage);
-		return await collectSessionsFromFiles(files, storage, withStatus);
+		return await collectSessionsFromFiles(files, storage, { withStatus, fresh });
 	} catch {
 		return [];
 	}
@@ -1015,9 +1289,9 @@ async function scanSessionDirReadOnly(
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
 	try {
-		await storage.refresh?.();
+		await storage.refresh?.({ dirs: [sessionDir] });
 		const files = storage.listFilesSync(sessionDir, "*.jsonl");
-		return await collectSessionsFromFiles(files, storage, withStatus);
+		return await collectSessionsFromFiles(files, storage, { withStatus });
 	} catch {
 		return [];
 	}
@@ -1038,26 +1312,36 @@ export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage
 	return scanSessionDirReadOnly(sessionDir, storage, true);
 }
 
+/**
+ * The session files of every project directory under `sessionsRoot`, after one load of every path a
+ * shared store (`session.storage: sql`) holds: one read of the store's paths, sizes and times, no
+ * content. File storage lists bucket by bucket and keeps one name per physical file.
+ */
+async function projectSessionFiles(storage: SessionStorage, sessionsRoot: string): Promise<string[]> {
+	await storage.refresh?.();
+	return storage instanceof FileSessionStorage
+		? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"))
+		: storage.listFilesSync(sessionsRoot, "*/*.jsonl");
+}
+
 /** List the terminal's sessions across all project directories (newest first); see {@link isForeignSession}. */
 export async function listAllSessions(
 	storage: SessionStorage = defaultSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
-	return (await scanAllSessions(storage, sessionsRoot)).filter(session => !isForeignSession(session));
+	return (await scanAllSessions(storage, sessionsRoot, false)).filter(session => !isForeignSession(session));
 }
 
-/** Every session across all project directories (newest first), {@link isForeignSession}s included. */
-async function scanAllSessions(
-	storage: SessionStorage,
-	sessionsRoot: string = getSessionsDir(),
-): Promise<SessionInfo[]> {
+/**
+ * Every session across all project directories (newest first), {@link isForeignSession}s included; `fresh`
+ * reads stored headers and caches nothing (see {@link scanSessionFileOnce}).
+ */
+async function scanAllSessions(storage: SessionStorage, sessionsRoot: string, fresh: boolean): Promise<SessionInfo[]> {
 	try {
-		await storage.refresh?.();
-		const files =
-			storage instanceof FileSessionStorage
-				? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"))
-				: storage.listFilesSync(sessionsRoot, "*/*.jsonl");
-		return await collectSessionsFromFiles(files, storage, true);
+		return await collectSessionsFromFiles(await projectSessionFiles(storage, sessionsRoot), storage, {
+			withStatus: true,
+			fresh,
+		});
 	} catch {
 		return [];
 	}
@@ -1070,6 +1354,211 @@ async function scanAllSessions(
  */
 export function isForeignSession(session: SessionInfo): boolean {
 	return session.origin !== undefined;
+}
+
+/**
+ * Where a {@link listSessionPage} page starts: the first file, in the listing's newest-first file order, of
+ * the modification time it starts in, and how many sessions from there earlier pages gave (it may reach
+ * past that time: `{ file: 0, skip: n }` starts after the listing's first `n` sessions).
+ */
+export interface SessionPageCursor {
+	file: number;
+	skip: number;
+}
+
+/** A page of a listing ({@link listSessionPage}). */
+export interface SessionPage {
+	sessions: SessionInfo[];
+	/** The session files the listing holds, read or not. */
+	files: number;
+	/** Where the next page starts; `undefined` once this page reached the listing's last file. */
+	next: SessionPageCursor | undefined;
+}
+
+/**
+ * At most `limit` sessions of a listing, from `cursor` on: the sessions of `sessionDir`, its orphaned
+ * backups recovered first ({@link listSessions}), or without it those of every project directory under
+ * `sessionsRoot` ({@link listAllSessions}), {@link isForeignSession}s skipped as those listings skip them,
+ * and with `withoutEmpty` the {@link isEmptySession}s too: the page and its cursor count only the sessions kept.
+ * They come in the order such a listing gives with `pinnedIds`
+ * first among the sessions of one modification time, and only the files of the times the page reaches
+ * are read, each with its status, one time at a time ({@link sessionGroups}): a session older than the
+ * page is never read. The files are counted from the store's paths and times alone, so `files` counts a
+ * file that does not read as a session too.
+ */
+export async function listSessionPage(
+	storage: SessionStorage,
+	options: {
+		sessionDir?: string;
+		sessionsRoot?: string;
+		cursor?: SessionPageCursor;
+		limit: number;
+		pinnedIds: ReadonlySet<string>;
+		withoutEmpty?: boolean;
+	},
+): Promise<SessionPage> {
+	let stated: StatedSessionFile[];
+	try {
+		const files =
+			options.sessionDir !== undefined
+				? await listSessionDirFiles(options.sessionDir, storage)
+				: await projectSessionFiles(storage, options.sessionsRoot ?? getSessionsDir());
+		stated = statNewestFirstSync(files, storage);
+	} catch {
+		return { sessions: [], files: 0, next: undefined };
+	}
+	const sessions: SessionInfo[] = [];
+	let skip = options.cursor?.skip ?? 0;
+	for await (const group of sessionGroups(
+		stated,
+		storage,
+		true,
+		options.cursor?.file ?? 0,
+		false,
+		() => skip + options.limit - sessions.length,
+	)) {
+		const kept = group.sessions.filter(
+			session => !isForeignSession(session) && !(options.withoutEmpty && isEmptySession(session)),
+		);
+		const ordered = sortPinnedFirst(kept, options.pinnedIds);
+		if (skip >= ordered.length) {
+			skip -= ordered.length;
+			continue;
+		}
+		const taken = ordered.slice(skip, skip + options.limit - sessions.length);
+		sessions.push(...taken);
+		if (sessions.length >= options.limit) {
+			const used = skip + taken.length;
+			const next =
+				used < ordered.length
+					? { file: group.start, skip: used }
+					: group.end < stated.length
+						? { file: group.end, skip: 0 }
+						: undefined;
+			return { sessions, files: stated.length, next };
+		}
+		skip = 0;
+	}
+	return { sessions, files: stated.length, next: undefined };
+}
+
+/** A working directory's sessions, as `_omp/projects/list` reports them ({@link listProjectsByCwd}). */
+export interface CwdProject {
+	cwd: string;
+	sessionCount: number;
+	/** The newest session's `modified`, epoch milliseconds. */
+	lastActivityAt: number;
+	/** The newest session's title, `""` without one. */
+	lastTitle: string;
+}
+
+/** A session file's header as a listing reads it, for {@link listProjectsByCwd}. */
+interface ListedHead {
+	path: string;
+	id: string;
+	cwd: string;
+	title: string | undefined;
+	origin: SessionOrigin | undefined;
+	created: Date;
+	modified: Date;
+}
+
+/**
+ * The header of `file` (its id, `cwd` and the title a listing shows) from one read of its head,
+ * as {@link scanSessionFile} parses it, with no pass over its lines; `undefined` when it does
+ * not read as a session.
+ */
+async function readListedHead(
+	file: string,
+	stat: SessionStorageStat,
+	storage: SessionStorage,
+): Promise<ListedHead | undefined> {
+	try {
+		const [content, , adoption] = await readListSlices(storage, file, 0, stat.size);
+		const { entries } = parseListedHead(content, "");
+		const header = await listedHeader(file, storage, adoption, stat.size);
+		if (!header) return undefined;
+		return {
+			path: file,
+			id: header.id,
+			cwd: header.cwd ?? "",
+			title: listedTitle(header, entries),
+			origin: header.origin,
+			created: new Date(header.timestamp ?? ""),
+			modified: stat.mtime,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Every project directory's sessions under `sessionsRoot`, grouped by their working directory, newest
+ * activity first, from one load of the store's paths, sizes and times. In each project directory the heads
+ * of its non-empty files are read newest first (by modification time, then by name, so the newest-created
+ * of generated names) until one reads as a session naming a `cwd`: one header read per directory, plus one
+ * for each newer non-empty file that is no session (an empty file holds no header and is not read). That
+ * newest session gives the directory's project (the `cwd` its header names), its time and its title, and
+ * every non-empty file of the directory counts toward that project; a directory with no such session makes
+ * no project. So a non-empty file that is no session counts, and a session whose header names another
+ * `cwd` than its directory's newest session counts toward that session's project and gives its own `cwd`
+ * no time, title or place. `sessions` counts the non-empty files of every directory. Of two directories of
+ * one `cwd` with the same newest time, the one whose newest session is pinned (`pinnedIds`) gives the title.
+ * A session another client started ({@link isForeignSession}) names no project, as the listings skip it.
+ */
+export async function listProjectsByCwd(
+	storage: SessionStorage,
+	pinnedIds: ReadonlySet<string>,
+	sessionsRoot: string = getSessionsDir(),
+): Promise<{ projects: CwdProject[]; sessions: number }> {
+	let files: string[];
+	try {
+		files = await projectSessionFiles(storage, sessionsRoot);
+	} catch {
+		return { projects: [], sessions: 0 };
+	}
+	const byDir = Map.groupBy(files, file => path.dirname(file));
+	let sessions = 0;
+	const newest: Array<{ head: ListedHead; count: number }> = [];
+	await mapWithConcurrencyLimit([...byDir.values()], getSessionListWorkerCount(files.length), async dirFiles => {
+		const stated = statNewestFirstSync(
+			dirFiles,
+			storage,
+			(a, b) => b.stat.mtime.getTime() - a.stat.mtime.getTime() || b.file.localeCompare(a.file),
+		).filter(({ stat }) => stat.size > 0);
+		sessions += stated.length;
+		for (const { file, stat } of stated) {
+			const head = await readListedHead(file, stat, storage);
+			if (!head?.cwd || head.origin !== undefined) continue;
+			newest.push({ head, count: stated.length });
+			break;
+		}
+	});
+	// As a listing with pins first is walked: of two directories of one `cwd` with the same newest time, the first wins.
+	newest.sort(
+		(a, b) =>
+			Number(pinnedIds.has(b.head.id)) - Number(pinnedIds.has(a.head.id)) || compareNewestFirst(a.head, b.head),
+	);
+	const projects = new Map<string, CwdProject>();
+	for (const { head, count } of newest) {
+		const at = head.modified.getTime();
+		const project = projects.get(head.cwd);
+		if (!project) {
+			projects.set(head.cwd, {
+				cwd: head.cwd,
+				sessionCount: count,
+				lastActivityAt: at,
+				lastTitle: head.title ?? "",
+			});
+			continue;
+		}
+		project.sessionCount += count;
+		if (at > project.lastActivityAt) {
+			project.lastActivityAt = at;
+			project.lastTitle = head.title ?? "";
+		}
+	}
+	return { projects: [...projects.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt), sessions };
 }
 
 /**
@@ -1109,8 +1598,10 @@ export interface PickerListing extends SessionListing<SessionInfo> {
 /**
  * Resume-picker listing of `sessionDir` plus `siblingDirs` (the folder's
  * session directories in other worktrees). `sessions` holds validated cached
- * rows plus rows from history.db's title index. When neither yields a row,
- * scan newest files only until there is something to show. `complete` settles
+ * rows plus the rows whose title history.db indexes, validated against their
+ * current header: a titled file longer than 4 KiB reads only that prefix, and
+ * its prompt and status wait for `complete`. When neither yields a row, scan
+ * newest files only until there is something to show. `complete` settles
  * with every eligible session, newest first, unpinned empties dropped.
  */
 export async function listSessionsForPicker(
@@ -1168,6 +1659,10 @@ function settledListing(sessions: SessionInfo[]): PickerListing {
  * Stat each file once. Collect all cache hits before reading any misses so
  * a directory larger than the cache cannot evict its own hits mid-sweep.
  * This also makes the real cached prompt and status searchable at open.
+ * Misses that the title index names are candidates whose current headers are
+ * validated before they show; the full scan syncs the index with the current
+ * titles it read, so sessions titled before the index existed become
+ * candidates for the next listing.
  */
 async function pickerListing(
 	files: readonly string[],
@@ -1194,7 +1689,7 @@ async function pickerListing(
 	const scan = async (start: number, end: number): Promise<void> => {
 		const rows = await mapSessionFiles(
 			missing,
-			({ file, stat }) => scanSessionFile(file, storage, true, stat),
+			({ file, stat }) => scanSessionFile(file, storage, { withStatus: true }, stat),
 			start,
 			end,
 		);
@@ -1202,9 +1697,11 @@ async function pickerListing(
 			if (row && visibleInPicker(row, pinnedIds)) visible.push(row);
 		}
 	};
-	let indexed = indexedSessions(missing, titles);
+	let indexed = (await validatedIndexedSessions(missing, titles, storage)).filter(row =>
+		visibleInPicker(row, pinnedIds),
+	);
 	if (dedupeAliases) {
-		fillIndexedSessionCwds(indexed);
+		fillIndexedSessionCwds(indexed.filter(row => !row.cwd));
 		// All projects needs a real grouping key. For files the index hasn't reached,
 		// publish their rows as soon as their headers have been read instead of guessing
 		// where the hyphens in e.g. `--work-design-system--` used to be slashes.
@@ -1224,11 +1721,11 @@ async function pickerListing(
 }
 
 /**
- * Preliminary picker rows for the `files` whose session id has an indexed
- * title, from the file name, `stat`, and the title alone. What only a content
- * read yields stays neutral: no `cwd`, first message, or status. A titled
- * session is never {@link isEmptySession} and each id gets one row, so the
- * rows are a subset of the full scan's.
+ * Preliminary rows for the `files` whose session id has an indexed title,
+ * from the file name, `stat`, and the title alone, with no file read. What
+ * only a content read yields stays neutral: no `cwd`, first message, or
+ * status. A titled session is never {@link isEmptySession} and each id gets
+ * one row.
  */
 function indexedSessions(files: readonly StatedSessionFile[], titles: ReadonlyMap<string, string>): SessionInfo[] {
 	const sessions: SessionInfo[] = [];
@@ -1257,8 +1754,63 @@ function indexedSessions(files: readonly StatedSessionFile[], titles: ReadonlyMa
 }
 
 /**
- * Upsert the scanned titles history.db lacks or holds differently, e.g. of
- * sessions titled before the index existed, so the next listing pre-populates them.
+ * Preliminary picker rows for files selected by the title index. The index selects candidates, never supplies
+ * identity or title: validate their adopted headers with bounded concurrency, leaving body metadata to completion.
+ * Keep one validated row per adopted session id.
+ */
+async function validatedIndexedSessions(
+	files: readonly StatedSessionFile[],
+	titles: ReadonlyMap<string, string>,
+	storage: SessionStorage,
+): Promise<SessionInfo[]> {
+	if (titles.size === 0) return [];
+	const candidates = files.filter(({ file }) => {
+		const id = sessionIdFromSessionPath(file);
+		return id !== undefined && sanitizeSessionName(titles.get(id)) !== undefined;
+	});
+	const sessions = await collectSessions(candidates, entry => scanIndexedSessionFile(entry, storage));
+	const seen = new Set<string>();
+	return sessions.filter(session => {
+		if (seen.has(session.id)) return false;
+		seen.add(session.id);
+		return true;
+	});
+}
+
+/** Read an indexed candidate's adopted header, retaining the full scan when its prefix already holds the file. */
+async function scanIndexedSessionFile(
+	{ file, stat }: StatedSessionFile,
+	storage: SessionStorage,
+): Promise<SessionInfo | undefined> {
+	// When the whole file fits in the prefix, file storage slices the tail from those same bytes, without another
+	// read. Keep the existing full scan and cache for that case, including its prompt, status and empty filtering.
+	if (stat.size <= SESSION_LIST_PREFIX_BYTES) return scanSessionFile(file, storage, { withStatus: true }, stat);
+	const header = await adoptedListHeader(file, storage, stat.size);
+	if (!header) return undefined;
+	// A cleared title needs the usual prompt/turn evidence before the picker can decide whether the row is empty.
+	if (!sanitizeSessionName(header.title)) return scanSessionFile(file, storage, { withStatus: true }, stat);
+	return {
+		path: file,
+		id: header.id,
+		cwd: header.cwd ?? "",
+		title: header.title,
+		origin: header.origin,
+		parentSessionPath: header.parentSession,
+		forkTrigger: header.forkTrigger,
+		branchOf: header.branchOf,
+		continuationOf: header.continuationOf,
+		created: new Date(header.timestamp ?? ""),
+		modified: stat.mtime,
+		messageCount: 0,
+		size: stat.size,
+		firstMessage: "",
+		allMessagesText: "",
+	};
+}
+
+/**
+ * Upsert the scanned titles history.db lacks or holds differently, so a later
+ * listing can select those files as candidates for current-header validation.
  */
 function indexScannedTitles(sessions: readonly SessionInfo[], indexed: ReadonlyMap<string, string>): void {
 	const changed = new Map<string, string>();
@@ -1271,16 +1823,68 @@ function indexScannedTitles(sessions: readonly SessionInfo[], indexed: ReadonlyM
 	recordSessionTitles(changed);
 }
 
-/** Most recent terminal session with resumable content, skipping 0-turn empties and foreign sessions. Exported for testing. */
+/**
+ * Most recent terminal session with resumable content, skipping 0-turn
+ * empties and {@link isForeignSession}s: the file RPC `open_session` and
+ * `SessionManager.continueRecent` open. The directory is loaded once and its
+ * sessions are read newest first, one modification time at a time
+ * ({@link sessionGroups}), until the first that qualifies, so the answer is
+ * the one a full listing gives. It decides which file opens, so it reads each
+ * candidate's stored bytes and judges its header by the stored-header rule,
+ * never by what the listing's cache holds for a stat another store's rewrite
+ * can leave unchanged (see {@link SESSION_SCAN_CACHE_BYTES}). Exported for
+ * testing.
+ */
 export async function findMostRecentNonEmptySession(
 	sessionDir: string,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | null> {
-	// Status on: answered-ness comes from the tail lifecycle, not the 4 KB
-	// prefix, so a transcript whose first assistant record starts past the
-	// prefix is never skipped.
-	const sessions = await scanSessionDir(sessionDir, storage, true);
-	return sessions.find(session => !isForeignSession(session) && !isEmptySession(session))?.path ?? null;
+	return (await mostRecentNonEmptySession(sessionDir, storage))?.path ?? null;
+}
+
+/** One recent-session selection, including the copy its conversation continued in, when it moved. */
+export interface RecentSessionSelection {
+	path: string;
+	continuation: SessionContinuation | undefined;
+}
+
+/**
+ * Select and follow the most recent non-empty session as one operation.
+ * Each candidate is read fresh. Only this operation's own scans are shared
+ * with the continuation search; no stat-keyed cache entry is trusted.
+ */
+export async function findMostRecentSessionWithContinuation(
+	sessionDir: string,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<RecentSessionSelection | undefined> {
+	const scanned = new Map<string, SessionInfo>();
+	const picked = await mostRecentNonEmptySession(sessionDir, storage, scanned);
+	if (!picked) return undefined;
+	return { path: picked.path, continuation: await recentSessionContinuation(picked, storage, scanned) };
+}
+
+/** The fresh scans of this selection only, optionally retained for its continuation step. */
+async function mostRecentNonEmptySession(
+	sessionDir: string,
+	storage: SessionStorage,
+	scanned?: Map<string, SessionInfo>,
+): Promise<SessionInfo | undefined> {
+	// A store that cannot read the directory fails the selection: answering "no session" would start a new
+	// conversation in place of the one `--continue` or `open_session` asked for.
+	await storage.refresh?.({ dirs: [sessionDir] });
+	try {
+		const files = await listLoadedSessionDirFiles(sessionDir, storage);
+		// Status comes from the tail lifecycle, not just the head. A reply past
+		// the head window must keep a session from being skipped as empty.
+		for await (const { sessions } of sessionGroups(statNewestFirstSync(files, storage), storage, true, 0, true)) {
+			for (const session of sessions) scanned?.set(path.resolve(session.path), session);
+			const found = sessions.find(session => !isForeignSession(session) && !isEmptySession(session));
+			if (found) return found;
+		}
+	} catch {
+		// An unlistable directory holds no session, as in a listing.
+	}
+	return undefined;
 }
 
 /** Exported for testing */
@@ -1473,7 +2077,9 @@ export interface FindSessionContinuationOptions {
  *
  * A continuation is named `<move time>_<id>.jsonl` and moves only after the
  * session it continues was created, so only files named after that creation
- * time are read: resuming a recent session reads almost nothing.
+ * time are read: resuming a recent session reads almost nothing. Each file
+ * is read again, never taken from the listing's scan cache, so the links
+ * followed are those of the bytes stored now.
  */
 export async function findSessionContinuation(
 	sessionPath: string,
@@ -1481,7 +2087,7 @@ export async function findSessionContinuation(
 	options: FindSessionContinuationOptions = {},
 ): Promise<SessionContinuation | undefined> {
 	const target = path.resolve(sessionPath);
-	const start = await scanSessionFile(target, storage, false);
+	const start = await scanSessionFile(target, storage, { withStatus: false, fresh: true });
 	const named = parseSessionFileName(target);
 	const replaced =
 		named !== undefined &&
@@ -1497,6 +2103,8 @@ export async function findSessionContinuation(
 	} else {
 		return undefined;
 	}
+	// A shared store (`session.storage: sql`) may hold copies another process wrote since this one loaded the directory.
+	await storage.refresh?.({ dirs: [path.dirname(target)] });
 	const continuations = await continuationsAfter(target, since, storage);
 	const children = continuations.get(rootId);
 	if (!children) return undefined;
@@ -1554,9 +2162,11 @@ export interface ResumeTarget {
  * A key that matched only a file's name asks for the session that name
  * records, so a file that now holds another session is followed to the copies
  * that continue the named one. A file that no longer reads as a session is
- * not listed at all, and a whole id matches no file holding another session.
- * Such a file is found here by its generated name, in the same scopes the
- * lookup searched.
+ * not listed at all, and a whole id or a prefix of a canonical id matches no
+ * file that holds another session; such a file is found here by its generated
+ * name, in the same scopes the lookup searched. That step reads the store's
+ * index as the lookup left it: the lookup refreshed it, or `options.refresh`
+ * said not to.
  */
 export async function resolveResumeTarget(
 	sessionArg: string,
@@ -1564,36 +2174,88 @@ export async function resolveResumeTarget(
 	sessionDir?: string,
 	options: ResolveResumableSessionOptions = {},
 ): Promise<ResumeTarget | undefined> {
-	const match = await resolveResumableSession(sessionArg, cwd, sessionDir, defaultSessionStorage(), options);
+	// The id table's answer for a prefix key is read once, by the lookup, and the continuation step reuses it.
+	const prefixRead: PrefixRead = {};
+	const match = await resolveResumable(sessionArg, cwd, sessionDir, defaultSessionStorage(), options, prefixRead);
 	const continuation = match
 		? await findSessionContinuation(match.session.path, undefined, {
 				matchedByFileName: !match.session.id.toLowerCase().startsWith(sessionArg.toLowerCase()),
 			})
-		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, options);
+		: await findUnlistedContinuation(
+				sessionArg,
+				cwd,
+				sessionDir,
+				{ ...options, refresh: false },
+				defaultSessionStorage(),
+				prefixRead,
+			);
 	const session = continuation?.session ?? match?.session;
 	return session ? { session, continuation } : undefined;
+}
+
+/** The id table's answer for a prefix key, once a lookup read it ({@link resolveResumeTarget} shares it between its steps). */
+interface PrefixRead {
+	read?: boolean;
+	files?: string[];
 }
 
 /**
  * For a resume key that matched no listed session: the copy to resume of a
  * session whose file, found by `idPrefix` in its generated name, no longer
  * holds that session (it was replaced; see {@link findSessionContinuation}).
- * The files are picked by name, case aside, from the local directory first,
- * then, when global fallback applies, from every project directory.
+ * The session listing skips such a file, but the copies that continue it
+ * still name its id. Looks in `sessionDir` (else `cwd`'s default session
+ * directory) and then, when the global fallback applies and the key is no
+ * exact id, in every project directory, as {@link resolveResumableSession}
+ * does. An exact id (`options.exactId`, `--session-id`) is looked for in that
+ * directory alone: a replaced file in another project's directory is not
+ * followed, since no key finds a file named for the id that holds another
+ * session there without reading every project's names. The files are picked
+ * by name, case aside, from the store's index or directory listing: with
+ * `options.exactId`, those named for exactly `idPrefix`. In the other project
+ * directories, a key that is a prefix of a canonical id is looked for only
+ * among the files the store's id table names for it (`findPathsByIdPrefix`,
+ * by a range of its index), as {@link resolveResumableSession} looks there,
+ * so no list of every session is loaded; a file there whose header names
+ * another id is not followed. Any other key, and any storage without an id
+ * table, picks those files by name from every path. The directories it looks
+ * in are refreshed first unless `options.refresh` is false (then only loaded
+ * when the store has not loaded them).
  */
-export async function findUnlistedSessionContinuation(
+export function findUnlistedSessionContinuation(
 	idPrefix: string,
 	cwd: string,
 	sessionDir: string | undefined,
 	options: ResolveResumableSessionOptions = {},
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<SessionContinuation | undefined> {
+	return findUnlistedContinuation(idPrefix, cwd, sessionDir, options, storage, {});
+}
+
+/** {@link findUnlistedSessionContinuation}, taking the id table's answer for the key from `prefixRead` once a lookup read it. */
+async function findUnlistedContinuation(
+	idPrefix: string,
+	cwd: string,
+	sessionDir: string | undefined,
+	options: ResolveResumableSessionOptions,
+	storage: SessionStorage,
+	prefixRead: PrefixRead,
+): Promise<SessionContinuation | undefined> {
 	const prefix = idPrefix.toLowerCase();
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
-	await storage.refresh?.();
 	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
-	const globalToo = !sessionDir || options.allowGlobalFallback === true;
+	const globalToo = options.exactId !== true && (!sessionDir || options.allowGlobalFallback === true);
 	const exactOnly = options.exactId === true || WHOLE_SESSION_ID_RE.test(idPrefix);
+	const sessionsRoot = getSessionsDir();
+	const byId = !globalToo
+		? undefined
+		: prefixRead.read
+			? prefixRead.files
+			: await idTableSessionFiles(prefix, sessionsRoot, storage);
+	const wholeToo = globalToo && byId === undefined;
+	if (options.refresh !== false) await storage.refresh?.(wholeToo ? undefined : { dirs: [localDir] });
+	else await storage.load?.({ dirs: wholeToo ? [localDir, sessionsRoot] : [localDir] });
+	// Key-indexed storages match only `*`, `*.ext` and exact names, so the id is matched here.
 	const namedForKey = (file: string): boolean => {
 		const id = parseSessionFileName(file)?.id.toLowerCase();
 		return exactOnly ? id === prefix : id?.startsWith(prefix) === true;
@@ -1603,12 +2265,16 @@ export async function findUnlistedSessionContinuation(
 		const files =
 			scope === "local"
 				? storage.listFilesSync(localDir, "*.jsonl").filter(namedForKey)
-				: await pickProjectSessionFiles(getSessionsDir(), namedForKey, storage);
+				: (byId?.filter(namedForKey) ?? (await pickProjectSessionFiles(sessionsRoot, namedForKey, storage)));
 		for (const file of files) {
 			// The sessions root holds the local directory too.
 			const key = path.resolve(file);
 			if (followed.has(key)) continue;
 			followed.add(key);
+			if (scope === "global" && byId !== undefined) {
+				const id = await readSessionHeaderId(file, storage);
+				if (!id?.toLowerCase().startsWith(prefix)) continue;
+			}
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
 			if (continuation) return continuation;
 		}
@@ -1629,15 +2295,31 @@ export async function findUnlistedSessionContinuation(
  * directions, drops each copy a continuation of it holds entirely (the
  * continuation holds its newest turn), and takes the remaining copy with the
  * newest turn, keeping `sessionPath` on a tie. Two copies that both went on
- * after the move both remain, and the one with the later turn wins.
+ * after the move both remain, and the one with the later turn wins. As in
+ * {@link findSessionContinuation}, each file is read again, never taken from
+ * the listing's scan cache.
+ *
+ * The directory is read as the listing that picked `sessionPath` left it
+ * (loaded once more only when nothing loaded it), so a `--continue` loads it
+ * once. The copies are found by the heads of the later files, read together
+ * ({@link continuationsAfter}), and each ancestor through the id lookup
+ * ({@link findSessionInDirectory}).
  */
 export async function findRecentSessionContinuation(
 	sessionPath: string,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<SessionContinuation | undefined> {
-	const target = path.resolve(sessionPath);
-	const picked = await scanSessionFile(target, storage, false);
-	if (!picked) return undefined;
+	const picked = await scanSessionFile(path.resolve(sessionPath), storage, { withStatus: false, fresh: true });
+	return picked ? recentSessionContinuation(picked, storage) : undefined;
+}
+
+/** The continuation of a fresh selection; `scanned` belongs only to the operation that made that selection. */
+async function recentSessionContinuation(
+	picked: SessionInfo,
+	storage: SessionStorage,
+	scanned?: ReadonlyMap<string, SessionInfo>,
+): Promise<SessionContinuation | undefined> {
+	const target = path.resolve(picked.path);
 	// Walk the links up to the first copy.
 	let root = picked;
 	const ancestors = new Set([root.path]);
@@ -1647,7 +2329,7 @@ export async function findRecentSessionContinuation(
 		ancestors.add(parent.path);
 		root = parent;
 	}
-	const continuations = await continuationsAfter(root.path, root.created.getTime(), storage);
+	const continuations = await continuationsAfter(root.path, root.created.getTime(), storage, scanned);
 	if (root === picked && !continuations.has(root.id)) return undefined;
 	const activityOf = activityReader(storage);
 	const copies = [root];
@@ -1700,86 +2382,87 @@ export async function findRecentSessionContinuation(
 }
 
 /**
- * The session with id `id` in directory `dir`. A session file is named
- * `<time>_<id>.jsonl`, except one a session resumed by path keeps writing
- * (`current.jsonl`), so only files with other names are read when that name misses.
+ * The session with id `id` in directory `dir`, the directory as it is loaded (loaded first when it is
+ * not), judged by its stored header: the files of `dir` named `<time>_<id>.jsonl` first, then the files
+ * the store's id table names for `id` (`findPathsById`, SQL and Redis storage) under `dir`, whatever
+ * their names say and whether or not the store's view held them (a row is a hint, each confirmed by its
+ * header), then the other files whose names hold no id (a session resumed by path keeps writing
+ * `current.jsonl`, and an older build wrote no row). No other file named for another id is read. A
+ * continuation check is no candidate selection: each file keeps the listing's line pass.
  */
 async function findSessionInDirectory(
 	dir: string,
 	id: string,
 	storage: SessionStorage,
 ): Promise<SessionInfo | undefined> {
-	await storage.refresh?.();
-	const [namedFile] = storage.listFilesSync(dir, `*_${id}.jsonl`);
-	const named = namedFile ? await scanSessionFile(path.resolve(namedFile), storage, false) : undefined;
-	if (named?.id === id) return named;
-	const otherNames = storage.listFilesSync(dir, "*.jsonl").filter(file => !parseSessionFileName(file));
-	return (await collectSessionsFromFiles(otherNames, storage, false)).find(session => session.id === id);
+	await storage.load?.({ dirs: [dir] });
+	const own = path.resolve(dir);
+	// The id table holds a row only for an id its rule keys (`sessionIdRowKey`).
+	const rows = sessionIdRowKey(id) === undefined ? undefined : await storage.findPathsById?.(id);
+	const rowed = new Set((rows ?? []).map(row => row.path).filter(file => path.dirname(path.resolve(file)) === own));
+	const files = [...new Set([...storage.listFilesSync(dir, "*.jsonl"), ...rowed])];
+	const key = id.toLowerCase();
+	const named = files.filter(file => parseSessionFileName(file)?.id.toLowerCase() === key);
+	const scan = async (candidates: string[]): Promise<SessionInfo | undefined> =>
+		findResumeMatch(
+			await collectSessionsFromFiles(candidates, storage, { withStatus: false, fresh: true }),
+			id,
+			true,
+		);
+	const others = files.filter(file => !named.includes(file));
+	return (
+		(await scan(named)) ??
+		(await scan(others.filter(file => rowed.has(file)))) ??
+		(await scan(others.filter(file => !rowed.has(file) && !parseSessionFileName(file))))
+	);
 }
 
 /**
  * The sessions in the directory of `sessionFile`, other than it, that continue
- * another session, keyed by the id they continue. A continuation is named
+ * another session, keyed by the id they continue, the directory as it is
+ * loaded (loaded first when it is not). A continuation is named
  * `<move time>_<id>.jsonl` and moves only after the session it continues was
- * created (`since`, epoch milliseconds), so only files named after that time are read.
+ * created (`since`, epoch milliseconds), so only files named after that time
+ * are looked at: their heads, as stored now, are read together
+ * ({@link readSessionHeads}), never taken from the listing's scan cache, and
+ * only files whose head continues a session or is incomplete are read again as sessions.
  */
 async function continuationsAfter(
 	sessionFile: string,
 	since: number,
 	storage: SessionStorage,
+	scanned?: ReadonlyMap<string, SessionInfo>,
 ): Promise<Map<string, SessionInfo[]>> {
-	await storage.refresh?.();
-	const after = Number.isFinite(since) ? since : Number.NEGATIVE_INFINITY;
 	const self = path.resolve(sessionFile);
+	await storage.load?.({ dirs: [path.dirname(self)] });
+	const after = Number.isFinite(since) ? since : Number.NEGATIVE_INFINITY;
 	const later = storage.listFilesSync(path.dirname(self), "*.jsonl").filter(file => {
 		const name = parseSessionFileName(file);
 		return name !== undefined && name.createdAt >= after && path.resolve(file) !== self;
 	});
+	const unread = later.filter(file => !scanned?.has(path.resolve(file)));
+	const heads = await readSessionHeads(unread, storage);
+	const continuing = unread.filter(file => {
+		const head = heads.get(file);
+		if (head === undefined) return false;
+		const stored = storedSessionHeaderRecord(head);
+		// The fresh scan resolves incomplete heads with its bounded header window.
+		return stored === undefined || stored.header?.continuationOf !== undefined;
+	});
+	const sessions = await collectSessionsFromFiles(continuing, storage, { withStatus: false, fresh: true });
+	for (const file of later) {
+		const session = scanned?.get(path.resolve(file));
+		if (session?.continuationOf) sessions.push(session);
+	}
+	sessions.sort(compareNewestFirst);
 	const continuations = new Map<string, SessionInfo[]>();
-	const linked = await filterContinuationFiles(later, storage);
-	for (const session of await collectSessionsFromFiles(linked, storage, false)) {
+	for (const session of sessions) {
 		if (!session.continuationOf) continue;
 		const siblings = continuations.get(session.continuationOf);
 		if (siblings) siblings.push(session);
 		else continuations.set(session.continuationOf, [session]);
 	}
 	return continuations;
-}
-
-/**
- * The files among `files` whose header names a session in `continuationOf`.
- * Reads only the prefix {@link scanSessionFile} takes the header from, never
- * the rest of the file. A file found not to continue anything is cached under
- * its stat identity.
- */
-async function filterContinuationFiles(files: string[], storage: SessionStorage): Promise<string[]> {
-	const cache = getSessionScanCache(storage);
-	const continues = async (file: string): Promise<boolean> => {
-		let stat: SessionStorageStat;
-		try {
-			stat = storage.statSync(file);
-		} catch {
-			return false;
-		}
-		for (const key of [`h\0${file}`, `s\0${file}`, `c\0${file}`]) {
-			const cached = cache.get(key);
-			if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-				return cached.info?.continuationOf !== undefined;
-			}
-		}
-		let content: string;
-		try {
-			[content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
-		} catch {
-			return false;
-		}
-		const header = parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content));
-		if (header?.continuationOf !== undefined) return true;
-		cache.set(`c\0${file}`, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
-		return false;
-	};
-	const keep = await mapSessionFiles(files, continues);
-	return files.filter((_, i) => keep[i]);
 }
 
 /** {@link lastActivity}, read once per session file. */
@@ -1917,7 +2600,8 @@ async function newestSessionFiles(
 	const slash = pattern.lastIndexOf("/");
 	let files: string[];
 	try {
-		await storage.refresh?.();
+		// One directory's files need only that directory; a pattern across project directories needs every session.
+		await storage.refresh?.(pattern.includes("/") ? undefined : { dirs: [root] });
 		if (!(storage instanceof FileSessionStorage)) files = storage.listFilesSync(root, pattern);
 		else if (slash >= 0) files = await scanBucketFiles(root, pattern.slice(slash + 1));
 		else {
@@ -1939,8 +2623,11 @@ async function statNewestFirst(
 	dedupeAliases = false,
 ): Promise<StatedSessionFile[]> {
 	if (storage && !(storage instanceof FileSessionStorage)) {
+		const candidates = dedupeAliases ? await dedupeRealPaths(files) : files;
+		// A key-indexed store answers the synchronous stat only for a path it loaded.
+		await storage.load?.({ paths: candidates });
 		const stated: StatedSessionFile[] = [];
-		for (const file of dedupeAliases ? await dedupeRealPaths(files) : files) {
+		for (const file of candidates) {
 			try {
 				stated.push({ file, stat: storage.statSync(file) });
 			} catch {}
@@ -1978,7 +2665,7 @@ async function statNewestFirst(
 
 /** Header-level {@link SessionInfo} with status for one session file; undefined when unreadable or not a session. */
 export function readSessionInfo(file: string): Promise<SessionInfo | undefined> {
-	return scanSessionFile(file, defaultSessionStorage(), true);
+	return scanSessionFile(file, defaultSessionStorage(), { withStatus: true });
 }
 
 /** Selects which session files {@link listRecentSessions} considers. */
@@ -2015,8 +2702,10 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		const since = query.window?.since;
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
 		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
-		if (query.origin !== undefined && (await readSessionListHeader(file, storage))?.origin !== query.origin) continue;
-		const info = await scanSessionFile(file, storage, true, stat);
+		if (query.origin !== undefined && (await adoptedListHeader(file, storage, stat.size))?.origin !== query.origin) {
+			continue;
+		}
+		const info = await scanSessionFile(file, storage, { withStatus: true }, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}
 	return sessions;
@@ -2102,7 +2791,7 @@ export async function listRecentProjects(
 	for (const files of byDir.values()) {
 		if (projects.length >= limit) break;
 		for (const { file, stat } of files) {
-			const info = await scanSessionFile(file, storage, true, stat);
+			const info = await scanSessionFile(file, storage, { withStatus: true }, stat);
 			if (!info || isEmptySession(info) || !sessionInWindow(info, window)) continue;
 			if (info.cwd && !listed.has(info.cwd)) {
 				listed.add(info.cwd);
@@ -2116,9 +2805,62 @@ export async function listRecentProjects(
 }
 
 /**
+ * The session files (`*.jsonl`) whose header the store's id table read as an
+ * id starting with `idPrefix`, anywhere, by one read of a range of its index
+ * (`findPathsByIdPrefix`). `undefined` on a storage without an id table, and
+ * for a key that is no lower-case prefix of a canonical session id: a caller
+ * then locates the files another way.
+ */
+async function idTablePrefixFiles(idPrefix: string, storage: SessionStorage): Promise<string[] | undefined> {
+	const rows = await storage.findPathsByIdPrefix?.(idPrefix);
+	return rows?.map(row => row.path).filter(file => file.endsWith(".jsonl"));
+}
+
+/** The files of `files` directly in a project directory under `sessionsRoot`, as a listing of every project's sessions takes them. */
+function inProjectDirs(files: readonly string[], sessionsRoot: string): string[] {
+	const root = path.resolve(sessionsRoot);
+	return files.filter(file => path.dirname(path.resolve(path.dirname(file))) === root);
+}
+
+/**
+ * The session files directly in a project directory under `sessionsRoot` that
+ * {@link idTablePrefixFiles} names for `idPrefix`; `undefined` where it answers
+ * `undefined`.
+ */
+async function idTableSessionFiles(
+	idPrefix: string,
+	sessionsRoot: string,
+	storage: SessionStorage,
+): Promise<string[] | undefined> {
+	const files = await idTablePrefixFiles(idPrefix, storage);
+	return files && inProjectDirs(files, sessionsRoot);
+}
+
+/** Validate id-table hints with the strict stored-header reader, never the lenient listing parser. */
+async function storedHeaderFiles(
+	files: readonly string[],
+	key: string,
+	storage: SessionStorage,
+	exact: boolean,
+): Promise<string[]> {
+	const matching: string[] = [];
+	const normalized = key.toLowerCase();
+	for (const file of files) {
+		const id = (await readSessionHeaderId(file, storage))?.toLowerCase();
+		if (id !== undefined && (exact ? id === normalized : id.startsWith(normalized))) matching.push(file);
+	}
+	return matching;
+}
+
+/**
  * Session files under every project directory whose session id starts with
- * `idPrefix`, located by filename without reading content. Prefixes outside
- * `[A-Za-z0-9_-]` match nothing, so the prefix is never interpreted as a glob.
+ * `idPrefix`. Prefixes outside `[A-Za-z0-9_-]` match nothing, so the prefix
+ * is never interpreted as a glob. A storage with an id table
+ * (`findPathsByIdPrefix`) reads it by a range of its index for a lower-case
+ * prefix of a canonical id, and matches the id each file's session header
+ * names (a file named for one id whose header names another is found by its
+ * header's id, a `current.jsonl` by the id its header names); any other key,
+ * and any other storage, locates the files by name without reading content.
  */
 export async function findSessionFiles(
 	idPrefix: string,
@@ -2126,6 +2868,8 @@ export async function findSessionFiles(
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string[]> {
 	if (!/^[\w-]+$/.test(idPrefix)) return [];
+	const byHeader = await idTableSessionFiles(idPrefix, sessionsRoot, storage);
+	if (byHeader) return storedHeaderFiles(byHeader, idPrefix, storage, false);
 	await storage.refresh?.();
 	// Key-indexed storages match only `*`, `*.ext` and exact names, so they
 	// list every session and leave the id match to the filter below.
@@ -2161,31 +2905,67 @@ async function hasExactSessionId(files: string[], sessionId: string, storage: Se
 	if (files.some(file => parseSessionFileName(file)?.id.toLowerCase() === sessionId)) return true;
 	const matches = await mapSessionFiles(
 		files.filter(file => parseSessionFileName(file) === undefined),
-		async file => (await readSessionListHeader(file, storage))?.id.toLowerCase() === sessionId,
+		async file => {
+			let size: number;
+			try {
+				size = storage.statSync(file).size;
+			} catch {
+				return false;
+			}
+			return (await adoptedListHeader(file, storage, size))?.id.toLowerCase() === sessionId;
+		},
 	);
 	return matches.includes(true);
 }
 
 /**
- * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
- * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before the other
+ * project directories; `resume` controls which hits may be opened, never where collisions are rejected. In
+ * `sessionDir`, a file named for the id holds it whatever its header names, and a file with no id in its name holds
+ * it when its header does. On a store with an id table (`findPathsById`) only `sessionDir` is refreshed, or with
+ * `refresh: false` loaded when the store has not loaded it, and the table is read once after it, as
+ * {@link resolveWholeSessionId} reads it: a file it names for the id holds the id when its header does, counted in
+ * `sessionDir` when it lies under it and otherwise in the other project directories, so no other path is loaded. A
+ * store without one is refreshed (or loaded) whole, and every project directory's files are judged as
+ * `sessionDir`'s are. The table's answer goes to `options.idRead`, so the lookup of the target that follows reads
+ * the table no more ({@link ResolveResumableSessionOptions.idRead}).
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
  */
 export async function resolveExplicitSessionId(
 	sessionId: string,
-	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	options: { sessionDir?: string; resume: "never" | "local" | "global"; refresh?: boolean; idRead?: SessionIdRead },
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
-	await storage.refresh?.();
 	const { sessionDir, resume } = options;
+	const sessionsRoot = getSessionsDir();
+	const rows = await explicitSessionIdRows(
+		sessionId,
+		sessionDir,
+		sessionsRoot,
+		storage,
+		options.refresh !== false,
+		options.idRead ?? {},
+	);
+	const ownDir = sessionDir === undefined ? undefined : `${path.resolve(sessionDir)}${path.sep}`;
+	const root = `${path.resolve(sessionsRoot)}${path.sep}`;
+	const rowsHere: string[] = [];
+	const rowsElsewhere: string[] = [];
+	for (const file of rows ?? []) {
+		const resolved = path.resolve(file);
+		if (ownDir !== undefined && resolved.startsWith(ownDir)) rowsHere.push(file);
+		else if (resolved.startsWith(root)) rowsElsewhere.push(file);
+	}
 	if (
 		sessionDir !== undefined &&
-		(await hasExactSessionId(storage.listFilesSync(sessionDir, "*.jsonl"), sessionId, storage))
+		((await hasExactSessionId(storage.listFilesSync(sessionDir, "*.jsonl"), sessionId, storage)) ||
+			(await sessionHoldingId(sessionId, [rowsHere], storage)) !== undefined)
 	) {
 		if (resume !== "never") return "resume";
 	} else if (
-		await hasExactSessionId(await pickProjectSessionFiles(getSessionsDir(), () => true, storage), sessionId, storage)
+		rows === undefined
+			? await hasExactSessionId(await pickProjectSessionFiles(sessionsRoot, () => true, storage), sessionId, storage)
+			: (await sessionHoldingId(sessionId, [rowsElsewhere], storage)) !== undefined
 	) {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {
@@ -2195,14 +2975,122 @@ export async function resolveExplicitSessionId(
 }
 
 /**
+ * The files the store's id table names for `sessionId`, read after `sessionDir` is refreshed (without `refresh`,
+ * loaded when the store has not loaded it), in one operation where the store reads both at once
+ * (`refreshAndFindPathsById`), and recorded in `idRead`. `undefined` where the store keeps no id table for the id:
+ * every path is then refreshed, or loaded, for a pick by name.
+ */
+async function explicitSessionIdRows(
+	sessionId: string,
+	sessionDir: string | undefined,
+	sessionsRoot: string,
+	storage: SessionStorage,
+	refresh: boolean,
+	idRead: SessionIdRead,
+): Promise<string[] | undefined> {
+	const dirs = sessionDir === undefined ? [] : [sessionDir];
+	if (storage.findPathsById !== undefined && sessionIdRowKey(sessionId) !== undefined) {
+		const combined = refresh && dirs.length > 0 ? storage.refreshAndFindPathsById : undefined;
+		let rows: string[] | undefined;
+		if (combined) {
+			rows = (await combined.call(storage, { dirs }, sessionId, [sessionsRoot]))?.map(row => row.path);
+		} else {
+			if (dirs.length > 0) {
+				if (refresh) await storage.refresh?.({ dirs });
+				else await storage.load?.({ dirs });
+			}
+			rows = (await storage.findPathsById(sessionId))?.map(row => row.path);
+		}
+		idRead.read = true;
+		idRead.files = rows;
+		// Where no id table may be read, the combined operation refreshed the sessions root for the pick by name.
+		if (rows !== undefined || combined) return rows;
+	}
+	if (refresh) await storage.refresh?.();
+	else await storage.load?.({ dirs: [...dirs, sessionsRoot] });
+	return undefined;
+}
+
+/**
+ * The files that hold a session whose header id starts with `prefix` (case aside), by the scopes of a
+ * listing of `sessionDir` ({@link listSessionsReadOnly}) and of every project directory under
+ * `sessionsRoot` ({@link listAllSessions}), found through the store's id table in one read of a range of
+ * its index instead of a read of every session: `local` holds the files of `sessionDir` the table names,
+ * and those it does not name that are named for a matching id or have no id in their names (a row is a
+ * hint, and an older build wrote none); `others` the files the table names directly in the other project
+ * directories. Each is a candidate whose header the caller reads ({@link readSessionIds}). `undefined`
+ * where the store keeps no id table or `prefix` is no prefix its index ranges over (a canonical id's):
+ * the caller then lists, as before.
+ */
+export async function sessionFilesForIdPrefix(
+	prefix: string,
+	sessionDir: string,
+	storage: SessionStorage,
+	sessionsRoot: string = getSessionsDir(),
+): Promise<{ local: string[]; others: string[] } | undefined> {
+	const key = prefix.toLowerCase();
+	const rows = await idTablePrefixFiles(key, storage);
+	if (rows === undefined) return undefined;
+	let localFiles: string[] = [];
+	try {
+		await storage.refresh?.({ dirs: [sessionDir] });
+		localFiles = storage.listFilesSync(sessionDir, "*.jsonl");
+	} catch {
+		// Unlistable: only the files the table names there.
+	}
+	const ownDir = path.resolve(sessionDir);
+	const rowed = new Set(rows);
+	const dirOf = (file: string): string => path.resolve(path.dirname(file));
+	return {
+		local: [
+			...rows.filter(file => dirOf(file) === ownDir),
+			...localFiles.filter(file => {
+				if (rowed.has(file)) return false;
+				const named = parseSessionFileName(file);
+				return named === undefined || named.id.toLowerCase().startsWith(key);
+			}),
+		],
+		others: inProjectDirs(
+			rows.filter(file => dirOf(file) !== ownDir),
+			sessionsRoot,
+		),
+	};
+}
+
+/**
+ * The session id each of `files` holds in its header, from one read of its head with no pass over its
+ * lines; a file that does not read as a session is left out.
+ */
+export async function readSessionIds(
+	files: readonly string[],
+	storage: SessionStorage,
+): Promise<Array<{ id: string; path: string }>> {
+	const { results } = await mapWithConcurrencyLimit(
+		[...files],
+		storage instanceof FileSessionStorage ? getSessionListWorkerCount(files.length) : SESSION_LIST_MAX_WORKERS,
+		async file => {
+			try {
+				const head = await readListedHead(file, storage.statSync(file), storage);
+				return head ? { id: head.id, path: head.path } : undefined;
+			} catch {
+				return undefined;
+			}
+		},
+	);
+	return results.filter((head): head is { id: string; path: string } => head !== undefined);
+}
+
+/**
  * Get recent sessions for display in the welcome screen.
  *
- * Deliberately avoids {@link scanSessionDir}'s full-directory content scan
- * (multi-hundred-ms with thousands of sessions): lists files, sorts by mtime,
- * and resolves names for the newest `limit` files from the history.db title
- * index. Files without an indexed title (legacy sessions, branch/fork copies)
- * fall back to a per-file header scan whose title — when present — is
- * backfilled into the index so the next launch skips the read.
+ * Lists files by mtime and reads them newest first only until `limit` non-empty sessions are listed. A file whose
+ * name's session id has a title in history.db reads its first {@link SESSION_LIST_PREFIX_BYTES} bytes for header
+ * adoption ({@link adoptedListHeader}); on file storage those are display bytes, not necessarily the stored bytes.
+ * An ordinary eligible header needs only that one 4 KiB read; a header that does not end within it, or a streamed
+ * blank first line, can need further reads. The file is listed only when its load adopts a header, and under that
+ * header's title, so an indexed title never lists a rejected file or overrides the current one. A file without an
+ * index row, or whose adopted header has no title, takes the listing scan (cached for unchanged files) for its first
+ * prompt and the empty-session filter; that scan backfills the current title into history.db.
  */
 export async function getRecentSessions(
 	sessionDir: string,
@@ -2216,12 +3104,19 @@ export async function getRecentSessions(
 	for (const { file, stat } of await newestSessionFiles(sessionDir, "*.jsonl", storage)) {
 		if (recent.length >= limit) break;
 		const id = useIndex ? sessionIdFromSessionPath(file) : undefined;
-		const indexed = id ? lookupSessionTitle(id) : undefined;
-		if (indexed) {
-			recent.push({ path: file, name: indexed, timeAgo: formatTimeAgo(stat.mtime) });
-			continue;
+		const indexed = id === undefined ? undefined : sanitizeSessionName(lookupSessionTitle(id));
+		if (indexed !== undefined) {
+			// The index row selects the header read; the header the load adopts decides the row and its title.
+			const header = await adoptedListHeader(file, storage, stat.size);
+			if (!header) continue;
+			const current = sanitizeSessionName(header.title);
+			if (current) {
+				if (header.id && (header.id !== id || current !== indexed)) recordSessionTitle(header.id, current);
+				recent.push({ path: file, name: current, timeAgo: formatTimeAgo(stat.mtime) });
+				continue;
+			}
 		}
-		const info = await scanSessionFile(file, storage, true, stat);
+		const info = await scanSessionFile(file, storage, { withStatus: true }, stat);
 		if (!info || isForeignSession(info) || isEmptySession(info)) continue;
 		const title = sanitizeSessionName(info.title);
 		if (useIndex && title && info.id) recordSessionTitle(info.id, title);
@@ -2235,6 +3130,12 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 	const normalizedId = session.id.toLowerCase();
 	if (normalizedId.startsWith(normalizedArg)) {
 		return true;
+	}
+
+	// A prefix of a canonical id matches only the id a header names, never a file's name: the file may hold another
+	// session now. An id table's lookup of the prefix judges a file the same way.
+	if (isCanonicalSessionIdPrefix(normalizedArg)) {
+		return false;
 	}
 
 	const fileName = path.basename(session.path, ".jsonl").toLowerCase();
@@ -2253,9 +3154,10 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 
 /**
  * The session a resume key selects in one scope's listing: the one whose id is the key,
- * else (unless `exactId`) the first whose id or file name starts with it. An exact id
- * wins over a prefix match, and a key that is a full session id matches only exactly,
- * so it never opens another session whose id extends it.
+ * else (unless `exactId`) the first whose id starts with it or, for a key that is no
+ * prefix of a canonical id, whose file name does. An exact id wins over a prefix match,
+ * and a key that is a full session id matches only exactly, so it never opens another
+ * session whose id extends it.
  */
 function findResumeMatch(sessions: SessionInfo[], sessionArg: string, exactId: boolean): SessionInfo | undefined {
 	const normalizedArg = sessionArg.toLowerCase();
@@ -2270,6 +3172,28 @@ export interface ResolveResumableSessionOptions {
 	allowGlobalFallback?: boolean;
 	/** Match only a header id equal to the key; a whole session id always matches this way. */
 	exactId?: boolean;
+	/**
+	 * `false`: a whole-id lookup, and {@link findUnlistedSessionContinuation},
+	 * read the store's index as it stands, for a caller whose store loaded or
+	 * refreshed it moments ago. Default `true`: each refreshes it once first
+	 * (on `session.storage: sql`, a load of the whole index). A lookup by any
+	 * other key lists the sessions through {@link listSessions}, which always
+	 * refreshes.
+	 */
+	refresh?: boolean;
+	/**
+	 * The id table's answer for this whole id that the caller's check read moments ago, after the same load
+	 * ({@link resolveExplicitSessionId}). With `refresh: false` the whole-id lookup takes it in place of reading
+	 * the table again; a lookup that refreshes reads the table after its refresh.
+	 */
+	idRead?: SessionIdRead;
+}
+
+/** The id table's answer for a whole session id, once a check read it, for the lookup of the same id that follows. */
+export interface SessionIdRead {
+	read?: boolean;
+	/** The files the table names for the id; `undefined` where the store keeps no id table. */
+	files?: string[];
 }
 
 function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions): value is SessionStorage {
@@ -2287,70 +3211,311 @@ async function pickProjectSessionFiles(
 		: storage.listFilesSync(sessionsRoot, "*/*.jsonl").filter(pick);
 }
 
-/** Read files named for the id first, then unnamed files; never read another id's named file. */
-async function findSessionByIdName(
+/**
+ * The session the first of `groups` to hold one holds under the whole id
+ * `sessionArg`: each file's stored header is read, and within a group the
+ * session a listing puts first among those whose header holds the id wins.
+ * A file whose header names another session, or no session, is no match. A
+ * lookup reads no status and no line pass: only each file's 4 KB prefix (the
+ * stored header window only when the header line runs past it), so a large
+ * session costs no read past it before the open that follows reads it.
+ */
+async function sessionHoldingId(
 	sessionArg: string,
-	files: readonly string[],
+	groups: ReadonlyArray<readonly string[]>,
 	storage: SessionStorage,
 ): Promise<SessionInfo | undefined> {
-	const id = sessionArg.toLowerCase();
-	const named: string[] = [];
-	const unnamed: string[] = [];
-	for (const file of files) {
-		const name = parseSessionFileName(file);
-		if (!name) unnamed.push(file);
-		else if (name.id.toLowerCase() === id) named.push(file);
+	for (const files of groups) {
+		if (files.length === 0) continue;
+		// The fresh scan judges the stored header, even when size and time match a cached listing.
+		const sessions = await collectSessionsFromFiles([...files], storage, {
+			withStatus: false,
+			fresh: true,
+			lineScan: false,
+		});
+		const match = findResumeMatch(sessions, sessionArg, true);
+		if (match) return match;
 	}
-	return (
-		findResumeMatch(await collectSessionsFromFiles(named, storage, true), sessionArg, true) ??
-		findResumeMatch(await collectSessionsFromFiles(unnamed, storage, true), sessionArg, true)
-	);
+	return undefined;
 }
 
-/** Look up a whole id locally first, without reading any other session's named file. */
+/**
+ * {@link resolveResumableSession}'s lookup of a whole session id, before the
+ * archive. Only a session whose header holds the id matches, and only these
+ * files are read, in this order:
+ * 1. in `localDir`, the role's own directory: the files named for the id,
+ *    whether or not the store's id table names them (a build that kept no id
+ *    table wrote no row), then the files with no id in their names (a
+ *    session resumed by path keeps writing `current.jsonl`) together with
+ *    the other files under the directory that the table names for the id,
+ *    whatever their names say: the table read their header, so a generated
+ *    file named for another id whose header holds this one is found;
+ * 2. with `globalToo`, the other files under the sessions root that the table
+ *    names, those named for the id first, then the others.
+ *
+ * The table is read after the directory's load, and each file it names is
+ * read by its key, whether or not that load held it, so a file committed
+ * between the two is found. No other file named for another id is read, and
+ * outside `localDir` no file the table does not name: a file of another
+ * project's directory that the table does not name is not found. A row is a
+ * hint: a file it names that holds another session, or no longer exists,
+ * costs one read and is passed over. On a storage without an id table (file
+ * storage, a SQL store that runs without one) the files of `localDir` are
+ * picked by name (named for the id, then unnamed), and those of every other
+ * project directory by name too, from a whole load. `localDir` is refreshed
+ * once unless `options.refresh` is false (then loaded only when the store has
+ * not loaded it), and its orphaned backups are recovered first, as
+ * {@link listSessions} does. A store that refreshes a directory and reads its
+ * id table in one operation (`refreshAndFindPathsById`, Redis storage) does
+ * the refresh and the id read in it, which reads the table afresh at every
+ * call. With `refresh: false`, an answer the caller's check read
+ * (`options.idRead`) stands in for the id read. A store that fails a load, or
+ * its id read, fails the lookup; a directory that cannot be listed holds no
+ * match, as in a listing.
+ */
 async function resolveWholeSessionId(
 	sessionArg: string,
 	localDir: string,
 	globalToo: boolean,
 	storage: SessionStorage,
+	options: ResolveResumableSessionOptions,
 ): Promise<ResolvedSessionMatch | undefined> {
+	const id = sessionIdTableKey(sessionArg);
+	const namedForId = (file: string): boolean => {
+		const named = parseSessionFileName(file)?.id;
+		return named !== undefined && sessionIdTableKey(named) === id;
+	};
+	const unnamed = (file: string): boolean => parseSessionFileName(file) === undefined;
+	const sessionsRoot = getSessionsDir();
+	// The id table holds a row only for an id its rule keys (`sessionIdRowKey`); for any other id, and on a storage
+	// with no id read (file and memory storage), the lookup picks every project directory's files by name, so one
+	// load of every path serves both steps, as before.
+	const byName = storage.findPathsById === undefined || sessionIdRowKey(sessionArg) === undefined;
+	const wholeFirst = byName && globalToo;
+	// A shared store (`session.storage: sql`) may hold sessions another process wrote since this one loaded its
+	// view of the directory. Read after the load, or in the same read, the table names each file committed before
+	// it, and loads each by its key.
+	let rows: string[] | undefined;
+	const combined = !byName && options.refresh !== false && storage.refreshAndFindPathsById;
+	if (combined) {
+		rows = (await combined.call(storage, { dirs: [localDir] }, sessionArg, globalToo ? [sessionsRoot] : []))?.map(
+			row => row.path,
+		);
+	} else {
+		if (options.refresh !== false) await storage.refresh?.(wholeFirst ? undefined : { dirs: [localDir] });
+		else await storage.load?.({ dirs: wholeFirst ? [localDir, sessionsRoot] : [localDir] });
+		const checked = options.refresh === false && options.idRead?.read === true ? options.idRead : undefined;
+		rows = byName
+			? undefined
+			: checked
+				? checked.files
+				: (await storage.findPathsById?.(sessionArg))?.map(row => row.path);
+	}
+	if (rows === undefined && globalToo && !wholeFirst && !combined) {
+		// A store that runs without an id table: the global step picks the files by name, from a load of every path.
+		if (options.refresh !== false) await storage.refresh?.();
+		else await storage.load?.({ dirs: [sessionsRoot] });
+	}
 	let localFiles: string[] = [];
 	try {
-		localFiles = await listSessionDirFiles(localDir, storage);
+		await recoverOrphanedBackups(localDir, storage);
+		localFiles = storage.listFilesSync(localDir, "*.jsonl");
 	} catch {
 		// Unlistable: nothing local to read.
 	}
-	const local = await findSessionByIdName(sessionArg, localFiles, storage);
+	const ownDir = path.resolve(localDir);
+	const inOwnDir = (file: string): boolean => path.resolve(path.dirname(file)) === ownDir;
+	const underOwnDir = (file: string): boolean => path.resolve(file).startsWith(`${ownDir}${path.sep}`);
+	// The files whose header the id table read as the id, a generated name for another id among them: each one
+	// counts whether or not the listing holds it.
+	const rowed = new Set(rows?.map(file => path.resolve(file)));
+	const listed = new Set(localFiles.map(file => path.resolve(file)));
+	const localCandidates = [
+		...localFiles,
+		...(rows ?? []).filter(file => underOwnDir(file) && !listed.has(path.resolve(file))),
+	];
+	const local = await sessionHoldingId(
+		sessionArg,
+		[
+			localCandidates.filter(namedForId),
+			localCandidates.filter(file => !namedForId(file) && (unnamed(file) || rowed.has(path.resolve(file)))),
+		],
+		storage,
+	);
 	if (local) return { session: local, scope: "local" };
 	if (!globalToo) return undefined;
-	const id = sessionArg.toLowerCase();
-	const ownDir = path.resolve(localDir);
-	let globalFiles: string[] = [];
-	try {
-		globalFiles = await pickProjectSessionFiles(
-			getSessionsDir(),
-			file => {
-				if (path.resolve(path.dirname(file)) === ownDir) return false;
-				const name = parseSessionFileName(file);
-				return name === undefined || name.id.toLowerCase() === id;
-			},
-			storage,
-		);
-	} catch {
-		// Unlistable: nothing global to read.
+	let others: string[] = [];
+	if (rows !== undefined) {
+		const root = `${path.resolve(sessionsRoot)}${path.sep}`;
+		others = rows.filter(file => !underOwnDir(file) && path.resolve(file).startsWith(root));
+	} else {
+		try {
+			// The local directory was looked in already.
+			others = await pickProjectSessionFiles(
+				sessionsRoot,
+				file => !inOwnDir(file) && (namedForId(file) || unnamed(file)),
+				storage,
+			);
+		} catch {
+			// Unlistable: nothing global to read.
+		}
 	}
-	const global = await findSessionByIdName(sessionArg, globalFiles, storage);
+	const global = await sessionHoldingId(
+		sessionArg,
+		[others.filter(namedForId), others.filter(file => !namedForId(file))],
+		storage,
+	);
 	return global ? { session: global, scope: "global" } : undefined;
 }
 
 /**
- * The session a resume key names: local first, then, without `sessionDir` or with
- * `allowGlobalFallback`, in every project directory. A whole id (or `exactId`)
- * reads only files named for it and files whose names hold no id; only its header
- * id matches. Other keys list sessions and prefer an exact id over a prefix.
+ * The session the first of `files` in a listing's order holds whose header,
+ * read now, names an id starting with `prefix` (lower case); a file whose
+ * name records the id but whose header names another is no match.
+ */
+async function sessionWithIdPrefix(
+	prefix: string,
+	files: readonly string[],
+	storage: SessionStorage,
+): Promise<SessionInfo | undefined> {
+	if (files.length === 0) return undefined;
+	// Judged by the head stored now, never a cached entry another store's equal-size rewrite would leave stale.
+	const matching = await storedHeaderFiles(files, prefix, storage, false);
+	const sessions = await collectSessionsFromFiles(matching, storage, { withStatus: true, fresh: true });
+	return (
+		findResumeMatch(sessions, prefix, true) ?? sessions.find(session => session.id.toLowerCase().startsWith(prefix))
+	);
+}
+
+/**
+ * {@link resolveResumableSession}'s lookup of a key that is no whole session
+ * id, before the archive. A prefix of a canonical session id (case aside), on
+ * a storage with an id table, reads that table once, by a range of its index
+ * ({@link idTablePrefixFiles}), and matches only a file whose header, read
+ * now, names an id starting with the key, among the files the table names
+ * and, directly in `localDir`, the files whose generated names carry an id
+ * starting with the key, which the directory's load holds already (a build
+ * that kept no id table wrote no row for them), as the whole-id lookup takes
+ * them ({@link resolveWholeSessionId}): those under `localDir` first, those
+ * directly in it before those deeper (a subagent transcript under a session's
+ * artifacts directory), then, with `globalToo`, those elsewhere under the
+ * sessions root, those directly in a project directory first; within each,
+ * newest first. No other session is read, and a file named for the key whose
+ * header names another id is not matched;
+ * {@link resolveResumeTarget}'s continuation step follows it in `localDir`,
+ * from the copies that continue the session its name records. `localDir` is
+ * refreshed first unless `options.refresh` is false (then loaded only when
+ * the store has not loaded it), and its orphaned backups are recovered, as
+ * {@link listSessions} does. The table's answer for the files directly in a
+ * project directory goes to `prefixRead`. Any other key, and a storage
+ * without an id table, is matched against every session the local scope
+ * lists, and then against every session: by id or file name, but a prefix
+ * of a canonical id only by the id a header names, whether or not the store
+ * has an id table.
+ */
+async function resolveKeyPrefix(
+	sessionArg: string,
+	localDir: string,
+	globalToo: boolean,
+	storage: SessionStorage,
+	options: ResolveResumableSessionOptions,
+	prefixRead: PrefixRead,
+): Promise<ResolvedSessionMatch | undefined> {
+	const prefix = sessionArg.toLowerCase();
+	if (storage.findPathsByIdPrefix !== undefined && isCanonicalSessionIdPrefix(prefix)) {
+		if (options.refresh !== false) await storage.refresh?.({ dirs: [localDir] });
+		else await storage.load?.({ dirs: [localDir] });
+		let namedForPrefix: string[] = [];
+		try {
+			await recoverOrphanedBackups(localDir, storage);
+			namedForPrefix = storage
+				.listFilesSync(localDir, "*.jsonl")
+				.filter(file => parseSessionFileName(file)?.id.toLowerCase().startsWith(prefix));
+		} catch {
+			// Unlistable: the table still names the directory's files.
+		}
+		const files = await idTablePrefixFiles(prefix, storage);
+		if (files) {
+			const ownDir = path.resolve(localDir);
+			const inOwnDir = (file: string): boolean => path.resolve(path.dirname(file)) === ownDir;
+			const underOwnDir = (file: string): boolean => path.resolve(file).startsWith(`${ownDir}${path.sep}`);
+			const rowed = new Set(files.map(file => path.resolve(file)));
+			const local =
+				(await sessionWithIdPrefix(
+					prefix,
+					[...files.filter(inOwnDir), ...namedForPrefix.filter(file => !rowed.has(path.resolve(file)))],
+					storage,
+				)) ??
+				(await sessionWithIdPrefix(
+					prefix,
+					files.filter(file => underOwnDir(file) && !inOwnDir(file)),
+					storage,
+				));
+			if (local) return { session: local, scope: "local" };
+			if (!globalToo) return undefined;
+			const sessionsRoot = getSessionsDir();
+			const projectFiles = inProjectDirs(files, sessionsRoot);
+			prefixRead.read = true;
+			prefixRead.files = projectFiles;
+			const direct = new Set(projectFiles);
+			const root = `${path.resolve(sessionsRoot)}${path.sep}`;
+			const global =
+				(await sessionWithIdPrefix(
+					prefix,
+					projectFiles.filter(file => !inOwnDir(file)),
+					storage,
+				)) ??
+				(await sessionWithIdPrefix(
+					prefix,
+					files.filter(file => !direct.has(file) && !underOwnDir(file) && path.resolve(file).startsWith(root)),
+					storage,
+				));
+			return global ? { session: global, scope: "global" } : undefined;
+		}
+	}
+	// Each file is judged by the head stored now, never the listing's scan cache.
+	const localMatch = findResumeMatch(await scanSessionDir(localDir, storage, true, true), sessionArg, false);
+	if (localMatch) return { session: localMatch, scope: "local" };
+	if (!globalToo) return undefined;
+	// A store that runs without an id table, or a key that is no id prefix, loads every session.
+	prefixRead.read = true;
+	prefixRead.files = undefined;
+	const globalMatch = findResumeMatch(await scanAllSessions(storage, getSessionsDir(), true), sessionArg, false);
+	return globalMatch ? { session: globalMatch, scope: "global" } : undefined;
+}
+
+/**
+ * The session a resume key names: looked for in `sessionDir` (else `cwd`'s
+ * default session directory), then, unless `sessionDir` is given without
+ * `allowGlobalFallback`, in every project directory under the sessions root,
+ * then among the `gc --archive` copies. In a scope, the session whose id is
+ * the key wins over one whose id or file name only starts with it; `exactId`
+ * takes only the former.
+ *
+ * A whole session id ({@link WHOLE_SESSION_ID_RE}, or any key under
+ * `exactId`) is found in the project directories by the file name that
+ * records it, or by the store's id table, reading no other session and of
+ * that one only the 4 KB that hold its header, or its stored header window
+ * when the header line runs past them ({@link resolveWholeSessionId}), so a
+ * match there has no `status`. There and among the archive copies only the
+ * session whose id is that id matches it, with or without `exactId`: the
+ * newest archive named for the id whose header holds it. When none does, the
+ * newest of them that does not read as a session is handed back by its name.
+ * A prefix of a canonical id is matched only by the id a session header
+ * names, whether or not the store has an id table: through that table, in
+ * the local scope and then in the other project directories
+ * ({@link resolveKeyPrefix}, by a range of its index, case aside), else
+ * against every session the local scope lists, and then against every
+ * session. Any other key is matched by id or file name against every
+ * session the local scope lists, and then against every session. It takes the
+ * newest archive it names. Each file a scope or the archive search reads
+ * is read again, never taken from the listing's scan cache, so a match is
+ * judged by the header of the bytes stored now. `storageOrOptions` is the
+ * storage to read (default {@link defaultSessionStorage}) or, in its place,
+ * the options.
  * An explicit key also opens {@link isForeignSession}s, which the listings hide.
  */
-export async function resolveResumableSession(
+export function resolveResumableSession(
 	sessionArg: string,
 	cwd: string,
 	sessionDir?: string,
@@ -2358,37 +3523,44 @@ export async function resolveResumableSession(
 	options: ResolveResumableSessionOptions = {},
 ): Promise<ResolvedSessionMatch | undefined> {
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : defaultSessionStorage();
-	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
+	return resolveResumable(
+		sessionArg,
+		cwd,
+		sessionDir,
+		storage,
+		isSessionStorage(storageOrOptions) ? options : storageOrOptions,
+		{},
+	);
+}
+
+/** {@link resolveResumableSession}, recording the id table's answer for a prefix key in `prefixRead`. */
+async function resolveResumable(
+	sessionArg: string,
+	cwd: string,
+	sessionDir: string | undefined,
+	storage: SessionStorage,
+	resolvedOptions: ResolveResumableSessionOptions,
+	prefixRead: PrefixRead,
+): Promise<ResolvedSessionMatch | undefined> {
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || resolvedOptions.allowGlobalFallback === true;
-	if (resolvedOptions.exactId === true || WHOLE_SESSION_ID_RE.test(sessionArg)) {
-		const whole = await resolveWholeSessionId(sessionArg, localSessionDir, globalToo, storage);
-		if (whole || !globalToo) return whole;
-		return await resolveArchivedSession(sessionArg, storage, true);
-	}
-	const localSessions = await scanSessionDir(localSessionDir, storage, true);
-	const localMatch = findResumeMatch(localSessions, sessionArg, false);
-	if (localMatch) {
-		return { session: localMatch, scope: "local" };
-	}
-
-	if (!globalToo) {
-		return undefined;
-	}
-
-	const globalSessions = await scanAllSessions(storage);
-	const globalMatch = findResumeMatch(globalSessions, sessionArg, false);
-	if (globalMatch) {
-		return { session: globalMatch, scope: "global" };
-	}
-	return await resolveArchivedSession(sessionArg, storage, false);
+	const wholeId = resolvedOptions.exactId === true || WHOLE_SESSION_ID_RE.test(sessionArg);
+	const match = wholeId
+		? await resolveWholeSessionId(sessionArg, localSessionDir, globalToo, storage, resolvedOptions)
+		: await resolveKeyPrefix(sessionArg, localSessionDir, globalToo, storage, resolvedOptions, prefixRead);
+	if (match || !globalToo) return match;
+	return await resolveArchivedSession(sessionArg, storage, wholeId);
 }
 
 /**
  * `gc --archive` moves cold transcripts out of the sessions tree. They stay
  * resumable: the match is restored to its original path when it is opened.
- * With `exactId` only an archive named for the whole id matches, as a whole
- * id matches only exactly in the live tree.
+ * The archives come newest first. With `exactId` only an archive named for
+ * the whole id whose header holds it matches, as a whole id matches only
+ * exactly in the live tree; when none does, the newest of them that does not
+ * read as a session is handed back by its name. Any other key takes the newest
+ * archive it names. Each archive is read again, never taken from the
+ * listing's scan cache.
  */
 async function resolveArchivedSession(
 	sessionArg: string,
@@ -2400,17 +3572,22 @@ async function resolveArchivedSession(
 		return stem.slice(stem.lastIndexOf("_") + 1);
 	};
 	const needle = sessionArg.toLowerCase();
-	const [archiveFile] = (await findArchivedSessionFiles(sessionArg)).filter(
+	const archiveFiles = (await findArchivedSessionFiles(sessionArg)).filter(
 		file => !exactId || archivedId(file).toLowerCase() === needle,
 	);
-	if (!archiveFile) return undefined;
-	const [archived] = await collectSessionsFromFiles([archiveFile], storage, true);
+	let damaged: string | undefined;
+	for (const file of exactId ? archiveFiles : archiveFiles.slice(0, 1)) {
+		const archived = await scanSessionFile(file, storage, { withStatus: true, fresh: true });
+		if (!archived) damaged ??= file;
+		else if (!exactId || archived.id.toLowerCase() === needle) return { session: archived, scope: "archive" };
+	}
+	if (!damaged) return undefined;
 	// A damaged archive must not read as "no such session": the file is right
 	// there under the id the caller named. Hand back what its name says and
 	// let opening it report why it cannot be read.
-	const session = archived ?? {
-		path: archiveFile,
-		id: archivedId(archiveFile) || sessionArg,
+	const session = {
+		path: damaged,
+		id: archivedId(damaged) || sessionArg,
 		cwd: "",
 		created: new Date(0),
 		modified: new Date(0),

@@ -84,8 +84,11 @@ async function connect(connection?: Record<string, string>): Promise<Db> {
 	return db;
 }
 
-function open(db: Db): Promise<SqlSessionStorage> {
-	return SqlSessionStorage.create({ client: db.client, table: db.table });
+/** A store on the table with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
+async function open(db: Db): Promise<SqlSessionStorage> {
+	const storage = await SqlSessionStorage.create({ client: db.client, table: db.table });
+	await storage.refresh();
+	return storage;
 }
 
 /** A read-only default this session set; the store overrides it. */
@@ -384,6 +387,8 @@ describe.skipIf(!url || POSTGRES_TRANSACTION_POOLER)(
 			const db = await connectReadOnlyAtStart();
 			await SqlSessionStorage.create({ client: db.other, table: db.table });
 			const storage = await SqlSessionStorage.create({ client: db.client, table: db.table, createTable: false });
+			// A store loads no row when it opens: every row (a read), so the writer opens on the path.
+			await storage.refresh();
 
 			const writer = storage.openWriter("/sessions/p/appended.jsonl");
 			await expect(writer.append("refused\n")).rejects.toThrow("default_transaction_read_only");
@@ -396,6 +401,7 @@ describe.skipIf(!url || POSTGRES_TRANSACTION_POOLER)(
 			const db = await connectReadOnlyAtStart();
 			await SqlSessionStorage.create({ client: db.other, table: db.table });
 			const storage = await SqlSessionStorage.create({ client: db.client, table: db.table, createTable: false });
+			await storage.refresh();
 
 			await expect(storage.writeText("/sessions/p/written.jsonl", "refused\n")).rejects.toThrow(
 				"default_transaction_read_only",

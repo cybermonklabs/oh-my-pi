@@ -1719,7 +1719,7 @@ export class SelectorController {
 			const dropped =
 				at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
 			// Undo resumes the file the rewind leaves; an unpersisted session has none to return to.
-			const sourceFile = this.ctx.sessionManager.isSessionOnDisk()
+			const sourceFile = (await this.ctx.sessionManager.isSessionOnDisk())
 				? this.ctx.sessionManager.getSessionFile()
 				: undefined;
 			await this.ctx.prepareSessionSwitch();
@@ -1841,7 +1841,9 @@ export class SelectorController {
 	async #forkAt(entryId: string): Promise<void> {
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
-		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
+		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
+			? this.ctx.sessionManager.getSessionId()
+			: undefined;
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");

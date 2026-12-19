@@ -1,11 +1,13 @@
 /**
  * `/tan` inherits the parent's conversation for context, not as new memory.
  * The clone sends the parent's recalled prompt unchanged and retains only
- * the work added to its own transcript.
+ * the work added to its own transcript, also once it reopens from its newest
+ * compaction; a copy of the clone, whose boundary names the clone, retains it all.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { persistRetainedThrough } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -13,9 +15,20 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSessionStream, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
+import {
+	assistantMessage,
+	entryIdOf,
+	FakeBank,
+	Process,
+	retainScope,
+	sessionFileOf,
+	startClock,
+	stopClock,
+} from "../hindsight-retain-harness";
 
 const MEMORY = "The deploy host is alpha-7.";
 
@@ -23,7 +36,47 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
+	stopClock();
 });
+
+/** The texts of the user turn `question`: the question and its reply. */
+function turnTexts(question: string): string[] {
+	return [question, `reply to ${question}`];
+}
+
+function appendTurn(manager: SessionManager, question: string): void {
+	manager.appendMessage({ role: "user", content: question, timestamp: Date.now() });
+	manager.appendMessage(assistantMessage([{ type: "text", text: `reply to ${question}` }], "stop"));
+}
+
+/**
+ * A parent of four turns, retained through its third to the scope a {@link Process} retains to, and a `/tan` fork of
+ * it as the `/tan` command writes one (the parent's entries, then a boundary naming the fork), with two turns of its
+ * own. `padding` characters lengthen each of the parent's first two questions. The fork is stored and open.
+ */
+async function tanFork(dir: TempDir, padding = 0): Promise<SessionManager> {
+	const sessions = dir.join("sessions");
+	const parent = SessionManager.create(dir.path(), sessions);
+	appendTurn(parent, `parent question one ${"p".repeat(padding)}`);
+	appendTurn(parent, `parent question two ${"p".repeat(padding)}`);
+	appendTurn(parent, "parent question three");
+	persistRetainedThrough(parent, retainScope(), entryIdOf(parent, "reply to parent question three"));
+	appendTurn(parent, "parent question four");
+	await parent.ensureOnDisk();
+	await parent.flush();
+	const parentFile = sessionFileOf(parent);
+	await parent.close();
+	const fork = await SessionManager.forkFrom(parentFile, dir.path(), sessions, undefined, {
+		trigger: "tan",
+		suppressBreadcrumb: true,
+	});
+	fork.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, fork.getSessionId());
+	appendTurn(fork, "fork question one");
+	appendTurn(fork, "fork question two");
+	await fork.ensureOnDisk();
+	await fork.flush();
+	return fork;
+}
 
 function createParent(dir: TempDir, auth: AuthStorage, settings: Settings) {
 	return openMockSession(dir, auth, {
@@ -160,5 +213,73 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 		}
 	} finally {
 		auth.close();
+	}
+});
+
+it.each(["last-turn", "append", "full-session"] as const)(
+	"retains only a compacted /tan fork's own turns once it reopens from its newest compaction, and recalls with the copied transcript (%s)",
+	async retainMode => {
+		startClock();
+		using dir = TempDir.createSync("@omp-tan-partial-retain-");
+		// The two long parent questions make the fork long enough, over 1 MiB, that a resume reads it from its newest
+		// compaction on.
+		const fork = await tanFork(dir, 600_000);
+		fork.appendCompaction("fork summary", undefined, entryIdOf(fork, "fork question two"), 100);
+		await fork.flush();
+		const file = sessionFileOf(fork);
+		await fork.close();
+		const reopened = await SessionManager.open(file, dir.join("sessions"));
+		const bank = new FakeBank();
+		// A window of four turns reaches past the fork's three into the copied transcript, unless the retain cuts there.
+		const omp = new Process(reopened, bank, {
+			retainMode,
+			retainEveryNTurns: 4,
+			retainOverlapTurns: 0,
+			autoRecall: true,
+			recallContextTurns: 4,
+			recallMaxQueryChars: 100_000,
+		});
+		try {
+			expect(reopened.isHistoryLoaded()).toBe(false);
+			await omp.state.beforeAgentStartPrompt("fork question three");
+			omp.userTurn("fork question three");
+			await omp.enqueue();
+
+			expect(bank.recallRequests.map(request => request.query).join("\n")).toContain("parent question four");
+			// Cut to 40 characters: a failure prints none of the long questions whole.
+			expect(bank.sent().map(texts => texts.map(text => text.slice(0, 40)))).toEqual([
+				[...turnTexts("fork question one"), ...turnTexts("fork question two"), ...turnTexts("fork question three")],
+			]);
+		} finally {
+			await omp.exit();
+		}
+	},
+);
+
+it("retains the copied transcript from a copy of a /tan fork, whose boundary names the fork", async () => {
+	startClock();
+	using dir = TempDir.createSync("@omp-tan-copy-retain-");
+	const fork = await tanFork(dir);
+	const forkFile = sessionFileOf(fork);
+	await fork.close();
+	const copy = await SessionManager.forkFrom(forkFile, dir.path(), dir.join("sessions"), undefined, {
+		suppressBreadcrumb: true,
+	});
+	const bank = new FakeBank();
+	const omp = new Process(copy, bank, { retainMode: "last-turn", retainEveryNTurns: 4, retainOverlapTurns: 0 });
+	try {
+		omp.userTurn("copy question three");
+		await omp.enqueue();
+
+		expect(bank.sent()).toEqual([
+			[
+				...turnTexts("parent question four"),
+				...turnTexts("fork question one"),
+				...turnTexts("fork question two"),
+				...turnTexts("copy question three"),
+			],
+		]);
+	} finally {
+		await omp.exit();
 	}
 });

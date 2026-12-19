@@ -129,6 +129,8 @@ describe("loadAdvisorTranscriptCosts", () => {
 		const client = new SQL("sqlite::memory:");
 		clients.push(client);
 		const storage = await SqlSessionStorage.create({ client });
+		// The store loads no row when it opens: the directory the session manager writes in is loaded first.
+		await storage.refresh({ dirs: [tmp.path()] });
 		setDefaultSessionStorage(new FileSessionStorage());
 		const parent = SessionManager.create(tmp.path(), tmp.path(), storage);
 		const sessionFile = parent.getSessionFile();

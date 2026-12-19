@@ -81,9 +81,16 @@ function longTranscript(id: string, cwd: string): string {
 		.join("");
 }
 
-/** Replace a transcript at the second chunked read, after the resume's header probe but before its load. */
+/**
+ * File storage on which another writer replaces `file` with `replacement` right after the header
+ * probe read its first bytes (`readTextSlices`): before the chunked read a resume loads from. A
+ * chunked read from a byte past the start is the resume's suffix probe, a window read back from the
+ * end to find the newest compaction, and counts in `suffixReads`, apart from the loads in `reads`.
+ */
 class ReplacedAfterProbeStorage extends FileSessionStorage {
+	probes = 0;
 	reads = 0;
+	suffixReads = 0;
 
 	constructor(
 		readonly file: string,
@@ -92,9 +99,30 @@ class ReplacedAfterProbeStorage extends FileSessionStorage {
 		super();
 	}
 
-	override async *readChunks(filePath: string, fromByte?: number): AsyncGenerator<Uint8Array> {
-		if (filePath === this.file && ++this.reads === 2) await Bun.write(filePath, this.replacement);
-		yield* super.readChunks(filePath, fromByte);
+	override async readTextSlices(
+		filePath: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[string, string]> {
+		const slices = await super.readTextSlices(filePath, prefixBytes, suffixBytes);
+		if (filePath === this.file && ++this.probes === 1) await Bun.write(filePath, this.replacement);
+		return slices;
+	}
+
+	override async *readChunks(
+		filePath: string,
+		fromByte = 0,
+		view?: "stored",
+		maxBytes?: number,
+	): AsyncGenerator<Uint8Array> {
+		if (filePath === this.file) {
+			if (fromByte) this.suffixReads++;
+			else this.reads++;
+		}
+		// Each view and limit as asked: the stored view takes the limit.
+		yield* view === "stored"
+			? super.readChunks(filePath, fromByte, view, maxBytes)
+			: super.readChunks(filePath, fromByte);
 	}
 }
 
@@ -237,12 +265,17 @@ describe("SessionManager cwd adoption on resume", () => {
 					sessionId: manager.getSessionId(),
 					cwd: manager.getCwd(),
 					sessionDir: manager.getSessionDir(),
+					headerProbes: storage.probes,
 					chunkedReads: storage.reads,
+					suffixReads: storage.suffixReads,
 				}).toEqual({
 					sessionId: "replacement",
 					cwd: path.resolve(expectedCwd),
 					sessionDir: expectedSessionDir,
-					chunkedReads: 2,
+					headerProbes: 1,
+					chunkedReads: 1,
+					// The suffix probe's windows over the replacement, which holds no compaction: 512 KiB, then 2 MiB.
+					suffixReads: 2,
 				});
 			} finally {
 				await manager.close();

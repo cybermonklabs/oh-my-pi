@@ -68,12 +68,22 @@ function exclusive(): Disposable {
 }
 
 /**
- * Hold `storage`'s release of its claims, which a stop awaits before it ends the process, for the rest of the test.
- * `reached` turns true once a stop got there, its stop line written.
+ * Hold `storage`'s release of its claims, which a stop awaits before it ends the process, until disposed.
+ * `reached` turns true once a stop got there, its stop line written. A release called meanwhile never settles, so
+ * the stop that awaits it stays parked and never ends the process, also once the hold is disposed. Disposing gives
+ * the store its own release back for every later call: declared after `await using db`, the hold is disposed first,
+ * and the fixture's teardown, which awaits the store's release too, releases the claims and closes the client.
  */
-function holdClaimRelease(storage: SqlSessionStorage): { reached: boolean } {
-	const hold = { reached: false };
-	// The store's `releaseHeldClaims` is a readonly field; this store alone gets one that never settles.
+function holdClaimRelease(storage: SqlSessionStorage): Disposable & { reached: boolean } {
+	// The store's `releaseHeldClaims` is a readonly field of its own: kept, to put back.
+	const own = Object.getOwnPropertyDescriptor(storage, "releaseHeldClaims");
+	if (!own) throw new Error("the store has no release of its claims to hold");
+	const hold = {
+		reached: false,
+		[Symbol.dispose]() {
+			Object.defineProperty(storage, "releaseHeldClaims", own);
+		},
+	};
 	Object.defineProperty(storage, "releaseHeldClaims", {
 		value: () => {
 			hold.reached = true;
@@ -128,7 +138,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
@@ -167,7 +177,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			const manager = await resume(storage, file);
@@ -253,7 +263,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				// told entries are unsaved that storage holds.
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open({ lease: STILL });
-				const hold = holdClaimRelease(storage);
+				using hold = holdClaimRelease(storage);
 				const file = sessionFile(db);
 				await storage.writeText(file, content);
 				await storage.drain();
@@ -281,7 +291,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			// Storage holds every entry the resume read, as in the case above: only the dropped turn is unsaved.
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "stored"));
 			await storage.drain();
@@ -363,7 +373,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			try {
 				const storage = await db.open({ lease: FAST });
-				const hold = holdClaimRelease(storage);
+				using hold = holdClaimRelease(storage);
 				const file = sessionFile(db);
 				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
@@ -405,7 +415,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: FAST });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const torn = `${transcript(ID, "before")}${TORN}`;
 			await storage.writeText(file, torn);
@@ -435,7 +445,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -482,7 +492,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: FAST });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -525,7 +535,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
@@ -590,7 +600,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
@@ -651,7 +661,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				try {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const storage = await db.open({ lease: STILL });
-					const hold = holdClaimRelease(storage);
+					using hold = holdClaimRelease(storage);
 					const file = sessionFile(db);
 					const stem = file.slice(0, -".jsonl".length);
 					const child = path.join(stem, "Worker.jsonl");
@@ -709,7 +719,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			try {
 				const storage = await db.open({ lease: STILL });
-				holdClaimRelease(storage);
+				using _hold = holdClaimRelease(storage);
 				const file = sessionFile(db);
 				const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 				await storage.writeText(file, transcript(ID, "before"));
@@ -764,7 +774,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -806,7 +816,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -860,7 +870,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -913,7 +923,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			using _exclusive = exclusive();
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
