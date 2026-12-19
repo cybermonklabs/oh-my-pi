@@ -6278,11 +6278,13 @@ mod testing {
 	#[cfg(feature = "util.xargs")]
 	#[test]
 	fn a_command_still_queued_when_the_run_is_cancelled_never_starts_and_ends_its_wait() {
-		use std::sync::{
-			atomic::{AtomicUsize, Ordering},
-			mpsc::{RecvTimeoutError, channel},
+		use std::{
+			sync::{
+				atomic::{AtomicUsize, Ordering},
+				mpsc::{RecvTimeoutError, channel},
+			},
+			time::{Duration, Instant},
 		};
-		use std::time::{Duration, Instant};
 
 		use crate::xargs::Xargs;
 
@@ -6324,7 +6326,10 @@ mod testing {
 				let body = tokio::task::spawn_blocking(move || run_caught::<Xargs>(parsed, &mut host));
 				// xargs reads the end of its input at once and asks for `echo`;
 				// nothing serves the queue before `drive` runs.
-				while commands.as_ref().is_some_and(|(_, requests)| requests.is_empty()) {
+				while commands
+					.as_ref()
+					.is_some_and(|(_, requests)| requests.is_empty())
+				{
 					if body.is_finished() {
 						return Err("xargs ended without asking for a command");
 					}
@@ -6345,7 +6350,9 @@ mod testing {
 			Ok(Ok(status)) => status,
 			Ok(Err(no_request)) => panic!("{no_request}"),
 			Err(RecvTimeoutError::Timeout) => {
-				panic!("DEADLINE fired: xargs still waited for a command the cancelled run never started")
+				panic!(
+					"DEADLINE fired: xargs still waited for a command the cancelled run never started"
+				)
 			},
 			Err(RecvTimeoutError::Disconnected) => {
 				panic!("the runtime's thread panicked before it sent its result; its message is above")
