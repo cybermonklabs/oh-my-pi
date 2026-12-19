@@ -9,6 +9,8 @@ import { fetchGeminiCliQuotaModels } from "../discovery/gemini-cli";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { unionAccountCatalogs } from "./account-access";
+import { DESCRIBED_ENDPOINT_ROWS } from "./advertised-reasoning";
+import { configuredBaseUrl } from "./cache-provider-id";
 
 export interface GoogleModelManagerConfig {
 	apiKey?: string;
@@ -88,6 +90,7 @@ export function googleModelManagerOptions(
 	const redirected = config?.redirected;
 	return {
 		providerId: "google",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		dropCachedModelIdsOnStaticMismatch: GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS,
 		...(apiKey
 			? {
@@ -109,6 +112,7 @@ export function googleAntigravityModelManagerOptions(
 	config?: GoogleAntigravityModelManagerConfig,
 ): ModelManagerOptions<"google-gemini-cli"> {
 	const resolveAccounts = config?.resolveAccounts;
+	const endpoint = configuredBaseUrl(config?.endpoint);
 	return {
 		providerId: "google-antigravity",
 		dynamicModelsAuthoritative: providerEntry("google-antigravity")?.dynamicModelsAuthoritative === true,
@@ -123,7 +127,7 @@ export function googleAntigravityModelManagerOptions(
 								accountKey: account.accountKey,
 								result: await fetchAntigravityDiscoveryModels({
 									token: account.accessToken,
-									endpoint: config?.endpoint,
+									endpoint,
 									projectId: account.projectId,
 									fetcher,
 								}),
@@ -174,7 +178,7 @@ export function googleGeminiCliModelManagerOptions(
 	config?: GoogleGeminiCliModelManagerConfig,
 ): ModelManagerOptions<"google-gemini-cli"> {
 	const token = config?.oauthToken;
-	const endpoint = config?.endpoint ?? CLOUD_CODE_ASSIST_ENDPOINT;
+	const endpoint = configuredBaseUrl(config?.endpoint) ?? CLOUD_CODE_ASSIST_ENDPOINT;
 	return {
 		providerId: "google-gemini-cli",
 		...(token

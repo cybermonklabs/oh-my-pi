@@ -1240,6 +1240,19 @@ interface SessionLease {
 
 const sessionLeases = new Map<string, SessionLease>();
 
+/** Bumped each time a holder here starts or stops writing a journal, or moves its writer to another file. */
+let writerClaimGeneration = 0;
+
+/**
+ * A count that changes whenever a holder in this process starts or stops
+ * writing a session journal, or moves its writer to another file: every
+ * change here to what {@link sessionJournalLiveness} answers. A cache built
+ * from those answers is stale once the count has moved since it was built.
+ */
+export function sessionWriterClaimGeneration(): number {
+	return writerClaimGeneration;
+}
+
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
 /**
@@ -2575,6 +2588,7 @@ export class FileSessionStorage implements SessionStorage {
 			// One writer per journal, so one path: it tells a journal this
 			// process is running from a copy of it that shares the session id.
 			claim.writerPath = sessionPath;
+			writerClaimGeneration++;
 		}
 		let released = false;
 		return () => {
@@ -2583,6 +2597,7 @@ export class FileSessionStorage implements SessionStorage {
 			if (writer) {
 				claim.writers--;
 				if (claim.writers === 0) claim.writerPath = undefined;
+				writerClaimGeneration++;
 			}
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);
@@ -2592,7 +2607,10 @@ export class FileSessionStorage implements SessionStorage {
 
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {
 		const held = sessionLeases.get(sessionId);
-		if (held && held.writers > 0) held.writerPath = sessionPath;
+		if (held && held.writers > 0) {
+			held.writerPath = sessionPath;
+			writerClaimGeneration++;
+		}
 	}
 
 	/** The session's OS lock is this process's while a claim of it holds the lease entry: one it could not take holds none. */

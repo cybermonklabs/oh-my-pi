@@ -31,7 +31,7 @@ import { isAuthenticated, type ModelRegistry } from "../config/model-registry";
 import { settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
-import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 import { pauseHeldFetch } from "./pause-held-fetch";
@@ -275,14 +275,13 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
 			}
 
-			const failures: ProviderHttpError[] = [];
+			const failures: Error[] = [];
 			const skipped: string[] = [];
 			let inputImages: ImageGenerationRequest["inputImages"];
-			// The candidate walk is one operation (`refusal-scope.ts`): after OpenAI refuses the prompt with
-			// `cyber_policy`, no other OpenAI or unknown-family image route gets it (`generateImage` reports each
-			// outcome to the model-call guards).
-			const refusalScope = newRefusalScope();
-			for (const model of refusalFilteredCandidates(candidates, candidate => candidate, refusalScope)) {
+			// After OpenAI refuses the prompt with `cyber_policy`, this request's walk skips its other OpenAI and
+			// unknown-family image routes (`refusal-walk.ts`).
+			const walk = new RefusalWalk();
+			for (const model of walk.candidates(candidates, candidate => candidate)) {
 				if (!isImageGenerationApi(model.api)) {
 					logger.warn("Skipping unsupported image model API", {
 						provider: model.provider,
@@ -345,28 +344,25 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						}
 					: undefined;
 				try {
-					const result = await runInRefusalScope(
-						() =>
-							generateImage(resolvedModel, request, {
-								apiKey,
-								// A tool already running when `/pause` lands finishes, but its
-								// generation request waits for the resume, and reads the model-call
-								// guards again as it goes out; with no fetch from the caller, the
-								// held fetch is the image client's own default.
-								fetch: pauseHeldFetch(
-									ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier),
-									resolvedModel,
-								),
-								signal: requestSignal,
-								carrier: resolvedCarrier,
-								sessionId,
-							}),
-						refusalScope,
-					);
+					const result = await generateImage(resolvedModel, request, {
+						apiKey,
+						// A tool already running when `/pause` lands finishes, but its
+						// generation request waits for the resume, and reads the model-call
+						// guards again as it goes out; with no fetch from the caller, the
+						// held fetch is the image client's own default.
+						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier), resolvedModel),
+						signal: requestSignal,
+						carrier: resolvedCarrier,
+						sessionId,
+					});
 					return buildToolResult(model, result);
 				} catch (error) {
-					if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
-					failures.push(error);
+					if (requestSignal?.aborted) throw error;
+					// An HTTP failure walks on; so does OpenAI's `cyber_policy` refusal, however it arrived (an
+					// error status, a reply that failed at HTTP 200, a failed stream).
+					const refused = walk.note(model, error);
+					if (!(error instanceof ProviderHttpError) && !refused) throw error;
+					failures.push(error instanceof Error ? error : new Error(String(error)));
 				}
 			}
 

@@ -478,6 +478,8 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 			// A held run (`ModelCallRefusedError`) and a `cyber_policy` refusal keep their own text: the hold
 			// sent nothing, and a refusal must stay a refusal, never become an overflow the session recovers from.
 			output.errorMessage = keepsOwnErrorText(error) ? errorText : (state.goalOverflowMessage ?? errorText);
+			// The reply of a held run is the hold's, even for a caller of this provider outside `stream()`'s scope.
+			if (AIError.isHeldModelCall(error)) AIError.markHeldModelCall(output);
 			pushGitLabDuoWorkflowError(state);
 		}
 	});
@@ -3041,7 +3043,9 @@ export function describeGitLabDuoWorkflowSocketEvent(event: unknown): string {
 	if (event && typeof event === "object") {
 		const type = getRecordString(event, "type");
 		const message = getRecordString(event, "message");
-		const code = getRecordString(event, "code");
+		// The code through the shared body reader (a nested error's, OpenAI's refusal by its sentence), in a code
+		// position of the text (`code=`), where the shared classifiers read it.
+		const code = AIError.responseErrorCode(event) ?? getRecordString(event, "code");
 		const reason = getRecordString(event, "reason");
 		const error = socketEventErrorText((event as Record<string, unknown>).error);
 		if (type) fields.push(`type=${type}`);

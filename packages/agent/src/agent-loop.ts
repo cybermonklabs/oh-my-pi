@@ -188,6 +188,16 @@ const MAX_PAUSED_TURN_CONTINUATIONS = 8;
 const MAX_DSML_LEAK_NUDGES = 2;
 
 /**
+ * Cap on consecutive re-samples after a `length` turn whose tool calls were cut. Each one pairs
+ * the calls with `length` results and asks again; a model that keeps overrunning its output bound
+ * would otherwise spin the loop. Past the cap the run ends on that `length` turn, so the caller's
+ * own length recovery sees it. Progress resets the count: a tool that ran, visible text in a reply
+ * the output limit did not cut, or new input (a follow-up, steering, an aside). A pause with no
+ * visible text neither adds to the count nor resets it; it keeps its own cap.
+ */
+const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
+
+/**
  * Cap on consecutive forced escalations for a single soft tool requirement.
  * A forced `toolChoice` guarantees the call, so this is purely defensive: if a
  * model somehow never satisfies the requirement, give up forcing rather than
@@ -1729,6 +1739,7 @@ async function runLoopBody(
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
 		let pausedTurnContinuations = 0;
+		let cutToolCallContinuations = 0;
 		let dsmlLeakNudges = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
@@ -1889,6 +1900,8 @@ async function runLoopBody(
 						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 					}
 					pendingMessages = [];
+					// New input starts a fresh count of cut-call continuations.
+					cutToolCallContinuations = 0;
 				}
 				const inputCount = turnMessages.length;
 				// Remember the aside's ownership before a context hook can suspend and withdrawal removes it.
@@ -2577,6 +2590,8 @@ async function runLoopBody(
 						preparedProviderCall.liveSteering?.accepted,
 					);
 					toolResults.push(...executionResult.toolResults);
+					// A call that began executing is progress; one a hook blocked or that failed to prepare is not.
+					if (executionResult.executionStarted) cutToolCallContinuations = 0;
 
 					for (const result of toolResults) {
 						currentContext.messages.push(result);
@@ -2627,7 +2642,13 @@ async function runLoopBody(
 							directiveResolvedForTurn = true;
 							toolFreeContinuation = true;
 						}
-					} else if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
+					} else if (
+						message.stopReason === "length" &&
+						toolResults.length > 0 &&
+						!deadlinePassed &&
+						cutToolCallContinuations < MAX_CUT_TOOL_CALL_CONTINUATIONS
+					) {
+						cutToolCallContinuations++;
 						hasMoreToolCalls = true;
 						continuesTurn = true;
 						// The continuation is the rest of this turn: a turn that takes no tool call keeps that decision
@@ -2644,6 +2665,15 @@ async function runLoopBody(
 					hasMoreToolCalls = false;
 				}
 
+				// Visible text the output limit did not cut is progress the person sees.
+				if (
+					message.stopReason !== "length" &&
+					message.content.some(
+						block => block.type === "image" || (block.type === "text" && block.text.trim().length > 0),
+					)
+				) {
+					cutToolCallContinuations = 0;
+				}
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
 					dsmlLeakNudges = 0;
@@ -4362,7 +4392,7 @@ async function executeToolCalls(
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
 	acceptedSteering?: readonly AgentMessage[],
-): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string }> {
+): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string; executionStarted: boolean }> {
 	const tools = currentContext.tools;
 	const {
 		hasSteeringMessages,
@@ -4452,6 +4482,8 @@ async function executeToolCalls(
 			signal: deadline ? AbortSignal.any([baseSignal, deadline.signal]) : baseSignal,
 			deadline,
 			started: false,
+			/** The tool began executing, or a speculative execution was claimed for it. */
+			executionStarted: false,
 			result: undefined as AgentToolResult<any> | undefined,
 			isError: false,
 			skipped: false,
@@ -4690,7 +4722,6 @@ async function executeToolCalls(
 		let isError = false;
 		let caughtError: unknown;
 		let completedToolExecution = false;
-		let executionStarted = false;
 		const abortBeforeToolExecution = (): boolean => {
 			if (!isToolAborted(record)) return false;
 			result = createToolSignalAbortedResult(signal?.aborted ? signal : record.signal);
@@ -4729,7 +4760,7 @@ async function executeToolCalls(
 					result = coerced.result;
 					if (coerced.malformed || result.isError) isError = true;
 					completedToolExecution = true;
-					executionStarted = true;
+					record.executionStarted = true;
 				}
 
 				if (!completedToolExecution) {
@@ -4774,7 +4805,7 @@ async function executeToolCalls(
 						// Context construction and stream cleanup can also cancel;
 						// nothing may await or call host code after this final check.
 						if (abortBeforeToolExecution()) return;
-						executionStarted = true;
+						record.executionStarted = true;
 						deadline?.start();
 						// Bind this execution to the async context: work it starts (a dialog
 						// it raises) is attributable to this call, under this agent, while
@@ -4893,7 +4924,7 @@ async function executeToolCalls(
 			// combined signal's reason first; keep the actual cancellation error.
 			// So does a passed deadline: the loop stopped waiting for its own reason.
 			record.skipped = true;
-			emitToolResult(record, createSkippedToolResult(interruptState.source, executionStarted), true);
+			emitToolResult(record, createSkippedToolResult(interruptState.source, record.executionStarted), true);
 		} else {
 			// A tool that finished before the interrupt landed (`completedToolExecution`)
 			// keeps its real result even if its signal aborted around completion:
@@ -5068,6 +5099,7 @@ async function executeToolCalls(
 	return {
 		toolResults: emittedToolResults,
 		...(additionalContext !== undefined ? { additionalContext } : {}),
+		executionStarted: records.some(record => record.executionStarted),
 	};
 }
 

@@ -541,16 +541,13 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	// surface (applyEndpointDescription), on every build: kept out of the spec's
 	// own compat, it leaves with the description when a configured `reasoning` removes it.
 	const policy = resolveModelPolicy(
-		spec.endpointDescription?.reasoning === false
-			? (withoutReasoning(
-					spec,
-					spec.api === "anthropic-messages" || spec.api === "google-generative-ai",
-				) as ModelSpec<TApi>)
-			: spec,
+		spec.endpointDescription?.reasoning === false ? (withoutReasoning(spec) as ModelSpec<TApi>) : spec,
 	);
 	const supportsComputerUseConfig = explicitComputerUseConfig(spec);
+	// Discovery's naming record is consumed before a build and is no part of a model.
+	const fields = spec.unnamedListing === undefined ? spec : withoutUnnamedListing(spec);
 	const model: Model<TApi> = {
-		...spec,
+		...fields,
 		// A reviewed `thinking-upgrade-neutral` policy can repair a stale
 		// `reasoning: false` discovery default, and an unclassified neutral spec
 		// gets an unverified ladder (see `resolveThinkingPolicy`); materialize
@@ -574,4 +571,9 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };
 	return model;
+}
+
+function withoutUnnamedListing<TApi extends Api>(spec: ModelSpec<TApi>): ModelSpec<TApi> {
+	const { unnamedListing: _unnamedListing, ...fields } = spec;
+	return fields;
 }

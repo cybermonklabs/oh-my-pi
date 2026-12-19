@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `startBackgroundSqliteSteps`, which runs background work on a SQLite store in steps that never wait on another connection's lock: a read with no write lock decides whether work remains, each step takes the write lock without waiting and tries again a second later while another connection holds a lock, and a failure other than a busy store is logged once and stops the work
+- Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
 - Added `WeakValueMap`, a map that holds its values weakly, so holders of one large derived value share one copy and the map keeps none alive ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
 - Added a `ref` option to `sleepLong()`: `{ ref: false }` arms every chunk unreferenced, so a day-scale deadline does not by itself keep the process alive ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar))
 - Added `expandTilde(path, home?)` (`@oh-my-pi/pi-utils/path`), which expands a leading `~` to the home directory; `@oh-my-pi/pi-coding-agent/tools/path-utils` re-exports it ([#17931](https://github.com/can1357/oh-my-pi/pull/17931) by [@will-bogusz](https://github.com/will-bogusz))

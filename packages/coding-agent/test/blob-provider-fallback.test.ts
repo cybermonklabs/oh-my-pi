@@ -21,7 +21,11 @@ const model: Model = buildModel({
 	maxTokens: 4096,
 });
 
-function message(text: string, stopReason: "stop" | "error" = "stop"): AssistantMessage {
+function message(
+	text: string,
+	stopReason: "stop" | "error" = "stop",
+	errorMessage = "image rejected",
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "text", text }],
@@ -37,7 +41,7 @@ function message(text: string, stopReason: "stop" | "error" = "stop"): Assistant
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason,
-		...(stopReason === "error" ? { errorMessage: "image rejected" } : {}),
+		...(stopReason === "error" ? { errorMessage } : {}),
 		timestamp: 0,
 	};
 }
@@ -86,7 +90,10 @@ class FakeFallbackService extends ImageUrlService {
 	}
 }
 
-function scriptedStream(kind: "error" | "success" | "content-error"): AssistantMessageEventStream {
+function scriptedStream(
+	kind: "error" | "success" | "content-error",
+	errorMessage = "image rejected",
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
 		stream.push({ type: "start", partial: message("") });
@@ -98,7 +105,7 @@ function scriptedStream(kind: "error" | "success" | "content-error"): AssistantM
 			stream.push({ type: "text_start", contentIndex: 0, partial: message("") });
 			stream.push({ type: "text_delta", contentIndex: 0, delta: "partial", partial: message("partial") });
 		}
-		stream.push({ type: "error", reason: "error", error: message("", "error") });
+		stream.push({ type: "error", reason: "error", error: message("", "error", errorMessage) });
 	});
 	return stream;
 }
@@ -125,6 +132,24 @@ describe("provider-file stream fallback", () => {
 		expect(calls).toEqual(["native", "url", "inline"]);
 		expect(service.fallbacks).toEqual(["native", "url"]);
 		expect(events).toEqual(["start", "done"]);
+	});
+
+	// OpenAI's `cyber_policy` refusal judges the content, not the image source: it ends the request, which is not
+	// sent again with another image source.
+	it("does not re-send a cyber_policy refusal with another image source", async () => {
+		const calls: string[] = [];
+		const base: StreamFn = (_model, context) => {
+			calls.push(channelOf(context));
+			return scriptedStream("error", "cyber_policy: This content was flagged for possible cybersecurity risk.");
+		};
+		const service = new FakeFallbackService();
+		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => service);
+
+		const events = await eventTypes(await wrapped(model, imageContext("native")));
+
+		expect(calls).toEqual(["native"]);
+		expect(service.fallbacks).toEqual([]);
+		expect(events).toEqual(["start", "error"]);
 	});
 
 	it("removes a rejected native handle and stops after URL succeeds", async () => {

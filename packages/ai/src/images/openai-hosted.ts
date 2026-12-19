@@ -14,8 +14,8 @@ import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import {
-	errorMessage,
-	ImageApiError,
+	imageFailureError,
+	imageResponseError,
 	modelHeaders,
 	resolveOpenAIImageSize,
 	sniffBase64ImageMimeType,
@@ -38,18 +38,20 @@ interface HostedOutput {
 }
 
 interface HostedResponse {
+	status?: string;
 	output?: HostedOutput[];
 	/** Resolved tool configuration echoed by the backend, including the image model that actually ran. */
 	tools?: Array<{ type?: string; model?: string }>;
 	usage?: { input_tokens?: number; output_tokens?: number };
-	error?: { message?: string };
+	error?: { message?: string; code?: string };
 }
 
 interface HostedEvent {
 	type?: string;
 	item?: HostedOutput;
 	response?: HostedResponse;
-	error?: { message?: string };
+	error?: { message?: string; code?: string };
+	code?: string;
 	message?: string;
 }
 
@@ -58,7 +60,7 @@ function responsesUrl(model: Model<Api>): string {
 		model.api === "openai-codex-responses" || model.provider === "openai-codex"
 			? CODEX_BASE_URL
 			: DEFAULT_OPENAI_BASE_URL;
-	const baseUrl = (model.baseUrl || fallback).replace(/\/+$/, "");
+	const baseUrl = (model.baseUrl?.trim() || fallback).replace(/\/+$/, "");
 	if (model.api !== "openai-codex-responses" && model.provider !== "openai-codex") {
 		return `${baseUrl}/responses`;
 	}
@@ -129,13 +131,17 @@ async function parseSse(response: Response, signal?: AbortSignal): Promise<Image
 	const fallbackOutput: HostedOutput[] = [];
 	let completed: HostedResponse | undefined;
 	for await (const event of readSseJson<HostedEvent>(response.body, signal)) {
+		// A failed stream's code (`cyber_policy`, say) is read through the shared reader and travels on the error.
 		if (event.type === "error") {
 			throw new AIError.ProviderResponseError(
 				event.error?.message ?? event.message ?? "OpenAI image request failed",
+				{ code: AIError.responseErrorCode(event) },
 			);
 		}
 		if (event.type === "response.failed") {
-			throw new AIError.ProviderResponseError(event.response?.error?.message ?? "OpenAI image request failed");
+			throw new AIError.ProviderResponseError(event.response?.error?.message ?? "OpenAI image request failed", {
+				code: AIError.responseErrorCode(event.response ?? {}),
+			});
 		}
 		if (event.type === "response.output_item.done" && event.item) fallbackOutput.push(event.item);
 		if ((event.type === "response.completed" || event.type === "response.done") && event.response) {
@@ -211,19 +217,14 @@ export async function generateHostedImage(
 				body: JSON.stringify(body),
 				signal: options.signal,
 			});
-			if (!response.ok) {
-				const text = await response.text();
-				throw new ImageApiError(
-					`OpenAI image request failed (${response.status}): ${errorMessage(text)}`,
-					response.status,
-					{ headers: response.headers },
-				);
-			}
+			if (!response.ok) throw imageResponseError("OpenAI image request failed", response, await response.text());
 			if (stream || response.headers.get("content-type")?.includes("text/event-stream")) {
 				return parseSse(response, options.signal);
 			}
 			const value = (await response.json()) as HostedResponse;
-			if (value.error) throw new AIError.ProviderResponseError(value.error.message ?? "OpenAI image request failed");
+			// A reply that failed at HTTP 200 is a failure, its code read through the shared reader.
+			const failed = imageFailureError(value, value.error?.message ?? "OpenAI image request failed");
+			if (failed) throw failed;
 			if (!Array.isArray(value.output)) {
 				throw new AIError.ProviderResponseError("OpenAI image request returned a malformed response", {
 					kind: "envelope",

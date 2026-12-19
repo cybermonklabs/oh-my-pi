@@ -1,6 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
-import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
+import { factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { hashUnhashedContent, initBeam, workingContentHash } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import {
 	exportToDict,
 	forgetWorking,
@@ -21,6 +26,7 @@ import type { BeamEvent, BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/
 import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { logger } from "@oh-my-pi/pi-utils";
 
 const states: BeamMemoryState[] = [];
 
@@ -379,6 +385,425 @@ describe("beam store free functions", () => {
 				}
 			).count;
 		expect(staleArtifacts).toBe(0);
+	});
+
+	// If this regresses, the trim after a save reads in a deferred transaction (its own, or an empty batch's that it
+	// joins), and another process's memory saved between the trim's read and its delete fails that delete with
+	// `database is locked`.
+	it.each([
+		["a memory", (beam: BeamMemoryState) => remember(beam, "note 3"), 2],
+		["an empty batch", (beam: BeamMemoryState) => rememberBatch(beam, []), 3],
+	] as const)(
+		"trims working memory after %s when another process saves between the trim's read and its delete",
+		(_label, save, stored) => {
+			const dir = mkdtempSync(join(tmpdir(), "mnemopi-trim-race-"));
+			try {
+				const dbPath = join(dir, "mnemopi.db");
+				const beam = makeState("session-a");
+				beam.db.close();
+				beam.db = openDatabase(dbPath);
+				initBeam(beam.db);
+				beam.config = { ...beam.config, workingMemoryLimit: 2 };
+				const insert = beam.db.prepare(
+					"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES (?, ?, ?, 'session-a')",
+				);
+				for (let i = 1; i <= stored; i++) {
+					insert.run(`wm-${i}`, `note ${i}`, new Date(Date.now() - (10 - i) * 1000).toISOString());
+				}
+				insert.finalize();
+				const other = new Database(dbPath);
+				other.run("PRAGMA busy_timeout = 0");
+				let otherSave = "not attempted";
+				const prepare = beam.db.prepare.bind(beam.db);
+				const spy = spyOn(beam.db, "prepare").mockImplementation(((sql: string) => {
+					const statement = prepare(sql);
+					if (!sql.includes("rowid NOT IN")) return statement;
+					const all = statement.all.bind(statement);
+					statement.all = ((...params: Parameters<typeof all>) => {
+						const rows = all(...params);
+						try {
+							other.run(
+								"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES ('wm-other', 'from another process', ?, 'session-b')",
+								[new Date().toISOString()],
+							);
+							otherSave = "saved";
+						} catch (error) {
+							otherSave = String((error as { code?: unknown }).code);
+						}
+						return rows;
+					}) as typeof statement.all;
+					return statement;
+				}) as typeof beam.db.prepare);
+				let saved: unknown;
+				try {
+					saved = save(beam);
+				} finally {
+					spy.mockRestore();
+				}
+
+				// The trim holds the write lock from its start, so the other process's save waits for it instead.
+				expect(otherSave).toMatch(/^SQLITE_BUSY/);
+				const kept = beam.db.query("SELECT id FROM working_memory WHERE session_id = 'session-a'").all() as {
+					id: string;
+				}[];
+				const newest = typeof saved === "string" ? [`wm-${stored}`, saved] : [`wm-${stored - 1}`, `wm-${stored}`];
+				expect(kept.map(row => row.id).sort()).toEqual(newest.sort());
+				other.close();
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+});
+
+describe("store written by an earlier release", () => {
+	it("retires summaries, finds duplicates and recalls facts by substring once it opens", () => {
+		const beam = makeState("session-a");
+		// Remove what this release adds, leaving the schema an earlier release wrote.
+		for (const statement of [
+			"DROP TRIGGER em_summary_ai",
+			"DROP TRIGGER em_summary_au",
+			"DROP TRIGGER em_summary_ad",
+			"DROP TABLE episodic_summary_sources",
+			"DROP TRIGGER wm_content_hash_au",
+			"DROP INDEX idx_wm_unhashed",
+			"DROP INDEX idx_wm_session_content_hash",
+			"ALTER TABLE working_memory DROP COLUMN content_hash",
+			"DROP TRIGGER facts_trigram_ai",
+			"DROP TRIGGER facts_trigram_ad",
+			"DROP TRIGGER facts_trigram_au",
+			"DROP TABLE fts_facts_trigram",
+		]) {
+			beam.db.run(statement);
+		}
+		const timestamp = new Date().toISOString();
+		const insertWorking = beam.db.prepare(
+			"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES (?, ?, ?, 'session-a')",
+		);
+		insertWorking.run("wm-a", "Orchid deploys from the violet branch", timestamp);
+		insertWorking.run("wm-b", "Jasmine releases need signed artifacts", timestamp);
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, session_id, summary_of) VALUES ('ep-ab', 'Orchid and jasmine release notes', 'session-a', 'wm-a,wm-b')",
+		);
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-rollout', 'session-a', 'team', 'runs', 'weekly rollouts')",
+		);
+
+		initBeam(beam.db);
+
+		expect(remember(beam, "Orchid deploys from the violet branch")).toBe("wm-a");
+		expect(invalidate(beam, "wm-b", "wm-b2")).toBe(true);
+		expect(get(beam, "ep-ab")?.superseded_by).toBe("wm-b2");
+		expect(factRecall(beam, "rollout", 5).map(fact => fact.fact_id)).toEqual(["fact-rollout"]);
+	});
+
+	// If this regresses, the first open after the upgrade hashes every working memory before it returns.
+	it("hashes the working memories of a store made before content_hash in steps after it opens", () => {
+		const beam = makeState("session-a");
+		for (const statement of [
+			"DROP TRIGGER wm_content_hash_au",
+			"DROP INDEX idx_wm_session_content_hash",
+			"DROP INDEX idx_wm_unhashed",
+			"ALTER TABLE working_memory DROP COLUMN content_hash",
+		]) {
+			beam.db.run(statement);
+		}
+		const insertWorking = beam.db.prepare(
+			"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES (?, ?, ?, 'session-a')",
+		);
+		const timestamp = new Date().toISOString();
+		for (let i = 0; i < 1_200; i++) insertWorking.run(`wm-${i}`, `note ${i}`, timestamp);
+		const unhashed = () =>
+			(beam.db.query("SELECT count(*) AS n FROM working_memory WHERE content_hash IS NULL").get() as { n: number })
+				.n;
+
+		initBeam(beam.db);
+		expect(unhashed()).toBe(1_200);
+		expect(remember(beam, "note 7")).toBe("wm-7");
+
+		let steps = 0;
+		while (hashUnhashedContent(beam.db) > 0) steps++;
+		expect(steps).toBe(3);
+		expect(unhashed()).toBe(0);
+		expect(beam.db.query("SELECT content_hash FROM working_memory WHERE id = 'wm-7'").get()).toEqual({
+			content_hash: workingContentHash("note 7"),
+		});
+		expect(remember(beam, "note 7")).toBe("wm-7");
+	});
+
+	/** A file store whose `count` working memories hold no `content_hash`, as an earlier release left them. */
+	function makeUnhashedStore(dbPath: string, count: number): void {
+		const first = new BeamMemory({ sessionId: "session-a", dbPath });
+		const insertWorking = first.db.prepare(
+			"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES (?, ?, ?, 'session-a')",
+		);
+		first.db.transaction(() => {
+			for (let i = 0; i < count; i++) insertWorking.run(`wm-${i}`, `note ${i}`, new Date().toISOString());
+		})();
+		insertWorking.finalize();
+		first.close();
+	}
+
+	const unhashedCount = (beam: BeamMemory) =>
+		(beam.db.query("SELECT count(*) AS n FROM working_memory WHERE content_hash IS NULL").get() as { n: number }).n;
+
+	// If this regresses, a background hash step that meets another writer's lock blocks the event loop for the
+	// connection's whole busy timeout (5 s). SQLite's busy handler waits on the real clock, so the probe does too.
+	it("runs a 10 ms timer on time while another connection holds the write lock during the hash backfill", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-hash-busy-"));
+		try {
+			const dbPath = join(dir, "mnemopi.db");
+			makeUnhashedStore(dbPath, 600);
+			const beam = new BeamMemory({ sessionId: "session-a", dbPath });
+			const writer = new Database(dbPath);
+			writer.exec("BEGIN IMMEDIATE");
+			let elapsed: number;
+			try {
+				const scheduled = performance.now();
+				elapsed = await new Promise<number>(resolve => {
+					setTimeout(() => resolve(performance.now() - scheduled), 10);
+				});
+			} finally {
+				writer.exec("ROLLBACK");
+				writer.close();
+			}
+			expect(elapsed).toBeLessThan(500);
+			beam.finishContentHashBackfill();
+			expect(unhashedCount(beam)).toBe(0);
+			beam.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// If this regresses, every open of a store this release already migrated takes the write lock for its migrations,
+	// so it waits on, and past its busy timeout fails under, any other process that is writing.
+	it("begins no transaction of this release's migrations when it opens a store it already migrated", () => {
+		const beam = makeState("session-a");
+		const transaction = spyOn(beam.db, "transaction");
+		try {
+			initBeam(beam.db);
+			expect(transaction).not.toHaveBeenCalled();
+		} finally {
+			transaction.mockRestore();
+		}
+	});
+
+	// If this regresses, every open of a store with nothing to hash walks all of `working_memory` under the write
+	// lock, holding up every other writer of the store meanwhile.
+	it("takes no write lock in the hash backfill of a store with nothing to hash", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-hash-none-"));
+		try {
+			const dbPath = join(dir, "mnemopi.db");
+			const first = new BeamMemory({ sessionId: "session-a", dbPath });
+			remember(first, "note 1");
+			first.close();
+
+			const beam = new BeamMemory({ sessionId: "session-a", dbPath });
+			const transaction = spyOn(beam.db, "transaction");
+			try {
+				beam.finishContentHashBackfill();
+				expect(transaction).not.toHaveBeenCalled();
+			} finally {
+				transaction.mockRestore();
+			}
+			beam.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// If this regresses, a hash backfill that fails for a reason other than a busy store stops with no trace.
+	it("logs once and stops when a hash step fails for a reason other than a busy store", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-hash-fail-"));
+		try {
+			const dbPath = join(dir, "mnemopi.db");
+			makeUnhashedStore(dbPath, 600);
+			const broken = new Database(dbPath);
+			broken.run(
+				"CREATE TRIGGER refuse_hash BEFORE UPDATE OF content_hash ON working_memory BEGIN SELECT RAISE(ABORT, 'refused'); END",
+			);
+			broken.close();
+
+			const beam = new BeamMemory({ sessionId: "session-a", dbPath });
+			const warn = spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				beam.finishContentHashBackfill();
+				expect(warn).toHaveBeenCalledTimes(1);
+			} finally {
+				warn.mockRestore();
+			}
+			expect(unhashedCount(beam)).toBe(600);
+			beam.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// If this regresses, every open decides whether hashing is left by reading every working memory.
+	it("decides whether hashing is left from the index of unhashed rows alone", () => {
+		const beam = new BeamMemory({ sessionId: "session-a", dbPath: ":memory:" });
+		try {
+			for (let i = 0; i < 50; i++) remember(beam, `note ${i}`);
+			const plans = plansNaming(beam, "working_memory", () => beam.finishContentHashBackfill());
+			expect(plans.length).toBeGreaterThan(0);
+			expect(plans.filter(detail => !/\bidx_wm_unhashed\b/.test(detail))).toEqual([]);
+		} finally {
+			beam.close();
+		}
+	});
+
+	// If this regresses, a `Mnemopi` served from a database its caller keeps open runs the hash backfill on the
+	// handle it closed, and the store's rows stay unhashed.
+	it("hashes the rows of a database a Mnemopi caller keeps open", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-hash-given-db-"));
+		try {
+			const dbPath = join(dir, "mnemopi.db");
+			makeUnhashedStore(dbPath, 600);
+			const db = openDatabase(dbPath);
+			const memory = new Mnemopi({ db, noEmbeddings: true, llm: false });
+			const warn = spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				memory.beam.finishContentHashBackfill();
+				expect(warn).not.toHaveBeenCalled();
+			} finally {
+				warn.mockRestore();
+			}
+			memory.close();
+			expect(db.query("SELECT count(*) AS n FROM working_memory WHERE content_hash IS NULL").get()).toEqual({
+				n: 0,
+			});
+			db.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// A guard: at 20,000 rows, ten times the largest real bank, two sessions that start at once on a bank an earlier
+	// release made both open, on this release and on the ones before it. It breaks if a first-open write grows long
+	// enough at that size to hold the other session past its 5 s busy timeout. Larger banks are a known limit.
+	it("lets two processes open a store made by an earlier release at once", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-first-open-two-"));
+		try {
+			const dbPath = join(dir, "mnemopi.db");
+			const first = new BeamMemory({ sessionId: "session-a", dbPath });
+			first.close();
+			const earlier = new Database(dbPath);
+			for (const statement of [
+				"DROP TRIGGER em_summary_ai",
+				"DROP TRIGGER em_summary_au",
+				"DROP TRIGGER em_summary_ad",
+				"DROP TABLE episodic_summary_sources",
+				"DROP TRIGGER wm_content_hash_au",
+				"DROP INDEX idx_wm_session_content_hash",
+				"DROP INDEX idx_wm_unhashed",
+				"ALTER TABLE working_memory DROP COLUMN content_hash",
+				"DROP TRIGGER facts_trigram_ai",
+				"DROP TRIGGER facts_trigram_ad",
+				"DROP TRIGGER facts_trigram_au",
+				"DROP TABLE fts_facts_trigram",
+				"DROP INDEX idx_facts_session_id",
+				"DROP INDEX IF EXISTS idx_facts_scope",
+				"DROP INDEX idx_mem_emb_model",
+				"DROP INDEX idx_memoria_facts_source",
+				"DROP INDEX idx_memoria_timelines_source",
+				"DROP INDEX idx_memoria_instructions_source",
+				"DROP INDEX idx_memoria_preferences_source",
+				"DROP INDEX idx_memoria_kg_source",
+			]) {
+				earlier.run(statement);
+			}
+			const timestamp = new Date().toISOString();
+			const working = earlier.prepare(
+				"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES (?, ?, ?, 'session-a')",
+			);
+			const episodic = earlier.prepare(
+				"INSERT INTO episodic_memory (id, content, session_id, summary_of) VALUES (?, ?, 'session-a', ?)",
+			);
+			const fact = earlier.prepare(
+				"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES (?, 'session-a', ?, 'runs', ?)",
+			);
+			earlier.transaction(() => {
+				for (let i = 0; i < 20_000; i++) {
+					working.run(`wm-${i}`, `note ${i} about the deploy of service ${i % 97}`, timestamp);
+					episodic.run(`ep-${i}`, `summary ${i}`, `wm-${i},wm-${(i + 1) % 20_000}`);
+					fact.run(`fact-${i}`, `team ${i % 31}`, `weekly rollouts of service ${i % 97}`);
+				}
+			})();
+			earlier.close();
+
+			const script = join(dir, "session.ts");
+			writeFileSync(
+				script,
+				`import { BeamMemory } from ${JSON.stringify(join(import.meta.dir, "../src/core/beam/index.ts"))};
+new BeamMemory({ sessionId: "session-a", dbPath: process.argv[2] }).close();
+console.log("opened");
+`,
+			);
+			const sessions = [0, 1].map(() =>
+				Bun.spawn([process.execPath, script, dbPath], { stdout: "pipe", stderr: "pipe" }),
+			);
+			const outputs = await Promise.all(sessions.map(session => new Response(session.stdout).text()));
+			const exits = await Promise.all(sessions.map(session => session.exited));
+			expect({ outputs, exits }).toEqual({ outputs: ["opened\n", "opened\n"], exits: [0, 0] });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+});
+
+/** The query plan of each statement `act` runs on `beam.db` that names `table`. */
+function plansNaming(beam: BeamMemoryState, table: string, act: () => void): string[] {
+	const query = spyOn(beam.db, "query");
+	const run = spyOn(beam.db, "run");
+	let statements: string[];
+	try {
+		act();
+		statements = [...query.mock.calls, ...run.mock.calls].map(call => String(call[0]));
+	} finally {
+		query.mockRestore();
+		run.mockRestore();
+	}
+	return statements
+		.filter(sql => new RegExp(`\\b${table}\\b`).test(sql) && !/^\s*(PRAGMA|EXPLAIN)/i.test(sql))
+		.flatMap(sql =>
+			(beam.db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map(row => row.detail),
+		);
+}
+
+describe("reads by a short token or an id with no entry", () => {
+	// If this regresses, recalling facts by a word part of one or two letters reads every stored fact.
+	it("reads facts for a two-letter word part through the session index", () => {
+		const beam = makeState("session-a");
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-xy', 'session-a', 'team', 'ships', 'abxycd builds')",
+		);
+
+		const plans = plansNaming(beam, "facts", () => {
+			factRecall(beam, "xy", 5);
+		});
+
+		expect(plans.some(detail => /^SEARCH facts USING (COVERING )?INDEX idx_facts_session_id\b/.test(detail))).toBe(
+			true,
+		);
+		expect(plans.filter(detail => /^SCAN facts\b/.test(detail))).toEqual([]);
+	});
+
+	// If this regresses, invalidating a memory whose id holds no entry (only commas) reads every
+	// episodic summary, or no longer retires the summaries whose empty entries its id matches.
+	it("retires the summaries an id of commas matches through the link table", () => {
+		const beam = makeState("session-a");
+		remember(beam, "Orchid deploys from the violet branch", { memoryId: "," });
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, session_id, summary_of) VALUES ('ep-empty', 'Two empty entries', 'session-a', ',,')",
+		);
+
+		const plans = plansNaming(beam, "episodic_memory", () => {
+			expect(invalidate(beam, ",", "replacement")).toBe(true);
+		});
+
+		expect(get(beam, "ep-empty")?.superseded_by).toBe("replacement");
+		expect(plans.filter(detail => /^SCAN episodic_memory\b/.test(detail))).toEqual([]);
 	});
 });
 

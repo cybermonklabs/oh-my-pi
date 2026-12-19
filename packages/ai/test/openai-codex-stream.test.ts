@@ -1093,6 +1093,430 @@ describe("openai-codex streaming", () => {
 		expect(result.stopReason).toBe("toolUse");
 	});
 
+	// Codex decides a max-output cut with the generic decoder's rule: no two calls share an identity, each
+	// call's own events prove it finished, and nothing marks it cut.
+	const codexCall = (callId: string, id?: string) => ({
+		type: "function_call",
+		...(id === undefined ? {} : { id }),
+		call_id: callId,
+		name: "read",
+		arguments: "",
+	});
+	const codexCut = (output?: unknown[]) => ({
+		type: "response.incomplete",
+		response: {
+			id: "resp_cut",
+			status: "incomplete",
+			incomplete_details: { reason: "max_output_tokens" },
+			usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			...(output === undefined ? {} : { output }),
+		},
+	});
+	const readArgs = '{"path":"a.txt"}';
+	const otherArgs = '{"path":"b.txt"}';
+	const added = (item: object, index?: number) => ({
+		type: "response.output_item.added",
+		...(index === undefined ? {} : { output_index: index }),
+		item,
+	});
+	const delta = (args: string, index?: number, id?: string) => ({
+		type: "response.function_call_arguments.delta",
+		...(index === undefined ? {} : { output_index: index }),
+		...(id === undefined ? {} : { item_id: id }),
+		delta: args,
+	});
+	const argsDone = (args: string, index?: number, id?: string) => ({
+		type: "response.function_call_arguments.done",
+		...(index === undefined ? {} : { output_index: index }),
+		...(id === undefined ? {} : { item_id: id }),
+		arguments: args,
+	});
+	const itemDone = (item: object, index?: number) => ({
+		type: "response.output_item.done",
+		...(index === undefined ? {} : { output_index: index }),
+		item,
+	});
+	const codexCompleted = {
+		type: "response.completed",
+		response: {
+			id: "resp_whole",
+			status: "completed",
+			usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+		},
+	};
+	const cutArgs = '{"path":"a';
+	const thirdArgs = '{"path":"c.txt"}';
+	const wrongArgs = '{"path":"WRONG"}';
+	const callA = codexCall("call_a", "fc_a");
+	const callB = codexCall("call_b", "fc_b");
+	const completedItem = (callId: string, id: string | undefined, args: string) => ({
+		...codexCall(callId, id),
+		arguments: args,
+		status: "completed",
+	});
+	const wrongItem = completedItem("call_wrong", "fc_wrong", wrongArgs);
+	/** Call A at output index 0, cut inside its arguments and closed by a blank `.done`. */
+	const cutA = [added(callA, 0), delta(cutArgs, 0, "fc_a"), argsDone("", 0, "fc_a")];
+	/** Call B at output index 1, closed by its own deltas and non-blank `.done`. */
+	const doneB = [added(callB, 1), delta(otherArgs, 1, "fc_b"), argsDone(otherArgs, 1, "fc_b")];
+	const computerItem = (fields: Record<string, unknown>) => ({
+		type: "computer_call",
+		actions: [],
+		pending_safety_checks: [],
+		...fields,
+	});
+	it.each([
+		{
+			name: "a call closed only by its own non-blank .done, which Codex takes as no proof",
+			events: [
+				added(codexCall("call_a", "fc_a"), 0),
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: readArgs },
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "a call a blank .done closed, then its own completed item",
+			events: [
+				added(codexCall("call_a", "fc_a"), 0),
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: "" },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "completed" },
+				},
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "a call whose own deltas form complete JSON and that no item closed",
+			events: [added(codexCall("call_a", "fc_a"), 0), delta(readArgs, 0, "fc_a"), codexCut()],
+			stopReason: "toolUse",
+		},
+		{
+			name: "a call a blank .done closed after cut deltas",
+			events: [
+				added(codexCall("call_a", "fc_a"), 0),
+				delta('{"path":"a', 0, "fc_a"),
+				{ type: "response.function_call_arguments.done", output_index: 0, item_id: "fc_a", arguments: "" },
+				codexCut([{ ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "completed" }]),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "a call with complete deltas that the terminal output lists incomplete",
+			events: [
+				added(codexCall("call_a", "fc_a"), 0),
+				delta(readArgs, 0, "fc_a"),
+				codexCut([{ ...codexCall("call_a", "fc_a"), arguments: readArgs, status: "incomplete" }]),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "two calls with complete deltas that share an item id",
+			events: [
+				added(codexCall("call_a", "fc_dup"), 0),
+				delta(readArgs, 0, "fc_dup"),
+				added(codexCall("call_b", "fc_dup"), 1),
+				delta(otherArgs, 1, "fc_dup"),
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "two calls with complete deltas whose events name no call",
+			events: [
+				added(codexCall("call_a")),
+				delta(readArgs),
+				added(codexCall("call_b")),
+				delta(otherArgs),
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+		{
+			name: "a delta that names no call and reaches the only open call before its sibling opens",
+			events: [
+				added(codexCall("call_a", "fc_a"), 0),
+				delta(otherArgs),
+				added(codexCall("call_b", "fc_b"), 1),
+				delta(otherArgs, 1, "fc_b"),
+				codexCut(),
+			],
+			stopReason: "length",
+		},
+	])("decides a Codex max-output cut: $name", async ({ events, stopReason }) => {
+		const { result } = await runCodexSseEvents([...events]);
+
+		expect(result.stopReason).toBe(stopReason);
+	});
+
+	// Each event or item below reaches a call by one key while it names another call by another key, or
+	// names an item that is not open. Before, Codex ran the call with arguments or actions that were not its
+	// own; now the turn stays at length.
+	it.each([
+		{
+			name: "a call's own .done, then an item at its output index that names another call (Claude C9)",
+			events: [
+				added(callA, 0),
+				argsDone(readArgs, 0, "fc_a"),
+				itemDone(completedItem("call_b", "fc_b", otherArgs), 0),
+				codexCut(),
+			],
+		},
+		{
+			name: "a call's own .done, then a statusless item at its output index that names another call (Claude C9s)",
+			events: [
+				added(callA, 0),
+				argsDone(readArgs, 0, "fc_a"),
+				itemDone({ ...codexCall("call_b", "fc_b"), arguments: otherArgs }, 0),
+				codexCut(),
+			],
+		},
+		{
+			name: "a call's own .done, then an item with no id and another call id at its output index (Claude C9d)",
+			events: [
+				added(callA, 0),
+				argsDone(readArgs, 0, "fc_a"),
+				itemDone(completedItem("call_b", undefined, otherArgs), 0),
+				codexCut(),
+			],
+		},
+		{
+			name: "two calls' own .done, then an item with the first's item id and the second's call id (Claude C9c)",
+			events: [
+				added(callA, 0),
+				argsDone(readArgs, 0, "fc_a"),
+				added(callB, 1),
+				argsDone(otherArgs, 1, "fc_b"),
+				itemDone(completedItem("call_b", "fc_a", thirdArgs), 0),
+				codexCut(),
+			],
+		},
+		{
+			name: "a .done with the cut call's item id and the other call's output index (Gemini CX-8)",
+			events: [added(callA, 0), delta(cutArgs, 0, "fc_a"), ...doneB, argsDone(otherArgs, 1, "fc_a"), codexCut()],
+		},
+		{
+			name: "a closed call's item again, at the cut call's output index (Gemini CX-11)",
+			events: [
+				...cutA,
+				...doneB,
+				itemDone(completedItem("call_b", "fc_b", otherArgs), 1),
+				itemDone(completedItem("call_b", "fc_b", otherArgs), 0),
+				codexCut(),
+			],
+		},
+		{
+			name: "a cut call, then a completed item with another id and call id and no output index (Gemini CX-12)",
+			events: [...cutA, itemDone(wrongItem), codexCut()],
+		},
+		{
+			name: "a cut call, then a completed item with another id and call id at its output index (Gemini CX-13)",
+			events: [...cutA, itemDone(wrongItem, 0), codexCut()],
+		},
+		{
+			name: "two calls, then a completed item with another id and call id at the cut call's output index (Gemini CX-14)",
+			events: [...cutA, ...doneB, itemDone(wrongItem, 0), codexCut()],
+		},
+		{
+			name: "a cut call, then a completed item with its item id and another call id (Gemini CX-15)",
+			events: [...cutA, itemDone(completedItem("call_wrong", "fc_a", wrongArgs), 0), codexCut()],
+		},
+		{
+			name: "a finished call, then a closed call's item again at its output index (Gemini CX-16)",
+			events: [
+				added(callA, 0),
+				delta(readArgs, 0, "fc_a"),
+				argsDone(readArgs, 0, "fc_a"),
+				...doneB,
+				itemDone(completedItem("call_b", "fc_b", otherArgs), 1),
+				itemDone(completedItem("call_b", "fc_b", otherArgs), 0),
+				codexCut(),
+			],
+		},
+		{
+			name: "a delta with a call's item id and the other call's output index",
+			events: [
+				added(callA, 0),
+				added(callB, 1),
+				delta(otherArgs, 1, "fc_b"),
+				delta(readArgs, 1, "fc_a"),
+				codexCut(),
+			],
+		},
+		{
+			name: "a computer call's item with its item id and another call id, carrying an action",
+			events: [
+				added(computerItem({ id: "cu_a", call_id: "call_a", status: "in_progress" }), 0),
+				itemDone(
+					computerItem({
+						id: "cu_a",
+						call_id: "call_wrong",
+						actions: [{ type: "screenshot" }],
+						status: "completed",
+					}),
+					0,
+				),
+				codexCut(),
+			],
+		},
+		{
+			name: "an item whose id is not open, carrying an action, at the output index of a computer call added with no id",
+			events: [
+				added(computerItem({ call_id: "call_a", status: "in_progress" }), 0),
+				itemDone(computerItem({ id: "cu_other", actions: [{ type: "screenshot" }], status: "completed" }), 0),
+				codexCut(),
+			],
+		},
+		{
+			name: "a call's own .done and own completed item disagree (Claude C7b), at a cut",
+			events: [
+				added(callA, 0),
+				argsDone(readArgs, 0, "fc_a"),
+				itemDone(completedItem("call_a", "fc_a", otherArgs), 0),
+				codexCut(),
+			],
+		},
+		// The two rows below name a key that another call owns while the call they reach opened without it, or
+		// repeat a closed call's item; on hotfix 3 a call ran with another call's arguments, or a computer call
+		// ran twice.
+		{
+			name: "a delta with the item id of a call added with no output index carries another call's output index (Gemini N2)",
+			events: [
+				added(codexCall("call_1", "fc_1")),
+				added(codexCall("call_2", "fc_2"), 1),
+				delta(otherArgs, 1, "fc_2"),
+				delta(otherArgs, 1, "fc_1"),
+				codexCut(),
+			],
+		},
+		{
+			name: "a closed computer call's item comes again with another action (Gemini N6)",
+			events: [
+				added(computerItem({ id: "cu_1", call_id: "call_1", status: "in_progress" }), 0),
+				itemDone(
+					computerItem({ id: "cu_1", call_id: "call_1", actions: [{ type: "screenshot" }], status: "completed" }),
+					0,
+				),
+				itemDone(
+					computerItem({ id: "cu_1", call_id: "call_1", actions: [{ type: "wait" }], status: "completed" }),
+					0,
+				),
+				codexCut(),
+			],
+		},
+		{
+			name: "a second computer call's item at a closed computer call's output index",
+			events: [
+				added(computerItem({ id: "cu_1", call_id: "call_1", status: "in_progress" }), 0),
+				itemDone(
+					computerItem({ id: "cu_1", call_id: "call_1", actions: [{ type: "screenshot" }], status: "completed" }),
+					0,
+				),
+				itemDone(
+					computerItem({ id: "cu_2", call_id: "call_2", actions: [{ type: "wait" }], status: "completed" }),
+					0,
+				),
+				codexCut(),
+			],
+		},
+		{
+			name: "two calls with complete deltas, one with fc_ and the other's call id as its item id",
+			events: [
+				added(codexCall("x", "fc_a"), 0),
+				delta(readArgs, 0, "fc_a"),
+				added(codexCall("y", "fc_x"), 1),
+				delta(otherArgs, 1, "fc_x"),
+				codexCut(),
+			],
+		},
+	])("keeps a Codex max-output cut at length when an event names another call: $name", async ({ events }) => {
+		const { result } = await runCodexSseEvents([...events]);
+
+		expect(result.stopReason).toBe("length");
+	});
+
+	// Each call runs with its own arguments or actions: an item that names it by its own keys still finishes
+	// it, a non-blank `.done` wins over its own item, and an item whose id is not open reaches no other call.
+	it.each([
+		{
+			name: "a computer call whose own item (its item id, call id and output index) carries its action, at a cut",
+			events: [
+				added(computerItem({ id: "cu_a", call_id: "call_a", status: "in_progress" }), 0),
+				itemDone(
+					computerItem({ id: "cu_a", call_id: "call_a", actions: [{ type: "screenshot" }], status: "completed" }),
+					0,
+				),
+				codexCut(),
+			],
+			args: [{}],
+		},
+		{
+			name: "two computer calls whose own items name them by item id and no output index, at a cut",
+			events: [
+				added(computerItem({ id: "cu_a", call_id: "call_a", status: "in_progress" })),
+				added(computerItem({ id: "cu_b", call_id: "call_b", status: "in_progress" })),
+				itemDone(
+					computerItem({ id: "cu_a", call_id: "call_a", actions: [{ type: "screenshot" }], status: "completed" }),
+				),
+				itemDone(
+					computerItem({ id: "cu_b", call_id: "call_b", actions: [{ type: "screenshot" }], status: "completed" }),
+				),
+				codexCut(),
+			],
+			args: [{}, {}],
+		},
+		{
+			name: "a call that only its own completed item closes, in a completed response",
+			events: [added(callA, 0), itemDone(completedItem("call_a", "fc_a", readArgs), 0), codexCompleted],
+			args: [JSON.parse(readArgs)],
+		},
+		{
+			name: "a .done that names no call reaches the latest call, whose own item still wins, in a completed response",
+			events: [
+				added(callA, 0),
+				added(callB, 1),
+				argsDone(readArgs),
+				itemDone(completedItem("call_a", "fc_a", readArgs), 0),
+				itemDone(completedItem("call_b", "fc_b", otherArgs), 1),
+				codexCompleted,
+			],
+			args: [JSON.parse(readArgs), JSON.parse(otherArgs)],
+		},
+		{
+			name: "a call's own .done and own completed item disagree: the .done's arguments win (Claude C7b)",
+			events: [
+				added(callA, 0),
+				argsDone(readArgs, 0, "fc_a"),
+				itemDone(completedItem("call_a", "fc_a", otherArgs), 0),
+				codexCompleted,
+			],
+			args: [JSON.parse(readArgs)],
+		},
+		{
+			name: "a call, then an item with another id and call id and no output index, in a completed response",
+			events: [added(callA, 0), delta(readArgs, 0, "fc_a"), itemDone(wrongItem), codexCompleted],
+			args: [JSON.parse(readArgs)],
+		},
+		{
+			name: "a call, then an item with another id and call id at its output index, in a completed response",
+			events: [added(callA, 0), delta(readArgs, 0, "fc_a"), itemDone(wrongItem, 0), codexCompleted],
+			args: [JSON.parse(readArgs)],
+		},
+		{
+			name: "a call added with no output index whose own delta carries one, beside a call at the next index, at a cut",
+			events: [added(callA), delta(readArgs, 0, "fc_a"), added(callB, 1), delta(otherArgs, 1, "fc_b"), codexCut()],
+			args: [JSON.parse(readArgs), JSON.parse(otherArgs)],
+		},
+	])("runs each Codex call with its own arguments: $name", async ({ events, args }) => {
+		const { result } = await runCodexSseEvents([...events]);
+
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content.flatMap(block => (block.type === "toolCall" ? [block.arguments] : []))).toEqual([...args]);
+	});
+
 	it("preserves streamed reasoning when the done item has no summary text", async () => {
 		const token = createCodexTestToken();
 		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };

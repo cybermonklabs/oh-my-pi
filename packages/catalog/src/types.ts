@@ -1855,6 +1855,14 @@ export interface Model<TApi extends Api = Api> {
 	isRecommended?: boolean;
 	/** Canonical thinking capability metadata for this model. */
 	thinking?: ThinkingConfig;
+	/**
+	 * Discovery's verdict that the endpoint lists none of the ids this row routes its efforts
+	 * to, so the row offers no reasoning: neither the compat engine nor the model manager
+	 * restores a dial for it. A configured `reasoning: true` or `thinking` patch replaces
+	 * this verdict. It is separate from `compat.trustExplicitThinkingOnly`, which a provider
+	 * or the catalog sets and which such a patch keeps.
+	 */
+	effortsUnlisted?: boolean;
 	/** Intelligence score delivered by the model catalog. */
 	int?: number | null;
 	/** Catalog-estimated output speed in tokens per second. */
@@ -1927,6 +1935,14 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 > {
 	/** Sparse compatibility overrides; resolved into `Model.compat` by `buildModel`. */
 	compat?: CompatConfigOf<TApi>;
+	/**
+	 * Discovery's record that the endpoint listed this row under its provider's own prefix and
+	 * that neither the listing nor the mapper named it, so it carries the listed id as its name.
+	 * The model manager reads it before it builds the row and lets a catalog or models.dev
+	 * row's name replace that one; a built-in provider at another endpoint drops it, so the
+	 * listed id stands. `buildModel` never carries it into a `Model`.
+	 */
+	unnamedListing?: boolean;
 }
 
 /**

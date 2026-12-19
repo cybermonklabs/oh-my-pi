@@ -1076,6 +1076,11 @@ describe("task sibling prompt-cache routing", () => {
 				rules: [],
 				enableMCP: false,
 				enableLsp: false,
+				// A second session beside the parent, as a helper session runs: its own agent id and no process state, so
+				// its dispose releases only its own agents. Under the parent's `Main` id and holding process state it would
+				// tear down the whole agent lifecycle, the Task child below with it.
+				agentId: "AltMain",
+				bindProcessState: false,
 			});
 			await alt.prompt("Warm the alternate session.");
 			const altFile = alt.sessionManager.getSessionFile();

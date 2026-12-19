@@ -194,6 +194,9 @@ export class StreamingEditGuard {
 				`Streaming edit preview failed; retrying with the error context (attempt ${attempt}/${STREAMING_EDIT_RECOVERY_LIMIT}).`,
 				STREAMING_EDIT_NOTICE_SOURCE,
 			);
+			// Notice listeners are outside callbacks and can end the session: the recovery message
+			// stays in the transcript, and the turn, not claimed yet, is cancelled.
+			if (this.#host.isDisposed()) return;
 			try {
 				await this.#host.continueAgent();
 			} catch (error) {

@@ -17,7 +17,7 @@ import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
 import { DEFAULT_TTS_VOICE, KOKORO_VOICES } from "../tts/models";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
-import { refusalFilteredCandidates } from "../session/refusal-scope";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 import { pauseHeldFetch } from "./pause-held-fetch";
@@ -215,30 +215,36 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		}
 
 		const failures: string[] = [];
-		// The tool runs inside its turn's refusal scope: after OpenAI refuses the text with `cyber_policy`, the walk
-		// drops the remaining OpenAI and unknown-family speech models before trying them (`refusal-scope.ts`).
-		for (const { model } of refusalFilteredCandidates(candidates, candidate => candidate.model)) {
-			try {
-				if (model.api === "local-inference") {
-					return await synthesizeLocal(model, params, settingsInstance, cwd, outputPath, signal);
+		// After OpenAI refuses the text with `cyber_policy`, this request's walk skips its other OpenAI and
+		// unknown-family speech models (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
+		{
+			for (const { model } of walk.candidates(candidates, candidate => candidate.model)) {
+				try {
+					if (model.api === "local-inference") {
+						return await synthesizeLocal(model, params, settingsInstance, cwd, outputPath, signal);
+					}
+					if (model.api === "xai-tts" || model.api === "openai-speech") {
+						return await synthesizeCloud(model, params, ctx, outputPath, displayPath, codec, signal);
+					}
+					throw new Error(`Unsupported speech model API: ${model.api}`);
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					const refused = walk.note(model, error);
+					if (refused || error instanceof MissingApiKeyError || error instanceof ProviderHttpError) {
+						failures.push(
+							`${model.provider}/${model.id}: ${error instanceof Error ? error.message : String(error)}`,
+						);
+						continue;
+					}
+					throw error;
 				}
-				if (model.api === "xai-tts" || model.api === "openai-speech") {
-					return await synthesizeCloud(model, params, ctx, outputPath, displayPath, codec, signal);
-				}
-				throw new Error(`Unsupported speech model API: ${model.api}`);
-			} catch (error) {
-				if (signal?.aborted) throw error;
-				if (error instanceof MissingApiKeyError || error instanceof ProviderHttpError) {
-					failures.push(`${model.provider}/${model.id}: ${error.message}`);
-					continue;
-				}
-				throw error;
 			}
-		}
 
-		return {
-			isError: true,
-			content: [{ type: "text", text: `Speech synthesis failed for every candidate: ${failures.join("; ")}` }],
-		};
+			return {
+				isError: true,
+				content: [{ type: "text", text: `Speech synthesis failed for every candidate: ${failures.join("; ")}` }],
+			};
+		}
 	},
 };

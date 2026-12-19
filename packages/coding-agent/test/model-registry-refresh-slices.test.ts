@@ -156,6 +156,55 @@ describe("ModelRegistry discovery slicing", () => {
 		expect(registry.find("sliced-runtime-provider", "dynamic-model")).toBeDefined();
 	});
 
+	test("an extension's rows take their roots inside the sliced publication, one clock check per row", async () => {
+		// The publication of a discovery result is sliced (3393de5afa2): the slice clock is read
+		// before each row. Resolving each extension row's own root (`#runtimeRowBaseUrl`) is part
+		// of that publication, so the clock must be read between those resolutions too.
+		// A steady clock, as `mockSteadyClock`, that also counts its reads.
+		let clockReads = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => 1_000 + clockReads++);
+		const rows = 200;
+		const root = "https://publication-roots.example.invalid/v1";
+		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
+		registry.registerProvider(
+			"sliced-root-provider",
+			{
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				fetchDynamicModels: async () =>
+					Array.from({ length: rows }, (_, index) => ({
+						id: `root-model-${index}`,
+						name: `Root Model ${index}`,
+						baseUrl: root,
+						reasoning: false,
+						input: ["text" as const],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 8_192,
+						maxTokens: 1_024,
+					})),
+			},
+			"ext://sliced-roots",
+		);
+		// Each root resolution trims the row's own `baseUrl`: record how many clock reads came before it.
+		const readsAtResolution: number[] = [];
+		const trim = String.prototype.trim;
+		String.prototype.trim = function (this: string) {
+			if (String(this) === root && (new Error().stack ?? "").includes("runtimeRowBaseUrl")) {
+				readsAtResolution.push(clockReads);
+			}
+			return trim.call(this);
+		};
+		try {
+			await registry.refreshRuntimeProviders("online");
+		} finally {
+			String.prototype.trim = trim;
+		}
+		// The hook saw every row's resolution, so a single count below means no check between them.
+		expect(readsAtResolution).toHaveLength(rows);
+		expect(new Set(readsAtResolution).size).toBe(rows);
+		expect(registry.find("sliced-root-provider", "root-model-0")?.baseUrl).toBe(root);
+	});
+
 	describe("a commit over a composed full snapshot", () => {
 		const row = (id: string) => ({
 			id,

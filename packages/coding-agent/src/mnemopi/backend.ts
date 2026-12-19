@@ -1,7 +1,7 @@
 import { rm } from "node:fs/promises";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
-import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -586,14 +586,10 @@ async function resolveMnemopiProviderOptions(
 					? AbortSignal.timeout(opts.timeout)
 					: undefined;
 
-			// The candidate loop is one operation: after OpenAI refuses the prompt with `cyber_policy`, no other OpenAI
-			// candidate gets it (`refusal-scope.ts`).
-			const refusalScope = newRefusalScope();
-			for (const { model, thinkingLevel } of refusalFilteredCandidates(
-				candidates,
-				entry => entry.model,
-				refusalScope,
-			)) {
+			// After OpenAI refuses the prompt with `cyber_policy`, this request's walk skips its other OpenAI and
+			// unknown-family candidates (`refusal-walk.ts`).
+			const walk = new RefusalWalk();
+			for (const { model, thinkingLevel } of walk.candidates(candidates, entry => entry.model)) {
 				if (signal?.aborted) return null;
 				try {
 					if (model.api === "local-inference") {
@@ -623,45 +619,42 @@ async function resolveMnemopiProviderOptions(
 					const level = concreteThinkingLevel(thinkingLevel);
 					const message = await retryTransientCompletion(
 						() =>
-							runInRefusalScope(
-								() =>
-									withLoopPhase("mnemopi.extract", () =>
-										completeSimple(
-											model,
-											{
-												...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
-												messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
-											},
-											{
-												apiKey: modelRegistry.resolver(model, sessionId),
-												sessionId,
-												maxTokens: opts?.maxTokens,
-												temperature: opts?.temperature,
-												reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
-												disableReasoning: shouldDisableReasoning(level) ? true : undefined,
-												signal,
-												// Each attempt holds at the provider boundary too.
-												beforeDispatch: hold,
-												onAttempt: message =>
-													onUsage?.({
-														purpose: "memory",
-														role: "memory",
-														api: model.api,
-														provider: model.provider,
-														model: model.id,
-														usage: message.usage,
-														stopReason: message.stopReason,
-														errorMessage: errorDisplayText(message),
-													}),
-											},
-										),
-									),
-								refusalScope,
+							withLoopPhase("mnemopi.extract", () =>
+								completeSimple(
+									model,
+									{
+										...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
+										messages: [{ role: "user", content: request.prompt, timestamp: Date.now() }],
+									},
+									{
+										apiKey: modelRegistry.resolver(model, sessionId),
+										sessionId,
+										maxTokens: opts?.maxTokens,
+										temperature: opts?.temperature,
+										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
+										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
+										signal,
+										// Each attempt holds at the provider boundary too.
+										beforeDispatch: hold,
+										onAttempt: message =>
+											onUsage?.({
+												purpose: "memory",
+												role: "memory",
+												api: model.api,
+												provider: model.provider,
+												model: model.id,
+												usage: message.usage,
+												stopReason: message.stopReason,
+												errorMessage: errorDisplayText(message),
+											}),
+									},
+								),
 							),
 						{ provider: model.provider, signal },
 					);
 					if (message.stopReason === "aborted" || signal?.aborted) return null;
 					if (message.stopReason === "error") {
+						walk.note(model, message);
 						logger.warn("Mnemopi: memory completion model failed; trying the next configured fallback.", {
 							provider: model.provider,
 							model: model.id,
@@ -679,6 +672,7 @@ async function resolveMnemopiProviderOptions(
 						.trim();
 				} catch (error) {
 					if (signal?.aborted) return null;
+					walk.note(model, error);
 					logger.warn("Mnemopi: memory completion model threw; trying the next configured fallback.", {
 						provider: model.provider,
 						model: model.id,

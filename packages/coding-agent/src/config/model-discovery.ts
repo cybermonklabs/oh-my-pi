@@ -1152,7 +1152,7 @@ export async function discoverOpenAIModelsList(
 					: {}),
 			},
 		} as ModelSpec<Api>;
-		const advertised = withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages");
+		const advertised = withAdvertisedEfforts(spec, advertisedReasoning);
 		specs.push(providerConfig.vendorProtocol ? withEndpointDescription(item, advertised) : advertised);
 	}
 	// `discovery.type: "litellm"` keeps LiteLLM provider policy under any alias.
@@ -1347,7 +1347,7 @@ export async function discoverProxyModels(
 						supportsReasoningEffort: false,
 					},
 		} as ModelSpec<Api>;
-		discovered.push(buildModel(withAdvertisedEfforts(spec, advertised, isAnthropic)));
+		discovered.push(buildModel(withAdvertisedEfforts(spec, advertised)));
 	}
 	return discovered;
 }

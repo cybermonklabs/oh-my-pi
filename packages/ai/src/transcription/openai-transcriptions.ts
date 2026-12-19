@@ -5,6 +5,7 @@ import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url"
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
 
 export interface TranscriptionOptions {
@@ -58,21 +59,7 @@ function decodeUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?:
 }
 
 async function responseError(response: Response, model: Model<Api>): Promise<TranscriptionApiError> {
-	const text = await response.text();
-	let detail = text;
-	let code: string | undefined;
-	try {
-		const parsed: unknown = JSON.parse(text);
-		if (parsed && typeof parsed === "object" && "error" in parsed) {
-			const error = parsed.error;
-			if (error && typeof error === "object") {
-				const envelope = error as { message?: unknown; code?: unknown; type?: unknown };
-				if (typeof envelope.message === "string") detail = envelope.message;
-				if (typeof envelope.code === "string") code = envelope.code;
-				else if (typeof envelope.type === "string") code = envelope.type;
-			}
-		}
-	} catch {}
+	const { detail, code } = AIError.responseErrorDetail(await response.text());
 	return new TranscriptionApiError(
 		`${model.provider}/${model.id} transcription API error (${response.status}): ${detail || response.statusText}`,
 		response.status,
@@ -90,7 +77,7 @@ export async function transcribeOpenAI(
 	const form = new FormData();
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
-	form.append("model", model.id);
+	form.append("model", model.requestModelId ?? model.id);
 	form.append("response_format", request.responseFormat);
 	if (request.language !== undefined) form.append("language", request.language);
 	if (request.prompt !== undefined) form.append("prompt", request.prompt);
@@ -100,10 +87,11 @@ export async function transcribeOpenAI(
 	}
 
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
+	const url = `${requestBaseUrl(model)}/audio/transcriptions`;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
 				body: form,

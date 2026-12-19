@@ -533,7 +533,8 @@ async function handleFormatEndpoint(
 				if (message.stopReason === "aborted") {
 					return route.module.formatError(499, "request_aborted", errorMessage);
 				}
-				const classified = classifyGatewayError(errorMessage);
+				// The reply itself, not only its text: a call a guard held is no provider's refusal.
+				const classified = classifyGatewayError(message.errorMessage === undefined ? errorMessage : message);
 				return route.module.formatError(classified.status, classified.type, errorMessage);
 			}
 			return json(
@@ -755,7 +756,7 @@ async function handlePiNative(
 				if (message.stopReason === "aborted") {
 					return noStoreErrorResponse(499, "request_aborted", errorMessage);
 				}
-				const classified = classifyGatewayError(errorMessage);
+				const classified = classifyGatewayError(message.errorMessage === undefined ? errorMessage : message);
 				return noStoreErrorResponse(classified.status, classified.type, errorMessage);
 			}
 			return json(

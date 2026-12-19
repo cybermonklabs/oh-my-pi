@@ -2,6 +2,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type {
 	VideoAudioReference,
 	VideoContent,
@@ -34,27 +35,8 @@ const videoJobSchema = type({
 	"usage?": "object",
 });
 
-function videoBaseUrl(model: Model<Api>): string {
-	return model.baseUrl.replace(/\/+$/, "");
-}
-
 async function responseError(response: Response, model: Model<Api>): Promise<VideoApiError> {
-	const text = await response.text();
-	let detail = text;
-	let code: string | undefined;
-	try {
-		const parsed: unknown = JSON.parse(text);
-		if (parsed && typeof parsed === "object" && "error" in parsed) {
-			const error = parsed.error;
-			if (typeof error === "string") detail = error;
-			else if (error && typeof error === "object") {
-				const envelope = error as { message?: unknown; code?: unknown; type?: unknown };
-				if (typeof envelope.message === "string") detail = envelope.message;
-				if (typeof envelope.code === "string") code = envelope.code;
-				else if (typeof envelope.type === "string") code = envelope.type;
-			}
-		}
-	} catch {}
+	const { detail, code } = AIError.responseErrorDetail(await response.text());
 	return new VideoApiError(
 		`${model.provider}/${model.id} video API error (${response.status}): ${detail || response.statusText}`,
 		response.status,
@@ -148,10 +130,11 @@ async function authenticatedFetch(
 	init?: Omit<RequestInit, "signal">,
 ): Promise<Response> {
 	const fetchImpl = options.fetch ?? fetch;
+	const url = `${requestBaseUrl(model)}${path}`;
 	return withAuth(
 		options.apiKey,
 		async key => {
-			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
+			const response = await fetchImpl(url, {
 				...init,
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", ...init?.headers },
 				signal: options.signal,

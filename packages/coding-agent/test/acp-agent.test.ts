@@ -28,7 +28,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
@@ -185,7 +185,13 @@ class FakeAgentSession {
 	}
 	customMessages: Array<{ customType: string; content: string; details?: unknown }> = [];
 	customMessageOptions: Array<
-		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" } | undefined
+		| {
+				streamingBehavior?: "steer" | "followUp";
+				queueChipText?: string;
+				origin?: "outside" | "inside";
+				throwOnDrop?: boolean;
+		  }
+		| undefined
 	> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
@@ -331,7 +337,12 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: string; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" },
+		options?: {
+			streamingBehavior?: "steer" | "followUp";
+			queueChipText?: string;
+			origin?: "outside" | "inside";
+			throwOnDrop?: boolean;
+		},
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -2709,11 +2720,48 @@ describe("ACP agent", () => {
 		expect(customMessage.content).toContain("# Sample\nDo work.");
 		expect(customMessage.content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(customMessage.content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
+		expect(session.customMessageOptions[0]).toEqual({
+			streamingBehavior: "steer",
+			origin: "outside",
+			throwOnDrop: true,
+		});
 
 		harness.abortController.abort();
 		await Bun.sleep(0);
 	});
+
+	it("fails a skill command's session/prompt request when the session drops its message", async () => {
+		const harness = await createHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(created.sessionId);
+		if (!session) throw new Error("expected ACP session to exist after newSession");
+		const skillDir = path.join(harness.cwdA, ".skills", "sample");
+		const skillPath = path.join(skillDir, "SKILL.md");
+		await fs.promises.mkdir(skillDir, { recursive: true });
+		await fs.promises.writeFile(skillPath, "---\ndescription: Sample skill\n---\n# Sample\nDo work.\n");
+		session.skills = [
+			{ name: "sample", description: "Sample skill", filePath: skillPath, baseDir: skillDir, source: "test" },
+		];
+		// The session drops the skill's message with no turn, as a disposing session or a cost-cap refusal does: under
+		// `throwOnDrop` the call rejects; without it, it resolves and no `agent_end` follows.
+		session.promptCustomMessage = async (message, options) => {
+			session.customMessages.push(message);
+			session.customMessageOptions.push(options);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+		};
+
+		// A request still waiting for the turn never settles: the test then fails on its timeout.
+		await expect(
+			harness.agent.prompt({
+				sessionId: created.sessionId,
+				messageId: "00000000-0000-4000-8000-000000000010",
+				prompt: [{ type: "text", text: "/skill:sample extra context" }],
+			} as PromptRequest),
+		).rejects.toThrow("Prompt dropped before provider dispatch.");
+
+		harness.abortController.abort();
+		await Bun.sleep(0);
+	}, 30_000);
 
 	it("runs a built-in an extension sends through sendUserInput with the hooks ACP gives typed input", async () => {
 		let actions: ExtensionActions | undefined;

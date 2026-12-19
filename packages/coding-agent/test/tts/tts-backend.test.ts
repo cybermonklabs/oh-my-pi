@@ -9,7 +9,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { installRefusalGuard, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { resolveSpeechCandidates, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 
@@ -189,9 +188,9 @@ describe("tts speech chain execution", () => {
 		expect(localSynthesis).not.toHaveBeenCalled();
 	});
 
-	// The tts tool runs inside its turn's refusal scope: after OpenAI refuses the text with `cyber_policy`, the speech
-	// walk skips the next OpenAI speech model before trying it and synthesizes on xAI.
-	test("skips the next OpenAI speech model after a cyber_policy refusal and synthesizes on xAI", async () => {
+	// After OpenAI refuses the text with `cyber_policy`, this speech request's walk skips its next OpenAI speech model
+	// before trying it and synthesizes on xAI (`refusal-walk.ts`); the next speech request starts with nothing skipped.
+	async function speechWalk() {
 		// A gateway serving OpenAI's speech models over the OpenAI speech API: their ids place them in OpenAI's family.
 		const modelsYml = path.join(tempDir, "models.yml");
 		fs.writeFileSync(
@@ -243,24 +242,36 @@ describe("tts speech chain execution", () => {
 			}
 			return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
 		};
-		const releaseGuard = installRefusalGuard();
-		try {
-			const result = await runInRefusalScope(() =>
-				ttsTool.execute(
-					"tts-refused",
-					{ text: "Read this aloud", language: "en", output_path: "voice.mp3" },
-					undefined,
-					createContext(settings, registry, tempDir, fetchImpl),
-				),
+		const speak = () =>
+			ttsTool.execute(
+				"tts-refused",
+				{ text: "Read this aloud", language: "en", output_path: "voice.mp3" },
+				undefined,
+				createContext(settings, registry, tempDir, fetchImpl),
 			);
+		return { speak, openAiBodies };
+	}
 
-			expect(result.isError).not.toBe(true);
-			expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
-			// One OpenAI request: the refused one. The next OpenAI speech model was never sent the text.
-			expect(openAiBodies).toHaveLength(1);
-		} finally {
-			releaseGuard();
-		}
+	test("skips the next OpenAI speech model after a cyber_policy refusal and synthesizes on xAI", async () => {
+		const { speak, openAiBodies } = await speechWalk();
+
+		const result = await speak();
+
+		expect(result.isError).not.toBe(true);
+		expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
+		// One OpenAI request: the refused one. The next OpenAI speech model was never sent the text.
+		expect(openAiBodies).toHaveLength(1);
+	});
+
+	test("the next speech request reaches its OpenAI model again", async () => {
+		const { speak, openAiBodies } = await speechWalk();
+
+		await speak();
+		const result = await speak();
+
+		expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
+		// Each request tried its first OpenAI model once (and was refused): nothing of the first walk was kept.
+		expect(openAiBodies).toHaveLength(2);
 	});
 
 	test("advances from a cloud HTTP error to the next local candidate", async () => {

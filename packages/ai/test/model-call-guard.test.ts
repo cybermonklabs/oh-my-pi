@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { addModelCallGuard, ModelCallRefusedError, runInModelCallScope, streamSimple } from "@oh-my-pi/pi-ai";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { embed } from "@oh-my-pi/pi-ai/embeddings";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { submitVideo } from "@oh-my-pi/pi-ai/video";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import type { Api, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 
 /**
  * The process-wide model-call checkpoint: a registered guard sees every call before its request is
@@ -83,6 +86,195 @@ describe("model-call guard", () => {
 
 		expect(error).toBeInstanceOf(ModelCallRefusedError);
 		expect((error as Error).message).toBe("held: cyber_policy");
+	});
+
+	// A refusal is read from the error's code: a `code` field, the code in a code position of the text
+	// (`code=cyber_policy`, a body's `"code": "cyber_policy"`), or OpenAI's own sentence for it. The same word in a
+	// provider name, a model id or a guard's reason is no refusal.
+	describe("a cyber_policy refusal is read from the error's code", () => {
+		it.each([
+			["a provider name", "fixture-cyber_policy-openai/gpt-5.5 failed with HTTP 503"],
+			["a model id", "openai/gpt-5.5-cyber_policy failed with HTTP 503"],
+			["a guard's reason", "held: cyber_policy"],
+		])("not from the word in %s", (_where, text) => {
+			expect(AIError.isCyberPolicyRefusal(text)).toBe(false);
+			expect(AIError.isCyberPolicyRefusal(new Error(text))).toBe(false);
+			expect(AIError.isCyberPolicyRefusal({ stopReason: "error", errorMessage: text })).toBe(false);
+			expect(AIError.classifyGatewayError(new Error(text)).message).not.toContain("(code=cyber_policy)");
+		});
+
+		// Control: the code in each code position, and OpenAI's sentence, are refusals, so the rows above can fail.
+		it.each([
+			["a code field", Object.assign(new Error("Request rejected"), { code: "cyber_policy" })],
+			["the code in the text", new Error("400 Request rejected (code=cyber_policy)")],
+			["a body's code", new Error('400 {"error":{"type":"invalid_request_error","code":"cyber_policy"}}')],
+			["OpenAI's sentence", new Error("This content was flagged for possible cybersecurity risk.")],
+		])("from %s (control)", (_where, error) => {
+			expect(AIError.isCyberPolicyRefusal(error)).toBe(true);
+		});
+	});
+
+	// A held call sent nothing, so no provider judged it: it is no refusal even when the guard's reason carries the
+	// code in a code position (a reason quoting an earlier failure, say).
+	describe("a held call is no provider refusal, whatever its reason carries", () => {
+		const reason = "held after an earlier failure (code=cyber_policy)";
+
+		it("for the failure a held stream ends with, which the gateway answers as an ordinary failure", async () => {
+			const model = createMockModel({ id: "gpt-5.5", handler: { content: ["hi"] } });
+			removals.push(addModelCallGuard({ refuse: () => reason }));
+
+			const held = await streamSimple(model, context).result();
+
+			expect(model.calls).toHaveLength(0);
+			expect(AIError.isCyberPolicyRefusal(held)).toBe(false);
+			expect(AIError.classifyGatewayError(held)).toEqual({ status: 502, type: "upstream_error", message: reason });
+		});
+
+		it("for a held request-style call, plain or wrapped as a cause", () => {
+			const model = createMockModel({ id: "gpt-5.5" });
+			const held = new ModelCallRefusedError(model, reason);
+
+			expect(AIError.isCyberPolicyRefusal(held)).toBe(false);
+			expect(AIError.isCyberPolicyRefusal(new Error("native compaction failed", { cause: held }))).toBe(false);
+			expect(AIError.classifyGatewayError(held).type).toBe("upstream_error");
+		});
+
+		it("for a provider's failure built from a held call", async () => {
+			const model = createMockModel({ id: "gpt-5.5" });
+			const output = { role: "assistant", stopReason: "stop" } as AssistantMessage;
+
+			AIError.applyFinalizeResult(output, await AIError.finalize(new ModelCallRefusedError(model, reason)));
+
+			expect(output.errorMessage).toBe(reason);
+			expect(AIError.isCyberPolicyRefusal(output)).toBe(false);
+		});
+
+		// A transport that reads the guards at its own send and builds its failed reply itself (not through
+		// `finalize`): the reply the call ends with is still the held one, so no provider path has to carry the mark.
+		it.each([
+			["a hold read at the transport's own send", true],
+			["a failure of the transport's own, with the same text (control)", false],
+		])("for a reply a transport builds itself after %s", async (_name, holdAtSend) => {
+			const api = "test-model-call-guard-own-reply" as Api;
+			const model = { api, provider: "own-reply", id: "gpt-5.5" } as Model<Api>;
+			// The guard holds only the transport's own read, so the call reaches the transport.
+			let atSend = false;
+			removals.push(addModelCallGuard({ refuse: () => (holdAtSend && atSend ? reason : undefined) }));
+			let sent = 0;
+			registerCustomApi(
+				api,
+				() => {
+					const events = new AssistantMessageEventStream();
+					void (async () => {
+						await Promise.resolve();
+						let text = reason;
+						try {
+							atSend = true;
+							assertModelCallAllowed(model);
+							sent++;
+						} catch (error) {
+							text = (error as Error).message;
+						}
+						const failure = {
+							role: "assistant",
+							content: [],
+							api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: text,
+							timestamp: 0,
+						} satisfies AssistantMessage;
+						events.push({ type: "error", reason: "error", error: failure });
+					})();
+					return events;
+				},
+				MOCK_API_SOURCE,
+			);
+
+			const reply = await streamSimple(model, context).result();
+
+			expect(sent).toBe(holdAtSend ? 0 : 1);
+			expect(reply.errorMessage).toBe(reason);
+			expect(AIError.isHeldModelCall(reply)).toBe(holdAtSend);
+			expect(AIError.isCyberPolicyRefusal(reply)).toBe(!holdAtSend);
+		});
+
+		// A hold marks only the call it holds: a transport whose call makes a nested model call, held at its first
+		// read, and then meets the provider's own refusal, ends on that refusal, not on a held reply. The control
+		// makes no nested call.
+		it.each([
+			["after a nested call held at its first read", true],
+			["with no nested call (control)", false],
+		])("keeps the outer call's own provider refusal %s", async (_name, nested) => {
+			const api = "test-model-call-guard-nested" as Api;
+			const outer = { api, provider: "nested-outer", id: "gpt-5.5" } as Model<Api>;
+			const child = createMockModel({ id: "child-model", handler: { content: ["hi"] } });
+			removals.push(
+				addModelCallGuard({ refuse: model => (model.id === child.id ? "held: child cools" : undefined) }),
+			);
+			let childReply: AssistantMessage | undefined;
+			registerCustomApi(
+				api,
+				() => {
+					const events = new AssistantMessageEventStream();
+					void (async () => {
+						if (nested) childReply = await streamSimple(child, context).result();
+						const refusal = {
+							role: "assistant",
+							content: [],
+							api,
+							provider: outer.provider,
+							model: outer.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: "400 Request rejected. (code=cyber_policy)",
+							timestamp: 0,
+						} satisfies AssistantMessage;
+						events.push({ type: "error", reason: "error", error: refusal });
+					})();
+					return events;
+				},
+				MOCK_API_SOURCE,
+			);
+
+			const reply = await streamSimple(outer, context).result();
+
+			if (nested) {
+				expect(child.calls).toHaveLength(0);
+				expect(childReply && AIError.isHeldModelCall(childReply)).toBe(true);
+			}
+			expect({ held: AIError.isHeldModelCall(reply), refusal: AIError.isCyberPolicyRefusal(reply) }).toEqual({
+				held: false,
+				refusal: true,
+			});
+		});
+
+		// Control: the same text from a provider is a refusal, so the rows above can fail.
+		it("while the same text from a provider is a refusal (control)", async () => {
+			const model = createMockModel({ id: "gpt-5.5", handler: { stopReason: "error", errorMessage: reason } });
+
+			const failed = await streamSimple(model, context).result();
+
+			expect(model.calls).toHaveLength(1);
+			expect(AIError.isCyberPolicyRefusal(failed)).toBe(true);
+			expect(AIError.isCyberPolicyRefusal(new Error(reason))).toBe(true);
+		});
 	});
 
 	// Embeddings, rerank and video submission carry text that can be drawn from a conversation or written by a

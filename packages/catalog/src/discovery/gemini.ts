@@ -5,6 +5,7 @@ import { withEndpointDescription } from "../provider-models/advertised-reasoning
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
+import { ListingRoster } from "./own-prefix";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -101,7 +102,7 @@ export async function fetchGeminiModels(
 	const bundledById = new Map(
 		getBundledModels("google").map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
 	);
-	const modelsById = new Map<string, ModelSpec<"google-generative-ai">>();
+	const roster = new ListingRoster<"google-generative-ai">("google", "last", options.redirected === true);
 	const seenTokens = new Set<string>();
 	let nextPageToken: string | undefined;
 
@@ -135,10 +136,12 @@ export async function fetchGeminiModels(
 		}
 
 		for (const item of parsed.models) {
-			const model = normalizeModel(item, baseUrl, bundledById, options.redirected === true);
-			if (model) {
-				modelsById.set(model.id, options.redirected ? withEndpointDescription(item, model) : model);
-			}
+			const listedId = normalizeModelId(item.name);
+			if (!listedId) continue;
+			roster.add(listedId, (id, _listedId, unnamedName) => {
+				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true, unnamedName);
+				return model && options.redirected ? withEndpointDescription(item, model) : model;
+			});
 		}
 
 		const token = normalizePageToken(parsed.nextPageToken);
@@ -152,7 +155,7 @@ export async function fetchGeminiModels(
 		nextPageToken = token;
 	}
 
-	return Array.from(modelsById.values()).sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function buildModelsUrl(baseUrl: string, pageSize: number, pageToken?: string): URL {
@@ -192,14 +195,12 @@ function normalizePageToken(value: unknown): string | undefined {
 
 function normalizeModel(
 	item: GeminiModelListItem,
+	id: string,
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
 	redirected: boolean,
+	unnamedName: string | undefined,
 ): ModelSpec<"google-generative-ai"> | null {
-	const id = normalizeModelId(item.name);
-	if (!id) {
-		return null;
-	}
 	// A redirected endpoint's list is its roster of every kind: a listed catalog
 	// model stays with the catalog's kind and runner even when it does not
 	// generate content (a judge). An unknown id that does not is dropped, since
@@ -211,7 +212,7 @@ function normalizeModel(
 	const reference = bundledById.get(id);
 	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
 	const maxTokens = normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null);
-	const name = normalizeModelName(item.displayName, reference?.name ?? id);
+	const name = normalizeModelName(item.displayName, reference?.name ?? unnamedName ?? id);
 
 	if (reference) {
 		return {

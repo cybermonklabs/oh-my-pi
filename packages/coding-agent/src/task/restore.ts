@@ -28,7 +28,7 @@ import { isTaskToolDetails, taskCardAgentIds } from "@oh-my-pi/pi-tui/tools/task
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { readEvalAgentJobRecord } from "../eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
 import { AgentRegistry, type AgentRef } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
@@ -202,7 +202,9 @@ async function restoreSubagents(
 			logger.debug("Interrupted subagent's spawn was discarded by its parent; not restored", { id });
 			continue;
 		}
-		const ref = registry.get(id);
+		// A subagent that ended just before is absent until a roster re-scan that
+		// covers its end offers it as parked: a miss waits for that re-scan.
+		const ref = await lookOnceMore(registry, () => registry.get(id), { sessionFile, storage: options.storage });
 		const init = extractSessionInit(sub.entries);
 		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });

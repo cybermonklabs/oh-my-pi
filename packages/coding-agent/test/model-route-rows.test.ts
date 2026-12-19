@@ -2,8 +2,8 @@
  * The rows of LINUX-2309's `c-member-tests`: when a model fails a turn with an error that walks, the turn
  * goes on in the same session on the next model of the session's fallback chain that is not cooling; the
  * failed model takes a fixed cooldown, and the session returns to its own model when that cooldown ends.
- * A cyber_policy refusal walks too, but within its turn it skips OpenAI and unknown-family routes and cools none
- * (INFRA-9170, `refusal-scope.ts`).
+ * A cyber_policy refusal walks too, but the failed request's own walk skips OpenAI and unknown-family routes and
+ * cools none (INFRA-9170, `refusal-walk.ts`).
  *
  * Rows run on a chain openai/gpt-6.2-sol -> anthropic/claude-opus-5-5 unless a row names another; the rows
  * `open item N` hold the spike's open items (the route a run takes after a rebuild, when no route can serve,

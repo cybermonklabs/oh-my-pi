@@ -222,7 +222,7 @@ export async function fetchAntigravityDiscoveryModels(
 			const wireProfile = antigravityWireProfileOf(model);
 			models.push({
 				id: modelId,
-				name: model.displayName || modelId,
+				name: model.displayName?.trim() ? model.displayName : modelId,
 				api: "google-gemini-cli",
 				provider: "google-antigravity",
 				baseUrl: discovered.endpoint,

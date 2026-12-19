@@ -284,7 +284,6 @@ import {
 } from "./session/session-tools";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
-import { runInRefusalScope } from "./session/refusal-scope";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -2092,9 +2091,7 @@ export function createAutoLearnCaptureRunner(
 				abortCapture();
 				return;
 			}
-			// The capture is one refusal operation, opened fresh here at its entry (`refusal-scope.ts`): every send of
-			// its run reads this one scope, and it never inherits the refusal of the turn that triggered it.
-			await runInRefusalScope(() => captureAgent.prompt(captureMessage));
+			await captureAgent.prompt(captureMessage);
 		} catch (error) {
 			if (!signal?.aborted) throw error;
 		} finally {
@@ -5332,10 +5329,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			options.cacheWarming === false
 				? undefined
 				: new CacheWarmer({
-						// The warmer fires from a timer: its replay is its own operation, never inheriting the turn's refusal
-						// state (`refusal-scope.ts`).
-						stream: (model, context, streamOptions) =>
-							runInRefusalScope(() => primaryStreamFn(model, context, streamOptions)),
+						stream: (model, context, streamOptions) => primaryStreamFn(model, context, streamOptions),
 						getPromptTokens: () => session.lastPromptTokens(),
 						getMode: () => cfgProvidersCacheWarming.get(settings),
 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
@@ -6506,7 +6500,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
-					// The capture's sends read the scope its runner opens for the whole capture (`refusal-scope.ts`).
 					streamFn: primaryStreamFn,
 					transformToolCallArguments,
 					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused

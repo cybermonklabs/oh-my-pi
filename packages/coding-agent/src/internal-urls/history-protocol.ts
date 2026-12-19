@@ -23,7 +23,7 @@ import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import {
 	bashExecutionToText,
@@ -393,19 +393,33 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * Find the registry ref for `agentId` (exact, then case-insensitive),
-	 * skipping advisor transcripts.
+	 * Find the registry ref for `agentId`, skipping advisor transcripts. An
+	 * exact-id ref is the transcript itself; without one, wait once for the
+	 * running roster re-scan and look again ({@link lookOnceMore}), since an
+	 * agent here that just ended is absent until that re-scan offers it as
+	 * parked. Only then fall back to a case-insensitive match, so another
+	 * agent whose id differs only in case is never served in its place (the
+	 * callers' disk fallbacks come after this too). A seance reads only its
+	 * source's tree: no registry ref and no wait.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
-		const { visible, preferredArtifactDir, onlyPreferred, storage } = await this.#roster(context);
-		let ref = onlyPreferred ? undefined : AgentRegistry.global().get(agentId);
-		if (ref?.kind === "advisor") ref = undefined;
-		if (!ref) {
-			// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
-			const lower = agentId.toLowerCase();
-			ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
-		}
-		return { ref, visible, preferredArtifactDir, onlyPreferred, storage };
+		const registry = AgentRegistry.global();
+		let roster!: Omit<RefLookup, "ref">;
+		const exact = await lookOnceMore(
+			registry,
+			async () => {
+				roster = await this.#roster(context);
+				if (roster.onlyPreferred) return null;
+				const ref = registry.get(agentId);
+				return ref && ref.kind !== "advisor" ? ref : undefined;
+			},
+			{ sessionFile: context?.sessionFile, storage: context?.storage },
+		);
+		if (exact) return { ...roster, ref: exact };
+		if (roster.onlyPreferred) return { ...roster, ref: undefined };
+		// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
+		const lower = agentId.toLowerCase();
+		return { ...roster, ref: roster.visible.find(candidate => candidate.id.toLowerCase() === lower) };
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {

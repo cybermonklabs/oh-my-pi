@@ -89,6 +89,7 @@ import {
 	kStreamingArgumentsDone,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markToolCallIncomplete,
 } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
@@ -3574,7 +3575,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (
 				candidate?.item.type === "function_call" &&
 				candidate.block.type === "toolCall" &&
-				!candidate.block[kStreamingArgumentsDone]
+				candidate.block[kStreamingArgumentsDone] === undefined
 			) {
 				return true;
 			}
@@ -3622,7 +3623,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (
 				target?.item.type === "function_call" &&
 				target.block.type === "toolCall" &&
-				!target.block[kStreamingArgumentsDone]
+				target.block[kStreamingArgumentsDone] === undefined
 			) {
 				const shouldAdvanceFromTarget =
 					shouldAdvanceIdentifierlessFunctionDelta(event, target) && hasLaterUnfinishedFunctionCall(targetIndex);
@@ -3637,7 +3638,7 @@ export async function processResponsesStream<TApi extends Api>(
 			if (
 				candidate.item.type === "function_call" &&
 				candidate.block.type === "toolCall" &&
-				!candidate.block[kStreamingArgumentsDone]
+				candidate.block[kStreamingArgumentsDone] === undefined
 			) {
 				if (shouldAdvanceIdentifierlessFunctionDelta(event, candidate) && hasLaterUnfinishedFunctionCall(index)) {
 					skippedStartedCandidate = true;
@@ -3698,6 +3699,24 @@ export async function processResponsesStream<TApi extends Api>(
 	// output item. A provider-hosted search that finishes without yield is
 	// progress evidence: the turn should pause for continuation rather than end.
 	let sawCompletedWebSearchCall = false;
+	const cutRecorder = new ResponsesCutRecorder();
+	// Notes each tool-call event routing bound to a call, keyed by `route`. With two calls in the stream, one
+	// that names no item may have reached the wrong call; one that names another call's keys (an argument
+	// event's `item_id`, an output `item`'s own `id` and `call_id`, the `output_index`) did.
+	const noteRoute = (
+		route: { output_index?: number; item_id?: string },
+		entry: StreamingItem | undefined,
+		item?: { id?: unknown; call_id?: unknown },
+	) => {
+		if (entry?.block.type !== "toolCall") return;
+		if (!hasOpenItemKey(route)) cutRecorder.routedWithoutKey();
+		cutRecorder.routed(
+			entry.block,
+			item
+				? { itemId: item.id, callId: item.call_id, outputIndex: route.output_index }
+				: { key: route.item_id, outputIndex: route.output_index },
+		);
+	};
 
 	for await (const event of openaiStream) {
 		const terminalEvent = getOpenAIResponsesTerminalEvent(event);
@@ -3740,6 +3759,7 @@ export async function processResponsesStream<TApi extends Api>(
 					item.call_id,
 					prefixedFunctionCallItemKey(item.call_id),
 				);
+				cutRecorder.open(block, item, event.output_index);
 				stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
 			} else if (item.type === "computer_call") {
 				const block: StreamingToolCallBlock = {
@@ -3752,6 +3772,7 @@ export async function processResponsesStream<TApi extends Api>(
 				};
 				pushContentBlock(block);
 				registerOpenItem(event.output_index, item.id, { item, block }, item.call_id);
+				cutRecorder.open(block, item, event.output_index);
 				stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
 			} else if (item.type === "custom_tool_call") {
 				const block: StreamingToolCallBlock = {
@@ -3777,6 +3798,7 @@ export async function processResponsesStream<TApi extends Api>(
 					item.call_id,
 					prefixedFunctionCallItemKey(item.call_id),
 				);
+				cutRecorder.open(block, item, event.output_index);
 				stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
 			}
 		} else if (event.type === "response.reasoning_summary_part.added") {
@@ -3871,34 +3893,46 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.function_call_arguments.delta") {
 			const entry = lookupOpenFunctionCallItem(event);
+			noteRoute(event, entry);
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall") {
 				accumulateToolCallArgumentsDelta(entry.block, event.delta, stream, output, contentIndexOf(entry.block));
 			}
 		} else if (event.type === "response.function_call_arguments.done") {
 			const entry = lookupOpenFunctionCallItem(event);
+			noteRoute(event, entry);
 			const args = optionalResponsesText(event.arguments, "function call arguments");
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall" && args !== undefined) {
+				cutRecorder.argumentsDone(entry.block, args);
 				finalizeToolCallArgumentsDone(entry.block, args);
-				entry.block[kStreamingArgumentsDone] = true;
+				// Either value closes the call for routing events that carry no id. `false` (a blank `.done`
+				// before the buffered deltas form complete JSON) keeps the buffer, so the item's own
+				// arguments or later deltas can still fill it.
+				entry.block[kStreamingArgumentsDone] =
+					!!args.trim() || classifyJsonPrefix(entry.block[kStreamingPartialJson] ?? "") === "complete";
 			}
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
+			noteRoute(event, entry);
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
 				accumulateCustomToolCallInputDelta(entry.block, event.delta, stream, output, contentIndexOf(entry.block));
 			}
 		} else if (event.type === "response.custom_tool_call_input.done") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
+			noteRoute(event, entry);
 			const input = optionalResponsesText(event.input, "custom tool input");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall" && input !== undefined) {
+				cutRecorder.argumentsDone(entry.block, input);
 				finalizeCustomToolCallInputDone(entry.block, input);
 				entry.block[kStreamingArgumentsDone] = true;
 			}
 		} else if (event.type === "response.output_item.done") {
 			const item = cloneJsonTree(event.item);
-			const entry =
-				item.type === "function_call" || item.type === "custom_tool_call"
-					? lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? item.call_id })
-					: lookupOpenItem({ output_index: event.output_index, item_id: item.id });
+			const itemKey = {
+				output_index: event.output_index,
+				item_id:
+					item.type === "function_call" || item.type === "custom_tool_call" ? (item.id ?? item.call_id) : item.id,
+			};
+			const entry = lookupOpenItem(itemKey);
 			if (item.type === "reasoning") {
 				// Prefer the routed entry; the bare itemId find misroutes when ids are
 				// absent (`undefined === undefined` matches the FIRST thinking block) and
@@ -3957,6 +3991,9 @@ export async function processResponsesStream<TApi extends Api>(
 					arguments: args,
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
+				markIncompleteResponsesCall(item, toolCall, block);
+				noteRoute(itemKey, entry, item);
+				cutRecorder.itemDone(block ?? toolCall, item, event.output_index);
 				let contentIndex: number;
 				if (block) {
 					// Persist the authoritative final args on the stored block. The
@@ -3985,6 +4022,9 @@ export async function processResponsesStream<TApi extends Api>(
 					arguments: {},
 					providerMetadata: computerCallMetadata(item),
 				};
+				markIncompleteResponsesCall(item, toolCall, block);
+				noteRoute(itemKey, entry, item);
+				cutRecorder.itemDone(block ?? toolCall, item, event.output_index);
 				let contentIndex: number;
 				if (block) {
 					block.id = toolCall.id;
@@ -4024,6 +4064,9 @@ export async function processResponsesStream<TApi extends Api>(
 					customWireName: item.name,
 					...(item.namespace ? { namespace: item.namespace } : {}),
 				};
+				markIncompleteResponsesCall(item, toolCall, block);
+				noteRoute(itemKey, entry, item);
+				cutRecorder.itemDone(block ?? toolCall, item, event.output_index);
 				let contentIndex: number;
 				if (block) {
 					// Persist the final input on the stored block and drop the transient
@@ -4049,11 +4092,11 @@ export async function processResponsesStream<TApi extends Api>(
 			options?.onOutputItemDone?.(item);
 		} else if (terminalEvent) {
 			const response = terminalEvent.response;
-			const shouldPromoteIncompleteToolUse =
-				response?.status === "incomplete" &&
-				response.incomplete_details?.reason === "max_output_tokens" &&
-				hasExecutableIncompleteResponsesToolCalls(output);
-			finalizePendingResponsesToolCalls(output);
+			const cutToolUse = cutRecorder.settle(
+				output,
+				response?.output,
+				response?.status === "incomplete" ? response.incomplete_details?.reason : undefined,
+			);
 			if (response?.id) {
 				output.responseId = response.id;
 			}
@@ -4091,7 +4134,7 @@ export async function processResponsesStream<TApi extends Api>(
 			promoteResponsesToolUseStopReason(
 				output,
 				(response as { end_turn?: boolean } | undefined)?.end_turn,
-				shouldPromoteIncompleteToolUse,
+				cutToolUse,
 			);
 			// A completed provider-hosted web search that yielded no visible answer
 			// (no text, image, or client tool call) is progress, not a dead end:
@@ -4142,30 +4185,276 @@ export function mapOpenAIResponsesStopReason(status: ResponseStatus | undefined)
 	}
 }
 
-export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessage): boolean {
-	let hasToolCall = false;
-	for (const block of output.content) {
-		if (block.type !== "toolCall") continue;
-		hasToolCall = true;
-		const pending = block as ToolCall & {
-			[kStreamingPartialJson]?: string;
-			[kStreamingArgumentsDone]?: boolean;
-		};
-		if (pending.providerMetadata?.type === "computer") {
-			if (pending.providerMetadata.actions.length === 0) return false;
-			continue;
+/** How a call's own arguments `.done` (a custom call's `input.done`) arrived: not at all, blank, or with a payload. */
+export type ResponsesArgumentsDone = "none" | "blank" | "nonBlank";
+
+/**
+ * What one Responses tool call's own stream events showed. A stream handler records an event only on
+ * the call its routing bound the event to, and {@link ResponsesCutRecorder.routed} checks that the event
+ * names no other call, so {@link decideCut} never moves arguments between calls.
+ */
+export interface ResponsesCallEvidence {
+	/** The wire `call_id`; empty when the item carried none. */
+	callId: string;
+	/** The wire item id; `undefined` when the item carried none. */
+	itemId: string | undefined;
+	/** The `output_index` the call's item opened at; `undefined` when the event carried none. */
+	outputIndex: number | undefined;
+	kind: ResponsesToolCallKind;
+	done: ResponsesArgumentsDone;
+	/**
+	 * The call's own argument deltas formed strict-complete JSON when its blank `.done` came, or when the
+	 * stream ended while no item had closed the call.
+	 */
+	deltasComplete: boolean;
+	/** The arguments the call ends with parse. */
+	argsParse: boolean;
+	/** The `status` of the call's own `output_item.done`; `undefined` when none came or it stated none. */
+	itemStatus: unknown;
+	/** A computer call's action count. */
+	actions: number;
+}
+
+/** The per-call evidence of one Responses stream. */
+export interface ResponsesCutEvidence {
+	calls: readonly ResponsesCallEvidence[];
+	/**
+	 * Two calls claimed one key (an item id, a call id, `fc_` and a call id, or an output index), whether
+	 * their items opened with it or an event or item routed to a call named it; an event that named no item
+	 * reached a call while two or more were in the stream; or an event or item routed to a call named keys
+	 * that are not the call's own: an event may have reached the wrong call.
+	 */
+	ambiguousIdentity: boolean;
+}
+
+/** What {@link decideCut} decided. */
+export interface ResponsesCutDecision {
+	/** The turn may end `toolUse` and run its calls. */
+	toolUse: boolean;
+	/** Each call that failed F or D, for the Responses gateway encoder to send `incomplete`. */
+	cut: ReadonlySet<ResponsesCallEvidence>;
+}
+
+/**
+ * Decides a Responses turn that the output bound cut (`reason` `max_output_tokens`). The turn ends
+ * `toolUse` only when (U) no event can have reached the wrong call, (F) each call's own events prove it
+ * finished, and (D) nothing marks it cut. The terminal `listing` only marks calls cut: it never finishes
+ * a call or supplies arguments. A listed entry that names a call by its call id or item id must not name
+ * another item id or call id (U). For any other reason this never gives `toolUse` and marks nothing.
+ */
+export function decideCut(evidence: ResponsesCutEvidence, listing: unknown, reason: unknown): ResponsesCutDecision {
+	const cut = new Set<ResponsesCallEvidence>();
+	if (reason !== "max_output_tokens") return { toolUse: false, cut };
+	const entries = Array.isArray(listing) ? listing.filter(isRecord) : [];
+	let ambiguousIdentity = evidence.ambiguousIdentity;
+	for (const call of evidence.calls) {
+		if (!provesFinished(call) || isMarkedCut(call, entries)) cut.add(call);
+		for (const entry of entries) {
+			if (listsCall(call, entry) && namesAnotherCall(call, { itemId: entry.id, callId: entry.call_id })) {
+				ambiguousIdentity = true;
+			}
 		}
-		const rawArguments = pending[kStreamingPartialJson];
-		// `output_item.done` is not positive completion proof: our Responses
-		// compatibility encoder force-closes still-open calls before forwarding an
-		// upstream `length` stop. Only an explicit arguments/input-done event sets
-		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON.
-		if (pending[kStreamingArgumentsDone]) continue;
-		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
-		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
 	}
-	return hasToolCall;
+	return { toolUse: evidence.calls.length > 0 && cut.size === 0 && !ambiguousIdentity, cut };
+}
+
+/**
+ * F: the call's own events prove it finished. For a function call: arguments that parse (JSON that is not
+ * an object, such as `null` or `5`, parses), and a non-blank `.done`, deltas that form strict-complete
+ * JSON, or a blank `.done` followed by the call's own `completed` item. A blank `.done` alone, or an item
+ * that states no status, proves nothing; nor does an `output_item.done` alone, since the Responses gateway
+ * encoder force-closes still-open calls before it forwards an upstream `length` stop.
+ */
+function provesFinished(call: ResponsesCallEvidence): boolean {
+	if (call.kind === "computer") return call.actions > 0;
+	if (call.kind === "custom") return call.done !== "none";
+	if (!call.argsParse) return false;
+	if (call.done === "nonBlank") return true;
+	return call.deltasComplete || (call.done === "blank" && call.itemStatus === "completed");
+}
+
+/**
+ * D: the call's own item ended `incomplete`, or a listed entry with its call id or its item id is
+ * `incomplete` or `in_progress`. An entry with no status, or a call the listing omits, marks nothing.
+ */
+function isMarkedCut(call: ResponsesCallEvidence, entries: readonly Record<string, unknown>[]): boolean {
+	if (call.itemStatus === "incomplete") return true;
+	return entries.some(
+		entry => (entry.status === "incomplete" || entry.status === "in_progress") && listsCall(call, entry),
+	);
+}
+
+/** A listed entry speaks of a call when it carries the call's call id or its item id. */
+function listsCall(call: ResponsesCallEvidence, entry: Record<string, unknown>): boolean {
+	return (
+		(call.callId !== "" && entry.call_id === call.callId) || (call.itemId !== undefined && entry.id === call.itemId)
+	);
+}
+
+/** The keys a routed tool-call event, output item or listed entry names for the call it belongs to. */
+export interface ResponsesRoutedName {
+	/** An argument event's `item_id`: the call's item id, its call id, or `fc_` and its call id. */
+	key?: unknown;
+	/** An output item's own `id`. */
+	itemId?: unknown;
+	/** An output item's own `call_id`. */
+	callId?: unknown;
+	/** The event's `output_index`. */
+	outputIndex?: unknown;
+}
+
+/**
+ * Whether `named` holds a key that is not the call's own: an `item_id` that is none of the call's item id,
+ * call id and `fc_` call id, an item `id` or `call_id` other than the call's, or another output index. A
+ * key the call never had (an item that opened without an id, say) checks nothing.
+ */
+function namesAnotherCall(call: ResponsesCallEvidence, named: ResponsesRoutedName): boolean {
+	const { key, itemId, callId, outputIndex } = named;
+	if (typeof key === "string" && key !== "" && (call.itemId !== undefined || call.callId !== "")) {
+		const own = key === call.itemId || (call.callId !== "" && (key === call.callId || key === `fc_${call.callId}`));
+		if (!own) return true;
+	}
+	if (typeof itemId === "string" && itemId !== "" && call.itemId !== undefined && itemId !== call.itemId) return true;
+	if (typeof callId === "string" && callId !== "" && call.callId !== "" && callId !== call.callId) return true;
+	return typeof outputIndex === "number" && call.outputIndex !== undefined && outputIndex !== call.outputIndex;
+}
+
+/** The fields of a Responses tool call item that identify it. */
+interface ResponsesCallItem {
+	type: string;
+	call_id?: unknown;
+	id?: unknown;
+}
+
+/**
+ * Records the {@link ResponsesCallEvidence} of each tool call in one Responses stream, and settles the
+ * turn at the terminal event. Shared by the chat-Responses and Codex decoders.
+ */
+export class ResponsesCutRecorder {
+	readonly #calls = new Map<ToolCall, ResponsesCallEvidence>();
+	/**
+	 * The call that owns each routing key (`index:` and an output index; `id:` and an item id, a call id or
+	 * `fc_` and a call id). A call owns the keys its item opened with and each key an event or item routed to
+	 * it named first; the stream is closed or open alike, since no two calls share a key.
+	 */
+	readonly #keyOwner = new Map<string, ToolCall>();
+	#keylessRouted = false;
+	#ambiguousIdentity = false;
+
+	/** A tool call's item opened. Claims its keys; one that another call owns makes the identity ambiguous. */
+	open(block: ToolCall, item: ResponsesCallItem, outputIndex: number | undefined): void {
+		this.#record(block, item).outputIndex = outputIndex;
+		this.#claim(block, { itemId: item.id, callId: item.call_id, outputIndex });
+	}
+
+	/**
+	 * An event that named no item reached a call. In a stream of two or more calls it may be the wrong one,
+	 * also when it came before the call it belongs to was opened.
+	 */
+	routedWithoutKey(): void {
+		this.#keylessRouted = true;
+	}
+
+	/**
+	 * Routing bound a tool-call event (an argument delta or `.done`, or an output item) to `block`'s call.
+	 * When the event names a key that is not the call's own, or that another call owns, it may belong to
+	 * another call. The call claims each key it did not have.
+	 */
+	routed(block: ToolCall, named: ResponsesRoutedName): void {
+		const call = this.#calls.get(block);
+		if (!call) return;
+		if (namesAnotherCall(call, named)) this.#ambiguousIdentity = true;
+		this.#claim(block, named);
+	}
+
+	/** The call's own arguments `.done` (a custom call's `input.done`) arrived, before it is applied. */
+	argumentsDone(block: ResponsesToolCallBlock, payload: string): void {
+		const call = this.#calls.get(block);
+		if (!call) return;
+		call.done = payload.trim() ? "nonBlank" : "blank";
+		if (call.done === "blank") {
+			call.deltasComplete = classifyJsonPrefix(block[kStreamingPartialJson] ?? "") === "complete";
+		}
+	}
+
+	/**
+	 * The call's own `output_item.done` arrived; records a call whose item never opened (a lossy host, or a
+	 * closed call's item again) and claims the item's keys for the call.
+	 */
+	itemDone(block: ToolCall, item: ResponsesCallItem, outputIndex: unknown): void {
+		const call = this.#calls.get(block) ?? this.#record(block, item);
+		call.itemStatus = "status" in item ? item.status : undefined;
+		this.#claim(block, { itemId: item.id, callId: item.call_id, outputIndex });
+	}
+
+	/**
+	 * Settles the turn at its terminal event. Reads what only the end shows (the deltas of each call no item
+	 * closed, each call's final arguments and actions), parses the pending argument buffers
+	 * ({@link finalizePendingResponsesToolCalls}), and applies {@link decideCut}: marks each call it finds
+	 * cut, and returns whether the turn may end `toolUse`.
+	 */
+	settle(output: AssistantMessage, listing: unknown, reason: unknown): boolean {
+		const blocks = output.content.filter((block): block is ToolCall => block.type === "toolCall");
+		for (const block of blocks) {
+			const pending = block as ToolCall & { [kStreamingPartialJson]?: string };
+			const call = this.#calls.get(block);
+			const partial = pending[kStreamingPartialJson];
+			if (call && partial !== undefined && classifyJsonPrefix(partial) === "complete") call.deltasComplete = true;
+		}
+		finalizePendingResponsesToolCalls(output);
+		const calls = blocks.map(block => {
+			const recorded = this.#calls.get(block);
+			// A call no event recorded proves nothing: its evidence stays empty.
+			if (!recorded) return this.#record(block, { type: "function_call" });
+			recorded.argsParse = !(isRecord(block.arguments) && "__parseError" in block.arguments);
+			if (block.providerMetadata?.type === "computer") recorded.actions = block.providerMetadata.actions.length;
+			return recorded;
+		});
+		const ambiguousIdentity = this.#ambiguousIdentity || (this.#keylessRouted && blocks.length > 1);
+		const { toolUse, cut } = decideCut({ calls, ambiguousIdentity }, listing, reason);
+		for (const [index, block] of blocks.entries()) {
+			if (cut.has(calls[index]!)) markToolCallIncomplete(block);
+		}
+		return toolUse;
+	}
+
+	/** Claims for `block`'s call each key `named` gives; a key another call owns makes the identity ambiguous. */
+	#claim(block: ToolCall, { key, itemId, callId, outputIndex }: ResponsesRoutedName): void {
+		const keys: string[] = [];
+		if (typeof outputIndex === "number") keys.push(`index:${outputIndex}`);
+		// An event's `item_id` can name an item id, a call id, or `fc_` and a call id.
+		for (const id of [key, itemId]) if (typeof id === "string" && id) keys.push(`id:${id}`);
+		if (typeof callId === "string" && callId) keys.push(`id:${callId}`, `id:fc_${callId}`);
+		for (const claimed of keys) {
+			const owner = this.#keyOwner.get(claimed);
+			if (owner === undefined) this.#keyOwner.set(claimed, block);
+			else if (owner !== block) this.#ambiguousIdentity = true;
+		}
+	}
+
+	#record(block: ToolCall, item: ResponsesCallItem): ResponsesCallEvidence {
+		const call: ResponsesCallEvidence = {
+			callId: typeof item.call_id === "string" ? item.call_id : "",
+			itemId: typeof item.id === "string" && item.id ? item.id : undefined,
+			outputIndex: undefined,
+			kind: responsesToolCallKind(item.type) ?? "function",
+			done: "none",
+			deltasComplete: false,
+			argsParse: false,
+			itemStatus: undefined,
+			actions: 0,
+		};
+		this.#calls.set(block, call);
+		return call;
+	}
+}
+
+/** Marks the call cut when its Responses output item ended `incomplete`. */
+function markIncompleteResponsesCall(item: object, toolCall: ToolCall, block: ToolCall | undefined): void {
+	// The SDK's custom tool call type has no `status`, but the API and our encoder send one.
+	if (!("status" in item) || item.status !== "incomplete") return;
+	markToolCallIncomplete(toolCall);
+	if (block) markToolCallIncomplete(block);
 }
 
 /**
@@ -4615,13 +4904,18 @@ export function throwOpenAIResponsesEventError(
 	provider: string,
 ): never {
 	const envelope = event as unknown as Record<string, unknown>;
+	// The failure's code through the shared body reader (the event's `error`, a double-wrapped one, or the flat
+	// event's own `code`; `response.error` for a failed response). It rides as the error's `code` field, where the
+	// shared classifiers read it; the text's leading code is display only.
+	const code = AIError.responseErrorCode(envelope);
 	if (event.type === "error") {
-		const error = isRecord(envelope.error) ? envelope.error : envelope;
+		const outer = isRecord(envelope.error) ? envelope.error : envelope;
+		const error = isRecord(outer.error) ? outer.error : outer;
 		const inBand = AIError.createInBandProviderError(event);
 		if (inBand) throw inBand;
 		throw new AIError.ProviderResponseError(
-			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}`,
-			{ provider, kind: "output" },
+			`Error Code ${error.code ?? code ?? "unknown"}: ${error.message ?? "no message"}`,
+			{ provider, kind: "output", code },
 		);
 	}
 	const response = isRecord(envelope.response) ? envelope.response : undefined;
@@ -4644,5 +4938,5 @@ export function throwOpenAIResponsesEventError(
 				  statusDetails.reason.length > 0
 				? `status_details: ${statusDetails.reason}`
 				: "Unknown error (no error details in response)";
-	throw new AIError.ProviderResponseError(message, { provider, kind: "output" });
+	throw new AIError.ProviderResponseError(message, { provider, kind: "output", code });
 }

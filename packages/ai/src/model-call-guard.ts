@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { markHeldModelCall, runModelCall } from "./error/flags";
 import type { Api, AssistantMessage, Model, Usage } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 
@@ -23,16 +24,22 @@ export interface ModelCallGuard {
 	settled?(model: Model<Api>, outcome: unknown): void;
 }
 
-/** A model call a {@link ModelCallGuard} held: no request was sent. Its message is the guard's reason. */
+/**
+ * A model call a {@link ModelCallGuard} held: no request was sent. Its message is the guard's reason; it is never a
+ * provider's refusal, whatever that reason says (`isHeldModelCall`).
+ */
 export class ModelCallRefusedError extends Error {
 	readonly provider: string;
 	readonly model: string;
+	/** Set by `markHeldModelCall`: this failure is a held call's, so no provider judged it. */
+	declare readonly heldByModelCallGuard: true;
 
 	constructor(model: Model<Api>, reason: string) {
 		super(reason);
 		this.name = "ModelCallRefusedError";
 		this.provider = model.provider;
 		this.model = model.id;
+		markHeldModelCall(this);
 	}
 }
 
@@ -90,7 +97,7 @@ function emptyUsage(): Usage {
 	};
 }
 
-/** A call a guard held: no request, one error naming the guard's reason. */
+/** A call a guard held: no request, one error naming the guard's reason, marked held (`isHeldModelCall`). */
 function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventStream {
 	const events = new AssistantMessageEventStream();
 	const failure: AssistantMessage = {
@@ -105,28 +112,34 @@ function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventSt
 		timestamp: Date.now(),
 	};
 	events.push({ type: "start", partial: failure });
+	markHeldModelCall(failure);
 	events.push({ type: "error", reason: "error", error: failure });
 	return events;
 }
 
 /**
  * Runs the streaming `call` unless a guard that sees it holds `model`, and reports the call's final
- * message to those guards before the caller's consumer sees the final event.
+ * message to those guards before the caller's consumer sees the final event. The whole call, its first
+ * guard read included, runs in its own model-call scope (`runModelCall`): a guard that holds `model` at
+ * any read marks the failed reply the call ends with as held, whichever transport builds that reply, and
+ * marks no other call (a caller this call is nested in, say).
  */
 export function guardModelCall(
 	model: Model<Api>,
 	call: () => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	if (guards.size === 0) return call();
-	const entries = applicable();
-	const reason = refusal(entries, model);
-	if (reason !== undefined) return refusedCall(model, reason);
-	const events = call();
-	events.result().then(
-		message => report(entries, model, message),
-		error => report(entries, model, error),
-	);
-	return events;
+	return runModelCall(model, () => {
+		if (guards.size === 0) return call();
+		const entries = applicable();
+		const reason = refusal(entries, model);
+		if (reason !== undefined) return refusedCall(model, reason);
+		const events = call();
+		events.result().then(
+			message => report(entries, model, message),
+			error => report(entries, model, error),
+		);
+		return events;
+	});
 }
 
 /**
@@ -186,17 +199,19 @@ export function guardedRequestUrl<U extends string | URL>(model: Model<Api>, url
 /**
  * Runs `request` unless a guard that sees it holds `model` (then rejects with
  * {@link ModelCallRefusedError}), and reports an error it throws to those guards before the caller
- * sees it.
+ * sees it. It runs in its own model-call scope, so its hold marks no call it is nested in.
  */
-export async function guardModelRequest<T>(model: Model<Api>, request: () => Promise<T>): Promise<T> {
-	if (guards.size === 0) return request();
-	const entries = applicable();
-	const reason = refusal(entries, model);
-	if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
-	try {
-		return await request();
-	} catch (error) {
-		report(entries, model, error);
-		throw error;
-	}
+export function guardModelRequest<T>(model: Model<Api>, request: () => Promise<T>): Promise<T> {
+	return runModelCall(model, async () => {
+		if (guards.size === 0) return request();
+		const entries = applicable();
+		const reason = refusal(entries, model);
+		if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
+		try {
+			return await request();
+		} catch (error) {
+			report(entries, model, error);
+			throw error;
+		}
+	});
 }

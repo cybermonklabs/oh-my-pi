@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { refusalSkipsRoute } from "@oh-my-pi/pi-ai/refusal-walk";
 import { extractFacts } from "@oh-my-pi/pi-mnemopi/core/extraction";
 import { type ChatMessage, ExtractionClient } from "@oh-my-pi/pi-mnemopi/core/extraction/client";
 import { getExtractionStats, resetExtractionStats } from "@oh-my-pi/pi-mnemopi/core/extraction/diagnostics";
+import { configuredModel } from "@oh-my-pi/pi-mnemopi/core/guard-model";
 import { resetHostLlmBackendForTests } from "@oh-my-pi/pi-mnemopi/core/llm-backends";
 
 const OLD_ENV = { ...process.env };
@@ -136,5 +139,58 @@ describe("extraction integration", () => {
 
 		expect(delays.slice(0, 3)).toEqual([1000, 2000, 4000]);
 		expect(delays.every(delay => delay >= 1000)).toBe(true);
+	});
+
+	// A failed response carries its body's code on the error, read through pi-ai's shared reader, so OpenAI's
+	// `cyber_policy` refusal reaches the classifier. A refusal ends the attempt it answers, never retried on its model;
+	// the request's walk skips the remaining OpenAI and unknown-family models and goes on to a model of another family,
+	// ending with the refusal only when none is left. Control: an ordinary 400 walks to every model.
+	const OPENAI = "openai/gpt-4o-mini";
+	const GEMINI = "google/gemini-flash-latest";
+	const UNKNOWN = "house-summarizer";
+
+	it("places the walk's models in their real families", () => {
+		expect([OPENAI, GEMINI, UNKNOWN].map(name => refusalSkipsRoute(configuredModel(name, "http://t")))).toEqual([
+			true,
+			false,
+			true,
+		]);
+	});
+
+	it.each([
+		{ name: "a refusal walks on to a model of another family", code: "cyber_policy", fallbacks: [GEMINI] },
+		{ name: "a refusal ends with no model of another family left", code: "cyber_policy", fallbacks: [UNKNOWN] },
+		{ name: "an ordinary failure walks to every model (control)", code: "other_error", fallbacks: [GEMINI] },
+	])("$name", async ({ code, fallbacks }) => {
+		const requested: string[] = [];
+		const fetchMock: FetchImpl = async (_url, init) => {
+			const { model } = JSON.parse(String(init?.body)) as { model: string };
+			requested.push(model);
+			if (model === GEMINI && code === "cyber_policy") {
+				return Response.json({ choices: [{ message: { content: "[]" } }] });
+			}
+			// OpenAI's sentence for its refusal, so the recorded failure's text names it; the control's text does not.
+			const message =
+				code === "cyber_policy" ? "This content was flagged for possible cybersecurity risk." : "Rejected.";
+			return Response.json({ error: { code, message } }, { status: 400 });
+		};
+		const client = new ExtractionClient({ model: OPENAI, apiKey: "sk-test", baseUrl: "http://t", fetch: fetchMock });
+		client.fallbackModels = fallbacks;
+
+		const error = await client
+			.callApi(OPENAI, [{ role: "user", content: "hi" }], 0, 16, "sk-test")
+			.catch((caught: unknown) => caught);
+		expect(AIError.isCyberPolicyRefusal(error)).toBe(code === "cyber_policy");
+
+		requested.length = 0;
+		resetExtractionStats();
+		const answer = await client.chat([{ role: "user", content: "Ada prefers deterministic tests." }]);
+
+		const served = code === "cyber_policy" && fallbacks[0] === GEMINI;
+		const walked = code === "other_error" || served;
+		expect(requested).toEqual(walked ? [OPENAI, ...fallbacks] : [OPENAI]);
+		expect(answer).toBe(served ? "[]" : "");
+		const failure = getExtractionStats().by_tier.cloud.error_samples.at(-1);
+		if (!served) expect(AIError.isCyberPolicyRefusal(failure?.msg ?? "")).toBe(code === "cyber_policy");
 	});
 });

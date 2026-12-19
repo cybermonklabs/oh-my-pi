@@ -601,24 +601,34 @@ describe("persisted roster latch semantics", () => {
 		}
 		// Each transcript the scan registers awaits reads, and in a busy process
 		// each awaited read lasts a whole event-loop turn: here 20 ms. An awaited
-		// read already gives the loop its turn, so a yield after it only costs
-		// another, as did a yield for every 16 transcripts.
+		// read already gives the loop its turn, so a yield soon after one only
+		// costs another, as a yield for every 16 transcripts did. Each yield must
+		// come at least 16 ms after the last awaited read returned. A count of
+		// yields would also depend on how often a loaded box deschedules the
+		// process, which this measures as time and so allows.
+		let lastAwaitReturn = performance.now();
 		const realAccess = fs.promises.access;
 		vi.spyOn(fs.promises, "access").mockImplementation(async (target: fs.PathLike, mode?: number) => {
-			await new Promise(resolve => setTimeout(resolve, 20));
-			return realAccess(target, mode);
+			try {
+				await new Promise(resolve => setTimeout(resolve, 20));
+				return await realAccess(target, mode);
+			} finally {
+				lastAwaitReturn = performance.now();
+			}
 		});
 		const realSleep = Bun.sleep;
-		let yields = 0;
+		const sinceAwait: number[] = [];
 		vi.spyOn(Bun, "sleep").mockImplementation((ms: number | Date) => {
-			if (ms === 0) yields++;
+			if (ms === 0) sinceAwait.push(performance.now() - lastAwaitReturn);
 			return realSleep(ms);
 		});
 		const registry = new AgentRegistry();
+		lastAwaitReturn = performance.now();
 		await ensurePersistedRoster(registry, rootFile);
 		expect(registry.get("Worker63.Child")?.status).toBe("parked");
-		expect(yields).toBeLessThanOrEqual(2);
-	}, 30_000);
+		// 1 ms below the bound for timer rounding.
+		expect(sinceAwait.filter(gap => gap < 15)).toEqual([]);
+	}, 60_000);
 
 	it("lets a timer run during a rescan of many small registered directories", async () => {
 		using tempDir = TempDir.createSync("@omp-roster-yield-nested-");
@@ -765,23 +775,32 @@ describe("persisted roster latch semantics", () => {
 		expect(sidecars).toEqual([]);
 	});
 
-	it("asks by taking and releasing the lease on Windows", () => {
+	// The Windows branch is driven by `process.platform`, and its take-and-
+	// release is seen here through the POSIX lock file it leaves; a real
+	// Windows lease is a named mutex with no file, so this runs on POSIX only.
+	it.skipIf(process.platform === "win32")("asks by taking and releasing the lease on Windows", () => {
 		using tempDir = TempDir.createSync("@omp-roster-lease-probe-win32-");
 		const sessionId = `probe-win32-${crypto.randomUUID()}`;
 		const journal = path.join(tempDir.path(), "Worker.jsonl");
 		fs.writeFileSync(journal, `${sessionHeader(sessionId)}\n${sessionInitRecord()}\n`);
-		// On Windows the lease is a named mutex with no sidecar, and the
-		// non-taking query lists every named object on each call: the probe
-		// takes and releases the lease there, as before. Taking it here leaves
-		// the sidecar that shows the probe took it.
+		// A private owners directory, made here: on the Windows branch the lease
+		// path skips creating it, so the test cannot rely on one an earlier
+		// probe left.
+		const ownersDir = path.join(tempDir.path(), "owners");
+		fs.mkdirSync(ownersDir);
+		const savedOwnersDir = process.env.PI_TEST_SESSION_OWNERS_DIR;
+		process.env.PI_TEST_SESSION_OWNERS_DIR = ownersDir;
+		// On Windows the non-taking query lists every named object on each
+		// call: the probe takes and releases the lease there, as before.
 		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
 		try {
 			expect(sessionJournalLiveness(journal)).toBe("free");
 		} finally {
 			Object.defineProperty(process, "platform", platform);
+			process.env.PI_TEST_SESSION_OWNERS_DIR = savedOwnersDir;
 		}
-		expect(fs.existsSync(path.join(process.env.PI_TEST_SESSION_OWNERS_DIR!, `${sessionId}.lock`))).toBe(true);
+		expect(fs.readdirSync(ownersDir)).toEqual([`${sessionId}.lock`]);
 	});
 
 	// chmod does not restrict root, and Windows has no POSIX mode bits.

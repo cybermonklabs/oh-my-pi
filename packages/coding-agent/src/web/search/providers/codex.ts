@@ -5,6 +5,7 @@
  * the official ChatGPT backend for OAuth logins.
  */
 import { type Api, type AuthStorage, type FetchImpl, type Model, withAuth, withOAuthAccess } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { resolveCodexResponsesUrl } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import {
@@ -324,7 +325,8 @@ function extractCodexSseError(rawEvent: Record<string, unknown>): { code: string
 		rawEvent.error,
 		(rawEvent.response as { error?: unknown } | undefined)?.error,
 	];
-	let code = "";
+	// The code through the shared body reader (every wrapping, `response.error`, OpenAI's refusal by its sentence).
+	let code = AIError.responseErrorCode(rawEvent) ?? "";
 	let message = "";
 	for (const candidate of candidates) {
 		if (!candidate || typeof candidate !== "object") continue;

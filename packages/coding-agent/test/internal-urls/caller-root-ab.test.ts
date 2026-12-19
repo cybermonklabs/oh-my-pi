@@ -272,4 +272,23 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 		expect(JSON.parse(resource.content)).toBe(1);
 		expect(resource.sourcePath?.endsWith(path.join("a", "main", "Worker.md"))).toBe(true);
 	});
+
+	it("agent://Worker/<field> reads the matched Worker.md's own sidecar past a stray Worker.json in an earlier dir", async () => {
+		const registry = AgentRegistry.global();
+		await installGlobalMainB(registry, rootB);
+
+		// The caller's root A comes first and holds only a stray sidecar (its
+		// Worker.md removed); the output and its own sidecar are in root B. The
+		// lookup must read B's sidecar, not give up on it because the first
+		// sidecar it met belongs to another directory.
+		await fsp.rm(path.join(dir, "a", "main", "Worker.md"), { force: true });
+		await fsp.writeFile(path.join(dir, "a", "main", "Worker.json"), JSON.stringify({ count: 9 }));
+		await fsp.writeFile(path.join(dir, "b", "main", "Worker.md"), "B OUTPUT, not JSON");
+		await fsp.writeFile(path.join(dir, "b", "main", "Worker.json"), JSON.stringify({ count: 2 }));
+
+		const router = InternalUrlRouter.instance();
+		const resource = await router.resolve("agent://Worker/count", { sessionFile: rootA });
+		expect(JSON.parse(resource.content)).toBe(2);
+		expect(resource.sourcePath?.endsWith(path.join("b", "main", "Worker.json"))).toBe(true);
+	});
 });
