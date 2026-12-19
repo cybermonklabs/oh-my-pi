@@ -458,7 +458,9 @@ this list:
   `embedContent` embedding) needs a catalog row or a runner before it is offered.
 - Built-in `anthropic`, `google` and `openai` at a gateway follow three further rules, because a
   gateway lists every vendor's and every account's models in one list. The rules are those three
-  providers' alone, at an address that is not the vendor's:
+  providers' alone, at an address that is not the vendor's, and for `google` only where it reads
+  that address's Chat Completions list (below); `google` at a relay that serves Gemini's native
+  list keeps the rules above this one:
   - Each offers only its own rows of the list: an id under the provider's own name
     (`anthropic/…`, `google/…`), or, for Google, under Vertex AI's `vertex_ai/…`; a bare id in
     one of its model families; and a bare id in no known family, unless the list also names that
@@ -483,7 +485,8 @@ this list:
 
   A model an extension registers for the provider is offered as the extension registers it. Every
   other provider at another endpoint, an aggregator such as `together` or `groq` whose ids name
-  each model's maker (`meta-llama/…`), or a local server, keeps the rules above this one.
+  each model's maker (`meta-llama/…`), a local server, or `google` reading Gemini's native list,
+  keeps the rules above this one.
 - An unlisted catalog model, or a declared model a gateway does not list, still resolves by its
   exact selector, so a person can still name it and a saved session still resumes on it; the
   endpoint answers the request. A saved session on a model that only a gateway's list names asks

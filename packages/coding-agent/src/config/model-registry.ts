@@ -2154,11 +2154,17 @@ export class ModelRegistry {
 	/**
 	 * Whether `providerId` is one of the three built-ins the gateway rules cover
 	 * (`GATEWAY_PROVIDER_IDS`), configured at an address that is not its vendor's, and taking its
-	 * roster from that address's list. This is the whole scope of those rules: every other provider,
-	 * and these three at their own endpoints, keep 7cdd7604's behaviour on every path.
+	 * roster from that address's list. For google, the list must also be the gateway's Chat
+	 * Completions list (`#listsAsChatCompletions`): an address that serves Gemini's native list is a
+	 * relay, not the gateway these rules are for. This is the whole scope of those rules: every
+	 * other provider, and these three anywhere else, keep 7cdd7604's behaviour on every path.
 	 */
 	#atGateway(providerId: string): boolean {
-		return GATEWAY_PROVIDER_IDS[providerId] === true && this.#takesRosterFromEndpoint(providerId);
+		return (
+			GATEWAY_PROVIDER_IDS[providerId] === true &&
+			this.#takesRosterFromEndpoint(providerId) &&
+			(providerId !== "google" || this.#listsAsChatCompletions(providerId))
+		);
 	}
 
 	/**
