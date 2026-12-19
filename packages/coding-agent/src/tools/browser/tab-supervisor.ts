@@ -2657,8 +2657,10 @@ async function forceKillTab(tab: WorkerTabSession, reason: string): Promise<void
 	for (const pending of tab.pending.values()) {
 		// Host tool calls the run started would otherwise keep running with no one to answer, as on a release.
 		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
-		// As a release does. Only cmux and Tern runs listen to closeAc, and they never reach a kill; the worker's
-		// terminate below ends a worker run.
+		// As a release does. A run of any backend that still waits in the tab's lifecycle lane, before dispatch,
+		// listens to closeAc: the abort wakes it, and it ends with this kill's error and dispatches nothing. Code
+		// already dispatched listens to it only on cmux and Tern, which never reach a kill; the worker's terminate
+		// below ends a worker run.
 		pending.closeAc?.abort(error);
 		pending.reject(error);
 	}
