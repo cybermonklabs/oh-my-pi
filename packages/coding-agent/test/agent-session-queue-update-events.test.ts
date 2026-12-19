@@ -1245,25 +1245,28 @@ describe("AgentSession queue_update events", () => {
 					);
 					await target.waitForIdle();
 					const released = origin === "outside";
+					// A message from inside the session after the refused run is held as a pending next-turn message:
+					// no model call, until the next explicit prompt takes it.
 					expect({
 						ran: calls.length > 1,
 						custom: customOccurrences(target),
 						carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
 						...steerState(target),
 					}).toEqual({
-						ran: true,
-						custom: ["idle origin-controlled request"],
+						ran: released,
+						custom: released ? ["idle origin-controlled request"] : [],
 						carried: released,
 						queued: released ? [] : ["use tabs"],
 						recorded: released ? 1 : 0,
 					});
-					expect(
+					const delivered = () =>
 						target.messages.find(
 							message => message.role === "custom" && message.content === "idle origin-controlled request",
-						),
-					).toMatchObject({ role: "custom", attribution });
+						);
+					if (released) expect(delivered()).toMatchObject({ role: "custom", attribution });
 					await target.prompt("Explicit request after custom delivery.");
 					await target.waitForIdle();
+					if (!released) expect(delivered()).toMatchObject({ role: "custom", attribution });
 					await target.prompt("Another explicit request after custom delivery.");
 					await target.waitForIdle();
 					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });

@@ -1919,21 +1919,30 @@ describe("advisor memory context", () => {
 		await automaticRoutes[route](advised);
 		await advised.waitForIdle();
 		const automatic = requests.slice(1);
+		// An agent's notice after the refused run is held as a pending next-turn message: no model call starts for it.
+		const held = route === "an agent's unrelated notice starts it";
 		expect({
 			started: automatic.length > 0,
 			carried: automatic.some(request => request.includes(text)),
 			queued: queuedOf(advised, queue),
-		}).toEqual({ started: true, carried: false, queued: [text] });
-		if (route === "an agent's unrelated notice starts it") {
-			expect(automatic.some(request => request.includes(UNRELATED_NOTICE))).toBe(true);
-		}
+		}).toEqual({ started: !held, carried: false, queued: [text] });
 
+		const explicitFrom = requests.length;
 		await advised.prompt("Explicit request after the automatic run.");
 		await advised.waitForIdle();
 		expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
 			delivered: 1,
 			queued: [],
 		});
+		if (held) {
+			// The explicit request's run carries the held notice and the refused input (a follow-up comes in a later
+			// request of that run); its last request holds each once.
+			const explicit = requests.length > explicitFrom ? (requests.at(-1) ?? "") : "";
+			expect({
+				notice: explicit.split(UNRELATED_NOTICE).length - 1,
+				refused: explicit.split(text).length - 1,
+			}).toEqual({ notice: 1, refused: 1 });
+		}
 	});
 
 	it.each(

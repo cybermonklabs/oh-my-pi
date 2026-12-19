@@ -567,6 +567,12 @@ export interface CompactOptions {
 	 * compactions the session starts.
 	 */
 	origin?: InputOrigin;
+	/**
+	 * Internal: the mark the host puts on an extension's `ctx.compact()` (`extensionCompactOptions`), with the
+	 * instructions the extension gave as a string. After a refused request the session starts no such compaction
+	 * until the next explicit request, unless a command the user invoked asks for it while that command runs.
+	 */
+	extensionRequest?: { instructions?: string };
 }
 
 /**

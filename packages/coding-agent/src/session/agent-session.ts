@@ -808,6 +808,12 @@ const IMAGE_DESCRIPTION_ADMISSION_TIMEOUT_MS = 20_000;
 /** Marks work running inside the deferred extension load so it never waits on itself. */
 const deferredExtensionLoadScope = new AsyncLocalStorage<true>();
 /**
+ * Marks work that an extension command the user invoked runs, for its session ({@link AgentSession}
+ * `#tryExecuteExtensionCommand`). The handler's end marks the token dead, so a timer or promise the command leaves
+ * behind no longer counts as the command running.
+ */
+const userCommandScope = new AsyncLocalStorage<{ readonly session: object; live: boolean }>();
+/**
  * Entries an entry fork at a branch's newest message carries when they follow it ({@link AgentSession.fork}): records
  * outside the model context that change no model, mode or thinking state, which the session writes after a reply
  * (warm refreshes and other usage, hold and image-drop records, titles, labels, credential pins).
@@ -4087,6 +4093,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// starts a new one. The hook runs before the next model request, so no later send sees this refusal.
 			this.#turnRefusalScope.openAiFamilyRefused = false;
 			if (signal?.aborted) return;
+			// Taken before the hook awaits: a refusal the run accepts meanwhile starts no mid-run compaction for it.
+			const runStopState = this.#liveRunStopState();
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
 				this.#pendingRewindReport = undefined;
@@ -4096,7 +4104,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
-			await this.#maintenance.maintainContextMidRun(messages, signal, context);
+			const refusalSignal = runStopState && this.#agentRefusalOf(runStopState).controller.signal;
+			const maintenanceSignal =
+				refusalSignal && signal ? AbortSignal.any([signal, refusalSignal]) : (signal ?? refusalSignal);
+			await this.#maintenance.maintainContextMidRun(messages, maintenanceSignal, context);
 		});
 		this.yieldQueue = new YieldQueue({
 			// A transition swaps the transcript under the agent: hold idle deliveries until it
@@ -4997,7 +5008,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	enableIdleMaintenance(options: IdleMaintenanceOptions = {}): void {
 		if (this.#isDisposed || this.#idleMaintenance) return;
-		const maintenance = new IdleMaintenance(this, options);
+		const maintenance = new IdleMaintenance(this, {
+			...options,
+			isBlocked: () => this.#refusedRunHolds() || options.isBlocked?.() === true,
+		});
 		this.#idleMaintenance = maintenance;
 		this.addDisposer(() => maintenance.dispose());
 	}
@@ -12063,9 +12077,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		const extensionRequest = options?.extensionRequest;
+		if (extensionRequest && this.#holdsAfterRefusal(options.origin)) {
+			throw new Error("An extension's compaction after a refused request waits for your next request.");
+		}
 		return this.#inLogContext(async () => {
 			await this.applyPendingPrompt("stored prompt compact");
-			return this.#maintenance.compact(customInstructions, options);
+			return this.#maintenance.compact(customInstructions ?? extensionRequest?.instructions, options);
 		});
 	}
 
@@ -12076,6 +12094,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Trigger idle compaction through the automatic maintenance flow. */
 	async runIdleCompaction(): Promise<void> {
+		if (this.#refusedRunHolds()) return;
 		// A pending async wake means the session is waiting, not idle: a
 		// background job (bash/task) owned by this agent re-wakes the loop when it
 		// completes, and the async-result delivery continues the run. Idle
@@ -13252,7 +13271,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							options?.onPromptAdmitted?.();
 						}
 					: options?.onPromptAdmitted;
-				const command = await this.#tryExecuteExtensionCommand(text, onRouted);
+				const command = await this.#tryExecuteExtensionCommand(text, onRouted, releasesWithheld);
 				if (command) {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
@@ -14996,34 +15015,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Try to execute an extension command: undefined when no command matches, else whether its handler ran or threw.
-	 * `onRouted` fires once the command is found, before its handler runs.
+	 * `onRouted` fires once the command is found, before its handler runs. A command an explicit prompt runs
+	 * (`userInvoked`) is new input of the user's: what it sends while it runs may start a fresh run after a refused one.
 	 */
-	async #tryExecuteExtensionCommand(text: string, onRouted?: () => void): Promise<"ran" | "failed" | undefined> {
-		if (!this.#extensionRunner) return undefined;
+	async #tryExecuteExtensionCommand(
+		text: string,
+		onRouted?: () => void,
+		userInvoked = false,
+	): Promise<"ran" | "failed" | undefined> {
+		const runner = this.#extensionRunner;
+		if (!runner) return undefined;
 
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
-		const command = this.#extensionRunner.getCommand(commandName);
+		const command = runner.getCommand(commandName);
 		if (!command) return undefined;
 		onRouted?.();
 
 		// Get command context from extension runner (includes session control methods)
-		const ctx = this.#extensionRunner.createCommandContext();
+		const ctx = runner.createCommandContext();
+		const run = () => runner.runScoped(() => command.handler(args, ctx));
+		const scope = userInvoked ? { session: this, live: true } : undefined;
 
 		try {
-			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
+			await (scope ? userCommandScope.run(scope, run) : run());
 			return "ran";
 		} catch (err) {
 			// Emit error via extension runner
-			this.#extensionRunner.emitError({
+			runner.emitError({
 				extensionPath: `command:${commandName}`,
 				event: "command",
 				error: caughtValueText(err),
 			});
 			return "failed";
+		} finally {
+			if (scope) scope.live = false;
 		}
 	}
 
@@ -16038,8 +16067,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#scheduledHiddenNextTurnGeneration = generation;
 		const scheduledStopState = this.#agentRunStopState;
+		// A refused run's continuation is dropped as one whose setup failed: the run's end settles terminal.
+		const dropForRefusal = (): void => {
+			if (this.#scheduledHiddenNextTurnGeneration === generation) {
+				this.#scheduledHiddenNextTurnGeneration = undefined;
+			}
+			const end = scheduledStopState.hiddenContinuationEnd;
+			if (end?.promptSequence === this.#promptSequence) end.dropped = true;
+		};
 		this.#schedulePostPromptTask(
 			async () => {
+				// A trigger sent while a run streams takes its turn once that run ends; an automatic one starts none if
+				// that run accepted its refusal meanwhile.
+				if (!freshRun && this.agent.state.isStreaming) {
+					await this.agent.waitForIdle();
+					if (firstRunRefusal(scheduledStopState) !== undefined) {
+						dropForRefusal();
+						return;
+					}
+				}
 				if (this.#scheduledHiddenNextTurnGeneration === generation) {
 					this.#scheduledHiddenNextTurnGeneration = undefined;
 				}
@@ -16065,12 +16111,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				generation,
 				freshRun: freshRun ? true : undefined,
 				onSkip: reason => {
-					if (this.#scheduledHiddenNextTurnGeneration === generation) {
+					if (reason === "refused") dropForRefusal();
+					else if (this.#scheduledHiddenNextTurnGeneration === generation) {
 						this.#scheduledHiddenNextTurnGeneration = undefined;
 					}
-					// A refused run's continuation is dropped as one whose setup failed: the run's end settles terminal.
-					const end = scheduledStopState.hiddenContinuationEnd;
-					if (reason === "refused" && end?.promptSequence === this.#promptSequence) end.dropped = true;
 				},
 			},
 		);
@@ -16516,6 +16560,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Whether the latest run ended on an accepted refusal. Work the session would start on its own until the next
+	 * explicit request (idle compaction, the idle recap) is then an automatic act of the refused run, and waits: the
+	 * next run's stop state ends the hold.
+	 */
+	#refusedRunHolds(): boolean {
+		const stopState = this.#agentRunStopState;
+		return stopState.runEnded === true && firstRunRefusal(stopState) !== undefined;
+	}
+
+	/**
+	 * Whether input from inside the session that asks for work once the latest run is over waits for the next explicit
+	 * request: a custom message's turn (held as a pending next-turn message) or an extension's compaction (not
+	 * started). It does after a refused run ({@link #refusedRunHolds}) unless the input comes from outside the session
+	 * or from a command the user invoked while it runs. Input sent while the refused run still goes on keeps its own
+	 * eligibility.
+	 */
+	#holdsAfterRefusal(origin: InputOrigin | undefined): boolean {
+		const command = userCommandScope.getStore();
+		return this.#refusedRunHolds() && origin !== "outside" && !(command?.live === true && command.session === this);
+	}
+
 	async #dispatchCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
 		options:
@@ -16587,6 +16653,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
 			outcome.sessionClaimed = this.agent.state.isStreaming;
+			// The refused run's end (its own `agent_end` listeners) comes before the session is idle.
+			if (options?.triggerTurn && this.#holdsAfterRefusal(options.origin)) {
+				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
+				return false;
+			}
 			if (options?.deliverAs === "nextTurn") {
 				this.#queueHiddenNextTurnMessage(
 					normalizedAppMessage,
@@ -16640,7 +16711,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (options?.deliverAs === "nextTurn") {
 			if (options?.triggerTurn) {
-				if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
+				if (
+					(this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) ||
+					this.#holdsAfterRefusal(options.origin)
+				) {
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 					return false;
 				}
@@ -16713,7 +16787,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
-			if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
+			if (
+				(this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) ||
+				this.#holdsAfterRefusal(options.origin)
+			) {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
@@ -16769,7 +16846,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (options?.triggerTurn) {
-			if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
+			if (
+				(this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) ||
+				this.#holdsAfterRefusal(options.origin)
+			) {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}

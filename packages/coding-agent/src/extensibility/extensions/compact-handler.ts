@@ -12,14 +12,18 @@ interface CompactableSession {
 	compact(instructions?: string, options?: CompactOptions): Promise<unknown>;
 }
 
+/** An extension's `ctx.compact()` argument, marked as the extension's request ({@link CompactOptions.extensionRequest}). */
+export function extensionCompactOptions(instructionsOrOptions: string | CompactOptions | undefined): CompactOptions {
+	return typeof instructionsOrOptions === "string"
+		? { extensionRequest: { instructions: instructionsOrOptions } }
+		: { ...instructionsOrOptions, extensionRequest: {} };
+}
+
 export async function runExtensionCompact(
 	session: CompactableSession,
 	instructionsOrOptions: string | CompactOptions | undefined,
 ): Promise<void> {
-	const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
-	const options =
-		instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-	await session.compact(instructions, options);
+	await session.compact(undefined, extensionCompactOptions(instructionsOrOptions));
 }
 
 interface SetModelCapableSession {

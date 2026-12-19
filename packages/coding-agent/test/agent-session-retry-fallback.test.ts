@@ -12231,6 +12231,67 @@ describe("AgentSession retry fallback", () => {
 			]);
 		});
 
+		// The usage check's denial of a model call is its run's refusal. The run's stop hook still hears of its stop, but
+		// the hidden turn the hook's block asks for is an automatic continuation of the refused run. Failure mode: that
+		// turn starts after the refusal and sends a request.
+		it("starts no session_stop continuation for a run whose model call the usage check denied", async () => {
+			// Once armed: reserve for the drain's first check (it only holds), healthy for the run's route choice,
+			// reserve at the model call, healthy for every check after it.
+			let armed = false;
+			let reads = 0;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+				if (!armed) return usageHealthReport(false);
+				reads++;
+				return usageHealthReport(reads === 1 || reads === 3);
+			});
+			const sessionManager = SessionManager.inMemory();
+			const runtime = new ExtensionRuntime();
+			let blocked = 0;
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, "Guide."] }));
+					pi.on("session_stop", () => {
+						if (!armed || blocked > 0) return undefined;
+						blocked++;
+						return { decision: "block", reason: "Keep working on the follow-up." };
+					});
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"stop-blocker",
+			);
+			const { session, requested } = fallback({
+				settings: FAIL_CLOSED,
+				session: {
+					sessionManager,
+					extensionRunner: new ExtensionRunner(
+						[extension],
+						runtime,
+						tempDir.path(),
+						sessionManager,
+						modelRegistry,
+					),
+				},
+			});
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			armed = true;
+
+			await session.followUp("A user follow-up");
+			await session.waitForIdle();
+
+			const continued = session.messages.some(
+				message => message.role === "custom" && message.customType === "session-stop-continuation",
+			);
+			expect({ requested, trace: seen.trace, blocked, continued }).toEqual({
+				requested: [SONNET],
+				trace: ["agent_start"],
+				blocked: 1,
+				continued: false,
+			});
+		});
+
 		// A provider failure that only reads as a usage check's denial is the provider's own: nothing recorded a denial
 		// for its run. Failure mode: recovery reads the text as the check's denial, and the retry its 503 asks for never
 		// runs.

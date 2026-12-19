@@ -3449,6 +3449,8 @@ export class SessionMaintenance {
 		}
 
 		if (!persistedDeadEnd && !(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
+		// As above: the run can end (an abort, its accepted refusal) while the barrier awaits.
+		if (signal?.aborted || this.#host.isDisposed()) return;
 
 		// Promote to a larger-context sibling before compacting, mirroring the
 		// pre-prompt (runPrePromptCompactionIfNeeded) and post-turn threshold
