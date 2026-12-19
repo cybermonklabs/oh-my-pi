@@ -2116,6 +2116,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #withholdsQueuedMessage = (message: AgentMessage): boolean =>
 		this.#queuedMessageCohorts.get(message)?.withheld === true;
 	/**
+	 * Queued user messages, with their companions, that input from inside the session queued (`automatic`: an
+	 * extension's `sendUserMessage`, an inside or synthetic prompt): that input's, whatever their attribution, so a
+	 * refusal withholds them as it withholds what the agent queued itself ({@link #withholdAutomaticInput}).
+	 */
+	readonly #insideQueuedInput = new WeakSet<AgentMessage>();
+	/**
 	 * The agent's {@link Agent.onSteeringRefused}: the steering the refusal reached is withheld, and a next-run steer
 	 * ({@link #queuedMessageCohorts}, {@link #nextRunSteers}). Marked as the provider settles its submission, before
 	 * the run's end requeues a claimed message and before any settle or queue notification, so no run, drain or
@@ -11046,8 +11052,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * accepted its refusal: what is queued as it accepts it, and what TTSR queues for one of its messages afterwards.
 	 * That input is the refused run's, so no turn the session starts after the refusal (a drain of the user's untouched
 	 * input, a job's result) takes it; input queued after the refusal keeps its own eligibility. A user's prompt and its
-	 * companions are the user's input; a message already in a cohort keeps that cohort. Explicit input releases what
-	 * this withholds, as it releases the input a refused request reached.
+	 * companions are the user's input, unless input from inside the session queued them ({@link #insideQueuedInput});
+	 * a message already in a cohort keeps that cohort. Explicit input releases what this withholds, as it releases the
+	 * input a refused request reached.
 	 */
 	#withholdAutomaticInput(kept?: ReadonlySet<AgentMessage>): void {
 		let cohort: QueuedMessageCohort | undefined;
@@ -11056,8 +11063,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (
 					kept?.has(message) ||
 					this.#queuedMessageCohorts.has(message) ||
-					isUserAuthoredQueuedMessage(message) ||
-					isHiddenUserCompanion(message)
+					(!this.#insideQueuedInput.has(message) &&
+						(isUserAuthoredQueuedMessage(message) || isHiddenUserCompanion(message)))
 				)
 					continue;
 				cohort ??= {
@@ -15656,6 +15663,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.automatic,
 		);
 		if (!queued) return false;
+		if (options?.automatic) for (const message of queued) this.#insideQueuedInput.add(message);
 		if (options?.nextRun) {
 			for (const message of queued) this.#nextRunSteers.add(message);
 		}
@@ -15744,7 +15752,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (releasesWithheld) this.#releaseWithheldQueuedMessages();
 		for (const text of texts) {
 			const expandedText = expandPromptTemplate(text, [...this.#promptTemplates]);
-			this.#pushQueuedUserMessage(
+			const queued = this.#pushQueuedUserMessage(
 				"followUp",
 				[],
 				[{ type: "text", text: expandedText }],
@@ -15756,6 +15764,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				undefined,
 				true,
 			);
+			if (!releasesWithheld) for (const message of queued ?? []) this.#insideQueuedInput.add(message);
 		}
 		this.#scheduleIdleQueueDrain();
 	}

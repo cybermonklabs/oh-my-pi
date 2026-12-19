@@ -725,6 +725,95 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		});
 	});
 
+	/**
+	 * A session whose first request streams until input is queued, then accepts its refusal and fails. The input is
+	 * `NOTE`, queued after that request was built: sent through `pi.sendUserMessage` with `deliverAs` by an extension's
+	 * `message_start` listener of the streamed reply (synchronously, or from a timer it sets), or a person's follow-up
+	 * (`session.followUp`).
+	 */
+	async function queuedDuringRefusedRun(
+		sender: "listener" | "timer of a listener" | "person",
+		deliverAs: "followUp" | "steer" = "followUp",
+	) {
+		const NOTE = "INPUT-QUEUED-DURING-THE-RUN";
+		const sessionManager = SessionManager.inMemory();
+		const runtime = new ExtensionRuntime();
+		const queued = Promise.withResolvers<void>();
+		let armed = sender !== "person";
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("message_start", event => {
+					if (!armed || event.message.role !== "assistant") return;
+					armed = false;
+					const send = () => pi.sendUserMessage(NOTE, { deliverAs }).then(() => queued.resolve());
+					if (sender === "listener") void send();
+					else setTimeout(() => void send(), 0);
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"queued-during-run",
+		);
+		const { session, requests } = createSession({
+			sessionManager,
+			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+			respond: (current, count) => {
+				if (count > 1) return reply("Answered");
+				const recordRefusal = current.primaryRunRefusalRecorder();
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => stream.push({ type: "start", partial: assistant([]) }));
+				void (async () => {
+					if (sender === "person") await current.followUp(NOTE);
+					else await queued.promise;
+					recordRefusal(REFUSAL);
+					stream.push({ type: "error", reason: "error", error: assistant([], "error") });
+				})();
+				return stream;
+			},
+		});
+		await initializeExtensions(session, {
+			mode: "rpc",
+			drainSends: false,
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+		return { session, requests, NOTE };
+	}
+
+	// An extension's user message queued while the run streams is the extension's input, whatever its attribution: once
+	// the run ends on an accepted refusal it stays queued and withheld, and the next explicit prompt carries it once.
+	// Failure mode: the queued drain takes it as the person's untouched input and starts a model call.
+	it.each([
+		["listener", "followUp"],
+		["listener", "steer"],
+		["timer of a listener", "followUp"],
+		["timer of a listener", "steer"],
+	] as const)("withholds an extension's %s user message (%s) queued during the refused run", async (sender, as) => {
+		const { session, requests, NOTE } = await queuedDuringRefusedRun(sender, as);
+		const queued = session.getQueuedMessages();
+		expect({
+			requests: requests.length,
+			queued: [...queued.steering, ...queued.followUp].filter(text => text === NOTE).length,
+		}).toEqual({ requests: 1, queued: 1 });
+
+		await session.prompt("Go on");
+		await session.waitForIdle();
+		expect(requests.slice(1).join("\n").split(NOTE).length - 1).toBe(1);
+	});
+
+	// Control: a person's follow-up queued while the run streams is their input, untouched by the refused request: the
+	// queued drain still delivers it in a fresh run (plan v87).
+	it("still delivers a person's follow-up queued during the refused run in a fresh run", async () => {
+		const { requests, NOTE } = await queuedDuringRefusedRun("person");
+		expect({ requests: requests.length, carried: requests[1]?.includes(NOTE) }).toEqual({
+			requests: 2,
+			carried: true,
+		});
+	});
+
 	// The prompt path holds every prompt from inside the session after the refused run: the shape an extension's plan
 	// review pick or refinement, its `sendUserInput` and its prompt to another agent submit (`origin: "inside"`). Idle or
 	// while the refused run's end still holds the session, the prompt waits for the next explicit prompt. Failure mode:
