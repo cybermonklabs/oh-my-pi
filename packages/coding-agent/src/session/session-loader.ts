@@ -69,7 +69,7 @@ import {
 } from "./session-title-slot";
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
-import { rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
+import { hashedStoredLine, rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
 
 const LF = new Uint8Array([0x0a]);
 
@@ -281,7 +281,11 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 				return;
 			}
 			byteAt += Buffer.byteLength(body.slice(rangedThrough, lineStart), "utf8");
-			const range = { start: byteAt, bytes: Buffer.byteLength(body.slice(lineStart, lineEnd), "utf8") };
+			const range = hashedStoredLine(
+				byteAt,
+				Buffer.byteLength(body.slice(lineStart, lineEnd), "utf8"),
+				body.slice(lineStart, newline === -1 ? body.length : newline),
+			);
 			rememberStoredSessionLine(entry as FileEntry, range);
 			previousLine = { start: lineStart, end: lineEnd, range };
 			rangedThrough = lineEnd;
@@ -562,7 +566,7 @@ export async function visitSessionSuffix(
 			malformedRecords++;
 			return;
 		}
-		rememberStoredSessionLine(entry, { start: offset, bytes: line.byteLength + (terminated ? 1 : 0) });
+		rememberStoredSessionLine(entry, hashedStoredLine(offset, line.byteLength + (terminated ? 1 : 0), line));
 		visit(entry, offset);
 	};
 	try {
@@ -893,7 +897,10 @@ class TranscriptRecordParser {
 					const lineEnd = newline === -1 ? input.length : newline + 1;
 					const from = this.#bytesConsumed + consumed + lineStart;
 					const to = Math.min(this.#bytesReceived, this.#bytesConsumed + consumed + lineEnd);
-					rememberStoredSessionLine(value as FileEntry, { start: from, bytes: to - from });
+					rememberStoredSessionLine(
+						value as FileEntry,
+						hashedStoredLine(from, to - from, input.subarray(lineStart, newline === -1 ? input.length : newline)),
+					);
 				});
 				for (const value of values) {
 					if (this.recordsSeen >= this.#maxRecords) {

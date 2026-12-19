@@ -1,9 +1,10 @@
 /**
- * `core.usage` keeps every origin its totals counted, and a record stores them packed (`packOrigins` in
- * session-usage.ts): the set decodes to the same origins, the same set packs to the same bytes whatever order it was
- * counted in, and the usage totals of a partial resume on file storage, SQLite and PostgreSQL equal a full open's for
- * each way a later copy names an origin before the cut. Each session gives that origin the smallest id an entry can
- * have ({@link ORIGIN}), so a set that loses its smallest id counts the copy a second time.
+ * `core.usage` keeps the origins its totals counted, numbered in the order it counted them, and a record stores the
+ * newest two buckets of them packed (`packOrigins` in session-usage.ts): each bucket decodes to the same origins, the
+ * same set packs to the same bytes whatever order it was counted in, and the usage totals of a partial resume on file
+ * storage, SQLite and PostgreSQL equal a full open's for each way a later copy names an origin before the cut. Each
+ * session gives that origin the smallest id an entry can have ({@link ORIGIN}), so a set that loses its smallest id
+ * counts the copy a second time.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -32,8 +33,9 @@ import {
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	entryUsage,
-	type PackedOrigins,
+	type PackedOriginBuckets,
 	packOrigins,
+	USAGE_ORIGIN_BUCKET,
 	USAGE_ORIGIN_STORED_BYTES,
 	unpackOrigins,
 	usageReducer,
@@ -475,17 +477,36 @@ describe("packed usage origins", () => {
 		expect(unpackOrigins({ ...packed, other: ["0000abcd"] })).toBeUndefined();
 		const bounded = usageReducer.bound!(usageReducer.init(), 0);
 		expect(usageReducer.validate(bounded)).toBe(true);
-		expect(usageReducer.validate({ ...bounded, origins: { ...packed, count: packed.count + 1 } })).toBe(false);
+		const counted = usageReducer.init();
+		for (const id of randomIds(100)) usageReducer.step(counted, usageRow(id, 0.125), { onPath: false });
+		const stored = usageReducer.bound!(counted, 0);
+		const { newer } = stored.origins as PackedOriginBuckets;
+		expect(usageReducer.validate(stored)).toBe(true);
+		expect(usageReducer.validate({ ...stored, origins: { older: newer, newer } })).toBe(false);
+		expect(usageReducer.validate({ ...stored, origins: { older: newer, newer: packOrigins([]) } })).toBe(false);
+		expect(
+			usageReducer.validate({ ...stored, origins: { older: packOrigins([]), newer: packOrigins(randomIds(99)) } }),
+		).toBe(false);
+		expect(usageReducer.validate({ ...stored, counted: 101 })).toBe(false);
+		expect(usageReducer.validate({ ...stored, dropped: 1 })).toBe(false);
 	});
 
-	it("are stored in at most USAGE_ORIGIN_STORED_BYTES each at 10,000 origins", () => {
+	it("keep the newest two buckets, each origin in at most USAGE_ORIGIN_STORED_BYTES, at 10,000 origins", () => {
 		const state = usageReducer.init();
-		for (const id of randomIds(10_000)) usageReducer.step(state, usageRow(id, 0.125), { onPath: false });
+		const ids = randomIds(10_000);
+		for (const id of ids) usageReducer.step(state, usageRow(id, 0.125), { onPath: false });
 		const bounded = usageReducer.bound!(state, 0);
-		const none: PackedOrigins = packOrigins([]);
+		const { older, newer } = bounded.origins as PackedOriginBuckets;
+		const newest = Math.floor(ids.length / USAGE_ORIGIN_BUCKET);
+		expect(Object.keys(unpackOrigins(older)!).sort()).toEqual(
+			ids.slice((newest - 1) * USAGE_ORIGIN_BUCKET, newest * USAGE_ORIGIN_BUCKET).sort(),
+		);
+		expect(Object.keys(unpackOrigins(newer)!).sort()).toEqual(ids.slice(newest * USAGE_ORIGIN_BUCKET).sort());
+		const none = { older: packOrigins([]), newer: packOrigins([]) };
+		const kept = ids.length - (newest - 1) * USAGE_ORIGIN_BUCKET;
 		const stored = encodeReducerState(bounded).length - encodeReducerState({ ...bounded, origins: none }).length;
-		console.log(`USAGE_ORIGINS ${JSON.stringify({ origins: 10_000, stored, perOrigin: stored / 10_000 })}`);
-		expect(stored).toBeLessThanOrEqual(USAGE_ORIGIN_STORED_BYTES * 10_000);
+		console.log(`USAGE_ORIGINS ${JSON.stringify({ origins: ids.length, kept, stored, perOrigin: stored / kept })}`);
+		expect(stored).toBeLessThanOrEqual(USAGE_ORIGIN_STORED_BYTES * kept);
 	});
 
 	it("fold on from a bounded state through a JSON round trip as from every entry, across the cut", () => {
@@ -539,7 +560,9 @@ for (const kind of STORES) {
 				const compaction = full.getEntries().findLast(entry => entry.type === "compaction")!;
 				const record = (opened.getEntry(compaction.id) as CompactionEntry | undefined)?.resume;
 				if (!record) throw new Error("Expected the partial open to hold the compaction's record");
-				const { origins } = decodeReducerState(record.reducers, usageReducer.id) as { origins: PackedOrigins };
+				const { origins } = decodeReducerState(record.reducers, usageReducer.id) as {
+					origins: PackedOriginBuckets;
+				};
 				const all = full.getEntries();
 				const before = all.slice(
 					0,
@@ -547,7 +570,8 @@ for (const kind of STORES) {
 				);
 				const counted = new Set(before.flatMap(entry => (entryUsage(entry) ? [entry.copyOf ?? entry.id] : [])));
 				expect(counted.has(ORIGIN)).toBe(true);
-				expect(Object.keys(unpackOrigins(origins) ?? {}).sort()).toEqual([...counted].sort());
+				expect(Object.keys(unpackOrigins(origins.older) ?? {})).toEqual([]);
+				expect(Object.keys(unpackOrigins(origins.newer) ?? {}).sort()).toEqual([...counted].sort());
 			}, 60_000);
 		}
 

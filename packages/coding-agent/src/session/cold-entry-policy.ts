@@ -24,7 +24,7 @@ import {
 	MEMORY_RECALL_MESSAGE_TYPE,
 } from "../memory-backend/recall-entry";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
-import { getReadableCompactionEntry, isRolloverRequestEntry } from "./session-context";
+import { compactionRolloverRequest, getReadableCompactionEntry } from "./session-context";
 import {
 	type CompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
@@ -611,7 +611,7 @@ export function readCompactions(path: readonly SessionEntry[], model: Model | un
  * in memory: `COLD_APPROVED_PLAN_FILE` in cold-message.ts), the notebook revisions every
  * context build reads ({@link contextNotesEntriesRead}), and the request the
  * context of an `experimental-context-rollover` compaction takes from before
- * its kept entries ({@link rolloverRequest}), for each of `compactions`.
+ * its kept entries ({@link compactionRolloverRequest}), for each of `compactions`.
  */
 export function entriesKeptWholeOnPath(path: readonly SessionEntry[], compactions: ReadCompactions): Set<SessionEntry> {
 	const kept = new Set<SessionEntry>(contextNotesEntriesRead(path));
@@ -640,32 +640,6 @@ export function entriesKeptWholeOnPath(path: readonly SessionEntry[], compaction
 		if (request !== -1) kept.add(path[request]!);
 	}
 	return kept;
-}
-
-/**
- * Index in `path` of the request the model context of `compaction`, at
- * `compactionIndex` on `path` (`path.length` for one not appended yet), takes
- * from before its kept entries, as `buildSessionContext` recovers it for an
- * `experimental-context-rollover` compaction: the newest request
- * ({@link isRolloverRequestEntry}) between the newest `/clear` boundary and
- * the compaction, when it lies before `firstKeptEntryId`. -1 for any other
- * compaction, and when a `/clear` boundary after the compaction starts the
- * context instead.
- */
-export function compactionRolloverRequest(
-	path: readonly SessionEntry[],
-	compaction: CompactionEntry,
-	compactionIndex: number,
-): number {
-	if (!isRecord(compaction.details) || compaction.details.kind !== "experimental-context-rollover") return -1;
-	const resetIndex = path.findLastIndex(entry => entry.type === "reset_boundary");
-	if (resetIndex > compactionIndex) return -1;
-	const firstKeptIndex = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-	for (let index = compactionIndex - 1; index > resetIndex; index--) {
-		if (!isRolloverRequestEntry(path[index]!)) continue;
-		return index < firstKeptIndex ? index : -1;
-	}
-	return -1;
 }
 
 /**

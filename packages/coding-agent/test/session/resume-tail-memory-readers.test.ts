@@ -2,20 +2,25 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	appendClaimCount,
+	appendDocumentEntities,
 	appendDocumentId,
 	persistAppendClaim,
 	persistAppendMarker,
 } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import {
-	FIRST_APPEND_PAST_KEPT_RESULTS,
+	MEMORY_ENTITIES_BEFORE_UNION,
+	MEMORY_ENTITIES_REFUSED,
+	MEMORY_ENTITIES_UNSETTLED,
+	MEMORY_FIRST_APPEND,
 	MEMORY_TRANSCRIPT_RANGE_LIMIT,
 	memoryTranscriptReducer,
-	memoryTranscriptBodyDigest,
 	memoryTranscriptSettings,
 	memoryTranscriptWindow,
 	readMemoryTranscript,
 	type MemoryTranscriptState,
 } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
+import type { AppendExtractOptions } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { persistRetainedThrough, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import type { HindsightConversationTracking } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
@@ -33,13 +38,21 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	decodeReducerState,
 	encodeReducerState,
+	entriesStreamReader,
 	fullReadSessionReducer,
 	pastReducerBound,
 	readSessionReducer,
 	registerSessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { loadSessionReducers } from "@oh-my-pi/pi-coding-agent/session/session-reducer-loaders";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	addStoredLineTerm,
+	hashedStoredLine,
+	storedLineHash,
+	storedLineTerm,
+} from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistantMessage,
@@ -160,7 +173,12 @@ interface Fixture {
 	scope: string;
 }
 
-async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
+/**
+ * Five turns of `engine`'s session and a compaction that keeps turn 5 on. In `append` mode turn 2's append writes its
+ * claim and marker; the marker carries the document's entity union as this release's writer computes it, or with
+ * `olderMarker` none, as markers written before the union existed.
+ */
+async function fixture(engine: Engine, mutation?: Mutation, olderMarker = false): Promise<Fixture> {
 	await initSettings(engine);
 	const dir = directory();
 	const storage = new FileSessionStorage();
@@ -244,6 +262,10 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 				openOperationCodes: [],
 				replaceNext: false,
 				refused: false,
+				...(!olderMarker && {
+					entities: appendDocumentEntities(manager.getEntries(), scope, document, []),
+					entityClaims: appendClaimCount(manager.getEntries(), scope, document),
+				}),
 			});
 		}
 	}
@@ -435,33 +457,14 @@ function hindsightReader(engine: Exclude<Engine, "mnemopi">, manager: SessionMan
 }
 
 /**
- * The global settings of the reused-call session: append mode, a first append's 2 turns, no overlap, and a recall
- * query of 4 turns, which makes the record keep 2 turns before the first-append reach.
+ * Seven turns in `append` mode, with no retain yet, and a compaction that keeps turn 7 on. Turns 1 and 2 each `write`
+ * a file, under the call ids `call-a` and `call-b`, whose results name `out-a.ts` and `out-b.ts`. Turn 4 calls `call-b`
+ * again and turn 6 calls `call-a` again, neither with a result, as an interrupted call leaves it, so a whole read gives
+ * each of them its call's earlier result: a first append reads its window's results from the session's start.
  */
-const REUSED_CALL_SETTINGS = {
-	...settingsFor("hindsight-append"),
-	"hindsight.recallContextTurns": 4,
-	"mnemopi.recallContextTurns": 4,
-};
-
-interface ReusedCallFixture extends Pick<Fixture, "dir" | "file" | "bytes" | "compaction"> {
-	/** Turn 1's result of `call-a`, which names `out-a.ts`. */
-	resultA: string;
-	/** Turn 2's result of `call-b`, which names `out-b.ts`. */
-	resultB: string;
-}
-
-/**
- * Seven turns under {@link REUSED_CALL_SETTINGS}, with no retain yet, and a compaction that keeps turn 7 on. Turns 1
- * and 2 each `write` a file, under the call ids `call-a` and `call-b`, whose results name `out-a.ts` and `out-b.ts`.
- * Turn 4 calls `call-b` again and turn 6 calls `call-a` again, neither with a result, as an interrupted call leaves
- * it, so a whole read gives each of them its call's earlier result. The record keeps turns 3 on, and its first-append
- * reach is turn 5: it keeps `call-a`'s result, which turn 6 names at the reach or after it, and drops `call-b`'s, which
- * only turn 4, before the reach, names.
- */
-async function reusedCallFixture(): Promise<ReusedCallFixture> {
+async function reusedCallFixture(): Promise<Pick<Fixture, "dir" | "file" | "bytes" | "compaction">> {
 	resetSettingsForTest();
-	await Settings.init({ agentDir: directory().path(), inMemory: true, overrides: REUSED_CALL_SETTINGS });
+	await Settings.init({ agentDir: directory().path(), inMemory: true, overrides: settingsFor("hindsight-append") });
 	const dir = directory();
 	const storage = new FileSessionStorage();
 	const manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
@@ -472,15 +475,15 @@ async function reusedCallFixture(): Promise<ReusedCallFixture> {
 		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
 	/**
 	 * Turn `number`: its question and a `write` of `target` under `callId`; with `resolvedPath`, the call's result,
-	 * which names that file, and the answer; without it neither, as an interrupted call leaves it. The result's id.
+	 * which names that file, and the answer; without it neither, as an interrupted call leaves it.
 	 */
 	const writeTurn = (number: number, callId: string, target: string, resolvedPath?: string) => {
 		manager.appendMessage({ role: "user", content: question(number), timestamp: Date.now() });
 		manager.appendMessage(
 			assistantMessage([{ type: "toolCall", id: callId, name: "write", arguments: { path: target } }], "toolUse"),
 		);
-		if (resolvedPath === undefined) return undefined;
-		const result = manager.appendMessage({
+		if (resolvedPath === undefined) return;
+		manager.appendMessage({
 			role: "toolResult",
 			toolCallId: callId,
 			toolName: "write",
@@ -490,10 +493,9 @@ async function reusedCallFixture(): Promise<ReusedCallFixture> {
 			timestamp: Date.now(),
 		});
 		manager.appendMessage(assistantMessage([{ type: "text", text: `answer ${number}` }], "stop"));
-		return result;
 	};
-	const resultA = writeTurn(1, "call-a", "/work/first-a.ts", "/work/out-a.ts")!;
-	const resultB = writeTurn(2, "call-b", "/work/first-b.ts", "/work/out-b.ts")!;
+	writeTurn(1, "call-a", "/work/first-a.ts", "/work/out-a.ts");
+	writeTurn(2, "call-b", "/work/first-b.ts", "/work/out-b.ts");
 	turn(manager, 3);
 	writeTurn(4, "call-b", "/work/again-b.ts");
 	turn(manager, 5);
@@ -507,14 +509,7 @@ async function reusedCallFixture(): Promise<ReusedCallFixture> {
 	if (compaction?.type !== "compaction" || !file) throw new Error("Expected the reused-call session");
 	const bytes = await Bun.file(file).bytes();
 	await manager.close();
-	return {
-		dir,
-		file,
-		bytes,
-		compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry,
-		resultA,
-		resultB,
-	};
+	return { dir, file, bytes, compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry };
 }
 
 /** A Hindsight `append` state over `manager` that retains to bank `bankId`, a scope no record names, every `everyNTurns` turns. */
@@ -546,6 +541,50 @@ function fallbacksSince(before: Readonly<Record<string, number>>): Record<string
 		if (count !== (before[reason] ?? 0)) since[reason] = count - (before[reason] ?? 0);
 	}
 	return since;
+}
+
+/** The stored-line streams memory reads made since `before` ({@link SessionManager.reducerStreams}). */
+function streamsSince(before: Readonly<typeof SessionManager.reducerStreams>): typeof SessionManager.reducerStreams {
+	const now = SessionManager.reducerStreams;
+	return {
+		reads: now.reads - before.reads,
+		entries: now.entries - before.entries,
+		bytes: now.bytes - before.bytes,
+		windows: now.windows - before.windows,
+		milliseconds: now.milliseconds - before.milliseconds,
+		mismatches: now.mismatches - before.mismatches,
+		heldBytes: now.heldBytes,
+	};
+}
+
+/** The whole reads among `calls`, a `readChunks` spy's: chunked reads from the session's first byte. */
+function wholeReads(calls: readonly (readonly unknown[])[]): number {
+	return calls.filter(([, from]) => (from ?? 0) === 0).length;
+}
+
+/**
+ * Each stored-line stream of `storage` (a chunked read from past the session's first byte) as `around` gives it, from
+ * the chunks the storage gives; the spy records every chunked read.
+ */
+function aroundStreams(
+	storage: SessionStorage,
+	around: (chunks: AsyncIterable<SessionStorageChunk>) => AsyncIterable<SessionStorageChunk>,
+) {
+	const original = storage.readChunks!.bind(storage) as (
+		file: string,
+		from?: number,
+		view?: "stored",
+		maxBytes?: number,
+	) => AsyncIterable<SessionStorageChunk>;
+	return vi.spyOn(storage, "readChunks").mockImplementation(((
+		file: string,
+		from = 0,
+		view?: "stored",
+		maxBytes?: number,
+	) => {
+		const chunks = original(file, from, view, maxBytes);
+		return from > 0 ? around(chunks) : chunks;
+	}) as never);
 }
 
 for (const kind of MEMORY_STORES) {
@@ -614,19 +653,21 @@ for (const kind of MEMORY_STORES) {
 				const load = vi.spyOn(partial, "loadHistory");
 				const chunks = vi.spyOn(store.storage, "readChunks");
 				const warn = vi.spyOn(logger, "warn");
-				store.counter.start(true);
+				const streams = { ...SessionManager.reducerStreams };
 				await actual.recall(PROMPT);
-				const reads = store.counter.stop();
+				const streamed = streamsSince(streams);
 				expect(actual.queries()).toEqual(reference.queries());
 				expect(actual.queries().join("\n")).toContain("question 4:");
 				expect(actual.queries().join("\n")).toContain("answer 5");
-				const requested = ranges.mock.calls.map(([, , bytes]) => bytes);
-				expect(requested.length).toBeGreaterThan(0);
-				expect(reads.perCallBytes).toEqual(requested);
-				expect(reads.bytes).toBe(requested.reduce((sum, bytes) => sum + bytes, 0));
-				expect(reads.bytes).toBeLessThanOrEqual(MEMORY_TRANSCRIPT_RANGE_LIMIT);
-				expect(reads.bytes).toBeLessThan(data.bytes.byteLength);
-				expect(chunks).not.toHaveBeenCalled();
+				// One stream of the stored lines from the window's first user turn to the cut, in windows of at most the
+				// range limit; no line read by id, no whole read, and none of the bytes before the window.
+				expect(streamed.reads).toBe(1);
+				expect(streamed.mismatches).toBe(0);
+				expect(streamed.bytes).toBeGreaterThan(0);
+				expect(streamed.bytes).toBeLessThanOrEqual(streamed.windows * MEMORY_TRANSCRIPT_RANGE_LIMIT);
+				expect(streamed.bytes).toBeLessThan(data.bytes.byteLength - 1_600_000);
+				expect(ranges).not.toHaveBeenCalled();
+				expect(wholeReads(chunks.mock.calls)).toBe(0);
 				expect(load).not.toHaveBeenCalled();
 				expect(defectCount(warn.mock.calls)).toBe(0);
 				expect(partial.isHistoryLoaded()).toBe(false);
@@ -643,23 +684,57 @@ for (const kind of MEMORY_STORES) {
 				await reference.retain();
 				const load = vi.spyOn(partial, "loadHistory");
 				const warn = vi.spyOn(logger, "warn");
-				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				const chunks = vi.spyOn(store.storage, "readChunks");
 				const fallbacks = { ...SessionManager.historyFallbacks };
-				store.counter.start(true);
+				const streams = { ...SessionManager.reducerStreams };
 				await actual.retain();
-				const reads = store.counter.stop();
+				const streamed = streamsSince(streams);
 				expect(actual.transcripts()).toEqual(reference.transcripts());
 				expect(actual.transcripts().join("\n")).toContain("question 3:");
 				expect(actual.transcripts().join("\n")).toContain("answer 5");
 				expect(actual.position()).toBe(5);
-				expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
-				expect(reads.bytes).toBeLessThan(data.bytes.byteLength);
+				expect(streamed.reads).toBeGreaterThan(0);
+				expect(streamed.mismatches).toBe(0);
+				expect(streamed.bytes / streamed.reads).toBeLessThan(data.bytes.byteLength - 1_600_000);
+				expect(wholeReads(chunks.mock.calls)).toBe(0);
 				expect(load).not.toHaveBeenCalled();
 				expect(defectCount(warn.mock.calls)).toBe(0);
 				expect(fallbacksSince(fallbacks)).toEqual({});
 				expect(partial.isHistoryLoaded()).toBe(false);
 			});
 		}
+
+		it("hindsight-append over a marker written before markers carried their union reads the whole transcript once, then no byte before the cut", async () => {
+			const data = await fixture("hindsight-append", undefined, true);
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			const actual = await reader("hindsight-append", partial, data);
+			const reference = await reader("hindsight-append", full, data);
+			await reference.retain();
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const info = vi.spyOn(logger, "info");
+			const warn = vi.spyOn(logger, "warn");
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			await actual.retain();
+			const reason = pastReducerBound(memoryTranscriptReducer, MEMORY_ENTITIES_UNSETTLED).message;
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			// The append's entities need the claims the older marker settled: one planned whole read, under its own reason.
+			expect(fallbacksSince(fallbacks)).toEqual({ [reason]: 1 });
+			expect(wholeReads(chunks.mock.calls)).toBe(1);
+			expect(memoryReadReasons(info.mock.calls, PLANNED_WHOLE_READ)).toEqual([reason]);
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			// Its marker carries the union: the next append reads its entities without that read.
+			turn(partial, 6);
+			turn(full, 6);
+			await reference.retain();
+			chunks.mockClear();
+			const before = { ...SessionManager.historyFallbacks };
+			await actual.retain();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(fallbacksSince(before)).toEqual({});
+			expect(wholeReads(chunks.mock.calls)).toBe(0);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
 
 		it("Mnemopi's unawaited agent-start recall keeps its captured answer while a turn appends", async () => {
 			const data = await fixture("mnemopi");
@@ -672,18 +747,16 @@ for (const kind of MEMORY_STORES) {
 			const query = vi.spyOn(actual.state, "collectScopedRecallResults");
 			const arrived = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const original = store.storage.readBytesRange!.bind(store.storage);
 			let held = false;
-			vi.spyOn(store.storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
+			const chunks = aroundStreams(store.storage, async function* (stored) {
 				if (!held) {
 					held = true;
 					arrived.resolve();
 					await release.promise;
 				}
-				return original(file, start, bytes);
+				yield* stored;
 			});
 			const load = vi.spyOn(partial, "loadHistory");
-			const chunks = vi.spyOn(store.storage, "readChunks");
 			const warn = vi.spyOn(logger, "warn");
 			const pending = actual.start();
 			try {
@@ -701,7 +774,7 @@ for (const kind of MEMORY_STORES) {
 			expect(query.mock.calls[0]?.[0]).not.toContain("question 6:");
 			expect(partial.readReducer(memoryTranscriptReducer, {}).userTurns).toBe(6);
 			expect(load).not.toHaveBeenCalled();
-			expect(chunks).not.toHaveBeenCalled();
+			expect(wholeReads(chunks.mock.calls)).toBe(0);
 			expect(defectCount(warn.mock.calls)).toBe(0);
 			expect(partial.isHistoryLoaded()).toBe(false);
 		});
@@ -729,7 +802,7 @@ for (const kind of MEMORY_STORES) {
 		}
 
 		for (const mutation of ["patch-u4", "patch-u5", "prune-u4"] as const) {
-			it(`${mutation} replays a genuine pre-cut mutation in exact separate ranges, as a full open does`, async () => {
+			it(`${mutation} replays a genuine pre-cut mutation on the streamed window, as a full open does`, async () => {
 				const data = await fixture("hindsight-append", mutation);
 				expect(data.compaction.resume).toBeDefined();
 				const store = await newStore(kind);
@@ -752,47 +825,29 @@ for (const kind of MEMORY_STORES) {
 				const warn = vi.spyOn(logger, "warn");
 				const ranges = vi.spyOn(store.storage, "readBytesRange");
 				const chunks = vi.spyOn(store.storage, "readChunks");
-				store.counter.start(true);
+				const streams = { ...SessionManager.reducerStreams };
 				const answer = await readMemoryTranscript(partial, query);
-				const reads = store.counter.stop();
+				const streamed = streamsSince(streams);
 				expect(answer.appendWindow).toEqual(expected.appendWindow);
 				if (mutation === "prune-u4") {
 					const result = full.getEntry(data.turns[3]!.result);
-					if (!result) throw new Error("Expected the independently loaded pruned result");
 					expect(JSON.stringify(result)).toContain("U4 result pruned before the cut");
-					const state = decodeReducerState(
-						data.compaction.resume!.reducers,
-						memoryTranscriptReducer.id,
-					) as MemoryTranscriptState;
-					expect(state.items[result.id]?.digest).toBe(memoryTranscriptBodyDigest(result));
 				} else {
 					const named = answer.appendWindow!.find(entry => entry.entryId === data.turns[3]!.user);
 					expect(JSON.stringify(named)).toContain("patched U4 target");
 				}
-				if (mutation === "patch-u5") {
-					// The patch's line follows the window's last line, so one exact read covers both, with no gap byte.
-					const state = decodeReducerState(
-						data.compaction.resume!.reducers,
-						memoryTranscriptReducer.id,
-					) as MemoryTranscriptState;
-					const first = state.journal.findIndex(entry => entry.id === data.turns[2]!.user);
-					const last = state.journal.findIndex(entry => entry.id === data.turns[3]!.answer);
-					const patch = state.mutations.find(item => item.targets.includes(data.turns[3]!.user));
-					if (first === -1 || last === -1 || !patch) throw new Error("Expected the record's window and patch");
-					const ids = [...state.journal.slice(first, last + 1).map(entry => entry.id), patch.id];
-					const stored = ids.reduce((sum, id) => sum + state.items[id]!.line!.bytes, 0);
-					expect(ranges.mock.calls.map(([, , requested]) => requested)).toEqual([stored]);
-				} else {
-					expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
-				}
-				expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
-				expect(reads.bytes).toBeLessThan(100_000);
-				expect(chunks).not.toHaveBeenCalled();
+				// A record written ahead of its target, before the stream, is read by its own range; one inside the stream
+				// comes with it. Either way the stream reads its target's line again and applies the record to it.
+				expect(ranges.mock.calls.length).toBe(mutation === "patch-u5" ? 0 : 1);
+				expect(streamed.reads).toBe(1);
+				expect(streamed.mismatches).toBe(0);
+				expect(streamed.bytes).toBeLessThan(data.bytes.byteLength - 1_600_000);
+				expect(wholeReads(chunks.mock.calls)).toBe(0);
 				expect(defectCount(warn.mock.calls)).toBe(0);
 			});
 		}
 
-		it("patch-u4-twice applies two pre-cut patches of one field in file order, as a full open does", async () => {
+		it("patch-u4-twice applies a patch written ahead of its target and a streamed one in file order, as a full open does", async () => {
 			const data = await fixture("hindsight-append", "patch-u4-twice");
 			expect(data.compaction.resume).toBeDefined();
 			const target = data.turns[3]!.user;
@@ -800,10 +855,8 @@ for (const kind of MEMORY_STORES) {
 				data.compaction.resume!.reducers,
 				memoryTranscriptReducer.id,
 			) as MemoryTranscriptState;
-			// Both patches set U4's content before the cut, and the record keeps both, the older first.
-			const patches = state.mutations.filter(item => item.targets.includes(target));
-			expect(patches).toHaveLength(2);
-			expect(state.items[patches[0]!.id]!.line!.start).toBeLessThan(state.items[patches[1]!.id]!.line!.start);
+			// The older patch names U4 before U4 is written: the record keeps it. The newer one lies inside the window.
+			expect(state.mutations.filter(item => item.targets.includes(target))).toHaveLength(1);
 			const store = await newStore(kind);
 			const { partial, full } = await pair(data, store);
 			// A full open applies the records in file order: the newer patch's content stands.
@@ -825,22 +878,14 @@ for (const kind of MEMORY_STORES) {
 				query,
 			);
 			const warn = vi.spyOn(logger, "warn");
-			const ranges = vi.spyOn(store.storage, "readBytesRange");
 			const chunks = vi.spyOn(store.storage, "readChunks");
-			store.counter.start(true);
 			const answer = await readMemoryTranscript(partial, query);
-			const reads = store.counter.stop();
-			// The window reader answers from its own ranges only with the patches applied in file order: in another order
-			// U4's body disagrees with the record's digest, which reports a defect and answers from a full read.
 			expect(defectCount(warn.mock.calls)).toBe(0);
-			expect(chunks).not.toHaveBeenCalled();
+			expect(wholeReads(chunks.mock.calls)).toBe(0);
 			expect(answer.appendWindow).toEqual(expected.appendWindow);
 			const named = answer.appendWindow!.find(entry => entry.entryId === target);
 			expect(JSON.stringify(named)).toContain("patched U4 target");
 			expect(JSON.stringify(named)).not.toContain(OLDER_U4_PATCH);
-			expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
-			expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
-			expect(reads.bytes).toBeLessThan(100_000);
 		});
 
 		it("full-session Hindsight reads the prefix once into its own cache, then extends it without splicing manager history", async () => {
@@ -1030,60 +1075,17 @@ for (const kind of MEMORY_STORES) {
 			).toBeDefined();
 		});
 
-		it("a new scope's first append after the trim reads the kept result by its range, with no whole read, and answers as a full open does", async () => {
+		it("a new scope's first append reads the whole transcript once past the record's bound, then its next append no byte before the cut", async () => {
 			const data = await reusedCallFixture();
 			expect(data.compaction.resume).toBeDefined();
 			const store = await newStore(kind);
 			const { partial, full } = await pair(data, store);
-			// Another bank: a scope no record names, whose first append reads the last 2 turns, from turn 6.
-			const actual = appendProcess(partial, "bank-b", 2);
-			const reference = appendProcess(full, "bank-b", 2);
-			await reference.retain();
-			const fallbacks = { ...SessionManager.historyFallbacks };
-			const warn = vi.spyOn(logger, "warn");
-			const ranges = vi.spyOn(store.storage, "readBytesRange");
-			const chunks = vi.spyOn(store.storage, "readChunks");
-			const load = vi.spyOn(partial, "loadHistory");
-			await actual.retain();
-			expect(actual.transcripts()).toHaveLength(1);
-			expect(actual.transcripts()).toEqual(reference.transcripts());
-			// Turn 6's call takes its result from turn 1, as a whole read gives it.
-			expect(actual.transcripts()[0]).toContain("out-a.ts");
-			// No whole read: the exact ranges of the window's older entries and of the kept result, and nothing else.
-			expect(chunks).not.toHaveBeenCalled();
-			expect(load).not.toHaveBeenCalled();
-			expect(defectCount(warn.mock.calls)).toBe(0);
-			expect(fallbacksSince(fallbacks)).toEqual({});
-			expect(ranges.mock.calls.reduce((sum, [, , bytes]) => sum + bytes, 0)).toBeLessThan(100_000);
-			expect(partial.isHistoryLoaded()).toBe(false);
-			// The trim kept the result turn 6 names at the reach, and the window read it by its own range; it dropped the
-			// result that only turn 4, before the reach, names.
-			const state = decodeReducerState(
-				data.compaction.resume!.reducers,
-				memoryTranscriptReducer.id,
-			) as MemoryTranscriptState;
-			expect(state.toolResultsKept).toBeDefined();
-			expect(state.toolResults["call-a"]).toBe(data.resultA);
-			expect(state.toolResults["call-b"]).toBeUndefined();
-			expect(state.items[data.resultB]).toBeUndefined();
-			const kept = state.items[data.resultA]!.line!;
-			expect(
-				ranges.mock.calls.some(
-					([, start, bytes]) => start <= kept.start && kept.start + kept.bytes <= start + bytes,
-				),
-			).toBe(true);
-		});
-
-		it("a first append under a larger cadence than the record's, past its kept results, reads the whole transcript once, then its next append no byte before the cut", async () => {
-			const data = await reusedCallFixture();
-			const store = await newStore(kind);
-			const { partial, full } = await pair(data, store);
-			// Another bank under 4 turns, twice the record's 2: its first append reads from turn 4, whose call of `call-b`
-			// the record no longer answers.
+			// Another bank: a scope no record names, whose first append reads the last 4 turns, from turn 4, and their
+			// tool results from the session's start.
 			const actual = appendProcess(partial, "bank-c", 4);
 			const reference = appendProcess(full, "bank-c", 4);
 			await reference.retain();
-			const reason = pastReducerBound(memoryTranscriptReducer, FIRST_APPEND_PAST_KEPT_RESULTS).message;
+			const reason = pastReducerBound(memoryTranscriptReducer, MEMORY_FIRST_APPEND).message;
 			const fallbacks = { ...SessionManager.historyFallbacks };
 			const warn = vi.spyOn(logger, "warn");
 			const info = vi.spyOn(logger, "info");
@@ -1128,17 +1130,21 @@ for (const kind of MEMORY_STORES) {
 
 describe("memory refusal and later delivery", () => {
 	for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
-		it(`${engine} keeps its position on a real range-read refusal and later delivers each owed turn once`, async () => {
+		it(`${engine} keeps its position on a real stored-line read failure and later delivers each owed turn once`, async () => {
 			const data = await fixture(engine);
 			const store = await newStore({ kind: "file" });
 			const { partial } = await pair(data, store);
 			const actual = await reader(engine, partial, data);
 			const before = await store.storage.readText(store.target);
 			const warn = vi.spyOn(logger, "warn");
-			const original = store.storage.readBytesRange!.bind(store.storage);
-			vi.spyOn(store.storage, "readBytesRange")
-				.mockRejectedValueOnce(new Error("record-named body is temporarily unavailable"))
-				.mockImplementation(original);
+			let failed = false;
+			aroundStreams(store.storage, async function* (chunks) {
+				if (!failed) {
+					failed = true;
+					throw new Error("record-named body is temporarily unavailable");
+				}
+				yield* chunks;
+			});
 			await actual.retain();
 			expect(actual.position()).toBe(2);
 			expect(actual.transcripts()).toEqual([]);
@@ -1171,7 +1177,9 @@ describe("memory refusal and later delivery", () => {
 			const actual = await reader(engine, partial, data);
 			const before = await store.storage.readText(store.target);
 			const warn = vi.spyOn(logger, "warn");
-			vi.spyOn(store.storage, "readBytesRange").mockRejectedValue(new Error("recall body temporarily absent"));
+			aroundStreams(store.storage, () => ({
+				[Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new Error("recall body temporarily absent")) }),
+			}));
 			expect(await actual.recall(PROMPT)).toBeUndefined();
 			expect(actual.queries()).toEqual([]);
 			expect(actual.state.hasRecalledForFirstTurn).toBe(false);
@@ -1204,15 +1212,14 @@ describe("memory refusal and later delivery", () => {
 		const remembered = vi.spyOn(actual.state, "rememberInScope");
 		const arrived = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const original = store.storage.readBytesRange!.bind(store.storage);
 		let held = false;
-		vi.spyOn(store.storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
+		aroundStreams(store.storage, async function* (chunks) {
 			if (!held) {
 				held = true;
 				arrived.resolve();
 				await release.promise;
 			}
-			return original(file, start, bytes);
+			yield* chunks;
 		});
 		const current = SessionManager.inMemory(data.dir.path());
 		cleanup.push(() => current.close());
@@ -1241,21 +1248,23 @@ describe("memory refusal and later delivery", () => {
 		});
 	});
 
-	for (const damage of ["digest", "line-start", "line-size", "entry-id"] as const) {
+	for (const damage of ["cut-order", "line-start", "line-size", "entry-id"] as const) {
 		it(`${damage} disagreement reports one defect and uses one operation-local full read, never a persistent refusal`, async () => {
 			const data = await fixture("mnemopi");
 			const record = data.compaction.resume;
 			if (!record) throw new Error("Expected a valid source record");
 			const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
-			const id = data.turns[3]!.user;
-			if (damage === "digest") state.items[id]!.digest = "0".repeat(64);
+			// The recall's 3 turns start at turn 3's question, a kept user turn: the stream starts at its stored line.
+			const id = data.turns[2]!.user;
+			expect(state.userTurnIds).toContain(id);
+			if (damage === "cut-order") state.cutOrder = state.cutOrder! + 1;
 			if (damage === "line-start")
 				state.items[id]!.line = { ...state.items[id]!.line!, start: state.items[id]!.line!.start + 1 };
 			if (damage === "line-size")
 				state.items[id]!.line = { ...state.items[id]!.line!, bytes: state.items[id]!.line!.bytes - 1 };
 			if (damage === "entry-id") {
 				const replacement = "not-the-stored-entry";
-				state.journal.find(entry => entry.id === id)!.id = replacement;
+				state.userTurnIds = state.userTurnIds.map(turn => (turn === id ? replacement : turn));
 				state.items[replacement] = state.items[id]!;
 				delete state.items[id];
 			}
@@ -1304,7 +1313,7 @@ describe("memory refusal and later delivery", () => {
 		{
 			kind: "capability",
 			message: "Session memory range reader unavailable: whole read",
-			reason: "storage lacks an exact range reader",
+			reason: "storage lacks a chunked read from an offset",
 		},
 		{
 			kind: "byte-limit",
@@ -1316,8 +1325,10 @@ describe("memory refusal and later delivery", () => {
 			const data = await fixture("mnemopi");
 			const store = await newStore({ kind: "file" });
 			const { partial, full } = await pair(data, store);
+			// A store without a chunked read from an offset: the stream refuses at its read, and the operation reads the
+			// whole transcript once, as with a store without exact ranges.
 			if (refusal.kind === "capability") {
-				Object.defineProperty(store.storage, "readBytesRange", { value: undefined, configurable: true });
+				Object.defineProperty(store.storage, "readChunks", { value: undefined, configurable: true });
 			}
 			const now = refusal.kind === "admission" ? data.compaction.resume!.builtAt - 1 : Date.now();
 			const query = { recallTurns: 3 };
@@ -1629,7 +1640,11 @@ describe("SDK memory readers and range admission", () => {
 				metadataOnly: true,
 			}).retained;
 			const warn = vi.spyOn(logger, "warn");
-			vi.spyOn(store.storage, "readBytesRange").mockRejectedValue(new Error("SDK recall body temporarily absent"));
+			aroundStreams(store.storage, () => ({
+				[Symbol.asyncIterator]: () => ({
+					next: () => Promise.reject(new Error("SDK recall body temporarily absent")),
+				}),
+			}));
 			await opened.session.prompt("Complete this new user turn despite the missing older memory.");
 			await opened.session.waitForIdle();
 			expect(opened.requests).toHaveLength(1);
@@ -1768,8 +1783,13 @@ describe("SDK memory readers and range admission", () => {
 		expect(defectCount(warn.mock.calls)).toBe(0);
 	});
 
-	it("counts a genuinely over-limit generated window as an omitted record, rather than a false partial admission", async () => {
-		await initSettings("mnemopi");
+	it("keeps the record of a session whose stored lines pass the range limit, and recalls across them by one stream in windows of at most that limit", async () => {
+		resetSettingsForTest();
+		await Settings.init({
+			agentDir: directory().path(),
+			inMemory: true,
+			overrides: { ...settingsFor("mnemopi"), "mnemopi.recallContextTurns": 24 },
+		});
 		const dir = directory();
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
@@ -1793,18 +1813,731 @@ describe("SDK memory readers and range admission", () => {
 		const file = manager.getSessionFile();
 		if (compaction?.type !== "compaction" || !file) throw new Error("Expected the generated session");
 		expect(storage.statSync(file).size).toBeGreaterThan(MEMORY_TRANSCRIPT_RANGE_LIMIT);
-		expect(compaction.resume).toBeUndefined();
-		console.log(
-			`MEMORY_RANGE_LIMIT ${JSON.stringify({ generated: 1, rejected: 1, bound: MEMORY_TRANSCRIPT_RANGE_LIMIT })}`,
-		);
+		// The record names the recall window's first user turn by position, never its body.
+		expect(compaction.resume).toBeDefined();
 		await manager.close();
 		const opened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
 		cleanup.push(() => opened.close());
-		expect(opened.isHistoryLoaded()).toBe(true);
-		expect(
-			(await readMemoryTranscript(opened, { recallTurns: 1 })).recallMessages!.map(
-				message => message.content.split(":")[0],
-			),
-		).toEqual(["oversized window turn 24", "answer 24"]);
+		expect(opened.isHistoryLoaded()).toBe(false);
+		const chunks = vi.spyOn(storage, "readChunks");
+		const streams = { ...SessionManager.reducerStreams };
+		const recalled = (await readMemoryTranscript(opened, { recallTurns: 24 })).recallMessages!.map(
+			message => message.content.split(":")[0],
+		);
+		expect(recalled).toEqual(
+			Array.from({ length: 24 }, (_, index) => [`oversized window turn ${index + 1}`, `answer ${index + 1}`]).flat(),
+		);
+		const streamed = streamsSince(streams);
+		// The stretch from turn 1 to the cut passes the limit: no single read of it, two windows or more.
+		expect(streamed).toMatchObject({ reads: 1, mismatches: 0 });
+		expect(streamed.bytes).toBeGreaterThan(MEMORY_TRANSCRIPT_RANGE_LIMIT);
+		expect(streamed.windows).toBeGreaterThanOrEqual(2);
+		expect(wholeReads(chunks.mock.calls)).toBe(0);
+		expect(opened.isHistoryLoaded()).toBe(false);
 	}, 120_000);
+});
+
+describe("streamed memory reads after a real partial open", () => {
+	const SCOPE = retainScope();
+	const OPTIONS: AppendExtractOptions = { cwd: "/work", excludePatterns: [], editMode: "replace" as never };
+
+	async function useSettings(mode: "append" | "last-turn", overlapTurns: number, recallContextTurns: number) {
+		resetSettingsForTest();
+		await Settings.init({
+			agentDir: directory().path(),
+			inMemory: true,
+			overrides: {
+				"memory.backend": "hindsight",
+				"hindsight.retainMode": mode,
+				"hindsight.retainEveryNTurns": 1,
+				"hindsight.retainOverlapTurns": overlapTurns,
+				"hindsight.recallContextTurns": recallContextTurns,
+			},
+		});
+	}
+
+	/**
+	 * A session on file storage, behind 1.6 MB of padding no window reads, that `write` writes: it calls `compact` with
+	 * the entry the compaction keeps from. The stored bytes and the compaction, whose record a partial open reads.
+	 */
+	async function storedSession(
+		write: (manager: SessionManager, compact: (keptId: string) => Promise<void>) => Promise<void>,
+	): Promise<Pick<Fixture, "dir" | "file" | "bytes" | "compaction">> {
+		const dir = directory();
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		manager.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read", "write"] });
+		manager.appendModelChange("anthropic/claude-sonnet-4-6");
+		// On disk first, so a patch is appended as a record of its own rather than folded into its target's line.
+		await manager.ensureOnDisk();
+		for (let index = 0; index < 4; index++)
+			manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+		let compactionId = "";
+		await write(manager, async kept => {
+			await manager.flush();
+			compactionId = manager.appendCompaction("summary", undefined, kept, 100);
+			await manager.flush();
+		});
+		await manager.flush();
+		const file = manager.getSessionFile();
+		const compaction = manager.getEntry(compactionId);
+		if (compaction?.type !== "compaction" || !compaction.resume || !file) {
+			throw new Error("Expected a stored compaction with its record");
+		}
+		const bytes = await Bun.file(file).bytes();
+		await manager.close();
+		return { dir, file, bytes, compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry };
+	}
+
+	const user = (manager: SessionManager, text: string) =>
+		manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+	const reply = (manager: SessionManager, text: string) =>
+		manager.appendMessage(assistantMessage([{ type: "text", text }], "stop"));
+	/** A reply that calls `write` on `path` under the call id `id`. */
+	const call = (manager: SessionManager, id: string, path: string) =>
+		manager.appendMessage(
+			assistantMessage([{ type: "toolCall", id, name: "write", arguments: { path } }], "toolUse"),
+		);
+	/** The result of the `write` call `id`: it wrote `resolvedPath`. */
+	const result = (manager: SessionManager, id: string, resolvedPath: string) =>
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "write",
+			content: [{ type: "text", text: "written" }],
+			details: { resolvedPath },
+			isError: false,
+			timestamp: Date.now(),
+		});
+	/** An append claim of the scope's document, its window ending at `last`, with `files` as its entities. */
+	const claim = (manager: SessionManager, last: string, operation: string, files: string[]) =>
+		persistAppendClaim(manager, {
+			version: 1,
+			scopeCodes: toCodes(SCOPE),
+			lastEntryCodes: toCodes(last),
+			documentCodes: toCodes(appendDocumentId(manager.getSessionId(), SCOPE)),
+			operationCodes: toCodes(operation),
+			replace: false,
+			parts: [`the window of ${operation}`],
+			sourceTime: Date.now(),
+			sessionIdCodes: toCodes(manager.getSessionId()),
+			metadata: {},
+			entities: files.map(file => ({ text: file, type: "file" })),
+		});
+	/**
+	 * The marker of `operation`'s claim, with the document's entity union through `union[1]` claims where given, and the
+	 * operations `open` names as not yet final.
+	 */
+	const marker = (
+		manager: SessionManager,
+		last: string,
+		operation: string,
+		settled: { refused?: boolean; union?: [files: string[], claims: number]; open?: string[] },
+	) =>
+		persistAppendMarker(manager, {
+			version: 1,
+			scopeCodes: toCodes(SCOPE),
+			lastEntryCodes: toCodes(last),
+			documentCodes: toCodes(appendDocumentId(manager.getSessionId(), SCOPE)),
+			lastOperationCodes: toCodes(operation),
+			openOperationCodes: (settled.open ?? []).map(toCodes),
+			replaceNext: false,
+			refused: settled.refused ?? false,
+			...(settled.union && {
+				entities: settled.union[0].map(file => ({ text: file, type: "file" })),
+				entityClaims: settled.union[1],
+			}),
+		});
+	/** The ids each stream a memory-transcript read takes starts at, from now on. */
+	const streamStarts = (): string[] => {
+		const read = memoryTranscriptReducer.read;
+		const starts: string[] = [];
+		vi.spyOn(memoryTranscriptReducer, "read").mockImplementation((state, now, query, history, stream) =>
+			read.call(
+				memoryTranscriptReducer,
+				state,
+				now,
+				query,
+				history,
+				stream &&
+					(request => {
+						starts.push(request.firstId);
+						return stream(request);
+					}),
+			),
+		);
+		return starts;
+	};
+
+	it("streams an append window from the scope's position in windows, joining each call with its newest result, as a full open does", async () => {
+		await useSettings("append", 0, 1);
+		const data = await storedSession(async (manager, compact) => {
+			user(manager, "question 1");
+			const position = reply(manager, "answer 1");
+			claim(manager, position, "op-1", []);
+			marker(manager, position, "op-1", { union: [[], 1] });
+			call(manager, "c-1", "/work/a.ts");
+			// Its result lies windows after the call.
+			for (let n = 0; n < 12; n++) reply(manager, `filler ${n} ${"f".repeat(1_000)}`);
+			result(manager, "c-1", "/work/out-a.ts");
+			call(manager, "c-2", "/work/b.ts");
+			result(manager, "c-2", "/work/out-b1.ts");
+			const patched = reply(manager, "reply before its patch");
+			call(manager, "c-3", "/work/c.ts");
+			const pruned = result(manager, "c-3", "/work/out-c.ts");
+			await manager.patchEntries([
+				{ entryId: patched, message: { content: [{ type: "text", text: "patched reply" }] } },
+			]);
+			manager.appendCustomEntry("tool_result_prune", {
+				results: [{ entryId: pruned, notice: "pruned in the window", prunedAt: Date.now() }],
+			});
+			// Another branch inside the range: the reader is file-scoped, so a full read's window holds it too.
+			const main = manager.getLeafId()!;
+			manager.branch(patched);
+			reply(manager, "a reply on another branch");
+			manager.branch(main);
+			// The call id again: a full read joins both calls with this, its newest result.
+			call(manager, "c-2", "/work/b2.ts");
+			result(manager, "c-2", "/work/out-b2.ts");
+			// A call before the cut whose result lies in the tail.
+			call(manager, "c-tail", "/work/t.ts");
+			await compact(user(manager, "question 2"));
+			result(manager, "c-tail", "/work/out-t.ts");
+			reply(manager, "answer 2");
+		});
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const query = { scope: SCOPE, append: { everyNTurns: 1, options: OPTIONS } };
+		const now = Date.now();
+		const expected = fullReadSessionReducer(memoryTranscriptReducer, full.getEntries(), full.getBranch(), now, query);
+		const actions = expected.appendWindow!.flatMap(record =>
+			record.messages.filter(message => message.role === "action").map(message => message.content),
+		);
+		expect(actions).toEqual([
+			"write out-a.ts",
+			"write out-b2.ts",
+			"write out-c.ts",
+			"write out-b2.ts",
+			"write out-t.ts",
+		]);
+		expect(JSON.stringify(expected.appendWindow)).toContain("patched reply");
+		expect(JSON.stringify(expected.appendWindow)).toContain("a reply on another branch");
+		const chunks = vi.spyOn(store.storage, "readChunks");
+		const warn = vi.spyOn(logger, "warn");
+		const streams = { ...SessionManager.reducerStreams };
+		// Windows of 4 KiB, so the stretch since the position takes several.
+		const answer = await partial.readReducerWindow(
+			memoryTranscriptReducer,
+			query,
+			(state, asked) => ({ ...memoryTranscriptWindow(state, asked), byteLimit: 4096 }),
+			now,
+		);
+		const streamed = streamsSince(streams);
+		expect(answer.appendWindow).toEqual(expected.appendWindow);
+		expect(streamed).toMatchObject({ reads: 1, mismatches: 0 });
+		expect(streamed.windows).toBeGreaterThan(3);
+		expect(wholeReads(chunks.mock.calls)).toBe(0);
+		expect(defectCount(warn.mock.calls)).toBe(0);
+		expect(partial.isHistoryLoaded()).toBe(false);
+		// A stream that does not give the entries the record names (one short here) is refused with the typed error.
+		const stored = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		cleanup.push(() => stored.close());
+		await stored.loadHistory();
+		const { all, tail, tailPath } = recordTail(stored, data.compaction.id);
+		const stream = entriesStreamReader(all);
+		expect(
+			readSessionReducer(memoryTranscriptReducer, tail, tailPath, now, query, full.getSessionId(), undefined, stream)
+				.appendWindow,
+		).toEqual(expected.appendWindow);
+		expect(() =>
+			readSessionReducer(
+				memoryTranscriptReducer,
+				tail,
+				tailPath,
+				now,
+				query,
+				full.getSessionId(),
+				undefined,
+				request => stream(request).slice(1),
+			),
+		).toThrow(SessionHistoryNotLoadedError);
+	});
+
+	it("streams a window that starts before the scope's position from that window's own first user turn", async () => {
+		await useSettings("last-turn", 1, 3);
+		const questions: string[] = [];
+		const data = await storedSession(async (manager, compact) => {
+			for (let n = 1; n <= 4; n++) {
+				questions.push(user(manager, `question ${n}`));
+				const answer = reply(manager, `answer ${n}`);
+				if (n === 4) persistRetainedThrough(manager, SCOPE, answer, Date.now());
+			}
+			await compact(user(manager, "question 5"));
+			reply(manager, "answer 5");
+		});
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const retain = { everyNTurns: 1, overlapTurns: 1 };
+		const queries = [
+			// The position is answer 4: its overlap turn is question 4, before it.
+			{ scope: SCOPE, retain },
+			// A forced retain's 2 turns: question 5 after the cut, and question 4.
+			{ scope: SCOPE, retain: { ...retain, forced: true } },
+			// A recall of 3 turns, and the first retain of a scope with no position, read back to question 3.
+			{ recallTurns: 3 },
+			{ scope: "another-bank", retain },
+		];
+		const starts = streamStarts();
+		const fallbacks = { ...SessionManager.historyFallbacks };
+		for (const query of queries) {
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				Date.now(),
+				query,
+			);
+			const answer = await readMemoryTranscript(partial, query);
+			expect([answer.retainWindow, answer.recallMessages]).toEqual([expected.retainWindow, expected.recallMessages]);
+		}
+		expect(starts).toEqual([questions[3], questions[3], questions[2], questions[2]]);
+		expect(fallbacksSince(fallbacks)).toEqual({});
+		expect(partial.isHistoryLoaded()).toBe(false);
+	});
+
+	/** Three turns before the cut and one after, which a recall of 3 turns reads from the first on. */
+	async function recallSession() {
+		await useSettings("last-turn", 0, 3);
+		return storedSession(async (manager, compact) => {
+			user(manager, "original-text-one");
+			reply(manager, "answer-one");
+			user(manager, "original-text-two");
+			reply(manager, "answer-two");
+			await compact(user(manager, "original-text-three"));
+			reply(manager, "answer-three");
+		});
+	}
+	const recalled = async (manager: SessionManager, turns = 3) =>
+		(await readMemoryTranscript(manager, { recallTurns: turns })).recallMessages!.map(message => message.content);
+
+	// What another writer can leave in the stored lines a partial open streams: lines of the same lengths with other
+	// bytes, or two lines of one length in each other's place. The stream refuses them as a disagreement, which a
+	// whole read of the file as it is now answers, and reports.
+	const REWRITES = {
+		"one line's bytes changed, its length kept": (text: string) =>
+			text.replace("original-text-one", "rewritten-text-01"),
+		"two lines of one length traded places": (text: string) => {
+			const lines = text.split("\n");
+			const one = lines.findIndex(line => line.includes('"answer-one"'));
+			const two = lines.findIndex(line => line.includes('"answer-two"'));
+			expect(Buffer.byteLength(lines[one]!)).toBe(Buffer.byteLength(lines[two]!));
+			[lines[one], lines[two]] = [lines[two]!, lines[one]!];
+			return lines.join("\n");
+		},
+	};
+	for (const [shape, rewrite] of Object.entries(REWRITES)) {
+		it(`refuses a stream after the open where ${shape}`, async () => {
+			const data = await recallSession();
+			const store = await newStore({ kind: "file" });
+			const { partial } = await pair(data, store);
+			const text = rewrite(await Bun.file(store.target).text());
+			expect(Buffer.byteLength(text)).toBe(data.bytes.byteLength);
+			await Bun.write(store.target, text);
+			const now = await openFullReference(data.file, data.dir.path(), text);
+			cleanup.push(() => now.close());
+			const warn = vi.spyOn(logger, "warn");
+			const streams = { ...SessionManager.reducerStreams };
+			expect(await recalled(partial)).toEqual(await recalled(now));
+			expect(streamsSince(streams)).toMatchObject({ reads: 1, mismatches: 1 });
+			expect(defectCount(warn.mock.calls)).toBe(1);
+		});
+	}
+
+	it("refuses a stream across a whole rewrite by a clone that shares the session's journal", async () => {
+		const data = await recallSession();
+		const store = await newStore({ kind: "file" });
+		const { partial } = await pair(data, store);
+		const arrived = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let held = false;
+		aroundStreams(store.storage, async function* (stored) {
+			if (!held) {
+				held = true;
+				arrived.resolve();
+				await release.promise;
+			}
+			yield* stored;
+		});
+		const pending = recalled(partial);
+		await arrived.promise;
+		const clone = partial.cloneCurrentSession();
+		cleanup.push(() => clone.close());
+		await clone.loadHistory();
+		await clone.rewriteEntries();
+		release.resolve();
+		await expect(pending).rejects.toThrow(SessionHistoryNotLoadedError);
+	});
+
+	it("accepts a stream after the session grew by appends past the cut", async () => {
+		const data = await recallSession();
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		for (const manager of [partial, full]) {
+			user(manager, "original-text-four");
+			reply(manager, "answer-four");
+		}
+		await partial.flush();
+		const chunks = vi.spyOn(store.storage, "readChunks");
+		const streams = { ...SessionManager.reducerStreams };
+		expect(await recalled(partial, 4)).toEqual(await recalled(full, 4));
+		expect(await recalled(partial, 4)).toContain("original-text-one");
+		expect(streamsSince(streams)).toMatchObject({ mismatches: 0 });
+		expect(wholeReads(chunks.mock.calls)).toBe(0);
+		expect(partial.isHistoryLoaded()).toBe(false);
+	});
+
+	it("seals each stream start's proof of the stored lines to the cut, and extends it on the next record to the proof made from every line", async () => {
+		await useSettings("last-turn", 0, 3);
+		const dir = directory();
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		cleanup.push(() => manager.close());
+		await manager.ensureOnDisk();
+		for (let turn = 1; turn <= 2; turn++) {
+			user(manager, `question ${turn}`);
+			reply(manager, `answer ${turn}`);
+		}
+		await manager.flush();
+		const first = manager.appendCompaction("summary 1", undefined, user(manager, "question 3"), 100);
+		reply(manager, "answer 3");
+		user(manager, "question 4");
+		reply(manager, "answer 4");
+		await manager.flush();
+		const exact = vi.spyOn(memoryTranscriptReducer, "exact");
+		const second = manager.appendCompaction("summary 2", undefined, user(manager, "question 5"), 100);
+		expect(exact.mock.results.map(result => result.value)).toEqual([true]);
+		exact.mockRestore();
+		await manager.flush();
+		const bytes = await Bun.file(manager.getSessionFile()!).bytes();
+		/** The proof of the stored lines from byte `from` to byte `to`, made from every line the file holds. */
+		const proofOf = (from: number, to: number): number => {
+			let proof = 0;
+			for (let start = 0; start < to;) {
+				const newline = bytes.indexOf(0x0a, start);
+				const end = newline === -1 ? bytes.length : newline + 1;
+				if (start >= from) {
+					const hash = storedLineHash(hashedStoredLine(start, end - start, bytes.subarray(start, end - 1)))!;
+					proof = addStoredLineTerm(proof, storedLineTerm(start, end - start, hash));
+				}
+				start = end;
+			}
+			return proof;
+		};
+		const written = new TextDecoder()
+			.decode(bytes)
+			.split("\n")
+			.filter(line => line.includes('"type":"compaction"'))
+			.map(line => JSON.parse(line) as CompactionEntry);
+		for (const id of [first, second]) {
+			const record = written.find(entry => entry.id === id)!.resume!;
+			const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
+			const proven = Object.values(state.items).filter(item => item.proof !== undefined);
+			expect(proven.length).toBeGreaterThan(0);
+			for (const item of proven) expect(item.proof).toBe(proofOf(item.line!.start, state.proofEnd!));
+			// Where the bound writes it, whether the record was built from every entry or on the previous one: records
+			// compare as their stored text, so the two must encode alike.
+			const keys = Object.keys(state);
+			expect(keys[keys.indexOf("items") + 1]).toBe("proofEnd");
+		}
+	});
+
+	// One prune record naming every result, or a patch record of its own for each that replaces its text whole.
+	for (const mutation of ["pruned", "patched"] as const) {
+		it(`holds one stored chunk and one entry with its records at a time while it reads again adjacent ${mutation} results longer than its window`, async () => {
+			await useSettings("append", 0, 1);
+			const WINDOW = 64 * 1024;
+			const RESULT_CHARS = 40_000;
+			const RESULTS = 20;
+			const data = await storedSession(async (manager, compact) => {
+				user(manager, "question 1");
+				const position = reply(manager, "answer 1");
+				claim(manager, position, "op-1", []);
+				marker(manager, position, "op-1", { union: [[], 1] });
+				// One reply that calls `write` 20 times, then its results: adjacent stored lines of about 40 KB each.
+				manager.appendMessage(
+					assistantMessage(
+						Array.from({ length: RESULTS }, (_, n) => ({
+							type: "toolCall" as const,
+							id: `c-${n}`,
+							name: "write",
+							arguments: { path: `/work/f-${n}.ts` },
+						})),
+						"toolUse",
+					),
+				);
+				const results = Array.from({ length: RESULTS }, (_, n) =>
+					manager.appendMessage({
+						role: "toolResult",
+						toolCallId: `c-${n}`,
+						toolName: "write",
+						content: [{ type: "text", text: "r".repeat(RESULT_CHARS) }],
+						details: { resolvedPath: `/work/out-${n}.ts` },
+						isError: false,
+						timestamp: Date.now(),
+					}),
+				);
+				if (mutation === "pruned") {
+					manager.appendCustomEntry("tool_result_prune", {
+						results: results.map(entryId => ({ entryId, notice: "pruned", prunedAt: Date.now() })),
+					});
+				} else {
+					// Each result elided four times over, the last text winning: four large records name each one.
+					for (const text of ["p", "q", "s", "t"]) {
+						for (const entryId of results) {
+							await manager.patchEntries([
+								{ entryId, message: { content: [{ type: "text", text: text.repeat(RESULT_CHARS) }] } },
+							]);
+						}
+					}
+				}
+				await compact(user(manager, "question 2"));
+				reply(manager, "answer 2");
+			});
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const query = { scope: SCOPE, append: { everyNTurns: 1, options: OPTIONS } };
+			const now = Date.now();
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				now,
+				query,
+			);
+			expect(expected.appendWindow!.flatMap(record => record.files)).toHaveLength(RESULTS);
+			SessionManager.reducerStreams.heldBytes = 0;
+			const streams = { ...SessionManager.reducerStreams };
+			const answer = await partial.readReducerWindow(
+				memoryTranscriptReducer,
+				query,
+				(state, asked) => ({ ...memoryTranscriptWindow(state, asked), byteLimit: WINDOW }),
+				now,
+			);
+			expect(answer.appendWindow).toEqual(expected.appendWindow);
+			expect(streamsSince(streams)).toMatchObject({ reads: 1, mismatches: 0 });
+			// The results the records name, read again, pass the window many times over; held one chunk and one result with
+			// its records at a time, the stream stays within the window, its longest line and that line's records.
+			expect(RESULTS * RESULT_CHARS).toBeGreaterThan(10 * WINDOW);
+			const records = mutation === "patched" ? RESULT_CHARS + 1_024 : 4_096;
+			expect(SessionManager.reducerStreams.heldBytes).toBeLessThanOrEqual(WINDOW + RESULT_CHARS + 1_024 + records);
+		});
+	}
+
+	it("reads a replace's document text from the claims streamed from the document's first claim, as a full open does", async () => {
+		await useSettings("append", 0, 1);
+		let first = "";
+		const data = await storedSession(async (manager, compact) => {
+			user(manager, "question 1");
+			const a1 = reply(manager, "answer 1");
+			first = claim(manager, a1, "op-1", ["one.ts"]);
+			marker(manager, a1, "op-1", { union: [["one.ts"], 1] });
+			user(manager, "question 2");
+			const a2 = reply(manager, "answer 2");
+			claim(manager, a2, "op-2", ["two.ts"]);
+			// The bank refused the second window: a replace sends the text of every other claim.
+			marker(manager, a2, "op-2", { refused: true, union: [["one.ts"], 2] });
+			user(manager, "question 3");
+			const a3 = reply(manager, "answer 3");
+			claim(manager, a3, "op-3", ["three.ts"]);
+			marker(manager, a3, "op-3", { union: [["one.ts", "three.ts"], 3] });
+			await compact(user(manager, "question 4"));
+			reply(manager, "answer 4");
+		});
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const query = { scope: SCOPE, documentId: appendDocumentId(partial.getSessionId(), SCOPE), documentText: true };
+		const expected = fullReadSessionReducer(
+			memoryTranscriptReducer,
+			full.getEntries(),
+			full.getBranch(),
+			Date.now(),
+			query,
+		);
+		expect(expected.documentText).toBe(["the window of op-1", "the window of op-3"].join("\n\n"));
+		const starts = streamStarts();
+		const streams = { ...SessionManager.reducerStreams };
+		const answer = await readMemoryTranscript(partial, query);
+		expect([answer.documentText, answer.documentEntities]).toEqual([
+			expected.documentText,
+			expected.documentEntities,
+		]);
+		expect(starts).toEqual([first]);
+		expect(streamsSince(streams)).toMatchObject({ reads: 1, mismatches: 0 });
+		expect(partial.isHistoryLoaded()).toBe(false);
+	});
+
+	// A process stopped between the second claim and its marker, then made a third claim, whose union covers the second.
+	const ENTITY_CASES: [shape: string, fallback?: string][] = [
+		["an open claim a newer union covers"],
+		["an open claim a union covers, later refused", MEMORY_ENTITIES_REFUSED],
+		["an open claim a union covers, later accepted"],
+		["a claim a marker without its union settled", MEMORY_ENTITIES_UNSETTLED],
+		["an open claim past the newest union"],
+	];
+	for (const [shape, fallback] of ENTITY_CASES) {
+		it(`sends after a partial open the entities a full open's append sends: ${shape}`, async () => {
+			await useSettings("append", 0, 1);
+			const data = await storedSession(async (manager, compact) => {
+				user(manager, "question 1");
+				const a1 = reply(manager, "answer 1");
+				claim(manager, a1, "op-1", ["one.ts"]);
+				marker(manager, a1, "op-1", { union: [["one.ts"], 1] });
+				claim(manager, a1, "op-2", ["two.ts"]);
+				claim(manager, a1, "op-3", ["three.ts", "one.ts"]);
+				marker(manager, a1, "op-3", { union: [["one.ts", "two.ts", "three.ts"], 3] });
+				if (shape === "an open claim a union covers, later refused") marker(manager, a1, "op-2", { refused: true });
+				if (shape === "an open claim a union covers, later accepted") marker(manager, a1, "op-2", {});
+				if (shape === "a claim a marker without its union settled") {
+					claim(manager, a1, "op-4", ["four.ts"]);
+					marker(manager, a1, "op-4", {});
+				}
+				if (shape === "an open claim past the newest union") claim(manager, a1, "op-4", ["four.ts", "two.ts"]);
+				await compact(user(manager, "question 2"));
+				call(manager, "c-2", "/work/five.ts");
+				result(manager, "c-2", "/work/five.ts");
+				reply(manager, "answer 2");
+			});
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const appending = (manager: SessionManager) => {
+				const bank = new FakeBank();
+				const omp = new Process(manager, bank, {
+					retainMode: "append",
+					retainEveryNTurns: 1,
+					retainOverlapTurns: 0,
+					recallContextTurns: 1,
+				});
+				omp.state.lastRetainedTurn = 1;
+				cleanup.push(() => omp.state.dispose());
+				return { retain: () => omp.state.maybeRetainOnAgentEnd(), bank };
+			};
+			const reference = appending(full);
+			await reference.retain();
+			const actual = appending(partial);
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			await actual.retain();
+			const sent = (bank: FakeBank) => bank.requests.map(request => request.entities?.map(entity => entity.text));
+			expect(sent(reference.bank).length).toBeGreaterThan(0);
+			expect(sent(actual.bank)).toEqual(sent(reference.bank));
+			expect(fallbacksSince(fallbacks)).toEqual(
+				fallback === undefined ? {} : { [pastReducerBound(memoryTranscriptReducer, fallback).message]: 1 },
+			);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	// The newest marker leaves its operation open; a bank that has no record of it reports it lost.
+	for (const open of [false, true]) {
+		it(`takes after a partial open the full open's append state and update mode for a document with earlier settled claims${open ? ", its newest operation open" : ""}`, async () => {
+			await useSettings("append", 0, 1);
+			const data = await storedSession(async (manager, compact) => {
+				user(manager, "question 1");
+				const a1 = reply(manager, "answer 1");
+				claim(manager, a1, "op-1", ["one.ts"]);
+				marker(manager, a1, "op-1", { union: [["one.ts"], 1] });
+				user(manager, "question 2");
+				const a2 = reply(manager, "answer 2");
+				claim(manager, a2, "op-2", ["two.ts"]);
+				marker(manager, a2, "op-2", { union: [["one.ts", "two.ts"], 2], ...(open && { open: ["op-2"] }) });
+				await compact(user(manager, "question 3"));
+				reply(manager, "answer 3");
+			});
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const query = {
+				scope: SCOPE,
+				documentId: appendDocumentId(partial.getSessionId(), SCOPE),
+				metadataOnly: true,
+			};
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				Date.now(),
+				query,
+			).appendState;
+			expect(expected).toMatchObject({ written: true, replaceNext: false });
+			expect(partial.readReducer(memoryTranscriptReducer, query).appendState).toEqual(expected);
+			const appending = (manager: SessionManager) => {
+				const bank = new FakeBank();
+				const omp = new Process(manager, bank, {
+					retainMode: "append",
+					retainEveryNTurns: 1,
+					retainOverlapTurns: 0,
+					recallContextTurns: 1,
+				});
+				omp.state.lastRetainedTurn = 2;
+				cleanup.push(() => omp.state.dispose());
+				return { retain: () => omp.state.maybeRetainOnAgentEnd(), bank };
+			};
+			const reference = appending(full);
+			await reference.retain();
+			const actual = appending(partial);
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			await actual.retain();
+			const sent = (bank: FakeBank) => bank.requests.map(request => [request.updateMode, request.transcript]);
+			expect(sent(reference.bank).map(([mode]) => mode)).toEqual([open ? "replace" : "append"]);
+			expect(sent(actual.bank)).toEqual(sent(reference.bank));
+			expect(fallbacksSince(fallbacks)).toEqual({});
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	it("refuses the entities of a claim before the claims the newest union covers, and reads every entry for them", async () => {
+		await useSettings("append", 0, 1);
+		let second = "";
+		const data = await storedSession(async (manager, compact) => {
+			user(manager, "question 1");
+			const a1 = reply(manager, "answer 1");
+			claim(manager, a1, "op-1", ["one.ts"]);
+			marker(manager, a1, "op-1", { union: [["one.ts"], 1] });
+			second = claim(manager, a1, "op-2", ["two.ts"]);
+			claim(manager, a1, "op-3", ["three.ts"]);
+			marker(manager, a1, "op-3", { union: [["one.ts", "two.ts", "three.ts"], 3] });
+			await compact(user(manager, "question 2"));
+			reply(manager, "answer 2");
+		});
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const query = {
+			scope: SCOPE,
+			documentId: appendDocumentId(partial.getSessionId(), SCOPE),
+			documentText: true,
+			documentEntities: true,
+			documentRequest: {
+				replace: false,
+				parts: ["own"],
+				entities: [{ text: "own.ts", type: "file" }],
+				before: second,
+			},
+		};
+		const expected = fullReadSessionReducer(
+			memoryTranscriptReducer,
+			full.getEntries(),
+			full.getBranch(),
+			Date.now(),
+			query,
+		);
+		expect(expected.documentEntities?.map(entity => entity.text)).toEqual(["one.ts", "own.ts"]);
+		const fallbacks = { ...SessionManager.historyFallbacks };
+		const answer = await readMemoryTranscript(partial, query);
+		expect(answer.documentEntities).toEqual(expected.documentEntities);
+		expect(fallbacksSince(fallbacks)).toEqual({
+			[pastReducerBound(memoryTranscriptReducer, MEMORY_ENTITIES_BEFORE_UNION).message]: 1,
+		});
+	});
 });

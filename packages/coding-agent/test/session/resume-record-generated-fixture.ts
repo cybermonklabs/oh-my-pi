@@ -23,6 +23,12 @@ import {
 	persistRecall,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { observePromptCache } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
+import { requestedModelId } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+import {
+	type DateCwdConversationQuery,
+	placementOfEntry,
+	selectDateCwdConversation,
+} from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import {
 	checkpointStartedAtFromEntry,
 	completedRewindFromEntry,
@@ -71,6 +77,7 @@ import {
 	onlyRecordOf,
 	recallQuery,
 	resumedCoreReaders,
+	rolloverRequestOf,
 	resumedRead,
 	type ResumedView,
 } from "./resumed-readers";
@@ -172,6 +179,16 @@ const SCOPES = ["scope-a", "scope-b"];
 // repeats a trimmed one.
 const RECALL_TEXTS = ["recall one", "recall two", "recall three", "recall four", "recall five"];
 const DIGESTS = ["d0", "d1", "d2"];
+/**
+ * The conversations the date and cwd reminder readers are asked for: by the key of a conversation's first turn, of
+ * conversations placed in and of one never placed in, each with a first-turn digest placed and one never placed.
+ */
+const DATE_CWD_QUERIES: DateCwdConversationQuery[] = [
+	"conversation-0",
+	"conversation-5",
+	"conversation-11",
+	"conversation-none",
+].flatMap(root => ["digest-0", "digest-2", "digest-none"].map(digest => ({ root, digest })));
 
 /**
  * Appends one random entry (or switches the branch) to `s`; `step` orders the timestamps. With `hiddenRecalls`,
@@ -373,8 +390,15 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 			return;
 		}
 		case 44: {
-			// A reply that read or wrote the prompt cache, sometimes naming the entry's lifetime.
+			// A reply that read or wrote the prompt cache, sometimes naming the entry's lifetime; a server-side fallback
+			// answered some, so the model their request asked for is not the model they name.
 			const reply = assistant(`cached ${step}`, "anthropic", at);
+			if (r.next() < 0.3) {
+				reply.content = [
+					...reply.content,
+					{ type: "fallback", from: { model: "anthropic-requested" }, to: { model: reply.model } },
+				];
+			}
 			reply.usage = {
 				...reply.usage,
 				cacheRead: 50,
@@ -502,16 +526,21 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 			s.appendCustomEntry(RELAY.gate, { decision: "allow", reviewedText: `reviewed ${step}` });
 			return;
 		case 59:
-			// A date and cwd reminder an injector placed: before a user turn or as a developer turn after one, in one of
-			// two conversations, some on a conversation's first turn or moved off an earlier anchor, one in ten unreadable.
-			s.appendCustomEntry("date-cwd-reminder", {
-				conversation: `conversation-${r.int(2)}`,
-				turn: `user#${step}`,
-				reminder: `Current date: 2026-12-${10 + r.int(3)}. Working directory: /work/${r.pick(["a", "b"])}.`,
-				placement: r.next() < 0.1 ? "aside" : r.pick(["prefix", "control"]),
-				...(r.next() < 0.3 && { firstTurn: `digest-${r.int(3)}` }),
-				...(r.next() < 0.2 && { movedFrom: `user#${step - 1}` }),
-			});
+			// Date and cwd reminders an injector placed, one at each of several requests: before a user turn or as a
+			// developer turn after one, in one of twelve conversations, so a bound keeps some and drops others; on a
+			// conversation's first turn, whose key the conversation takes, some with its digest, some moved off an
+			// earlier anchor, one in ten unreadable.
+			for (let placed = 4 + r.int(9); placed > 0; placed--) {
+				const conversation = `conversation-${r.int(12)}`;
+				s.appendCustomEntry("date-cwd-reminder", {
+					conversation,
+					turn: r.next() < 0.2 ? conversation : `user#${step}-${placed}`,
+					reminder: `Current date: 2026-12-${10 + r.int(3)}. Working directory: /work/${r.pick(["a", "b"])}.`,
+					placement: r.next() < 0.1 ? "aside" : r.pick(["prefix", "control"]),
+					...(r.next() < 0.3 && { firstTurn: `digest-${r.int(3)}` }),
+					...(r.next() < 0.2 && { movedFrom: `user#${step - 1}` }),
+				});
+			}
 			return;
 		case 60: {
 			// A Mnemopi retain cursor, through any user turn so far: a retain that captured an earlier turn appends late.
@@ -613,7 +642,7 @@ function comparable(record: ResumeRecord | undefined) {
 	if (!record) return undefined;
 	return {
 		entryCount: record.entryCount,
-		idCount: record.ids?.filters.reduce((total, filter) => total + filter.count, 0),
+		idCount: record.ids?.count,
 		carried: record.carried.map(carried => `${carried.entry.id}:${carried.entry.type}:${carried.onPath}`),
 		states: Object.fromEntries(
 			Object.keys(record.reducers.states).map(id => [id, decodeReducerState(record.reducers, id)]),
@@ -676,6 +705,50 @@ function copiedReadersAt(path: readonly SessionEntry[], entries: readonly Sessio
 	};
 }
 
+/**
+ * The reply {@link observePromptCache} observes on `path`, projected afresh from the whole message: its fields, its usage
+ * whole and the model its request asked for, which `requestedModelId` reads from the message's fallback block.
+ */
+function projectedCachedReply(path: readonly SessionEntry[]) {
+	const observed = observePromptCache(path)?.reply;
+	if (!observed) return undefined;
+	const entry = path.findLast(
+		candidate =>
+			candidate.type === "message" &&
+			candidate.message.role === "assistant" &&
+			candidate.message.timestamp === observed.timestamp &&
+			candidate.message.model === observed.model,
+	);
+	if (entry?.type !== "message" || entry.message.role !== "assistant") {
+		throw new Error("No reply on the path holds the observed reply's time");
+	}
+	const { provider, model, api, timestamp, usage, promptCacheModelKey } = entry.message;
+	return {
+		provider,
+		model,
+		api,
+		timestamp,
+		usage,
+		...(promptCacheModelKey !== undefined && { promptCacheModelKey }),
+		requestedModel: requestedModelId(entry.message),
+	};
+}
+
+/**
+ * The conversation each of {@link DATE_CWD_QUERIES} selects among every placement on `path` since its last `/clear`,
+ * each as its own reader (`dateCwd<n>`).
+ */
+function dateCwdConversations(path: readonly SessionEntry[]): Record<string, unknown> {
+	const reset = path.findLastIndex(entry => entry.type === "reset_boundary");
+	const placements = path.slice(reset + 1).flatMap(entry => {
+		const placement = placementOfEntry(entry);
+		return placement ? [placement] : [];
+	});
+	return Object.fromEntries(
+		DATE_CWD_QUERIES.map((query, index) => [`dateCwd${index}`, selectDateCwdConversation(placements, query)]),
+	);
+}
+
 /** What the readers at open give over a path and the session's entries. */
 function readersAt(path: readonly SessionEntry[], entries: readonly SessionEntry[], read: ReadContext) {
 	const linked = path.map((entry, index) => ({ ...entry, parentId: index ? path[index - 1]!.id : null }));
@@ -724,11 +797,15 @@ function readersAt(path: readonly SessionEntry[], entries: readonly SessionEntry
 			exitFollows: sessionExitFollowsLastMessage(path),
 		},
 		tip: conversationTip(entries, path)?.id,
+		conversationTip: conversationTip(entries, path),
 		conversationalHistory: hasConversationalHistory(entries),
 		exitRecordWritten: entries.some(isAssistantEntry),
 		explicitMode: entries.some(entry => entry.type === "mode_change"),
 		evalHistory: path.some(entry => entry.type === "message" && isEvalActivity(entry.message)),
 		promptCache: observePromptCache(path),
+		promptCacheReply: projectedCachedReply(path),
+		rolloverRequest: rolloverRequestOf(path),
+		...dateCwdConversations(path),
 		tokens: new SessionStatsTracker({
 			agent: { state: { messages: [] } },
 			sessionManager: {
@@ -872,6 +949,7 @@ function differences(s: SessionManager, compactionId: string): string[] {
 			banks: BANKS,
 			fallbackModel: FALLBACK_MODEL,
 			cooldownNow: NOW,
+			dateCwdQueries: DATE_CWD_QUERIES,
 		}),
 		...copied,
 		fallback: resumedRead(view, FALLBACK_REDUCER, undefined),
@@ -913,7 +991,8 @@ function generatedDifferences(seeds: number, hiddenRecalls: boolean): string[] {
 				compactions.push(id);
 				const compaction = s.getEntry(id) as CompactionEntry;
 				const composed = comparable(compaction.resume);
-				const anew = comparable(builtAnew(s, compaction));
+				const whole = builtAnew(s, compaction);
+				const anew = comparable(whole);
 				if (stable(composed) !== stable(anew)) {
 					const onlyAnew = anew?.carried.filter(item => !composed?.carried.includes(item));
 					const onlyComposed = composed?.carried.filter(item => !anew?.carried.includes(item));
@@ -925,6 +1004,24 @@ function generatedDifferences(seeds: number, hiddenRecalls: boolean): string[] {
 							`and adds ${stable(onlyComposed)}, and holds other states of ${stable(states)}, against one ` +
 							"built from every entry",
 					);
+				} else if (compaction.resume && whole) {
+					// Equal decoded states can still be stored as other bytes: the order of an object's keys is kept.
+					const stored = Object.keys(compaction.resume.reducers.states).filter(
+						reducer => compaction.resume!.reducers.states[reducer] !== whole.reducers.states[reducer],
+					);
+					for (const reducer of stored) {
+						const [left, right] = [compaction.resume, whole].map(record =>
+							JSON.stringify(decodeReducerState(record.reducers, reducer)),
+						);
+						let index = 0;
+						while (left![index] === right![index]) index++;
+						const near = (text: string) => text.slice(Math.max(0, index - 80), index + 80);
+						failures.push(
+							`seed ${seed} step ${step}: built on the previous record, the stored state of ${reducer} differs ` +
+								`from the one built from every entry, its decoded state equal; its text first differs at ` +
+								`${index}: …${near(left!)}… on the previous record, …${near(right!)}… from every entry`,
+						);
+					}
 				}
 				for (const line of differences(s, id)) failures.push(`seed ${seed} step ${step}: ${line}`);
 			} else {

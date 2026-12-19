@@ -32,14 +32,16 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry, ResumeRecord, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	decodeReducerState,
+	fullReadSessionReducer,
 	registerSessionReducer,
 	type SessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { USAGE_ORIGIN_BUCKET, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { sequenceReducer } from "./fixture-reducers";
 import { activeModelUsage, readFromRecord } from "./reducer-readers";
@@ -426,6 +428,42 @@ describe("P-D2 limit over a named boundary with a carried refresh before it", ()
 	});
 });
 
+describe("P-U a copy whose origin is older than the kept usage origins", () => {
+	it("U1 throws the typed error at a read, and the next record equals the one built from every entry", () => {
+		const s = SessionManager.inMemory();
+		s.appendModelChange("anthropic/claude-sonnet-4-5");
+		s.appendMessage(user("first"));
+		const original = s.appendMessage(assistant("first answer"));
+		// Two buckets of origins after it: the first record keeps none of the bucket that holds it.
+		for (let n = 0; n < 2 * USAGE_ORIGIN_BUCKET; n++) {
+			s.appendModelUsage(
+				{
+					purpose: "side",
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "m",
+					usage: usage(1),
+					stopReason: "stop",
+				},
+				{ sessionId: s.getSessionId(), parentId: s.getLeafId() },
+			);
+		}
+		const c1 = s.appendCompaction("one", undefined, s.appendMessage(user("kept one")), 100);
+		s.appendEntryCopies([s.getEntry(original)!]);
+		expect(() => readFromRecord(s, c1, usageReducer, undefined)).toThrow(SessionHistoryNotLoadedError);
+		const c2 = s.getEntry(
+			s.appendCompaction("two", undefined, s.appendMessage(user("kept two")), 100),
+		) as CompactionEntry;
+		expect(decodeReducerState(c2.resume!.reducers, usageReducer.id)).toEqual(
+			decodeReducerState(builtAnew(s, c2)!.reducers, usageReducer.id),
+		);
+		// The copy's usage counts once: the original's and every side call's, as a fold of every entry counts them.
+		const full = fullReadSessionReducer(usageReducer, s.getEntries(), s.getBranch(), Date.now(), undefined);
+		expect(full.totals.cost).toBe((1 + 2 * USAGE_ORIGIN_BUCKET) * 0.125);
+		expect(readFromRecord(s, c2.id, usageReducer, undefined)).toEqual(full);
+	});
+});
+
 describe("P-I tool rule by name, two branches", () => {
 	it("I1 newest-on-path tool results with results on two branches, through two compactions", () => {
 		const s = SessionManager.inMemory();
@@ -674,14 +712,7 @@ describe("P-L near the cap", () => {
 		console.log("L1 probe c2 bytes", size(second), "without ids", withoutIds(second), "c3 growth", thirdGrowth);
 		expect(fewest, "the id set outweighs c3's growth").toBeLessThanOrEqual(most);
 		const { s, c1, c2, c3 } = nearCap(Math.floor((fewest + most) / 2));
-		console.log(
-			"L1 c1 bytes",
-			size(c1.resume),
-			"ids",
-			c1.resume?.ids?.filters.map(f => f.count),
-			"cap",
-			RESUME_RECORD_MAX_BYTES,
-		);
+		console.log("L1 c1 bytes", size(c1.resume), "ids", c1.resume?.ids?.count, "cap", RESUME_RECORD_MAX_BYTES);
 		expect(c1.resume?.ids).toBeDefined();
 		// Over only with the id set: before the cap, c2's record passes it, and fits it without its id set.
 		const c2Uncapped = uncapped(s, c2);

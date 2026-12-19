@@ -23,11 +23,12 @@ import {
 	type EntryCarry,
 } from "./cold-entry-policy";
 import "./core-reducers";
+import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import {
 	type CompactionEntry,
+	RESUME_ID_SET_BYTES,
 	RESUME_RECORD_VERSION,
 	type ResumeCarriedEntry,
-	type ResumeIdFilter,
 	type ResumeIdSet,
 	type ResumeLeftOut,
 	type ResumeRecord,
@@ -43,39 +44,37 @@ import {
 	SessionReducerStatesPastBudget,
 	sessionReducersDigest,
 } from "./session-reducers";
-import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
+import { decodeResumeIdSetBits, type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
 
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
 export const RESUME_RECORD_MAX_BYTES = 256 * 1024;
 
 /**
- * Most bytes a record grows by for each entry of the window its states keep (`core.memory-transcript`'s journal): a
- * window entry is a frame of its id, stored line range, body digest, role and flag, and never its body. Measured: about
- * 91 bytes each.
+ * Most bytes two records' `core.memory-transcript` states differ by when they keep the same scopes, documents, settings
+ * and number of stored positions, whatever their windows and their entries before the cut hold: the state keeps no
+ * frame of a window's entries, only the records each scope needs, the stored positions of the entries its windows
+ * start at, and counts, so only compression and the counts' digits move its size.
  */
-export const RESUME_RECORD_WINDOW_ENTRY_BYTES = 128;
+export const RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES = 128;
+
+/**
+ * Most bytes one stored position adds to a record's `core.memory-transcript` state: an entry a window starts at (a
+ * kept user turn, the first message) by its id, file order and stored line. The state keeps at most as many user turns
+ * as the configured windows count back to, so a session holding fewer keeps fewer positions, and its state is smaller
+ * by up to this for each.
+ */
+export const RESUME_RECORD_MEMORY_TRANSCRIPT_POSITION_BYTES = 48;
 
 /**
  * Most bytes a record grows by, on average, for each entry before its cut, measured from 1,000 to 10,000 such entries:
- * the id set gives each id {@link ID_FILTER_BITS_PER_ID} bits in filters that each double the one before (2.67 bytes
- * an entry measured over that range), and `core.usage` stores each usage origin in at most `USAGE_ORIGIN_STORED_BYTES`
- * (session-usage.ts), about half the entries being replies or side calls. `core.turn-persistence`'s two fixed-size
- * filters grow as they fill, up to `TURN_PERSISTENCE_STORED_MAX_BYTES` (turn-persistence.ts): one fixed allowance for
- * the record, not a cost per entry. Hindsight `append` claims are not counted here: they have their own figure,
- * {@link RESUME_RECORD_APPEND_CLAIM_BYTES}.
+ * `core.usage` stores each usage origin it keeps in at most `USAGE_ORIGIN_STORED_BYTES` (session-usage.ts), about half
+ * the entries being replies or side calls, and keeps at most the newest two buckets of `USAGE_ORIGIN_BUCKET` origins,
+ * so its share stops growing there. The id set is one filter of fixed size whose compressed text grows as it fills,
+ * up to {@link RESUME_ID_SET_STORED_MAX_BYTES}, and `core.turn-persistence`'s two fixed-size filters grow so too, up to
+ * `TURN_PERSISTENCE_STORED_MAX_BYTES` (turn-persistence.ts): fixed allowances for the record, not costs per entry.
+ * The memory transcript's state does not grow with them ({@link RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES}).
  */
 export const RESUME_RECORD_PRE_CUT_ENTRY_BYTES = 6;
-
-/**
- * Most bytes a record grows by for each Hindsight `append` claim before its cut. A replace of an append document
- * sends the text of every claim of that document, so `core.memory-transcript` keeps every claim: its id, scope and
- * document in the state's claim list, and an item of its file order, stored line range and 64-hex effective-body
- * digest (`boundTranscriptItems`, hindsight/memory-transcript.ts). The digest is 32 bytes no compression removes, and
- * the state is stored as base64. A session in `append` mode therefore grows by this much for each append it makes, on
- * top of {@link RESUME_RECORD_PRE_CUT_ENTRY_BYTES} for each entry. Measured: about 82 bytes each, over the 643 appends
- * from 1,000 to 10,000 entries before the cut.
- */
-export const RESUME_RECORD_APPEND_CLAIM_BYTES = 96;
 
 /**
  * What a record reads whose stored form a change of the store mask can set apart from what the build's mask writes:
@@ -155,7 +154,9 @@ interface Candidate {
  * its record names as its cut, and no patch or prune after its cut changes an entry before it, this record is built
  * on that one: its states fold the entries between the two cuts, and its copies and id set are carried on. A record
  * whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id set when that brings it within the
- * cap (and one built on such a record has none either), else not at all; either way a warning names what overflowed.
+ * cap, else not at all; either way a warning names what overflowed. A record built on one without its id set adds the
+ * ids before that one's cut where the caller holds every entry, and holds none where the caller holds only the entries
+ * from a cut on.
  * Once the record cannot be written (its copies pass the cap without the id set, or `maskChanged` finds a changed
  * entry or copy, which the build asks until the first one), the build copies and folds nothing more: it reads the rest
  * of the span only to measure each copy an `all` rule keeps in force, as `copy` makes it, and drops it. It also stops
@@ -555,9 +556,15 @@ export function buildResumeRecordCandidate(
 			base = undefined;
 		}
 	}
-	// A previous record without an id set leaves the ids before its cut unknown: this one holds none either.
-	const ids = base === undefined || base.record.ids !== undefined ? new IdSetWriter(base?.record.ids) : undefined;
 	const from = base?.cut.fileIndex ?? 0;
+	// The ids before the previous record's cut: its id set, or, for one written without it, every entry before that cut
+	// where this caller holds them all; else the ids before the cut are unknown and this record holds none either.
+	let ids: IdSetWriter | undefined;
+	if (base?.record.ids) ids = new IdSetWriter(base.record.ids);
+	else if (!base || (source.holdsEveryEntry !== false && base.record.entryCount === from)) {
+		ids = new IdSetWriter();
+		for (let index = 0; index < from; index++) ids.add(entries[index]!.id);
+	}
 	let afterCut: Set<string> | undefined;
 	for (let index = from; index < cut.fileIndex; index++) {
 		const targets = mutatedIds(entries[index]!);
@@ -803,9 +810,9 @@ function selectCarried(candidates: readonly Candidate[], context: { sessionId: s
  * another version, session, rules or reducer digest (the reducers' ids, owners, versions, scopes, retention, module
  * hashes and the settings they read: a change to any reducer's identity refuses the whole record), and one that does
  * not hold that shape: a build time that is no finite number, a state its reducer does not take, a count that is not
- * a whole number of zero or more, an id set whose filters do not hold the bits their capacities give or do not count
- * every entry (an empty set for entries among them), a copy that is no entry. A record may hold no id set (one past
- * its cap): the older entries are then loaded before an id is minted.
+ * a whole number of zero or more, an id set that is not one filter of `RESUME_ID_SET_BYTES` counting every entry (an
+ * id set of the earlier layout, a list of doubling filters, among them), a copy that is no entry. A record may hold no
+ * id set (one past its cap): the older entries are then loaded before an id is minted.
  * `expected.deferDeclarations` admits only the wire shape before extension binding; it never authorizes state reads.
  */
 export function readResumeRecord(
@@ -816,94 +823,73 @@ export function readResumeRecord(
 	return validatedResumeRecord(compaction.resume, sessionId, expected);
 }
 
-/** Bits a record's id filters give each id they hold: a full filter reads about 0.8% of other ids as held. */
-const ID_FILTER_BITS_PER_ID = 10;
-/** Bit positions each id sets in a filter. */
-const ID_FILTER_HASHES = 7;
-/** Ids the first filter holds; each later filter holds twice as many as the one before. */
-const ID_FILTER_FIRST_CAPACITY = 1024;
+/** Bit positions each id sets in a record's id set. */
+const ID_SET_HASHES = 2;
+/** Bits of a record's id set. */
+const ID_SET_BIT_COUNT = RESUME_ID_SET_BYTES * 8;
+
+/**
+ * Most bytes of JSON text a record's id set ({@link ResumeIdSet}) takes, however many ids it holds: zstd stores its
+ * {@link RESUME_ID_SET_BYTES} bytes in no more than their bound (the input, 1/256 of it, and a 2,048th of what the
+ * input falls short of 128 KiB), base64 adds a third, and its field names and count take at most 64 bytes more.
+ */
+export const RESUME_ID_SET_STORED_MAX_BYTES = (() => {
+	const compressed = RESUME_ID_SET_BYTES + (RESUME_ID_SET_BYTES >> 8) + ((128 * 1024 - RESUME_ID_SET_BYTES) >> 11);
+	return 4 * Math.ceil(compressed / 3) + 64;
+})();
 
 /*
- * The bit positions an id sets in a filter of `m` bits are `(h1 + j * h2) mod m`
- * for `j` from 0 to `hashes - 1`, `h1` and `h2` being the 32-bit MurmurHash3 of
- * the id's UTF-8 bytes with seeds 0 and 1; bit `b` is bit `b & 7` (the lowest
- * first) of byte `b >> 3`.
+ * The bit positions an id sets in a record's id set are `(h1 + j * h2) mod 262,144` for `j` of 0 and 1, `h1` and `h2`
+ * being the 32-bit MurmurHash3 of the id's UTF-8 bytes with seeds 0 and 1; bit `b` is bit `b & 7` (the lowest first)
+ * of byte `b >> 3`.
  */
 
 /**
- * Adds ids to a copy of a record's id set ({@link ResumeIdSet}): the set's
- * full filters stay as they are, and its last filter takes ids until it holds
- * its capacity, when a filter twice its size starts.
+ * Adds ids to a copy of a record's id set ({@link ResumeIdSet}), or to an empty one. Adding sets bits and clears none,
+ * so the set holds the same bits whatever order the ids came in and whichever earlier set they were added on.
  */
-class IdSetWriter {
-	readonly #filters: ResumeIdFilter[];
-	#bits: Uint8Array | undefined;
-	#capacity = 0;
-	#count = 0;
+export class IdSetWriter {
+	readonly #bits: Uint8Array;
+	#count: number;
 
 	constructor(from?: ResumeIdSet) {
-		this.#filters = from ? [...from.filters] : [];
-		const last = this.#filters.at(-1);
-		if (last && last.count < last.capacity) {
-			this.#filters.pop();
-			this.#bits = new Uint8Array(Buffer.from(last.bits, "base64"));
-			this.#capacity = last.capacity;
-			this.#count = last.count;
-		}
+		this.#bits = from ? decodeResumeIdSetBits(from.bits) : new Uint8Array(RESUME_ID_SET_BYTES);
+		this.#count = from?.count ?? 0;
 	}
 
 	add(id: string): void {
-		if (!this.#bits || this.#count === this.#capacity) {
-			this.#close();
-			const last = this.#filters.at(-1);
-			this.#capacity = last ? last.capacity * 2 : ID_FILTER_FIRST_CAPACITY;
-			this.#bits = new Uint8Array((this.#capacity * ID_FILTER_BITS_PER_ID) / 8);
-			this.#count = 0;
-		}
 		const bits = this.#bits;
-		const bitCount = bits.length * 8;
 		const h1 = Bun.hash.murmur32v3(id, 0);
 		const h2 = Bun.hash.murmur32v3(id, 1);
-		for (let j = 0; j < ID_FILTER_HASHES; j++) {
-			const bit = (h1 + j * h2) % bitCount;
+		for (let j = 0; j < ID_SET_HASHES; j++) {
+			const bit = (h1 + j * h2) % ID_SET_BIT_COUNT;
 			bits[bit >> 3] = bits[bit >> 3]! | (1 << (bit & 7));
 		}
 		this.#count++;
 	}
 
-	/** The set: the full filters, then the one ids were last added to. */
 	finish(): ResumeIdSet {
-		this.#close();
-		return { hashes: ID_FILTER_HASHES, bitsPerId: ID_FILTER_BITS_PER_ID, filters: [...this.#filters] };
-	}
-
-	/** Stores the filter ids were added to, and starts none. */
-	#close(): void {
-		if (!this.#bits) return;
-		const bits = Buffer.from(this.#bits.buffer, this.#bits.byteOffset, this.#bits.byteLength).toString("base64");
-		this.#filters.push({ capacity: this.#capacity, count: this.#count, bits });
-		this.#bits = undefined;
+		return {
+			count: this.#count,
+			bits: Bun.zstdCompressSync(this.#bits, { level: BLOCK_ZSTD_LEVEL }).toString("base64"),
+		};
 	}
 }
 
 /**
- * Whether `id` may be among the ids `ids` holds: true for every id it holds,
- * and for a few others (about 0.8% for each full filter). The filters are
- * decoded once, here.
+ * Whether `id` may be among the ids `ids` holds: true for every id it holds, and for others at about
+ * `(1 - e^(-2n/262144))^2` for `n` ids held. The filter is decoded once, here.
  */
 export function readResumeIdSet(ids: ResumeIdSet): (id: string) => boolean {
-	const filters = ids.filters.map(filter => Buffer.from(filter.bits, "base64"));
+	const bits = decodeResumeIdSetBits(ids.bits);
 	return id => {
 		const h1 = Bun.hash.murmur32v3(id, 0);
 		const h2 = Bun.hash.murmur32v3(id, 1);
-		return filters.some(bits => {
-			const bitCount = bits.length * 8;
-			for (let j = 0; j < ids.hashes; j++) {
-				const bit = (h1 + j * h2) % bitCount;
-				if ((bits[bit >> 3]! & (1 << (bit & 7))) === 0) return false;
-			}
-			return true;
-		});
+		for (let j = 0; j < ID_SET_HASHES; j++) {
+			const bit = (h1 + j * h2) % ID_SET_BIT_COUNT;
+			if ((bits[bit >> 3]! & (1 << (bit & 7))) === 0) return false;
+		}
+		return true;
 	};
 }
 

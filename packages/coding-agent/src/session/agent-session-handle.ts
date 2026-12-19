@@ -51,6 +51,7 @@ import type {
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
+import type { ConversationTip } from "./open-facts";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
@@ -193,8 +194,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	loadHistory?(): Promise<void>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
-	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
-	getConversationTip(): SessionEntry | undefined;
+	/** The id and time of the newest entry that moves the conversation, when the branch ends at it (`conversationTip`). */
+	getConversationTip(): ConversationTip | undefined;
 	/** Artifacts directory of the consulted seance source, when this is a seance session. */
 	getSeanceSourceArtifactsDir(): string | null;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */

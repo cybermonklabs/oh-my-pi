@@ -13,7 +13,7 @@ import { modelMentionsReducer } from "./model-mentions";
 import { branchFactsReducer, modeNotesReducer, sessionFactsReducer } from "./open-facts";
 import { promptCacheReducer } from "./prompt-cache-observation";
 import { imageDropsReducer } from "./provider-image-budget";
-import { modelContextReducer } from "./session-context";
+import { modelContextReducer, modelContextSettings } from "./session-context";
 import { addSessionReducerLoader } from "./session-reducer-loaders";
 import { type AnySessionReducer, registerSessionReducer, type SessionReducerOptions } from "./session-reducers";
 import { promptHoldWritesReducer, promptRecordsReducer, toolDefinitionsReducer } from "./session-tools";
@@ -27,7 +27,7 @@ export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions
 		[turnPersistenceReducer, {}],
 		[modeNotesReducer, {}],
 		[promptHoldWritesReducer, {}],
-		[modelContextReducer, {}],
+		[modelContextReducer, { settings: modelContextSettings }],
 		[usageReducer, {}],
 		[restorableTurnReducer, {}],
 		[turnTailReducer, {}],

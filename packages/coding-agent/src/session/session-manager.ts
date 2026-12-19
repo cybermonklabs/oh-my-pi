@@ -48,7 +48,12 @@ import { messageVersions } from "../hindsight/transcript";
 import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
 import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
 import {
+	addStoredLineTerm,
 	coalesceStoredSessionLines,
+	hashedStoredLine,
+	STORED_LINE_PROOF_MODULUS,
+	storedLineHash,
+	storedLineTerm,
 	storedSessionLine,
 	rememberStoredSessionLine,
 	type StoredSessionLine,
@@ -208,9 +213,12 @@ import {
 	captureSessionReducer,
 	changesBeforeCut,
 	decodeReducerState,
+	entriesStreamReader,
 	fullReadSessionReducer,
 	type SessionEntryReader,
+	type SessionEntryStreamReader,
 	type SessionReducer,
+	type SessionReducerStream,
 	type SessionReducerWindowPlan,
 	SessionReducerWindowCache,
 	SessionReducerReads,
@@ -219,7 +227,7 @@ import {
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import "./core-reducers";
 import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
-import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
+import { branchFactsReducer, type ConversationTip, sessionFactsReducer } from "./open-facts";
 import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
@@ -809,15 +817,17 @@ export function lastModelChangeRole(
 }
 
 /**
- * The newest of `entries` that {@link movesConversation}, when `branch` ends at it: where the
- * conversation stands. `undefined` when there is none, or the branch sits on an older entry or another branch.
+ * The newest of `entries` that {@link movesConversation}, when `branch` ends at it: where the conversation stands, by
+ * its id and time. `undefined` when there is none, or the branch sits on an older entry or another branch.
  */
 export function conversationTip(
 	entries: readonly SessionEntry[],
 	branch: readonly SessionEntry[],
-): SessionEntry | undefined {
+): ConversationTip | undefined {
 	const branchTip = branch.findLast(movesConversation);
-	return branchTip && branchTip === entries.findLast(movesConversation) ? branchTip : undefined;
+	return branchTip && branchTip === entries.findLast(movesConversation)
+		? { id: branchTip.id, timestamp: branchTip.timestamp }
+		: undefined;
 }
 
 /**
@@ -1136,6 +1146,11 @@ function storeMaskEpoch(mask: SessionStoreMask | null): StoreMaskEpoch {
 	return epoch;
 }
 
+/** A written line's bytes before its line ending, as {@link hashedStoredLine} hashes them. */
+function lineContent(line: string): string {
+	return line.endsWith("\n") ? line.slice(0, -1) : line;
+}
+
 /**
  * Mutable provenance cell shared by a manager, its snapshots, and its handover clones for one journal.
  * Whole-journal writes/relocations and in-place patches advance its revisions and active counters before
@@ -1308,6 +1323,9 @@ export interface SessionReducerBranchSnapshot {
 	readonly leafId: string | null;
 	readonly tail: readonly SessionEntry[];
 }
+
+/** A reducer window's stream whose stored lines do not match the record ({@link SessionManager.reducerStreams}). */
+class ReducerStreamMismatch extends SessionHistoryNotLoadedError {}
 
 /**
  * Where a manager that read its session from a compaction's cut on (`SessionManager.#loadTranscriptTail`) reads the
@@ -2096,6 +2114,26 @@ export class SessionManager {
 	 * operation labels; a byte-limit reason includes its operation label when constructed.
 	 */
 	static readonly historyFallbacks: Record<string, number> = {};
+	/**
+	 * What the streamed reads of reducer windows took ({@link readReducerWindow}): stored lines read from a stored state's
+	 * stream start to its cut, in windows of at most the plan's byte limit. `bytes` and `windows` count what storage
+	 * gave, `milliseconds` the time from the first window to the last entry kept, and `mismatches` the streams whose
+	 * lines did not match the record, which a whole read then answered. A replay diffs it around each operation.
+	 * `heldBytes` is no count but the most bytes one stream owned at once outside the line parser: the stored chunk it
+	 * handed the parser and had not been asked past, and the stored lines of the entries and records it held whole
+	 * after the parser gave them. The parser's own buffer (the unfinished line, and the entries of one chunk not yet
+	 * visited) is not in it, so it is no measure of the process's memory. A stream hands over one chunk of at most its
+	 * byte limit and holds one entry with one of its records at a time.
+	 */
+	static readonly reducerStreams = {
+		reads: 0,
+		entries: 0,
+		bytes: 0,
+		windows: 0,
+		milliseconds: 0,
+		mismatches: 0,
+		heldBytes: 0,
+	};
 
 	/**
 	 * Resume records a write omitted, by fixed reason: a mask change, or a record of another session
@@ -2138,6 +2176,14 @@ export class SessionManager {
 		byOperation: {},
 	};
 
+	/**
+	 * {@link getEntry}'s fences in this process, each in {@link historyFenceHits} too, by what `getEntry` gives for the
+	 * id once {@link loadHistory} has read the entries before the cut: `older`, the entry, from before the cut; `absent`,
+	 * nothing, for an id the record's id set may hold that the session does not have. A fence is counted when its
+	 * manager reads those entries; one whose manager never does counts in neither.
+	 */
+	static readonly entryFences = { older: 0, absent: 0 };
+
 	#cwd: string;
 	/** Additional workspace directories beyond cwd (multi-root). Normalized absolute, deduped, excludes cwd. */
 	#additionalDirectories: string[] = [];
@@ -2174,6 +2220,8 @@ export class SessionManager {
 	readonly #reducerReads = new SessionReducerReads();
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
 	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
+	/** The entries this manager holds from a reducer state's stream start on ({@link readReducer}). */
+	readonly #streamEntries: SessionEntryStreamReader = stream => entriesStreamReader(this.#entries)(stream);
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -2473,6 +2521,8 @@ export class SessionManager {
 	#history: SessionHistory | undefined;
 	/** The {@link loadHistory} of {@link #history} in flight. */
 	#historyLoad: Promise<void> | undefined;
+	/** The ids {@link getEntry} fenced on {@link #history}, counted in {@link SessionManager.entryFences} once it loads. */
+	#entryFences: { history: SessionHistory; ids: string[] } | undefined;
 	/**
 	 * The whole rewrite that a synchronous write of a session read from its newest compaction's cut on handed to
 	 * {@link #rewriteAtomically}, which reads the entries before the cut first (see {@link #rewriteWithHistory}). Never
@@ -4759,7 +4809,36 @@ export class SessionManager {
 					id === source.id && lineStart !== undefined
 						? { start: lineStart, bytes: 0 }
 						: (layout.lines.get(id) ?? (layout.complete ? undefined : this.#storedLines.get(id)));
-				resume = sealMemoryTranscriptRanges(resume, lineOf, layout.complete);
+				/** The proofs of the stored lines from each of `starts` to `end`: every line between is one this writer holds. */
+				const proofs = (end: number, starts: readonly number[]): Map<number, number> => {
+					const wanted = new Set(starts);
+					const from = Math.min(...starts);
+					const before = new Map<number, number>();
+					let proof = 0;
+					let at = from;
+					for (const entry of this.#entries) {
+						if (at >= end) break;
+						const line = lineOf(entry.id);
+						if (line === undefined) {
+							if (at !== from) return new Map();
+							continue;
+						}
+						if (line.start + line.bytes <= from) continue;
+						const hash = storedLineHash(line);
+						if (line.start !== at || hash === undefined) return new Map();
+						if (wanted.has(at)) before.set(at, proof);
+						proof = addStoredLineTerm(proof, storedLineTerm(line.start, line.bytes, hash));
+						at += line.bytes;
+					}
+					if (at !== end) return new Map();
+					return new Map(
+						[...before].map(([start, sum]) => [
+							start,
+							(proof - sum + STORED_LINE_PROOF_MODULUS) % STORED_LINE_PROOF_MODULUS,
+						]),
+					);
+				};
+				resume = sealMemoryTranscriptRanges(resume, lineOf, layout.complete, proofs);
 				if (resume) resume = sealStoredPromptRanges(resume, lineOf, layout.complete);
 				if (resume) resume = recordWithinCap(resume);
 			}
@@ -5058,7 +5137,7 @@ export class SessionManager {
 					const entry = entries[index]!;
 					const line = manager.#lineFor(entry, mask, true, layout, bytes, writeToken);
 					const lineBytes = Buffer.byteLength(line, "utf8");
-					layout.lines.set(entry.id, { start: bytes, bytes: lineBytes });
+					layout.lines.set(entry.id, hashedStoredLine(bytes, lineBytes, lineContent(line)));
 					bytes += lineBytes;
 					if (lineBytes > TRANSCRIPT_READ_CAP) oversizedLines.add(entry.id);
 					bytesSinceGc += lineBytes;
@@ -5664,7 +5743,10 @@ export class SessionManager {
 						const entry = this.#entries[to]!;
 						line = this.#lineFor(entry, undefined, false, layout, durable.issuedSize + bytes);
 						lineBytes = Buffer.byteLength(line, "utf8");
-						layout.lines.set(entry.id, { start: durable.issuedSize + bytes, bytes: lineBytes });
+						layout.lines.set(
+							entry.id,
+							hashedStoredLine(durable.issuedSize + bytes, lineBytes, lineContent(line)),
+						);
 						if (lineBytes > TRANSCRIPT_READ_CAP) this.#oversizedLines.add(entry.id);
 					}
 					if (bytes > 0 && bytes + lineBytes > SESSION_TAIL_APPEND_CHUNK_BYTES) break;
@@ -7195,6 +7277,11 @@ export class SessionManager {
 		if (this.#history !== history) return;
 		this.#spliceHistory(older);
 		SessionManager.transcriptLoads.history++;
+		const fenced = this.#entryFences;
+		if (fenced?.history === history) {
+			this.#entryFences = undefined;
+			for (const id of fenced.ids) SessionManager.entryFences[this.#index.has(id) ? "older" : "absent"]++;
+		}
 	}
 
 	/**
@@ -9518,6 +9605,7 @@ export class SessionManager {
 				() => records,
 				this.#header.id,
 				this.#readEntries,
+				this.#streamEntries,
 			);
 		} catch (error) {
 			if (this.#history && error instanceof SessionHistoryNotLoadedError) this.#fence(error.message, error);
@@ -9527,14 +9615,15 @@ export class SessionManager {
 
 	/**
 	 * A reducer operation's captured answer with older bodies and named mutations read only by exact stored byte
-	 * ranges into an operation-local map. Never mutates `#entries`, branch, index or history load state. Storage
-	 * failures throw `SessionHistoryNotLoadedError`. A refused plan or read runs one operation-local full read instead
-	 * ({@link #memoryReducerFallback}), so no valid reducer-window operation is permanently refused. Memory and stored
-	 * prompts share this reader; `operation` labels its logs and errors, defaulting to "memory" for existing callers.
-	 * Besides the first Hindsight full-session retain ({@link readFullRetentionMessages}), memory's whole reads include
-	 * a record/transcript disagreement, reported as a defect, and a Hindsight first append whose window reaches past
-	 * the tool results the record kept (`FIRST_APPEND_PAST_KEPT_RESULTS` in hindsight/memory-transcript.ts), a planned
-	 * read past the record's bound.
+	 * ranges into an operation-local map, and a plan's stream ({@link SessionReducerStream}) read from its first stored
+	 * line to the cut in windows of at most the plan's byte limit ({@link #streamStoredEntries}). Never mutates
+	 * `#entries`, branch, index or history load state. Storage failures throw `SessionHistoryNotLoadedError`. A refused
+	 * plan or read runs one operation-local full read instead ({@link #memoryReducerFallback}), so no valid
+	 * reducer-window operation is permanently refused. Memory and stored prompts share this reader; `operation` labels
+	 * its logs and errors, defaulting to "memory" for existing callers. Besides the first Hindsight full-session retain
+	 * ({@link readFullRetentionMessages}), memory's whole reads include a record/transcript disagreement, reported as a
+	 * defect, and reads past the record's bound by design, such as a Hindsight scope's first append
+	 * (`MEMORY_FIRST_APPEND` in hindsight/memory-transcript.ts).
 	 */
 	async readReducerWindow<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -9598,9 +9687,9 @@ export class SessionManager {
 			else missing.push(item);
 		}
 		const read: SessionEntryReader = asked => asked.map(id => bodies.get(id));
-		if (missing.length === 0) {
+		if (missing.length === 0 && (!plan.stream || this.#index.get(plan.stream.firstId))) {
 			try {
-				return reducer.read(state, now, query, read);
+				return reducer.read(state, now, query, read, this.#streamEntries);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 				return this.#memoryReducerFallback(
@@ -9636,13 +9725,22 @@ export class SessionManager {
 			);
 		const revision = this.#bodyRevision;
 		const digest = sessionReducersDigest();
+		// The cell this manager shares with its snapshots and handover clones: a whole write by any of them moves every
+		// stored line, also those this read reads.
+		const provenance = this.#journalProvenance;
+		const wholeRevision = provenance.wholeRevision;
 		const current = () =>
 			this.#history === history &&
 			this.#bodyRevision === revision &&
 			this.#index.branchView(false) === branch &&
-			sessionReducersDigest() === digest;
+			sessionReducersDigest() === digest &&
+			this.#journalProvenance === provenance &&
+			provenance.wholeRevision === wholeRevision &&
+			provenance.activeWholeWrites === 0;
 		const readRange = this.#storage.readBytesRange;
-		if (!readRange) return fallback({ kind: "capability", reason: "storage lacks an exact range reader" });
+		if (missing.length > 0 && !readRange) {
+			return fallback({ kind: "capability", reason: "storage lacks an exact range reader" });
+		}
 
 		const rangesInput: StoredSessionLine[] = [];
 		for (const item of missing) {
@@ -9669,7 +9767,7 @@ export class SessionManager {
 		for (const range of coalesced.ranges) {
 			let bytes: Uint8Array;
 			try {
-				bytes = await readRange.call(this.#storage, history.file, range.start, range.bytes);
+				bytes = await readRange!.call(this.#storage, history.file, range.start, range.bytes);
 			} catch (error) {
 				throw new SessionHistoryNotLoadedError(`read a ${operation} range (${toError(error).message})`);
 			}
@@ -9739,6 +9837,60 @@ export class SessionManager {
 				found.set(item.id, entry);
 			}
 		}
+		SessionManager.#applyWindowMutations(mutations, found);
+		let streamed: readonly SessionEntry[] | undefined;
+		const stream = plan.stream;
+		if (stream) {
+			if (!this.#index.get(stream.firstId) && plan.byteLimit < 1) {
+				return fallback({ kind: "byte-limit", reason: `${operation} ranges exceed byte limit` });
+			}
+			try {
+				streamed = this.#index.get(stream.firstId)
+					? this.#streamEntries(stream)
+					: await this.#streamStoredEntries(history, stream, plan.byteLimit, mutations, current, operation);
+			} catch (error) {
+				if (error instanceof ReducerStreamMismatch) return fallback(error);
+				if (error instanceof SessionHistoryNotLoadedError && !this.#storage.readChunks) {
+					return fallback({ kind: "capability", reason: "storage lacks a chunked read from an offset" });
+				}
+				throw error;
+			}
+		}
+		try {
+			const answer = reducer.read(
+				captured,
+				now,
+				operationQuery,
+				asked => asked.map(id => found.get(id)),
+				streamed &&
+					(asked => {
+						if (
+							asked.firstId !== stream!.firstId ||
+							asked.order !== stream!.order ||
+							asked.count !== stream!.count
+						) {
+							throw new SessionHistoryNotLoadedError(`read a ${operation} stream the plan did not name`);
+						}
+						return streamed;
+					}),
+			);
+			for (const [id, entry] of found) cache.entries.set(id, entry);
+			for (const { entry } of mutations) cache.entries.set(entry.id, entry);
+			return answer;
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			return fallback(error);
+		}
+	}
+
+	/**
+	 * Apply `mutations`, patch and prune records by their stored offsets, to the entries of `found` they name, in stored
+	 * order, prunes before patches as a full read applies them; then complete and sanitize each entry of `found`.
+	 */
+	static #applyWindowMutations(
+		mutations: Array<{ offset: number; entry: SessionEntry }>,
+		found: Map<string, SessionEntry>,
+	): void {
 		mutations.sort((a, b) => a.offset - b.offset);
 		const prunes = mutations.flatMap(({ entry }) => {
 			if (
@@ -9757,15 +9909,260 @@ export class SessionManager {
 			if (entry.type === "message" && entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
 			SessionManager.#sanitizeLoadedEntry(entry);
 		}
-		try {
-			const answer = reducer.read(captured, now, operationQuery, asked => asked.map(id => found.get(id)));
-			for (const [id, entry] of found) cache.entries.set(id, entry);
-			for (const { entry } of mutations) cache.entries.set(entry.id, entry);
-			return answer;
-		} catch (error) {
-			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return fallback(error);
+	}
+
+	/**
+	 * The entries of `stream`, a reducer window's stream: the stored lines from the stream's first line to the cut, read
+	 * by chunked reads from an offset in windows of at most `limit` bytes, then the entries this manager holds from the
+	 * cut to the stream's end. Each entry is given to the stream's `keep` as a full read holds it: the prunes and patches
+	 * of the stream's own records and of `named` (the plan's records, read by id) applied, by a second read of each line
+	 * one names, and completed and sanitized; of every line it keeps its id and stored range. A storage without a chunked
+	 * read from an offset, a stored line that does not match the stream (its first entry, the count of entries, a
+	 * malformed or shifted line) or a snapshot that changed throws `SessionHistoryNotLoadedError`. Counted in
+	 * {@link reducerStreams}.
+	 */
+	async #streamStoredEntries(
+		history: SessionHistory,
+		stream: SessionReducerStream,
+		limit: number,
+		named: readonly { offset: number; entry: SessionEntry }[],
+		current: () => boolean,
+		operation: string,
+	): Promise<SessionEntry[]> {
+		const storage = this.#storage;
+		if (!storage.readChunks) {
+			throw new SessionHistoryNotLoadedError(
+				`stream a ${operation} range (the storage reads no chunks from an offset)`,
+			);
 		}
+		const counts = SessionManager.reducerStreams;
+		const started = performance.now();
+		counts.reads++;
+		const refuse = (what: string): never => {
+			counts.mismatches++;
+			throw new ReducerStreamMismatch(`stream a ${operation} range (${what})`);
+		};
+		const { file, cutOffset } = history;
+		const first = stream.line;
+		if (!first || first.start + first.bytes > cutOffset)
+			return refuse("its first line lies outside the stored prefix");
+		let heldBytes = 0;
+		const hold = (bytes: number): void => {
+			heldBytes += bytes;
+			if (heldBytes > counts.heldBytes) counts.heldBytes = heldBytes;
+		};
+		/** The stored bytes of `[start, start + bytes)`, window by window; `whole.read` false once storage gives fewer. */
+		async function* storedBytes(start: number, bytes: number, whole: { read: boolean }): AsyncGenerator<Uint8Array> {
+			for (let at = start; at < start + bytes; at += limit) {
+				const size = Math.min(limit, start + bytes - at);
+				let read = 0;
+				counts.windows++;
+				for await (const item of storage.readChunks!(file, at, "stored", size)) {
+					if (!(item instanceof Uint8Array)) continue;
+					read += item.byteLength;
+					counts.bytes += item.byteLength;
+					hold(item.byteLength);
+					yield item;
+				}
+				if (read !== size) {
+					whole.read = false;
+					return;
+				}
+			}
+		}
+		/** `chunks` as the parser takes them: each is released once the parser asks for the next, or stops. */
+		async function* parsing(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+			for await (const chunk of chunks) {
+				try {
+					yield chunk;
+				} finally {
+					heldBytes -= chunk.byteLength;
+				}
+			}
+		}
+		const kept: SessionEntry[] = [];
+		const lines: Array<{ id: string; start: number; bytes: number; hash: number }> = [];
+		let proof = 0;
+		/** The stream's own patch and prune records by their stored lines and the entries they name, never whole. */
+		const records: Array<{ start: number; bytes: number; hash: number; targets: readonly string[]; prune: boolean }> =
+			[];
+		const isPruneRecord = (entry: SessionEntry) =>
+			entry.type === "custom" && entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE;
+		const whole = { read: true };
+		let malformed = 0;
+		let mismatch: string | undefined;
+		try {
+			await visitEntriesFromFileStream(
+				file,
+				parsed => {
+					const line = storedSessionLine(parsed);
+					if (!isRecord(parsed) || typeof parsed.id !== "string" || parsed.type === "session" || !line) {
+						malformed++;
+						return false;
+					}
+					const entry = parsed;
+					const index = kept.length;
+					if (index === 0 && (entry.id !== stream.firstId || line.start !== 0 || line.bytes !== first.bytes)) {
+						mismatch = "its first line is not the entry the record names";
+						return false;
+					}
+					if (index >= stream.count) {
+						mismatch = "it holds more entries than the record counts";
+						return false;
+					}
+					const start = first.start + line.start;
+					const hash = storedLineHash(line);
+					if (hash === undefined) {
+						malformed++;
+						return false;
+					}
+					proof = addStoredLineTerm(proof, storedLineTerm(start, line.bytes, hash));
+					lines.push({ id: entry.id, start, bytes: line.bytes, hash });
+					if (
+						entry.type === "custom" &&
+						(entry.customType === ENTRY_PATCH_CUSTOM_TYPE || entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE)
+					) {
+						records.push({
+							start,
+							bytes: line.bytes,
+							hash,
+							targets: patchedEntryIds(entry),
+							prune: isPruneRecord(entry),
+						});
+					}
+					if (entry.type === "message" && entry.message.role === "assistant")
+						normalizeAssistantUsage(entry.message);
+					SessionManager.#sanitizeLoadedEntry(entry);
+					hold(line.bytes);
+					kept.push(stream.keep(entry, stream.order + index));
+					heldBytes -= line.bytes;
+				},
+				{
+					chunks: parsing(storedBytes(first.start, cutOffset - first.start, whole)),
+					maxBytes: cutOffset - first.start,
+					markedRecords: history.markedRecords,
+					onMalformedRecord: () => {
+						malformed++;
+					},
+					throwIfMissing: true,
+				},
+			);
+		} catch (error) {
+			throw new SessionHistoryNotLoadedError(`stream a ${operation} range (${toError(error).message})`);
+		}
+		if (!current()) throw new SessionHistoryNotLoadedError(`finish a ${operation} stream after its snapshot changed`);
+		if (mismatch !== undefined) refuse(mismatch);
+		if (malformed > 0 || !whole.read) refuse("a malformed, shifted or short stored line");
+		if (stream.proof === undefined || stream.proof.end !== cutOffset)
+			refuse("no proof of its stored lines to the cut");
+		if (proof !== stream.proof!.sum) refuse("stored lines other than those the record's proof names");
+		const byId = new Map(lines.map((line, index) => [line.id, index]));
+		// Each line a record names, with the records that name it: the plan's, which the read holds, and the stream's,
+		// by their stored lines. One at a time, it and its records are read again, applied in stored order and kept,
+		// so no more than one entry and the records that name it are held whole.
+		const targets = new Map<
+			number,
+			{ named: Array<{ offset: number; entry: SessionEntry }>; stored: typeof records }
+		>();
+		const targetOf = (id: string) => {
+			const at = byId.get(id);
+			if (at === undefined) return undefined;
+			let target = targets.get(at);
+			if (!target) targets.set(at, (target = { named: [], stored: [] }));
+			return target;
+		};
+		for (const mutation of named)
+			for (const id of patchedEntryIds(mutation.entry)) targetOf(id)?.named.push(mutation);
+		for (const record of records) for (const id of record.targets) targetOf(id)?.stored.push(record);
+		/** The one entry stored at `[start, start + bytes)`, read again: refused unless it hashes as the stream read it. */
+		const readAgain = async (start: number, bytes: number, hash: number): Promise<SessionEntry> => {
+			const rangeRead = { read: true };
+			let found: SessionEntry | undefined;
+			let shifted = 0;
+			try {
+				await visitEntriesFromFileStream(
+					file,
+					parsed => {
+						const line = storedSessionLine(parsed);
+						if (
+							found !== undefined ||
+							parsed.type === "session" ||
+							!line ||
+							line.start !== 0 ||
+							line.bytes !== bytes ||
+							storedLineHash(line) !== hash
+						) {
+							shifted++;
+							return false;
+						}
+						found = parsed as SessionEntry;
+					},
+					{
+						chunks: parsing(storedBytes(start, bytes, rangeRead)),
+						maxBytes: bytes,
+						markedRecords: history.markedRecords,
+						onMalformedRecord: () => {
+							shifted++;
+						},
+						throwIfMissing: true,
+					},
+				);
+			} catch (error) {
+				throw new SessionHistoryNotLoadedError(`stream a ${operation} range (${toError(error).message})`);
+			}
+			if (shifted > 0 || !rangeRead.read || found === undefined) {
+				return refuse("a patched line, or a record of it, that changed since the stream read it");
+			}
+			return found;
+		};
+		for (const at of [...targets.keys()].sort((a, b) => a - b)) {
+			const { named: plan, stored } = targets.get(at)!;
+			const line = lines[at]!;
+			const entry = await readAgain(line.start, line.bytes, line.hash);
+			if (entry.id !== line.id) refuse("a patched line that changed since the stream read it");
+			hold(line.bytes);
+			const target = new Map([[entry.id, entry]]);
+			// Prunes before patches, each in stored order, as a full read applies them, one record held at a time.
+			const steps = [
+				...plan.map(mutation => ({
+					offset: mutation.offset,
+					prune: isPruneRecord(mutation.entry),
+					held: mutation,
+				})),
+				...stored.map(record => ({ offset: record.start, prune: record.prune, record })),
+			].sort((a, b) => (a.prune === b.prune ? a.offset - b.offset : a.prune ? -1 : 1));
+			for (const step of steps) {
+				if ("held" in step) {
+					SessionManager.#applyWindowMutations([step.held], target);
+					continue;
+				}
+				const { record } = step;
+				const applied = await readAgain(record.start, record.bytes, record.hash);
+				hold(record.bytes);
+				SessionManager.#applyWindowMutations([{ offset: record.start, entry: applied }], target);
+				heldBytes -= record.bytes;
+			}
+			kept[at] = stream.keep(entry, stream.order + at);
+			heldBytes -= line.bytes;
+		}
+		if (!current()) throw new SessionHistoryNotLoadedError(`finish a ${operation} stream after its snapshot changed`);
+		const rest = stream.count - kept.length;
+		if (rest > 0) {
+			const held = this.#entries;
+			if (
+				held[0]?.id !== history.cutEntry.id ||
+				held.length < rest ||
+				(stream.endId !== undefined && held[rest]?.id !== stream.endId)
+			) {
+				refuse("it ends past the entries the session holds");
+			}
+			for (let index = 0; index < rest; index++) kept.push(stream.keep(held[index]!, stream.order + kept.length));
+		} else if (stream.endId !== undefined && stream.endId !== history.cutEntry.id) {
+			refuse("it ends before the entry the record cuts at");
+		}
+		counts.entries += kept.length;
+		counts.milliseconds += performance.now() - started;
+		return kept;
 	}
 
 	/**
@@ -11155,7 +11552,12 @@ export class SessionManager {
 	 */
 	getEntry(id: string): SessionEntry | undefined {
 		const entry = this.#index.get(id);
-		if (!entry && this.#history?.mayHoldId(id)) this.#fence("read an entry before the newest compaction's cut");
+		const history = this.#history;
+		if (!entry && history?.mayHoldId(id)) {
+			if (this.#entryFences?.history !== history) this.#entryFences = { history, ids: [] };
+			this.#entryFences.ids.push(id);
+			this.#fence("read an entry before the newest compaction's cut");
+		}
 		return entry;
 	}
 
@@ -11405,7 +11807,7 @@ export class SessionManager {
 	}
 
 	/** {@link conversationTip} of the session at its active leaf. */
-	getConversationTip(): SessionEntry | undefined {
+	getConversationTip(): ConversationTip | undefined {
 		return this.readReducer(sessionFactsReducer).conversationTip;
 	}
 

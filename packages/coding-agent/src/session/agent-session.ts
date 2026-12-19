@@ -596,7 +596,6 @@ import {
 	type PromptCacheChange,
 	type PromptCacheEntry,
 	promptTokensOf,
-	requestedModelId,
 	resolvePromptCacheTier,
 	sendsNonDefaultToolChoice,
 } from "./cache-warmer";
@@ -9409,7 +9408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		promptDigest ??= this.#tools.pendingTranscriptPromptDigest;
 		const { reply } = observed;
 		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
-		const model = this.#modelRegistry.find(reply.provider, requestedModelId(reply));
+		const model = this.#modelRegistry.find(reply.provider, reply.requestedModel);
 		if (!model) return undefined;
 		const retention = cfgProvidersCacheRetention.get(this.settings);
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);

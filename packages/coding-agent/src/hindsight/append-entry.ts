@@ -8,9 +8,11 @@
  * sent with. Once the bank answers, a marker (`hindsight_append`) names the window's last entry,
  * which is the scope's position (shared with `last-turn` markers, `retain-entry.ts`), the
  * document's last operation, the operations that no read has shown final yet, whether the next
- * write must send the document whole, and whether the bank refused the write (storing the
- * window's first entry when it did). A claim with no marker of its scope after it is unfinished:
- * the next retain sends it again, the same request, under its own operation id.
+ * write must send the document whole, whether the bank refused the write (storing the window's
+ * first entry when it did), and the document's entities through the claim it settles: those of
+ * every earlier claim no marker refused and its own unless refused, with how many claims that
+ * covers. A claim with no marker of its scope after it is unfinished: the next retain sends it
+ * again, the same request, under its own operation id.
  *
  * A replace is built from the claims, never from the entries: the joined parts of every earlier
  * claim of the document that the bank did not refuse, followed by its own. Every field that a
@@ -69,6 +71,14 @@ export interface HindsightAppendEntryData {
 	refused: boolean;
 	/** UTF-16 code units of the refused window's first entry id; omitted on accepted markers and older records. */
 	firstEntryCodes?: number[];
+	/**
+	 * The document's entities as {@link appendDocumentEntities} gives them through the document's first
+	 * {@link entityClaims} claims, after this marker's refusal; omitted, with `entityClaims`, on older records and on
+	 * markers that only restate the document's state.
+	 */
+	entities?: RetainEntity[];
+	/** How many of the document's claims, in file order, {@link entities} covers. */
+	entityClaims?: number;
 }
 
 function isMetadata(value: unknown): value is Record<string, string> {
@@ -139,7 +149,14 @@ export function isHindsightAppendEntryData(data: unknown): data is HindsightAppe
 		typeof data.replaceNext === "boolean" &&
 		"refused" in data &&
 		typeof data.refused === "boolean" &&
-		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
+		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes)) &&
+		("entities" in data
+			? isEntities(data.entities) &&
+				"entityClaims" in data &&
+				typeof data.entityClaims === "number" &&
+				Number.isSafeInteger(data.entityClaims) &&
+				data.entityClaims >= 0
+			: !("entityClaims" in data))
 	);
 }
 
@@ -342,18 +359,33 @@ export function appendDocumentEntities(
 	ownEntities: readonly RetainEntity[],
 	before: number = entries.length,
 ): RetainEntity[] {
-	const seen = new Set<string>();
-	const entities: RetainEntity[] = [];
-	for (const entity of [
+	return uniqueEntities([
 		...keptClaims(entries, scope, documentId, before).flatMap(claim => claim.entities),
 		...ownEntities,
-	]) {
+	]);
+}
+
+/** `entities` in order without repeats of a type and text, each as a write names it. */
+export function uniqueEntities(entities: Iterable<RetainEntity>): RetainEntity[] {
+	const seen = new Set<string>();
+	const unique: RetainEntity[] = [];
+	for (const entity of entities) {
 		const key = `${entity.type}\n${entity.text}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
-		entities.push({ text: entity.text, type: entity.type });
+		unique.push({ text: entity.text, type: entity.type });
 	}
-	return entities;
+	return unique;
+}
+
+/** How many claims of `documentId` of `scope` lie before index `before`, refused ones included. */
+export function appendClaimCount(
+	entries: readonly SessionEntry[],
+	scope: string,
+	documentId: string,
+	before: number = entries.length,
+): number {
+	return documentClaims(entries, scope, documentId, before).length;
 }
 
 /**

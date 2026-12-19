@@ -11,6 +11,10 @@ import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/mem
 import { recallReducer } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { getContextNotes } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import {
+	type DateCwdConversationQuery,
+	dateCwdPlacementsReducer,
+} from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import {
 	interruptedTurnAbortOf,
 	restorableTurnReducer,
 	turnTailReducer,
@@ -18,7 +22,7 @@ import {
 import { modelMentionsReducer } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
-import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { isRolloverRequestEntry, modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { ResumeRecord, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { extractSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -62,6 +66,8 @@ export interface ResumedConstants {
 	readonly fallbackModel: { api: AssistantMessage["api"]; provider: string; model: string };
 	/** The read time a cooldown is in force at, as the full read takes it. */
 	readonly cooldownNow: number;
+	/** The conversations a date and cwd reminder journal is asked for, each as its own reader (`dateCwd<n>`). */
+	readonly dateCwdQueries?: readonly DateCwdConversationQuery[];
 }
 
 /** `tail` with every compaction but `compactionId` without its record, so a read starts from that one's record. */
@@ -76,6 +82,16 @@ export function onlyRecordOf(entries: readonly SessionEntry[], compactionId: str
 /** The recall query a memory backend builds before a prompt (`composeRecallQuery`, `truncateRecallQuery`). */
 export function recallQuery(latest: string, messages: { role: string; content: string }[]): string {
 	return truncateRecallQuery(composeRecallQuery(latest, messages, 3), latest, 4000);
+}
+
+/**
+ * The newest request after `path`'s last `/clear` that a rollover compaction can take ({@link isRolloverRequestEntry}), by
+ * the fields a bounded model context keeps of it: its id and time; undefined where there is none.
+ */
+export function rolloverRequestOf(path: readonly SessionEntry[]): { id: string; timestamp: string } | undefined {
+	const reset = path.findLastIndex(entry => entry.type === "reset_boundary");
+	const request = path.slice(reset + 1).findLast(isRolloverRequestEntry);
+	return request && { id: request.id, timestamp: request.timestamp };
 }
 
 /** The token totals `SessionStatsTracker.getTokenTotals` gives with no agent messages: the window's side calls. */
@@ -143,6 +159,7 @@ export function resumedCoreReaders(
 	const restorable = get(restorableTurnReducer, undefined);
 	const tail = get(turnTailReducer, "process-exit");
 	const usage = get(usageReducer, undefined);
+	const promptCache = get(promptCacheReducer, undefined);
 	const memory = get(memoryTranscriptReducer, { recallTurns: 3 });
 	const recalls = constants.scopes.map(scope => get(recallReducer, { scope, texts: constants.recallTexts }));
 	const prompts = constants.digests.map(digest => get(promptRecordsReducer, digest));
@@ -197,7 +214,16 @@ export function resumedCoreReaders(
 		exitRecordWritten: map(facts, value => value.assistantWritten),
 		explicitMode: map(facts, value => value.explicitMode),
 		evalHistory: map(branch, value => value.evalHistory),
-		promptCache: get(promptCacheReducer, undefined),
+		promptCache,
+		promptCacheReply: map(promptCache, value => value?.reply),
+		conversationTip: map(facts, value => value.conversationTip),
+		rolloverRequest: contextPath ? rolloverRequestOf(contextPath) : FENCED,
+		...Object.fromEntries(
+			(constants.dateCwdQueries ?? []).map((query, index) => [
+				`dateCwd${index}`,
+				get(dateCwdPlacementsReducer, query),
+			]),
+		),
 		tokens: map(usage, value => tokenTotals(value.activeModelUsage)),
 		storedPrompts: allServed(prompts)
 			? prompts.flatMap((value, index) =>

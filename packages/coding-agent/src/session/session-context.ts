@@ -27,6 +27,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { isSettingsInitialized, Settings } from "../config/settings";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
@@ -42,6 +43,7 @@ import {
 	withoutLeftOutTurns,
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
+import { cfgCompactionExperimentalContextManagement } from "./context-settings";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	contextNotesEntriesRead,
@@ -143,6 +145,17 @@ function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | und
 }
 
 /**
+ * The custom type of the stub of a rollover request a bounded {@link ModelContextState} keeps by its place only
+ * ({@link boundModelContext}): it is still the request ({@link isRolloverRequestEntry}), so a later bound keeps it
+ * and a build that needs its body throws ({@link checkModelContextBound}).
+ */
+const ROLLOVER_REQUEST_STUB_TYPE = "resume-rollover-request";
+
+function isRolloverRequestStub(entry: SessionEntry): boolean {
+	return entry.type === "custom" && entry.customType === ROLLOVER_REQUEST_STUB_TYPE;
+}
+
+/**
  * Whether `entry` is a request the context of an `experimental-context-rollover`
  * compaction can take from before its kept entries: a user's request, or the
  * parent's IRC message delivered while idle. A cold `custom_message` answers
@@ -150,12 +163,45 @@ function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | und
  * walk over the older entries on every context build reads no record back.
  */
 export function isRolloverRequestEntry(entry: SessionEntry): boolean {
+	if (isRolloverRequestStub(entry)) return true;
 	if (entry.type !== "custom_message") return isUserRequestEntry(entry);
 	const marked = coldRolloverRequestMark(entry);
 	if (marked !== undefined) return marked;
 	return (
 		isUserRequestEntry(entry) ||
 		(entry.customType === "irc:incoming" && isRecord(entry.details) && entry.details.fromParent === true)
+	);
+}
+
+/**
+ * Index in `path` of the request the model context of `compaction`, at
+ * `compactionIndex` on `path` (`path.length` for one not appended yet), takes
+ * from before its kept entries, as `buildSessionContext` recovers it for an
+ * `experimental-context-rollover` compaction: the newest request
+ * ({@link isRolloverRequestEntry}) between the newest `/clear` boundary and
+ * the compaction, when it lies before `firstKeptEntryId`. -1 for any other
+ * compaction, and when a `/clear` boundary after the compaction starts the
+ * context instead.
+ */
+export function compactionRolloverRequest(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	compactionIndex: number,
+): number {
+	if (!isRolloverCompaction(compaction)) return -1;
+	const resetIndex = path.findLastIndex(entry => entry.type === "reset_boundary");
+	if (resetIndex > compactionIndex) return -1;
+	const firstKeptIndex = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+	for (let index = compactionIndex - 1; index > resetIndex; index--) {
+		if (!isRolloverRequestEntry(path[index]!)) continue;
+		return index < firstKeptIndex ? index : -1;
+	}
+	return -1;
+}
+
+function isRolloverCompaction(entry: SessionEntry): entry is CompactionEntry {
+	return (
+		entry.type === "compaction" && isRecord(entry.details) && entry.details.kind === "experimental-context-rollover"
 	);
 }
 
@@ -862,18 +908,9 @@ export function buildSessionContext(
 		// Attribution follows the shared turn-initiator semantics so a
 		// user-invoked skill or writable-collab request is retained like an
 		// ordinary one instead of being skipped for an older plain user message.
-		if (
-			!options?.transcript &&
-			isRecord(compaction.details) &&
-			compaction.details.kind === "experimental-context-rollover"
-		) {
-			const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
-				const entry = path[i];
-				if (!isRolloverRequestEntry(entry)) continue;
-				if (i < firstKeptIdx) appendMessage(entry);
-				break;
-			}
+		if (!options?.transcript) {
+			const request = compactionRolloverRequest(path, compaction, compactionIdx);
+			if (request !== -1) appendMessage(path[request]);
 		}
 
 		// Native replacement history supplies the model's kept turns; the collapsed display still renders the
@@ -1156,6 +1193,41 @@ export interface ModelContextState {
 	 * history, and an entry before it may have been dropped. Absent while no entry was dropped.
 	 */
 	bound?: number;
+	/** Whether the path holds an `experimental-context-rollover` compaction ({@link keepsRolloverRequest}). */
+	rollover?: true;
+}
+
+/** The settings {@link modelContextReducer}'s bound reads: they are part of the reducers' digest. */
+export interface ModelContextSettings {
+	/** `compaction.experimentalContextManagement`: its compactions recover the newest request from before their cut. */
+	experimentalContextManagement: boolean;
+}
+
+/** {@link ModelContextSettings} by this thread's settings; with settings nobody loaded, the defaults. */
+export function modelContextSettings(): ModelContextSettings {
+	return {
+		experimentalContextManagement: isSettingsInitialized()
+			? cfgCompactionExperimentalContextManagement.get(Settings.instance)
+			: cfgCompactionExperimentalContextManagement.default,
+	};
+}
+
+/**
+ * Whether a bound keeps the rollover request of `state` whole: while compactions recover it (the setting), and once the
+ * path holds a compaction that does, since {@link compactionRolloverRequest} acts on any such compaction whatever the
+ * setting is now.
+ */
+function keepsRolloverRequest(state: ModelContextState): boolean {
+	return state.rollover === true || modelContextSettings().experimentalContextManagement;
+}
+
+/** Index in `path` of the newest rollover request after the newest `/clear` boundary; -1 without one. */
+function newestRolloverRequest(path: readonly SessionEntry[]): number {
+	const reset = path.findLastIndex(entry => entry.type === "reset_boundary");
+	for (let index = path.length - 1; index > reset; index--) {
+		if (isRolloverRequestEntry(path[index]!)) return index;
+	}
+	return -1;
 }
 
 function isContextEntry(entry: SessionEntry): boolean {
@@ -1179,10 +1251,10 @@ function isContextEntry(entry: SessionEntry): boolean {
  * The entries of `path` that a context build reads for their value from before the entries a later compaction keeps:
  * the newest thinking level, service tier, mode and `/clear` boundary, the newest model of each role, the newest
  * assistant reply where no explicit default model names the model, every TTSR injection that adds a rule name, and,
- * after the boundary, the newest request a rollover compaction recovers and the newest valid notebook revision.
- * Indexes into `path`.
+ * after the boundary, `request` ({@link newestRolloverRequest}) and the newest valid notebook revision. Indexes into
+ * `path`.
  */
-function contextValuePicks(path: readonly SessionEntry[]): Set<number> {
+function contextValuePicks(path: readonly SessionEntry[], request: number): Set<number> {
 	const picks = new Set<number>();
 	const models = new Map<string, number>();
 	const rules = new Set<string>();
@@ -1214,12 +1286,7 @@ function contextValuePicks(path: readonly SessionEntry[]): Set<number> {
 	});
 	for (const index of [thinking, tier, mode, reset, ...models.values()]) if (index !== -1) picks.add(index);
 	if (!explicitDefault && assistant !== -1) picks.add(assistant);
-	for (let index = path.length - 1; index > reset; index--) {
-		if (isRolloverRequestEntry(path[index]!)) {
-			picks.add(index);
-			break;
-		}
-	}
+	if (request !== -1) picks.add(request);
 	const notes = contextNotesEntriesRead(path.slice(reset + 1)).at(-1);
 	if (notes && getContextNotes([notes])) picks.add(path.indexOf(notes));
 	return picks;
@@ -1231,12 +1298,17 @@ const isCompaction = (entry: SessionEntry): boolean => entry.type === "compactio
  * The bounded form of `state` a record stores ({@link ModelContextState.bound}): its value picks
  * ({@link contextValuePicks}) and its last entry (by its place only, unless it is a pick: a later compaction that keeps
  * no entry names the entry before the cut as its replay-through entry), in path order, each linked to the one before
- * it, and an assistant reply as its model only. A record's cut is its compaction's kept start, so the context of that
- * compaction reads nothing else from before the cut. A state that drops nothing is stored as it is, unless it holds a
- * compaction: the fold keeps compactions as they are, record included, and a stored state holds none of them whole.
+ * it, and an assistant reply as its model only. The rollover request is kept as a stub of its place
+ * ({@link ROLLOVER_REQUEST_STUB_TYPE}) unless the state keeps it whole ({@link keepsRolloverRequest}): only a rollover
+ * compaction reads its body. A record's cut is its compaction's kept start, so the context of that compaction reads
+ * nothing else from before the cut. A state that drops nothing is stored as it is, unless it holds a compaction or a
+ * request to stub: the fold keeps compactions as they are, record included, and a stored state holds none of them
+ * whole.
  */
 function boundModelContext(state: ModelContextState): ModelContextState {
-	const picks = contextValuePicks(state.path);
+	const request = newestRolloverRequest(state.path);
+	const stub = request !== -1 && !keepsRolloverRequest(state);
+	const picks = contextValuePicks(state.path, request);
 	const last = state.path.length - 1;
 	const kept: SessionEntry[] = [];
 	state.path.forEach((entry, index) => {
@@ -1244,20 +1316,26 @@ function boundModelContext(state: ModelContextState): ModelContextState {
 		if (!pick && index !== last) return;
 		const parentId = kept.at(-1)?.id ?? null;
 		if (!pick) kept.push({ ...positionOf(entry), parentId });
-		else if (entry.type === "message" && entry.message.role === "assistant") {
+		else if (stub && index === request) {
+			const { id, timestamp } = entry;
+			kept.push({ type: "custom", customType: ROLLOVER_REQUEST_STUB_TYPE, id, parentId, timestamp });
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			const { provider, model } = entry.message;
 			kept.push({ ...entry, parentId, message: { role: "assistant", provider, model } } as SessionEntry);
 		} else kept.push({ ...entry, parentId });
 	});
-	if (state.bound === undefined && kept.length === state.path.length && !state.path.some(isCompaction)) return state;
-	return { path: kept, bound: kept.length };
+	if (state.bound === undefined && !stub && kept.length === state.path.length && !state.path.some(isCompaction)) {
+		return state;
+	}
+	return state.rollover ? { path: kept, bound: kept.length, rollover: true } : { path: kept, bound: kept.length };
 }
 
 /**
  * Throws {@link SessionHistoryNotLoadedError} where the context build for `options` reads an entry from before the bound
  * of the bounded state `state`, as the builder chooses what it reads: a transcript; no compaction the model can replay
- * among the whole entries; a `/clear` boundary from before the bound that starts the context; a compaction whose kept
- * entry, or replay-through entry, is not among the whole entries.
+ * among the whole entries; a `/clear` boundary from before the bound that starts the context; a rollover compaction
+ * whose request the state keeps as a stub; a compaction whose kept entry, or replay-through entry, is not among the
+ * whole entries.
  */
 function checkModelContextBound(
 	path: readonly SessionEntry[],
@@ -1277,6 +1355,10 @@ function checkModelContextBound(
 			modelContextReducer,
 			options?.model ? `no compaction ${options.model.id} can replay` : "no compaction",
 		);
+	}
+	const request = compactionRolloverRequest(path, compaction, compactionIndex);
+	if (request !== -1 && isRolloverRequestStub(path[request]!)) {
+		throw pastReducerBound(modelContextReducer, `compaction ${compaction.id} recovers a request from before the cut`);
 	}
 	const remote = getOpenAiRemoteCompactionPayload(compaction)?.items;
 	const through = compaction.providerReplayThroughEntryId;
@@ -1310,12 +1392,13 @@ export type ModelContextReducer = SessionReducer<
  */
 export const modelContextReducer: ModelContextReducer = {
 	id: "core.model-context",
-	version: 3,
+	version: 4,
 	scope: "path",
 	retains:
 		"the entries from the cut on; from before it the newest thinking level, service tier, mode, /clear boundary, " +
-		"model of each role and inferred default model, the TTSR rule names, the newest rollover request and notebook " +
-		"revision after the boundary, and the place of the entry before the cut",
+		"model of each role and inferred default model, the TTSR rule names, after the boundary the newest notebook " +
+		"revision and the newest rollover request (by its place only, unless compaction.experimentalContextManagement " +
+		"is on or the path holds a rollover compaction), and the place of the entry before the cut",
 	init: () => ({ path: [] }),
 	// The state is the path in order, so each entry is linked to the one before it in the state, whatever entry its
 	// own `parentId` names: a resume may link the cut's entry to a copy the state does not hold. Entries are kept as
@@ -1324,8 +1407,13 @@ export const modelContextReducer: ModelContextReducer = {
 		const parentId = state.path.at(-1)?.id ?? null;
 		const folded = isContextEntry(entry) ? entry : positionOf(entry);
 		state.path.push(folded.parentId === parentId ? folded : { ...folded, parentId });
+		if (isRolloverCompaction(entry)) state.rollover = true;
 	},
 	bound: boundModelContext,
+	exact(state) {
+		const request = newestRolloverRequest(state.path);
+		return request === -1 || !isRolloverRequestStub(state.path[request]!) || !keepsRolloverRequest(state);
+	},
 	read(state, _now, options) {
 		const leaf = state.path.at(-1);
 		if (state.bound !== undefined) checkModelContextBound(state.path, state.bound, options);
@@ -1338,5 +1426,6 @@ export const modelContextReducer: ModelContextReducer = {
 		(state.bound === undefined ||
 			(Number.isSafeInteger(state.bound) &&
 				(state.bound as number) >= 0 &&
-				(state.bound as number) <= state.path.length)),
+				(state.bound as number) <= state.path.length)) &&
+		(state.rollover === undefined || state.rollover === true),
 };

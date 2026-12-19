@@ -1,7 +1,7 @@
 /**
  * The session's usage totals, as its entry index (`SessionEntryIndex`) sums them, and the usage reducer that folds
- * them with the side calls of the context's usage window; a record stores the origins the totals counted packed
- * ({@link packOrigins}).
+ * them with the side calls of the context's usage window; a record stores the newest origins the totals counted,
+ * packed ({@link packOrigins}).
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -70,6 +70,11 @@ export function addEntryUsage(totals: UsageStatistics, entry: SessionEntry, coun
 		if (Object.hasOwn(counted, origin)) return;
 		setOwnField(counted, origin, true);
 	}
+	addCountedUsage(totals, entry, usage);
+}
+
+/** Add `usage`, which `entry` holds, to `totals`, as the first entry of its origin. */
+function addCountedUsage(totals: UsageStatistics, entry: SessionEntry, usage: Usage): void {
 	addUsage(totals, usage);
 	// Completed `task` results carry the child's spend; tracked apart so the
 	// status line can split the session's own cost from its subagents'.
@@ -90,22 +95,24 @@ export function isUsageWindowBoundary(entry: SessionEntry): boolean {
 }
 
 /**
- * Most bytes a record stores for each usage origin at 10,000 origins, counted as the record stores
- * {@link usageReducer}'s state (zstd, then base64). An origin is an entry id, 32 random bits
- * (`crypto.randomUUID().slice(-8)`, from `generateId`), so an exact set of 10,000 of them needs at least about 20.2
- * bits each. {@link packOrigins} spends about that (20.2 bits each at 10,000, 21.2 at 5,000); zstd stores their base64
- * text in about as many bytes (its literal code gives a base64 character about 6 bits), and the record's base64 adds a
- * third: about 3.4 bytes.
+ * How many origins a bucket of {@link UsageReducerState.origins} holds: the origins are numbered in the order the totals
+ * counted them, and a bucket holds those of one run of this many numbers. A bounded state keeps the newest two buckets.
  */
-export const USAGE_ORIGIN_STORED_BYTES = 4;
+export const USAGE_ORIGIN_BUCKET = 1024;
+
+/**
+ * Most bytes a record stores for each usage origin it keeps, counted as the record stores {@link usageReducer}'s
+ * state (zstd, then base64). An origin is an entry id, 32 random bits (`crypto.randomUUID().slice(-8)`, from
+ * `generateId`). {@link packOrigins} spends about 24 bits on each of a bucket's 1,024 random ids; zstd stores their
+ * base64 text in about as many bytes (its literal code gives a base64 character about 6 bits), and the record's base64
+ * adds a third. Measured: about 4.03 bytes each, the 1,808 origins kept of 10,000 counted.
+ */
+export const USAGE_ORIGIN_STORED_BYTES = 5;
 
 /** An origin as `generateId` mints entry ids: 8 lowercase hex digits, which pack as one 32-bit value. */
 const HEX_ORIGIN = /^[0-9a-f]{8}$/;
 
-/**
- * {@link UsageReducerState.origins} as a bounded state stores them ({@link packOrigins}): every origin, exactly, in
- * the same bytes for the same set whatever order they were counted in.
- */
+/** A set of origins as a bounded state stores one bucket: exactly, in the same bytes whatever their order. */
 export interface PackedOrigins {
 	/** How many origins {@link bits} holds. */
 	count: number;
@@ -219,31 +226,99 @@ function isPackedOrigins(origins: unknown): origins is PackedOrigins {
 	);
 }
 
-/** Packed origins a validation decoded, kept for the fold that steps the same stored state. */
-const decodedOrigins = new WeakMap<PackedOrigins, Record<string, true>>();
+/**
+ * {@link UsageReducerState.origins} as a bounded state stores them: the newest two buckets ({@link USAGE_ORIGIN_BUCKET}),
+ * each packed. Which bucket an origin is in is part of what it stores: a packed set is sorted, and the order the
+ * origins were counted in, which decides what a later bound drops, survives only as the bucket.
+ */
+export interface PackedOriginBuckets {
+	/** The bucket before {@link newer}; empty while no bucket was filled. */
+	older: PackedOrigins;
+	/** The bucket the next origin counted goes to. */
+	newer: PackedOrigins;
+}
 
-function decodeOrigins(packed: PackedOrigins): Record<string, true> | undefined {
-	let origins = decodedOrigins.get(packed);
-	if (!origins) {
-		origins = unpackOrigins(packed);
-		if (origins) decodedOrigins.set(packed, origins);
+function isPackedBuckets(origins: unknown): origins is PackedOriginBuckets {
+	return isRecord(origins) && isPackedOrigins(origins.older) && isPackedOrigins(origins.newer);
+}
+
+/** The bucket the next of `counted` origins goes to: a bounded state keeps it and the one before it. */
+function newestBucket(counted: number): number {
+	return Math.floor(counted / USAGE_ORIGIN_BUCKET);
+}
+
+/** `origins` of a state that counted `counted` origins, by bucket, packed as a bounded state stores them. */
+function packBuckets(origins: Record<string, number>, counted: number): PackedOriginBuckets {
+	const newest = newestBucket(counted);
+	const older: string[] = [];
+	const newer: string[] = [];
+	for (const [origin, bucket] of Object.entries(origins)) {
+		if (bucket === newest) newer.push(origin);
+		else if (bucket === newest - 1) older.push(origin);
 	}
+	return { older: packOrigins(older), newer: packOrigins(newer) };
+}
+
+/**
+ * The origins `packed` holds, each with its bucket, for a state that counted `counted` origins; undefined where either
+ * bucket is not packed as {@link packOrigins} packs it, or holds other than the origins its numbers give it: a full
+ * bucket before the newest, and the rest of `counted` in the newest.
+ */
+function unpackBuckets(packed: PackedOriginBuckets, counted: number): Record<string, number> | undefined {
+	const newest = newestBucket(counted);
+	const older = unpackOrigins(packed.older);
+	const newer = unpackOrigins(packed.newer);
+	if (!older || !newer) return undefined;
+	const olderCount = Object.keys(older).length;
+	const newerCount = Object.keys(newer).length;
+	if (olderCount !== (newest > 0 ? USAGE_ORIGIN_BUCKET : 0) || newerCount !== counted - newest * USAGE_ORIGIN_BUCKET) {
+		return undefined;
+	}
+	const origins: Record<string, number> = {};
+	for (const origin of Object.keys(older)) setOwnField(origins, origin, newest - 1);
+	for (const origin of Object.keys(newer)) setOwnField(origins, origin, newest);
+	return Object.keys(origins).length === olderCount + newerCount ? origins : undefined;
+}
+
+/** Packed origins a validation decoded, with the count they were decoded for, kept for the fold of that state. */
+const decodedOrigins = new WeakMap<PackedOriginBuckets, { counted: number; origins: Record<string, number> }>();
+
+function decodeOrigins(packed: PackedOriginBuckets, counted: number): Record<string, number> | undefined {
+	const decoded = decodedOrigins.get(packed);
+	if (decoded?.counted === counted) return decoded.origins;
+	const origins = unpackBuckets(packed, counted);
+	if (origins) decodedOrigins.set(packed, { counted, origins });
 	return origins;
 }
 
 /**
- * The origins `state` counted, as the set its fold adds to: a bounded state's packed origins are decoded at its first
- * entry with usage, and the set is the state's own from then on (another state that holds the same packed origins
- * decodes its own).
+ * The origins `state` counted, each with its bucket, as the set its fold adds to: a bounded state's packed origins are
+ * decoded at its first entry with usage, and the set is the state's own from then on (another state that holds the
+ * same packed origins decodes its own).
  */
-function countedOrigins(state: UsageReducerState): Record<string, true> {
+function countedOrigins(state: UsageReducerState): Record<string, number> {
 	const { origins } = state;
-	if (!isPackedOrigins(origins)) return origins;
-	const decoded = decodeOrigins(origins);
+	if (!isPackedBuckets(origins)) return origins;
+	const decoded = decodeOrigins(origins, state.counted);
 	if (!decoded) throw new Error(`${usageReducer.id}: its stored origins are not packed as packOrigins packs them`);
 	decodedOrigins.delete(origins);
 	state.origins = decoded;
 	return decoded;
+}
+
+/**
+ * Count `entry`'s `usage` once per origin, `copyOf ?? id`, as {@link addEntryUsage} does, and number each new origin
+ * into its bucket. A copy whose origin the state does not hold, once a bound dropped older buckets, may name an origin
+ * counted in one of them, so whether the totals already hold its usage is not known here ({@link UsageReducerState}).
+ */
+function countUsage(state: UsageReducerState, entry: SessionEntry, usage: Usage): void {
+	const origins = countedOrigins(state);
+	const origin = entry.copyOf ?? entry.id;
+	if (Object.hasOwn(origins, origin)) return;
+	if (entry.copyOf !== undefined && state.dropped > 0) state.unknown ??= entry.id;
+	setOwnField(origins, origin, newestBucket(state.counted));
+	state.counted++;
+	addCountedUsage(state.totals, entry, usage);
 }
 
 /**
@@ -252,11 +327,21 @@ function countedOrigins(state: UsageReducerState): Record<string, true> {
  */
 export interface UsageReducerState {
 	totals: UsageStatistics;
+	/** How many origins {@link totals} counted: the number the next one takes. */
+	counted: number;
 	/**
-	 * The origins {@link totals} counted ({@link addEntryUsage}): every one, as a later copy may name any of them. A
-	 * bounded state holds them packed ({@link PackedOrigins}), and a fold decodes them at its first entry with usage.
+	 * The origins {@link totals} counted ({@link addEntryUsage}), each with its bucket: its number divided by
+	 * {@link USAGE_ORIGIN_BUCKET}. A fold from `init()` holds every one; a bounded state the newest two buckets, packed
+	 * ({@link PackedOriginBuckets}), and a fold decodes them at its first entry with usage.
 	 */
-	origins: Record<string, true> | PackedOrigins;
+	origins: Record<string, number> | PackedOriginBuckets;
+	/** The buckets before the ones {@link origins} holds, which a bound dropped: 0 while it holds every origin. */
+	dropped: number;
+	/**
+	 * The id of a copy whose origin may lie in a dropped bucket: a fold from every entry knows whether it counted that
+	 * origin, so a read throws and a record is not built on a state that holds it ({@link usageReducer}'s `exact`).
+	 */
+	unknown?: string;
 	/** Side calls on the path from {@link offset} on, in path order, as the window's reader adds them. */
 	calls: Usage[];
 	/** Side calls on the path before `calls[0]`, which a bounded state dropped. */
@@ -284,14 +369,16 @@ export interface UsageReducerAnswer {
  */
 export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer> = {
 	id: "core.usage",
-	version: 4,
+	version: 5,
 	scope: "file",
 	retains:
-		"the usage totals with the origins they counted, packed, and the side calls from the newest usage window " +
-		"boundary, without older entry positions",
+		"the usage totals with the newest two buckets of 1,024 origins they counted, packed, and the side calls from " +
+		"the newest usage window boundary, without older entry positions",
 	init: () => ({
 		totals: emptyUsageStatistics(),
+		counted: 0,
 		origins: {},
+		dropped: 0,
 		calls: [],
 		offset: 0,
 		positions: {},
@@ -300,7 +387,8 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 		trimmed: false,
 	}),
 	step(state, entry, { onPath }) {
-		if (entryUsage(entry) !== undefined) addEntryUsage(state.totals, entry, countedOrigins(state));
+		const usage = entryUsage(entry);
+		if (usage !== undefined) countUsage(state, entry, usage);
 		if (!onPath) return;
 		setOwnField(state.positions, entry.id, state.boundary);
 		if (entry.type === "model_usage") state.calls.push(entry.usage);
@@ -326,10 +414,12 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 	/**
 	 * A record's compaction keeps the first entry from its cut, so its usage window starts at the newest window
 	 * boundary before the cut: the side calls from there on are kept, and no entry's position (a later compaction that
-	 * keeps an entry from before the cut throws the typed error). The origins are kept whole, packed. The window is
-	 * stored as starting there too, with no compaction lost: a resume, and the next record, step the record's own
-	 * compaction before any read, and it sets the window again. So the window an earlier compaction set leaves no trace,
-	 * and a record built on the previous record stores what a record built from every entry stores.
+	 * keeps an entry from before the cut throws the typed error). The origins of the newest two buckets are kept,
+	 * packed: the buckets follow the count alone, so a record built on the previous record keeps the buckets a record
+	 * built from every entry keeps. The window is stored as starting there too, with no compaction lost: a resume, and
+	 * the next record, step the record's own compaction before any read, and it sets the window again. So the window an
+	 * earlier compaction set leaves no trace, and a record built on the previous record stores what a record built from
+	 * every entry stores.
 	 */
 	bound(state) {
 		const from = state.boundary;
@@ -337,7 +427,8 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 		const { lost: _lost, ...rest } = state;
 		return {
 			...rest,
-			origins: isPackedOrigins(state.origins) ? state.origins : packOrigins(Object.keys(state.origins)),
+			origins: isPackedBuckets(state.origins) ? state.origins : packBuckets(state.origins, state.counted),
+			dropped: Math.max(0, newestBucket(state.counted) - 1),
 			calls: state.calls.slice(Math.max(from - state.offset, 0)),
 			offset,
 			positions: {},
@@ -345,7 +436,11 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 			trimmed: state.trimmed || Object.keys(state.positions).length > 0,
 		};
 	},
+	exact: state => state.unknown === undefined,
 	read(state) {
+		if (state.unknown !== undefined) {
+			throw pastReducerBound(usageReducer, `copy ${state.unknown} names an origin from before the kept origins`);
+		}
 		if (state.lost !== undefined) {
 			throw pastReducerBound(usageReducer, `compaction ${state.lost} keeps an entry from before the usage window`);
 		}
@@ -357,8 +452,15 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 	validate: (state): state is UsageReducerState =>
 		isRecord(state) &&
 		isRecord(state.totals) &&
+		Number.isSafeInteger(state.counted) &&
+		(state.counted as number) >= 0 &&
+		Number.isSafeInteger(state.dropped) &&
+		(state.dropped as number) >= 0 &&
 		isRecord(state.origins) &&
-		(!isPackedOrigins(state.origins) || decodeOrigins(state.origins) !== undefined) &&
+		(!isPackedBuckets(state.origins) ||
+			(state.dropped === Math.max(0, newestBucket(state.counted as number) - 1) &&
+				decodeOrigins(state.origins, state.counted as number) !== undefined)) &&
+		(state.unknown === undefined || typeof state.unknown === "string") &&
 		Array.isArray(state.calls) &&
 		Number.isSafeInteger(state.offset) &&
 		isRecord(state.positions) &&

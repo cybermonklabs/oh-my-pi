@@ -5231,11 +5231,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				transformed = clamp.clampImageBytes(transformed, transformModel);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
-				// their tool-schema prefix cache (#7404).
-				return injector.transform(
-					transformed,
-					formatLocalCalendarDate(),
-					normalizePromptPath(sessionManager.getCwd()),
+				// their tool-schema prefix cache (#7404). The journal of a resumed session
+				// can name a conversation from before its cut: the transform runs again
+				// once the history is loaded, as nothing it did before that read differs.
+				return sessionManager.withHistory(() =>
+					injector.transform(transformed, formatLocalCalendarDate(), normalizePromptPath(sessionManager.getCwd())),
 				);
 			};
 		};

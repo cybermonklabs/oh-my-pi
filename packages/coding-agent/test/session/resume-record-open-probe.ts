@@ -69,6 +69,12 @@ const recorder = <T>(kind: string): T =>
 		},
 	) as T;
 
+// A session that holds context-rollover compactions is written, and resumed, with the setting that writes them on: a
+// record keeps the request their context recovers whole only then (`core.model-context`), and the setting is part of
+// the reducers' digest, so the preparing and the reading process both take it.
+if (process.env.OMP_TEST_EXPERIMENTAL_CONTEXT_MANAGEMENT === "1") {
+	await Settings.init({ inMemory: true, overrides: { "compaction.experimentalContextManagement": true } });
+}
 const manager = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");

@@ -49,7 +49,12 @@ import {
 	isSuccessfulCheckpointEntry,
 } from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
 import { approvedPlanFileOf } from "@oh-my-pi/pi-coding-agent/session/cold-message";
-import { dateCwdPlacementsReducer, placementOfEntry } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import {
+	type DateCwdConversationQuery,
+	dateCwdPlacementsReducer,
+	placementOfEntry,
+	selectDateCwdConversation,
+} from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -67,7 +72,6 @@ import {
 	branchFactsReducer,
 	MODEL_COOLDOWN_ENTRY_TYPE,
 	PROVIDER_FALLBACKS_ENTRY_TYPE,
-	type SessionFactsAnswer,
 	sessionFactsReducer,
 } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { observePromptCache, promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
@@ -95,6 +99,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type AnySessionReducer,
+	entriesStreamReader,
 	foldSessionReducers,
 	fullReadSessionReducer,
 	readSessionReducer,
@@ -117,7 +122,7 @@ import {
 	getTodoHudVisibility,
 	todoReducer,
 } from "@oh-my-pi/pi-coding-agent/tools/todo";
-import { cloneJsonTree, structuredCloneDeep } from "@oh-my-pi/pi-utils";
+import { structuredCloneDeep } from "@oh-my-pi/pi-utils";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
 
 /** The scopes, texts, digests and banks the generators write, and one each that they never write. */
@@ -285,6 +290,24 @@ function appendDocuments(entries: readonly SessionEntry[], bank: string): string
 	return [...documents].sort();
 }
 
+/**
+ * The conversations a date and working-directory journal load asks about in `path`'s placements since its last `/clear`,
+ * by name: each conversation by its first turn's key, each first-turn digest under a key no conversation has, and a
+ * key and digest none has.
+ */
+function dateCwdQueries(path: readonly SessionEntry[]): Record<string, DateCwdConversationQuery> {
+	const queries: Record<string, DateCwdConversationQuery> = { none: { root: "never", digest: "never" } };
+	for (const entry of entriesAfterLatestReset(path)) {
+		const placement = placementOfEntry(entry);
+		if (!placement) continue;
+		queries[`root:${placement.conversation}`] = { root: placement.conversation, digest: "never" };
+		if (placement.firstTurn !== undefined) {
+			queries[`digest:${placement.firstTurn}`] = { root: "never", digest: placement.firstTurn };
+		}
+	}
+	return queries;
+}
+
 const CASES: readonly ReducerCase[] = [
 	{
 		reducer: modelContextReducer as unknown as AnySessionReducer,
@@ -409,18 +432,13 @@ const CASES: readonly ReducerCase[] = [
 					const data = entry.data as { untilMs?: unknown } | undefined;
 					return data && typeof data.untilMs === "number" && data.untilMs > now ? [entry.id] : [];
 				}),
-				conversationTip: conversationTip(all, path)?.id,
+				conversationTip: conversationTip(all, path),
 			};
 		},
-		project: (answer: {
-			sessionInit: SessionEntry | undefined;
-			cooldowns: { entryId: string }[];
-			conversationTip: SessionEntry | undefined;
-		}) => ({
+		project: (answer: { sessionInit: SessionEntry | undefined; cooldowns: { entryId: string }[] }) => ({
 			...answer,
 			sessionInit: answer.sessionInit ? extractSessionInit([answer.sessionInit]) : null,
 			cooldowns: answer.cooldowns.map(cooldown => cooldown.entryId),
-			conversationTip: answer.conversationTip?.id,
 		}),
 	},
 	{
@@ -458,8 +476,12 @@ const CASES: readonly ReducerCase[] = [
 	},
 	{
 		reducer: dateCwdPlacementsReducer as unknown as AnySessionReducer,
-		queries: one,
-		reference: ({ path }) => entriesAfterLatestReset(path).flatMap(entry => placementOfEntry(entry) ?? []),
+		queries: ({ path }) => dateCwdQueries(path),
+		reference: ({ path }, name) =>
+			selectDateCwdConversation(
+				entriesAfterLatestReset(path).flatMap(entry => placementOfEntry(entry) ?? []),
+				dateCwdQueries(path)[name]!,
+			),
 		project: answer => answer,
 	},
 	{
@@ -601,13 +623,14 @@ export function reducerAnswers(
 ): Map<string, unknown> {
 	const answers = new Map<string, unknown>();
 	const history = entriesReader(view.all);
+	const stream = entriesStreamReader(view.all);
 	for (const item of [...CASES, ...extensions]) {
 		for (const [name, query] of Object.entries(item.queries(view))) {
 			let answer: unknown;
 			try {
 				const value = full
 					? fullReadSessionReducer(item.reducer, entries, path, view.now, query as never)
-					: readSessionReducer(item.reducer, entries, path, view.now, query as never, sessionId, history);
+					: readSessionReducer(item.reducer, entries, path, view.now, query as never, sessionId, history, stream);
 				answer = item.project(value as never, view, name);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
@@ -640,10 +663,7 @@ export interface FullHistoryReadChecks {
  * `answer` of the reducer `reducerId` as its callers read it, for the comparison with the record-free full fold; the
  * answer of any other reducer whole. `core.prompt-records`: a `{ record }` read by its live digest and id with the
  * prompt resolved through the same body reader consumers use. Physical ranges and stored-form digests are storage
- * provenance, not consumer prompt content. `core.session-facts`: the conversation tip by its own enumerable
- * string-keyed values (`cloneJsonTree`). A stored state holds a JSON copy of the tip, without the symbol-keyed tags of
- * a live message (`kPersistedSessionEntryId`, its request's provider and image placeholder), which `Bun.deepEquals`
- * compares and no caller reads: `getConversationTip` gives the tip to `ui-helpers.ts`, which reads its timestamp.
+ * provenance, not consumer prompt content.
  */
 function callerAnswer(reducerId: string, answer: unknown, entries: readonly SessionEntry[], now: number): unknown {
 	if (reducerId === promptRecordsReducer.id) {
@@ -657,10 +677,6 @@ function callerAnswer(reducerId: string, answer: unknown, entries: readonly Sess
 			entriesReader(entries),
 		).storedPrompt;
 		return { ...prompts, storedPromptRecord: { digest: record.digest, id: record.id, resolvedPrompt } };
-	}
-	if (reducerId === sessionFactsReducer.id) {
-		const facts = answer as SessionFactsAnswer;
-		return { ...facts, conversationTip: cloneJsonTree(facts.conversationTip) };
 	}
 	return answer;
 }
@@ -860,7 +876,16 @@ export function readFromRecord<State, Answer, Query>(
 	if (!reducerResumeBase(tail, tailPath, now, session.getSessionId())) {
 		throw new Error(`compaction ${compactionId} serves no read`);
 	}
-	return readSessionReducer(reducer, tail, tailPath, now, query, session.getSessionId(), entriesReader(all));
+	return readSessionReducer(
+		reducer,
+		tail,
+		tailPath,
+		now,
+		query,
+		session.getSessionId(),
+		entriesReader(all),
+		entriesStreamReader(all),
+	);
 }
 
 /**

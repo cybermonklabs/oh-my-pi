@@ -527,16 +527,34 @@ export const recallReducer: SessionReducer<
 		else if (maySee(state.seen, entry.content)) state.unknown = state.at;
 		else state.unresolved = hidden;
 	},
+	// The stored state takes one key order whatever the order its fields and entries were set in: a field the stored
+	// JSON leaves out while undefined, or a text the bound dropped and a later recall records again, would otherwise
+	// take another place in a state built on the previous record than in one built from every entry. No read or bound
+	// depends on the order of `scopes` or `texts` (each is read by key; `seen` is a set), so both are sorted by key.
 	bound(state) {
 		const kept = new Set<string>();
 		for (const scope of Object.values(state.scopes)) {
 			if (scope.newest) kept.add(scope.newest.text);
 			if (scope.followed) kept.add(scope.followed.text);
 		}
+		const scopes: Record<string, RecallScopeState> = {};
+		for (const name of Object.keys(state.scopes).sort()) {
+			const { newest, newestFollowed, followed, reports, hidden } = state.scopes[name]!;
+			setOwnField(scopes, name, { newest, newestFollowed, followed, reports, hidden });
+		}
 		const texts: Record<string, string> = {};
-		for (const [text, scope] of Object.entries(state.texts)) if (kept.has(text)) setOwnField(texts, text, scope);
-		const seen = addSeen(state.seen, Object.keys(state.texts));
-		return seen === undefined ? { ...state, texts } : { ...state, texts, seen };
+		for (const text of Object.keys(state.texts).sort()) {
+			if (kept.has(text)) setOwnField(texts, text, state.texts[text]!);
+		}
+		return {
+			at: state.at,
+			scopes,
+			texts,
+			seen: addSeen(state.seen, Object.keys(state.texts)),
+			newestHidden: state.newestHidden,
+			unresolved: state.unresolved,
+			unknown: state.unknown,
+		};
 	},
 	exact: state => state.unknown === undefined,
 	read(state, _now, { scope, texts = [] }) {

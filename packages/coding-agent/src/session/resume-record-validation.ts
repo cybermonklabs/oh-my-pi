@@ -1,6 +1,6 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { carryRulesDigest } from "./cold-entry-policy";
-import { RESUME_RECORD_VERSION, type ResumeRecord } from "./session-entries";
+import { RESUME_ID_SET_BYTES, RESUME_RECORD_VERSION, type ResumeIdSet, type ResumeRecord } from "./session-entries";
 import { validReducerSnapshot } from "./session-reducers";
 
 /** Structural admission may precede extension binding; reducer reads always use strict validation. */
@@ -56,20 +56,30 @@ function isCount(value: unknown): value is number {
 	return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
-/** The filters must hold their declared bits and count every entry. */
-function isIdSetOf(value: unknown, entryCount: number): boolean {
-	if (!isRecord(value) || !Array.isArray(value.filters)) return false;
-	const { hashes, bitsPerId, filters } = value;
-	if (!Number.isSafeInteger(hashes) || (hashes as number) < 1 || (hashes as number) > 32) return false;
-	if (!Number.isSafeInteger(bitsPerId) || (bitsPerId as number) < 1) return false;
-	let counted = 0;
-	for (const filter of filters) {
-		if (!isRecord(filter) || !Number.isSafeInteger(filter.capacity) || typeof filter.bits !== "string") return false;
-		const capacity = filter.capacity as number;
-		const bits = capacity * (bitsPerId as number);
-		if (capacity < 1 || bits % 8 !== 0 || !isCount(filter.count) || filter.count > capacity) return false;
-		if (Buffer.from(filter.bits, "base64").length !== bits / 8) return false;
-		counted += filter.count;
+/**
+ * The filter `bits` holds ({@link ResumeIdSet.bits}): its base64 as `Buffer` writes it, of zstd that decompresses to
+ * {@link RESUME_ID_SET_BYTES} bytes. Throws for any other text.
+ */
+export function decodeResumeIdSetBits(bits: string): Uint8Array {
+	const compressed = Buffer.from(bits, "base64");
+	if (compressed.toString("base64") !== bits) throw new Error("A resume record's id set bits are not base64");
+	const filter = Bun.zstdDecompressSync(compressed);
+	if (filter.length !== RESUME_ID_SET_BYTES) {
+		throw new Error(`A resume record's id set holds ${filter.length} bytes, not ${RESUME_ID_SET_BYTES}`);
 	}
-	return counted === entryCount;
+	return filter;
+}
+
+/**
+ * One filter of {@link RESUME_ID_SET_BYTES} that counts every entry. The earlier layout, a list of doubling filters
+ * (`{ hashes, bitsPerId, filters }`), holds no `bits` text, so a record of it is refused.
+ */
+function isIdSetOf(value: unknown, entryCount: number): value is ResumeIdSet {
+	if (!isRecord(value) || value.count !== entryCount || typeof value.bits !== "string") return false;
+	try {
+		decodeResumeIdSetBits(value.bits);
+		return true;
+	} catch {
+		return false;
+	}
 }

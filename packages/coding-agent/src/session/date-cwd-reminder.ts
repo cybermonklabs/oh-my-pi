@@ -18,7 +18,7 @@ import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import dateCwdReminderTemplate from "../prompts/system/date-cwd-reminder.md" with { type: "text" };
 import type { SessionEntry } from "./session-entries";
-import type { SessionReducer } from "./session-reducers";
+import { pastReducerBound, type SessionReducer } from "./session-reducers";
 
 /** Renders the reminder text for the given local calendar date and cwd. */
 export function renderDateCwdReminder(date: string, cwd: string): string {
@@ -49,10 +49,25 @@ export interface DateCwdReminderPlacement {
 	movedFrom?: string;
 }
 
+/** The conversation a request continues: the key and the digest ({@link firstTurnDigest}) of its first user turn. */
+export interface DateCwdConversationQuery {
+	root: string;
+	digest: string;
+}
+
+/** A conversation's placements, oldest first, under the name the journal gives it. */
+export interface DateCwdConversation {
+	conversation: string;
+	placements: DateCwdReminderPlacement[];
+}
+
 /** Where an injector records the reminders it places, and reads back those an earlier injector placed. */
 export interface DateCwdReminderJournal {
-	/** Placements recorded on the session's current branch since its last `/clear`, oldest first. */
-	load(): readonly DateCwdReminderPlacement[];
+	/**
+	 * The placements recorded on the session's current branch since its last `/clear` of the conversation `query`
+	 * continues ({@link selectDateCwdConversation}); undefined where none is journaled.
+	 */
+	load(query: DateCwdConversationQuery): DateCwdConversation | undefined;
 	record(placement: DateCwdReminderPlacement): void;
 	/**
 	 * Names the history the journal reads and writes; it changes when that history is replaced
@@ -60,6 +75,22 @@ export interface DateCwdReminderJournal {
 	 * injector then forgets what it sent: that history's turns were sent with its own reminders.
 	 */
 	scope?(): string | undefined;
+}
+
+/**
+ * The placements of the conversation a request continues, among `placements` (oldest first): the one journaled under
+ * its first turn's key `root`, else the newest whose first turn digests the same (a context hook re-created it).
+ * Undefined when there is none: a new conversation, or a transcript from before reminders were journaled.
+ */
+export function selectDateCwdConversation(
+	placements: readonly DateCwdReminderPlacement[],
+	{ root, digest }: DateCwdConversationQuery,
+): DateCwdConversation | undefined {
+	const conversation = placements.some(placement => placement.conversation === root && placement.turn === root)
+		? root
+		: placements.findLast(placement => placement.firstTurn === digest)?.conversation;
+	if (conversation === undefined) return undefined;
+	return { conversation, placements: placements.filter(placement => placement.conversation === conversation) };
 }
 
 /** The reminder placement `entry` records ({@link DATE_CWD_REMINDER_CUSTOM_TYPE}); undefined for any other entry. */
@@ -85,33 +116,192 @@ function firstTurnDigest(message: UserMessage): string {
 	return Bun.hash(JSON.stringify([message.attribution ?? "", message.content])).toString(16);
 }
 
-/** State of {@link dateCwdPlacementsReducer}: the placements on the branch since its last `/clear`, in order. */
+/** How many conversations a bounded {@link DateCwdPlacementsState} keeps the placements of, the newest first. */
+const KEPT_CONVERSATIONS = 8;
+/** Bits of {@link DateCwdPlacementsState.dropped}: 1 KiB. */
+const DROPPED_BITS = 8192;
+/** The bits each key sets in {@link DateCwdPlacementsState.dropped}. */
+const DROPPED_HASHES = 7;
+
+/** The {@link DROPPED_HASHES} bits of `key`: 16-bit words of its SHA-256, each taken below {@link DROPPED_BITS}. */
+function droppedBits(key: string): number[] {
+	const digest = new Uint8Array(new Bun.CryptoHasher("sha256").update(key).digest());
+	const bits: number[] = [];
+	for (let index = 0; index < DROPPED_HASHES; index++) {
+		bits.push(((digest[index * 2]! << 8) | digest[index * 2 + 1]!) % DROPPED_BITS);
+	}
+	return bits;
+}
+
+/** Whether the filter `dropped` may hold `key`: false only for a key never added to it, and with no filter. */
+function mayHaveDropped(dropped: string | undefined, key: string): boolean {
+	if (dropped === undefined) return false;
+	const filter = Buffer.from(dropped, "base64");
+	return droppedBits(key).every(bit => (filter[bit >> 3]! & (1 << (bit & 7))) !== 0);
+}
+
+/** The filter keys of a dropped conversation's name and of a dropped first turn's digest, apart from each other. */
+const conversationKey = (conversation: string) => `conversation\u0000${conversation}`;
+const digestKey = (digest: string) => `digest\u0000${digest}`;
+
+/** A placement and its number among those folded since the last `/clear`. */
+export interface NumberedDateCwdPlacement {
+	at: number;
+	placement: DateCwdReminderPlacement;
+}
+
+/**
+ * State of {@link dateCwdPlacementsReducer}: the placements on the branch since its last `/clear`, in order. A bounded
+ * state keeps those of the newest {@link KEPT_CONVERSATIONS} conversations, by their newest placement, each one's
+ * every placement, and a filter of the others' names and first-turn digests.
+ */
 export interface DateCwdPlacementsState {
-	placements: DateCwdReminderPlacement[];
+	/** The placements folded since the last `/clear`: the number the next one takes. */
+	count: number;
+	placements: NumberedDateCwdPlacement[];
+	/**
+	 * A Bloom filter, base64, of the conversation names and first-turn digests of every placement a bound dropped since
+	 * the last `/clear`. Absent until a bound drops one. Each bound adds those it drops, so a record built on the
+	 * previous record holds the filter a record built from every entry holds.
+	 */
+	dropped?: string;
+	/** The number of the newest placement with a first-turn digest that a bound dropped. */
+	droppedDigestAt?: number;
+	/**
+	 * Conversations placed in after a bound may have dropped their older placements: a fold from every entry holds
+	 * each one whole, so a read of one throws and a record is not built on a state that holds one (`exact`).
+	 */
+	partial?: string[];
+}
+
+function isDroppedFilter(dropped: unknown): dropped is string {
+	if (typeof dropped !== "string") return false;
+	const filter = Buffer.from(dropped, "base64");
+	return filter.length === DROPPED_BITS / 8 && filter.toString("base64") === dropped;
 }
 
 /**
  * The placements a journal loads ({@link createSessionDateCwdReminderJournal}) as a fold over the branch: the model's
- * history starts after the latest `/clear`, and earlier placements belong to a history it no longer sees.
+ * history starts after the latest `/clear`, and earlier placements belong to a history it no longer sees. Read with
+ * the conversation a request continues, it answers that conversation's placements, as
+ * {@link selectDateCwdConversation} selects them from every placement.
  */
-export const dateCwdPlacementsReducer: SessionReducer<DateCwdPlacementsState, DateCwdReminderPlacement[]> = {
+export const dateCwdPlacementsReducer: SessionReducer<
+	DateCwdPlacementsState,
+	DateCwdConversation | undefined,
+	DateCwdConversationQuery
+> = {
 	id: "core.date-cwd-placements",
-	version: 1,
+	version: 2,
 	scope: "path",
-	retains: "every reminder placement on the branch since its last /clear",
-	init: () => ({ placements: [] }),
+	retains:
+		"since the last /clear, every reminder placement of the newest 8 conversations by their newest placement, and " +
+		"a 1 KiB filter of the other conversations' names and first-turn digests",
+	init: () => ({ count: 0, placements: [] }),
 	step(state, entry) {
-		if (entry.type === "reset_boundary") state.placements = [];
+		if (entry.type === "reset_boundary") {
+			state.count = 0;
+			state.placements = [];
+			delete state.dropped;
+			delete state.droppedDigestAt;
+			delete state.partial;
+		}
 		const placement = placementOfEntry(entry);
-		if (placement) state.placements.push(placement);
+		if (!placement) return;
+		const { conversation } = placement;
+		if (
+			state.dropped !== undefined &&
+			!state.partial?.includes(conversation) &&
+			!state.placements.some(kept => kept.placement.conversation === conversation) &&
+			mayHaveDropped(state.dropped, conversationKey(conversation))
+		) {
+			(state.partial ??= []).push(conversation);
+		}
+		state.placements.push({ at: state.count++, placement });
 	},
-	read: state => [...state.placements],
-	validate: (state): state is DateCwdPlacementsState => isRecord(state) && Array.isArray(state.placements),
+	bound(state) {
+		const newest = new Map<string, number>();
+		for (const { at, placement } of state.placements) newest.set(placement.conversation, at);
+		if (newest.size <= KEPT_CONVERSATIONS) return state;
+		const kept = new Set(
+			[...newest]
+				.sort((a, b) => b[1] - a[1])
+				.slice(0, KEPT_CONVERSATIONS)
+				.map(([conversation]) => conversation),
+		);
+		const filter =
+			state.dropped === undefined ? new Uint8Array(DROPPED_BITS / 8) : Buffer.from(state.dropped, "base64");
+		const add = (key: string) => {
+			for (const bit of droppedBits(key)) filter[bit >> 3]! |= 1 << (bit & 7);
+		};
+		let droppedDigestAt = state.droppedDigestAt;
+		const placements: NumberedDateCwdPlacement[] = [];
+		for (const item of state.placements) {
+			if (kept.has(item.placement.conversation)) {
+				placements.push(item);
+				continue;
+			}
+			add(conversationKey(item.placement.conversation));
+			if (item.placement.firstTurn !== undefined) {
+				add(digestKey(item.placement.firstTurn));
+				droppedDigestAt = Math.max(droppedDigestAt ?? item.at, item.at);
+			}
+		}
+		const partial = state.partial?.filter(conversation => kept.has(conversation));
+		return {
+			count: state.count,
+			placements,
+			dropped: Buffer.from(filter).toString("base64"),
+			...(droppedDigestAt === undefined ? {} : { droppedDigestAt }),
+			...(partial?.length ? { partial } : {}),
+		};
+	},
+	exact: state => state.partial === undefined,
+	read(state, _now, { root, digest }) {
+		const { placements } = state;
+		let conversation: string | undefined;
+		if (placements.some(({ placement }) => placement.conversation === root && placement.turn === root)) {
+			conversation = root;
+		} else {
+			if (mayHaveDropped(state.dropped, conversationKey(root))) {
+				throw pastReducerBound(dateCwdPlacementsReducer, "a conversation the bound may have dropped");
+			}
+			const match = placements.findLast(({ placement }) => placement.firstTurn === digest);
+			if (
+				mayHaveDropped(state.dropped, digestKey(digest)) &&
+				(match === undefined || (state.droppedDigestAt ?? -1) > match.at)
+			) {
+				throw pastReducerBound(dateCwdPlacementsReducer, "a first-turn digest the bound may have dropped");
+			}
+			conversation = match?.placement.conversation;
+		}
+		if (conversation === undefined) return undefined;
+		if (state.partial?.includes(conversation)) {
+			throw pastReducerBound(dateCwdPlacementsReducer, "a conversation whose older placements the bound dropped");
+		}
+		return {
+			conversation,
+			placements: placements.flatMap(({ placement }) =>
+				placement.conversation === conversation ? [placement] : [],
+			),
+		};
+	},
+	validate: (state): state is DateCwdPlacementsState =>
+		isRecord(state) &&
+		Number.isSafeInteger(state.count) &&
+		Array.isArray(state.placements) &&
+		state.placements.every(item => isRecord(item) && Number.isSafeInteger(item.at) && isRecord(item.placement)) &&
+		(state.dropped === undefined || isDroppedFilter(state.dropped)) &&
+		(state.droppedDigestAt === undefined || Number.isSafeInteger(state.droppedDigestAt)) &&
+		(state.partial === undefined || Array.isArray(state.partial)),
 };
 
 /** A journal kept as custom entries on the session's branch: fork, branch switch and resume read the right set. */
 export function createSessionDateCwdReminderJournal(sessionManager: {
-	readReducer(reducer: typeof dateCwdPlacementsReducer): DateCwdReminderPlacement[];
+	readReducer(
+		reducer: typeof dateCwdPlacementsReducer,
+		query: DateCwdConversationQuery,
+	): DateCwdConversation | undefined;
 	appendCustomEntry(customType: string, data?: unknown): string;
 	getSessionId(): string;
 	getLeafId(): string | null;
@@ -138,7 +328,7 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 		return false;
 	};
 	return {
-		load: () => sessionManager.readReducer(dateCwdPlacementsReducer),
+		load: query => sessionManager.readReducer(dateCwdPlacementsReducer, query),
 		record: placement => {
 			written.add(sessionManager.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, placement));
 		},
@@ -503,10 +693,9 @@ export class DateCwdReminderInjector {
 	 * State for a conversation an earlier injector served, rebuilt from its journal:
 	 * each turn gets back the reminder it was sent with, and the turns up to the
 	 * last reply count as sent, so a changed reminder is appended after them. The
-	 * conversation is the one journaled under this first turn's key, else the
-	 * latest whose first turn digests the same (a context hook re-created it).
-	 * Undefined when there is none: a new conversation, or a transcript from
-	 * before reminders were journaled.
+	 * journal picks the conversation ({@link selectDateCwdConversation}). Undefined
+	 * when there is none: a new conversation, or a transcript from before reminders
+	 * were journaled.
 	 */
 	#restoredRootState(
 		messages: Message[],
@@ -515,14 +704,9 @@ export class DateCwdReminderInjector {
 		root: string,
 		firstUser: UserMessage,
 	): RootState | undefined {
-		const placements = this.#journal?.load();
-		if (!placements || placements.length === 0) return undefined;
-		let conversation: string | undefined = root;
-		if (!placements.some(placement => placement.conversation === root && placement.turn === root)) {
-			const digest = firstTurnDigest(firstUser);
-			conversation = placements.findLast(placement => placement.firstTurn === digest)?.conversation;
-		}
-		if (conversation === undefined) return undefined;
+		const restored = this.#journal?.load({ root, digest: firstTurnDigest(firstUser) });
+		if (!restored) return undefined;
+		const { conversation, placements } = restored;
 		const indexOf = new Map(keys.map((key, index) => [key, index]));
 		const state: RootState = {
 			conversation,
@@ -535,7 +719,6 @@ export class DateCwdReminderInjector {
 		// A journaled turn was sent even when no reply followed it (an interrupted request).
 		let lastSent = messages.findLastIndex(message => message.role === "assistant");
 		for (const placement of placements) {
-			if (placement.conversation !== conversation) continue;
 			// The conversation's first turn may be back under a new key; it is this request's first turn.
 			const turn = placement.turn === conversation ? root : placement.turn;
 			const index = indexOf.get(turn);

@@ -10,9 +10,10 @@
  * The growth case writes sessions with 100, 1,000 and 10,000 entries before the cut and the same window, and one with
  * 1,000 and a wider window, and holds each record's growth to the figures resume-record.ts states. It runs in every
  * memory mode (memory off; Hindsight `full-session`, `last-turn` and `append`; Mnemopi), each session written with the
- * records that mode's retains write at its default cadence; in `append` mode the claims are held to their own figure
- * and the rest of the record to the others. In `append` mode a session with 20 MB of tool results before the cut keeps
- * its record, within the cap and the memory range limit.
+ * records that mode's retains write at its default cadence: the memory transcript's state stays within its stated
+ * spread whatever the window and the entries before the cut. A Hindsight `append` session of one user turn followed by
+ * 1,000 and by 10,000 entries, every turn retained with no overlap, is held to the same figures. In `append` mode a
+ * session with 20 MB of tool results before the cut keeps its record, within the cap and the memory range limit.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, setSystemTime, spyOn } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
@@ -35,10 +36,9 @@ import { cfgHindsightRetainEveryNTurns } from "@oh-my-pi/pi-coding-agent/hindsig
 import { cfgMnemopiRetainEveryNTurns } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import {
-	RESUME_RECORD_APPEND_CLAIM_BYTES,
 	RESUME_RECORD_MAX_BYTES,
+	RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
 	RESUME_RECORD_PRE_CUT_ENTRY_BYTES,
-	RESUME_RECORD_WINDOW_ENTRY_BYTES,
 	readResumeRecord,
 	recordWithinCap,
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
@@ -47,13 +47,12 @@ import { coalesceStoredSessionLines } from "@oh-my-pi/pi-coding-agent/session/se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	decodeReducerState,
-	encodeReducerState,
 	readSessionReducer,
 	registerSessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
-	type PackedOrigins,
+	type PackedOriginBuckets,
 	USAGE_ORIGIN_STORED_BYTES,
 	unpackOrigins,
 	usageReducer,
@@ -570,28 +569,9 @@ describe("the record's growth with the entries before its cut and with its windo
 	}
 
 	/**
-	 * The append claims `record`'s memory state keeps, and the stored bytes they take: what the state stores, less what
-	 * it stores without its claim list and the items only claims name. A document's newest claim is also a journal
-	 * entry, whose item stays.
-	 */
-	function claimsOf(record: ResumeRecord): { count: number; bytes: number } {
-		const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
-		if (state.claims.length === 0) return { count: 0, bytes: 0 };
-		const journal = new Set(state.journal.map(entry => entry.id));
-		const only = new Set(state.claims.map(claim => claim.id).filter(id => !journal.has(id)));
-		const items = Object.fromEntries(Object.entries(state.items).filter(([id]) => !only.has(id)));
-		const without = encodeReducerState({ ...state, claims: [], items });
-		const stored = record.reducers.states[memoryTranscriptReducer.id]!;
-		return {
-			count: state.claims.length,
-			bytes: Buffer.byteLength(stored, "utf8") - Buffer.byteLength(without, "utf8"),
-		};
-	}
-
-	/**
 	 * What the case bounds of `record`, printed as one `RECORD_GROWTH` line as the measurement probe prints it: its
-	 * counts, its bytes, its append claims, `core.turn-persistence`'s stored bytes, and `core.usage`'s origins with its
-	 * stored bytes. `rest` is the record's bytes less its append claims'.
+	 * counts, its bytes, `core.memory-transcript`'s and `core.turn-persistence`'s stored bytes, and `core.usage`'s origins
+	 * with its stored bytes.
 	 */
 	function partsOf(mode: Mode, point: string, record: ResumeRecord) {
 		const states: Record<string, { raw: number; stored: number }> = {};
@@ -600,9 +580,11 @@ describe("the record's growth with the entries before its cut and with its windo
 			states[id] = { raw, stored: Buffer.byteLength(stored, "utf8") };
 		}
 		const { journal } = decodeReducerState(record.reducers, memoryTranscriptReducer.id) as { journal: unknown[] };
-		const { origins: packed } = decodeReducerState(record.reducers, usageReducer.id) as { origins: PackedOrigins };
-		const origins = Object.keys(unpackOrigins(packed) ?? {}).length;
-		const claims = claimsOf(record);
+		const { origins: packed } = decodeReducerState(record.reducers, usageReducer.id) as {
+			origins: PackedOriginBuckets;
+		};
+		const origins =
+			Object.keys(unpackOrigins(packed.older) ?? {}).length + Object.keys(unpackOrigins(packed.newer) ?? {}).length;
 		const parts = {
 			series: "generated",
 			mode,
@@ -610,26 +592,21 @@ describe("the record's growth with the entries before its cut and with its windo
 			entriesBeforeCut: record.entryCount,
 			windowEntries: journal.length,
 			recordBytes: writerBytes(record),
-			claims,
-			idSet: { filters: record.ids?.filters.length ?? 0, bytes: record.ids ? writerBytes(record.ids) : 0 },
+			idSet: { count: record.ids?.count ?? 0, bytes: record.ids ? writerBytes(record.ids) : 0 },
 			states,
 			usageOrigins: { count: origins, bytes: writerBytes(packed) },
 		};
 		console.log(`RECORD_GROWTH ${JSON.stringify(parts)}`);
 		return {
 			...parts,
-			rest: parts.recordBytes - claims.bytes,
+			memory: states[memoryTranscriptReducer.id]!.stored,
 			filters: states[turnPersistenceReducer.id]!.stored,
 			usage: { origins, stored: states[usageReducer.id]!.stored },
 		};
 	}
 
 	for (const mode of MODES) {
-		const bound =
-			mode === "hindsight-append"
-				? "with each append claim within its own figure"
-				: "under a quarter of its cap at 10,000 entries";
-		it(`${mode}: keeps its growth within the stated figures, ${bound}`, async () => {
+		it(`${mode}: keeps its growth within the stated figures, under a quarter of its cap at 10,000 entries`, async () => {
 			// The clock moves, as a real session's does: an earlier case of this file left it fixed.
 			setSystemTime();
 			await initMode(mode);
@@ -645,65 +622,150 @@ describe("the record's growth with the entries before its cut and with its windo
 					points: [at100, at1000, at10000].map(point => ({
 						entriesBeforeCut: point.entriesBeforeCut,
 						recordBytes: point.recordBytes,
-						claims: point.claims.count,
 					})),
 				})}`,
 			);
-			// The pre-cut series keeps one window; the last pair varies the window with the entries before the cut fixed.
-			expect([at100.windowEntries, at10000.windowEntries]).toEqual([at1000.windowEntries, at1000.windowEntries]);
+			// The last pair varies the window with the entries before the cut fixed. The memory transcript's state keeps
+			// no frame of a window's entries, so neither the window nor the entries before the cut change its journal,
+			// and its stored bytes stay within their stated spread.
 			expect(wider.entriesBeforeCut).toBe(at1000.entriesBeforeCut);
-			expect(wider.windowEntries).toBeGreaterThan(at1000.windowEntries);
+			for (const point of [at100, at10000, wider]) {
+				expect(point.windowEntries).toBe(at1000.windowEntries);
+				expect(Math.abs(point.memory - at1000.memory)).toBeLessThanOrEqual(
+					RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
+				);
+			}
 			// The turn-persistence filters are one fixed allowance, within their stated maximum at every size.
 			for (const point of [at100, at1000, at10000, wider]) {
 				expect(point.filters).toBeLessThanOrEqual(TURN_PERSISTENCE_STORED_MAX_BYTES);
 			}
-			// Every part of the record but the append claims (`rest`, the whole record in every other mode) keeps the
-			// window and pre-cut figures.
-			expect(wider.rest - at1000.rest).toBeLessThanOrEqual(
-				RESUME_RECORD_WINDOW_ENTRY_BYTES * (wider.windowEntries - at1000.windowEntries) +
-					(wider.filters - at1000.filters),
+			expect(wider.recordBytes - at1000.recordBytes).toBeLessThanOrEqual(
+				RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES +
+					(wider.filters - at1000.filters) +
+					Math.max(0, wider.usage.stored - at1000.usage.stored),
 			);
-			expect(at10000.rest - at1000.rest).toBeLessThanOrEqual(
+			expect(at10000.recordBytes - at1000.recordBytes).toBeLessThanOrEqual(
 				RESUME_RECORD_PRE_CUT_ENTRY_BYTES * (at10000.entriesBeforeCut - at1000.entriesBeforeCut) +
-					TURN_PERSISTENCE_STORED_MAX_BYTES,
+					TURN_PERSISTENCE_STORED_MAX_BYTES +
+					RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
 			);
-			// `core.usage` keeps every origin, each in at most the bytes session-usage.ts states.
+			// `core.usage` keeps the origins of its newest two buckets, each in at most the bytes session-usage.ts states.
 			expect(at10000.usage.stored - at1000.usage.stored).toBeLessThanOrEqual(
 				USAGE_ORIGIN_STORED_BYTES * (at10000.usage.origins - at1000.usage.origins),
 			);
-			if (mode !== "hindsight-append") {
-				expect(at10000.claims.count).toBe(0);
-				// Room for long sessions: a record past its cap means a full open on every resume.
-				expect(at10000.recordBytes).toBeLessThan(RESUME_RECORD_MAX_BYTES / 4);
-				return;
-			}
-			// Each append claim stays in every later record: its own figure bounds what each one adds.
-			const appends = at10000.claims.count - at1000.claims.count;
-			expect(appends).toBeGreaterThan(0);
-			expect(at10000.claims.bytes - at1000.claims.bytes).toBeLessThanOrEqual(
-				RESUME_RECORD_APPEND_CLAIM_BYTES * appends,
-			);
-			// An append session's record grows with its appends: where it reaches a quarter of its cap and the cap at
-			// this cadence, by the bytes each append adds to the record with the entries of its turns.
-			const perAppend = (at10000.recordBytes - at1000.recordBytes) / appends;
-			const entriesPerAppend = (at10000.entriesBeforeCut - at1000.entriesBeforeCut) / appends;
-			const reaching = (bytes: number) => {
-				const count = Math.ceil(at10000.claims.count + (bytes - at10000.recordBytes) / perAppend);
-				return { bytes, appends: count, entries: Math.ceil(count * entriesPerAppend) };
-			};
-			console.log(
-				`APPEND_RECORD_CAP ${JSON.stringify({
-					cadence: cfgHindsightRetainEveryNTurns.default,
-					entriesPerAppend,
-					perAppendBytes: perAppend,
-					perClaimBytes: (at10000.claims.bytes - at1000.claims.bytes) / appends,
-					claimFigureBytes: RESUME_RECORD_APPEND_CLAIM_BYTES,
-					quarterCap: reaching(RESUME_RECORD_MAX_BYTES / 4),
-					cap: reaching(RESUME_RECORD_MAX_BYTES),
-				})}`,
-			);
+			// Room for long sessions: a record past its cap means a full open on every resume.
+			expect(at10000.recordBytes).toBeLessThan(RESUME_RECORD_MAX_BYTES / 4);
 		}, 600_000);
 	}
+
+	/**
+	 * A Hindsight `append` session as a long-running role writes one: one user turn, whose append (its claim, and a
+	 * marker with the document's entity union) left the scope's position at its reply, then `entries` entries of tool
+	 * calls, their results and replies with no user turn among them, and a compaction that keeps from the next user
+	 * turn. The record the compaction's stored line holds.
+	 */
+	async function stretchRecord(entries: number): Promise<ResumeRecord> {
+		using dir = TempDir.createSync("@omp-record-stretch-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			manager.appendModelChange("anthropic/claude-opus-4-5");
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile()!;
+			const first = manager.appendMessage({ role: "user", content: "the one request", timestamp: Date.now() });
+			const answer = manager.appendMessage(assistant("the first reply"));
+			const common = {
+				version: 1 as const,
+				scopeCodes: toCodes(HINDSIGHT_SCOPE),
+				documentCodes: toCodes(appendDocumentId(manager.getSessionId(), HINDSIGHT_SCOPE)),
+				lastEntryCodes: toCodes(answer),
+			};
+			const operation = crypto.randomUUID();
+			persistAppendClaim(manager, {
+				...common,
+				operationCodes: toCodes(operation),
+				firstEntryCodes: toCodes(first),
+				replace: true,
+				parts: ["the first turn"],
+				sourceTime: Date.now(),
+				sessionIdCodes: toCodes(manager.getSessionId()),
+				metadata: {},
+				entities: [],
+			});
+			persistAppendMarker(manager, {
+				...common,
+				lastOperationCodes: toCodes(operation),
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: false,
+				entities: [],
+				entityClaims: 1,
+			});
+			for (let call = 0; 3 * (call + 1) <= entries; call++) {
+				const id = `toolu_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
+				manager.appendMessage({
+					...assistant(`calling ${call}`),
+					content: [
+						{ type: "text", text: `calling ${call}` },
+						{ type: "toolCall", id, name: "read", arguments: { path: "notes.md" } },
+					],
+					stopReason: "toolUse",
+				});
+				manager.appendMessage({
+					role: "toolResult",
+					toolCallId: id,
+					toolName: "read",
+					content: [{ type: "text", text: "the notes" }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+				manager.appendMessage(assistant(`reply ${call}`));
+			}
+			await manager.flush();
+			const kept = manager.appendMessage({ role: "user", content: "the next request", timestamp: Date.now() });
+			const compactionId = manager.appendCompaction("summary", undefined, kept, 10);
+			await manager.flush();
+			const stored = (await Bun.file(file).text())
+				.split("\n")
+				.filter(text => text.includes(compactionId))
+				.map(text => JSON.parse(text) as { type?: string; id?: string })
+				.find((entry): entry is CompactionEntry => entry.type === "compaction" && entry.id === compactionId);
+			if (!stored?.resume) throw new Error(`Expected the compaction after ${entries} entries to carry its record`);
+			return stored.resume;
+		} finally {
+			await manager.close();
+		}
+	}
+
+	it("hindsight-append, every user turn and no overlap: one user turn followed by 1,000 and by 10,000 entries keeps its growth within the stated figures", async () => {
+		setSystemTime();
+		resetSettingsForTest();
+		settingsDir = TempDir.createSync("@omp-record-growth-settings-");
+		await Settings.init({
+			agentDir: settingsDir.path(),
+			inMemory: true,
+			overrides: {
+				"memory.backend": "hindsight",
+				"hindsight.retainMode": "append",
+				"hindsight.retainEveryNTurns": 1,
+				"hindsight.retainOverlapTurns": 0,
+			},
+		});
+		const at1000 = partsOf("hindsight-append", "stretch-1000", await stretchRecord(1_000));
+		const at10000 = partsOf("hindsight-append", "stretch-10000", await stretchRecord(10_000));
+		// The stretch since the scope's position is a stored position, not frames: the memory transcript's state stays
+		// within its spread, and the record within the per-entry figure of the other states.
+		expect(Math.abs(at10000.memory - at1000.memory)).toBeLessThanOrEqual(
+			RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
+		);
+		expect(at10000.recordBytes - at1000.recordBytes).toBeLessThanOrEqual(
+			RESUME_RECORD_PRE_CUT_ENTRY_BYTES * (at10000.entriesBeforeCut - at1000.entriesBeforeCut) +
+				TURN_PERSISTENCE_STORED_MAX_BYTES +
+				RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
+		);
+		expect(at10000.recordBytes).toBeLessThan(RESUME_RECORD_MAX_BYTES / 4);
+	}, 600_000);
 
 	it("hindsight-append: a session with 20 MB of tool results before the cut keeps its record, within its cap and the memory range limit", async () => {
 		setSystemTime();
@@ -716,10 +778,13 @@ describe("the record's growth with the entries before its cut and with its windo
 			expect(record).toBeDefined();
 			expect(recordWithinCap(record!)).toBe(record);
 			const state = decodeReducerState(record!.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
-			// The bound dropped the results no first append can name, and marked the map with the reach it kept.
-			expect(state.toolResultsKept).toBeDefined();
+			// The lines a read takes by id (pending records and entity unions, with their digests, and the patches that
+			// name them) fit one read; every other item is a position a stream starts at.
+			const read = Object.entries(state.items).filter(
+				([id, item]) => item.digest !== undefined || state.mutations.some(mutation => mutation.id === id),
+			);
 			const plan = coalesceStoredSessionLines(
-				Object.values(state.items).map(item => item.line!),
+				read.map(([, item]) => item.line!),
 				MEMORY_TRANSCRIPT_RANGE_GAP,
 			);
 			console.log(
@@ -728,8 +793,6 @@ describe("the record's growth with the entries before its cut and with its windo
 					recordBytes: writerBytes(record),
 					rangeBytes: plan.bytes,
 					items: Object.keys(state.items).length,
-					toolResults: Object.keys(state.toolResults).length,
-					claims: state.claims.length,
 				})}`,
 			);
 			expect(plan.bytes).toBeLessThanOrEqual(MEMORY_TRANSCRIPT_RANGE_LIMIT);
