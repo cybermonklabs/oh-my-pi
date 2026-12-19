@@ -64,6 +64,7 @@ import {
 	fingerprintStaticModelsSteps,
 	incompatibleSeedIds,
 	type ModelManagerOptions,
+	type ModelResolutionResult,
 	type ModelRefreshStrategy,
 	withoutListedModelCacheTag,
 } from "@oh-my-pi/pi-catalog/model-manager";
@@ -3378,13 +3379,18 @@ export class ModelRegistry {
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
-		const managerOptions = await this.#collectBuiltInModelManagerOptions(
+		const { options: managerOptions, signedOut } = await this.#collectBuiltInModelManagerOptions(
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
 		);
+		// A credential-scoped provider left with no credential (a logout) gets no manager. The rows it listed
+		// were the signed-out account's: the pass replaces them with nothing, so it offers its catalog rows.
+		const replaceRuntimeProviders = new Set(
+			signedOut.filter(provider => this.#runtimeDiscoveredModels.some(model => model.provider === provider)),
+		);
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
 		}
 		const writesBefore = getModelCacheWriteStats();
 		const discoveries = await Promise.all(
@@ -3406,7 +3412,6 @@ export class ModelRegistry {
 			});
 		}
 		const authoritativeProviders = new Set<string>();
-		const replaceRuntimeProviders = new Set<string>();
 		const models: Model<Api>[] = [];
 		for (const discovery of discoveries) {
 			models.push(...discovery.models);
@@ -3491,11 +3496,15 @@ export class ModelRegistry {
 		return projectId ? projectId : undefined;
 	}
 
+	/**
+	 * The managers a built-in discovery pass runs, and the credential-scoped providers it skips because they
+	 * have no credential at all (`signedOut`).
+	 */
 	async #collectBuiltInModelManagerOptions(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
-	): Promise<ModelManagerOptions<Api>[]> {
+	): Promise<{ options: ModelManagerOptions<Api>[]; signedOut: string[] }> {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
 			resolveKey: (value: string | undefined) => string | undefined;
@@ -3606,6 +3615,7 @@ export class ModelRegistry {
 			}),
 		);
 		const options: ModelManagerOptions<Api>[] = [];
+		const signedOut: string[] = [];
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			// Some descriptors build seed catalogs here, through the rule cascade.
 			while (sliceExpired()) await nextSlice();
@@ -3732,6 +3742,12 @@ export class ModelRegistry {
 							}
 						: withModelsDev,
 				);
+			} else if (
+				isCredentialScopedModelCacheProvider(descriptor.providerId) &&
+				this.authStorage.keys.source(descriptor.providerId) === undefined
+			) {
+				// No credential, not one this pass could not use (an expired token whose refresh failed).
+				signedOut.push(descriptor.providerId);
 			}
 		}
 
@@ -3775,7 +3791,7 @@ export class ModelRegistry {
 				options.push(managerOpts);
 			}
 		}
-		return options;
+		return { options, signedOut };
 	}
 
 	async #discoverWithModelManager(
@@ -3790,15 +3806,17 @@ export class ModelRegistry {
 			authoritativeProviders: new Set(),
 			replaceRuntimeProviders: new Set(),
 		};
+		// An extension's rows, fetched or restored from its cache, meet one root rule, row by
+		// row inside the sliced publication.
+		const runtimeRows = this.#runtimeManagerOptions.has(options);
+		// A built-in credential-scoped provider's answer, live, cached or bundled, is its current account's list.
+		const accountRoster = !runtimeRows && isCredentialScopedModelCacheProvider(options.providerId);
 		let failure: string | undefined;
-		try {
-			const manager = createModelManager({ ...options, cacheDbPath: this.#cacheDbPath });
-			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
-				manager.refresh(strategy),
-			);
-			// An extension's rows, fetched or restored from its cache, meet one root rule, row by
-			// row inside the sliced publication.
-			const runtimeRows = this.#runtimeManagerOptions.has(options);
+		const landed = async (
+			result: ModelResolutionResult<Api>,
+			resultStrategy: ModelRefreshStrategy,
+			threw: boolean,
+		): Promise<BuiltInDiscoveryResult> => {
 			const models = await mapInSlices(result.models, model => {
 				const baseUrl = runtimeRows ? this.#runtimeRowBaseUrl(options.providerId, model, model.api) : model.baseUrl;
 				return model.provider === options.providerId && baseUrl === model.baseUrl
@@ -3809,10 +3827,11 @@ export class ModelRegistry {
 			if (superseded()) return nothing;
 			// An offline pass only reads the cache: a missing row means "not fetched
 			// yet" (a cold, credential-scoped namespace), not an unreachable provider.
-			const status =
-				result.source === "cache"
+			const status = threw
+				? "unavailable"
+				: result.source === "cache"
 					? "cached"
-					: result.source === "bundled" && result.stale && strategy !== "offline"
+					: result.source === "bundled" && result.stale && resultStrategy !== "offline"
 						? "unavailable"
 						: result.source === "bundled"
 							? "idle"
@@ -3820,12 +3839,12 @@ export class ModelRegistry {
 								? "ok"
 								: "empty";
 			// A throwing fetcher still resolves (cache or bundled), but the failure must reach the state and the log.
-			failure = result.fetchError;
+			failure ??= result.fetchError;
 			this.#providerDiscoveryStates.set(options.providerId, {
 				provider: options.providerId,
 				status,
 				optional: false,
-				stale: result.stale,
+				stale: threw || result.stale,
 				fetchedAt: result.updatedAt,
 				source: result.source,
 				models: models.map(model => model.id),
@@ -3839,13 +3858,36 @@ export class ModelRegistry {
 				authoritativeProviders.add(options.providerId);
 			}
 			const replaceRuntimeProviders = new Set<string>();
-			if (result.source === "provider") {
+			// A live answer replaces the provider's earlier rows. So does a credential-scoped provider's
+			// account list: the rows an earlier pass committed may be another account's, which a merge by
+			// id would keep.
+			if (result.source === "provider" || accountRoster) {
 				replaceRuntimeProviders.add(options.providerId);
 			}
 			return { models, authoritativeProviders, replaceRuntimeProviders };
+		};
+		try {
+			const manager = createModelManager({ ...options, cacheDbPath: this.#cacheDbPath });
+			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
+				manager.refresh(strategy),
+			);
+			return await landed(result, strategy, false);
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
 			if (superseded()) return nothing;
+			if (accountRoster) {
+				// The pass threw: a list fetch that hangs meets the discovery timeout. The provider still offers
+				// its current account's cached list, or the bundled catalog when it has none, so a credential
+				// change does not leave the earlier account's rows.
+				try {
+					const cached = await createModelManager({ ...options, cacheDbPath: this.#cacheDbPath }).refresh(
+						"offline",
+					);
+					return await landed(cached, "offline", true);
+				} catch {
+					// Nothing to offer: the state below reports the pass's failure.
+				}
+			}
 			const previous = this.#providerDiscoveryStates.get(options.providerId);
 			// Same auth-rejection surfacing as the configured-discovery path: a
 			// 401/403 with nothing to serve is a credential problem, not an

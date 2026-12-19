@@ -29,6 +29,7 @@ import {
 	discoveryProbeTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/config/model-discovery";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import * as providerDiscovery from "@oh-my-pi/pi-coding-agent/config/model-provider-discovery";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -6572,5 +6573,234 @@ describe("ModelRegistry runtime discovery", () => {
 
 		expect(registry.find("github-copilot", cachedAlias.id)).toBeUndefined();
 		expect(registry.find("github-copilot", bundledBase.id)?.headers).toEqual(bundledBase.headers);
+	});
+
+	describe("a credential-scoped provider's discovery pass replaces its rows", () => {
+		const provider = "opencode-go";
+		const keys = { a: "s11-account-a-key", b: "s11-account-b-key" };
+		const accountModel = (id: string) =>
+			buildModel({
+				id,
+				name: id,
+				api: "openai-responses",
+				provider,
+				baseUrl: "https://opencode.ai/zen/go/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 16_384,
+			});
+		const accountIds = (registry: ModelRegistry) =>
+			registry
+				.getAll()
+				.filter(model => model.provider === provider && model.id.startsWith("s11-"))
+				.map(model => model.id)
+				.sort();
+		const offline: FetchImpl = async input => {
+			throw new Error(`Unexpected request: ${String(input)}`);
+		};
+		/** Caches each named account's list, and starts a registry whose store holds account A's login. */
+		async function accountAListed(cached: Array<keyof typeof keys>, fetch: FetchImpl) {
+			writeRawModelsJson({});
+			for (const account of cached) {
+				writeModelCache(
+					resolveModelCacheProviderId(provider, { apiKey: keys[account] }),
+					Date.now(),
+					[accountModel(`s11-account-${account}`)],
+					true,
+					"",
+					cacheDbPath,
+				);
+			}
+			const auth = await AuthStorage.create(path.join(tempDir, "agent.db"));
+			await auth.credentials.set(provider, { type: "api_key", key: keys.a, source: "login" });
+			const registry = new ModelRegistry(auth, modelsJsonPath, { fetch });
+			await registry.hydrateCredentialScopedModelCaches();
+			expect(accountIds(registry)).toEqual(["s11-account-a"]);
+			return { auth, registry };
+		}
+		const failing =
+			(failure: "a network error" | "HTTP 500"): FetchImpl =>
+			async input => {
+				if (failure === "HTTP 500") return new Response("down", { status: 500 });
+				throw new Error(`offline: ${String(input)}`);
+			};
+		const providerIds = (registry: ModelRegistry) =>
+			registry
+				.getAll()
+				.filter(model => model.provider === provider)
+				.map(model => model.id)
+				.sort();
+		/** What a fresh registry offers for the provider with `key` as its credential, or none, and no cached list. */
+		async function coldStartIds(key: string | undefined) {
+			const auth = await AuthStorage.create(":memory:");
+			try {
+				if (key !== undefined) auth.keys.setRuntime(provider, key);
+				const cold = new ModelRegistry(auth, modelsJsonPath, { fetch: offline });
+				await cold.hydrateCredentialScopedModelCaches();
+				const ids = providerIds(cold);
+				expect(ids.length).toBeGreaterThan(0);
+				return ids;
+			} finally {
+				auth.close();
+			}
+		}
+		/** The pass meets the 15 s discovery timeout of a list fetch that hangs, without the wait. */
+		const nextPassTimesOut = () =>
+			vi
+				.spyOn(providerDiscovery, "withModelDiscoveryTimeout")
+				.mockRejectedValueOnce(new Error("model discovery timed out after 15000ms"));
+
+		test.each(["a network error", "HTTP 500"] as const)(
+			"after a login, an online refresh whose list fetch fails with %s lists none of the previous account's rows",
+			async failure => {
+				const { auth, registry } = await accountAListed(["a", "b"], failing(failure));
+				try {
+					// The login stores account B's key, then refreshes the provider online (login-cli.ts).
+					await auth.credentials.set(provider, { type: "api_key", key: keys.b, source: "login" });
+					await registry.refreshProvider(provider, "online");
+					expect({
+						listed: accountIds(registry),
+						found: registry.find(provider, "s11-account-a") !== undefined,
+					}).toEqual({ listed: ["s11-account-b"], found: false });
+				} finally {
+					auth.close();
+				}
+			},
+		);
+
+		test("after a login to an account with no cached list, a failed online refresh offers what a cold start offers", async () => {
+			writeRawModelsJson({});
+			const coldStart = await coldStartIds(keys.b);
+			const { auth, registry } = await accountAListed(["a"], failing("a network error"));
+			try {
+				await auth.credentials.set(provider, { type: "api_key", key: keys.b, source: "login" });
+				await registry.refreshProvider(provider, "online");
+				expect(providerIds(registry)).toEqual(coldStart);
+			} finally {
+				auth.close();
+			}
+		});
+
+		test.each([
+			{
+				refresh: "a provider-scoped offline refresh",
+				run: (registry: ModelRegistry) => registry.refreshProvider(provider, "offline"),
+			},
+			{
+				refresh: "a full offline refresh with the models config unchanged",
+				run: (registry: ModelRegistry) => registry.refresh("offline"),
+			},
+		])("after a login in another process, $refresh lists only the current account's list", async ({ run }) => {
+			const { auth, registry } = await accountAListed(["a", "b"], offline);
+			const otherProcess = await AuthStorage.create(path.join(tempDir, "agent.db"));
+			try {
+				await otherProcess.credentials.set(provider, { type: "api_key", key: keys.b, source: "login" });
+				// The session adopts the other process's login.
+				expect(await auth.keys.peek(provider)).toBe(keys.b);
+				await run(registry);
+				expect(accountIds(registry)).toEqual(["s11-account-b"]);
+			} finally {
+				otherProcess.close();
+				auth.close();
+			}
+		});
+
+		test("with the credential unchanged, a failed online refresh keeps the account's list", async () => {
+			const { auth, registry } = await accountAListed(["a"], failing("a network error"));
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(accountIds(registry)).toEqual(["s11-account-a"]);
+			} finally {
+				auth.close();
+			}
+		});
+
+		test("a logout that leaves no credential offers what a cold start with no credential offers", async () => {
+			writeRawModelsJson({});
+			const coldStart = await coldStartIds(undefined);
+			const { auth, registry } = await accountAListed(["a"], offline);
+			try {
+				// The logout removes the credential, then refreshes the provider online (logout.ts).
+				await auth.credentials.remove(provider);
+				expect(await auth.keys.peek(provider)).toBeUndefined();
+				await registry.refreshProvider(provider, "online");
+				expect({
+					found: registry.find(provider, "s11-account-a") !== undefined,
+					offered: providerIds(registry),
+				}).toEqual({ found: false, offered: coldStart });
+			} finally {
+				auth.close();
+			}
+		});
+
+		test("after a login, a pass that throws offers the new account's cached list", async () => {
+			const { auth, registry } = await accountAListed(["a", "b"], offline);
+			try {
+				await auth.credentials.set(provider, { type: "api_key", key: keys.b, source: "login" });
+				const timeout = nextPassTimesOut();
+				await registry.refreshProvider(provider, "online");
+				expect(timeout).toHaveBeenCalled();
+				expect(accountIds(registry)).toEqual(["s11-account-b"]);
+			} finally {
+				auth.close();
+			}
+		});
+
+		test("after a login to an account with no cached list, a pass that throws offers what a cold start offers", async () => {
+			writeRawModelsJson({});
+			const coldStart = await coldStartIds(keys.b);
+			const { auth, registry } = await accountAListed(["a"], offline);
+			try {
+				await auth.credentials.set(provider, { type: "api_key", key: keys.b, source: "login" });
+				const timeout = nextPassTimesOut();
+				await registry.refreshProvider(provider, "online");
+				expect(timeout).toHaveBeenCalled();
+				expect(providerIds(registry)).toEqual(coldStart);
+			} finally {
+				auth.close();
+			}
+		});
+
+		test("with the credential unchanged, a pass that throws keeps the account's list", async () => {
+			const { auth, registry } = await accountAListed(["a"], offline);
+			try {
+				const timeout = nextPassTimesOut();
+				await registry.refreshProvider(provider, "online");
+				expect(timeout).toHaveBeenCalled();
+				expect(accountIds(registry)).toEqual(["s11-account-a"]);
+			} finally {
+				auth.close();
+			}
+		});
+
+		test("a provider that is not credential-scoped still merges a pass into its rows by id", async () => {
+			const listing =
+				(id: string): FetchImpl =>
+				async input => {
+					if (new URL(String(input)).host === "catalog.stencil.so") return Response.json({});
+					return Response.json({ data: [{ id }] });
+				};
+			writeRawModelsJson({});
+			authStorage.keys.setRuntime("openai", "s11-openai-key");
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: listing("gpt-s11-earlier") });
+			await registry.refreshProvider("openai", "online");
+			expect(registry.getAll().some(model => model.provider === "openai" && model.id === "gpt-s11-earlier")).toBe(
+				true,
+			);
+			// Another process lists the provider later and caches a list without the earlier row.
+			await new ModelRegistry(authStorage, modelsJsonPath, { fetch: listing("gpt-s11-later") }).refreshProvider(
+				"openai",
+				"online",
+			);
+			await registry.refreshProvider("openai", "offline");
+			const listed = registry
+				.getAll()
+				.filter(model => model.provider === "openai" && model.id.startsWith("gpt-s11-"))
+				.map(model => model.id)
+				.sort();
+			expect(listed).toEqual(["gpt-s11-earlier", "gpt-s11-later"]);
+		});
 	});
 });

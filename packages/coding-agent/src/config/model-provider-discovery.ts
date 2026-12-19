@@ -77,7 +77,10 @@ export async function withModelDiscoveryTimeout<T>(timeoutMs: number, run: () =>
 export interface BuiltInDiscoveryResult {
 	models: Model<Api>[];
 	authoritativeProviders: Set<string>;
-	/** Providers whose successful endpoint refresh replaces their prior dynamic discovery slice. */
+	/**
+	 * Providers whose answer replaces their prior dynamic discovery slice: one from a successful endpoint
+	 * refresh, and every built-in answer for a credential-scoped provider (its current account's list).
+	 */
 	replaceRuntimeProviders: Set<string>;
 }
 
