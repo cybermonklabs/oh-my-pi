@@ -287,6 +287,7 @@ type SubagentModelOptionKeys =
 	| "thinkingLevel"
 	| "modelPattern"
 	| "modelPatternParentFallback"
+	| "modelPatternFromAgentDefinition"
 	| "modelPatternFallbackRole"
 	| "modelPatternDefaultFallbackChain"
 	| "modelPatternChainFallback";
@@ -301,7 +302,11 @@ export interface ExplicitBuildModel {
 /** The patterns of a spawn that left the model to the session's own resolution: the spawn's first build only. */
 export interface DeferredBuildModel extends Pick<
 	CreateAgentSessionOptions,
-	"modelPattern" | "modelPatternParentFallback" | "modelPatternFallbackRole" | "modelPatternDefaultFallbackChain"
+	| "modelPattern"
+	| "modelPatternParentFallback"
+	| "modelPatternFromAgentDefinition"
+	| "modelPatternFallbackRole"
+	| "modelPatternDefaultFallbackChain"
 > {
 	kind: "deferred";
 }
@@ -806,6 +811,7 @@ function subagentModelOptions(
 				model: undefined,
 				modelPattern: model.modelPattern,
 				modelPatternParentFallback: model.modelPatternParentFallback,
+				modelPatternFromAgentDefinition: model.modelPatternFromAgentDefinition,
 				modelPatternFallbackRole: model.modelPatternFallbackRole,
 				modelPatternDefaultFallbackChain: model.modelPatternDefaultFallbackChain,
 				modelPatternChainFallback: true,

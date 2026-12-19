@@ -34,7 +34,7 @@ import {
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
@@ -45,6 +45,7 @@ import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with 
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { journalCompletion } from "../session/model-usage-journal";
+import { resolveTypedModelSelector } from "../session/retry-fallback-chains";
 import { transcriptByteChunks } from "../session/session-loader";
 import {
 	defaultSessionStorage,
@@ -1666,9 +1667,15 @@ function computeModelTokenBudget(model: Model, config: MemoryRuntimeConfig): num
 	return Math.max(2048, Math.floor(maxTokens));
 }
 
-async function resolveMemoryModel(options: {
+/**
+ * The model a memory stage runs on: the model of `fallbackRole`, else of `default`, resolved as a typed `@role`
+ * selector is (`resolveTypedModelSelector`): a role whose only match is another provider's copy without credentials
+ * never starts on it, and its `retry.fallbackChains` entry with credentials serves instead. With no role, or none
+ * that serves, the session's model.
+ */
+export async function resolveMemoryModel(options: {
 	modelRegistry: ModelRegistry;
-	session: AgentSession;
+	session: Pick<AgentSession, "settings" | "model">;
 	fallbackRole: string;
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
@@ -1677,13 +1684,20 @@ async function resolveMemoryModel(options: {
 	const models = cfgOffline.get(session.settings)
 		? modelRegistry.getAll().filter(model => model.provider === provider)
 		: modelRegistry.getAll();
-	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
-	if (requestedModel) {
-		const resolved = resolveModelRoleValue(requestedModel, models, {
+	const role = session.settings.getModelRole(fallbackRole)
+		? fallbackRole
+		: session.settings.getModelRole("default")
+			? "default"
+			: undefined;
+	if (role) {
+		const resolved = resolveTypedModelSelector({
+			selector: formatModelRoleAlias(role),
 			settings: session.settings,
-			matchPreferences: getModelMatchPreferences(session.settings),
+			modelRegistry,
 		});
-		if (resolved.model) return resolved.model;
+		if (resolved.model && (!cfgOffline.get(session.settings) || resolved.model.provider === provider)) {
+			return resolved.model;
+		}
 	}
 	return session.model ?? models[0];
 }

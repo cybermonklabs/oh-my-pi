@@ -76,6 +76,7 @@ import {
 	type CustomMessage,
 	type FileMentionMessage,
 	type HookMessage,
+	MODEL_FALLBACK_NOTICE_TYPE,
 	normalizeCustomMessagePayload,
 	type PythonExecutionMessage,
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
@@ -108,6 +109,7 @@ import {
 	type ModeChangeEntry,
 	type ModelChangeEntry,
 	type ModelFallbackCause,
+	type ModelFallbackOf,
 	type ModelUsageEntry,
 	type ModelUsageRecord,
 	lastSelfSelectedLeafId,
@@ -126,6 +128,7 @@ import {
 	type SessionInitEntry,
 	type SessionMessageEntry,
 	type SessionOrigin,
+	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
 	type SessionTitleSource,
 	type SessionSpend,
 	type SessionTreeNode,
@@ -8678,20 +8681,23 @@ export class SessionManager {
 	 * @param role Optional role (default: "default")
 	 * @param options.fallback Why a retry fallback selected this model; it marks the entry `resolvedModelIsFallback`
 	 * @param options.fallbackReturn The router's return to the requested model after a recorded move (`fallbackReturn`)
+	 * @param options.fallbackOf The selector `model` serves in place of (`ModelChangeEntry.fallbackOf`); it marks the
+	 * entry `resolvedModelIsFallback` too
 	 */
 	appendModelChange(
 		model: string,
 		role?: string,
-		options?: { fallback?: ModelFallbackCause; fallbackReturn?: true },
+		options?: { fallback?: ModelFallbackCause; fallbackReturn?: true; fallbackOf?: ModelFallbackOf },
 	): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),
 			model,
 			role,
-			resolvedModelIsFallback: options?.fallback !== undefined,
+			resolvedModelIsFallback: options?.fallback !== undefined || options?.fallbackOf !== undefined,
 			fallback: options?.fallback,
 			...(options?.fallbackReturn ? { fallbackReturn: true as const } : {}),
+			...(options?.fallbackOf ? { fallbackOf: options.fallbackOf } : {}),
 		};
 		this.#recordEntry(entry);
 		return entry.id;
@@ -8966,6 +8972,45 @@ export class SessionManager {
 	 */
 	getLastModelChangeRole(options?: { skipEphemeral?: boolean; skipRouterMoves?: boolean }): string | undefined {
 		return lastModelChangeRole(this.#index.branchView(), options);
+	}
+
+	/**
+	 * The newest model change on the current branch, of any role; undefined when none was recorded. The router's move
+	 * to a fallback and its return ({@link isRouterModelChange}) are passed over: the route serving the session is not
+	 * its choice of model.
+	 */
+	getLastModelChange(): ModelChangeEntry | undefined {
+		return this.#index
+			.branchView()
+			.findLast((entry): entry is ModelChangeEntry => entry.type === "model_change" && !isRouterModelChange(entry));
+	}
+
+	/**
+	 * What the current branch records after {@link getLastModelChange}'s change: `served`, the selector fallback that
+	 * change recorded gave its first answer (a `selector-fallback-served` entry names the change; a reply after the
+	 * change from a run that started before it is the earlier route's, and records nothing); `noticed`, a
+	 * `model-fallback-notice` follows the change (a notice the session delivered to the model). Both false while the
+	 * branch holds no model change.
+	 */
+	getAfterLastModelChange(): { served: boolean; noticed: boolean } {
+		const branch = this.#index.branchView();
+		const servedChanges = new Set<unknown>();
+		let noticed = false;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type === "model_change") {
+				if (isRouterModelChange(entry)) continue;
+				return { served: servedChanges.has(entry.id), noticed };
+			}
+			if (entry.type === "custom") {
+				if (entry.customType === SELECTOR_FALLBACK_SERVED_ENTRY_TYPE && isRecord(entry.data)) {
+					servedChanges.add(entry.data.entryId);
+				}
+			} else if (entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE) {
+				noticed = true;
+			}
+		}
+		return { served: false, noticed: false };
 	}
 
 	/**
