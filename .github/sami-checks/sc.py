@@ -2349,10 +2349,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                  "0/101), when a passing test printed a skip marker and passed as no other user (even when every "
                  "failure of the unit is known), when a clean clippy crate's planted control was not caught, when "
                  "clippy did not lint a unit of its crate (each one named: a finding it read still fails it), when the "
-                 "platform checks gave its platform no verdict, when its JUnit report holds bytes that are not UTF-8 (each named) "
-                 "and every failure in it, if any, is on the known-failure list, when cargo fmt listed no target root or rustfmt could "
-                 "not read a file, when rustfmt's places could not be sorted by its run at the upstream base, or when "
-                 "no job (or more than one) reported it; its "
+                 "platform checks gave its platform no verdict, when cargo fmt listed no target root or rustfmt could "
+                 "not read a file, when rustfmt's places could not be sorted by its run at the upstream base, when "
+                 "its JUnit report holds bytes that are not UTF-8 (each named) and every failure in it, if any, is on "
+                 "the known-failure list, or when no job (or more than one) reported it; its "
                  "row is then UNKNOWN too, unless another of its units failed: a failure outranks a unit that could not "
                  "be read. A test whose only skip lines are sub-cases the partial-skip list names for "
                  "it, with that entry's witness line in its output, passes and is listed as partial. A self-skip the "
@@ -4318,7 +4318,7 @@ def selftest():
     rc, out = summary()
     check("summary: a damaged report whose every failure is known reads UNKNOWN, not KNOWN",
           (f"| {ca_title} | **UNKNOWN** |" in out, f"`shard 9/{CODING_AGENT_SHARDS}` (runner): UNKNOWN: every failure is "
-           f"known, but {bytes_note}; a case its damage hid may have failed" in out, rc), (True, True, 1))
+           f"known, but {bytes_note}; a case its damage hid may have failed" in out, rc), (True, True, 2))
     json.dump(result("ts-ca", f"shard 9/{CODING_AGENT_SHARDS}", "runner", "PASS", 0, 1, passed=1, tests=[("t", 1.0)]),
               open(ca9, "w"))
     open(known_file, "w").write("set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n")
