@@ -1052,7 +1052,7 @@ export interface CreateAgentSessionOptions {
 	rootSessionId?: string;
 	/**
 	 * Root owner (`AgentRef.rootOwner`) of the agent tree this subagent joins, which its own spawns join too
-	 * (`ToolSession.getAgentRootOwner`). Absent: its registered parent's. A top-level session mints its own.
+	 * (`ToolSession.getAgentRootOwner`). Absent: it records none. A top-level session mints its own.
 	 */
 	agentRootOwner?: string;
 

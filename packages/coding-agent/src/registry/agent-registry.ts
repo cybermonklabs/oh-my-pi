@@ -102,10 +102,11 @@ export interface AgentRef {
 	 * The top-level session instance whose agent tree this agent is in: an opaque token each top-level session mints
 	 * when it starts, and every agent under it records. Two top-level sessions under one id, in separate registries or
 	 * in successive generations, have different tokens. Each registration hands it in, from the session proven to own
-	 * the agent (its spawner, or the session whose transcript tree a scan restores it from); a matching parent id alone
-	 * proves nothing, so it is never taken from the registered parent. Absent when none was handed in.
+	 * the agent (its spawner, or the session whose own transcript tree a scan restores it from); a matching parent id
+	 * alone proves nothing, so it is never taken from the registered parent. Absent when none was handed in, until such
+	 * a session binds it to this very ref ({@link AgentRegistryApi.bindRootOwner}); set once, never changed.
 	 */
-	readonly rootOwner?: string;
+	rootOwner?: string;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -400,6 +401,11 @@ export interface AgentRegistryApi {
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
+	/**
+	 * Record `rootOwner` on the ref of `id` that records none, when it still matches `expected`: the same ref keeps its
+	 * generation, adoption and any revival in flight. A ref that records an owner keeps it.
+	 */
+	bindRootOwner(id: string, rootOwner: string, expected?: AgentRefExpectation): boolean;
 	/** Bind `name` to the live agent `targetId` running the journal at `sessionFile`, so {@link get} reaches it. */
 	bindLiveName(name: string, targetId: string, sessionFile: string): boolean;
 	/** The current ref for `id`. */
@@ -770,6 +776,14 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		this.#refs.delete(id);
 		this.#emit({ type: "removed", ref });
+		return true;
+	}
+
+	bindRootOwner(id: string, rootOwner: string, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || ref.rootOwner !== undefined || !this.#matchesExpected(ref, expected)) return false;
+		ref.rootOwner = rootOwner;
+		this.#emit({ type: "metadata_changed", ref });
 		return true;
 	}
 

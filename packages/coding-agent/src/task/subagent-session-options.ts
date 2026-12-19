@@ -424,7 +424,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			ircRenders: rosters?.renders ?? new Map(),
 			ircRecorded: rosters?.recorded,
 		};
-		await refreshSubagentIrcRoot(inputs, sessionManager, input.storage, input.live.agentRootOwner);
+		await refreshSubagentIrcRoot(inputs, sessionManager, input.storage);
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
@@ -936,14 +936,15 @@ function pruneIrcRenders(ircRenders: Map<string, IrcPeerRosterData>, held: reado
 
 /**
  * Re-resolves the IRC roster root a subagent's prompt scopes its peer rows to,
- * scanning the persisted roster in `storage`, where the tree's transcripts live,
- * and binding what it restores to the tree's root owner.
+ * scanning the persisted roster in `storage`, where the tree's transcripts live.
+ * It passes no root owner: the hint is the child's own nested transcript, or a
+ * fallback to another session's file, so the scan resolves to a transcript tree
+ * this child cannot prove its root owns, and must not take that tree's agents.
  */
 async function refreshSubagentIrcRoot(
 	inputs: SubagentPromptInputs,
 	sessionManager: SessionManager,
 	storage: SessionStorage | undefined,
-	rootOwner: string | undefined,
 ): Promise<void> {
 	if (!inputs.ircEnabled) return;
 	const registry = AgentRegistry.global();
@@ -953,6 +954,5 @@ async function refreshSubagentIrcRoot(
 			registry.get(inputs.id)?.sessionFile ??
 			registry.get(MAIN_AGENT_ID)?.sessionFile,
 		storage,
-		rootOwner,
 	);
 }

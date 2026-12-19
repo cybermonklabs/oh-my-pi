@@ -182,8 +182,9 @@ function isWorkerRef(value: unknown): value is AgentRef {
 	return typeof value === "object" && value !== null && Reflect.get(value, kWorkerRef) === true;
 }
 
-/** Copy every snapshot field onto `ref` (generation, ancestors and root owner are fixed per object). */
+/** Copy every snapshot field onto `ref` (generation and ancestors are fixed per object; the root owner is set once). */
 function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
+	ref.rootOwner = snapshot.rootOwner;
 	ref.displayName = snapshot.displayName;
 	ref.kind = snapshot.kind;
 	ref.parentId = snapshot.parentId;

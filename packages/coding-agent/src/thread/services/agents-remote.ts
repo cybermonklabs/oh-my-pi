@@ -190,6 +190,10 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("unregister", id, expected);
 	}
 
+	bindRootOwner(id: string, rootOwner: string, expected?: AgentRefExpectation): boolean {
+		return this.#remote.callSync("bindRootOwner", id, rootOwner, expected);
+	}
+
 	bindLiveName(name: string, targetId: string, sessionFile: string): boolean {
 		return this.#remote.callSync("bindLiveName", name, targetId, sessionFile);
 	}

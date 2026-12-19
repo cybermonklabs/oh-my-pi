@@ -287,6 +287,7 @@ export class ExtensionUiController {
 			...createExtensionAgentActions({
 				scopeAgentId: this.ctx.session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => this.ctx.sessionManager?.getSessionFile?.() ?? null,
+				getScopeRootOwner: () => this.ctx.session.getAgentRootOwner?.(),
 			}),
 			setLabel: (targetId, label) => {
 				this.ctx.sessionManager.appendLabelChange(targetId, label);
@@ -538,6 +539,7 @@ export class ExtensionUiController {
 			...createExtensionAgentActions({
 				scopeAgentId: this.ctx.session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => this.ctx.sessionManager?.getSessionFile?.() ?? null,
+				getScopeRootOwner: () => this.ctx.session.getAgentRootOwner?.(),
 			}),
 			setLabel: (targetId, label) => {
 				this.ctx.sessionManager.appendLabelChange(targetId, label);

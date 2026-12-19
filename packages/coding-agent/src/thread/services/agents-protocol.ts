@@ -54,6 +54,7 @@ export type AgentRegistryProtocol = {
 	>;
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	bindRootOwner: RpcMethod<[id: string, rootOwner: string, expected?: AgentRefExpectation], boolean>;
 	bindLiveName: RpcMethod<[name: string, targetId: string, sessionFile: string], boolean>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
 	list: RpcMethod<[], AgentRef[]>;

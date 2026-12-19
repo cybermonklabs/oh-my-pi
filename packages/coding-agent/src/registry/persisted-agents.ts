@@ -740,7 +740,7 @@ interface PersistedRosterLatch {
 	 * for the rest of this process's life — long after that pane exited.
 	 */
 	suppressed: Map<string, string>;
-	/** The root owner the scan bound the refs it restored to ({@link ensurePersistedRoster}'s `rootOwner`). */
+	/** The root owner the scan bound this root's refs to: {@link ensurePersistedRoster}'s, when it applied. */
 	rootOwner: string | undefined;
 }
 
@@ -832,10 +832,12 @@ export function isCurrentSessionRosterRef(
  * to an old root re-scans only once its latch was pruned. IO failure degrades
  * roster counts, never task startup, and remains retryable.
  *
- * `rootOwner` is the root owner (`AgentRef.rootOwner`) of the session that owns the root transcript the hint
- * resolves to: the caller's own agent tree, since a caller passes its own session file. Every ref the scan restores
- * records it, and a ref of this root's transcripts parked without it (a scan by a caller that had none) is bound to
- * it; a settled latch that bound another owner, or none, is scanned again. Absent: the refs record none.
+ * `rootOwner` is the caller's own root owner (`AgentRef.rootOwner`), and `sessionFileHint` its own session file. It
+ * applies only when the hint is itself the root transcript: a hint that climbs to an ancestor's transcript, or no
+ * hint, which falls back to the global `Main`'s, resolves to another session's tree, whose agents it never takes. Where
+ * it applies, every ref the scan restores records it, and a ref of this root's transcripts that records none (a scan
+ * by a caller that had none) has it bound in place, keeping its generation, adoption and any revival in flight; a ref
+ * that records an owner keeps it. A latch settled without an owner is scanned again once an owner applies.
  */
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
@@ -853,6 +855,10 @@ export async function ensurePersistedRoster(
 		return undefined;
 	}
 	if (!root) return undefined;
+	const scanOwner =
+		rootOwner !== undefined && typeof sessionFileHint === "string" && root === path.resolve(sessionFileHint)
+			? rootOwner
+			: undefined;
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	let latches = taggedRegistry[kPersistedRosterLatches];
@@ -873,7 +879,7 @@ export async function ensurePersistedRoster(
 			// nothing for a pane that has since exited. On any such change, drop
 			// the latch and refresh this root through the same serialized scan
 			// tail so its own transcripts win again.
-			if (latchStillValid(registry, existing) && (rootOwner === undefined || existing.rootOwner === rootOwner)) {
+			if (latchStillValid(registry, existing) && (scanOwner === undefined || existing.rootOwner !== undefined)) {
 				return root;
 			}
 			if (latches.get(root) === existing) latches.delete(root);
@@ -908,7 +914,7 @@ export async function ensurePersistedRoster(
 		settled: false,
 		owned: new Map(),
 		suppressed: new Map(),
-		rootOwner,
+		rootOwner: scanOwner,
 	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scan = tail.then(() =>
@@ -917,7 +923,7 @@ export async function ensurePersistedRoster(
 			owned: latch.owned,
 			suppressed: latch.suppressed,
 			storage,
-			rootOwner,
+			rootOwner: scanOwner,
 		}),
 	);
 	taggedRegistry[kPersistedRosterScanTail] = scan.then(
@@ -994,8 +1000,9 @@ export async function registerPersistedSubagents(
 		/** Observe refs already registered from a different root whose transcript is also present in this root. */
 		onCopiedRef?: (ref: AgentRef) => void;
 		/**
-		 * Root owner (`AgentRef.rootOwner`) of the session that owns `sessionFile`'s transcript tree: every ref this
-		 * scan restores records it ({@link ensurePersistedRoster}).
+		 * The caller's own root owner (`AgentRef.rootOwner`), when `sessionFile` is the caller's own session file:
+		 * every ref this scan restores records it, and a ref of these transcripts that records none has it bound in
+		 * place ({@link ensurePersistedRoster}).
 		 */
 		rootOwner?: string;
 	} = {},
@@ -1236,8 +1243,7 @@ async function registerPersistedSubagentsFromDir(
 			// Never clobber a non-advisor ref that happens to share this id (a freak
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
-			// A ref of this transcript the scan restored without this tree's root owner is bound to it.
-			if (existing?.sessionFile !== sessionFile || (rootOwner !== undefined && existing.rootOwner !== rootOwner)) {
+			if (existing?.sessionFile !== sessionFile) {
 				const [metadata, rootId] = await Promise.all([
 					readPersistedAgentMetadata(sessionFile, [], storage),
 					rootSessionId(),
@@ -1269,6 +1275,10 @@ async function registerPersistedSubagentsFromDir(
 					lastActivity: metadata.lastActivity,
 				});
 			} else if (existing) {
+				// The same ref, with its generation: a ref that records an owner keeps it.
+				if (rootOwner !== undefined && existing.rootOwner === undefined) {
+					registry.bindRootOwner(advisorId, rootOwner, existing);
+				}
 				owned?.set(advisorId, sessionFile);
 				transcripts.push({
 					id: advisorId,
@@ -1329,16 +1339,14 @@ async function registerPersistedSubagentsFromDir(
 		// one latches the ref it finds, the other registers a new one — so
 		// neither may run on a stale answer.
 		if (await takeLiveJournal(name, sessionFile)) continue;
-		// A parked ref of another root's transcript gives way to this root's; so does one of this very transcript that a
-		// scan restored without this tree's root owner, which is bound to it.
+		// A parked ref of another root's transcript gives way to this root's.
 		const replaceable =
 			existing !== undefined &&
 			existing.kind === "sub" &&
 			existing.status === "parked" &&
 			existing.session === null &&
 			typeof existing.sessionFile === "string" &&
-			(!sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile) ||
-				(existing.sessionFile === sessionFile && rootOwner !== undefined && existing.rootOwner !== rootOwner));
+			!sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile);
 		if (existing && !replaceable) {
 			// A fork can copy a live idle or killed transcript without detaching its
 			// source ref. The copy keeps the source transcript's header id; a
@@ -1361,6 +1369,11 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
+				// This root's own record is never replaced: it keeps its generation, its adoption and any revival in
+				// flight, and gets the owner bound in place when it records none. A ref that records an owner keeps it.
+				if (rootOwner !== undefined && existing.rootOwner === undefined) {
+					registry.bindRootOwner(id, rootOwner, existing);
+				}
 				owned?.set(id, sessionFile);
 				transcripts.push({
 					id,

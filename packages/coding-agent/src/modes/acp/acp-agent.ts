@@ -3416,6 +3416,7 @@ export class AcpAgent implements Agent {
 				...createExtensionAgentActions({
 					scopeAgentId,
 					getScopeSessionFile: () => record.session.sessionManager?.getSessionFile?.() ?? null,
+					getScopeRootOwner: () => record.session.getAgentRootOwner?.(),
 					reviverFactory,
 					idleTtlMs: agentIdleTtlMs,
 				}),
