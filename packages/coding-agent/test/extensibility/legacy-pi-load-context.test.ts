@@ -6485,10 +6485,10 @@ function retryAttempt(result: { ok: boolean; error?: unknown }): RetryAttempt {
 }
 
 /**
- * What a retry row compares: each call's outcome, the first call's failure category where the failure is Bun's
- * own, whether the repeat gives the first call's error object again, and the entry's evaluations.
+ * What a retry row compares: each call's outcome, the first call's category where Bun fails it (else the repeat meets
+ * the loader's refusal again, which `loader` gives as its reference), the repeat's error identity and the evaluations.
  */
-function retryComparable(facts: Mod, firstCategory: boolean): Mod {
+function retryComparable(facts: Mod, firstCategory: boolean, loader?: Mod): Mod {
 	const category = (attempt: unknown): Mod => {
 		const value = record(attempt);
 		return value.ok === true
@@ -6500,7 +6500,7 @@ function retryComparable(facts: Mod, firstCategory: boolean): Mod {
 	};
 	return {
 		first: firstCategory ? category(facts.first) : { ok: record(facts.first).ok },
-		second: category(facts.second),
+		second: category(loader && !firstCategory ? loader.first : facts.second),
 		sameError: facts.sameError,
 		evaluations: facts.evaluations,
 	};
@@ -6603,8 +6603,8 @@ async function entryRetryCase(memberName: string, member: RetryMember): Promise<
 	);
 	expect(
 		retryComparable(loaderFacts, member.nativeFirstFailure),
-		`${id}: both calls, the repeat's error identity and the entry's evaluations are native's`,
-	).toEqual(retryComparable(nativeFacts, member.nativeFirstFailure));
+		`${id}: both calls, error identity and evaluations are native's, but a loader refusal's repeat is that refusal`,
+	).toEqual(retryComparable(nativeFacts, member.nativeFirstFailure, loaderFacts));
 }
 
 // ENTRY-RETRY. A `reload: false` call of an entry that fails, then a repair of its files and a repeat of the
