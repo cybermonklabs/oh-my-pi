@@ -16,7 +16,13 @@
 //! Each row's output is bash 5.3.20's for `bash -c`, and for the rows of
 //! forks also from a script file, where bash's `startup_state` is 0 and a
 //! forked shell outside a substitution drops none; a finished job's end is
-//! waited for with `kill -0`, so the rows need no timing. bash 5.2.21 prints
+//! waited for with `kill -0`, so the rows need no timing, but for the `INT`
+//! trap rows: bash runs that trap with the list frozen only for an `INT`
+//! that reaches it in `wait_for`, and one its child sends before bash waits
+//! runs it unfrozen (bash 5.3.20: 13 of 10000 runs, and every run with its
+//! fork's return held 300 ms); obash takes that `INT` as one that came while
+//! it waited, and its rows gave the frozen list in every run observed (96,000
+//! cluster runs of the `int-trap` script, none unfrozen). bash 5.2.21 prints
 //! a narrower status column, has no function substitution (`${ …; }`), and
 //! under `-c` its command substitution keeps no finished job at all (from a
 //! script file it keeps `$!`'s, as 5.3 does).
