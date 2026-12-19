@@ -1556,7 +1556,7 @@ export function remotePreserveReusable(
  * entries that no summary covers.
  */
 export function findReadableCompactionIndex(
-	pathEntries: SessionEntry[],
+	pathEntries: readonly SessionEntry[],
 	settings: CompactionSettings,
 	activeModel?: Model,
 ): number {
@@ -1570,13 +1570,23 @@ export function findReadableCompactionIndex(
 }
 
 /**
+ * Index on `path` of the entry after `id`, or -1 where the path holds neither. On a path read from a compaction's cut
+ * on, `id` can name the entry just before the path's first: its id then survives only as that entry's parent.
+ */
+function entryAfter(path: readonly SessionEntry[], id: string): number {
+	const index = path.findIndex(entry => entry.id === id);
+	if (index >= 0) return index + 1;
+	return path[0]?.parentId === id ? 0 : -1;
+}
+
+/**
  * Index on `path` of the first entry the context keeps from `compaction`, which
  * sits at `compactionIndex`: its `firstKeptEntryId`, or the entry after
- * `providerReplayThroughEntryId` when `firstKeptEntryId` is empty; the
- * compaction itself when neither lies before it. Entries before this index
- * reach the context only through the compaction's summary. The search runs
- * back from the compaction: what it keeps lies just before it, while the
- * history it summarized can be long.
+ * `providerReplayThroughEntryId` when `firstKeptEntryId` is empty (the path's
+ * first entry when the path starts right after it); the compaction itself when
+ * neither lies before it. Entries before this index reach the context only
+ * through the compaction's summary. The search runs back from the compaction:
+ * what it keeps lies just before it, while the history it summarized can be long.
  */
 export function compactionKeptStart(
 	path: readonly SessionEntry[],
@@ -1589,7 +1599,31 @@ export function compactionKeptStart(
 	for (let index = compactionIndex - 1; index >= 0; index--) {
 		if (path[index].id === keptId) return keptId === firstKeptEntryId ? index : index + 1;
 	}
-	return compactionIndex;
+	return keptId !== firstKeptEntryId && path[0]?.parentId === keptId ? 0 : compactionIndex;
+}
+
+/**
+ * Whether {@link prepareCompaction} reads `pathEntries` from an entry they hold, for a path that may start after the
+ * root, as a branch read from a compaction's cut on does: a `/clear` boundary after the compaction it starts from, a
+ * compaction that keeps no entry before it, or one whose kept entry (for a provider-native one, the entry after its
+ * replay-through entry) the path holds. False where the preparation could read an entry before the path's first: no
+ * compaction it can start from lies on the path (one the model cannot reuse sends it past that one), or the path does
+ * not hold the entry that compaction keeps from.
+ */
+export function compactionStartsOnPath(
+	pathEntries: readonly SessionEntry[],
+	settings: CompactionSettings,
+	activeModel?: Model,
+): boolean {
+	const compactionIndex = findReadableCompactionIndex(pathEntries, settings, activeModel);
+	if (pathEntries.findLastIndex(entry => entry.type === "reset_boundary") > compactionIndex) return true;
+	if (compactionIndex < 0) return false;
+	const { firstKeptEntryId, providerReplayThroughEntryId, preserveData } = pathEntries[
+		compactionIndex
+	] as CompactionEntry;
+	const native = getCompactionV2PreserveData(preserveData) || getPreservedOpenAiRemoteCompactionData(preserveData);
+	if (!native && firstKeptEntryId !== "") return pathEntries.some(entry => entry.id === firstKeptEntryId);
+	return !providerReplayThroughEntryId || entryAfter(pathEntries, providerReplayThroughEntryId) >= 0;
 }
 
 /**
@@ -1638,14 +1672,13 @@ export function prepareCompaction(
 		(getCompactionV2PreserveData(previousCompaction.preserveData) ||
 			getPreservedOpenAiRemoteCompactionData(previousCompaction.preserveData))
 	) {
-		if (previousCompaction.providerReplayThroughEntryId) {
-			const replayThroughIndex = pathEntries.findIndex(
-				entry => entry.id === previousCompaction.providerReplayThroughEntryId,
-			);
-			if (replayThroughIndex >= 0 && replayThroughIndex < prevCompactionIndex) {
+		const replayThroughId = previousCompaction.providerReplayThroughEntryId;
+		if (replayThroughId) {
+			const replayStart = entryAfter(pathEntries, replayThroughId);
+			if (replayStart >= 0 && replayStart <= prevCompactionIndex) {
 				// Native replay covers the snapshot, not messages appended while the
 				// request was running. Include that interval in the next preparation.
-				boundaryStart = Math.max(replayThroughIndex, resetBoundaryIndex) + 1;
+				boundaryStart = Math.max(replayStart, resetBoundaryIndex + 1);
 			}
 		}
 	} else if (previousCompaction) {

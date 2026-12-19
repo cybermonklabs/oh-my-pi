@@ -1,0 +1,1124 @@
+/**
+ * A compaction after a resume that read a session from its newest compaction on: it prepares, projects and writes
+ * from the entries from the cut on, reads no entry before the cut, and writes the compaction entry and resume record
+ * that the same compaction writes after a full open. Only the cases that read older entries read them: once each,
+ * counted in `SessionManager.historyFallbacks` under the case's reason. Ids and the clock are fixed, and each open
+ * starts from the same bytes.
+ */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import { compactionStartsOnPath, prepareCompaction } from "@oh-my-pi/pi-agent-core/compaction";
+import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { decodeReducerState, registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { answer, gatewayModelsYml, gatewaySessionOptions, mockGatewayFetch } from "../helpers/anthropic-gateway";
+import { mockOpenAIGatewayFetch, openAIGatewayModelsYml } from "../helpers/openai-gateway";
+import {
+	ANTHROPIC_NATIVE_KEPT_NONE,
+	assistant,
+	deterministic,
+	FullReadStorage,
+	REOPEN_IDS,
+	shapeOf,
+	user,
+} from "./resume-tail-fixture";
+
+const KiB = 1024;
+const OPENAI_PROVIDER = "gateway-responses";
+
+/**
+ * A reducer whose state folded on from a previous record is refused as not exact while {@link refuseFold} is set, so a
+ * new record is built from every entry. Registered before any session of this file is written, so every record holds
+ * its state.
+ */
+let refuseFold = false;
+registerSessionReducer({
+	id: "test.compaction-reads.refusing",
+	version: 1,
+	scope: "path",
+	retains: "the count of the entries on the path",
+	init: () => ({ entries: 0 }),
+	step: state => {
+		state.entries++;
+	},
+	exact: () => !refuseFold,
+	read: state => state.entries,
+	validate: (state): state is { entries: number } =>
+		typeof state === "object" && state !== null && "entries" in state && typeof state.entries === "number",
+});
+
+/** What {@link generate} wrote. */
+interface Fixture {
+	dir: string;
+	file: string;
+	bytes: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * The newest compaction of a {@link generate}d session: one that keeps the last 25 messages; an OpenAI-native one that
+ * keeps them too; or an Anthropic-native one that summarized every message through a replay-through entry while two
+ * more messages were appended, so its cut is the entry after the replay-through entry.
+ */
+type Newest = "keeps" | "keeps-none" | "openai-native" | "replay-through";
+
+function reply(text: string, provider: string): AssistantMessage {
+	const message = assistant(text, provider);
+	return provider === OPENAI_PROVIDER ? { ...message, api: "openai-responses" } : message;
+}
+
+/** Appends request and reply messages of about 3.5 KB each until the file holds `bytes` more bytes. */
+function pad(manager: SessionManager, file: string, bytes: number, provider: string, repliesOnly = false): string[] {
+	const storage = new FileSessionStorage();
+	const until = storage.statSync(file).size + bytes;
+	const ids: string[] = [];
+	for (let n = 0; storage.statSync(file).size < until; n++) {
+		const text = `message ${n} `.repeat(320);
+		ids.push(manager.appendMessage(n % 2 === 0 && !repliesOnly ? user(text) : reply(text, provider)));
+	}
+	return ids;
+}
+
+/**
+ * A session of about 1.4 MB at a new file under `dir`, written through `SessionManager` on file storage while
+ * {@link deterministic}: a compaction after 300 KiB of requests and replies, `beforeCut`'s appends, 1,100 KiB more
+ * (replies only with `repliesOnly`), the newest compaction of the shape `newest` names, then `after` (8) requests and
+ * replies of about 2.4 KB each (again replies only with `repliesOnly`), which a compaction that keeps 2,000 tokens
+ * partly summarizes.
+ */
+async function generate(
+	dir: string,
+	options: {
+		newest: Newest;
+		provider?: string;
+		beforeCut?: (manager: SessionManager) => void;
+		after?: number;
+		repliesOnly?: boolean;
+	},
+): Promise<Fixture> {
+	const provider = options.provider ?? "anthropic";
+	const undo = deterministic();
+	try {
+		const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+		manager.appendModelChange(`${provider}/claude-opus-5-5`);
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile()!;
+		const first = pad(manager, file, 300 * KiB, provider);
+		manager.appendCompaction("summary one", undefined, first.at(-10)!, 1000);
+		options.beforeCut?.(manager);
+		const kept = pad(manager, file, 1100 * KiB, provider, options.repliesOnly);
+		if (options.newest === "keeps-none") {
+			manager.appendCompaction("native summary", undefined, "", 1000, { preserveData: ANTHROPIC_NATIVE_KEPT_NONE });
+		} else if (options.newest === "replay-through") {
+			manager.appendMessage(user("a request appended while the compaction ran"));
+			manager.appendMessage(reply("an answer the native summary does not cover", provider));
+			manager.appendCompaction("native summary", undefined, "", 1000, {
+				providerReplayThroughEntryId: kept.at(-1)!,
+				preserveData: ANTHROPIC_NATIVE_KEPT_NONE,
+			});
+		} else {
+			manager.appendCompaction("summary two", undefined, kept.at(-25)!, 1000, {
+				preserveData:
+					options.newest === "openai-native"
+						? {
+								openaiRemoteCompaction: {
+									provider,
+									replacementHistory: [
+										{ type: "message", role: "user", content: [{ type: "input_text", text: "replayed" }] },
+									],
+									compactionItem: { type: "compaction", encrypted_content: "opaque" },
+								},
+							}
+						: undefined,
+			});
+		}
+		for (let n = 0; n < (options.after ?? 8); n++) {
+			const text = `after ${n} `.repeat(300);
+			manager.appendMessage(n % 2 === 0 && !options.repliesOnly ? user(text) : reply(text, provider));
+		}
+		await manager.close();
+		return { dir, file, bytes: await Bun.file(file).bytes() };
+	} finally {
+		undo();
+	}
+}
+
+/**
+ * `entry` as its JSON gives it, the reducer states of a compaction's resume record decoded from their compressed
+ * text, `core.usage`'s packed origin buckets each as the ids they decode to, sorted, and its id set by its count: its
+ * bits hash the ids each run minted, which {@link withMintedIdsNamed} names in text only.
+ */
+function withRecordStatesDecoded(entry: SessionEntry | undefined): unknown {
+	if (!entry) return undefined;
+	const plain = JSON.parse(JSON.stringify(entry));
+	if (entry.type !== "compaction" || !entry.resume) return plain;
+	const { reducers } = entry.resume;
+	plain.resume.reducers.states = Object.fromEntries(
+		Object.keys(reducers.states).map(id => [id, decodeReducerState(reducers, id)]),
+	);
+	const usage = plain.resume.reducers.states[usageReducer.id];
+	for (const bucket of ["older", "newer"]) {
+		const origins = unpackOrigins(usage.origins[bucket]);
+		if (!origins) throw new Error(`${usageReducer.id}: the origins of compaction ${entry.id}'s record do not decode`);
+		usage.origins[bucket] = Object.keys(origins).sort();
+	}
+	if (plain.resume.ids) delete plain.resume.ids.bits;
+	return plain;
+}
+
+/**
+ * `value` as JSON, with each entry id minted after the reopen ({@link REOPEN_IDS} on) named by its order of first
+ * appearance: a run that reads the entries before the cut draws ids for its cold store, which changes no entry.
+ */
+function withMintedIdsNamed(value: unknown): string {
+	const names = new Map<string, string>();
+	return JSON.stringify(value).replace(/\b001[0-9a-f]{5}\b/g, id => {
+		let name = names.get(id);
+		if (name === undefined) {
+			name = `minted-${names.size + 1}`;
+			names.set(id, name);
+		}
+		return name;
+	});
+}
+
+/** The newest compaction on the leaf's branch, with its record decoded and its minted ids named. */
+function newestCompaction(manager: SessionManager): string {
+	return withMintedIdsNamed(
+		withRecordStatesDecoded(manager.getLoadedBranch().findLast(entry => entry.type === "compaction")),
+	);
+}
+
+/** The history reads of one run: completed loads, the fallback reasons counted, and the fence hits. */
+interface Reads {
+	loads: number;
+	fallbacks: Record<string, number>;
+	fences: number;
+}
+
+/** {@link SessionManager}'s counts of history reads at one moment. */
+interface Counters {
+	loads: number;
+	fallbacks: Record<string, number>;
+	fences: number;
+}
+
+function countersNow(): Counters {
+	return {
+		loads: SessionManager.transcriptLoads.history,
+		fallbacks: { ...SessionManager.historyFallbacks },
+		fences: SessionManager.historyFenceHits.total,
+	};
+}
+
+/** What {@link SessionManager}'s counters moved by since `before`. */
+function readsSince(before: Counters): Reads {
+	const fallbacks: Record<string, number> = {};
+	for (const [reason, count] of Object.entries(SessionManager.historyFallbacks)) {
+		const moved = count - (before.fallbacks[reason] ?? 0);
+		if (moved > 0) fallbacks[reason] = moved;
+	}
+	return {
+		loads: SessionManager.transcriptLoads.history - before.loads,
+		fallbacks,
+		fences: SessionManager.historyFenceHits.total - before.fences,
+	};
+}
+
+/** An `AgentSession` over the session at `file`, opened from `storage`, every model request going to a mock gateway. */
+interface Opened {
+	session: AgentSession;
+	manager: SessionManager;
+	close(): Promise<void>;
+}
+
+/**
+ * Open the session at `file` as a resume does, on the gateway's Anthropic models, or with `openai` on its Responses
+ * models, with `settings` and `extensions`.
+ */
+async function open(
+	f: Fixture,
+	storage: SessionStorage,
+	options: { settings?: Record<string, unknown>; extensions?: ExtensionFactory[]; openai?: boolean } = {},
+): Promise<Opened> {
+	await Bun.write(`${f.dir}/models.yml`, options.openai ? openAIGatewayModelsYml() : gatewayModelsYml());
+	const fetch = options.openai ? mockOpenAIGatewayFetch("openai-responses") : mockGatewayFetch(answer);
+	const authStorage = createInMemoryAuthStorage();
+	const modelRegistry = new ModelRegistry(authStorage, `${f.dir}/models.yml`);
+	const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+	const sessionOptions: CreateAgentSessionOptions = {
+		...gatewaySessionOptions({ path: () => f.dir }),
+		authStorage,
+		modelRegistry,
+		settings: Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"compaction.methodOrder": ["soft"],
+			"compaction.keepRecentTokens": 2000,
+			...options.settings,
+		}),
+		toolNames: [],
+		contextFiles: [],
+		skills: [],
+		extensions: options.extensions,
+		sessionManager: manager,
+	};
+	const { session } = await createAgentSession(sessionOptions);
+	return {
+		session,
+		manager,
+		close: async () => {
+			await session.dispose();
+			authStorage.close();
+			fetch.restore();
+		},
+	};
+}
+
+/** One run of a feature: the newest compaction it left, its history reads, and whether the history was loaded. */
+interface Run {
+	compaction: string;
+	reads: Reads;
+	loaded: boolean;
+	result: unknown;
+}
+
+/**
+ * `feature` on an `AgentSession` over `f`, once after a partial resume and once after a full one, ids and clock
+ * fixed: the partial run's first. Each open starts from the stored bytes and reads no history before the feature runs.
+ */
+async function onBothPaths(
+	f: Fixture,
+	feature: (opened: Opened) => Promise<unknown>,
+	options: Parameters<typeof open>[2] = {},
+): Promise<[Run, Run]> {
+	const runs: Run[] = [];
+	for (const [storage, full] of [
+		[new FileSessionStorage(), false],
+		[new FullReadStorage(), true],
+	] as const) {
+		await Bun.write(f.file, f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		let opened: Opened | undefined;
+		try {
+			opened = await open(f, storage, options);
+			expect(opened.manager.isHistoryLoaded()).toBe(full);
+			const before = countersNow();
+			const result = await feature(opened);
+			runs.push({
+				compaction: newestCompaction(opened.manager),
+				reads: readsSince(before),
+				loaded: opened.manager.isHistoryLoaded(),
+				result,
+			});
+		} finally {
+			await opened?.close();
+			undo();
+		}
+	}
+	return [runs[0]!, runs[1]!];
+}
+
+const NO_READS: Reads = { loads: 0, fallbacks: {}, fences: 0 };
+
+/** A full run's reads, the history held from the open on. */
+const FULL_READS: Reads = { loads: 0, fallbacks: {}, fences: 0 };
+
+describe("compaction after a partial resume", () => {
+	afterEach(() => {
+		refuseFold = false;
+		vi.restoreAllMocks();
+	});
+
+	// If this regresses, the first compaction of a resumed process reads the whole session (on a long session, seconds
+	// and gigabytes) though it reads no entry before the cut, or writes a compaction a full open would not: another
+	// cut, summary, token counts or resume record. The notebook revision before the cut reaches the context after the
+	// compaction, so the projected `tokensAfter` counts it as a full open does.
+	it("compacts from the entries from the cut on, as after a full open, without reading older history", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-reads-");
+		const f = await generate(dir.path(), {
+			newest: "keeps",
+			beforeCut: manager =>
+				manager.appendCustomEntry("experimental_context_notes", { version: 1, text: "notes before the cut" }),
+		});
+		const [partial, full] = await onBothPaths(f, async ({ session }) => {
+			const result = await session.compact();
+			return result.firstKeptEntryId;
+		});
+		expect(partial.reads).toEqual(NO_READS);
+		expect(partial.loaded).toBe(false);
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.compaction).toContain('"resume":');
+		expect(partial.compaction).toBe(full.compaction);
+		expect(partial.result).toBe(full.result);
+	}, 120_000);
+
+	// If this regresses, a compaction under a method that does not reuse the newest, provider-native compaction
+	// summarizes only the entries from the cut on, where a full open re-expands the history behind that compaction.
+	it("re-expands a native compaction its method cannot reuse after reading the history once, as a full open does", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-native-");
+		const f = await generate(dir.path(), { newest: "openai-native", provider: OPENAI_PROVIDER });
+		const [partial, full] = await onBothPaths(f, async ({ session }) => (await session.compact()).firstKeptEntryId, {
+			openai: true,
+		});
+		expect(partial.reads).toEqual({
+			loads: 1,
+			fallbacks: { "prepare a compaction that starts before the cut": 1 },
+			fences: 0,
+		});
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.compaction).toBe(full.compaction);
+		expect(partial.result).toBe(full.result);
+	}, 120_000);
+
+	// If this regresses, a `session_before_compact` handler gets the branch from the cut on, where its contract gives it
+	// the branch from the root.
+	it("gives a session_before_compact handler the whole branch after reading the history once", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-hook-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const branches: string[][] = [];
+		const extension: ExtensionFactory = pi => {
+			pi.on("session_before_compact", event => {
+				branches.push(shapeOf(event.branchEntries));
+			});
+		};
+		const [partial, full] = await onBothPaths(f, async ({ session }) => (await session.compact()).firstKeptEntryId, {
+			extensions: [extension],
+		});
+		expect(partial.reads).toEqual({
+			loads: 1,
+			fallbacks: { "give session_before_compact handlers the whole branch": 1 },
+			fences: 0,
+		});
+		expect(full.reads).toEqual(FULL_READS);
+		expect(branches).toHaveLength(2);
+		// From the root: the session's first entry, whose parent is none.
+		expect(branches[0]![0]).toEndWith("<null");
+		expect(branches[0]).toEqual(branches[1]!);
+		expect(partial.compaction).toBe(full.compaction);
+	}, 120_000);
+
+	// If this regresses, a partial process whose reducer refuses the state folded on from the previous record writes
+	// the compaction without its record, or fails, where a full open builds the record from every entry.
+	it("builds the record from every entry after reading the history once where a reducer refuses the folded state", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-refused-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		refuseFold = true;
+		const [partial, full] = await onBothPaths(f, async ({ session }) => (await session.compact()).firstKeptEntryId);
+		expect(partial.reads).toEqual({
+			loads: 1,
+			fallbacks: {
+				[new SessionHistoryNotLoadedError("build a resume record without a usable previous record").message]: 1,
+			},
+			fences: 0,
+		});
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.compaction).toContain('"resume":');
+		expect(partial.compaction).toBe(full.compaction);
+	}, 120_000);
+
+	// If this regresses, an automatic shake, which reads and may rewrite every entry, reads the history uncounted, or
+	// shakes the entries from the cut on alone.
+	it("reads the history once for an automatic shake, as a full open shakes", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-shake-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager }) => {
+				await session.runIdleCompaction();
+				return shapeOf(manager.getBranch());
+			},
+			{ settings: { "compaction.methodOrder": ["shake"] } },
+		);
+		expect(partial.reads).toEqual({ loads: 1, fallbacks: { "shake the whole branch": 1 }, fences: 0 });
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.result).toEqual(full.result);
+		expect(partial.compaction).toBe(full.compaction);
+	}, 120_000);
+
+	// If this regresses, after a native compaction that replays through the entry just before the cut, a partial process
+	// summarizes from that compaction on, leaving out the turns appended while it ran, or reads the whole session to
+	// find the previous record's cut, where a full open summarizes those turns too from the cut.
+	it("compacts after a native compaction that replays through the entry before the cut as a full open does, without reading the history", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-replay-");
+		const f = await generate(dir.path(), { newest: "replay-through" });
+		const [partial, full] = await onBothPaths(f, async ({ session }) => (await session.compact()).firstKeptEntryId);
+		expect(partial.reads).toEqual(NO_READS);
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.compaction).toContain('"resume":');
+		expect(partial.compaction).toBe(full.compaction);
+		expect(partial.result).toBe(full.result);
+	}, 120_000);
+});
+
+/** Entries of a branch, each the child of the one before it. */
+function chain(entries: Array<Omit<SessionEntry, "parentId" | "timestamp">>): SessionEntry[] {
+	return entries.map(
+		(entry, index) =>
+			({
+				...entry,
+				parentId: index === 0 ? null : entries[index - 1]!.id,
+				timestamp: new Date(Date.UTC(2026, 10, 1, 0, index)).toISOString(),
+			}) as SessionEntry,
+	);
+}
+
+function messageEntry(id: string, message: AgentMessage): Omit<SessionEntry, "parentId" | "timestamp"> {
+	return { type: "message", id, message } as Omit<SessionEntry, "parentId" | "timestamp">;
+}
+
+describe("prepareCompaction on a branch read from a compaction's cut on", () => {
+	// If this regresses, a branch read from the cut of an OpenAI-native compaction that replays through the entry just
+	// before it prepares from that compaction on, leaving out the turns appended while it ran, which the whole branch
+	// summarizes from the cut.
+	it("starts after an OpenAI-native compaction's replay-through entry just before the branch, as the whole branch does", () => {
+		const text = (n: number) => `turn ${n} `.repeat(400);
+		const native = {
+			openaiRemoteCompaction: {
+				provider: "openai",
+				replacementHistory: [
+					{ type: "message", role: "user", content: [{ type: "input_text", text: "replayed" }] },
+				],
+				compactionItem: { type: "compaction", encrypted_content: "opaque" },
+			},
+		};
+		const branch = chain([
+			messageEntry("u0", user(text(0))),
+			messageEntry("a0", assistant(text(1), "openai")),
+			messageEntry("through", assistant(text(2), "openai")),
+			messageEntry("appended-u", user(text(3))),
+			messageEntry("appended-a", assistant(text(4), "openai")),
+			{
+				type: "compaction",
+				id: "native",
+				summary: "native summary",
+				firstKeptEntryId: "",
+				tokensBefore: 1000,
+				providerReplayThroughEntryId: "through",
+				preserveData: native,
+			} as Omit<SessionEntry, "parentId" | "timestamp">,
+			...[5, 6, 7, 8, 9, 10].map(n =>
+				messageEntry(`after-${n}`, n % 2 === 0 ? assistant(text(n), "openai") : user(text(n))),
+			),
+		]);
+		const settings = { ...compactionModule.DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1500 };
+		const fromCut = branch.slice(branch.findIndex(entry => entry.id === "appended-u"));
+		expect(compactionStartsOnPath(fromCut, settings)).toBe(true);
+		const whole = prepareCompaction(branch, settings);
+		const held = prepareCompaction(fromCut, settings);
+		expect(whole?.messagesToSummarize.length).toBeGreaterThan(0);
+		expect(held).toEqual(whole);
+	});
+});
+
+/**
+ * A `SessionMaintenance` over `sessionManager`, its host every member the speculative run and an overflow recovery's
+ * checks read, and `members`.
+ */
+function maintenanceOver(
+	sessionManager: SessionManager,
+	model: Model,
+	modelRegistry: ModelRegistry,
+	members: Partial<SessionMaintenanceHost> = {},
+	overrides: Record<string, unknown> = {},
+): SessionMaintenance {
+	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+	const settings = Settings.isolated({
+		"compaction.enabled": true,
+		"compaction.asyncEnabled": true,
+		"compaction.methodOrder": ["soft"],
+		"compaction.thresholdPercent": 50,
+		"compaction.keepRecentTokens": 2000,
+		"compaction.autoContinue": false,
+		...overrides,
+	});
+	const host = {
+		agent,
+		sessionManager,
+		settings,
+		modelRegistry,
+		extensionRunner: undefined,
+		providerSessionState: new Map(),
+		preferWebsockets: () => undefined,
+		model: () => model,
+		thinkingLevel: () => undefined,
+		isDisposed: () => false,
+		isStreaming: () => false,
+		isGeneratingHandoff: () => false,
+		promptGeneration: () => 0,
+		hasExperimentalContextRolloverTools: () => false,
+		sessionId: () => sessionManager.getSessionId(),
+		messages: () => agent.state.messages,
+		goalModeState: () => undefined,
+		nonMessageTokenSource: () => ({}),
+		memoryBackendSession: () => undefined,
+		emitSessionEvent: async () => {},
+		emitNotice: () => {},
+		convertToLlmForSideRequest: (messages: AgentMessage[]) => messages as never,
+		buildLiveProviderContext: async (): Promise<Context> => ({ messages: [] }),
+		obfuscateTextForProvider: (text: string | undefined) => text,
+		obfuscatePreparationForProvider: <T>(preparation: T) => preparation,
+		getPromptCacheKeyForModel: () => undefined,
+		chooseSideRoute: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
+			models.find(candidate => !tried.has(formatModelStringWithRouting(candidate))),
+		sideRouteServes: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
+			models.some(candidate => !tried.has(formatModelStringWithRouting(candidate))),
+		removeAssistantMessageFromActiveContext: () => {},
+		retainTerminalFailure: () => {},
+		dropPersistedAssistantTurn: async () => undefined,
+		scheduleAgentContinue: () => {},
+		scheduleCompactionContinuation: () => false,
+		hasDrainableQueuedMessages: () => false,
+		getContextBreakdown: () => undefined,
+		getContextUsage: () => undefined,
+		findLastAssistantMessage: () => undefined,
+		persistEvalStateContext: () => {},
+		buildDisplaySessionContext: () => sessionManager.buildSessionContext({ model }),
+		replaceMessagesFromSessionContext: (messages: AgentMessage[]) => agent.replaceMessages(messages),
+		rebaseAfterCompaction: () => {},
+		releaseBeforeCut: () => {},
+		resetPlanReference: () => {},
+		resetAdvisorRuntimes: () => {},
+		syncTodoPhasesFromBranch: () => {},
+		closeCodexProviderSessionsForHistoryRewrite: () => {},
+		resetCodexProviderAfterCompaction: () => {},
+		queueExperimentalContextNotesReminder: () => {},
+		...members,
+	} as unknown as SessionMaintenanceHost;
+	return new SessionMaintenance(host);
+}
+
+describe("speculative compaction after a partial resume", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	// If this regresses, a speculative compaction before the threshold reads the whole session in the background,
+	// though it prepares from the cut on, as a full open prepares.
+	it("arms from the entries from the cut on, as after a full open, without reading older history", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-speculation-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected built-in model");
+		const model = { ...bundled, contextWindow: 100_000 };
+		const prepared: unknown[] = [];
+		const reads: Reads[] = [];
+		try {
+			for (const [storage, full] of [
+				[new FileSessionStorage(), false],
+				[new FullReadStorage(), true],
+			] as const) {
+				await Bun.write(f.file, f.bytes);
+				const undo = deterministic(REOPEN_IDS);
+				const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+				try {
+					expect(manager.isHistoryLoaded()).toBe(full);
+					const before = countersNow();
+					const compact = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+						summary: "speculative summary",
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					}));
+					const maintenance = maintenanceOver(manager, model, new ModelRegistry(authStorage));
+					maintenance.maybeStartSpeculativeCompaction(50_000 - 8_192, 100_000);
+					expect(maintenance.speculationState).toBe("running");
+					for (let turn = 0; turn < 1000 && maintenance.speculationState === "running"; turn++) {
+						await Promise.resolve();
+					}
+					expect(maintenance.speculationState).toBe("armed");
+					expect(compact).toHaveBeenCalledTimes(1);
+					const [preparation] = compact.mock.calls[0]!;
+					prepared.push(
+						withMintedIdsNamed({
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							messagesToSummarize: preparation.messagesToSummarize,
+							recentMessages: preparation.recentMessages,
+							tokensBefore: preparation.tokensBefore,
+							previousSummary: preparation.previousSummary,
+						}),
+					);
+					reads.push(readsSince(before));
+					expect(manager.isHistoryLoaded()).toBe(full);
+					maintenance.cancelSpeculation();
+					compact.mockRestore();
+				} finally {
+					await manager.close();
+					undo();
+				}
+			}
+		} finally {
+			authStorage.close();
+		}
+		expect(reads).toEqual([NO_READS, FULL_READS]);
+		expect(prepared[0]).toBe(prepared[1]);
+	}, 120_000);
+
+	// If this regresses, an armed speculation whose check needs the entries before the cut is cancelled and run again
+	// at each check in the band, a summarization request each time, until the threshold pass reads them.
+	it("keeps an armed speculation whose check needs the entries before the cut", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-speculation-fence-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected built-in model");
+		await Bun.write(f.file, f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		const manager = await SessionManager.open(f.file, f.dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+		try {
+			expect(manager.isHistoryLoaded()).toBe(false);
+			const compact = summarizeAtOnce();
+			const maintenance = maintenanceOver(
+				manager,
+				{ ...bundled, contextWindow: 100_000 },
+				new ModelRegistry(authStorage),
+			);
+			const band = 50_000 - 8_192;
+			maintenance.maybeStartSpeculativeCompaction(band, 100_000);
+			for (let turn = 0; turn < 1000 && maintenance.speculationState === "running"; turn++) {
+				await Promise.resolve();
+			}
+			expect(maintenance.speculationState).toBe("armed");
+			fenceHeldContextReads();
+			for (let check = 0; check < 3; check++) {
+				maintenance.maybeStartSpeculativeCompaction(band, 100_000);
+				expect(maintenance.speculationState).toBe("armed");
+			}
+			expect(maintenance.deferThresholdCompactionToSpeculation(50_001, 100_000)).toBe(false);
+			expect(maintenance.speculationState).toBe("armed");
+			expect(compact).toHaveBeenCalledTimes(1);
+		} finally {
+			await manager.close();
+			undo();
+			authStorage.close();
+		}
+	}, 120_000);
+
+	// If this regresses, the threshold pass of a resumed process drops an armed speculation whose check needs the
+	// entries before the cut and pays for a second summarization, where a full open applies the armed summary.
+	it("applies an armed speculation whose check needs the entries before the cut after reading them once, as a full open does", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-speculation-apply-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const [partial, full] = await onBothManagers(f, async (maintenance, { manager }) => {
+			const compact = summarizeAtOnce();
+			try {
+				maintenance.maybeStartSpeculativeCompaction(50_000 - 8_192, 100_000);
+				for (let turn = 0; turn < 1000 && maintenance.speculationState === "running"; turn++) {
+					await Promise.resolve();
+				}
+				expect(maintenance.speculationState).toBe("armed");
+				fenceHeldContextReads();
+				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+				return { summaries: compact.mock.calls.length, compaction: newestCompaction(manager) };
+			} finally {
+				vi.restoreAllMocks();
+			}
+		});
+		expect(partial.result).toEqual({ summaries: 1, compaction: expect.stringContaining('"automatic summary"') });
+		expect(partial.result).toEqual(full.result);
+		expect(partial.reads).toEqual({
+			loads: 1,
+			fallbacks: { "check an armed speculation against the entries before the cut": 1 },
+			fences: 0,
+		});
+		expect(full.reads).toEqual(FULL_READS);
+	}, 120_000);
+
+	// If this regresses, a threshold pass the user aborts while it reads the history to check the armed speculation it
+	// claimed still applies the armed summary once the read ends.
+	it("drops an armed speculation whose pass is aborted while it reads the history to check it", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-speculation-abort-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected built-in model");
+		await Bun.write(f.file, f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		const manager = await SessionManager.open(f.file, f.dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+		try {
+			expect(manager.isHistoryLoaded()).toBe(false);
+			const compact = summarizeAtOnce();
+			const events: string[] = [];
+			const maintenance = maintenanceOver(
+				manager,
+				{ ...bundled, contextWindow: 100_000 },
+				new ModelRegistry(authStorage),
+				{
+					abortHandoff: () => {},
+					emitSessionEvent: async event => {
+						events.push(event.type);
+					},
+				},
+			);
+			maintenance.maybeStartSpeculativeCompaction(50_000 - 8_192, 100_000);
+			for (let turn = 0; turn < 1000 && maintenance.speculationState === "running"; turn++) {
+				await Promise.resolve();
+			}
+			expect(maintenance.speculationState).toBe("armed");
+			fenceHeldContextReads();
+			let aborted = false;
+			const load = SessionManager.prototype.loadHistory;
+			vi.spyOn(SessionManager.prototype, "loadHistory").mockImplementation(function (
+				this: SessionManager,
+				reason?: string,
+			) {
+				if (reason === "check an armed speculation against the entries before the cut" && !aborted) {
+					aborted = true;
+					maintenance.abortCompaction();
+				}
+				return load.call(this, reason);
+			});
+			const before = { compaction: newestCompaction(manager), leaf: manager.getLeafId() };
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+			expect(aborted).toBe(true);
+			expect({ compaction: newestCompaction(manager), leaf: manager.getLeafId() }).toEqual(before);
+			expect(events).not.toContain("auto_compaction_start");
+			expect(maintenance.speculationState).toBe("idle");
+			expect(compact).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.restoreAllMocks();
+			await manager.close();
+			undo();
+			authStorage.close();
+		}
+	}, 120_000);
+});
+
+/**
+ * Make the reader whose query is the entries held (the context a projection reads from before the cut) meet the
+ * fence, as a state the record cannot serve would: no stored session builds one, so the check that cannot tell is
+ * forced. A manager that holds every entry builds that context without it.
+ */
+function fenceHeldContextReads(): void {
+	const read = SessionManager.prototype.readReducer;
+	vi.spyOn(SessionManager.prototype, "readReducer").mockImplementation(function (
+		this: SessionManager,
+		...args: Parameters<typeof read>
+	) {
+		if (Array.isArray(args[1])) throw new SessionHistoryNotLoadedError("read the context held before the cut");
+		return read.apply(this, args);
+	} as typeof read);
+}
+
+/**
+ * `run` on a {@link maintenanceOver} the session `f`, once after a partial resume and once after a full one, ids and
+ * clock fixed, on the built-in Claude Sonnet 4.5 with a 100,000-token window: each run's result and history reads, the
+ * partial run's first.
+ */
+async function onBothManagers(
+	f: Fixture,
+	run: (
+		maintenance: SessionMaintenance,
+		context: { model: Model; modelRegistry: ModelRegistry; manager: SessionManager },
+	) => Promise<unknown>,
+	members: Partial<SessionMaintenanceHost> = {},
+	settings: Record<string, unknown> = {},
+): Promise<[{ result: unknown; reads: Reads }, { result: unknown; reads: Reads }]> {
+	const authStorage = await AuthStorage.create(":memory:");
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!bundled) throw new Error("Expected built-in model");
+	const model: Model = { ...bundled, contextWindow: 100_000 };
+	const runs: { result: unknown; reads: Reads }[] = [];
+	try {
+		for (const [storage, full] of [
+			[new FileSessionStorage(), false],
+			[new FullReadStorage(), true],
+		] as const) {
+			await Bun.write(f.file, f.bytes);
+			const undo = deterministic(REOPEN_IDS);
+			const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+			try {
+				expect(manager.isHistoryLoaded()).toBe(full);
+				const modelRegistry = new ModelRegistry(authStorage);
+				const before = countersNow();
+				const maintenance = maintenanceOver(manager, model, modelRegistry, members, settings);
+				const result = await run(maintenance, { model, modelRegistry, manager });
+				runs.push({ result, reads: readsSince(before) });
+			} finally {
+				await manager.close();
+				undo();
+			}
+		}
+	} finally {
+		authStorage.close();
+	}
+	return [runs[0]!, runs[1]!];
+}
+
+describe("overflow recovery after a partial resume", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	// If this regresses, a trusted payload rejection in a resumed process meets the fence where it looks for older
+	// history to reclaim, and the recovery fails, where a full open compacts.
+	it("finds reclaimable history for a trusted payload rejection from the entries from the cut on", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-payload-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const recoveries: string[] = [];
+		const [partial, full] = await onBothManagers(
+			f,
+			async maintenance => {
+				const rejected = {
+					role: "assistant",
+					content: [{ type: "text", text: "" }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					stopReason: "error",
+					errorMessage:
+						"413 request body exceeds the configured payload limit (type=invalid_request_error param=request_too_large)",
+					usage: {
+						input: 1000,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 1000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					timestamp: Date.now(),
+				} as AssistantMessage;
+				rejected.errorId = AIError.classifyMessage(rejected);
+				return maintenance.checkCompaction(rejected);
+			},
+			{
+				runRecoveryCompactionWithRollback: async (reason: string) => {
+					recoveries.push(reason);
+					return { continuationScheduled: true };
+				},
+			} as Partial<SessionMaintenanceHost>,
+		);
+		expect(partial.reads).toEqual(NO_READS);
+		expect(full.reads).toEqual(FULL_READS);
+		expect(recoveries).toEqual(["overflow", "overflow"]);
+		expect(partial.result).toEqual(full.result);
+	}, 120_000);
+
+	// If this regresses, a context promotion in a resumed process meets the fence where it compares the compactions the
+	// two models read, where a full open promotes.
+	it("judges a context promotion target from the entries from the cut on", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-promotion-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const [partial, full] = await onBothManagers(f, async (maintenance, { model, modelRegistry }) => {
+			const target = modelRegistry
+				.getAvailable()
+				.find(
+					candidate =>
+						candidate.provider === "anthropic" &&
+						candidate.id !== model.id &&
+						(candidate.contextWindow ?? 0) > model.contextWindow!,
+				);
+			if (!target) throw new Error("Expected a built-in Anthropic model with a larger window");
+			const promoted = await maintenance.resolveContextPromotionTarget(
+				{ ...model, contextPromotionTarget: `${target.provider}/${target.id}` },
+				model.contextWindow!,
+			);
+			return promoted && `${promoted.provider}/${promoted.id}`;
+		});
+		expect(partial.reads).toEqual(NO_READS);
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.result).toBeString();
+		expect(partial.result).toBe(full.result);
+	}, 120_000);
+});
+
+/** A summarizer that answers at once, for a compaction whose summary text this file does not read. */
+function summarizeAtOnce() {
+	return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+		summary: "automatic summary",
+		firstKeptEntryId: preparation.firstKeptEntryId,
+		tokensBefore: preparation.tokensBefore,
+		details: {},
+	}));
+}
+
+describe("automatic compaction after a partial resume", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	// If this regresses, the context projected after an automatic compaction committed in a resumed process (its
+	// `tokensAfter` checked again after the progress guard) starts from the record that compaction wrote, finds no
+	// entry of it among the entries held from the open's cut, and reads the whole session.
+	it("projects the committed compaction's context without reading older history, as after a full open", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-auto-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const [partial, full] = await onBothManagers(f, async (maintenance, { manager }) => {
+			summarizeAtOnce();
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+			return newestCompaction(manager);
+		});
+		expect(partial.reads).toEqual(NO_READS);
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.result).toContain('"automatic summary"');
+		expect(partial.result).toBe(full.result);
+	}, 120_000);
+
+	// If this regresses, applying an armed speculative compaction in a resumed process reads the whole session when it
+	// projects the committed compaction's context.
+	it("applies an armed speculative compaction without reading older history, as after a full open", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-armed-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		const [partial, full] = await onBothManagers(f, async (maintenance, { manager }) => {
+			summarizeAtOnce();
+			maintenance.maybeStartSpeculativeCompaction(50_000 - 8_192, 100_000);
+			for (let turn = 0; turn < 1000 && maintenance.speculationState === "running"; turn++) {
+				await Promise.resolve();
+			}
+			expect(maintenance.speculationState).toBe("armed");
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+			expect(maintenance.speculationState).toBe("idle");
+			return newestCompaction(manager);
+		});
+		expect(partial.reads).toEqual(NO_READS);
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.result).toContain('"automatic summary"');
+		expect(partial.result).toBe(full.result);
+	}, 120_000);
+
+	// If this regresses, a notes-backed rollover whose request lies before the cut, kept there by its place only,
+	// projects its `tokensAfter` without that request, or fails, where a full open counts it.
+	it("projects a rollover's request from before the cut after reading the history once, as a full open does", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-rollover-");
+		const f = await generate(dir.path(), {
+			newest: "keeps",
+			repliesOnly: true,
+			beforeCut: manager => manager.appendMessage(user(`the request ${"of the run ".repeat(2_000)}`)),
+		});
+		const [partial, full] = await onBothManagers(
+			f,
+			async (maintenance, { manager }) => {
+				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: 50_000 });
+				return newestCompaction(manager);
+			},
+			{ hasExperimentalContextRolloverTools: () => true } as Partial<SessionMaintenanceHost>,
+			{ "compaction.experimentalContextManagement": true },
+		);
+		expect(Object.keys(partial.reads.fallbacks)).toEqual([
+			expect.stringContaining("recovers a request from before the cut"),
+		]);
+		expect(partial.reads.loads).toBe(1);
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.result).toContain("experimental-context-rollover");
+		expect(partial.result).toBe(full.result);
+	}, 120_000);
+});
+
+describe("compaction around a history read after a partial resume", () => {
+	afterEach(() => {
+		refuseFold = false;
+		vi.restoreAllMocks();
+	});
+
+	// If this regresses, an automatic compaction that reads the history to build its record, while the user starts a
+	// new session, writes the old session's summary into the new session once the read ends.
+	it("drops a compaction whose history read ends after the session was replaced", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-replaced-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		refuseFold = true;
+		await Bun.write(f.file, f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		const opened = await open(f, new FileSessionStorage());
+		let replaced: Promise<boolean> | undefined;
+		try {
+			expect(opened.manager.isHistoryLoaded()).toBe(false);
+			const load = SessionManager.prototype.loadHistory;
+			vi.spyOn(SessionManager.prototype, "loadHistory").mockImplementation(function (
+				this: SessionManager,
+				reason?: string,
+			) {
+				const loading = load.call(this, reason);
+				if (!reason?.includes("resume record") || replaced) return loading;
+				replaced = opened.session.newSession();
+				const next = replaced;
+				return loading.then(() => next).then(() => undefined);
+			});
+			await opened.session.runIdleCompaction();
+			expect(await replaced).toBe(true);
+			expect(opened.session.sessionManager.getSessionFile()).not.toBe(f.file);
+			expect(opened.session.sessionManager.getEntries().filter(entry => entry.type === "compaction")).toEqual([]);
+		} finally {
+			await opened.close();
+			undo();
+		}
+		const stored = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
+		try {
+			expect(stored.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(2);
+		} finally {
+			await stored.close();
+		}
+	}, 120_000);
+
+	// If this regresses, a handoff the user aborts while its commit reads the history to build its record still appends
+	// its compaction and replaces the live context once the read ends.
+	it("drops a handoff aborted while its commit reads the history", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-handoff-abort-");
+		const f = await generate(dir.path(), { newest: "keeps" });
+		refuseFold = true;
+		await Bun.write(f.file, f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		const opened = await open(f, new FileSessionStorage());
+		try {
+			expect(opened.manager.isHistoryLoaded()).toBe(false);
+			const context = JSON.stringify(opened.session.agent.state.messages);
+			let aborted = false;
+			const load = SessionManager.prototype.loadHistory;
+			vi.spyOn(SessionManager.prototype, "loadHistory").mockImplementation(function (
+				this: SessionManager,
+				reason?: string,
+			) {
+				if (reason?.includes("resume record") && !aborted) {
+					aborted = true;
+					opened.session.abortCompaction();
+				}
+				return load.call(this, reason);
+			});
+			expect(await opened.session.handoff()).toBeUndefined();
+			expect(aborted).toBe(true);
+			expect(opened.manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(2);
+			expect(JSON.stringify(opened.session.agent.state.messages)).toBe(context);
+		} finally {
+			await opened.close();
+			undo();
+		}
+	}, 120_000);
+
+	// If this regresses, a handoff after a compaction that kept no entry, with fewer than two messages from its cut on,
+	// refuses as a session without messages, where a full open counts the messages before the cut.
+	it("counts the messages before the cut for a handoff after reading the history once", async () => {
+		using dir = TempDir.createSync("@omp-resume-compaction-handoff-");
+		const f = await generate(dir.path(), { newest: "keeps-none", after: 1 });
+		const [partial, full] = await onBothPaths(f, async ({ session }) => {
+			try {
+				await session.handoff();
+				return "handed off";
+			} catch (error) {
+				return error instanceof Error ? error.message : String(error);
+			}
+		});
+		expect(partial.reads).toEqual({
+			loads: 1,
+			fallbacks: { "count the messages before the cut for a handoff": 1 },
+			fences: 0,
+		});
+		expect(full.reads).toEqual(FULL_READS);
+		expect(partial.result).not.toBe("Nothing to hand off (no messages yet)");
+		expect(partial.result).toBe(full.result);
+		expect(partial.compaction).toBe(full.compaction);
+	}, 120_000);
+});
