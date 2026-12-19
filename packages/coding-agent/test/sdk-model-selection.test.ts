@@ -2830,6 +2830,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							: { role: "review", requests: [sonnet, gemini] },
 					);
 				});
+
+				// The role owns its keyless model, so its own key replaces `default`'s; it does not override a key the user
+				// wrote for that model. A model-selector (`openai/gpt-4o`) or provider-wildcard (`openai/*`) chain for the
+				// role's model still applies beside `review: []`, as it did before, so the missing-key walk asks Gemini.
+				const modelKeys: { launch: string; key: string; review: Record<string, string> }[] = [
+					{ launch: "at once", key: "openai/gpt-4o", review: atOnce },
+					{ launch: "deferred", key: "openai/gpt-4o", review: deferred },
+					{ launch: "at once", key: "openai/*", review: atOnce },
+					{ launch: "deferred", key: "openai/*", review: deferred },
+				];
+				test.each(modelKeys)("$launch, review chain [], and $key: [gemini]", async ({ key, review }) => {
+					expect(
+						await walkAfterFailure({
+							keys: ["anthropic", "google"],
+							roles: { default: sonnet, ...review },
+							chains: { review: [], default: [gemini], [key]: [gemini] },
+							model: sonnet,
+							launch: "@review",
+						}),
+					).toEqual({ role: "review", requests: [gemini] });
+				});
 			});
 
 			// A deferred role selected through the SDK (`createAgentSession({ modelPattern: "@review", modelRole })`)
