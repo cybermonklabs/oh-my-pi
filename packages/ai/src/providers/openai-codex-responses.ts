@@ -2577,7 +2577,7 @@ class CodexStreamProcessor {
 			}
 			// Detach so a late/duplicate arguments.delta cannot append to the
 			// finished block or trip the whitespace-loop guard against it.
-			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item);
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item, rawEvent.output_index);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
@@ -2601,7 +2601,7 @@ class CodexStreamProcessor {
 				output.content.push(toolCall);
 				resolvedContentIndex = output.content.length - 1;
 			}
-			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item);
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item, rawEvent.output_index);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex: resolvedContentIndex, toolCall, partial: output });
@@ -2624,7 +2624,7 @@ class CodexStreamProcessor {
 				if (item.namespace) block.namespace = item.namespace;
 				clearStreamingPartialJson(block);
 			}
-			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item);
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item, rawEvent.output_index);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });

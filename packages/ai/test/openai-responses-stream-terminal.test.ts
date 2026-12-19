@@ -1784,6 +1784,149 @@ describe("processResponsesStream: the max-output cut decision", () => {
 		expect(output.stopReason).toBe("length");
 	});
 
+	// Each event or item below names a key that another call owns (its item id, call id, fc_ call id or output
+	// index) while the call it reaches opened without that key, or repeats a closed call's item. On hotfix 3 a
+	// call ran with another call's arguments, or a closed computer call ran twice (Gemini N1 and N3 to N5,
+	// Claude H9 and H9d); now each key has one owning call, and an event that names a key another call owns
+	// keeps the turn at length.
+	const computerCall = (fields: Record<string, unknown>) => ({
+		type: "computer_call",
+		id: "cu_1",
+		call_id: "call_1",
+		actions: [],
+		pending_safety_checks: [],
+		...fields,
+	});
+	test.each([
+		{
+			name: "a completed item at the output index of a call added with no item id carries another call's item id (Gemini N1)",
+			events: [
+				added(call("call_1"), 0),
+				delta({ index: 0 }, cutSecond),
+				argsDone({ index: 0 }, ""),
+				...finishedAt(call("call_2", "fc_2"), 1, second),
+				itemDone(call("call_2", "fc_2"), 1, { arguments: second, status: "completed" }),
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { type: "function_call", id: "fc_2", name: "reply", arguments: second, status: "completed" },
+				},
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a .done with the item id of a call added with no output index carries a closed call's output index (Gemini N3)",
+			events: [
+				added(call("call_1", "fc_1")),
+				delta({ id: "fc_1" }, cutSecond),
+				...finishedAt(call("call_2", "fc_2"), 1, second),
+				itemDone(call("call_2", "fc_2"), 1, { arguments: second, status: "completed" }),
+				argsDone({ index: 1, id: "fc_1" }, second),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a .done at the output index of a call added with no item id and no call id carries another call's item id (Gemini N4)",
+			events: [
+				added(call(""), 0),
+				delta({ index: 0 }, cutSecond),
+				...finishedAt(call("call_2", "fc_2"), 1, second),
+				argsDone({ index: 0, id: "fc_2" }, second),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a closed computer call's item comes again with another action (Gemini N5)",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: computerCall({ status: "in_progress" }) },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: computerCall({ actions: [{ type: "screenshot" }], status: "completed" }),
+				},
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: computerCall({ actions: [{ type: "wait" }], status: "completed" }),
+				},
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a completed item at the output index of a call added with no item id carries the call's call id and another call's item id (Claude H9)",
+			events: [
+				added(call("call_a"), 0),
+				added(b, 1),
+				argsDone({ id: "call_a" }, ""),
+				itemDone(call("call_a", "fc_b"), 0, { arguments: wrong, status: "completed" }),
+				argsDone({ index: 1, id: "fc_b" }, second),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "the item of Claude H9 after the other call's own item closed it (Claude H9d)",
+			events: [
+				added(call("call_a"), 0),
+				added(b, 1),
+				argsDone({ id: "call_a" }, ""),
+				argsDone({ index: 1, id: "fc_b" }, second),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				itemDone(call("call_a", "fc_b"), 0, { arguments: wrong, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "the item of Claude H9 while the other call is cut (Claude H9b)",
+			events: [
+				added(call("call_a"), 0),
+				added(b, 1),
+				argsDone({ id: "call_a" }, ""),
+				itemDone(call("call_a", "fc_b"), 0, { arguments: wrong, status: "completed" }),
+				delta({ index: 1, id: "fc_b" }, cutSecond),
+				argsDone({ index: 1, id: "fc_b" }, ""),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a second computer call's item at a closed computer call's output index",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: computerCall({ status: "in_progress" }) },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: computerCall({ actions: [{ type: "screenshot" }], status: "completed" }),
+				},
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: computerCall({ id: "cu_2", call_id: "call_2", actions: [{ type: "wait" }], status: "completed" }),
+				},
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "two finished calls, one with fc_ and the other's call id as its item id",
+			events: [
+				...finishedAt(call("x", "fc_a"), 0),
+				...finishedAt(call("y", "fc_x"), 1, second),
+				maxOutputIncomplete(),
+			],
+		},
+		{
+			name: "a call's events at its output index carry an item id that is no call's key and not the call's own",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_wrong" }, first),
+				argsDone({ index: 0, id: "fc_wrong" }, first),
+				maxOutputIncomplete(),
+			],
+		},
+	])("ends a max-output turn at length when an event names a key another call owns: $name", async ({ events }) => {
+		const output = await decode(events);
+
+		expect(output.stopReason).toBe("length");
+	});
+
 	test.each([
 		{
 			name: "two calls share an item id and send no output index, so the first call's .done reaches the second (R2)",
@@ -2019,6 +2162,38 @@ describe("processResponsesStream: the max-output cut decision", () => {
 				maxOutputIncomplete(),
 			],
 			args: [first],
+		},
+		{
+			name: "one call added with no item id, then its own completed item with an item id no other call has (Claude H9c)",
+			events: [
+				added(call("call_a"), 0),
+				argsDone({ id: "call_a" }, ""),
+				itemDone(call("call_a", "fc_new"), 0, { arguments: second, status: "completed" }),
+				maxOutputIncomplete(),
+			],
+			args: [second],
+		},
+		{
+			name: "a call added with no output index whose own events carry one, beside a call at the next index",
+			events: [
+				added(a),
+				delta({ index: 0, id: "fc_a" }, first),
+				argsDone({ index: 0, id: "fc_a" }, first),
+				...finishedAt(b, 1, second),
+				maxOutputIncomplete(),
+			],
+			args: [first, second],
+		},
+		{
+			name: "a call added with no item id and no call id whose own events carry an item id no other call has",
+			events: [
+				added(call(""), 0),
+				delta({ index: 0, id: "fc_late" }, first),
+				argsDone({ index: 0, id: "fc_late" }, first),
+				...finishedAt(b, 1, second),
+				maxOutputIncomplete(),
+			],
+			args: [first, second],
 		},
 	])("ends a max-output turn at toolUse: $name", async ({ events, args }) => {
 		const output = await decode(events);

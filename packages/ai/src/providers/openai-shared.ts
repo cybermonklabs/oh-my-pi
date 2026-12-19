@@ -3947,7 +3947,7 @@ export async function processResponsesStream<TApi extends Api>(
 				};
 				markIncompleteResponsesCall(item, toolCall, block);
 				noteRoute(itemKey, entry, item);
-				cutRecorder.itemDone(block ?? toolCall, item);
+				cutRecorder.itemDone(block ?? toolCall, item, event.output_index);
 				let contentIndex: number;
 				if (block) {
 					// Persist the authoritative final args on the stored block. The
@@ -3978,7 +3978,7 @@ export async function processResponsesStream<TApi extends Api>(
 				};
 				markIncompleteResponsesCall(item, toolCall, block);
 				noteRoute(itemKey, entry, item);
-				cutRecorder.itemDone(block ?? toolCall, item);
+				cutRecorder.itemDone(block ?? toolCall, item, event.output_index);
 				let contentIndex: number;
 				if (block) {
 					block.id = toolCall.id;
@@ -4020,7 +4020,7 @@ export async function processResponsesStream<TApi extends Api>(
 				};
 				markIncompleteResponsesCall(item, toolCall, block);
 				noteRoute(itemKey, entry, item);
-				cutRecorder.itemDone(block ?? toolCall, item);
+				cutRecorder.itemDone(block ?? toolCall, item, event.output_index);
 				let contentIndex: number;
 				if (block) {
 					// Persist the final input on the stored block and drop the transient
@@ -4173,9 +4173,10 @@ export interface ResponsesCallEvidence {
 export interface ResponsesCutEvidence {
 	calls: readonly ResponsesCallEvidence[];
 	/**
-	 * Two calls shared an item id, a call id or an output index; an event that named no item reached a call
-	 * while two or more were in the stream; or an event or item routed to a call named keys that are not
-	 * the call's own: an event may have reached the wrong call.
+	 * Two calls claimed one key (an item id, a call id, `fc_` and a call id, or an output index), whether
+	 * their items opened with it or an event or item routed to a call named it; an event that named no item
+	 * reached a call while two or more were in the stream; or an event or item routed to a call named keys
+	 * that are not the call's own: an event may have reached the wrong call.
 	 */
 	ambiguousIdentity: boolean;
 }
@@ -4285,23 +4286,19 @@ interface ResponsesCallItem {
  */
 export class ResponsesCutRecorder {
 	readonly #calls = new Map<ToolCall, ResponsesCallEvidence>();
-	readonly #keys = new Set<string>();
+	/**
+	 * The call that owns each routing key (`index:` and an output index; `id:` and an item id, a call id or
+	 * `fc_` and a call id). A call owns the keys its item opened with and each key an event or item routed to
+	 * it named first; the stream is closed or open alike, since no two calls share a key.
+	 */
+	readonly #keyOwner = new Map<string, ToolCall>();
 	#keylessRouted = false;
 	#ambiguousIdentity = false;
 
-	/** A tool call's item opened. Notes each routing key an earlier call already used. */
+	/** A tool call's item opened. Claims its keys; one that another call owns makes the identity ambiguous. */
 	open(block: ToolCall, item: ResponsesCallItem, outputIndex: number | undefined): void {
-		const call = this.#record(block, item);
-		call.outputIndex = outputIndex;
-		const keys = new Set<string>();
-		if (typeof outputIndex === "number") keys.add(`index:${outputIndex}`);
-		// An event's `item_id` can name an item id, a call id, or `fc_` and a call id.
-		if (call.itemId !== undefined) keys.add(`id:${call.itemId}`);
-		if (call.callId) keys.add(`id:${call.callId}`).add(`id:fc_${call.callId}`);
-		for (const key of keys) {
-			if (this.#keys.has(key)) this.#ambiguousIdentity = true;
-			this.#keys.add(key);
-		}
+		this.#record(block, item).outputIndex = outputIndex;
+		this.#claim(block, { itemId: item.id, callId: item.call_id, outputIndex });
 	}
 
 	/**
@@ -4314,11 +4311,14 @@ export class ResponsesCutRecorder {
 
 	/**
 	 * Routing bound a tool-call event (an argument delta or `.done`, or an output item) to `block`'s call.
-	 * When the event names a key that is not the call's own, it may belong to another call.
+	 * When the event names a key that is not the call's own, or that another call owns, it may belong to
+	 * another call. The call claims each key it did not have.
 	 */
 	routed(block: ToolCall, named: ResponsesRoutedName): void {
 		const call = this.#calls.get(block);
-		if (call && namesAnotherCall(call, named)) this.#ambiguousIdentity = true;
+		if (!call) return;
+		if (namesAnotherCall(call, named)) this.#ambiguousIdentity = true;
+		this.#claim(block, named);
 	}
 
 	/** The call's own arguments `.done` (a custom call's `input.done`) arrived, before it is applied. */
@@ -4331,10 +4331,14 @@ export class ResponsesCutRecorder {
 		}
 	}
 
-	/** The call's own `output_item.done` arrived; records a call whose item never opened (a lossy host). */
-	itemDone(block: ToolCall, item: ResponsesCallItem): void {
+	/**
+	 * The call's own `output_item.done` arrived; records a call whose item never opened (a lossy host, or a
+	 * closed call's item again) and claims the item's keys for the call.
+	 */
+	itemDone(block: ToolCall, item: ResponsesCallItem, outputIndex: unknown): void {
 		const call = this.#calls.get(block) ?? this.#record(block, item);
 		call.itemStatus = "status" in item ? item.status : undefined;
+		this.#claim(block, { itemId: item.id, callId: item.call_id, outputIndex });
 	}
 
 	/**
@@ -4366,6 +4370,20 @@ export class ResponsesCutRecorder {
 			if (cut.has(calls[index]!)) markToolCallIncomplete(block);
 		}
 		return toolUse;
+	}
+
+	/** Claims for `block`'s call each key `named` gives; a key another call owns makes the identity ambiguous. */
+	#claim(block: ToolCall, { key, itemId, callId, outputIndex }: ResponsesRoutedName): void {
+		const keys: string[] = [];
+		if (typeof outputIndex === "number") keys.push(`index:${outputIndex}`);
+		// An event's `item_id` can name an item id, a call id, or `fc_` and a call id.
+		for (const id of [key, itemId]) if (typeof id === "string" && id) keys.push(`id:${id}`);
+		if (typeof callId === "string" && callId) keys.push(`id:${callId}`, `id:fc_${callId}`);
+		for (const claimed of keys) {
+			const owner = this.#keyOwner.get(claimed);
+			if (owner === undefined) this.#keyOwner.set(claimed, block);
+			else if (owner !== block) this.#ambiguousIdentity = true;
+		}
 	}
 
 	#record(block: ToolCall, item: ResponsesCallItem): ResponsesCallEvidence {

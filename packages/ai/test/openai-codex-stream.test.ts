@@ -1375,6 +1375,59 @@ describe("openai-codex streaming", () => {
 				codexCut(),
 			],
 		},
+		// The two rows below name a key that another call owns while the call they reach opened without it, or
+		// repeat a closed call's item; on hotfix 3 a call ran with another call's arguments, or a computer call
+		// ran twice.
+		{
+			name: "a delta with the item id of a call added with no output index carries another call's output index (Gemini N2)",
+			events: [
+				added(codexCall("call_1", "fc_1")),
+				added(codexCall("call_2", "fc_2"), 1),
+				delta(otherArgs, 1, "fc_2"),
+				delta(otherArgs, 1, "fc_1"),
+				codexCut(),
+			],
+		},
+		{
+			name: "a closed computer call's item comes again with another action (Gemini N6)",
+			events: [
+				added(computerItem({ id: "cu_1", call_id: "call_1", status: "in_progress" }), 0),
+				itemDone(
+					computerItem({ id: "cu_1", call_id: "call_1", actions: [{ type: "screenshot" }], status: "completed" }),
+					0,
+				),
+				itemDone(
+					computerItem({ id: "cu_1", call_id: "call_1", actions: [{ type: "wait" }], status: "completed" }),
+					0,
+				),
+				codexCut(),
+			],
+		},
+		{
+			name: "a second computer call's item at a closed computer call's output index",
+			events: [
+				added(computerItem({ id: "cu_1", call_id: "call_1", status: "in_progress" }), 0),
+				itemDone(
+					computerItem({ id: "cu_1", call_id: "call_1", actions: [{ type: "screenshot" }], status: "completed" }),
+					0,
+				),
+				itemDone(
+					computerItem({ id: "cu_2", call_id: "call_2", actions: [{ type: "wait" }], status: "completed" }),
+					0,
+				),
+				codexCut(),
+			],
+		},
+		{
+			name: "two calls with complete deltas, one with fc_ and the other's call id as its item id",
+			events: [
+				added(codexCall("x", "fc_a"), 0),
+				delta(readArgs, 0, "fc_a"),
+				added(codexCall("y", "fc_x"), 1),
+				delta(otherArgs, 1, "fc_x"),
+				codexCut(),
+			],
+		},
 	])("keeps a Codex max-output cut at length when an event names another call: $name", async ({ events }) => {
 		const { result } = await runCodexSseEvents([...events]);
 
@@ -1447,6 +1500,11 @@ describe("openai-codex streaming", () => {
 			name: "a call, then an item with another id and call id at its output index, in a completed response",
 			events: [added(callA, 0), delta(readArgs, 0, "fc_a"), itemDone(wrongItem, 0), codexCompleted],
 			args: [JSON.parse(readArgs)],
+		},
+		{
+			name: "a call added with no output index whose own delta carries one, beside a call at the next index, at a cut",
+			events: [added(callA), delta(readArgs, 0, "fc_a"), added(callB, 1), delta(otherArgs, 1, "fc_b"), codexCut()],
+			args: [JSON.parse(readArgs), JSON.parse(otherArgs)],
 		},
 	])("runs each Codex call with its own arguments: $name", async ({ events, args }) => {
 		const { result } = await runCodexSseEvents([...events]);
