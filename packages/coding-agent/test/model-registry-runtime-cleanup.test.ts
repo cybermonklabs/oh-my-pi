@@ -594,6 +594,93 @@ describe("ModelRegistry runtime source cleanup", () => {
 				});
 			}
 		}
+
+		/** Extension A lists the provider at `gateway` with its own fetcher, and its list has landed. */
+		async function fetcherRowsLanded(tempDir: TempDir) {
+			const fixture = await accountsAtEndpoints(tempDir);
+			const fetchDynamicModels: NonNullable<ProviderConfigInput["fetchDynamicModels"]> = async () => [
+				{ ...baseModel, id: "extension-a-listed", name: "extension-a-listed" },
+			];
+			fixture.registry.registerProvider(
+				provider,
+				{ api: "openai-responses", baseUrl: gateway, fetchDynamicModels },
+				"ext://a",
+			);
+			await fixture.registry.refreshRuntimeProviders("online");
+			await fixture.registry.awaitBackgroundRefresh();
+			expect(fixture.registry.find(provider, "extension-a-listed")).toBeDefined();
+			return fixture;
+		}
+
+		test("a handoff at the same endpoint to an extension with no fetcher lists the account's list there", async () => {
+			using tempDir = TempDir.createSync("@omp-model-registry-handoff-owner-");
+			const { registry, ids } = await fetcherRowsLanded(tempDir);
+			registry.registerProvider(provider, { baseUrl: gateway }, "ext://b");
+			await registry.awaitBackgroundRefresh();
+			const withB = { outgoing: registry.find(provider, "extension-a-listed") !== undefined, account: ids() };
+			registry.clearSourceRegistrations("ext://b");
+			await registry.awaitBackgroundRefresh();
+			expect({ withB, afterUnload: ids() }).toEqual({
+				withB: { outgoing: false, account: ["account-0-endpoint-1"] },
+				afterUnload: ["account-0-endpoint-0"],
+			});
+		});
+
+		test("a handoff at the same endpoint to another extension's fetcher drops the outgoing fetcher's list", async () => {
+			using tempDir = TempDir.createSync("@omp-model-registry-handoff-owner-");
+			const { registry, ids } = await fetcherRowsLanded(tempDir);
+			const fetchDynamicModels: NonNullable<ProviderConfigInput["fetchDynamicModels"]> = async () => [
+				{ ...baseModel, id: "extension-b-listed", name: "extension-b-listed" },
+			];
+			registry.registerProvider(
+				provider,
+				{ api: "openai-responses", baseUrl: gateway, fetchDynamicModels },
+				"ext://b",
+			);
+			await registry.awaitBackgroundRefresh();
+			expect({ outgoing: registry.find(provider, "extension-a-listed") !== undefined, account: ids() }).toEqual({
+				outgoing: false,
+				account: [],
+			});
+		});
+
+		test("a fetch still running when the same extension registers headers only lands its list", async () => {
+			using tempDir = TempDir.createSync("@omp-model-registry-handoff-owner-");
+			const { registry } = await accountsAtEndpoints(tempDir);
+			const reached = Promise.withResolvers<void>();
+			const answer = Promise.withResolvers<void>();
+			let call = 0;
+			const fetchDynamicModels: NonNullable<ProviderConfigInput["fetchDynamicModels"]> = async () => {
+				call++;
+				if (call === 1) return [{ ...baseModel, id: "extension-a-listed", name: "extension-a-listed" }];
+				reached.resolve();
+				await answer.promise;
+				return [{ ...baseModel, id: "extension-a-later", name: "extension-a-later" }];
+			};
+			registry.registerProvider(
+				provider,
+				{ api: "openai-responses", baseUrl: gateway, fetchDynamicModels },
+				"ext://a",
+			);
+			await registry.refreshRuntimeProviders("online");
+			await registry.awaitBackgroundRefresh();
+			try {
+				const pass = registry.refreshProvider(provider, "online");
+				await Promise.race([
+					reached.promise,
+					pass.then(() => {
+						throw new Error("the second fetch did not start");
+					}),
+				]);
+				registry.registerProvider(provider, { headers: { "x-team": "a" } }, "ext://a");
+				answer.resolve();
+				await pass;
+				await registry.awaitBackgroundRefresh();
+				expect(registry.find(provider, "extension-a-later")).toBeDefined();
+			} finally {
+				answer.resolve();
+			}
+		});
 	});
 
 	test("extension rebinding discards discoveries removed from the model config", async () => {

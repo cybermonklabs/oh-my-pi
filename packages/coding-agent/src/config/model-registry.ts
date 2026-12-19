@@ -5147,6 +5147,9 @@ export class ModelRegistry {
 		const owner = this.#discoveryOwner(providerName);
 		const extensionSupplied = this.#runtimeModelManagers.has(providerName);
 		const previousSource = this.#runtimeModelManagers.get(providerName)?.sourceId;
+		const previousRegistrant = this.#runtimeProviderSourceByName.get(providerName);
+		// Another extension's registration takes the provider over (`#applyProviderRegistration`).
+		const handoff = sourceId !== undefined && previousRegistrant !== undefined && previousRegistrant !== sourceId;
 		this.#applyProviderRegistration(providerName, config, sourceId);
 		if (extensionSupplied && !this.#runtimeModelManagers.has(providerName)) this.#resumeEndpointRosterRefresh();
 		this.#renameRetainedRuntimeCache(providerName, owner.manager);
@@ -5161,7 +5164,21 @@ export class ModelRegistry {
 			this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol) &&
 			!this.#discoverableProviders.some(p => p.provider === providerName && !p.vendorProtocol);
 		const accountMoved = this.#accountRosterIdentity(providerName) !== accountEndpoint;
-		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced && !accountMoved) return;
+		// A hand-off keeps a credential-scoped provider's rows (`#clearRuntimeProviderState`) for the owner that
+		// lists it after the hand-off. When the hand-off adds, replaces or removes the extension fetcher that
+		// lists it, the rows are the outgoing owner's.
+		const fetcherChanged =
+			handoff &&
+			isCredentialScopedModelCacheProvider(providerName) &&
+			previousSource !== this.#runtimeModelManagers.get(providerName)?.sourceId;
+		if (
+			this.#endpointRosterIdentity(providerName) === endpoint &&
+			!inferredReplaced &&
+			!accountMoved &&
+			!fetcherChanged
+		) {
+			return;
+		}
 		this.#dropDiscoveredRoster(providerName);
 		if (this.#hasFullSnapshot) {
 			const providers = new Set([providerName]);
@@ -5176,8 +5193,12 @@ export class ModelRegistry {
 		}
 		this.#invalidateProviderModelCache(providerName);
 		// A registration that returns a credential-scoped provider to its own endpoint reads that account's own
-		// list; a move to another endpoint, or a provider an extension's fetcher lists, reads nothing.
-		if (accountMoved && this.#atOwnAccountEndpoint(providerName)) this.#rereadAccountRoster(providerName);
+		// list, and so does one that takes the provider from an extension fetcher at the endpoint it stays at.
+		// A move to another endpoint, or a provider an extension's fetcher lists, reads nothing.
+		const reread = accountMoved
+			? this.#atOwnAccountEndpoint(providerName)
+			: fetcherChanged && !this.#runtimeModelManagers.has(providerName);
+		if (reread) this.#rereadAccountRoster(providerName);
 	}
 
 	/**
