@@ -349,14 +349,25 @@ const CHAT_COMPLETIONS_NO_ANSWER_FAMILIES: Readonly<Record<string, readonly stri
 });
 
 /**
+ * The one family a provider's bare rows at a gateway must be in, where it has one: anthropic
+ * serves the `claude-…` family and nothing else, so a bare id of no known family at a gateway is
+ * another vendor's, not a new Claude. A provider with no entry here keeps a bare id of no known
+ * family, which is how a new model of its own first appears.
+ */
+const GATEWAY_BARE_FAMILY: Readonly<Record<string, string>> = Object.freeze({
+	anthropic: "claude-",
+});
+
+/**
  * Whether a row from a gateway's list is `providerId`'s own, so the provider offers it. A
  * namespaced row is the provider's under one of its namespaces (its id,
  * `GATEWAY_LISTING_NAMESPACES`) or when its catalog bundles that id; an account's namespace
  * (`pbc/`) never is. A bare row is the provider's when it is in one of its families or bundled
- * ids; a bare id in no known family (an embedding model, a new id) is the provider's too, unless
- * the list also names it under another vendor's namespace: `vertex_ai/medlm-large` makes bare
- * `medlm-large` Google's. `namespacesByName` maps the name after each listed `<namespace>/` to its
- * namespaces. `chatCompletions`: the row comes from the provider's Chat Completions list, which
+ * ids; where `GATEWAY_BARE_FAMILY` names one family, in that family alone. Otherwise a bare id in
+ * no known family (an embedding model, a new id) is the provider's too, unless the list also names
+ * it under another vendor's namespace: `vertex_ai/medlm-large` makes bare `medlm-large` Google's.
+ * `namespacesByName` maps the name after each listed `<namespace>/` to its namespaces.
+ * `chatCompletions`: the row comes from the provider's Chat Completions list, which
  * leaves out `CHAT_COMPLETIONS_NO_ANSWER_FAMILIES`.
  */
 function ownsGatewayListing(
@@ -377,6 +388,8 @@ function ownsGatewayListing(
 			(isGeneratedProvider(providerId) && getBundledModel(providerId, model.id) !== undefined)
 		);
 	}
+	const bareFamily = GATEWAY_BARE_FAMILY[providerId];
+	if (bareFamily !== undefined) return model.id.startsWith(bareFamily);
 	if (providerOwnsModelId(providerId, model.id)) return true;
 	if (classifyModel(providerId, model.id, { lenient: true }).class !== "unknown") return false;
 	return !(namespacesByName.get(model.id) ?? []).some(
