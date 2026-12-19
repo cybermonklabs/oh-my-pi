@@ -2298,7 +2298,7 @@ describe("resolveCliModel", () => {
 			expect(result.model?.provider).toBe("openai");
 		});
 
-		test("refuses a configured role whose only candidate is disabled", () => {
+		test("refuses a configured role whose only candidate is disabled, retaining its role for chain resolution", () => {
 			const result = resolveCliModel({
 				cliModel: "task",
 				modelRegistry: registry,
@@ -2310,7 +2310,8 @@ describe("resolveCliModel", () => {
 
 			expect(result.model).toBeUndefined();
 			expect(result.disabledProvider).toBe("openai-codex");
-			expect(result.configuredPatterns).toBeUndefined();
+			expect(result.configuredRole).toBe("task");
+			expect(result.configuredPatterns).toEqual(["openai-codex/gpt-5.5"]);
 		});
 	});
 });

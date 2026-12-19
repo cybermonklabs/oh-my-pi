@@ -14,10 +14,11 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
-// `--model review`, where `review` names a model of a provider that `disabledProviders` turns off, fails clearly and
-// names that provider, whether the provider comes from models.yml (known at launch, so the launch exits) or from an
-// extension (registered only while the session is created, so the launch defers and the session starts with no model
-// and that diagnostic). It never starts on another provider's model.
+// `--model review`, where `review` names only a model of a provider that `disabledProviders` turns off and has no
+// fallback chain, fails clearly and names that provider, whether the provider comes from models.yml (known at launch,
+// so the launch exits) or from an extension (registered only while the session is created, so the launch defers and
+// the session starts with no model and that diagnostic). It never starts on another provider's model. With a chain, the
+// role walks it (disabled-role-chain).
 describe("--model naming a role whose provider is disabled", () => {
 	const sonnet = "anthropic/claude-sonnet-4-5";
 	const provider = {
@@ -53,12 +54,18 @@ describe("--model naming a role whose provider is disabled", () => {
 	});
 
 	/**
-	 * `--model review` with `review = <review>`, the `review` and `default` chains `[sonnet]`, anthropic keyed: `litprov`
-	 * from models.yml or from an extension, turned off where `disabled`; with `spawn`, a task spawn of that model
-	 * instead of the launch. The launch's exit and its stderr, or the session's creation error, or its model, its notice,
-	 * and each request of one prompt whose `litprov` model answers 429.
+	 * `--model review` with `review = <review>`, `chains` as `retry.fallbackChains` (by default the `review` and
+	 * `default` chains `[sonnet]`), anthropic keyed: `litprov` from models.yml or from an extension, turned off where
+	 * `disabled`; with `spawn`, a task spawn of that model instead of the launch. The launch's exit and its stderr, or the
+	 * session's creation error, or its model, its notice, and each request of one prompt whose `litprov` model answers 429.
 	 */
-	const launch = (setup: { source: "yml" | "ext"; disabled: boolean; review: string; spawn?: string }) =>
+	const launch = (setup: {
+		source: "yml" | "ext";
+		disabled: boolean;
+		review: string;
+		spawn?: string;
+		chains?: Record<string, string[]>;
+	}) =>
 		withoutAmbientCredentials(async () => {
 			const auth = createInMemoryAuthStorage();
 			auth.keys.setRuntime("anthropic", "test-key");
@@ -70,7 +77,7 @@ describe("--model naming a role whose provider is disabled", () => {
 			const registry = new ModelRegistry(auth, modelsPath, { fetch: async () => new Response("", { status: 404 }) });
 			const settings = Settings.isolated({
 				modelRoles: { review: setup.review },
-				"retry.fallbackChains": { review: [sonnet], default: [sonnet] },
+				"retry.fallbackChains": setup.chains ?? { review: [sonnet], default: [sonnet] },
 				"retry.enabled": true,
 				"retry.maxRetries": 1,
 				"retry.baseDelayMs": 1,
@@ -171,13 +178,13 @@ describe("--model naming a role whose provider is disabled", () => {
 		`Provider "litprov" is disabled. Remove "litprov" from disabledProviders to use "${review}".`;
 
 	// The extension registers `litprov` only while the session is created, so the launch defers `review`. The session
-	// then finds the role's only model on a disabled provider: it starts with no model and that diagnostic, so its
-	// prompt runs nowhere. It read `review` as a model pattern instead, which matched an unrelated catalog id
-	// (`gemini-3-flash-preview`), and failed on that provider's missing key.
+	// then finds the role's only model on a disabled provider, and no chain: it starts with no model and that
+	// diagnostic, so its prompt runs nowhere. It read `review` as a model pattern instead, which matched an unrelated
+	// catalog id (`gemini-3-flash-preview`), and failed on that provider's missing key.
 	test.each(["lit-router", "litprov/lit-router"])(
-		"an extension's provider, disabled, review = %s: no model, and a notice naming the provider",
+		"an extension's provider, disabled, review = %s, no chain: no model, and a notice naming the provider",
 		async review => {
-			expect(await launch({ source: "ext", disabled: true, review })).toEqual({
+			expect(await launch({ source: "ext", disabled: true, review, chains: {} })).toEqual({
 				deferred: true,
 				startModel: null,
 				notice: refusal("review"),
@@ -188,8 +195,8 @@ describe("--model naming a role whose provider is disabled", () => {
 	);
 
 	// Control: models.yml lists `litprov` at launch, so the launch exits with the same diagnostic.
-	test("models.yml's provider, disabled: the launch exits, naming the provider (control)", async () => {
-		expect(await launch({ source: "yml", disabled: true, review: "lit-router" })).toEqual({
+	test("models.yml's provider, disabled, no chain: the launch exits, naming the provider (control)", async () => {
+		expect(await launch({ source: "yml", disabled: true, review: "lit-router", chains: {} })).toEqual({
 			exit: "buildSessionOptions exited with 1",
 			stderr: expect.stringContaining(refusal("review")),
 		});

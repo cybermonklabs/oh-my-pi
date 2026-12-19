@@ -31,7 +31,11 @@ import {
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
-import { resolveUnservedSelectorChain, type UnservedChainRegistry } from "../session/retry-fallback-chains";
+import {
+	resolveDisabledRoleChain,
+	resolveUnservedSelectorChain,
+	type UnservedChainRegistry,
+} from "../session/retry-fallback-chains";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
 /** Names the caller in the gateway's logs. */
@@ -43,9 +47,10 @@ const STDIO_PEER = "stdio";
  * that model's configured `retry.fallbackChains` (its role's chain when the
  * entry named a role; never the role's built-in priority list). An entry that
  * names no model this process may run on (another provider's copy without
- * credentials, a role whose models cannot serve) runs on the entries of its
- * own chain that can, as a session does ({@link resolveUnservedSelectorChain}).
- * Empty when no entry resolves.
+ * credentials, a role whose models cannot serve, a role every model of which
+ * is on a disabled provider) runs on the entries of its own chain that can, as
+ * a session does ({@link resolveUnservedSelectorChain},
+ * {@link resolveDisabledRoleChain}). Empty when no entry resolves.
  */
 export function selectorCandidates(
 	selector: string,
@@ -68,17 +73,20 @@ export function selectorCandidates(
 		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: registry, settings });
 		const { model, configuredRole } = resolved;
 		if (model) return unique([model, ...expandOnlineTinyModelFallbacks(model, settings, available, configuredRole)]);
-		if (resolved.disabledProvider !== undefined) continue;
-		const chain = resolveUnservedSelectorChain({
-			selector: pattern.trim(),
-			role:
-				configuredRole !== undefined
-					? { name: configuredRole, patterns: resolved.configuredPatterns ?? [] }
-					: undefined,
-			settings,
-			modelRegistry: registry,
-			preferences: getModelMatchPreferences(settings),
-		});
+		const preferences = getModelMatchPreferences(settings);
+		const chain =
+			resolved.disabledProvider !== undefined
+				? resolveDisabledRoleChain({ selector: pattern, resolved, settings, modelRegistry: registry, preferences })
+				: resolveUnservedSelectorChain({
+						selector: pattern.trim(),
+						role:
+							configuredRole !== undefined
+								? { name: configuredRole, patterns: resolved.configuredPatterns ?? [] }
+								: undefined,
+						settings,
+						modelRegistry: registry,
+						preferences,
+					});
 		if (chain && chain.entries.length > 0) return unique(chain.entries.map(entry => entry.model));
 	}
 	return [];

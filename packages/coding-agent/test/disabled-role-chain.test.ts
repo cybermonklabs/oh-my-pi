@@ -1,0 +1,584 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import {
+	type CreateAgentSessionOptions,
+	createAgentSession,
+	type ExtensionFactory,
+} from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { postmortem, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+
+// A role whose every model is on a provider `disabledProviders` turns off walks the role's own chain to its first
+// enabled entry, with a notice naming the disabled provider and the entry, wherever a role is resolved: `--model` at
+// launch and deferred, a task spawn, `/model`, `/switch`, a prewalk target, `--plan-yolo-into`, and the `default` role
+// at startup. With no chain, an empty one, or none of whose entries can serve, it refuses as before. `litprov` comes
+// from models.yml (known at launch) or from an extension (registered only while the session is created, so the launch
+// defers); `anthropic` is keyed. The rows that run with no chain at all are cli-disabled-extension-provider's.
+describe("a role whose every model is on a disabled provider", () => {
+	const sonnet = "anthropic/claude-sonnet-4-5";
+	const gpt = "openai/gpt-4o";
+	const provider = {
+		baseUrl: "https://invalid.example/v1",
+		apiKey: "LIT_KEY",
+		api: "openai-completions" as const,
+		models: [
+			{
+				id: "lit-router",
+				name: "lit-router",
+				reasoning: false,
+				input: ["text" as const],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			},
+		],
+	};
+	const litExtension: ExtensionFactory = pi => pi.registerProvider("litprov", provider);
+	let tempDir: string;
+
+	beforeAll(() => {
+		tempDir = path.join(os.tmpdir(), `pi-disabled-role-chain-${Snowflake.next()}`);
+		fs.mkdirSync(tempDir, { recursive: true });
+	});
+
+	afterAll(() => {
+		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	interface Setup {
+		/** Where `litprov` comes from: models.yml, or an extension. */
+		source: "yml" | "ext";
+		/** The command line; `--model review` by default. */
+		args?: string[];
+		/** `modelRoles`; `review = lit-router` by default. */
+		roles?: Record<string, string>;
+		/** `retry.fallbackChains`; none by default. */
+		chains?: Record<string, string[]>;
+		/** The providers with a key; `anthropic` by default. */
+		keys?: string[];
+		/** `disabledProviders`; `litprov` by default. */
+		disabled?: string[];
+		/** Other settings. */
+		settings?: Record<string, unknown>;
+		/** A task spawn of this selector, in place of the launch. */
+		spawn?: string;
+	}
+
+	type Started = { session: AgentSession; notice: string | undefined; settings: Settings; warnings: string[] };
+
+	/**
+	 * Builds the launch's session options from `setup` (`buildSessionOptions`, or a task spawn's), then creates its
+	 * session and gives it to `body`. The launch's exit and stderr where it exits, the session's creation error where
+	 * that fails, else what `body` returns.
+	 */
+	const run = <T>(setup: Setup, body: (started: Started) => Promise<T>) =>
+		withoutAmbientCredentials(async () => {
+			const auth = createInMemoryAuthStorage();
+			for (const key of setup.keys ?? ["anthropic"]) auth.keys.setRuntime(key, "test-key");
+			const dir = path.join(tempDir, `launch-${Snowflake.next()}`);
+			fs.mkdirSync(dir, { recursive: true });
+			const modelsPath = path.join(dir, "models.yml");
+			if (setup.source === "yml")
+				fs.writeFileSync(modelsPath, Bun.YAML.stringify({ providers: { litprov: provider } }));
+			const settings = Settings.isolated({
+				modelRoles: setup.roles ?? { review: "lit-router" },
+				"retry.fallbackChains": setup.chains ?? {},
+				"retry.enabled": true,
+				"retry.maxRetries": 1,
+				"retry.baseDelayMs": 1,
+				disabledProviders: setup.disabled ?? ["litprov"],
+				...setup.settings,
+			});
+			// The registry reads the session's settings, as main.ts builds it: its catalog of models with credentials
+			// leaves out the providers `disabledProviders` turns off.
+			const registry = new ModelRegistry(auth, modelsPath, {
+				fetch: async () => new Response("", { status: 404 }),
+				settings,
+			});
+			const stderr: string[] = [];
+			const warnings: string[] = [];
+			try {
+				vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+					throw new Error(`buildSessionOptions exited with ${code}`);
+				});
+				vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+					throw new Error(`buildSessionOptions exited with ${code}`);
+				});
+				vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+					stderr.push(String(chunk));
+					return true;
+				});
+				const launched: { options: CreateAgentSessionOptions } | { exit: string } = setup.spawn
+					? {
+							options: {
+								modelPattern: setup.spawn,
+								modelPatternChainFallback: true,
+								modelPatternFallbackRole: "subagent:test",
+								sessionManager: SessionManager.inMemory(),
+							},
+						}
+					: await buildSessionOptions(
+							parseArgs(setup.args ?? ["--model", "review"]),
+							[],
+							SessionManager.inMemory(),
+							registry,
+							settings,
+							warning => warnings.push(warning),
+						).then(
+							options => ({ options }),
+							(error: unknown) => ({ exit: error instanceof Error ? error.message : String(error) }),
+						);
+				vi.restoreAllMocks();
+				if ("exit" in launched) return { exit: launched.exit, stderr: stderr.join("") };
+				const created = await createAgentSession({
+					...launched.options,
+					settings,
+					cwd: dir,
+					agentDir: dir,
+					authStorage: auth,
+					modelRegistry: registry,
+					sessionManager: launched.options.sessionManager ?? SessionManager.inMemory(),
+					onPrewalkWarning: warning => warnings.push(warning),
+					disableExtensionDiscovery: true,
+					extensions: setup.source === "ext" ? [litExtension] : [],
+					skills: [],
+					contextFiles: [],
+					enableMCP: false,
+					enableLsp: false,
+				}).then(
+					result => ({ session: result.session, notice: result.modelFallbackMessage }),
+					(error: unknown) => ({ refused: error instanceof Error ? error.message : String(error) }),
+				);
+				if ("refused" in created) return { refused: created.refused };
+				try {
+					return await body({ session: created.session, notice: created.notice, settings, warnings });
+				} finally {
+					await created.session.dispose();
+				}
+			} finally {
+				vi.restoreAllMocks();
+				auth.close();
+			}
+		});
+
+	const modelOf = (session: AgentSession) => (session.model ? `${session.model.provider}/${session.model.id}` : null);
+
+	/**
+	 * The model the session started on, its notice, the selector fallback its last model change records, whether it
+	 * serves as a fallback, and each request of one prompt (a `litprov` request answers 429).
+	 */
+	const promptOnce = async ({ session, notice }: Started) => {
+		const startModel = modelOf(session);
+		const fallbackOf = session.sessionManager.getLastModelChange()?.fallbackOf ?? null;
+		const isFallback = session.servingModel?.isFallback === true;
+		mockSchedulerWaitWithClock();
+		const requests: string[] = [];
+		const mock = createMockModel();
+		session.agent.streamFn = (model, context, streamOptions) => {
+			requests.push(`${model.provider}/${model.id}`);
+			mock.push(
+				model.provider === "litprov" ? { throw: "429 rate_limit_error: rate limit exceeded" } : { content: ["ok"] },
+			);
+			return mock.stream(model, context, streamOptions);
+		};
+		let error: string | undefined;
+		try {
+			await session.prompt("hi");
+			await session.waitForIdle();
+		} catch (thrown) {
+			error = (thrown instanceof Error ? thrown.message : String(thrown)).split("\n")[0];
+		}
+		return {
+			startModel,
+			notice: notice ?? null,
+			fallbackOf,
+			isFallback,
+			requests,
+			...(error === undefined ? {} : { error }),
+		};
+	};
+
+	const launch = (setup: Setup) => run(setup, promptOnce);
+
+	/** The notice for `selector`, served by `entry` of `key`'s chain in place of the disabled `litprov`. */
+	const served = (selector: string, entry: string, key: string, disabled = "litprov") =>
+		`Model "${selector}" not started (provider "${disabled}" is disabled; remove "${disabled}" from disabledProviders to use it); served by its retry.fallbackChains entry "${entry}" of "${key}"`;
+
+	const refusal = (selector: string) =>
+		`Provider "litprov" is disabled. Remove "litprov" from disabledProviders to use "${selector}".`;
+
+	/** What a session started for `selector` on `entry` of `key`'s chain records and does. */
+	const startedOnChain = (selector: string, entry: string, chainKey: string, key = chainKey) => {
+		const notice = served(selector, entry, key);
+		return {
+			startModel: entry,
+			notice,
+			fallbackOf: { selector, chainKey, notice },
+			isFallback: true,
+			requests: [entry],
+		};
+	};
+
+	/**
+	 * The refusal of `selector`: the launch exits with it (models.yml), or the deferred session has no model and that
+	 * notice, and its prompt goes nowhere (an extension).
+	 */
+	const refused = (source: Setup["source"], selector: string) =>
+		source === "yml"
+			? { exit: "buildSessionOptions exited with 1", stderr: expect.stringContaining(refusal(selector)) }
+			: {
+					startModel: null,
+					notice: refusal(selector),
+					fallbackOf: null,
+					isFallback: false,
+					requests: [],
+					error: "No model selected.",
+				};
+
+	describe("--model, at launch (models.yml) and deferred (an extension)", () => {
+		// The role's own chain serves: its first entry is the session's model, as that selector's fallback, with a
+		// notice naming the disabled provider and the entry. Nothing goes to `litprov`.
+		test.each([
+			["yml", "review", "lit-router"],
+			["yml", "@review", "lit-router"],
+			["yml", "review", "litprov/lit-router"],
+			["ext", "review", "lit-router"],
+			["ext", "@review", "lit-router"],
+			["ext", "review", "litprov/lit-router"],
+		] as const)(
+			"%s, --model %s, review = %s: starts on the role's chain entry, with the notice",
+			async (source, target, review) => {
+				expect(
+					await launch({
+						source,
+						args: ["--model", target],
+						roles: { review },
+						chains: { review: [sonnet] },
+					}),
+				).toEqual(startedOnChain(target, sonnet, "review"));
+			},
+		);
+
+		// A role with no chain of its own takes `default`'s, as its chain does once the role serves.
+		test.each(["yml", "ext"] as const)("%s, review has no key: `default`'s chain serves", async source => {
+			expect(await launch({ source, chains: { default: [sonnet] } })).toEqual(
+				startedOnChain("review", sonnet, "review", "default"),
+			);
+		});
+
+		// A key for the role's model (`litprov/lit-router`, or `litprov/*`) is more specific than the role's key, as for
+		// every chain a session resolves: its entry serves, not the role's (`openai/gpt-4o`, keyed).
+		test.each([
+			["yml", "litprov/lit-router", "litprov/lit-router"],
+			["yml", "lit-router", "litprov/lit-router"],
+			["yml", "lit-router", "litprov/*"],
+			["ext", "litprov/lit-router", "litprov/lit-router"],
+			["ext", "lit-router", "litprov/lit-router"],
+			["ext", "lit-router", "litprov/*"],
+		] as const)(
+			"%s, review = %s, with a %s key beside review's: that key's entry serves",
+			async (source, review, key) => {
+				expect(
+					await launch({
+						source,
+						roles: { review },
+						chains: { review: [gpt], [key]: [sonnet] },
+						keys: ["anthropic", "openai"],
+					}),
+				).toEqual(startedOnChain("review", sonnet, key));
+			},
+		);
+
+		// Control: `review: []` is no chain, and `default`'s does not fill it.
+		test.each(["yml", "ext"] as const)("%s, review: [] beside default's chain: refused (control)", async source => {
+			expect(await launch({ source, chains: { review: [], default: [sonnet] } })).toEqual(refused(source, "review"));
+		});
+
+		// Control: a chain whose entries are on a disabled provider (`google`) or have no key (`openai`) serves nothing.
+		test.each(["yml", "ext"] as const)(
+			"%s, every chain entry disabled or keyless: refused (control)",
+			async source => {
+				expect(
+					await launch({
+						source,
+						chains: { review: ["google/gemini-2.5-flash", gpt] },
+						disabled: ["litprov", "google"],
+					}),
+				).toEqual(refused(source, "review"));
+			},
+		);
+
+		// Control: a role that also names an enabled model starts on that model, as before.
+		test.each(["yml", "ext"] as const)(
+			"%s, review also names an enabled model: starts on it (control)",
+			async source => {
+				expect(
+					await launch({ source, roles: { review: "lit-router,claude-sonnet-4-5" }, chains: { review: [gpt] } }),
+				).toEqual({ startModel: sonnet, notice: null, fallbackOf: null, isFallback: false, requests: [sonnet] });
+			},
+		);
+
+		// A direct pin is no role: its own key does not serve it, and it is refused as before (reported, unchanged).
+		test.each(["yml", "ext"] as const)(
+			"%s, --model litprov/lit-router with its own key: refused (pin)",
+			async source => {
+				expect(
+					await launch({
+						source,
+						args: ["--model", "litprov/lit-router"],
+						chains: { "litprov/lit-router": [sonnet] },
+					}),
+				).toEqual(refused(source, "litprov/lit-router"));
+			},
+		);
+	});
+
+	// A task spawn of a role selector reads the role the same way.
+	test("a task spawn of @review: starts on the role's chain entry, with the notice", async () => {
+		expect(await launch({ source: "ext", spawn: "@review", chains: { review: [sonnet] } })).toEqual(
+			startedOnChain("@review", sonnet, "review"),
+		);
+	});
+
+	test("a task spawn of @review with an empty role chain does not take the default chain", async () => {
+		expect(await launch({ source: "ext", spawn: "@review", chains: { review: [], default: [sonnet] } })).toEqual(
+			refused("ext", "@review"),
+		);
+	});
+
+	// `/model`, `/switch` and `/prewalk` resolve a role as startup does. The session starts on `openai/gpt-4o`.
+	describe("typed at a live session", () => {
+		const typed = (command: string, chains: Record<string, string[]>) =>
+			run(
+				{ source: "yml", args: ["--model", gpt], chains, keys: ["anthropic", "openai"] },
+				async ({ session, settings }) => {
+					const output: string[] = [];
+					await executeAcpBuiltinSlashCommand(command, {
+						session,
+						sessionManager: session.sessionManager,
+						settings,
+						cwd: tempDir,
+						output: (text: string) => {
+							output.push(text);
+						},
+						refreshCommands: () => {},
+						reloadPlugins: async () => {},
+					});
+					const prewalk = session.getPrewalkState()?.target;
+					return {
+						model: modelOf(session),
+						prewalk: prewalk ? `${prewalk.provider}/${prewalk.id}` : null,
+						isFallback: session.servingModel?.isFallback === true,
+						output,
+					};
+				},
+			).then(result => {
+				if (!("model" in result)) throw new Error(JSON.stringify(result));
+				return result;
+			});
+		const notice = served("@review", sonnet, "review");
+
+		test("`/model @review` serves the role's chain entry, marked", async () => {
+			expect(await typed("/model @review", { review: [sonnet] })).toEqual({
+				model: sonnet,
+				prewalk: null,
+				isFallback: true,
+				output: [notice, `Model set to ${sonnet}.`],
+			});
+		});
+
+		test("`/switch @review` serves the role's chain entry, marked", async () => {
+			expect(await typed("/switch @review", { review: [sonnet] })).toEqual({
+				model: sonnet,
+				prewalk: null,
+				isFallback: true,
+				output: [notice, `Session-only model: ${sonnet}.`],
+			});
+		});
+
+		test("`/prewalk @review` arms the role's chain entry", async () => {
+			const { prewalk, output } = await typed("/prewalk @review", { review: [sonnet] });
+			expect({ prewalk, first: output[0] }).toEqual({ prewalk: sonnet, first: notice });
+		});
+
+		// Controls: with no chain the refusal stands (`/model` and `/switch` word it as an unknown model), and the session
+		// keeps its model.
+		test.each(["/model", "/switch"])("`%s @review` with no chain: refused (control)", async verb => {
+			const { model, isFallback, output } = await typed(`${verb} @review`, {});
+			expect({ model, isFallback, output: output.join("\n") }).toEqual({
+				model: gpt,
+				isFallback: false,
+				output: expect.stringContaining("Unknown model: @review"),
+			});
+		});
+
+		test("`/prewalk @review` with no chain: arms nothing (control)", async () => {
+			const { prewalk, output } = await typed("/prewalk @review", {});
+			expect({ prewalk, output }).toEqual({ prewalk: null, output: [refusal("@review")] });
+		});
+	});
+
+	describe("a prewalk target and a plan-yolo hand-off", () => {
+		/** What `args` arms as the prewalk target, the selector it asks for again, and the launch's warnings. */
+		const armed = (setup: Setup, rearm = false) =>
+			run(setup, async ({ session, warnings }) => {
+				if (rearm) await session.newSession();
+				const state = session.getPrewalkState();
+				return {
+					armed: state?.target ? `${state.target.provider}/${state.target.id}` : null,
+					asksAgainFor: state?.fallbackOf?.selector ?? null,
+					warnings,
+				};
+			}).then(result => {
+				if (!("armed" in result)) throw new Error(JSON.stringify(result));
+				return result;
+			});
+		const notice = served("@review", sonnet, "review");
+		const prewalkInto = (chains: Record<string, string[]>) =>
+			armed({
+				source: "yml",
+				args: ["--model", gpt, "--prewalk-into", "@review"],
+				chains,
+				keys: ["anthropic", "openai"],
+			});
+
+		test("`--prewalk-into @review` arms the role's chain entry, with the notice", async () => {
+			expect(await prewalkInto({ review: [sonnet] })).toEqual({
+				armed: sonnet,
+				asksAgainFor: "@review",
+				warnings: [notice],
+			});
+		});
+
+		test("a configured prewalk target `@review` arms the role's chain entry", async () => {
+			const { armed: target, asksAgainFor } = await armed(
+				{
+					source: "yml",
+					args: ["--model", gpt],
+					chains: { review: [sonnet] },
+					keys: ["anthropic", "openai"],
+					settings: { "prewalk.into": "@review", "prewalk.enabled": true },
+				},
+				true,
+			);
+			expect({ target, asksAgainFor }).toEqual({ target: sonnet, asksAgainFor: "@review" });
+		});
+
+		test("`--prewalk-into @review` with no chain: arms nothing (control)", async () => {
+			expect(await prewalkInto({})).toEqual({
+				armed: null,
+				asksAgainFor: null,
+				warnings: ['prewalk disabled — provider "litprov" is disabled'],
+			});
+		});
+
+		/** The plan-yolo hand-off `--plan-yolo --plan-yolo-into @review` gives, and the launch's warnings. */
+		const planYoloInto = (chains: Record<string, string[]>) =>
+			withoutAmbientCredentials(async () => {
+				const auth = createInMemoryAuthStorage();
+				auth.keys.setRuntime("anthropic", "test-key");
+				auth.keys.setRuntime("openai", "test-key");
+				const dir = path.join(tempDir, `plan-yolo-${Snowflake.next()}`);
+				fs.mkdirSync(dir, { recursive: true });
+				const modelsPath = path.join(dir, "models.yml");
+				fs.writeFileSync(modelsPath, Bun.YAML.stringify({ providers: { litprov: provider } }));
+				const settings = Settings.isolated({
+					modelRoles: { review: "lit-router" },
+					"retry.fallbackChains": chains,
+					disabledProviders: ["litprov"],
+				});
+				const registry = new ModelRegistry(auth, modelsPath, {
+					fetch: async () => new Response("", { status: 404 }),
+					settings,
+				});
+				const warnings: string[] = [];
+				try {
+					const options = await buildSessionOptions(
+						parseArgs(["--model", gpt, "--plan-yolo", "--plan-yolo-into", "@review"]),
+						[],
+						SessionManager.inMemory(),
+						registry,
+						settings,
+						warning => warnings.push(warning),
+					);
+					const target = options.planYolo?.target;
+					return {
+						target: target ? `${target.provider}/${target.id}` : null,
+						fallbackOf: options.planYolo?.fallbackOf ?? null,
+						warnings,
+					};
+				} catch (error) {
+					return { error: error instanceof Error ? error.message : String(error) };
+				} finally {
+					auth.close();
+				}
+			});
+
+		test("`--plan-yolo-into @review` hands off to the role's chain entry, as its fallback", async () => {
+			expect(await planYoloInto({ review: [sonnet] })).toEqual({
+				target: sonnet,
+				fallbackOf: { selector: "@review", chainKey: "review", notice },
+				warnings: [notice],
+			});
+		});
+
+		test("`--plan-yolo-into @review` with no chain: refused (control)", async () => {
+			expect(await planYoloInto({})).toEqual({
+				error: expect.stringContaining('Provider "litprov" is disabled'),
+			});
+		});
+	});
+
+	// The `default` role at startup, with no `--model`, already walks its chain when its model is on a disabled
+	// provider; the switch now says so.
+	describe("the default role at startup", () => {
+		test.each(["yml", "ext"] as const)("%s: walks default's chain, with the notice", async source => {
+			expect(
+				await launch({
+					source,
+					args: [],
+					roles: { default: "litprov/lit-router" },
+					chains: { default: [sonnet] },
+				}),
+			).toEqual({
+				startModel: sonnet,
+				notice: served("litprov/lit-router", sonnet, "default"),
+				fallbackOf: null,
+				isFallback: false,
+				requests: [sonnet],
+			});
+		});
+
+		// Control: with no chain, the keyed provider's default model stands in, as before, with its own notice.
+		test.each(["yml", "ext"] as const)(
+			"%s, no chain: an available model, with its notice (control)",
+			async source => {
+				const standIn = `anthropic/${DEFAULT_MODEL_PER_PROVIDER.anthropic}`;
+				expect(await launch({ source, args: [], roles: { default: "litprov/lit-router" } })).toEqual({
+					startModel: standIn,
+					notice: `Default model litprov/lit-router is unavailable (no credentials, or not in enabledModels). Using ${standIn}`,
+					fallbackOf: null,
+					isFallback: false,
+					requests: [standIn],
+				});
+			},
+		);
+	});
+});

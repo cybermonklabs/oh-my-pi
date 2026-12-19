@@ -114,6 +114,7 @@ import type { AgentSession } from "./session/agent-session";
 import {
 	refusedSwapMatch,
 	registrySwapCredentials,
+	resolveDisabledRoleChain,
 	resolveTypedModelSelector,
 	type TypedModelSelectorResolution,
 } from "./session/retry-fallback-chains";
@@ -1827,9 +1828,20 @@ export async function buildSessionOptions(
 			preferences: modelMatchPreferences,
 		});
 		if (resolved.warning) warn(resolved.warning);
-		if (resolved.disabledProvider !== undefined) {
-			// Deferring a disabled pin to post-extension resolution would let it
-			// through, so refuse here (issue #13079).
+		// A selector whose every model is on a disabled provider is refused here, since deferring it to the
+		// post-extension resolution would let it through (issue #13079). A role whose chain has an entry that can
+		// serve is not: session creation serves that entry as the role's fallback, naming the provider, and nothing
+		// reaches the provider (`resolveDisabledRoleChain`).
+		if (
+			resolved.disabledProvider !== undefined &&
+			!resolveDisabledRoleChain({
+				selector: parsed.model,
+				resolved,
+				settings: activeSettings,
+				modelRegistry,
+				preferences: modelMatchPreferences,
+			})
+		) {
 			process.stderr.write(
 				`${chalk.red(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`)}\n`,
 			);
@@ -1844,6 +1856,10 @@ export async function buildSessionOptions(
 				: parsed.model;
 		if (matchedAfterMissingRolePattern) {
 			// Extensions may register an earlier configured role candidate.
+			options.modelPattern = parsed.model;
+		} else if (resolved.disabledProvider !== undefined) {
+			// A role on a disabled provider whose chain can serve: the deferred selection starts on that entry and
+			// records it as the role's fallback, as it does for a refused copy.
 			options.modelPattern = parsed.model;
 		} else if (
 			resolved.refusedSwap ||
@@ -2020,10 +2036,15 @@ export async function buildSessionOptions(
 			modelRegistry,
 			preferences: modelMatchPreferences,
 		});
-		// A target that names no model the session may start on (none, a refused copy, or one without credentials)
-		// hands off to its chain's first entry with credentials, as a typed or prewalk target does; an empty or
-		// exhausted chain keeps the refusal or the "No API key" below.
-		if (!resolved.model || !modelRegistry.hasConfiguredAuth(resolved.model)) {
+		// A target that names no model the session may start on (none, a refused copy, one without credentials, or a
+		// role every model of which is on a disabled provider) hands off to its chain's first entry with credentials,
+		// as a typed or prewalk target does; an empty or exhausted chain keeps the refusal, the "provider disabled" or
+		// the "No API key" below.
+		if (
+			!resolved.model ||
+			disabledProviders.has(resolved.model.provider) ||
+			!modelRegistry.hasConfiguredAuth(resolved.model)
+		) {
 			const served = resolveTypedModelSelector({
 				selector: requested,
 				settings: activeSettings,

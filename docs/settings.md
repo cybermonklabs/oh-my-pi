@@ -359,6 +359,8 @@ Project roots remain enabled. Native OMP and `.agents` roots—including native 
 
 Most provider-control use cases list model provider ids. Disabling the `claude` discovery source is different from disabling the `anthropic` model provider — one stops Claude-format config discovery, the other stops the Anthropic model backend.
 
+If every model named by a chat role is on a disabled provider and `retry.modelFallback` is on, its configured fallback chain can serve the first enabled entry with credentials instead. The session shows a notice naming the disabled provider and the entry used. An explicitly selected role with no usable chain is refused; a direct model pin to a disabled provider is still refused.
+
 Because arrays replace rather than append, a project that sets `disabledProviders` must list the complete desired set:
 
 ```yaml

@@ -265,7 +265,6 @@ import {
 	chainServedNotice,
 	configuredRetryFallbackChainKey,
 	expandDefaultRetryFallbackChains,
-	findRetryFallbackCandidates,
 	findRetryFallbackChainCandidates,
 	installRetryFallbackRole,
 	isRetryFallbackModelKey,
@@ -273,6 +272,7 @@ import {
 	refusedSwapMatch,
 	registrySwapCredentials,
 	type RetryFallbackResolutionContext,
+	resolveDisabledRoleChain,
 	resolveRetryFallbackChainKey,
 	resolvePrewalkSelector,
 	roleChainContext,
@@ -3626,6 +3626,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				 * says so and records it (`ModelChangeEntry.fallbackOf`).
 				 */
 				refusedOrigin?: { selector: string; model: Model; chainKey: string };
+				/**
+				 * The role selector whose chain this candidate comes from, every model of which is on a disabled provider:
+				 * the selector, that provider, and the chain's key (`resolveDisabledRoleChain`). Starting here is that
+				 * selector's fallback too, and the session's notice names the provider and the entry (`via`).
+				 */
+				disabledOrigin?: { selector: string; provider: string; chainKey: string };
 			};
 			/**
 			 * The candidates of `chainKey`'s chain after `selector`. A candidate's `via` names its entry as configured,
@@ -3692,6 +3698,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			/** The refusal of a selector every model of which is on a disabled provider, as `resolveCliModel` words it. */
 			let disabledRefusal: string | undefined;
+			let disabledRoleRefusal = false;
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
@@ -3705,9 +3712,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// Every model the selector names is on a disabled provider, one an extension registered after main.ts
 					// deferred, so it could not refuse there. `resolveCliModel` has tried every enabled match, so the
 					// selector itself names nothing to try: read as a model pattern, a role's bare name would match
-					// another provider's id (`review`, `…-preview`). A spawn's own chain still serves (`absentModelChain`).
+					// another provider's id (`review`, `…-preview`). A role's chain serves it, as at launch, unless the
+					// session is held to its named models; a spawn's own chain still serves its model (`absentModelChain`).
 					if (resolved.disabledProvider !== undefined) {
 						disabledRefusal ??= resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
+						const roleChain =
+							options.exclusiveRetryFallbackRole === undefined
+								? resolveDisabledRoleChain({
+										selector: trimmedSelector,
+										resolved,
+										settings,
+										modelRegistry,
+										preferences: matchPreferences,
+									})
+								: undefined;
+						if (roleChain) {
+							const disabledOrigin = {
+								selector: trimmedSelector,
+								provider: roleChain.disabled,
+								chainKey: roleChain.chainKey,
+							};
+							return roleChain.entries.map(({ model: entryModel, thinkingLevel, via }): DeferredPattern => ({
+								pattern: formatModelSelectorValue(formatModelStringWithRouting(entryModel), thinkingLevel),
+								retryFallback: undefined,
+								via,
+								disabledOrigin,
+							}));
+						}
+						if (resolved.configuredRole !== undefined) {
+							disabledRoleRefusal = true;
+							return [];
+						}
 						return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(absentModelChain);
 					}
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
@@ -3805,7 +3840,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
 			let refusedSwap: RefusedMatch | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback, via, refusedOrigin } = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback, via, refusedOrigin, disabledOrigin } = expandedModelPatterns[patternIndex];
 				const primary = parsePattern(pattern);
 				// The first pattern that names a model is the requested model. Startup passes over none for
 				// its key, usage or cooldown: the patterns after it, its configured chain and the parent's
@@ -3819,11 +3854,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					refusedSwap ??= { model: primary.model, via };
 					continue;
 				}
-				// A candidate of the chain of a refused selector stands in for a model the session will not start, as a
-				// fallback; one without credentials cannot serve in its place. The first entry with credentials is the
-				// requested model, and with none the refusal stands (`modelNotFoundMessage` below), as a typed
-				// selector's walk keeps it (`resolveUnservedSelectorChain`).
-				if (refusedOrigin && !hasModelAuth(primary.model)) continue;
+				// A candidate of the chain of a refused selector, or of a role on a disabled provider, stands in for a model
+				// the session will not start, as a fallback; one without credentials cannot serve in its place. The first
+				// entry with credentials is the requested model, and with none the refusal stands (`modelNotFoundMessage`
+				// below), as a typed selector's walk keeps it (`resolveUnservedSelectorChain`).
+				if ((refusedOrigin || disabledOrigin) && !hasModelAuth(primary.model)) continue;
 				let selectedThinkingLevel = primary.thinkingLevel;
 				let selectedExplicitThinkingLevel = primary.explicitThinkingLevel;
 				// A chain entry without its own `:level` suffix inherits the
@@ -3895,16 +3930,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					else restoredSessionThinkingLevel = selectedThinkingLevel;
 				}
 				settleDeferredModel(primary.model);
-				// A candidate of the chain of a model the session refused to start on: the user asked for that model,
-				// so the session says which one it served instead rather than switching in silence, and records the
-				// model as that selector's fallback, which its recovery reads (`TurnRecovery.requestedSelectorFallback`).
-				if (refusedOrigin) {
-					modelFallbackMessage = chainServedNotice(refusedOrigin.selector, {
-						refused: { model: refusedOrigin.model },
-					});
+				// A candidate of the chain of a model the session refused to start on, or of a role every model of which
+				// is on a disabled provider: the user asked for that model, so the session says which one it served
+				// instead rather than switching in silence, and records the model as that selector's fallback, which its
+				// recovery reads (`TurnRecovery.requestedSelectorFallback`).
+				const served = refusedOrigin
+					? { origin: refusedOrigin, why: { refused: { model: refusedOrigin.model } } }
+					: disabledOrigin
+						? { origin: disabledOrigin, why: { disabled: disabledOrigin.provider, via } }
+						: undefined;
+				if (served) {
+					modelFallbackMessage = chainServedNotice(served.origin.selector, served.why);
 					startupFallbackOf = {
-						selector: refusedOrigin.selector,
-						chainKey: refusedOrigin.chainKey,
+						selector: served.origin.selector,
+						chainKey: served.origin.chainKey,
 						notice: modelFallbackMessage,
 					};
 				}
@@ -3917,7 +3956,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// the notice names that match, and the part of the chain that asked for it, and a `session_start`
 			// handler can still give the session a model.
 			const refusedChain =
-				model || refusedSwap ? undefined : deferredModelPatterns.map(absentModelChainKey).find(Boolean);
+				model || refusedSwap || disabledRoleRefusal
+					? undefined
+					: deferredModelPatterns.map(absentModelChainKey).find(Boolean);
 			if (refusedChain !== undefined) {
 				throw new Error(
 					`Subagent ${options.agentName ?? "(unnamed)"} requested ${deferredModelPatterns.join(", ")}, which matches no model in the catalog, and retry.fallbackChains["${refusedChain}"] names none.`,
@@ -3968,6 +4009,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return true;
 			};
 
+			/** The notice of a default role on a disabled provider whose chain serves; it names its entry already. */
+			let servedChainNotice: string | undefined;
 			const tryResolveDefaultRoleFallback = (fallbackCandidates: Model[]): boolean => {
 				const originalSelector = settings.getModelRole("default");
 				if (hasExplicitModel || !originalSelector || !cfgRetryModelFallback.get(settings)) return false;
@@ -4014,9 +4057,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const enabledModelsScope = cfgEnabledModels.get(settings) ?? [];
 				const disabledProviders = cfgDisabledProviders.get(settings);
 				let served: (ParsedModelResult & { model: Model }) | undefined;
+				let servedVia: FallbackChainSource | undefined;
 				// Every entry within that scope, keyed or not, in chain order: the role model's candidates.
 				const scopedChain: string[] = [];
-				for (const candidate of findRetryFallbackCandidates(
+				const key = configuredRetryFallbackChainKey(cfgRetryFallbackChains.get(settings), chainKey);
+				for (const { selector: candidate, entry } of findRetryFallbackChainCandidates(
 					fallbackContext,
 					chainKey,
 					originalSelector,
@@ -4043,6 +4088,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// Within a scope, only an entry of the pool serves at startup.
 					if (!served && (pooled || enabledModelsScope.length === 0) && hasModelAuth(resolved.model)) {
 						served = { ...resolved, model: resolved.model };
+						servedVia = entry === undefined ? undefined : { kind: "entry", key, entry, expanded: candidate.raw };
 					}
 				}
 				if (!served) return false;
@@ -4080,7 +4126,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
 				}
 				model = selected;
-				modelFallbackMessage = undefined;
+				// A role model on a disabled provider is no model the session may start on: the chain's entry serves in
+				// its place, and the session says so, naming the provider and the entry, as for a role selector
+				// (`resolveDisabledRoleChain`), so the switch is never silent.
+				modelFallbackMessage = servedChainNotice =
+					!requested?.model && originalModel && disabledProviders?.includes(originalModel.provider)
+						? chainServedNotice(originalSelector, { disabled: originalModel.provider, via: servedVia })
+						: undefined;
 				adoptThinkingForModel(selected);
 				prewarmUnlessPaused(selected);
 				return true;
@@ -4141,7 +4193,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 			if (model) {
-				if (modelFallbackMessage) {
+				if (modelFallbackMessage && modelFallbackMessage !== servedChainNotice) {
 					modelFallbackMessage += `. Using ${model.provider}/${model.id}`;
 				}
 			} else {

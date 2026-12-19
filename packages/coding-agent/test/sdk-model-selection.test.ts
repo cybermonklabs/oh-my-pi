@@ -1420,18 +1420,24 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					expect({ armed, asksAgainFor }).toEqual({ armed: chainEntry, asksAgainFor: flat.id });
 				});
 
-				// A role whose model is on a disabled provider keeps the refusal a typed role target keeps: its chain is
-				// not walked, and the warning names the disabled provider, as on 1043060344aa.
+				// A role whose model is on a disabled provider arms its chain's entry, as a typed role target and `--model`
+				// do, with the notice naming the disabled provider and the entry. With no chain, prewalk stays disabled and
+				// the warning names the provider, as on 1043060344aa.
 				describe("a role target on a disabled provider", () => {
 					const google = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
 					if (!google) throw new Error("Expected a bundled google gemini model");
 					/** What `--model <startSelector> --prewalk-into <target>` arms, and its launch warnings. */
-					const launchDisabled = (target: string, role: string, disabledProviders: string[]) => {
+					const launchDisabled = (
+						target: string,
+						role: string,
+						disabledProviders: string[],
+						chain = [chainEntry],
+					) => {
 						const launchWarnings: string[] = [];
 						return launchWith(
 							{
 								modelRoles: { [role]: `google/${google.id}` },
-								"retry.fallbackChains": { [role]: [chainEntry] },
+								"retry.fallbackChains": { [role]: chain },
 								disabledProviders,
 							},
 							async ({ modelRegistry, settings }) =>
@@ -1446,13 +1452,22 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						).then(({ armed }) => ({ armed, warnings: launchWarnings }));
 					};
 
-					for (const [target, role] of [
-						["@default", "default"],
-						["default", "default"],
-						["@review", "review"],
+					for (const [target, role, selector] of [
+						["@default", "default", "@default"],
+						["default", "default", "@default"],
+						["@review", "review", "@review"],
 					]) {
-						test(`\`--prewalk-into ${target}\` keeps prewalk disabled`, async () => {
+						test(`\`--prewalk-into ${target}\` arms the role's chain entry, naming the disabled provider`, async () => {
 							expect(await launchDisabled(target, role, ["google"])).toEqual({
+								armed: chainEntry,
+								warnings: [
+									`Model "${selector}" not started (provider "google" is disabled; remove "google" from disabledProviders to use it); served by its retry.fallbackChains entry "${chainEntry}" of "${role}"`,
+								],
+							});
+						});
+
+						test(`\`--prewalk-into ${target}\` with an empty chain keeps prewalk disabled (control)`, async () => {
+							expect(await launchDisabled(target, role, ["google"], [])).toEqual({
 								armed: undefined,
 								warnings: ['prewalk disabled — provider "google" is disabled'],
 							});
@@ -1713,9 +1728,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					disabledProviders: string[];
 					keys: string[];
 					/**
-					 * What every path must give: the chain's entry with its notice, or nothing with "provider disabled". A
-					 * refused copy is a match the chain serves, as a model without credentials is; "provider disabled"
-					 * is only for a role whose matches are all on disabled providers.
+					 * What every path must give: the chain's entry with its notice, or nothing with "provider disabled".
+					 * A refused copy or a role whose models are on disabled providers is served by its chain.
 					 */
 					expected: "chain served" | "provider disabled";
 				}
@@ -1739,7 +1753,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						value: keyed,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
-						expected: "provider disabled",
+						expected: "chain served",
 					},
 					{
 						name: "keyless model on an enabled provider",
@@ -1793,7 +1807,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						value: keyed,
 						disabledProviders: ["anthropic"],
 						keys: [],
-						expected: "provider disabled",
+						expected: "chain served",
 					},
 				];
 				const spellings = [
@@ -2651,26 +2665,42 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 			// `--model <role>` at launch (main.ts) and `omp auth-gateway stdio` (`selectorCandidates`) read a role through
 			// `resolveCliModel`, as the prewalk paths above do: a role that lists a refused copy beside a keyed model on a
-			// disabled provider, in either order, serves its chain, and only a role whose every match is on a disabled
-			// provider stops with "provider disabled". `openai` and `anthropic` are keyed, anthropic is disabled, and the
-			// role's chain names openai/gpt-4-turbo.
+			// disabled provider, in either order, serves its chain, and so does a role whose every match is on a disabled
+			// provider; only with no chain does that one stop with "provider disabled". `openai` and `anthropic` are keyed,
+			// anthropic is disabled, and the role's chain names openai/gpt-4-turbo.
 			describe("a role beside a disabled provider, at launch and in the stdio gateway", () => {
 				const chainEntry = "openai/gpt-4-turbo";
 				const keyed = "anthropic/claude-fable-5";
 				const shapes = [
-					{ name: "keyed model on a disabled provider", value: keyed, servesChain: false },
-					{ name: "refused copy, then disabled keyed", value: `${flat.id},${keyed}`, servesChain: true },
-					{ name: "disabled keyed, then refused copy", value: `${keyed},${flat.id}`, servesChain: true },
+					{ name: "keyed model on a disabled provider", value: keyed, servesChain: true, chainKey: "review" },
+					{
+						name: "keyed model on a disabled provider, no chain",
+						value: keyed,
+						servesChain: false,
+						chainKey: null,
+					},
+					{
+						name: "refused copy, then disabled keyed",
+						value: `${flat.id},${keyed}`,
+						servesChain: true,
+						chainKey: "review",
+					},
+					{
+						name: "disabled keyed, then refused copy",
+						value: `${keyed},${flat.id}`,
+						servesChain: true,
+						chainKey: "review",
+					},
 				];
-				/** `value` is the review role's value, or the roles as a whole; the chain is `chainKey`'s. */
-				const setup = (value: string | Record<string, string>, chainKey = "review") => {
+				/** `value` is the review role's value, or the roles as a whole; the chain is `chainKey`'s, or none for `null`. */
+				const setup = (value: string | Record<string, string>, chainKey: string | null = "review") => {
 					const authStorage = createInMemoryAuthStorage();
 					authStoragesToClose.push(authStorage);
 					const modelRegistry = registryWith(authStorage, {});
 					authStorage.keys.setRuntime("anthropic", "anthropic-key");
 					const settings = Settings.isolated({
 						modelRoles: typeof value === "string" ? { review: value } : value,
-						"retry.fallbackChains": { [chainKey]: [chainEntry] },
+						"retry.fallbackChains": chainKey === null ? {} : { [chainKey]: [chainEntry] },
 						disabledProviders: ["anthropic"],
 					});
 					return { authStorage, modelRegistry, settings };
@@ -2682,7 +2712,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				const launch = (
 					value: string | Record<string, string>,
 					target: string,
-					{ request = false, chainKey = "review" }: { request?: boolean; chainKey?: string } = {},
+					{ request = false, chainKey = "review" }: { request?: boolean; chainKey?: string | null } = {},
 				) =>
 					withoutAmbientCredentials(async () => {
 						const { authStorage, modelRegistry, settings } = setup(value, chainKey);
@@ -2756,7 +2786,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				for (const shape of shapes) {
 					for (const target of ["@review", "review"]) {
 						test(`\`--model ${target}\`, ${shape.name}: ${shape.servesChain ? "starts on the chain's entry" : "stops with provider disabled"}`, async () => {
-							expect(await launch(shape.value, target)).toEqual(
+							expect(await launch(shape.value, target, { chainKey: shape.chainKey })).toEqual(
 								shape.servesChain
 									? { started: chainEntry, isFallback: true }
 									: { exits: [1], error: expect.stringContaining('Provider "anthropic" is disabled') },
@@ -2765,7 +2795,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					}
 					test(`the stdio gateway's candidates for \`@review\`, ${shape.name}: ${shape.servesChain ? "the chain's entry" : "none"}`, () =>
 						withoutAmbientCredentials(async () => {
-							const { modelRegistry, settings } = setup(shape.value);
+							const { modelRegistry, settings } = setup(shape.value, shape.chainKey);
 							const candidates = selectorCandidates("@review", settings, modelRegistry);
 							expect(candidates.map(model => `${model.provider}/${model.id}`)).toEqual(
 								shape.servesChain ? [chainEntry] : [],

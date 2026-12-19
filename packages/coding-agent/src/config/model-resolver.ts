@@ -2410,7 +2410,9 @@ export interface ResolveCliModelResult {
 	/**
 	 * Provider the selector wanted but that `disabledProviders` turns off. Set
 	 * only alongside `error`, so callers can refuse the selector outright
-	 * instead of deferring it to a later resolution pass.
+	 * instead of deferring it to a later resolution pass. For a role, every model
+	 * of which is on a disabled provider, `configuredRole` and `configuredPatterns`
+	 * stay set: its chain may serve in its place (`resolveDisabledRoleChain`).
 	 */
 	disabledProvider?: string;
 	/**
@@ -2471,7 +2473,8 @@ interface CliModelScope {
  * so a selector naming one is refused rather than silently spending on it
  * (issue #13079); an unqualified selector falls through to an enabled provider
  * carrying the same id. The unfiltered catalog is consulted only after that
- * failed, to report which disabled provider the selector wanted.
+ * failed, to report which disabled provider the selector wanted. A role refused
+ * so keeps its role, for its fallback chain to serve in its place.
  */
 export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult {
 	const { cliProvider, cliModel, modelRegistry, settings, availableModels: preferredModels } = options;
@@ -2542,6 +2545,9 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		warning: enabled.warning,
 		error: `Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
 		disabledProvider: blocked,
+		...(enabled.configuredRole !== undefined
+			? { configuredRole: enabled.configuredRole, configuredPatterns: enabled.configuredPatterns }
+			: {}),
 	};
 }
 
