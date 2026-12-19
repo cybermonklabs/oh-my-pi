@@ -50,7 +50,7 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
 /**
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the caller's `wrap` (outermost), the inference User-Agent default,
- * `NODE_EXTRA_CA_CERTS`, the per-provider proxy, `PI_REQ_DEBUG` request
+ * `NODE_EXTRA_CA_CERTS`, the proxy, `PI_REQ_DEBUG` request
  * recording, then the caller's dispatch holds — and then calls `fetchImpl` (or
  * the model's default fetch) exactly once. Providers never layer transport
  * concerns themselves.
@@ -228,6 +228,8 @@ function buildTransportFetch(
 	live: boolean,
 ): TransportFetch {
 	const proxyUrl = getProxyForProvider(model.provider);
+	// Cowork uses node:https, which does not read the standard proxy variables.
+	const proxyFallback = base === coworkFetch ? "standard" : undefined;
 
 	const inner: FetchImpl = async (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
@@ -244,7 +246,7 @@ function buildTransportFetch(
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
-		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		const debug = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
 		const prepared = init;
 		let wireInit = init;
