@@ -34,6 +34,7 @@ import {
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
+import { rootMayClaim } from "./process-roots";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
@@ -1265,7 +1266,7 @@ async function registerPersistedSubagentsFromDir(
 					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
 					status: "parked",
 					storage,
-					rootOwner,
+					rootOwner: rootOwner !== undefined && rootMayClaim(sessionFile, rootOwner) ? rootOwner : undefined,
 				});
 				owned?.set(advisorId, sessionFile);
 				transcripts.push({
@@ -1276,7 +1277,7 @@ async function registerPersistedSubagentsFromDir(
 				});
 			} else if (existing) {
 				// The same ref, with its generation: a ref that records an owner keeps it.
-				if (rootOwner !== undefined && existing.rootOwner === undefined) {
+				if (rootOwner !== undefined && existing.rootOwner === undefined && rootMayClaim(sessionFile, rootOwner)) {
 					registry.bindRootOwner(advisorId, rootOwner, existing);
 				}
 				owned?.set(advisorId, sessionFile);
@@ -1371,7 +1372,8 @@ async function registerPersistedSubagentsFromDir(
 			if (existing.sessionFile === sessionFile) {
 				// This root's own record is never replaced: it keeps its generation, its adoption and any revival in
 				// flight, and gets the owner bound in place when it records none. A ref that records an owner keeps it.
-				if (rootOwner !== undefined && existing.rootOwner === undefined) {
+				// A transcript another root holds as deeply (two roots on one journal) or more deeply stays ownerless.
+				if (rootOwner !== undefined && existing.rootOwner === undefined && rootMayClaim(sessionFile, rootOwner)) {
 					registry.bindRootOwner(id, rootOwner, existing);
 				}
 				owned?.set(id, sessionFile);
@@ -1462,8 +1464,9 @@ async function registerPersistedSubagentsFromDir(
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
 					// A kill of the parked agent writes its sidecar beside the transcript this storage holds.
 					storage,
-					// The tree of the session that owns this root transcript, never a same-named parent's.
-					rootOwner,
+					// The tree of the session that owns this root transcript, never a same-named parent's, and only when
+					// that session is the transcript's unique deepest root.
+					rootOwner: rootOwner !== undefined && rootMayClaim(sessionFile, rootOwner) ? rootOwner : undefined,
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
 				if (vacated && registry.registerIfAvailable(input, null)) {

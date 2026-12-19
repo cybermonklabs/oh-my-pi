@@ -774,6 +774,16 @@ export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityC
 	return coordinator;
 }
 
+/**
+ * Forget the coordinators of the top-level session whose root owner is `rootOwner`, as that session closes: each
+ * holds its host's job manager, which a closed session no longer needs. A scan still running keeps its own references
+ * until it ends.
+ */
+export function forgetSecurityCoordinators(rootOwner: string): void {
+	const suffix = `\u0000${rootOwner}`;
+	for (const key of [...COORDINATORS.keys()]) if (key.endsWith(suffix)) COORDINATORS.delete(key);
+}
+
 export function resetSecurityCoordinatorsForTests(): void {
 	COORDINATORS.clear();
 }

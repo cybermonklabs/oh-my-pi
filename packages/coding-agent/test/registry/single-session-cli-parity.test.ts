@@ -486,6 +486,100 @@ const SHIPPING_EXIT: Record<ExitCase, string[]> = {
 	"rpc-eof": ["lifecycle", "worker:shutdown", "session", "tiny", "embed", "lifecycle", "session"],
 };
 
+/** What a process leaves behind, as a person sees it: its exit code, each model client's drops, journal closes, files. */
+interface EndState {
+	exitCode: number;
+	drops: Record<"tiny" | "embed", number>;
+	journalCloses: number;
+	files: string[];
+}
+
+/** The relative paths under `root`, but for `skip` paths, with the session's random parts replaced, sorted. */
+function filesUnder(root: string, skip: readonly string[]): string[] {
+	const out: string[] = [];
+	const walk = (dir: string): void => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const full = path.join(dir, entry.name);
+			if (skip.includes(full)) continue;
+			if (entry.isDirectory()) walk(full);
+			else out.push(path.relative(root, full));
+		}
+	};
+	walk(root);
+	return out.map(file => file.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{14,}/gi, "<id>").replace(/\d+/g, "N")).sort();
+}
+
+describe("an `omp -p` process that a SIGTERM ends while its provider request is in flight", () => {
+	// The build joins the signal's close and the run's own close into one, so it tears the lifecycle down and disposes
+	// the session fewer times than the shipping release did (design Rule 7, the single-session gate's exception). This
+	// case shows the calls it leaves out changed nothing a person sees.
+	it.skipIf(process.platform === "win32")(
+		"leaves the end state the shipping release leaves",
+		async () => {
+			const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `omp-single-session-print-signal-${Snowflake.next()}-`));
+			try {
+				const tracePath = path.join(tempDir, "trace.txt");
+				fs.writeFileSync(tracePath, "");
+				const child = Bun.spawn(
+					[process.execPath, path.join(import.meta.dir, "..", "fixtures", "process-exit-parity-print-signal.ts")],
+					{
+						cwd: tempDir,
+						env: {
+							PATH: Bun.env.PATH,
+							HOME: path.join(tempDir, "home"),
+							PI_CODING_AGENT_DIR: path.join(tempDir, "agent"),
+							XDG_CONFIG_HOME: path.join(tempDir, "config"),
+							XDG_DATA_HOME: path.join(tempDir, "data"),
+							XDG_CACHE_HOME: path.join(tempDir, "cache"),
+							XDG_STATE_HOME: path.join(tempDir, "state"),
+							CI: "true",
+							PI_NO_TITLE: "1",
+							PARITY_TRACE: tracePath,
+							...Object.fromEntries(
+								(["BUN_RUNTIME_TRANSPILER_CACHE_PATH", "PI_TEST_SESSION_OWNERS_DIR"] as const).flatMap(name =>
+									Bun.env[name] ? [[name, Bun.env[name]]] : [],
+								),
+							),
+							TMPDIR: path.join(tempDir, "tmp"),
+						},
+						stdout: "pipe",
+						stderr: "pipe",
+					},
+				);
+				fs.mkdirSync(path.join(tempDir, "tmp"), { recursive: true });
+				const [exitCode] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+				const events = fs.readFileSync(tracePath, "utf8").split("\n").filter(Boolean);
+				const count = (event: string) => events.filter(line => line === event).length;
+				const state: EndState = {
+					exitCode,
+					drops: { tiny: count("tiny"), embed: count("embed") },
+					journalCloses: count("journal-close"),
+					// The process's own temporary directory and Bun's transpiler cache are not what it leaves for a person.
+					files: filesUnder(tempDir, [path.join(tempDir, "tmp"), path.join(tempDir, "cache", "bun")]),
+				};
+				expect(state).toEqual(SHIPPING_PRINT_SIGNAL);
+			} finally {
+				removeSyncWithRetries(tempDir);
+			}
+		},
+		60_000,
+	);
+});
+
+/** The shipping release's end state (v18.18.6-sami.20261218-232750, hotfix 4), observed by running this case there. */
+const SHIPPING_PRINT_SIGNAL: EndState = {
+	exitCode: 143,
+	drops: { tiny: 1, embed: 1 },
+	journalCloses: 1,
+	files: [
+		"agent/models.db",
+		"agent/sessions/.N-N-NTN-N-N-NZ_<id>.jsonl.lock.os",
+		"agent/sessions/N-N-NTN-N-N-NZ_<id>.jsonl",
+		"home/.omp/logs/omp.N-N-N.N.log",
+		"trace.txt",
+	],
+};
+
 /** The shipping release's outcomes (v18.18.6-sami.20261218-232750, hotfix 4), observed by running this file there. */
 const SHIPPING: Record<Host, Outcome> = {
 	terminal: {

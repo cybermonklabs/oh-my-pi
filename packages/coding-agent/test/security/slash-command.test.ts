@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,7 @@ import { handleSecurityCommand } from "../../src/slash-commands/helpers/security
 import type { SlashCommandRuntime } from "../../src/slash-commands/types";
 import type { ToolSession } from "../../src/tools";
 import { SecurityScanTool } from "../../src/tools/security-scan";
+import * as coordinatorModule from "../../src/security/coordinator";
 
 import { cfgSecurityEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
@@ -36,6 +37,7 @@ afterEach(async () => {
 	else process.env.XDG_STATE_HOME = previousStateHome;
 	refreshDirsFromEnv();
 	await fs.rm(temporaryRoot, { recursive: true, force: true });
+	vi.restoreAllMocks();
 });
 
 function runtime(): SlashCommandRuntime {
@@ -148,5 +150,29 @@ describe("/security", () => {
 		// A refused operation is a failed builtin: print mode exits nonzero.
 		expect(result).toEqual({ consumed: true, failed: true });
 		expect(output.at(-1)).toContain("disabled");
+	});
+
+	test("security_scan hands its coordinator the root session a spawn from its host would join", async () => {
+		// If this regresses, a subagent host that holds no root session hands the scan its own session id as the root,
+		// so the scan's reviewers count in a cost total no main session sums.
+		const hosts: Array<{ rootSessionId?: string }> = [];
+		vi.spyOn(coordinatorModule, "getSecurityCoordinator").mockImplementation(host => {
+			hosts.push(host);
+			throw new Error("coordinator stub");
+		});
+		const run = (taskDepth: number) =>
+			new SecurityScanTool({
+				cwd: repositoryRoot,
+				settings,
+				modelRegistry: {},
+				authStorage: {},
+				taskDepth,
+				getSessionId: () => "own-session",
+				getRootSessionId: () => undefined,
+			} as unknown as ToolSession).execute("preflight", { action: "preflight" } as never);
+		await expect(run(1)).rejects.toThrow("coordinator stub");
+		// Control: a main session's own id is its root.
+		await expect(run(0)).rejects.toThrow("coordinator stub");
+		expect(hosts.map(host => host.rootSessionId)).toEqual([undefined, "own-session"]);
 	});
 });

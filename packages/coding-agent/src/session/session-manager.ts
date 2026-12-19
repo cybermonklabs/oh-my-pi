@@ -8415,6 +8415,12 @@ export class SessionManager {
 							await this.#moveSessionFile(newSessionFile, oldSessionFile, "rollback");
 						} catch (rollbackErr) {
 							if (relocating) relocating.phase = "dest";
+							// The journal, its writer record and the claim stay at the destination: so does this manager,
+							// which writes and hands off the journal where it is. Its artifacts stay where the rollback
+							// above put them.
+							this.#sessionFile = newSessionFile;
+							this.#artifactManager = null;
+							this.#artifactManagerSessionFile = null;
 							throw new Error(
 								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
 							);
@@ -8529,7 +8535,8 @@ export class SessionManager {
 			destination?.release();
 			// Whether the move landed or rolled back, the path this manager
 			// writes is settled here; a rollback restores the old one and
-			// notifies nothing.
+			// notifies nothing, and a rollback whose rename back failed leaves
+			// this manager on the journal at the destination and notifies it.
 			this.#notifySessionFileChanged(previousSessionFile);
 		}
 	}

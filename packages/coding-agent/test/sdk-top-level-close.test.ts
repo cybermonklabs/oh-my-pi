@@ -7,14 +7,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as memoryBackendModule from "@oh-my-pi/pi-coding-agent/memory-backend/resolve";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { getSecurityCoordinator } from "@oh-my-pi/pi-coding-agent/security/coordinator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -117,22 +120,34 @@ async function revive(id: string): Promise<Child> {
 
 /**
  * A session storage whose next refresh waits until released, or fails: a switch paused, or failed, after it gave up
- * its old journal.
+ * its old journal. It can also fail the first refresh after a rename (a move that fails once its journal moved, so it
+ * rolls back) and its nth rename from now (a rollback whose rename back fails).
  */
 class PausingStorage extends FileSessionStorage {
 	#pause: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
-	#fail = false;
+	#failRefresh = false;
+	#failRefreshAfterRename: "armed" | "renamed" | undefined;
+	#failRenameIn = 0;
 	pauseNextRefresh(): { reached: Promise<void>; release: () => void } {
 		const pause = { reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 		this.#pause = pause;
 		return { reached: pause.reached.promise, release: () => pause.release.resolve() };
 	}
 	failNextRefresh(): void {
-		this.#fail = true;
+		this.#failRefresh = true;
+	}
+	/** Fail the first refresh after the next rename. */
+	failRefreshAfterNextRename(): void {
+		this.#failRefreshAfterRename = "armed";
+	}
+	/** Fail the `nth` rename from now (1: the next). */
+	failRenameCall(nth: number): void {
+		this.#failRenameIn = nth;
 	}
 	async refresh(): Promise<void> {
-		if (this.#fail) {
-			this.#fail = false;
+		if (this.#failRefresh || this.#failRefreshAfterRename === "renamed") {
+			this.#failRefresh = false;
+			this.#failRefreshAfterRename = undefined;
 			throw new Error("refresh failed");
 		}
 		const pause = this.#pause;
@@ -140,6 +155,11 @@ class PausingStorage extends FileSessionStorage {
 		this.#pause = undefined;
 		pause.reached.resolve();
 		await pause.release.promise;
+	}
+	override async rename(from: string, to: string): Promise<void> {
+		if (this.#failRenameIn > 0 && --this.#failRenameIn === 0) throw new Error("rename failed");
+		await super.rename(from, to);
+		if (this.#failRefreshAfterRename === "armed") this.#failRefreshAfterRename = "renamed";
 	}
 }
 
@@ -180,7 +200,12 @@ describe("closing one of several top-level sessions in one process", () => {
 	 */
 	async function root(
 		name: string,
-		options: { bind?: boolean; transcript?: string; storage?: FileSessionStorage } = {},
+		options: {
+			bind?: boolean;
+			transcript?: string;
+			storage?: FileSessionStorage;
+			settings?: Record<string, unknown>;
+		} = {},
 	): Promise<Root> {
 		const registry = new AgentRegistry();
 		const sessionStorage = options.storage ?? storage;
@@ -188,7 +213,7 @@ describe("closing one of several top-level sessions in one process", () => {
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			modelRegistry,
-			settings: Settings.isolated({ "async.enabled": false }),
+			settings: Settings.isolated({ "async.enabled": false, ...options.settings }),
 			bindProcessState: options.bind ?? true,
 			agentRegistry: registry,
 			sessionManager: options.transcript
@@ -605,6 +630,149 @@ describe("closing one of several top-level sessions in one process", () => {
 		expect(registry.get("Worker-Ref")?.rootOwner).toBe(a.owner);
 	}, 60_000);
 
+	it("keeps its claim on the journal a failed move put back, so its next switch binds its live worker there", async () => {
+		// If this regresses, a move that renamed the journal and then rolled it back leaves the claim naming the moved
+		// path: the next switch's handoff binds nothing under the journal and the live worker stays ownerless.
+		const faulty = new PausingStorage();
+		const a = await root("a", { storage: faulty });
+		a.session.sessionManager.appendMessage({ role: "user", content: "start", timestamp: Date.now() });
+		await a.session.sessionManager.ensureOnDisk();
+		const original = a.session.sessionManager.getSessionFile();
+		if (!original) throw new Error("Expected a persisted session file");
+		const live = adopt("Live", undefined, undefined, `${original.slice(0, -".jsonl".length)}/Live.jsonl`);
+		const movedCwd = dir.join("moved-project");
+		await fs.promises.mkdir(movedCwd, { recursive: true });
+		faulty.failRefreshAfterNextRename();
+		await expect(a.session.sessionManager.moveTo(movedCwd, dir.join("moved-sessions"))).rejects.toThrow(
+			"refresh failed",
+		);
+		expect(a.session.sessionManager.getSessionFile()).toBe(original);
+		const otherFile = path.join(dir.join("a-other"), "other.jsonl");
+		await writeSessionHeader(otherFile, "other", dir.path());
+		const pause = faulty.pauseNextRefresh();
+		const switching = a.session.sessionManager.setSessionFile(otherFile);
+		try {
+			await pause.reached;
+			expect(AgentRegistry.global().get("Live")?.rootOwner).toBe(a.owner);
+		} finally {
+			pause.release();
+			await switching;
+		}
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(live.calls.length).toBe(1);
+	}, 60_000);
+
+	it("follows its journal where a failed move's rename back left it", async () => {
+		// If this regresses, a move whose rollback cannot rename the journal back reports the old path, where no file
+		// is, while the journal and its claim are at the destination: the session writes and hands off the wrong path.
+		const faulty = new PausingStorage();
+		const a = await root("a", { storage: faulty });
+		a.session.sessionManager.appendMessage({ role: "user", content: "start", timestamp: Date.now() });
+		await a.session.sessionManager.ensureOnDisk();
+		const original = a.session.sessionManager.getSessionFile();
+		if (!original) throw new Error("Expected a persisted session file");
+		const movedCwd = dir.join("moved-project");
+		await fs.promises.mkdir(movedCwd, { recursive: true });
+		const destination = path.join(dir.join("moved-sessions"), path.basename(original));
+		faulty.failRefreshAfterNextRename();
+		faulty.failRenameCall(2);
+		await expect(a.session.sessionManager.moveTo(movedCwd, dir.join("moved-sessions"))).rejects.toThrow("rollback");
+		expect(fs.existsSync(destination)).toBe(true);
+		expect(a.session.sessionManager.getSessionFile()).toBe(destination);
+		const live = adopt("Live", undefined, undefined, `${destination.slice(0, -".jsonl".length)}/Live.jsonl`);
+		const otherFile = path.join(dir.join("a-other"), "other.jsonl");
+		await writeSessionHeader(otherFile, "other", dir.path());
+		const pause = faulty.pauseNextRefresh();
+		const switching = a.session.sessionManager.setSessionFile(otherFile);
+		try {
+			await pause.reached;
+			expect(AgentRegistry.global().get("Live")?.rootOwner).toBe(a.owner);
+		} finally {
+			pause.release();
+			await switching;
+		}
+	}, 60_000);
+
+	it("registers a worker's roster record without an owner no live root holds", async () => {
+		// If this regresses, a worker's roster scan after its root retired registers a parked record carrying the
+		// retired root's owner: no live root's close releases it.
+		const a = await root("a");
+		const registry = AgentRegistry.global() as AgentRegistry;
+		const served = serveRegistry({} as never);
+		const input = (id: string, rootOwner: string) => ({
+			id,
+			displayName: "task",
+			kind: "sub" as const,
+			parentId: MAIN_AGENT_ID,
+			rootOwner,
+			session: null,
+			status: "parked" as const,
+		});
+		await served.registerIfAvailable(registry, input("Retired-Ref", "a-retired-root"), null);
+		expect(registry.get("Retired-Ref")?.rootOwner).toBeUndefined();
+		// Control: a live root's owner is kept.
+		await served.registerIfAvailable(registry, input("Live-Ref", a.owner as string), null);
+		expect(registry.get("Live-Ref")?.rootOwner).toBe(a.owner);
+	}, 60_000);
+
+	it("ends a worker that a worker bound to it after its close chose its agents and before it retired", async () => {
+		// If this regresses, an ownership a worker binds while the close releases its agents is accepted (the root is
+		// still live) but never released: the worker outlives its root's close.
+		const a = await root("a");
+		const b = await root("b");
+		const bFile = await transcriptOf(b);
+		// An ownerless worker under B's journal: A's close does not choose it.
+		const late = adopt("Late", undefined, undefined, `${bFile.slice(0, -".jsonl".length)}/Late.jsonl`);
+		const lateRef = AgentRegistry.global().get("Late");
+		const served = serveRegistry({} as never);
+		// While A's close releases its own agent, a worker binds the ownerless one to A.
+		adopt("Own", a.owner, () => {
+			void served.bindRootOwner(AgentRegistry.global() as AgentRegistry, "Late", a.owner as string, lateRef);
+		});
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(late.calls.length).toBe(1);
+		// Control: B is live, and its own worker untouched.
+		expect(b.session.isDisposed).toBe(false);
+	}, 60_000);
+
+	it("forgets the security coordinators of a root that closed, with their job manager", async () => {
+		// If this regresses, each closed root's coordinator stays cached for the life of the process, holding the
+		// root's job manager.
+		const a = await root("a");
+		const b = await root("b");
+		const host = (owner: string | undefined) => ({
+			cwd: dir.path(),
+			settings: Settings.isolated(),
+			authStorage: modelRegistry.authStorage,
+			modelRegistry,
+			sessionId: "shared-session",
+			rootOwner: owner,
+		});
+		const aCoordinator = getSecurityCoordinator(host(a.owner));
+		const bCoordinator = getSecurityCoordinator(host(b.owner));
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(getSecurityCoordinator(host(a.owner))).not.toBe(aCoordinator);
+		// Control: a live root keeps its coordinator.
+		expect(getSecurityCoordinator(host(b.owner))).toBe(bCoordinator);
+	}, 60_000);
+
+	it("leaves an ownerless live worker unbound when a roster scan's root ties with another on its journal", async () => {
+		// If this regresses, a roster scan binds a worker to the scanning root though another root holds the same
+		// journal: the scanning root's close ends it while the other root is live.
+		const a = await root("a");
+		const aFile = await transcriptOf(a);
+		const c = await root("c", { transcript: aFile });
+		const workerFile = await writeWorkerTranscript(aFile, "Shared", dir.path());
+		const shared = adopt("Shared", undefined, undefined, workerFile);
+		await ensurePersistedRoster(AgentRegistry.global(), aFile, storage, a.owner);
+		expect(AgentRegistry.global().get("Shared")?.rootOwner).toBeUndefined();
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(shared.calls.length).toBe(0);
+		// Control: the last root on the journal ends it.
+		await c.session.dispose({ ownedJobsEnd: "stop" });
+		expect(shared.calls.length).toBe(1);
+	}, 60_000);
+
 	it("retires a close whose cleanup throws, and rejects it with the dispose's own error", async () => {
 		// If this regresses, a cleanup callback that throws skips the close's retirement: the root stays counted, and
 		// the process exit never comes. Or its error hides the dispose's own.
@@ -707,6 +875,71 @@ describe("closing one of several top-level sessions in one process", () => {
 			});
 			await terminalTeardown(a.session)();
 			expect([lifecycleDispose.mock.calls.length, drops]).toEqual([1, 1]);
+		}, 60_000);
+
+		it("publishes one close for a repeated exit, which a flagged dispose during it joins", async () => {
+			// If this regresses, the repeat a flagged reservation makes after a settled close is a promise its holder
+			// never sees, and a flagged dispose during the repeat starts a second lifecycle teardown.
+			const a = await root("a");
+			await a.session.dispose({ ownedJobsEnd: "stop" });
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const lifecycleDispose = AgentLifecycleManager.prototype.dispose;
+			const calls = vi.spyOn(AgentLifecycleManager.prototype, "dispose").mockImplementation(async function (
+				this: AgentLifecycleManager,
+				...args: Parameters<AgentLifecycleManager["dispose"]>
+			) {
+				entered.resolve();
+				await gate.promise;
+				return await lifecycleDispose.apply(this, args);
+			});
+			const reservation = a.session.reserveDispose({ processExit: true });
+			const started = reservation.start();
+			await entered.promise;
+			const joined = a.session.dispose({ processExit: true });
+			gate.resolve();
+			await started;
+			expect([started === reservation.promise, joined === reservation.promise, calls.mock.calls.length]).toEqual([
+				true,
+				true,
+				1,
+			]);
+		}, 60_000);
+
+		it("publishes a flagged dispose's repeat too, which a flagged dispose during it joins", async () => {
+			// If this regresses, a flagged dispose after a settled close runs its repeat unpublished: a second flagged
+			// dispose during it starts another lifecycle teardown.
+			const a = await root("a");
+			await a.session.dispose({ ownedJobsEnd: "stop" });
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const lifecycleDispose = AgentLifecycleManager.prototype.dispose;
+			const calls = vi.spyOn(AgentLifecycleManager.prototype, "dispose").mockImplementation(async function (
+				this: AgentLifecycleManager,
+				...args: Parameters<AgentLifecycleManager["dispose"]>
+			) {
+				entered.resolve();
+				await gate.promise;
+				return await lifecycleDispose.apply(this, args);
+			});
+			const first = a.session.dispose({ processExit: true });
+			await entered.promise;
+			const second = a.session.dispose({ processExit: true });
+			gate.resolve();
+			await first;
+			expect([second === first, calls.mock.calls.length]).toEqual([true, 1]);
+		}, 60_000);
+
+		it("rejects a repeated exit's reservation that a failed step gave up", async () => {
+			const a = await root("a");
+			await a.session.dispose({ ownedJobsEnd: "stop" });
+			const reservation = a.session.reserveDispose({ processExit: true });
+			reservation.release(new Error("step failed"));
+			await expect(reservation.promise).rejects.toThrow("step failed");
+			// Control: a later flagged close still repeats the exit.
+			const lifecycleDispose = vi.spyOn(AgentLifecycleManager.prototype, "dispose");
+			await a.session.dispose({ processExit: true });
+			expect(lifecycleDispose.mock.calls.length).toBe(1);
 		}, 60_000);
 	});
 
@@ -833,6 +1066,66 @@ describe("closing one of several top-level sessions in one process", () => {
 			const afterA = lifecycleDispose.mock.calls.length;
 			await b?.session.dispose({ ownedJobsEnd: "stop" });
 			expect([afterA, lifecycleDispose.mock.calls.length, drops]).toEqual([1, 1, 0]);
+		}, 60_000);
+
+		it("owes nothing when a bound root started during the fallback close's own dispose begins its close first", async () => {
+			// If this regresses, the fallback close reads the bound root as gone (its close began) and owes the teardown:
+			// that root's "stop" close then tears the lifecycle down and drops the clients.
+			const a = await root("a");
+			let b: Root | undefined;
+			let bClosing: Promise<void> | undefined;
+			const aDone = Promise.withResolvers<void>();
+			const close = a.session.sessionManager.close.bind(a.session.sessionManager);
+			vi.spyOn(a.session.sessionManager, "close").mockImplementationOnce(async (...args) => {
+				b = await root("b");
+				// B's own close begins now, and its manager's close waits until A's close has ended.
+				const bClose = b.session.sessionManager.close.bind(b.session.sessionManager);
+				vi.spyOn(b.session.sessionManager, "close").mockImplementationOnce(async (...bArgs) => {
+					await aDone.promise;
+					return await bClose(...bArgs);
+				});
+				bClosing = b.session.dispose({ ownedJobsEnd: "stop" });
+				return await close(...args);
+			});
+			const lifecycleDispose = vi.spyOn(AgentLifecycleManager.prototype, "dispose");
+			await a.session.dispose();
+			aDone.resolve();
+			await bClosing;
+			expect([lifecycleDispose.mock.calls.length, drops]).toEqual([1, 0]);
+		}, 60_000);
+
+		it("keeps the teardown owed when a bound root registers during the fallback close and then fails to start", async () => {
+			// If this regresses, the fallback close drops its debt because a bound root is present, though that root
+			// never starts: once it fails, no root is left and the clients are never dropped.
+			const a = await root("a");
+			// B's memory startup, awaited at its start after it registered (B alone enables autolearn), waits until A's
+			// close ended, then fails. Every other caller gets the real backend.
+			const registered = Promise.withResolvers<void>();
+			const aDone = Promise.withResolvers<void>();
+			const resolveBackend = memoryBackendModule.resolveMemoryBackend;
+			vi.spyOn(memoryBackendModule, "resolveMemoryBackend").mockImplementation(async settings => {
+				const backend = await resolveBackend(settings);
+				if (!cfgAutolearnEnabled.get(settings)) return backend;
+				return Object.assign(Object.create(backend), {
+					start: async () => {
+						registered.resolve();
+						await aDone.promise;
+						throw new Error("late start failure");
+					},
+				});
+			});
+			let bStart: Promise<Root> | undefined;
+			const close = a.session.sessionManager.close.bind(a.session.sessionManager);
+			vi.spyOn(a.session.sessionManager, "close").mockImplementationOnce(async (...args) => {
+				bStart = root("b", { settings: { "autolearn.enabled": true } });
+				await registered.promise;
+				return await close(...args);
+			});
+			await a.session.dispose();
+			expect(drops).toBe(0);
+			aDone.resolve();
+			await expect(bStart).rejects.toThrow("late start failure");
+			expect(drops).toBe(1);
 		}, 60_000);
 	});
 });

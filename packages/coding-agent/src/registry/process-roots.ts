@@ -81,6 +81,23 @@ export function rootOwnsAgent(ref: AgentRef, owner: string, ancestorId: string):
 	return true;
 }
 
+/** Whether a live or closing root holds the root owner token `owner`. */
+export function isLiveRootOwner(owner: string): boolean {
+	for (const root of roots) if (root.owner() === owner) return true;
+	return false;
+}
+
+/**
+ * Whether a roster scan of the root that `owner` names may record that owner on the agent whose transcript is `file`:
+ * no root's tree contains it (the ledger says nothing against the scan's own root), or that root is its unique deepest
+ * container. Another root holding it more deeply, or a tie, leaves it ownerless.
+ */
+export function rootMayClaim(file: string, owner: string): boolean {
+	const container = deepestRootContaining(file);
+	if (container === "none") return true;
+	return container !== "tie" && container.owner() === owner;
+}
+
 /**
  * Bind `ref`, recording no root owner, to the root that verifies as its own: the unique root whose current transcript
  * tree (with `holding` for a departing root) contains its transcript most deeply. With `only`, bind it only to that

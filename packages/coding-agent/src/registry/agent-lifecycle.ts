@@ -292,6 +292,12 @@ export interface AgentLifecycleDisposeOptions {
 	 * in another registry or generation, keeps its agents.
 	 */
 	rootOwner?: string;
+	/**
+	 * With {@link rootOwner}: release only the agents that record that owner, not the ownerless ones containment would
+	 * give the root. A closing root's last sweep, after it retired, takes the ownership a worker bound or registered
+	 * while its close ran and nothing else.
+	 */
+	ownerOnly?: boolean;
 }
 
 /** Public surface of the process-global agent lifecycle, implemented locally on main and by a proxy in workers. */
@@ -1119,13 +1125,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * released ({@link rootOwnsAgent}). Every other agent, this manager and its revivers go on.
 	 */
 	async releaseUnder(ancestorId: string, options: AgentLifecycleDisposeOptions = {}): Promise<void> {
-		const { rootOwner } = options;
+		const { rootOwner, ownerOnly } = options;
 		const under = this.#registry
 			.list()
 			.filter(
 				ref =>
 					agentHasAncestor(this.#registry, ref, ancestorId) &&
-					(rootOwner === undefined || rootOwnsAgent(ref, rootOwner, ancestorId)),
+					(rootOwner === undefined ||
+						(ownerOnly ? ref.rootOwner === rootOwner : rootOwnsAgent(ref, rootOwner, ancestorId))),
 			);
 		// Each agent is released as the record this selection checked: a record that replaced it under the same id
 		// meanwhile (a release hook, another root's spawn) is another agent, and stays.

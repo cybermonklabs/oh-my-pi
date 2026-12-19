@@ -216,6 +216,7 @@ import {
 	obfuscateProviderContext,
 	type SecretObfuscator,
 } from "./secrets";
+import { forgetSecurityCoordinators } from "./security/coordinator";
 import {
 	AgentSession,
 	type InitialRetryFallbackState,
@@ -1672,6 +1673,13 @@ const processBoundSessions = new Set<object>();
 let processSessionStarts = 0;
 
 /**
+ * Top-level starts of sessions that bind process state that have succeeded. A fallback close reads it at its start: a
+ * bound session that started successfully since decides the exit with its own close, whatever state its close is in.
+ * A session that registered but has not finished starting, or failed to, has not counted.
+ */
+let boundStartsSucceeded = 0;
+
+/**
  * The process exit's fallback teardown (a dispose without {@link AgentSessionDisposeOptions.processExit}). An eligible
  * close, the plain close of the last session that binds process state not saying `"stop"`, records it, pending, at its
  * start. At its lifecycle step that close runs it when it still stands and no other root is live, closing or starting;
@@ -2248,7 +2256,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const result = await run();
 		// The process goes on with a session that binds its state: its own close decides the exit, so a pending
 		// fallback teardown no longer stands. An unbound start defers it instead: the debt stays owed.
-		if (options.bindProcessState !== false) owedProcessTeardown = undefined;
+		if (options.bindProcessState !== false) {
+			boundStartsSucceeded++;
+			owedProcessTeardown = undefined;
+		}
 		return result;
 	} finally {
 		processSessionStarts--;
@@ -6428,8 +6439,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					pending = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
 					owedProcessTeardown = pending;
 				}
+				// A bound session that starts successfully while this close runs decides the exit with its own close.
+				const boundStartsAtStart = boundStartsSucceeded;
 				let tearsDownProcess = false;
 				const rootOwner = registeredAgentRef?.rootOwner;
+				const agentsEnd: OwnedJobsEnd = disposeOptions?.ownedJobsEnd ?? (bindsProcessState ? "shutdown" : "stop");
 				let closeError: { error: unknown } | undefined;
 				try {
 					// Reject new session work (eval starts) the moment disposal
@@ -6484,7 +6498,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							// agents as its dispose ends them at the process exit, unless it says otherwise.
 							try {
 								await AgentLifecycleManager.global().releaseUnder(resolvedAgentId, {
-									ownedJobsEnd: disposeOptions?.ownedJobsEnd ?? (bindsProcessState ? "shutdown" : "stop"),
+									ownedJobsEnd: agentsEnd,
 									rootOwner,
 								});
 							} catch (error) {
@@ -6511,13 +6525,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				};
 				try {
 					// The process's model clients go with the process-wide teardown, after the session's own dispose,
-					// whose memory consolidation may still embed. A fallback teardown that finds a root started
-					// meanwhile owes them, with the rest, to the end of the last root, unless a root that binds
-					// process state started: that root's own close decides the exit.
+					// whose memory consolidation may still embed. A fallback teardown that finds a root present now
+					// owes them, with the rest, to the end of the last root, unless a session that binds process state
+					// started successfully since this close began: that session's own close decides the exit, whether
+					// its close has begun or not. A bound session still starting does not count: if it fails, the debt
+					// stands.
 					if (flagged) await dropClientsOnce();
 					else if (tearsDownProcess) {
 						if (isLastProcessRoot(root)) await dropClientsOnce();
-						else if (processBoundSessions.size === 0) {
+						else if (boundStartsSucceeded === boundStartsAtStart) {
 							owedProcessTeardown = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
 						}
 					}
@@ -6529,6 +6545,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cleanup(unregisterMcpPostmortem);
 					for (const stop of stopHandoffs.splice(0)) cleanup(stop);
 					for (const callback of disposeCallbacks) cleanup(callback);
+					// The security coordinators this root's sessions made hold its job manager: they go with it.
+					if (agentKind === "main" && rootOwner !== undefined)
+						cleanup(() => forgetSecurityCoordinators(rootOwner));
 					disposeCallbacks.clear();
 					// Drop refs so the process-global postmortem list doesn't retain
 					// the bridge closure past explicit dispose.
@@ -6536,6 +6555,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					unregisterMcpPostmortem = undefined;
 				} finally {
 					retireRoot?.();
+					// A worker may have bound or registered an agent to this root after the release above chose its
+					// agents. Retired, the root takes no more ownership; this sweep ends what it took meanwhile.
+					if (agentKind === "main" && !tearsDownProcess && rootOwner !== undefined) {
+						try {
+							await AgentLifecycleManager.global().releaseUnder(resolvedAgentId, {
+								ownedJobsEnd: agentsEnd,
+								rootOwner,
+								ownerOnly: true,
+							});
+						} catch (error) {
+							logger.warn("Session dispose: releasing the agents bound during the close failed", {
+								agentId: resolvedAgentId,
+								error: String(error),
+							});
+						}
+					}
 					await settleOwedProcessTeardown();
 				}
 				if (closeError) throw closeError.error;
@@ -6543,29 +6578,35 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			// A flagged call after the first close settled repeats hotfix 4's exit steps: the lifecycle is torn
 			// down again, the session's own dispose returns its settled result, and the clients do not drop again.
-			const repeatExit = async (disposeOptions: AgentSessionDisposeOptions): Promise<void> => {
+			const repeatExit = async (disposeOptions?: AgentSessionDisposeOptions): Promise<void> => {
 				owedProcessTeardown = undefined;
-				await runProcessTeardown(() => disposeAgentLifecycle(disposeOptions.ownedJobsEnd));
+				await runProcessTeardown(() => disposeAgentLifecycle(disposeOptions?.ownedJobsEnd));
 				try {
 					await originalDispose(disposeOptions);
 				} finally {
 					await dropClientsOnce();
 				}
 			};
-			// One close per session, published before any of it runs: a call while it is reserved or under way (a
-			// disposer that `beginDispose` runs, a signal) gets its promise and its options.
+			// One close per session at a time, published before any of it runs: a call while it is reserved or under way
+			// (a disposer that `beginDispose` runs, a signal) gets its promise and its options. A flagged call after a
+			// close settled publishes the repeat the same way, so a flagged call during the repeat joins it.
 			interface Close {
 				options: AgentSessionDisposeOptions | undefined;
+				run: (options: AgentSessionDisposeOptions | undefined) => Promise<void>;
 				promise: Promise<void>;
 				started: boolean;
 				settled: boolean;
 				settle: PromiseWithResolvers<void>;
 			}
 			let close: Close | undefined;
-			const reserve = (disposeOptions: AgentSessionDisposeOptions | undefined): Close => {
+			const reserve = (
+				disposeOptions: AgentSessionDisposeOptions | undefined,
+				run: Close["run"] = runClose,
+			): Close => {
 				const settle = Promise.withResolvers<void>();
 				const entry: Close = {
 					options: disposeOptions,
+					run,
 					promise: settle.promise,
 					started: false,
 					settled: false,
@@ -6584,31 +6625,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const start = (entry: Close): Promise<void> => {
 				if (!entry.started) {
 					entry.started = true;
-					runClose(entry.options).then(entry.settle.resolve, entry.settle.reject);
+					entry.run(entry.options).then(entry.settle.resolve, entry.settle.reject);
 				}
 				return entry.promise;
 			};
+			/** Whether `disposeOptions` asks a settled close to repeat the exit. */
+			const repeatsExit = (disposeOptions: AgentSessionDisposeOptions | undefined): boolean =>
+				disposeOptions?.processExit === true && agentKind === "main";
 			session.dispose = disposeOptions => {
 				if (close && !close.settled) return close.promise;
-				if (close)
-					return disposeOptions?.processExit === true && agentKind === "main"
-						? repeatExit(disposeOptions)
-						: close.promise;
-				close = reserve(disposeOptions);
+				if (close && !repeatsExit(disposeOptions)) return close.promise;
+				close = close ? reserve(disposeOptions, repeatExit) : reserve(disposeOptions);
 				return start(close);
 			};
 			session.reserveDispose = disposeOptions => {
 				const existing = close;
-				if (existing) {
-					// A flagged reservation after the close settled repeats the exit's steps, as a flagged dispose does.
-					const repeats = existing.settled && disposeOptions?.processExit === true && agentKind === "main";
-					return {
-						promise: existing.promise,
-						start: () => (repeats ? repeatExit(disposeOptions) : existing.promise),
-						release: () => {},
-					};
+				if (existing && (!existing.settled || !repeatsExit(disposeOptions))) {
+					return { promise: existing.promise, start: () => existing.promise, release: () => {} };
 				}
-				const entry = reserve(disposeOptions);
+				// A first close, or the repeat a flagged reservation asks of a settled close: published now, started by
+				// `start`, and given up by `release`, which puts back the close it replaced.
+				const entry = existing ? reserve(disposeOptions, repeatExit) : reserve(disposeOptions);
 				close = entry;
 				return {
 					promise: entry.promise,
@@ -6616,7 +6653,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					release: error => {
 						if (entry.started || close !== entry) return;
 						entry.started = true;
-						close = undefined;
+						close = existing;
 						entry.settle.reject(error);
 					},
 				};
