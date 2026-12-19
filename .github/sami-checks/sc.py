@@ -19,8 +19,12 @@
   sc.py summary RESULTS BUILD [KNOWN]      the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
                                            a row SC_ROWS does not name reads NOT RUN; exit 0 when every row that ran
                                            passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read
-  sc.py unreadable-pass SUMMARY VERDICT WHY   a passing summary's report that could not be written (WHY): the verdict
-                                           file and SUMMARY read UNKNOWN, and the new exit line on stdout
+  sc.py publish CODE SC                    the Summary step's reports of a summary that exited CODE (SC/report): the
+                                           verdict it stands by, staged under SC/stage (step summary, job output,
+                                           notice), read back and checked, or the reason alone; exit and SC/stage/published 10 + the step's exit
+  sc.py verdict-of CODE SC                 FAIL when that summary found a fault (sc.py publish's rule), else nothing
+  sc.py withhold REPORT WITHHELD           moves REPORT's verdict.json and summary.md to WITHHELD when either reads PASS
+                                           or no verdict; exit 1 when one cannot be read or moved
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
   sc.py skip-lines RESULTS NOT_MARKERS     each skip line a passing test printed is read or named (JSON)
   sc.py flaky-failed RESULT KNOWN          the failed tests of one result with a `flaky: ` entry, one a line
@@ -2712,7 +2716,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         lines.append(f"| {r['row']} | `{r['unit']}` | {r['who']} | {r['status']} | {r['seconds']:.0f} | {r['exit']} |")
     # The verdict over the rows that ran (KNOWN counts as a pass, as the run's colour does), in one JSON
     # line that a reader can parse: the step summary's line here, and the file SC_VERDICT names, which
-    # sami-checks.yml gives as the summary job's output `verdict`, a notice and sc-report's verdict.json.
+    # sami-checks.yml gives as sc-report's verdict.json, and whose commit, verdict, subset and rows it
+    # gives as a notice and the summary job's output `verdict` (verdict_notice).
     # A planted run is a control, so it fails whether or not its control caught the plant (plant_caught
     # says which). A subset run says so: only a run of every row is a pass of the cut checks. A fault
     # outranks a row that could not be read: FAIL, then UNKNOWN, then PASS, and the exit says which
@@ -2807,40 +2812,449 @@ def summary_main(args):
     return SUMMARY_EXIT["UNKNOWN"]
 
 
-def cmd_unreadable_pass(summary_md, verdict_path, why):
-    """A summary that passed, but part of whose report could not be written after it (sami-checks.yml's
-    Summary step: the step summary, the job's output, results.json): no reader can rely on that pass,
-    so, as cmd_summary does for its own outputs, the verdict file and summary.md read UNKNOWN. Prints
-    the new exit line. A file it cannot rewrite is left as it is; the step still ends 2."""
-    said = f"**Exit 2 (UNKNOWN)**: every row that ran passed, but {why}, so no reader can see this pass. 2 is not the failure code."
-    line = None
-    try:
-        record = json.load(open(verdict_path, encoding="utf-8"))
-        if record.get("verdict") == "PASS":
-            record["verdict"] = "UNKNOWN"
+# The summary job's verdict notice (sami-checks.yml's Summary step) holds only these fields of
+# verdict.json, whose size does not grow with the failures a run finds: `rows` grows with the row
+# count alone. The runner keeps the first NOTICE_LIMIT characters of an annotation message
+# (actions/runner src/Runner.Worker/ExecutionContext.cs:143 and 810-812 at 55f52e57), and a cut
+# notice does not parse, so the whole verdict, first seen at this cut and all, stays in sc-report's
+# verdict.json and summary.md (and the step summary, up to STEP_SUMMARY_LIMIT); the job's output
+# `verdict` carries the notice's fields.
+NOTICE_KEYS = ("commit", "verdict", "subset", "rows")
+NOTICE_LIMIT = 4096
+
+
+def verdict_notice(record):
+    """The verdict notice of a verdict.json RECORD: its NOTICE_KEYS, as one JSON line."""
+    return json.dumps({k: record.get(k) for k in NOTICE_KEYS}, separators=(",", ":"))
+
+
+# The runner attaches no step summary over 1 MiB (actions/runner src/Runner.Worker/FileCommandManager.cs
+# 229-258 at 55f52e57); the Summary step's is kept under that.
+STEP_SUMMARY_LIMIT = (1 << 20) - 4096
+
+
+def step_summary_text(md_text, record, limit=STEP_SUMMARY_LIMIT):
+    """The step summary for summary.md's MD_TEXT, whose verdict is RECORD: all of it when it fits in LIMIT
+    bytes; else its lines from the top, its verdict line as the notice's fields (verdict_notice), as
+    many as fit with a last line that says the whole of it is in sc-report."""
+    size = len(md_text.encode())
+    if size <= limit:
+        return md_text
+    note = (f"(summary.md is {size:,} bytes, past the {limit:,} bytes of a step summary GitHub attaches: this is its "
+            "top, its verdict line holding the notice's fields; the whole of it is in sc-report's summary.md and verdict.json.)")
+    kept, used = [], len(note.encode()) + 2
+    for ln in md_text.split("\n"):
+        if ln.startswith("sami-checks verdict: `") and record:
+            ln = f"sami-checks verdict: `{verdict_notice(record)}`"
+        used += len(ln.encode()) + 1
+        if used > limit:
+            break
+        kept.append(ln)
+    return "\n".join(kept) + "\n\n" + note + "\n"
+
+
+# The summary's contract: it exits 0 with a verdict file that reads PASS, 1 with FAIL, 2 with UNKNOWN,
+# or 2 with no verdict file (it stopped before its verdict).
+SUMMARY_KEPT = {(0, "PASS"), (1, "FAIL"), (2, "UNKNOWN"), (2, None)}
+VERDICT_LINE = "sami-checks verdict: `"
+
+
+def md_verdict(lines):
+    """(the record of summary.md's first verdict line: None when it has none, "unparsed" when that line
+    is no whole JSON object; its first exit line, or None) of summary.md's LINES."""
+    record, exit_line = None, None
+    for ln in lines:
+        if record is None and ln.startswith(VERDICT_LINE):
+            try:
+                record = json.loads(ln[len(VERDICT_LINE):-1]) if ln.endswith("`") else "unparsed"
+            except ValueError:
+                record = "unparsed"
+            if not isinstance(record, dict):
+                record = "unparsed"
+        if exit_line is None and ln.startswith("**Exit "):
+            exit_line = ln
+    return record, exit_line
+
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+class Unpublished(Exception):
+    """A report the Summary step could not stage, check or publish; its message says which and why."""
+
+
+class Publication:
+    """sami-checks.yml's Summary step after `sc.py summary` (cmd_publish). It decides the verdict the
+    step stands by, exports sc-report's results.json (not read back: a failed export is a reason), and
+    stages every report that carries the verdict (sc-report's verdict.json and summary.md, and under
+    SC/stage the notice, the job's output and the step summary's text), reading each back and checking
+    they agree; a report it cannot stage or check makes it stage the reason alone (fallback, which
+    writes its two staged files without reading them back: a write completes or raises, and a raise
+    leaves no marker). It writes nothing GitHub reads: the step's shell publishes the staged reports
+    once it has checked this command's exit. On a clean pass or fail it writes nothing to its own
+    standard output; on a fault, error() writes an annotation there, and when that write fails the
+    command ends 1, with no marker, so the step's shell publishes the reason alone."""
+
+    def __init__(self, code, sc_dir):
+        self.code = code
+        self.rc = int(code) if code.isdigit() else None
+        self.report = os.path.join(sc_dir, "report")
+        self.results = os.path.join(sc_dir, "results")
+        self.stage = os.path.join(sc_dir, "stage")
+        self.verdict_path = os.path.join(self.report, "verdict.json")
+        self.summary_md = os.path.join(self.report, "summary.md")
+        self.staged = {"notice": os.path.join(self.stage, "notice.json"), "output": os.path.join(self.stage, "job-output.txt"),
+                       "step summary": os.path.join(self.stage, "step-summary.md"),
+                       "digest": os.path.join(self.stage, "notice.sha256")}
+        self.file_record = None  # the verdict file as the summary left it (a dict), or None
+        self.lines = []  # summary.md as the summary left it
+        self.confirmed = False  # the summary found a fault
+
+    def error(self, msg, unknown):
+        print(f"::error title=sami-checks summary::{'UNKNOWN: ' if unknown else ''}{msg}", flush=True)
+
+    def remove(self, path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.error(f"{path} could not be removed ({e}); the step that withholds a stale report reads it", unknown=True)
+
+    def run(self):
+        """The step's exit once every report is staged and checked (stage_reports); Unpublished otherwise."""
+        # A verdict file that reads FAIL is decided before any other read, so no later fault of this
+        # command can make it UNKNOWN.
+        self.file_record, read = read_verdict_file(self.verdict_path)
+        self.confirmed = read == "FAIL"
+        try:
+            self.lines = read_text(self.summary_md).split("\n")
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.error(f"summary.md could not be read ({e})", unknown=False)
+        md_record, md_exit = md_verdict(self.lines)
+        reasons = []
+        # sc-report's results.json, which the next cut compares with.
+        try:
+            with open(os.path.join(self.report, "results.json"), "w", encoding="utf-8") as f:
+                json.dump(load_results(self.results), f)
+        except Exception as e:  # noqa: BLE001 (any fault of the export: the reports say so)
+            reasons.append(f"the units' results could not be written to sc-report's results.json ({type(e).__name__}: {e})")
+        # The verdict the step stands by (found_fault, which the shell's recovery shares): the fault
+        # the summary found stands, whatever else went wrong, as a fault outranks what could not be read.
+        self.confirmed = found_fault(self.rc, read, md_exit)
+        if (self.rc, read) in SUMMARY_KEPT:
+            final = read
+        elif self.confirmed:
+            final = "FAIL"
+            self.error(f"the summary ended with exit {self.code} and a verdict file that reads {read or 'nothing'}, but it "
+                       "found a fault: the fault it found stands, so the summary exits 1", unknown=False)
+        else:
+            final = "UNKNOWN"
+            reasons.insert(0, f"the summary ended with exit {self.code} and a verdict file that reads {read or 'nothing'}, "
+                              "outside its contract (0 and PASS, 1 and FAIL, 2 and UNKNOWN or no verdict file)")
+        for why in reasons:
+            self.error(why, unknown=final != "FAIL")
+        if final is None:
+            raise Unpublished("the summary wrote no verdict")
+        if self.file_record is None:
+            raise Unpublished("the summary wrote no verdict file that could be read")
+        # summary.md must read as the verdict file the summary wrote, else it was cut short or left stale.
+        fv = self.file_record.get("verdict")
+        if not (md_record == self.file_record and fv in SUMMARY_EXIT and md_exit
+                and md_exit.startswith(f"**Exit {SUMMARY_EXIT[fv]} ({fv})**")):
+            why = "summary.md does not read as the summary's verdict file (it was cut short, or left as it was before that file changed)"
+            if final == "FAIL":
+                self.error(f"{why}; the fault it found stands", unknown=False)
+            else:
+                self.error(why, unknown=True)
+                reasons.append(why)
+        if reasons and final == "PASS":
+            final = "UNKNOWN"
+        record = dict(self.file_record, verdict=final)
+        self.stage_reports(record, reasons)
+        return SUMMARY_EXIT[final]
+
+    def exit_line(self, record, reasons):
+        """summary.md's exit line for RECORD, the verdict the step stands by, and why it differs."""
+        final = record["verdict"]
+        if final == "FAIL":
+            rows = ", ".join(f"`{k}`" for k, v in (record.get("rows") or {}).items() if v == "FAIL") or "none named"
+            return f"**Exit 1 (FAIL)**: it found a fault: these rows read FAIL: {rows}."
+        why = "; ".join(reasons) or "summary.md did not read as the verdict"
+        if self.file_record.get("verdict") == "PASS":
+            return f"**Exit 2 (UNKNOWN)**: every row that ran passed, but {why}, so no reader can see this pass. 2 is not the failure code."
+        return f"**Exit 2 (UNKNOWN)**: {why}, so this run gives no verdict to stand by. 2 is not the failure code."
+
+    def stage_reports(self, record, reasons):
+        """Write every report for RECORD, read each back, and check they agree; Unpublished otherwise."""
+        final = record["verdict"]
+        want_exit = f"**Exit {SUMMARY_EXIT[final]} ({final})**"
         line = json.dumps(record, separators=(",", ":"))
-        with open(verdict_path, "w", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except (OSError, ValueError, AttributeError) as e:
-        print(f"::error title=sami-checks summary::the verdict file {verdict_path} could not be made UNKNOWN ({e})", file=sys.stderr)
+        lines = list(self.lines)
+        md_record, md_exit = md_verdict(lines)
+        if md_record != record:
+            at = next((i for i, ln in enumerate(lines) if ln.startswith(VERDICT_LINE)), None)
+            if at is None:
+                lines[0:0] = [f"{VERDICT_LINE}{line}`", ""]
+            else:
+                lines[at] = f"{VERDICT_LINE}{line}`"
+        if not (md_exit and md_exit.startswith(want_exit)):
+            said = self.exit_line(record, reasons)
+            at = next((i for i, ln in enumerate(lines) if ln.startswith("**Exit ")), None)
+            if at is None:
+                vl = next(i for i, ln in enumerate(lines) if ln.startswith(VERDICT_LINE))
+                lines[vl + 1:vl + 1] = ["", said]
+            else:
+                lines[at] = said
+        try:
+            if lines != self.lines:
+                write_text(self.summary_md, "\n".join(lines))
+            if record != self.file_record:
+                write_text(self.verdict_path, line + "\n")
+        except OSError as e:
+            raise Unpublished(f"sc-report could not be made to read {final} ({e})") from None
+        notice = verdict_notice(record)
+        if len(notice) > NOTICE_LIMIT:
+            raise Unpublished(f"the verdict notice is {len(notice):,} characters, over the {NOTICE_LIMIT:,} characters "
+                              "of a notice the runner keeps")
+        staged = self.staged
+        # GitHub's destinations are bounded: the job's output carries the notice's fields, and the step
+        # summary is summary.md cut at STEP_SUMMARY_LIMIT bytes (step_summary_text). The notice's sha256
+        # is staged beside it, so the step's shell writes only the notice checked here.
+        digest = hashlib.sha256((notice + "\n").encode()).hexdigest()
+        try:
+            os.makedirs(self.stage, exist_ok=True)
+            write_text(staged["notice"], notice + "\n")
+            write_text(staged["digest"], digest + "\n")
+            write_text(staged["output"], f"verdict={notice}\n")
+            write_text(staged["step summary"], step_summary_text(read_text(self.summary_md), record))
+            got = {"verdict": read_text(self.verdict_path), "md": read_text(self.summary_md),
+                   "notice": read_text(staged["notice"]), "digest": read_text(staged["digest"]),
+                   "output": read_text(staged["output"]), "step summary": read_text(staged["step summary"])}
+        except OSError as e:
+            raise Unpublished(f"the staged reports could not be written or read back ({e})") from None
+        try:
+            verdict_ok = json.loads(got["verdict"]) == record
+        except ValueError:
+            verdict_ok = False
+        md_record, md_exit = md_verdict(got["md"].split("\n"))
+        ss_record, ss_exit = md_verdict(got["step summary"].split("\n"))
+        apart = [name for name, ok in (("verdict.json", verdict_ok),
+                                       ("summary.md", md_record == record and bool(md_exit) and md_exit.startswith(want_exit)),
+                                       ("the notice", got["notice"] == notice + "\n" and got["digest"] == digest + "\n"),
+                                       ("the job's output", got["output"] == f"verdict={notice}\n"),
+                                       ("the step summary", isinstance(ss_record, dict) and ss_record.get("verdict") == final
+                                        and bool(ss_exit) and ss_exit.startswith(want_exit)
+                                        and len(got["step summary"].encode()) <= STEP_SUMMARY_LIMIT)) if not ok]
+        if apart:
+            raise Unpublished(f"the staged reports do not agree on {final}: {', '.join(apart)} read otherwise")
+
+    def fallback(self, reason):
+        """Stage REASON alone: FAIL when the summary found a fault (its verdict file is kept), else
+        UNKNOWN (the verdict file made UNKNOWN, or removed); summary.md and the staged step summary are
+        the reason and that verdict line (and, for FAIL, the summary's body), the staged job output is
+        empty, and no notice is staged. Returns the step's exit; a staged report it cannot write raises,
+        so that the command ends with no marker and the step's shell publishes the reason itself."""
+        line_rec = None
+        body = []
+        if self.confirmed:
+            md_record = md_verdict(self.lines)[0]
+            line_rec = self.file_record or (md_record if isinstance(md_record, dict) and md_record.get("verdict") == "FAIL" else None)
+            # The summary's body (its failures) stays under the reason; its own verdict and exit lines go.
+            body = [ln for ln in self.lines if not ln.startswith((VERDICT_LINE, "**Exit "))]
+            rows = ", ".join(f"`{k}`" for k, v in ((line_rec or {}).get("rows") or {}).items() if v == "FAIL") or "none named"
+            said = (f"**Exit 1 (FAIL)**: it found a fault: these rows read FAIL: {rows}. But {reason}, so no other report "
+                    "of this run is published; the fault it found stands.")
+            self.error(f"{reason}, so this run publishes that alone; the fault it found stands, so the summary exits 1", unknown=False)
+        else:
+            if self.file_record:
+                line_rec = dict(self.file_record, verdict="UNKNOWN")
+                try:
+                    write_text(self.verdict_path, json.dumps(line_rec, separators=(",", ":")) + "\n")
+                except OSError:
+                    self.remove(self.verdict_path)
+            else:
+                self.remove(self.verdict_path)
+            said = (f"**Exit 2 (UNKNOWN)**: every row that ran passed, but {reason}, so no reader can see this pass. 2 is not "
+                    "the failure code." if (self.file_record or {}).get("verdict") == "PASS" else
+                    f"**Exit 2 (UNKNOWN)**: {reason}, so this run gives no verdict. 2 is not the failure code.")
+            self.error(f"{reason}, so this run publishes that alone and the summary exits 2", unknown=True)
+        text = said + "\n" + (f"\n{VERDICT_LINE}{json.dumps(line_rec, separators=(',', ':'))}`\n" if line_rec else "")
+        text += ("\n" + "\n".join(body)) if any(body) else ""
+        try:
+            write_text(self.summary_md, text)
+        except OSError:
+            self.remove(self.summary_md)
+        os.makedirs(self.stage, exist_ok=True)
+        try:
+            os.remove(self.staged["notice"])
+        except FileNotFoundError:
+            pass
+        # "none": no notice was staged, so the step's shell can tell this from a notice removed later.
+        write_text(self.staged["digest"], "none\n")
+        write_text(self.staged["step summary"], step_summary_text(text, line_rec))
+        write_text(self.staged["output"], "")
+        return 1 if self.confirmed else 2
+
+
+# The exit sc.py publish gives once it has staged every report (or the reason alone): PUBLISHED + the
+# step's exit. An unhandled exception (1) or a signal cannot give one, so the step's shell, which also
+# reads it from SC/stage/published, never mistakes a crash for a publication.
+PUBLISHED = 10
+
+
+def cmd_publish(code, sc_dir):
+    """`sc.py publish CODE SC`: the Summary step's staging of `sc.py summary`'s reports under SC
+    (CODE: its exit), as Publication says. Writes PUBLISHED plus the step's exit to SC/stage/published
+    once every report is staged (or the reason alone), and exits with it. The step's shell publishes
+    the staged step summary, job output and notice only when that file and this exit agree; with no
+    such file, or a file whose exit differs from the command's, it publishes the reason alone itself."""
+    p = Publication(code, sc_dir)
     try:
-        lines = open(summary_md, encoding="utf-8").read().split("\n")
-        lines = [said if ln.startswith("**Exit 0 (PASS)**") else
-                 f"sami-checks verdict: `{line}`" if line and ln.startswith("sami-checks verdict: ") else ln for ln in lines]
-        with open(summary_md, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-    except OSError as e:
-        print(f"::error title=sami-checks summary::{summary_md} could not be made UNKNOWN ({e})", file=sys.stderr)
-    print(said)
+        rc = p.run()
+    except Unpublished as e:
+        rc = p.fallback(str(e))
+    except Exception as e:  # noqa: BLE001 (a fault of its own: the reason alone, still from one place)
+        import traceback
+        traceback.print_exc()
+        rc = p.fallback(f"sc.py publish failed ({type(e).__name__}: {e})")
+    os.makedirs(p.stage, exist_ok=True)
+    write_text(os.path.join(p.stage, "published"), f"{PUBLISHED + rc}\n")
+    sys.exit(PUBLISHED + rc)
+
+
+# Bytes of a verdict file read; a larger one reads as unreadable (the largest real one, run 50160192207's,
+# is 534,016 bytes). A known limit: publish and verdict-of share this read, so a FAIL verdict file over it
+# no longer settles the verdict, and a summary that also ended outside its contract then reads UNKNOWN.
+VERDICT_READ_LIMIT = 64 << 20
+
+
+def read_verdict_file(path):
+    """(the verdict file's record, or None; its verdict, "unreadable", or None when there is no file).
+    At most VERDICT_READ_LIMIT bytes are read."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(VERDICT_READ_LIMIT + 1)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "unreadable"
+    try:
+        record = json.loads(data.decode("utf-8")) if len(data) <= VERDICT_READ_LIMIT else None
+    except ValueError:  # UnicodeDecodeError is one
+        record = None
+    return (record, record.get("verdict")) if isinstance(record, dict) else (None, "unreadable")
+
+
+def found_fault(rc, read, md_exit):
+    """Whether a summary that exited RC found a fault: its verdict file reads FAIL (READ, written only
+    once the whole verdict is reached), or it exited 1 with no verdict file it could write and its
+    summary.md's exit line (MD_EXIT) says Exit 1 (FAIL) (a crash of Python, also exit 1, prints none)."""
+    return read == "FAIL" or (rc == 1 and read in (None, "unreadable") and bool(md_exit)
+                              and md_exit.startswith("**Exit 1 (FAIL)**"))
+
+
+# summary.md's exit line comes after its verdict line, which holds the whole verdict and can be long;
+# md_exit_line looks this far into the file for it, in decoded characters (up to 4 bytes each in UTF-8),
+# holding one piece of at most 65,536 characters of a line at a time.
+MD_SCAN_LIMIT = 1 << 30
+
+
+def md_exit_line(path):
+    """The start (up to 65,536 characters) of summary.md's first exit line within MD_SCAN_LIMIT characters, or None."""
+    seen, at_line_start = 0, True
+    with open(path, encoding="utf-8", errors="replace") as f:
+        while seen < MD_SCAN_LIMIT:
+            piece = f.readline(1 << 16)
+            if not piece:
+                return None
+            if at_line_start and piece.startswith("**Exit "):
+                return piece.rstrip("\n")
+            seen += len(piece)
+            at_line_start = piece.endswith("\n")
+    return None
+
+
+def cmd_verdict_of(code, sc_dir):
+    """`sc.py verdict-of CODE SC`: FAIL on stdout when the summary, which exited CODE, found a fault
+    (found_fault, sc.py publish's own rule, on SC/report), else nothing. A verdict file that reads
+    FAIL settles it; else summary.md's exit line is read where the summary writes it (md_exit_line).
+    The Summary step's recovery reads it; when this command fails too, the recovery reads UNKNOWN."""
+    report = os.path.join(sc_dir, "report")
+    read = read_verdict_file(os.path.join(report, "verdict.json"))[1]
+    if read != "FAIL":
+        try:
+            exit_line = md_exit_line(os.path.join(report, "summary.md"))
+        except OSError:
+            exit_line = None
+        if not found_fault(int(code) if code.isdigit() else None, read, exit_line):
+            return
+    print("FAIL")
+
+
+def cmd_withhold(report_dir, withheld_dir):
+    """`sc.py withhold REPORT WITHHELD`: after a Summary step that did not pass, which never stands
+    by a PASS, move REPORT's verdict.json and summary.md to WITHHELD when either reads PASS or cannot
+    be read as a verdict (verdict.json's own field; summary.md's verdict line and exit line, never its
+    other text). One it cannot read or move fails the command, and sc-report is not uploaded."""
+    for name in ("verdict.json", "summary.md"):
+        path = os.path.join(report_dir, name)
+        if not os.path.lexists(path):
+            continue
+        try:
+            text = read_text(path)
+        except OSError as e:
+            sys.exit(f"::error title=sami-checks summary::{path} could not be read ({e}), so sc-report, whose verdict "
+                     "could not be checked, is not uploaded")
+        if name == "verdict.json":
+            try:
+                record = json.loads(text)
+                stale = not isinstance(record, dict) or record.get("verdict") not in ("FAIL", "UNKNOWN")
+            except ValueError:
+                stale = True
+        else:
+            record, exit_line = md_verdict(text.split("\n"))
+            # Kept only with a FAIL or UNKNOWN exit line, and a verdict line (when it has one) that agrees.
+            told = next((v for v in ("FAIL", "UNKNOWN") if exit_line and exit_line.startswith(
+                f"**Exit {SUMMARY_EXIT[v]} ({v})**")), None)
+            stale = told is None or not (record is None or (isinstance(record, dict) and record.get("verdict") == told))
+        if stale:
+            print(f"::error title=sami-checks summary::{path} reads PASS, or no verdict, after the Summary step did not "
+                  "pass, so it is withheld from sc-report", flush=True)
+            try:
+                os.makedirs(withheld_dir, exist_ok=True)
+                os.replace(path, os.path.join(withheld_dir, name))
+            except OSError as e:
+                sys.exit(f"::error title=sami-checks summary::{path} could not be withheld ({e}), so sc-report is not uploaded")
 
 
 def selftest():
+    """`sc.py selftest`, in a temporary directory it removes when it ends."""
+    import shutil
+    import tempfile
+
+    d = tempfile.mkdtemp()
+    try:
+        selftest_in(d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def selftest_in(d):
     import contextlib
     import io
     import shutil
     import tempfile
 
-    d = tempfile.mkdtemp()
     fails = []
 
     def check(label, got, want):
@@ -4180,84 +4594,705 @@ def selftest():
           full, {"fail": (1, "FAIL", True), "pass": (2, "UNKNOWN", True)})
     planted_exit({})
     # The workflow's own Summary step (sami-checks.yml), run as the summary job runs it: `bash -e -o
-    # pipefail` (its defaults.run.shell), through `sc.py summary`. The step ends with the summary's
-    # exit, also when a command after the summary fails: a result that cannot be opened stops the
-    # summary (2) and the results.json export after it, which must not end the step 1.
-    step_run = subprocess.run(["yq", "-r", '.jobs.summary.steps[] | select(.name == "Summary") | .run', WORKFLOW],
-                              capture_output=True, text=True).stdout
-    check("summary step: the workflow's Summary step is read", ("sc.py summary" in step_run, 'exit "$rc"' in step_run), (True, True))
+    # pipefail` (its defaults.run.shell), then its step that withholds a stale report and the
+    # sc-report upload, each only when its own `if:` holds, evaluated as GitHub does for the steps'
+    # outcomes. The step ends with the summary's exit, also when a command after the summary fails:
+    # a result that cannot be opened stops the summary (2) and the results.json export after it,
+    # which must not end the step 1. Each command here writes to files no larger than FILE_CAP_KB
+    # (ulimit -f), and its output is read back only whole: output past STEP_OUT_CAP fails the selftest.
+    STEP_OUT_CAP = 4 << 20  # bytes of a command's output read back
+    FILE_CAP_KB = 64 << 10  # KiB any file a command here writes may reach
+
+    def run_capped(cmd, cwd=None, env=None, merge=False):
+        """(the exit, stdout, stderr) of CMD, its files capped at FILE_CAP_KB and its output written to
+        files under d, read back whole; output past STEP_OUT_CAP raises. merge: stderr into stdout."""
+        fd, out_path = tempfile.mkstemp(prefix="out-", dir=d)
+        os.close(fd)
+        err_path = out_path + ".err"
+        with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-c", f'ulimit -f {FILE_CAP_KB} && exec "$@"', "capped", *cmd],
+                               cwd=cwd, env=env, stdout=out_f, stderr=out_f if merge else err_f, check=False)
+        texts = []
+        for path in (out_path, err_path):
+            if os.path.getsize(path) > STEP_OUT_CAP:
+                raise RuntimeError(f"{cmd[0]} wrote {os.path.getsize(path):,} bytes to {path}, over the {STEP_OUT_CAP:,}-byte cap")
+            with open(path, "rb") as f:
+                texts.append(f.read().decode("utf-8", "replace"))
+        return p.returncode, texts[0], texts[1]
+
+    def summary_step(field, name=None, uses=None):
+        """FIELD of the summary job's step named NAME (or using USES), or "" when it has none."""
+        pick = f'select(.name == "{name}")' if name else f'select((.uses // "") | test("{uses}"))'
+        got = run_capped(["yq", "-r", f".jobs.summary.steps[] | {pick} | .{field}", WORKFLOW])[1].strip()
+        return "" if got in ("", "null") else got
+
+    step_run = summary_step("run", "Summary")
+    withhold_run, withhold_if = summary_step("run", "Withhold a stale report"), summary_step("if", "Withhold a stale report")
+    upload_if = summary_step("if", uses="upload-artifact")
+    check("summary step: the workflow's Summary step, its step that withholds a stale report and sc-report's upload are read",
+          ("sc.py summary" in step_run, 'exit "$' in step_run, bool(withhold_run), "steps.summary.outcome" in withhold_if,
+           "steps.withhold.outcome" in upload_if), (True, True, True, True, True))
+
+    def step_if(expr, outcomes):
+        """EXPR, a step's `if:`, as GitHub evaluates it for the step OUTCOMES ({step id: outcome})."""
+        e = expr.replace("${{", "").replace("}}", "").replace("always()", "True").replace("&&", " and ").replace("||", " or ")
+        for step, outcome in outcomes.items():
+            e = e.replace(f"steps.{step}.outcome", repr(outcome))
+        if re.search(r"steps\.|\w+\(", e):
+            raise ValueError(f"an if: the selftest cannot evaluate: {expr}")
+        return eval(e, {"__builtins__": {}}, {"True": True})  # the workflow's own if:, made literal
+
+    # sc-report is uploaded only when the Summary step passed or the step that withholds a stale
+    # report has verified the report and succeeded: never when that step failed, was cancelled or
+    # did not run after a Summary step that did not pass.
+    check("sc-report: uploaded only after a Summary step that passed, or a report the withholding step verified",
+          {(s, w): step_if(upload_if, {"summary": s, "withhold": w})
+           for s, w in (("success", "skipped"), ("failure", "success"), ("failure", "failure"), ("failure", "cancelled"),
+                        ("cancelled", "cancelled"), ("cancelled", "success"))},
+          {("success", "skipped"): True, ("failure", "success"): True, ("failure", "failure"): False,
+           ("failure", "cancelled"): False, ("cancelled", "cancelled"): False, ("cancelled", "success"): True})
     tool_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-    def run_step(planted, dangling=False, unwritable=None):
-        """(the step's exit, its output, the verdict file's verdict, summary.md, the step summary, the
-        notice's verdict) of the Summary step on a private copy of the passing results, with planted
-        {unit: FAIL or UNKNOWN}. unwritable names one report the step cannot write: output (the job's
-        output), step-summary, or results-json."""
+    # The long case's failures: enough first-seen entries that verdict.json runs past the 4,096
+    # characters of an annotation message the runner keeps.
+    LONG_FAILURES = 40
+    long_failures = [f"planted::a_failing_test_whose_name_fills_the_verdict_{i:03d}" for i in range(LONG_FAILURES)]
+
+    # The step's tool is the real one but for an sc.py that plants one fault. MODE, for `sc.py
+    # summary`: summary-raises: it raises after it wrote its verdict (summary_main then exits 2);
+    # summary-raises-early: the same, having printed nothing to summary.md, which it leaves read-only;
+    # summary-killed: SIGTERM ends it after it wrote its verdict and summary (exit 143);
+    # summary-killed-cut: the same, after a multibyte character cut short at summary.md's end;
+    # verdict-unwritable: it cannot write its verdict file (ENOSPC), and so exits 1 on a fault with
+    # none; summary-short: summary.md takes the summary only up to its exit line (a short write);
+    # summary-cut-unseen: summary.md is cut inside its verdict line after the summary exits 0 (a cut
+    # the summary did not see, so its verdict file still reads PASS).
+    # MODE, for `sc.py publish`: report-readonly: the report directory and its files are read-only;
+    # stdout-full: its own standard output is /dev/full (it stages, so a clean pass or fail is
+    # unaffected). MODE kill-at-verdict-of: SIGKILL ends `sc.py verdict-of` and the step's shell.
+    # SPECS, for `sc.py publish`: (path suffix, mode letter, opens to let pass, kind, bytes): the open
+    # after that many raises OSError (raise) or RuntimeError (crash), or writes that many bytes and
+    # then fails (short); killself, killall: SIGKILL ends it (killall: the step's shell too); lock,
+    # memerr, empty-notice, cut-notice, remove-notice, none-notice: once the file is written, it is made
+    # unreadable, memory runs out, or the staged notice is emptied, cut to its first 40 bytes, removed with
+    # its digest, or removed with its digest made "none" (as the fallback stages it); wreck: the verdict
+    # file is cut after "FAIL", summary.md removed, kill.
+    PLANT_TOOL = (
+        "import builtins, contextlib, errno, io, os, signal, sys\n"
+        "REAL = {real!r}\nMODE = {mode!r}\nSPECS = {specs!r}\n"
+        "def real_module():\n"
+        "    g = {{'__name__': 'sc_real', '__file__': REAL}}\n"
+        "    exec(compile(open(REAL, encoding='utf-8').read(), REAL, 'exec'), g)\n"
+        "    return g\n"
+        "STEP_SHELL = b'--noprofile\\0--norc\\0-e\\0-o\\0pipefail\\0-c\\0'\n"
+        "def kill_step_shells():\n"
+        "    pid = os.getppid()\n"
+        "    while pid > 1:\n"
+        "        try:\n"
+        "            with builtins.open('/proc/%d/cmdline' % pid, 'rb') as f:\n"
+        "                cmdline = f.read()\n"
+        "            with builtins.open('/proc/%d/stat' % pid) as f:\n"
+        "                ppid = int(f.read().rsplit(')', 1)[1].split()[1])\n"
+        "        except OSError:\n"
+        "            break\n"
+        "        if STEP_SHELL not in cmdline:\n"
+        "            break\n"
+        "        os.kill(pid, signal.SIGKILL)\n"
+        "        pid = ppid\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        "class Short:\n"
+        "    def __init__(self, f, n):\n"
+        "        self.f, self.n = f, n\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *a):\n"
+        "        self.f.close()\n"
+        "    def close(self):\n"
+        "        self.f.close()\n"
+        "    def write(self, s):\n"
+        "        self.f.write(s[:max(self.n, 0)])\n"
+        "        self.f.flush()\n"
+        "        self.n -= len(s)\n"
+        "        if self.n < 0:\n"
+        "            raise OSError(errno.ENOSPC, 'planted: a short write')\n"
+        "        return len(s)\n"
+        "class After:\n"
+        "    def __init__(self, f, path, kind):\n"
+        "        self.f, self.path, self.kind = f, path, kind\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def write(self, s):\n"
+        "        return self.f.write(s)\n"
+        "    def __exit__(self, *a):\n"
+        "        self.close()\n"
+        "    def close(self):\n"
+        "        self.f.close()\n"
+        "        if self.kind == 'lock':\n"
+        "            os.chmod(self.path, 0)\n"
+        "        elif self.kind == 'memerr':\n"
+        "            raise MemoryError('planted: memory ran out after ' + self.path)\n"
+        "        elif self.kind in ('empty-notice', 'cut-notice', 'remove-notice', 'none-notice'):\n"
+        "            stage = os.path.join(os.environ['SC'], 'stage')\n"
+        "            notice = os.path.join(stage, 'notice.json')\n"
+        "            if self.kind in ('remove-notice', 'none-notice'):\n"
+        "                for name in ('notice.json', 'notice.sha256'):\n"
+        "                    if os.path.exists(os.path.join(stage, name)):\n"
+        "                        os.remove(os.path.join(stage, name))\n"
+        "                if self.kind == 'none-notice':\n"
+        "                    with builtins.open(os.path.join(stage, 'notice.sha256'), 'w') as f:\n"
+        "                        f.write('none\\n')\n"
+        "            else:\n"
+        "                os.truncate(notice, 0 if self.kind == 'empty-notice' else 40)\n"
+        "COUNTS = {{}}\n"
+        "def planted_open(path, mode='r', *a, **k):\n"
+        "    for i, (suffix, m, skip, kind, n) in enumerate(SPECS):\n"
+        "        if str(path).endswith('/' + suffix) and m in mode:\n"
+        "            COUNTS[i] = COUNTS.get(i, 0) + 1\n"
+        "            if COUNTS[i] == skip + 1:\n"
+        "                if kind == 'raise':\n"
+        "                    raise OSError(errno.EACCES, 'planted: ' + suffix + ' cannot be opened')\n"
+        "                if kind == 'crash':\n"
+        "                    raise RuntimeError('planted: a crash at ' + suffix)\n"
+        "                if kind == 'killall':\n"
+        "                    kill_step_shells()\n"
+        "                if kind == 'wreck':\n"
+        "                    report = os.path.join(os.environ['SC'], 'report')\n"
+        "                    v = os.path.join(report, 'verdict.json')\n"
+        "                    with builtins.open(v) as f:\n"
+        "                        t = f.read()\n"
+        "                    with builtins.open(v, 'w') as f:\n"
+        "                        f.write(t[:t.index('\"verdict\":\"FAIL\"') + len('\"verdict\":\"FAIL\"')])\n"
+        "                    os.remove(os.path.join(report, 'summary.md'))\n"
+        "                    os.kill(os.getpid(), signal.SIGKILL)\n"
+        "                if kind == 'killself':\n"
+        "                    os.kill(os.getpid(), signal.SIGKILL)\n"
+        "                if kind in ('lock', 'memerr', 'empty-notice', 'cut-notice', 'remove-notice', 'none-notice'):\n"
+        "                    return After(builtins.open(path, mode, *a, **k), str(path), kind)\n"
+        "                return Short(builtins.open(path, mode, *a, **k), n)\n"
+        "    return builtins.open(path, mode, *a, **k)\n"
+        "cmd = sys.argv[1:2] if __name__ == '__main__' else []\n"
+        "OTHER_MODES = ('report-readonly', 'stdout-full', 'kill-at-verdict-of')\n"
+        "if cmd == ['publish'] and (SPECS or MODE in OTHER_MODES):\n"
+        "    g = real_module()\n"
+        "    g['open'] = planted_open\n"
+        "    if MODE == 'report-readonly':\n"
+        "        report = os.path.join(os.environ['SC'], 'report')\n"
+        "        for name in os.listdir(report):\n"
+        "            os.chmod(os.path.join(report, name), 0o444)\n"
+        "        os.chmod(report, 0o555)\n"
+        "    elif MODE == 'stdout-full':\n"
+        "        sys.stdout = open('/dev/full', 'w')\n"
+        "    g['main'](sys.argv[1:])\n"
+        "    sys.exit(0)\n"
+        "elif cmd == ['verdict-of'] and MODE == 'kill-at-verdict-of':\n"
+        "    kill_step_shells()\n"
+        "elif cmd == ['summary'] and MODE and MODE not in OTHER_MODES:\n"
+        "    g = real_module()\n"
+        "    real_summary = g['cmd_summary']\n"
+        "    if MODE == 'verdict-unwritable':\n"
+        "        def full_open(path, mode='r', *a, **k):\n"
+        "            if path == os.environ['SC_VERDICT'] and 'w' in mode:\n"
+        "                raise OSError(errno.ENOSPC, 'No space left on device (planted)')\n"
+        "            return builtins.open(path, mode, *a, **k)\n"
+        "        g['open'] = full_open\n"
+        "    elif MODE == 'summary-short':\n"
+        "        class ShortOut:\n"
+        "            def write(self, s):\n"
+        "                end = s.index('\\n', s.index('**Exit ')) + 1 if '**Exit ' in s else len(s) // 2\n"
+        "                sys.__stdout__.write(s[:end])\n"
+        "                sys.__stdout__.flush()\n"
+        "                raise OSError(errno.ENOSPC, 'planted: a short write to summary.md')\n"
+        "            def flush(self):\n"
+        "                pass\n"
+        "        sys.stdout = ShortOut()\n"
+        "    elif MODE == 'summary-cut-unseen':\n"
+        "        code = real_summary(*sys.argv[2:])\n"
+        "        sys.stdout.flush()\n"
+        "        md = os.readlink('/proc/self/fd/1')\n"
+        "        with open(md, encoding='utf-8') as f:\n"
+        "            cut = f.read().index('sami-checks verdict: `') + 40\n"
+        "        os.ftruncate(1, cut)\n"
+        "        sys.exit(code)\n"
+        "    elif MODE in ('summary-killed', 'summary-killed-cut'):\n"
+        "        real_summary(*sys.argv[2:])\n"
+        "        sys.stdout.flush()\n"
+        "        if MODE == 'summary-killed-cut':\n"
+        "            os.write(1, b'\\n\\xe2\\x82')\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    else:\n"
+        "        def raising(*a):\n"
+        "            if MODE == 'summary-raises-early':\n"
+        "                with contextlib.redirect_stdout(io.StringIO()):\n"
+        "                    real_summary(*a)\n"
+        "                os.chmod(os.readlink('/proc/self/fd/1'), 0o444)\n"
+        "            else:\n"
+        "                real_summary(*a)\n"
+        "            raise RuntimeError('planted: the summary raised after it wrote its verdict')\n"
+        "        g['cmd_summary'] = raising\n"
+        "    sys.exit(g['summary_main'](sys.argv[2:]))\n"
+        "__file__ = REAL\nexec(compile(open(REAL, encoding='utf-8').read(), REAL, 'exec'))\n")
+
+    def text_of(path):
+        """PATH whole, or "" when it cannot be read (never /dev/full, which reads without end); one past
+        STEP_OUT_CAP fails the selftest."""
+        if path == "/dev/full":
+            return ""
+        try:
+            if os.path.getsize(path) > STEP_OUT_CAP:
+                raise RuntimeError(f"{path} is past the {STEP_OUT_CAP:,}-byte cap")
+            with open(path, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def verdict_of(text, prefix):
+        """The verdict of TEXT's first line that starts with PREFIX (its JSON from there, without a
+        closing backtick), None when it has none, "unparsed" when it does not parse."""
+        line = next((ln for ln in text.splitlines() if ln.startswith(prefix)), None)
+        if line is None:
+            return None
+        body = line[len(prefix):]
+        try:
+            return json.loads(body.removesuffix("`"))["verdict"]
+        except (ValueError, KeyError, TypeError):
+            return "unparsed"
+
+    # A `cat` that fails once partway, on the GitHub file the step copies a staged report into (the
+    # same file by inode, as a path can name it through a link): summary-partial writes the first
+    # five lines of the step summary and fails; output-partial the first 40 bytes of the job's output.
+    # Every other cat, and every later one, is the real cat.
+    PARTIAL_CAT = ("#!/bin/bash\n"
+                   "if [ ! -e {done!r} ] && [ /proc/$$/fd/1 -ef {target!r} ]; then\n"
+                   "  : > {done!r}\n"
+                   "  {cat!r} \"$@\" | {cut}\n"
+                   "  exit 1\n"
+                   "fi\n"
+                   "exec {cat!r} \"$@\"\n")
+    # A `cat` that reads the staged notice cut to its first 40 bytes and leaves the file whole, as a
+    # notice cut while the shell reads it and restored before any second read would be (notice-read-cut).
+    NOTICE_CAT = ("#!/bin/bash\n"
+                  "case \"${{1:-}}\" in */stage/notice.json) exec {head!r} -c 40 \"$1\";; esac\n"
+                  "exec {cat!r} \"$@\"\n")
+    # The step's own standard output from its publication on (the line that starts it, PUBLISH_FROM):
+    # full, /dev/full; broken-pipe, a pipe no one reads (as when the runner's reader is gone).
+    PUBLISH_FROM = 'rm -f "$SC/stage/published"'
+    SHELL_STDOUT = {"full": "exec 1>/dev/full\n",
+                    "broken-pipe": "mkfifo {fifo!r}; exec 3<>{fifo!r}; exec 1>{fifo!r}; exec 3<&-; rm -f {fifo!r}\n"}
+
+    def run_step(planted, dangling=False, unwritable=None, long=False, plant=None, commit="selftest", specs=(),
+                 outcome=None, before_withhold=None, fail_text=None, cat_plant=None, shell_stdout=None):
+        """What each reader of the Summary step sees, on a private copy of the passing results with
+        planted {unit: FAIL or UNKNOWN}: the step's exit (rc), its output (out), the report's
+        verdict.json and summary.md as the step left them, the step summary (ss), the notices, the
+        job's output, and what sc-report uploads (uploaded, up_verdict: its verdict.json's verdict,
+        up_md: its summary.md's verdict line's verdict, withheld: the files the withholding step moved).
+        unwritable: output (the job's output), step-summary or results-json cannot be written. plant
+        and specs: PLANT_TOOL's MODE and SPECS. long: a unit of set-runner fails LONG_FAILURES tests
+        that the previous cut's report (the passing results) passed, so each is first seen and the
+        verdict's whole form runs past the runner's cut. commit: SC_COMMIT. outcome: the Summary step's
+        outcome when not its exit's (cancelled). before_withhold: md-unreadable (summary.md cannot be
+        read by the withholding step) or no-verdict (verdict.json is {} and summary.md a heading).
+        fail_text: set-runner's unit fails with this failure. cat_plant: summary-partial or
+        output-partial (PARTIAL_CAT), or notice-read-cut (NOTICE_CAT). shell_stdout: full or broken-pipe
+        (SHELL_STDOUT)."""
         w = tempfile.mkdtemp(prefix="step-run-", dir=d)
-        os.symlink(tool_root, os.path.join(w, "tool"))
+        if plant or specs:
+            real = os.path.join(tool_root, ".github", "sami-checks")
+            tool = os.path.join(w, "tool-of-a-plant", ".github", "sami-checks")
+            os.makedirs(tool)
+            for n in os.listdir(real):
+                if n != "sc.py":
+                    os.symlink(os.path.join(real, n), os.path.join(tool, n))
+            with open(os.path.join(tool, "sc.py"), "w") as f:
+                f.write(PLANT_TOOL.format(real=os.path.join(real, "sc.py"), mode=plant, specs=list(specs)))
+            os.symlink(os.path.join(w, "tool-of-a-plant"), os.path.join(w, "tool"))
+        else:
+            os.symlink(tool_root, os.path.join(w, "tool"))
         sc_dir = os.path.join(w, "sc")
+        report = os.path.join(sc_dir, "report")
         shutil.copytree(res, os.path.join(sc_dir, "results"))
         shutil.copytree(build, os.path.join(sc_dir, "build"))
+        previous = os.path.join(w, "previous")
+        if long:
+            os.makedirs(previous)
+            with open(os.path.join(previous, "results.json"), "w") as f:
+                json.dump(load_results(res), f)
+            with open(os.path.join(sc_dir, "results", os.path.basename(paths[set_a])), "w") as f:
+                json.dump(result(*set_a, "FAIL", 101, 1, failed=LONG_FAILURES, failures=long_failures), f)
+        if fail_text:
+            with open(os.path.join(sc_dir, "results", os.path.basename(paths[set_a])), "w") as f:
+                json.dump(result(*set_a, "FAIL", 101, 1, failed=1, failures=[fail_text]), f)
         for k, s in planted.items():
-            json.dump(planted_unit(k, s), open(os.path.join(sc_dir, "results", os.path.basename(paths[k])), "w"))
+            with open(os.path.join(sc_dir, "results", os.path.basename(paths[k])), "w") as f:
+                json.dump(planted_unit(k, s), f)
         if dangling:
             os.symlink(os.path.join(w, "gone.json"), os.path.join(sc_dir, "results", "unreadable.json"))
         if unwritable == "results-json":
-            os.makedirs(os.path.join(sc_dir, "report", "results.json"))
+            os.makedirs(os.path.join(report, "results.json"))
         step_summary = "/dev/full" if unwritable == "step-summary" else os.path.join(w, "step-summary.md")
-        env = dict(os.environ, SC=sc_dir, SC_VERDICT=os.path.join(sc_dir, "report", "verdict.json"),
+        env = dict(os.environ, SC=sc_dir, SC_VERDICT=os.path.join(report, "verdict.json"),
                    GITHUB_STEP_SUMMARY=step_summary,
                    GITHUB_OUTPUT="/dev/full" if unwritable == "output" else os.path.join(w, "output"),
-                   SC_PLATFORMS="", SC_SILENT="", SC_PLANT="", SC_COMMIT="selftest", SC_ROWS="set-runner,checkts",
-                   SC_RUST_TESTS="rust_test=success rust_test_macos=success")
-        p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step_run], cwd=w, env=env,
-                           capture_output=True, text=True)
-
-        def text(path):
-            try:
-                return open(path, encoding="utf-8").read()
-            except OSError:
-                return ""
-
-        out = p.stdout + p.stderr
-        verdict_file = text(env["SC_VERDICT"])
-        notice = next((ln.split("::", 2)[2] for ln in out.splitlines() if ln.startswith("::notice title=sami-checks verdict::")), "")
-        return (p.returncode, out, json.loads(verdict_file)["verdict"] if verdict_file else None,
-                text(os.path.join(sc_dir, "report", "summary.md")), "" if step_summary == "/dev/full" else text(step_summary),
-                json.loads(notice)["verdict"] if notice else None)
+                   SC_PLATFORMS="", SC_SILENT="", SC_PLANT="", SC_COMMIT=commit, SC_ROWS="set-runner,checkts",
+                   SC_RUST_TESTS="rust_test=success rust_test_macos=success", SC_PREVIOUS=previous if long else "")
+        if cat_plant:
+            bin_dir = os.path.join(w, "bin")
+            os.makedirs(bin_dir)
+            with open(os.path.join(bin_dir, "cat"), "w") as f:
+                if cat_plant == "notice-read-cut":
+                    f.write(NOTICE_CAT.format(head=shutil.which("head"), cat=shutil.which("cat")))
+                else:
+                    f.write(PARTIAL_CAT.format(done=os.path.join(w, "partial-done"), cat=shutil.which("cat"),
+                                               target=step_summary if cat_plant == "summary-partial" else env["GITHUB_OUTPUT"],
+                                               cut="head -n 5" if cat_plant == "summary-partial" else "head -c 40"))
+            os.chmod(os.path.join(bin_dir, "cat"), 0o755)
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        script = step_run
+        if shell_stdout:
+            at = script.index(PUBLISH_FROM)
+            script = script[:at] + SHELL_STDOUT[shell_stdout].format(fifo=os.path.join(w, "stdout-fifo")) + script[at:]
+        rc, out, _ = run_capped(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=w, env=env,
+                                merge=True)
+        got = {"rc": rc, "verdict_file": text_of(env["SC_VERDICT"]), "md": text_of(os.path.join(report, "summary.md")),
+               "ss": text_of(step_summary), "output": text_of(env["GITHUB_OUTPUT"])}
+        # The withholding step and the upload, each under its own if:.
+        outcomes = {"summary": outcome or ("success" if rc == 0 else "failure"), "withhold": "skipped"}
+        if before_withhold == "md-unreadable":
+            os.chmod(os.path.join(report, "summary.md"), 0)
+        if before_withhold == "no-verdict":
+            with open(os.path.join(report, "verdict.json"), "w") as f:
+                f.write("{}\n")
+            with open(os.path.join(report, "summary.md"), "w") as f:
+                f.write("## a heading and nothing else\n")
+        if withhold_run and step_if(withhold_if, outcomes):
+            held, held_out, _ = run_capped(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", withhold_run],
+                                           cwd=w, env=env, merge=True)
+            outcomes["withhold"] = "success" if held == 0 else "failure"
+            out += held_out
+        uploaded = step_if(upload_if, outcomes)
+        withheld = os.path.join(sc_dir, "withheld")
+        got.update(out=out, uploaded=uploaded, withheld=sorted(os.listdir(withheld)) if os.path.isdir(withheld) else [])
+        up_verdict = text_of(env["SC_VERDICT"]) if uploaded else ""
+        got["up_verdict"] = verdict_of(up_verdict, "") if up_verdict else None
+        got["up_md"] = verdict_of(text_of(os.path.join(report, "summary.md")), "sami-checks verdict: `") if uploaded else None
+        notices = [ln.split("::", 2)[2] for ln in out.splitlines() if ln.startswith("::notice title=sami-checks verdict::")]
+        got.update(notices=len(notices), notice=notices[0] if notices else "",
+                   notice_verdict=verdict_of(notices[0], "") if notices else None,
+                   ss_verdict=verdict_of(got["ss"], "sami-checks verdict: `"),
+                   output_verdict=verdict_of(got["output"], "verdict="))
+        # The planted modes leave files and directories read-only; the selftest's directory is removed whole.
+        for root, dirs, files in os.walk(w):
+            for n in dirs + files:
+                if not os.path.islink(os.path.join(root, n)):
+                    os.chmod(os.path.join(root, n), 0o755)
+        return got
 
     # Each case is a step of its own on its own copy, so they run side by side (4 at a time, the
-    # runner's cores): one after another they would add about 20 s to the plan job.
+    # runner's cores). A case is (planted, then run_step's keywords).
     planted_exit({})
-    step_cases = {"pass": ({},), "fail": ({set_a: "FAIL"},), "unknown": ({ck: "UNKNOWN"},),
-                  "fail and unknown": ({set_a: "FAIL", ck: "UNKNOWN"},), "dangling": ({}, True)}
+    fault = {set_a: "FAIL"}
+    step_cases = {"pass": ({}, {}), "fail": (fault, {}), "unknown": ({ck: "UNKNOWN"}, {}),
+                  "fail and unknown": ({set_a: "FAIL", ck: "UNKNOWN"}, {}), "dangling": ({}, {"dangling": True}),
+                  "long": ({}, {"long": True})}
     for what in ("results-json", "step-summary", "output"):
-        step_cases[what] = ({}, False, what)
-        step_cases[what + ", a fault"] = ({set_a: "FAIL"}, False, what)
+        step_cases[what] = ({}, {"unwritable": what})
+        step_cases[what + ", a fault"] = (fault, {"unwritable": what})
+    publish_faults = {
+        "notice-unwritable": [("stage/notice.json", "w", 0, "raise", 0)],
+        "notice-unreadable": [("stage/notice.json", "r", 0, "raise", 0)],
+        "verdict-unreadable": [("report/verdict.json", "r", 1, "raise", 0)],
+        "stage-crash": [("stage/notice.json", "w", 0, "crash", 0)],
+    }
+    for what, specs in publish_faults.items():
+        step_cases[what] = ({}, {"specs": specs})
+    step_cases["notice-unwritable, a fault"] = (fault, {"specs": publish_faults["notice-unwritable"]})
+    step_cases["stage-crash, a fault"] = (fault, {"specs": publish_faults["stage-crash"]})
+    # The fallback (a notice it cannot stage) cannot write summary.md, or crashes there.
+    step_cases["summary-unwritable in the fallback"] = ({}, {"specs": publish_faults["notice-unwritable"]
+                                                               + [("report/summary.md", "w", 0, "raise", 0)]})
+    fallback_crash = publish_faults["notice-unwritable"] + [("report/summary.md", "w", 0, "crash", 0)]
+    step_cases["fallback-crash"] = ({}, {"specs": fallback_crash})
+    step_cases["fallback-crash, a fault"] = (fault, {"specs": fallback_crash})
+    step_cases["md-read-crash, a fault"] = (fault, {"specs": [("report/summary.md", "r", 0, "crash", 0)]})
+    # The shell copies the staged reports into GitHub's files: a copy that fails partway.
+    for what in ("summary-partial", "output-partial"):
+        step_cases[what] = ({}, {"cat_plant": what})
+    # sc.py publish ends without a publication the shell can stand by: its marker cannot be written,
+    # or read; memory runs out after it; it is killed at it (alone, or with the step's shell).
+    for what, spec in (("status-unwritable", ("stage/published", "w", 0, "raise", 0)),
+                       ("marker-unreadable", ("stage/published", "w", 0, "lock", 0)),
+                       ("memory-error after the marker", ("stage/published", "w", 0, "memerr", 0)),
+                       ("killed at the marker", ("stage/published", "w", 0, "killself", 0)),
+                       ("killed with the shell at the marker", ("stage/published", "w", 0, "killall", 0))):
+        step_cases[what] = ({}, {"specs": [spec]})
+        step_cases[what + ", a fault"] = (fault, {"specs": [spec]})
+    # The step's recovery reads the verdict as sc.py publish does: a verdict.json cut after "FAIL"
+    # with no summary.md is no verdict; a summary that exited 1 with no verdict file and an Exit 1
+    # (FAIL) summary.md found a fault.
+    step_cases["truncated verdict and no summary.md, a fault"] = (fault, {"specs": [("stage/published", "w", 0, "wreck", 0)]})
+    step_cases["Markdown-only FAIL, killed at the marker"] = (fault, {"plant": "verdict-unwritable",
+                                                                      "specs": [("stage/published", "w", 0, "killself", 0)]})
+    # The publisher's own standard output plays no part on a clean pass or fail: it stages, and the
+    # shell writes the notice.
+    step_cases["publisher's stdout full"] = ({}, {"plant": "stdout-full"})
+    step_cases["publisher's stdout full, a fault"] = (fault, {"plant": "stdout-full"})
+    # The shell cannot write the notice (its standard output is full, or a pipe no one reads), or the
+    # staged notice was emptied after the marker: no publication, so the reason alone.
+    for what, kw in (("notice write fails, shell stdout full", {"shell_stdout": "full"}),
+                     ("notice write fails, shell stdout a broken pipe", {"shell_stdout": "broken-pipe"}),
+                     ("staged notice emptied", {"specs": [("stage/published", "w", 0, "empty-notice", 0)]}),
+                     ("staged notice cut to 40 bytes", {"specs": [("stage/published", "w", 0, "cut-notice", 0)]})):
+        step_cases[what] = ({}, kw)
+        step_cases[what + ", a fault"] = (fault, kw)
+    # A staged notice gone after the marker, with its digest (any verdict: the digest is always staged,
+    # so this is never the fallback's no-notice), or with a digest of "none" on a PASS: no publication.
+    # The shell reads the notice cut while the file stays whole: it hashes what it read, not the file.
+    for what, kw in (("staged notice removed", {"specs": [("stage/published", "w", 0, "remove-notice", 0)]}),
+                     ("notice read cut, file whole", {"cat_plant": "notice-read-cut"})):
+        step_cases[what] = ({}, kw)
+        step_cases[what + ", a fault"] = (fault, kw)
+        step_cases[what + ", unknown"] = ({ck: "UNKNOWN"}, kw)
+    step_cases["staged notice made none"] = ({}, {"specs": [("stage/published", "w", 0, "none-notice", 0)]})
+    # The recovery clears GitHub's files before anything else: a job output cut partway, and then a
+    # shell whose standard output is full (its recovery's own messages fail), or that is killed
+    # while sc.py verdict-of runs.
+    step_cases["output-partial, shell stdout full"] = ({}, {"cat_plant": "output-partial", "shell_stdout": "full"})
+    step_cases["output-partial, killed at verdict-of"] = ({}, {"cat_plant": "output-partial", "plant": "kill-at-verdict-of"})
+    step_cases["no verdict in the report, fail"] = (fault, {"before_withhold": "no-verdict"})
+    step_cases["report-readonly"] = ({}, {"plant": "report-readonly"})
+    for mode in ("summary-raises", "summary-killed", "summary-short", "summary-cut-unseen"):
+        step_cases[mode] = ({}, {"plant": mode})
+    for mode in ("summary-raises", "summary-killed", "summary-killed-cut", "summary-raises-early", "verdict-unwritable"):
+        step_cases[mode + ", a fault"] = (fault, {"plant": mode})
+    step_cases["cancelled after a pass"] = ({}, {"outcome": "cancelled"})
+    step_cases["fail, summary.md unreadable to the withholding step"] = (fault, {"before_withhold": "md-unreadable"})
+    step_cases["fail with a PASS verdict in a failure's text"] = ({}, {"fail_text": 'planted::expected {"verdict":"PASS"}'})
+    step_cases["fail, summary.md past 1 MiB"] = ({}, {"fail_text": "planted::" + "x" * 1_100_000})
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        ran = dict(zip(step_cases, pool.map(lambda a: run_step(*a), step_cases.values())))
-    check("summary step: the step ends with the summary's exit", {k: ran[k][0] for k in ("pass", "fail", "unknown", "fail and unknown")},
+        ran = dict(zip(step_cases, pool.map(lambda a: run_step(a[0], **a[1]), step_cases.values())))
+    check("summary step: the step ends with the summary's exit", {k: ran[k]["rc"] for k in ("pass", "fail", "unknown", "fail and unknown")},
           {"pass": 0, "fail": 1, "unknown": 2, "fail and unknown": 1})
-    rc, out = ran["dangling"][:2]
+    r = ran["dangling"]
     check("summary step: a result that cannot be opened ends the step 2, also after the results.json export fails",
-          (rc, "UNKNOWN: the summary stopped before its verdict" in out, "results.json" in out), (2, True, True))
-    # A report the step cannot write after the summary: a pass then reads UNKNOWN everywhere it can
-    # still be read (the verdict file, summary.md, the notice, the step summary when it was written)
-    # and ends 2, with an UNKNOWN annotation; a fault stays FAIL and 1.
-    got_unwritten = {}
-    for what in ("results-json", "step-summary", "output"):
-        rc, out, vf, md, ss, notice = ran[what]
-        got_unwritten[what] = (rc, vf, notice, "**Exit 2 (UNKNOWN)**: every row that ran passed, but" in md, "**Exit 0 (PASS)**" in md,
-                               "::error title=sami-checks summary::UNKNOWN: " in out)
-        got_unwritten[what + ", a fault"] = tuple(ran[what + ", a fault"][i] for i in (0, 2, 5))
-    want_pass = (2, "UNKNOWN", "UNKNOWN", True, False, True)
-    check("summary step: a report the step cannot write turns a pass into UNKNOWN, 2, and keeps a fault at 1", got_unwritten,
-          {"results-json": want_pass, "step-summary": want_pass, "output": want_pass,
-           "results-json, a fault": (1, "FAIL", "FAIL"), "step-summary, a fault": (1, "FAIL", "FAIL"), "output, a fault": (1, "FAIL", "FAIL")})
-    ss = ran["output"][4]
-    check("summary step: a job output it cannot write is named in the step summary written before it",
-          ("**Exit 0 (PASS)**" in ss, ss.rstrip().endswith("so no reader can see this pass. 2 is not the failure code.")), (True, True))
+          (r["rc"], "UNKNOWN: the summary stopped before its verdict" in r["out"], "results.json" in r["out"]), (2, True, True))
+
+    def readers(k):
+        """What each reader of step case K sees: (the exit, the verdict of sc-report's verdict.json, the
+        notices written, the notice's verdict, the step summary's verdict line's, the job output's, and
+        the verdict line's of sc-report's summary.md)."""
+        r = ran[k]
+        return (r["rc"], r["up_verdict"], r["notices"], r["notice_verdict"], r["ss_verdict"], r["output_verdict"], r["up_md"])
+
+    # Every reader agrees on one verdict, or reads none. sc.py publish stages every report
+    # (verdict.json, summary.md, the notice, the step summary's text, the job's output), reads each back
+    # and checks they agree, or stages the reason alone: UNKNOWN, or FAIL when the summary found a
+    # fault (its verdict file reads FAIL, or it exited 1 with no verdict file and its summary's Exit 1
+    # (FAIL) line), with no notice and no job output. It writes nothing GitHub reads: the shell copies
+    # the staged step summary and job output, then writes the notice, only once the publisher's marker
+    # and its exit agree; otherwise the shell publishes the reason alone, FAIL or UNKNOWN by the same
+    # rule (sc.py verdict-of). sc-report never uploads a verdict.json or summary.md that reads PASS, or
+    # no verdict, after a Summary step that did not pass.
+    want = {
+        "pass": (0, "PASS", 1, "PASS", "PASS", "PASS", "PASS"),
+        "results-json": (2, "UNKNOWN", 1, "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN"),
+        "results-json, a fault": (1, "FAIL", 1, "FAIL", "FAIL", "FAIL", "FAIL"),
+        # The shell cannot write the step summary, or the job's output: the reason alone, from the
+        # shell; a verdict.json and summary.md that read PASS are withheld.
+        "step-summary": (2, None, 0, None, None, None, None),
+        "step-summary, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "output": (2, None, 0, None, None, None, None),
+        "output, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "summary-partial": (2, None, 0, None, None, None, None),
+        "output-partial": (2, None, 0, None, None, None, None),
+        "notice-unwritable": (2, "UNKNOWN", 0, None, "UNKNOWN", None, "UNKNOWN"),
+        "notice-unwritable, a fault": (1, "FAIL", 0, None, "FAIL", None, "FAIL"),
+        "notice-unreadable": (2, "UNKNOWN", 0, None, "UNKNOWN", None, "UNKNOWN"),
+        "verdict-unreadable": (2, "UNKNOWN", 0, None, "UNKNOWN", None, "UNKNOWN"),
+        "stage-crash": (2, "UNKNOWN", 0, None, "UNKNOWN", None, "UNKNOWN"),
+        "stage-crash, a fault": (1, "FAIL", 0, None, "FAIL", None, "FAIL"),
+        # summary.md cannot be written in the fallback: it is removed, and the reason is the step summary.
+        "summary-unwritable in the fallback": (2, "UNKNOWN", 0, None, "UNKNOWN", None, None),
+        # The fallback crashes: the reason alone, from the shell; the stale summary.md is withheld.
+        "fallback-crash": (2, "UNKNOWN", 0, None, None, None, None),
+        "fallback-crash, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        # Nothing in the report can be rewritten or removed, and so neither moved: no upload.
+        "report-readonly": (2, None, 0, None, "UNKNOWN", None, None),
+        "summary-raises": (2, "UNKNOWN", 1, "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN"),
+        "summary-killed": (2, "UNKNOWN", 1, "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN"),
+        # summary.md took the summary only up to its PASS exit line, and the verdict file reads UNKNOWN.
+        "summary-short": (2, "UNKNOWN", 1, "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN"),
+        # summary.md cut inside its verdict line, unseen by the summary, whose verdict file reads PASS.
+        "summary-cut-unseen": (2, "UNKNOWN", 1, "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN"),
+        "summary-raises, a fault": (1, "FAIL", 1, "FAIL", "FAIL", "FAIL", "FAIL"),
+        "summary-killed, a fault": (1, "FAIL", 1, "FAIL", "FAIL", "FAIL", "FAIL"),
+        "summary-killed-cut, a fault": (1, "FAIL", 1, "FAIL", "FAIL", "FAIL", "FAIL"),
+        # summary.md is empty and cannot be repaired: it is removed, and the FAIL stands.
+        "summary-raises-early, a fault": (1, "FAIL", 0, None, "FAIL", None, None),
+        "verdict-unwritable, a fault": (1, None, 0, None, "FAIL", None, "FAIL"),
+        # The verdict file and summary.md that read PASS are withheld; results.json is uploaded.
+        "cancelled after a pass": (0, None, 1, "PASS", "PASS", "PASS", None),
+        # The withholding step cannot read summary.md, so it cannot verify the report: no upload.
+        "fail, summary.md unreadable to the withholding step": (1, None, 1, "FAIL", "FAIL", "FAIL", None),
+        "fail with a PASS verdict in a failure's text": (1, "FAIL", 1, "FAIL", "FAIL", "FAIL", "FAIL"),
+        "fail, summary.md past 1 MiB": (1, "FAIL", 1, "FAIL", "FAIL", "FAIL", "FAIL"),
+        # No publication the shell can stand by: the reason alone, from the shell, under the FAIL the
+        # summary found, else as UNKNOWN; nothing GitHub reads holds the staged reports.
+        "status-unwritable": (2, None, 0, None, None, None, None),
+        "status-unwritable, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "marker-unreadable": (2, None, 0, None, None, None, None),
+        "marker-unreadable, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "memory-error after the marker": (2, None, 0, None, None, None, None),
+        "memory-error after the marker, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "killed at the marker": (2, None, 0, None, None, None, None),
+        "killed at the marker, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        # The step's shell is killed too (-9): GitHub's files are as the step found them, empty.
+        "killed with the shell at the marker": (-9, None, 0, None, None, None, None),
+        "killed with the shell at the marker, a fault": (-9, "FAIL", 0, None, None, None, "FAIL"),
+        "truncated verdict and no summary.md, a fault": (2, None, 0, None, None, None, None),
+        "Markdown-only FAIL, killed at the marker": (1, None, 0, None, None, None, "FAIL"),
+        "publisher's stdout full": (0, "PASS", 1, "PASS", "PASS", "PASS", "PASS"),
+        "publisher's stdout full, a fault": (1, "FAIL", 1, "FAIL", "FAIL", "FAIL", "FAIL"),
+        # A crash before anything but the verdict file was read keeps the FAIL it reads.
+        "md-read-crash, a fault": (1, "FAIL", 0, None, "FAIL", None, "FAIL"),
+        # A verdict.json and summary.md that carry no verdict are withheld too.
+        "no verdict in the report, fail": (1, None, 1, "FAIL", "FAIL", "FAIL", None),
+        "notice write fails, shell stdout full": (2, None, 0, None, None, None, None),
+        "notice write fails, shell stdout full, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "notice write fails, shell stdout a broken pipe": (2, None, 0, None, None, None, None),
+        "notice write fails, shell stdout a broken pipe, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "staged notice emptied": (2, None, 0, None, None, None, None),
+        "staged notice emptied, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "staged notice cut to 40 bytes": (2, None, 0, None, None, None, None),
+        "staged notice cut to 40 bytes, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "staged notice removed": (2, None, 0, None, None, None, None),
+        "staged notice removed, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "staged notice removed, unknown": (2, "UNKNOWN", 0, None, None, None, "UNKNOWN"),
+        "notice read cut, file whole": (2, None, 0, None, None, None, None),
+        "notice read cut, file whole, a fault": (1, "FAIL", 0, None, None, None, "FAIL"),
+        "notice read cut, file whole, unknown": (2, "UNKNOWN", 0, None, None, None, "UNKNOWN"),
+        "staged notice made none": (2, None, 0, None, None, None, None),
+        "output-partial, shell stdout full": (2, None, 0, None, None, None, None),
+        # The step's shell is killed after the recovery cleared GitHub's files: they stay empty.
+        "output-partial, killed at verdict-of": (-9, None, 0, None, None, None, None),
+    }
+    check("summary step: every reader agrees on one verdict, or reads none", {k: readers(k) for k in want}, want)
+    check("summary step: what sc-report uploads, and what the withholding step moved",
+          {k: (ran[k]["uploaded"], ran[k]["withheld"]) for k in ("pass", "cancelled after a pass", "fallback-crash",
+                                                                 "report-readonly", "fail with a PASS verdict in a failure's text",
+                                                                 "fail, summary.md unreadable to the withholding step",
+                                                                 "no verdict in the report, fail", "killed at the marker",
+                                                                 "killed with the shell at the marker",
+                                                                 "truncated verdict and no summary.md, a fault")},
+          {"pass": (True, []), "cancelled after a pass": (True, ["summary.md", "verdict.json"]),
+           "fallback-crash": (True, ["summary.md"]), "report-readonly": (False, []),
+           "fail with a PASS verdict in a failure's text": (True, []),
+           "fail, summary.md unreadable to the withholding step": (False, []),
+           "no verdict in the report, fail": (True, ["summary.md", "verdict.json"]),
+           "killed at the marker": (True, ["summary.md", "verdict.json"]),
+           "killed with the shell at the marker": (True, ["summary.md", "verdict.json"]),
+           "truncated verdict and no summary.md, a fault": (True, ["verdict.json"])})
+    # The reason is named, a pass made UNKNOWN says every row passed, and a fault found stands.
+    check("summary step: a report the step cannot write turns a pass into UNKNOWN, naming it, in summary.md",
+          ("**Exit 2 (UNKNOWN)**: every row that ran passed, but" in ran["results-json"]["md"],
+           "**Exit 0 (PASS)**" in ran["results-json"]["md"],
+           "::error title=sami-checks summary::UNKNOWN: " in ran["results-json"]["out"]), (True, False, True))
+    check("summary step: a job output or step summary the shell cannot write is named in the step summary",
+          {k: ("**Exit 0 (PASS)**" in ran[k]["ss"], "the staged step summary or job output could not be published" in ran[k]["ss"])
+           for k in ("output", "summary-partial", "output-partial")},
+          {k: (False, True) for k in ("output", "summary-partial", "output-partial")})
+    check("summary step: a job output or step summary the shell cannot write is named in the step's output",
+          {k: "::error title=sami-checks summary::UNKNOWN: the staged step summary or job output could not be published"
+              in ran[k]["out"] for k in ("step-summary", "output", "summary-partial", "output-partial")},
+          {k: True for k in ("step-summary", "output", "summary-partial", "output-partial")})
+    check("summary step: a notice the shell cannot write, or an emptied one, is named in the step summary",
+          {k: ("**Exit 2 (UNKNOWN)**" in ran[k]["ss"], "notice" in ran[k]["ss"])
+           for k in ("notice write fails, shell stdout full", "notice write fails, shell stdout a broken pipe",
+                     "staged notice emptied", "staged notice cut to 40 bytes", "staged notice removed",
+                     "notice read cut, file whole", "staged notice made none")},
+          {k: (True, True) for k in ("notice write fails, shell stdout full", "notice write fails, shell stdout a broken pipe",
+                                     "staged notice emptied", "staged notice cut to 40 bytes", "staged notice removed",
+                                     "notice read cut, file whole", "staged notice made none")})
+    check("summary step: the faults above are named",
+          ("planted: a crash at stage/notice.json" in ran["stage-crash"]["out"],
+           "sc.py publish did not finish" in ran["fallback-crash"]["out"],
+           "outside its contract" in ran["summary-raises"]["out"], "exit 143" in ran["summary-killed"]["out"],
+           "the fault it found stands" in ran["summary-raises, a fault"]["out"],
+           "the fault it found stands" in ran["verdict-unwritable, a fault"]["out"],
+           "the fault it found stands" in ran["summary-raises-early, a fault"]["out"],
+           "**Exit 1 (FAIL)**" in ran["summary-killed, a fault"]["ss"],
+           "**Exit 1 (FAIL)**" in ran["summary-killed-cut, a fault"]["ss"],
+           "**Exit 0 (PASS)**" in ran["summary-short"]["ss"]),
+          (True, True, True, True, True, True, True, True, True, False))
+    # The step's own recovery, when sc.py publish did not finish, names it and keeps a FAIL found.
+    unfinished = ("status-unwritable", "marker-unreadable", "memory-error after the marker", "killed at the marker")
+    check("summary step: a publication that did not finish is named, and a FAIL found stands in the step summary",
+          {k: ("sc.py publish did not finish" in ran[k]["out"], "**Exit 1 (FAIL)**" in ran[k]["ss"],
+               "**Exit 2 (UNKNOWN)**" in ran[k]["ss"])
+           for k in unfinished + tuple(f"{u}, a fault" for u in unfinished)
+           + ("fallback-crash, a fault", "Markdown-only FAIL, killed at the marker", "truncated verdict and no summary.md, a fault")},
+          {**{k: (True, False, True) for k in unfinished},
+           **{f"{u}, a fault": (True, True, False) for u in unfinished}, "fallback-crash, a fault": (True, True, False),
+           "Markdown-only FAIL, killed at the marker": (True, True, False),
+           "truncated verdict and no summary.md, a fault": (True, False, True)})
+    # The reason alone after a fault found keeps the summary's body under it (its failures).
+    check("summary step: the reason alone after a fault found keeps the summary's body",
+          ("## sami checks of" in ran["notice-unwritable, a fault"]["ss"],
+           "planted::fault" in ran["notice-unwritable, a fault"]["ss"]), (True, True))
+    # A summary.md past 1 MiB reaches the step summary cut under it, through the staging's own check.
+    big = ran["fail, summary.md past 1 MiB"]
+    check("summary step: a summary.md past 1 MiB is published cut under the runner's limit, naming where the rest is",
+          (len(big["md"].encode()) > 1 << 20, 0 < len(big["ss"].encode()) <= 1 << 20, "sc-report" in big["ss"]),
+          (True, True, True))
+    # GitHub's destinations are bounded: the job's output carries the notice's fields (a job output is
+    # limited to 1 MB), and a step summary over STEP_SUMMARY_LIMIT bytes (the runner attaches none
+    # over 1 MiB) keeps its verdict as the notice's fields, says where the rest is, and is cut there.
+    check("summary step: the job's output is the notice's fields, also for a verdict past the notice's cut",
+          {k: ran[k]["output"] == f"verdict={ran[k]['notice']}\n" for k in ("pass", "long", "fail")},
+          {"pass": True, "long": True, "fail": True})
+    bound = globals().get("step_summary_text")
+    long_md, long_rec = ran["long"]["md"], json.loads(ran["long"]["verdict_file"] or "{}")
+    cut = bound(long_md, long_rec, 3000) if bound else ""
+    check("summary step: a step summary past its bound keeps its verdict and exit line, says where the rest is, and fits",
+          (bound(long_md, long_rec, 10 << 20) == long_md if bound else None, len(cut.encode()) <= 3000,
+           verdict_of(cut, "sami-checks verdict: `"), "**Exit 1 (FAIL)**" in cut, "sc-report" in cut),
+          (True, True, "FAIL", True, True))
+    # sc.py verdict-of reads the verdict as sc.py publish does, also when summary.md's exit line comes
+    # after a verdict line of more than 8 MiB (as the summary writes them) and there is no verdict file.
+    big_sc = tempfile.mkdtemp(prefix="big-md-", dir=d)
+    os.makedirs(os.path.join(big_sc, "report"))
+    with open(os.path.join(big_sc, "report", "summary.md"), "w") as f:
+        f.write('sami-checks verdict: `{"commit":"c","verdict":"FAIL","rows":{},"pad":"' + "x" * (8 << 20) + '"}`\n\n'
+                "**Exit 1 (FAIL)**: it found a fault: these rows read FAIL: `set-runner`.\n")
+    v_rc, v_out, _ = run_capped([sys.executable, os.path.abspath(__file__), "verdict-of", "1", big_sc])
+    p_rc, _, _ = run_capped([sys.executable, os.path.abspath(__file__), "publish", "1", big_sc])
+    check("verdict-of: a summary.md whose exit line follows a verdict line past 8 MiB reads FAIL, as sc.py publish reads it",
+          (v_rc, v_out, p_rc), (0, "FAIL\n", 11))
+    # A notice past the runner's cut (a PASS notice made 4,097 characters by a long commit) is not
+    # staged: the step publishes the reason alone, named once.
+    over = run_step({}, commit="selftest" + "x" * (4097 - len(ran["pass"]["notice"])))
+    check("summary step: a notice past the runner's cut is not published, and the reason is named once",
+          ((over["rc"], over["up_verdict"], over["notices"], over["ss_verdict"], over["output_verdict"]),
+           over["out"].count("the verdict notice is 4,097 characters, over the 4,096 characters"),
+           "could not be read back" in over["out"]),
+          ((2, "UNKNOWN", 0, "UNKNOWN", None), 1, False))
+    # The runner keeps the first 4,096 characters of an annotation message (actions/runner
+    # src/Runner.Worker/ExecutionContext.cs:143 and 810-812 at 55f52e57), and a cut notice does not
+    # parse. A verdict whose whole form is longer still makes a notice within the cut, holding
+    # verdict.json's commit, verdict, subset and rows (the rows are what the runner-retry decider
+    # reads); the whole verdict stays in verdict.json and the step summary.
+    r = ran["long"]
+    whole, notice = r["verdict_file"], r["notice"]
+    rec = json.loads(whole) if whole else {}
+    try:
+        said = json.loads(notice[:4096])
+    except ValueError:
+        said = None
+    check("summary step: a verdict past the runner's 4,096-character cut makes a notice within it that reads the "
+          "verdict's commit, verdict, subset and rows, and the step summary keeps the whole verdict",
+          (r["rc"], len(whole) > 4096, len(rec.get("first_seen") or []) >= LONG_FAILURES, len(notice) <= 4096, said,
+           f"sami-checks verdict: `{whole.strip()}`" in r["ss"]),
+          (1, True, True, True, {k: rec.get(k) for k in ("commit", "verdict", "subset", "rows")}, True))
     # A unit two jobs reported is UNKNOWN.
     json.dump(result("checkts", "check:ts", "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "dup.json"), "w"))
     rc, out = summary()
@@ -7333,8 +8368,12 @@ def main(argv):
         cmd_platforms(*a)
     elif c == "summary":
         sys.exit(summary_main(a))
-    elif c == "unreadable-pass":
-        cmd_unreadable_pass(*a)
+    elif c == "publish":
+        cmd_publish(*a)
+    elif c == "withhold":
+        cmd_withhold(*a)
+    elif c == "verdict-of":
+        cmd_verdict_of(*a)
     elif c == "skip-forms":
         print(json.dumps(cmd_skip_forms(*a)))
     elif c == "skip-lines":
