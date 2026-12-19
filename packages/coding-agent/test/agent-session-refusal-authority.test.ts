@@ -1166,6 +1166,25 @@ describe("side calls while a run that accepted its refusal unwinds", () => {
 		expect(lastRequestCounts(h.provider.sent(), [AUTOMATIC, HELD_TURN])).toEqual([1, 1]);
 	});
 
+	// Failure mode: a person's continue while the refused run unwinds, with only held input queued, ties its release to
+	// that input, which nothing takes while it is held: the interrupt starts no run, and the held input waits.
+	it("lets a person's resume while the refused run unwinds start a run that carries the held input once", async () => {
+		const { h, running, unwind } = await startUnwindingRefusedRun();
+		await h.s.sendUserMessage(HELD_TEXT);
+		const afterDenial = h.provider.requests.length;
+		const resuming = h.s.resume({ origin: "outside" });
+		await scheduler.yield();
+		unwind.resolve();
+		await resuming;
+		await running;
+		await h.settle();
+		const fresh = h.provider.requests.slice(afterDenial).map(request => request.messages);
+		expect({
+			resumed: fresh.length > 0,
+			carried: lastRequestCounts(fresh, [HELD_TEXT]),
+		}).toEqual({ resumed: true, carried: [1] });
+	});
+
 	// Failure mode: a cache-warming replay scheduled before the run accepted its refusal is a model call no request
 	// asked for; its timer fires while the refused run unwinds and the replay goes out.
 	it("sends no cache-warming replay scheduled before the refusal while the refused run unwinds", async () => {
@@ -1547,5 +1566,187 @@ describe("an abort right after a retry drops the refused reply", () => {
 
 		await personPrompt(h);
 		expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN])).toEqual([1, 1]);
+	});
+});
+
+describe("the release an explicit follow-up asks for while a refusal is in force", () => {
+	const NOTE = "MCP notice queued after the refusal";
+	const JOB_RESULT = "Job result that arrived after the follow-up";
+	const FIRST = "First explicit follow-up";
+	const SECOND = "Second explicit follow-up";
+
+	/** {@link seedHeld}, plus an MCP notice (a yield kind that is not outside input) the refusal holds. */
+	async function seedHeldWithNotice(h: Harness): Promise<number> {
+		h.s.yieldQueue.register<string>("note", {
+			build: entries => ({
+				role: "custom",
+				customType: "note",
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const afterSeed = await seedHeld(h);
+		h.s.yieldQueue.enqueue("note", NOTE);
+		await h.settle();
+		return afterSeed;
+	}
+
+	/** Delivers a job's result, which starts a run of its own; resolves with every request since `from`. */
+	async function jobResultRun(h: Harness, from: number): Promise<string[]> {
+		h.s.yieldQueue.register<string>("job-result", {
+			build: entries => ({
+				role: "custom",
+				customType: "job-result",
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+			outside: true,
+		});
+		const ended = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "agent_end") ended.resolve();
+		});
+		await h.s.yieldQueue.enqueueWithReceipt("job-result", JOB_RESULT);
+		await ended.promise;
+		unsubscribe();
+		await h.settle();
+		return h.provider.requests.slice(from).map(request => request.messages);
+	}
+
+	/** Whether no request of `sent` carries held input before the first one that carries any of `explicit`. */
+	function heldOnlyFromTheTake(sent: readonly string[], explicit: string[]): boolean {
+		const take = sent.findIndex(messages => explicit.some(text => messages.includes(text)));
+		const held = sent.findIndex(messages => [HELD_TEXT, HELD_TURN, NOTE].some(text => messages.includes(text)));
+		return take >= 0 && held >= take;
+	}
+
+	// Failure mode: the release outlives the follow-up that asked for it: withdrawn before its run, the follow-up leaves
+	// the release to whichever run takes the queue next (the drain it scheduled, a job's result), which carries the held
+	// input with no explicit input in it; the drain's run also ends the refusal, so an unmarked prompt starts a model call.
+	it("is spent when the follow-up is withdrawn before its run: no run carries the held input until the next explicit prompt", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		await h.s.followUp(ENTRY, undefined, { origin: "outside" });
+		expect(h.s.removeQueuedMessage(ENTRY, "followUp")).toBe(true);
+		await h.settle();
+		expect(h.provider.requests.length).toBe(afterSeed);
+		await h.s.prompt(AUTOMATIC);
+		await h.settle();
+		expect(h.provider.requests.length).toBe(afterSeed);
+
+		const jobRun = await jobResultRun(h, afterSeed);
+		expect({
+			requests: jobRun.length,
+			job: mentions(jobRun, JOB_RESULT),
+			heldText: mentions(jobRun, HELD_TEXT),
+			heldTurn: mentions(jobRun, HELD_TURN),
+			notice: mentions(jobRun, NOTE),
+		}).toEqual({ requests: 1, job: true, heldText: false, heldTurn: false, notice: false });
+
+		await personPrompt(h);
+		expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN, NOTE])).toEqual([1, 1, 1]);
+	});
+
+	// Failure mode: the follow-up's drain releases at its claim instead of at its take of the follow-up, so after an abort
+	// stopped the first claim, the drain that runs sends the held input in a request before the follow-up's.
+	it("stays with the follow-up when an abort stops its drain at the claim: the run that takes the follow-up carries the held input once, after it", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		const runsBefore = h.runs();
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const applyPendingPrompt = h.s.applyPendingPrompt.bind(h.s);
+		let held = false;
+		vi.spyOn(h.s, "applyPendingPrompt").mockImplementation(async reason => {
+			if (reason === "stored prompt first request" && !held) {
+				held = true;
+				reached.resolve();
+				await gate.promise;
+			}
+			return applyPendingPrompt(reason);
+		});
+		await h.s.followUp(ENTRY, undefined, { origin: "outside" });
+		await reached.promise;
+		const aborting = h.s.abort();
+		gate.resolve();
+		await aborting;
+		await h.settle();
+		const afterAbort = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			runs: h.runs() - runsBefore,
+			heldOnlyFromTheTake: heldOnlyFromTheTake(afterAbort, [ENTRY]),
+			carried: lastRequestCounts(afterAbort, [ENTRY, HELD_TEXT, HELD_TURN, NOTE]),
+		}).toEqual({ runs: 1, heldOnlyFromTheTake: true, carried: [1, 1, 1, 1] });
+
+		const jobRun = await jobResultRun(h, afterSeed);
+		expect(lastRequestCounts(jobRun, [JOB_RESULT, ENTRY, HELD_TEXT, HELD_TURN, NOTE])).toEqual([1, 1, 1, 1, 1]);
+	});
+
+	// Failure mode: a follow-up sent while the first follow-up's claim waits on a dequeue hook that then throws joins
+	// that claim's release: the drain after the failure sends the held input before it takes any explicit input, or the
+	// failed claim's hold keeps the later follow-up from any run.
+	it("sends a follow-up that arrived during a failed claim in the run that takes it, which carries the held input once, after it", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let armed = true;
+		h.s.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (!armed) return;
+			armed = false;
+			entered.resolve();
+			await gate.promise;
+			throw new Error("dequeue hook failed");
+		});
+		await h.s.followUp(FIRST, undefined, { origin: "outside" });
+		await entered.promise;
+		await h.s.followUp(SECOND, undefined, { origin: "outside" });
+		gate.resolve();
+		await h.settle();
+		await scheduler.wait(20);
+		await h.settle();
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			heldOnlyFromTheTake: heldOnlyFromTheTake(sent, [FIRST, SECOND]),
+			carried: lastRequestCounts(sent, [FIRST, SECOND, HELD_TEXT, HELD_TURN, NOTE]),
+		}).toEqual({ heldOnlyFromTheTake: true, carried: [1, 1, 1, 1, 1] });
+	});
+
+	// Guard: a refusal made while the first follow-up's claim dequeues goes to the session's record, the only record the
+	// agent reads; it takes no authority from a follow-up sent after it, whose run still starts and carries it.
+	it("keeps the authority of a follow-up sent while a dequeue hook refuses the first one's claim", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterRefusal = h.provider.requests.length;
+		const refused = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let armed = true;
+		h.s.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (!armed) return;
+			armed = false;
+			h.s.primaryRunRefusalRecorder()(new RangeError("dequeue refused"));
+			refused.resolve();
+			await gate.promise;
+			throw new Error("dequeue hook failed");
+		});
+		await h.s.followUp(FIRST, undefined, { origin: "outside" });
+		await refused.promise;
+		await h.s.followUp(SECOND, undefined, { origin: "outside" });
+		gate.resolve();
+		await h.settle();
+		await scheduler.wait(20);
+		await h.settle();
+		const sent = h.provider.requests.slice(afterRefusal).map(request => request.messages);
+		expect({ second: mentions(sent, SECOND), counts: lastRequestCounts(sent, [FIRST, SECOND]) }).toEqual({
+			second: true,
+			counts: [1, 1],
+		});
 	});
 });
