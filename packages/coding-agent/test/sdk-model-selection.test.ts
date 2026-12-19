@@ -2234,7 +2234,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 										shape.expected === "provider disabled"
 											? "none, provider disabled"
 											: `${chainEntry}, ${shape.expected}`,
-									aliasPaths: spelling.target.startsWith("@") || (shape.emptyChain && spelling.target === "default"),
+									aliasPaths:
+										spelling.target.startsWith("@") || (shape.emptyChain && spelling.target === "default"),
 								}),
 							),
 						),
