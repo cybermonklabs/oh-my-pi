@@ -674,6 +674,16 @@ fn lines_tried(stderr: &str, program: &str) -> usize {
 		.count()
 }
 
+/// The number of lines of `stderr` that are `marker` alone: the lines a
+/// trap, alias or function that echoes `marker` wrote. A count of `marker`
+/// anywhere in `stderr` also counts it in the lines `-t` traced, whose
+/// program path ([`sh_at_a_long_path`]) holds a temporary directory's random
+/// name, which can hold `marker` (`.tmpDBGWJU` once).
+#[cfg(target_os = "linux")]
+fn lines_said(stderr: &str, marker: &str) -> usize {
+	stderr.lines().filter(|line| *line == marker).count()
+}
+
 /// No function of the caller's runs in the commands xargs runs, as no
 /// function of a shell runs in a real xargs' children: not one named `exec`,
 /// `builtin` or `command` in place of the words a callout generates
@@ -698,7 +708,7 @@ async fn no_function_of_the_callers_runs_for_the_words_xargs_generates() {
 		let ran = run(&mut s, &format!("{function}; xargs -t -a words {sh} {SHOW_ARGS}")).await;
 		let tried = lines_tried(&ran.stderr, &sh);
 		assert!(tried > 2, "{function}: no line was refused and split: {tried} tried");
-		let side = ran.stderr.matches("SIDE").count();
+		let side = lines_said(&ran.stderr, "SIDE");
 		assert_eq!((ran.status, side), (0, 0), "{function}: the function ran: {}", ran.stderr);
 		assert!(
 			lines_run(&ran.stdout).concat() == words,
@@ -801,7 +811,7 @@ async fn the_words_a_callout_generates_take_no_alias_or_disabled_builtin() {
 			.filter(|line| line.starts_with(&format!("{wrapper}{sh}")))
 			.count();
 		assert!(tried > 2, "alias {alias}: no line was refused and split: {tried} tried");
-		let side = ran.stderr.matches("SIDE").count();
+		let side = lines_said(&ran.stderr, "SIDE");
 		assert_eq!((ran.status, side), (0, 0), "alias {alias} ran: {}", ran.stderr);
 		assert!(
 			lines_run(&ran.stdout).concat() == words,
@@ -2073,7 +2083,7 @@ async fn the_callers_debug_and_err_traps_do_not_run_in_xargs_commands() {
 	let ran = run(&mut session_in(dir.path(), &[]), &refused).await;
 	let tried = lines_tried(&ran.stderr, &sh);
 	assert!(tried > 2, "no line was refused and split: {tried} tried");
-	assert_eq!((ran.status, ran.stderr.matches("DBG").count()), (0, 1), "{}", ran.stderr);
+	assert_eq!((ran.status, lines_said(&ran.stderr, "DBG")), (0, 1), "{}", ran.stderr);
 	assert!(
 		lines_run(&ran.stdout).concat() == words,
 		"the arguments did not each run once, in order"
