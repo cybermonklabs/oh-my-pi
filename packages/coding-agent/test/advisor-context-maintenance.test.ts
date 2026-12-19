@@ -463,8 +463,15 @@ describe("AgentSession advisor context maintenance", () => {
 		advisor.setModel(advisorMock);
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisorMock, fallbackMock]);
 		// Unlike the recovery-branch harness, the advisor holds usable credentials
-		// so maintenance runs the LLM summarization compaction path.
-		const getApiKey = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		// so maintenance runs the LLM summarization compaction path. Only the mocks
+		// hold one: the advisor role's catalog model (anthropic/claude-sonnet-4-5) is
+		// a compaction candidate too, and with a key its summary would go to the real
+		// API.
+		const getApiKey = vi
+			.spyOn(modelRegistry, "getApiKey")
+			.mockImplementation(async model =>
+				[primaryMock, advisorMock, fallbackMock].includes(model as MockModel) ? "test-key" : undefined,
+			);
 
 		// Two accumulated turns so compaction has older history to summarize while
 		// retaining the most recent one (a single message would be fully retained,
