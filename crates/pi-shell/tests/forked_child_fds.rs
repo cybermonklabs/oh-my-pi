@@ -5,6 +5,7 @@
 
 #![cfg(unix)]
 
+mod fifo_support;
 mod pty_support;
 mod real_bash;
 mod zsh_oracle;
@@ -16,6 +17,8 @@ use std::{
 	sync::mpsc,
 	time::Duration,
 };
+
+use fifo_support::{FifoFailure, FifoReader, Signals};
 
 /// A wait that only names a hang: every event here comes within
 /// milliseconds when it comes at all.
@@ -193,7 +196,10 @@ fn a_child_waiting_in_a_fifo_open_holds_no_other_jobs_pipe() {
 /// an fd an earlier redirection opened), `<&-` and `>&-`, a here-document,
 /// a here-string, a process substitution, and a function's redirections.
 /// Every background command waits in a FIFO open (so the child applies its
-/// redirections itself) until the foreground opens the other end. The
+/// redirections itself) until the other end opens: the test's reader
+/// ([`FifoReader`], for a row that calls `eof`), which opens only once `eof`
+/// says the launch has returned ([`EOF_WAIT`]) and whose bytes are wanted
+/// exactly (the third field), or the shell's own `exec 6>`. The
 /// function rows name their programs through `PATH`: an absolute path in a
 /// background function whose open waits is reported not found, a separate
 /// defect with its own fix. The `>&-` row asks whether fd 1 is closed with
@@ -201,62 +207,73 @@ fn a_child_waiting_in_a_fifo_open_holds_no_other_jobs_pipe() {
 /// `/bin/sh`: a write there would not do, since a failed `echo` keeps its
 /// bytes in the stdio buffer of macOS's `/bin/sh` (bash 3.2), and its next
 /// write to fd 1 sends them out.
-const ROWS: &[(&str, &str, &str)] = &[
+const ROWS: &[(&str, &str, Option<&str>, &str)] = &[
 	(
 		"dup 3<&4",
-		r#"exec 4< "$D/in"; /bin/sh -c 'cat <&3' 3<&4 > "$D/fifo" & cat "$D/fifo"; wait"#,
-		"in-text\n",
+		r#"exec 4< "$D/in"; /bin/sh -c 'cat <&3' 3<&4 > "$D/fifo" & eof; wait"#,
+		Some("in-text\n"),
+		"",
 	),
 	(
 		"dup 2>&1",
-		r#"/bin/sh -c 'echo out; echo err >&2' > "$D/fifo" 2>&1 & cat "$D/fifo"; wait"#,
-		"out\nerr\n",
+		r#"/bin/sh -c 'echo out; echo err >&2' > "$D/fifo" 2>&1 & eof; wait"#,
+		Some("out\nerr\n"),
+		"",
 	),
 	(
 		"dup >&5",
 		r#"exec 5> "$D/five"; /bin/sh -c 'echo five' >&5 < "$D/fifo" & exec 6> "$D/fifo"; wait; exec 6>&-; cat "$D/five""#,
+		None,
 		"five\n",
 	),
 	(
 		"dup from an earlier redirection",
-		r#"/bin/sh -c 'cat <&4' 3< "$D/in" 4<&3 > "$D/fifo" & cat "$D/fifo"; wait"#,
-		"in-text\n",
+		r#"/bin/sh -c 'cat <&4' 3< "$D/in" 4<&3 > "$D/fifo" & eof; wait"#,
+		Some("in-text\n"),
+		"",
 	),
 	(
 		"<&-",
-		r#"/bin/sh -c 'if read -r v 2>/dev/null; then echo read; else echo closed; fi' <&- > "$D/fifo" & cat "$D/fifo"; wait"#,
-		"closed\n",
+		r#"/bin/sh -c 'if read -r v 2>/dev/null; then echo read; else echo closed; fi' <&- > "$D/fifo" & eof; wait"#,
+		Some("closed\n"),
+		"",
 	),
 	(
 		"fd 3 opened after the FIFO open",
-		r#"/bin/sh -c 'cat <&3' > "$D/fifo" 3< "$D/in" & cat "$D/fifo"; wait"#,
-		"in-text\n",
+		r#"/bin/sh -c 'cat <&3' > "$D/fifo" 3< "$D/in" & eof; wait"#,
+		Some("in-text\n"),
+		"",
 	),
 	(
 		">&-",
 		r#"/bin/sh -c 'if (exec 3>&1) 2>&-; then echo open >&2; else echo closed >&2; fi' >&- 2> "$D/err" < "$D/fifo" & exec 6> "$D/fifo"; wait; exec 6>&-; cat "$D/err""#,
+		None,
 		"closed\n",
 	),
 	(
 		"here-document",
-		"/bin/cat <<'EOF' > \"$D/fifo\" &\nheredoc\nEOF\ncat \"$D/fifo\"; wait",
-		"heredoc\n",
+		"/bin/cat <<'EOF' > \"$D/fifo\" &\nheredoc\nEOF\neof; wait",
+		Some("heredoc\n"),
+		"",
 	),
-	("here-string", r#"/bin/cat <<< herestring > "$D/fifo" & cat "$D/fifo"; wait"#, "herestring\n"),
+	("here-string", r#"/bin/cat <<< herestring > "$D/fifo" & eof; wait"#, Some("herestring\n"), ""),
 	(
 		"process substitution",
-		r#"/bin/sh -c 'cat <&3' 3< <(echo procsub) > "$D/fifo" & cat "$D/fifo"; wait"#,
-		"procsub\n",
+		r#"/bin/sh -c 'cat <&3' 3< <(echo procsub) > "$D/fifo" & eof; wait"#,
+		Some("procsub\n"),
+		"",
 	),
 	(
 		"a function's redirections",
-		r#"g() { sh -c 'cat <&3'; } 3< "$D/in"; g > "$D/fifo" & cat "$D/fifo"; wait"#,
-		"in-text\n",
+		r#"g() { sh -c 'cat <&3'; } 3< "$D/in"; g > "$D/fifo" & eof; wait"#,
+		Some("in-text\n"),
+		"",
 	),
 	(
 		"a function call's redirections",
-		r#"f() { cat; }; f < "$D/in" > "$D/fifo" & cat "$D/fifo"; wait"#,
-		"in-text\n",
+		r#"f() { cat; }; f < "$D/in" > "$D/fifo" & eof; wait"#,
+		Some("in-text\n"),
+		"",
 	),
 ];
 
@@ -364,10 +381,123 @@ fn processes(group: libc::pid_t) -> String {
 	}
 }
 
-/// Elsewhere: no `/proc` to read.
+/// Elsewhere (macOS): no `/proc`, so the group's processes come from `ps`,
+/// and each one's innermost kernel call (the `libsystem_kernel` frames of a
+/// one-second `sample`: `open`, `read`, `__wait4`...), so a hang names the
+/// call each process waits in. `UNKNOWN` where they cannot be read, never an
+/// empty list.
 #[cfg(not(target_os = "linux"))]
 fn processes(group: libc::pid_t) -> String {
-	format!("UNKNOWN: no /proc here to list group {group}")
+	use std::fmt::Write as _;
+
+	let Ok(ps) = Command::new("ps")
+		.args(["-axo", "pid=,ppid=,pgid=,stat=,command="])
+		.stdin(Stdio::null())
+		.output()
+	else {
+		return format!("UNKNOWN: ps did not run to list group {group}");
+	};
+	let mut out = String::new();
+	for line in String::from_utf8_lossy(&ps.stdout).lines() {
+		let fields: Vec<&str> = line.split_whitespace().collect();
+		if fields.get(2).and_then(|g| g.parse::<libc::pid_t>().ok()) != Some(group) {
+			continue;
+		}
+		let _ = writeln!(out, "  {}", line.trim());
+		let calls = Command::new("sample")
+			.args([fields[0], "1", "-mayDie"])
+			.stdin(Stdio::null())
+			.output()
+			.map_or_else(
+				|e| format!("UNKNOWN (sample: {e})"),
+				|o| {
+					let mut calls: Vec<String> = Vec::new();
+					for l in String::from_utf8_lossy(&o.stdout).lines() {
+						if let Some(i) = l.find("(in libsystem_kernel.dylib)") {
+							let name = l[..i].trim().rsplit(' ').next().unwrap_or("").to_owned();
+							if !name.is_empty() && !calls.contains(&name) {
+								calls.push(name);
+							}
+						}
+					}
+					if calls.is_empty() {
+						"UNKNOWN (no kernel frame sampled)".to_owned()
+					} else {
+						calls.join(", ")
+					}
+				},
+			);
+		let _ = writeln!(out, "    kernel calls: {calls}");
+	}
+	if out.is_empty() {
+		format!("UNKNOWN: no process of group {group} in ps")
+	} else {
+		out
+	}
+}
+
+/// The line that defines `eof`, which a row runs where it would run `cat
+/// "$D/fifo"`, right after its job's `&`. It makes `$D/go`, the gate of the
+/// test's reader of the FIFO ([`FifoReader`]), so the reader opens only once
+/// the launch has returned, as a foreground `cat` could, and a launch that
+/// waits for the FIFO's open still never ends. Then it waits until the
+/// reader has read the FIFO's end of file and made `$D/eof`: the end of file
+/// must come while the shell still runs, as `cat`'s had to, so a shell that
+/// held the FIFO's write end would wait here, and the run would not end.
+const EOF_WAIT: &str = r#"eof() { : > "$D/go"; until [ -e "$D/eof" ]; do sleep 0.01; done; }"#;
+
+/// How a run that reads the FIFO through the test ([`run_reading_fifo`])
+/// ended.
+struct ReadRun {
+	/// The shell's output.
+	out:  std::process::Output,
+	/// What the test's reader read up to end of file, or why it has none.
+	fifo: Result<Vec<u8>, FifoFailure>,
+}
+
+/// [`run`] of a row that reads the FIFO through the test (it calls `eof`,
+/// [`EOF_WAIT`]). The shell and the reader share one deadline, [`HANG`] from
+/// the start, and a reader with no result by then fails the row however the
+/// cleanup lets it go ([`FifoReader::finish_by`]). `Err` only for a run that
+/// does not end by then, with what the test's reader had at that moment,
+/// read before the shell's group is killed.
+fn run_reading_fifo(shell: &str, script: &str) -> Result<ReadRun, String> {
+	let dir = tempfile::tempdir().unwrap();
+	let fifo = dir.path().join("fifo");
+	mkfifo(&fifo);
+	std::fs::write(dir.path().join("in"), "in-text\n").unwrap();
+	let deadline = std::time::Instant::now() + HANG;
+	let reader = FifoReader::start(&fifo, Signals {
+		gate: Some(dir.path().join("go")),
+		eof_mark: Some(dir.path().join("eof")),
+		..Signals::default()
+	});
+	let owned = start(shell, &format!("{EOF_WAIT}\n{script}"), dir.path());
+	let group = owned.group;
+	let (tx, done) = mpsc::channel();
+	std::thread::spawn(move || tx.send(owned.end()));
+	match done.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+		Ok(out) => Ok(ReadRun { out, fifo: reader.finish_by(deadline) }),
+		Err(mpsc::RecvTimeoutError::Timeout) => {
+			let held = processes(group);
+			let seen = match reader.finish_by(deadline) {
+				Ok(bytes) => format!("read {:?} up to end of file", String::from_utf8_lossy(&bytes)),
+				Err(e) => e.to_string(),
+			};
+			eprintln!(
+				"{shell}: no end within {HANG:?}; the test's reader: {seen}; its processes:\n{held}"
+			);
+			kill_group(group);
+			let _ = done.recv_timeout(HANG);
+			Err(format!(
+				"no end within {HANG:?}; the test's reader, before the shell's group was killed: \
+				 {seen}; its processes:\n{held}"
+			))
+		},
+		Err(mpsc::RecvTimeoutError::Disconnected) => {
+			panic!("{shell}: the thread that waits for the shell ended with no result")
+		},
+	}
 }
 
 /// How a run of a row failed.
@@ -378,16 +508,37 @@ enum Failure {
 	Wrong(String),
 }
 
-/// One run of `script` under `shell` ([`run`]): `Err` names the hang, or
-/// what differs from `want`.
-fn run_row(shell: &str, script: &str, want: &str) -> Result<(), Failure> {
-	let out = run(shell, script).map_err(Failure::Hang)?;
-	let got = String::from_utf8_lossy(&out.stdout);
-	if got != want || !out.status.success() {
+/// One run of `script` under `shell`: [`run`], or [`run_reading_fifo`] for
+/// a row that reads the FIFO through the test (`fifo` is what it must carry,
+/// byte for byte). `Err` names the hang, or what differs from `out`, the
+/// shell's stdout, and from `fifo`. A shell that ended while the test's
+/// reader saw no end of file is a wrong result, not a hang: something holds
+/// the FIFO's write end.
+fn run_row(shell: &str, script: &str, fifo: Option<&str>, out: &str) -> Result<(), Failure> {
+	let (got, read) = match fifo {
+		Some(_) => {
+			let run = run_reading_fifo(shell, script).map_err(Failure::Hang)?;
+			(run.out, Some(run.fifo))
+		},
+		None => (run(shell, script).map_err(Failure::Hang)?, None),
+	};
+	let stdout = String::from_utf8_lossy(&got.stdout);
+	let stderr = String::from_utf8_lossy(&got.stderr);
+	let read = match read {
+		Some(Err(e)) => {
+			return Err(Failure::Wrong(format!(
+				"the shell ended ({}, stdout {stdout:?}, stderr {stderr:?}), and the test's reader: \
+				 {e}",
+				got.status
+			)));
+		},
+		Some(Ok(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+		None => None,
+	};
+	if stdout != out || read.as_deref() != fifo || !got.status.success() {
 		return Err(Failure::Wrong(format!(
-			"{got:?} {}, want {want:?}; stderr {:?}",
-			out.status,
-			String::from_utf8_lossy(&out.stderr)
+			"stdout {stdout:?} fifo {read:?} {}, want stdout {out:?} fifo {fifo:?}; stderr {stderr:?}",
+			got.status
 		)));
 	}
 	Ok(())
@@ -398,16 +549,22 @@ fn run_row(shell: &str, script: &str, want: &str) -> Result<(), Failure> {
 /// up to three runs in all: bash now and then never ends on a row whose
 /// shell or child waits in a FIFO open (each test's note gives the counts).
 /// A bash run that ends with another output or status fails the row at
-/// once. Each retry is printed to stderr, which the test's output shows when
-/// it fails, or when the run keeps passing tests' output.
-fn run_row_as(name: &str, shell: &str, script: &str, want: &str) -> Result<(), String> {
+/// once, and so does one whose shell ended while the test's reader saw no
+/// end of file. Each retry is printed to stderr with the row's name, which
+/// the test's output shows when it fails, or when the run keeps passing
+/// tests' output.
+fn run_row_as(
+	name: &str,
+	shell: &str,
+	(row, script, fifo, out): &(&str, &str, Option<&str>, &str),
+) -> Result<(), String> {
 	let tries = if name == "bash" { 3 } else { 1 };
 	let mut n = 1;
 	loop {
-		match run_row(shell, script, want) {
+		match run_row(shell, script, *fifo, out) {
 			Ok(()) => return Ok(()),
 			Err(Failure::Hang(e)) if n < tries => {
-				eprintln!("bash retry: try {n} of {tries} failed: {e}");
+				eprintln!("bash retry: row {row:?}: try {n} of {tries} failed: {e}");
 				n += 1;
 			},
 			Err(Failure::Hang(e) | Failure::Wrong(e)) => return Err(e),
@@ -427,8 +584,9 @@ fn run_row_as(name: &str, shell: &str, script: &str, want: &str) -> Result<(), S
 fn deferred_redirections_read_the_descriptors_bash_gives_them() {
 	let mut wrong = Vec::new();
 	for (name, shell) in shells() {
-		for (row, script, want) in ROWS {
-			if let Err(e) = run_row_as(name, &shell, script, want) {
+		for entry in ROWS {
+			if let Err(e) = run_row_as(name, &shell, entry) {
+				let row = entry.0;
 				wrong.push(format!("{name} {row}: {e}"));
 			}
 		}
@@ -439,11 +597,12 @@ fn deferred_redirections_read_the_descriptors_bash_gives_them() {
 /// A redirection the child fails after its FIFO open (`> fifo` comes
 /// first): a dup of a closed fd (`3<&900`, `/dev/fd/900`, `3<&- 4<&3`), a
 /// dup of no number (`3<&$y`) or a target that is no single word. bash's
-/// child opens the FIFO and then fails, so the FIFO's reader (`cat`, or the
-/// shell's own `exec 5<`) gets end of file, and the job's status is 1; it
-/// stops there, so no word of a redirection after it is expanded. The
-/// engine knows these are bad before the child exists; refused in the
-/// shell, the FIFO's open never happens, and its reader waits for ever; and
+/// child opens the FIFO and then fails, so the FIFO's reader (the test's,
+/// [`FifoReader`], or the shell's own `exec 5<`) gets end of file while the
+/// shell still runs (`eof`), and the job's status is 1; it stops there, so
+/// no word of a redirection after it is expanded. The engine knows these
+/// are bad before the child exists; refused in the shell, the FIFO's open
+/// never happens, and its reader waits for ever; and
 /// refused in the shell with the child spawned anyway, the program runs
 /// without the failed redirection (status 0). A builtin's same redirections
 /// are the shell's own (controls). The message after `line N: ` is bash's
@@ -451,60 +610,71 @@ fn deferred_redirections_read_the_descriptors_bash_gives_them() {
 /// but for `/dev/fd/900`: bash opens the path (`No such file or
 /// directory`), and the engine reads it as a dup of fd 900 (`Bad file
 /// descriptor`), as in the foreground.
-const FAILS: &[(&str, &str, &str)] = &[
+const FAILS: &[(&str, &str, Option<&str>, &str)] = &[
 	(
 		"3<&900",
-		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&900 & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&900 & eof; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		Some(""),
 		"status 1\n900: Bad file descriptor\n",
 	),
 	(
 		"3<&- 4<&3",
-		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&- 4<&3 & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&- 4<&3 & eof; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		Some(""),
 		"status 1\n3: Bad file descriptor\n",
 	),
 	(
 		"/dev/fd/900",
-		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3< /dev/fd/900 & cat "$D/fifo"; wait $!; echo "status $?"; [ -s "$D/err" ] && echo said"#,
+		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3< /dev/fd/900 & eof; wait $!; echo "status $?"; [ -s "$D/err" ] && echo said"#,
+		Some(""),
 		"status 1\nsaid\n",
 	),
 	(
 		"/dev/fd/900, the shell reads the FIFO",
 		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3< /dev/fd/900 & exec 5< "$D/fifo"; cat <&5; exec 5<&-; wait $!; echo "status $?""#,
+		None,
 		"status 1\n",
 	),
 	(
 		"a target of two words",
-		r#"two='a b'; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3> $two & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		r#"two='a b'; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3> $two & eof; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		Some(""),
 		"status 1\n$two: ambiguous redirect\n",
 	),
 	(
 		"3<&$y, a dup of no number",
-		r#"y=nofd; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&$y & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		r#"y=nofd; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&$y & eof; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		Some(""),
 		"status 1\nnofd: ambiguous redirect\n",
 	),
 	(
 		"a builtin's 3<&900 (a control)",
-		r#"echo ran > "$D/fifo" 2> "$D/err" 3<&900 & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		r#"echo ran > "$D/fifo" 2> "$D/err" 3<&900 & eof; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		Some(""),
 		"status 1\n900: Bad file descriptor\n",
 	),
 	(
 		"a builtin's 3<&$y (a control)",
-		r#"y=nofd; echo ran > "$D/fifo" 2> "$D/err" 3<&$y & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		r#"y=nofd; echo ran > "$D/fifo" 2> "$D/err" 3<&$y & eof; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" "$D/err""#,
+		Some(""),
 		"status 1\nnofd: ambiguous redirect\n",
 	),
 	(
 		"a builtin's /dev/fd/900 (a control)",
-		r#"echo ran > "$D/fifo" 2> "$D/err" 3< /dev/fd/900 & cat "$D/fifo"; wait $!; echo "status $?"; [ -s "$D/err" ] && echo said"#,
+		r#"echo ran > "$D/fifo" 2> "$D/err" 3< /dev/fd/900 & eof; wait $!; echo "status $?"; [ -s "$D/err" ] && echo said"#,
+		Some(""),
 		"status 1\nsaid\n",
 	),
 	(
 		"a word after it, not expanded",
-		r#"unset x; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&900 4> "$D/${x:?a later word was expanded}" & cat "$D/fifo"; wait $!; echo "status $?""#,
+		r#"unset x; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3<&900 4> "$D/${x:?a later word was expanded}" & eof; wait $!; echo "status $?""#,
+		Some(""),
 		"status 1\n",
 	),
 	(
 		"a missing file (control)",
-		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3< "$D/missing" & cat "$D/fifo"; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" -e "s#$D/##" "$D/err""#,
+		r#"/bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" 3< "$D/missing" & eof; wait $!; echo "status $?"; sed -e 's/^.*line [0-9]*: //' -e "s#^$0: ##" -e "s#$D/##" "$D/err""#,
+		Some(""),
 		"status 1\nmissing: No such file or directory\n",
 	),
 ];
@@ -522,13 +692,109 @@ const FAILS: &[(&str, &str, &str)] = &[
 fn a_redirection_the_child_fails_after_its_fifo_open_lets_the_reader_end() {
 	let mut wrong = Vec::new();
 	for (name, shell) in shells() {
-		for (row, script, want) in FAILS {
-			if let Err(e) = run_row_as(name, &shell, script, want) {
+		for entry in FAILS {
+			if let Err(e) = run_row_as(name, &shell, entry) {
+				let row = entry.0;
 				wrong.push(format!("{name} {row}: {e}"));
 			}
 		}
 	}
 	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A test's reader of the FIFO given up before it reaches its open (a row
+/// that failed early) leaves no thread behind: the wake-up open `give_up`
+/// makes can come before the reader's own open, find no reader (`ENXIO`)
+/// and leave the reader to wait in its open for ever, so `give_up` opens
+/// again until the reader's thread has ended, and joins it. The reader
+/// waits past its last stop check until the test lets it open, and the test
+/// lets it only from `give_up`'s report of its first wake-up open, which
+/// must have failed with `ENXIO`: that open came before the reader's, and
+/// only a later one lets the reader go, whatever the scheduling.
+#[test]
+fn a_reader_given_up_before_its_open_leaves_no_thread() {
+	let dir = tempfile::tempdir().unwrap();
+	let fifo = dir.path().join("fifo");
+	mkfifo(&fifo);
+	let (told, at_open) = mpsc::channel();
+	let (let_go, go_on) = mpsc::channel();
+	let mut reader =
+		FifoReader::start(&fifo, Signals { at_open: Some((told, go_on)), ..Signals::default() });
+	at_open
+		.recv_timeout(HANG)
+		.expect("the reader never reached its open");
+	let mut first = None;
+	let ended = reader.give_up_watching(|opened| {
+		first = Some(
+			opened
+				.as_ref()
+				.map(|_| ())
+				.map_err(std::io::Error::raw_os_error),
+		);
+		let _ = let_go.send(());
+	});
+	assert_eq!(
+		first,
+		Some(Err(Some(libc::ENXIO))),
+		"give_up's first wake-up open did not find the FIFO without a reader"
+	);
+	assert!(ended, "the reader's thread did not end within 10 s of being given up");
+	assert!(reader.ended(), "the reader's thread still runs after give_up");
+}
+
+/// A result the reader reached only after the deadline is late, though it
+/// is already waiting when `finish_by` looks: the reader's gate opens 300 ms
+/// after a 100 ms deadline, a writer writes `x` and closes, and `finish_by`
+/// is called only once the reader's thread has sent its result and ended.
+#[test]
+fn a_result_reached_after_the_deadline_is_late_though_it_waits() {
+	let dir = tempfile::tempdir().unwrap();
+	let fifo = dir.path().join("fifo");
+	mkfifo(&fifo);
+	let gate = dir.path().join("go");
+	let deadline = std::time::Instant::now() + Duration::from_millis(100);
+	let reader =
+		FifoReader::start(&fifo, Signals { gate: Some(gate.clone()), ..Signals::default() });
+	std::thread::sleep(Duration::from_millis(400));
+	std::fs::write(&gate, b"").unwrap();
+	std::fs::OpenOptions::new()
+		.write(true)
+		.open(&fifo)
+		.unwrap()
+		.write_all(b"x")
+		.unwrap();
+	let waited = std::time::Instant::now();
+	while !reader.ended() {
+		assert!(waited.elapsed() < HANG, "the reader did not end after the writer closed");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let got = reader.finish_by(deadline);
+	assert!(matches!(got, Err(FifoFailure::Late(_))), "{got:?}");
+}
+
+/// A reader with no end of file by the deadline it shares with its run
+/// fails, though the writer would close later and the reader would then
+/// have it all: the writer writes `x` and holds its write end 1 s, past a
+/// 200 ms deadline, and `finish_by` returns at the deadline with
+/// [`FifoFailure::Late`], not `x` a second later.
+#[test]
+fn a_reader_past_its_deadline_fails_though_the_writer_ends_later() {
+	let dir = tempfile::tempdir().unwrap();
+	let fifo = dir.path().join("fifo");
+	mkfifo(&fifo);
+	let start = std::time::Instant::now();
+	let deadline = start + Duration::from_millis(200);
+	let reader = FifoReader::start(&fifo, Signals::default());
+	let writer = std::thread::spawn(move || {
+		let mut w = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+		w.write_all(b"x").unwrap();
+		std::thread::sleep(Duration::from_secs(1));
+	});
+	let got = reader.finish_by(deadline);
+	let took = start.elapsed();
+	writer.join().unwrap();
+	assert!(matches!(got, Err(FifoFailure::Late(_))), "{got:?} after {took:?}");
+	assert!(took < Duration::from_millis(900), "finish_by waited past its deadline: {took:?}");
 }
 
 /// obash's own message for a redirection its deferred child fails is bash
