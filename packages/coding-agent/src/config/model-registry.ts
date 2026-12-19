@@ -533,10 +533,12 @@ export class ModelRegistry {
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
-	// Whether each endpoint cache key has a list (`#leavesSeedsToList`): its cache row's marker,
-	// or true after a fetch in this run listed it, which holds also when the cache cannot be
-	// written. Keyed by the cache key, so a move to another endpoint or key reads its own.
-	#endpointListings = new Map<string, boolean>();
+	// Endpoint cache keys known to have a list (`#leavesSeedsToList`): read from the key's cache row,
+	// or added after a fetch in this run listed it, which holds also when the cache cannot be
+	// written. Only a list is kept: a key that has one keeps it (each later write carries the mark
+	// forward), whereas a key without one can gain one from another registry or process at any
+	// time, so it is read again at every composition, a move back to it included.
+	#endpointListings = new Set<string>();
 	#catalogMetrics = new CatalogMetricsIndex();
 	// The scored rows `#catalogMetrics` was built from, in order, so a mirror rebuilds the same index.
 	// A row whose id and metrics an earlier row already carried adds nothing to the index and is skipped,
@@ -1067,7 +1069,7 @@ export class ModelRegistry {
 				models: this.#runtimeDiscoveredModels,
 				authoritativeProviders: [...this.#runtimeAuthoritativeProviders],
 				replacedCacheProviders: [...this.#replacedCacheProviders],
-				listedEndpoints: [...this.#endpointListings].flatMap(([cacheKey, listed]) => (listed ? [cacheKey] : [])),
+				listedEndpoints: [...this.#endpointListings],
 				metricRows: this.#catalogMetricRows,
 			},
 		};
@@ -1089,8 +1091,8 @@ export class ModelRegistry {
 		}
 		this.#replacedCacheProviders = new Set(catalog.replacedCacheProviders);
 		// The keys the owner knows to have a list, which this registry's cache read may not show
-		// when the owner could not write its cache; every other key is read again from the cache.
-		this.#endpointListings = new Map(catalog.listedEndpoints.map(cacheKey => [cacheKey, true]));
+		// when the owner could not write its cache. A key keeps a list once it has one.
+		for (const cacheKey of catalog.listedEndpoints) this.#endpointListings.add(cacheKey);
 		this.#runtimeDiscoveredModels = catalog.models;
 		this.#runtimeAuthoritativeProviders = new Set(catalog.authoritativeProviders);
 		this.#catalogMetrics = new CatalogMetricsIndex(catalog.metricRows);
@@ -1917,11 +1919,11 @@ export class ModelRegistry {
 	 * Whether `provider`'s catalog leaves its listed-only seeds to its endpoint's list: whether
 	 * the endpoint's cache key has a list (`CacheEntry.listed`, the model manager's rule), whose
 	 * listed rows come back through the cached or discovered rows. Until it has, the seeds stay
-	 * with the catalog. The key's cache row is read once, by its scalar columns, and again after a
-	 * discovery pass lands for it. A provider whose cache key startup cannot name (a
-	 * credential-scoped one, whose key hashes the credential, or one a models.yml `discovery:`
-	 * entry lists) leaves its seeds to the rows its discovery returns, which the model manager
-	 * filters by the same rule.
+	 * with the catalog. A key found with a list is remembered (`#endpointListings`); any other key
+	 * is read again, by its cache row's scalar columns, at each composition. A provider whose cache
+	 * key startup cannot name (a credential-scoped one, whose key hashes the credential, or one a
+	 * models.yml `discovery:` entry lists) leaves its seeds to the rows its discovery returns, which
+	 * the model manager filters by the same rule.
 	 */
 	#leavesSeedsToList(provider: string): boolean {
 		if (
@@ -1931,12 +1933,10 @@ export class ModelRegistry {
 			return true;
 		}
 		const cacheKey = this.#resolveStartupModelCacheProviderId(provider);
-		let listed = this.#endpointListings.get(cacheKey);
-		if (listed === undefined) {
-			listed = readModelCacheListed(cacheKey, this.#cacheDbPath);
-			this.#endpointListings.set(cacheKey, listed);
-		}
-		return listed;
+		if (this.#endpointListings.has(cacheKey)) return true;
+		if (!readModelCacheListed(cacheKey, this.#cacheDbPath)) return false;
+		this.#endpointListings.add(cacheKey);
+		return true;
 	}
 
 	/** Merge resolved models over a base, keeping a base model's limits where the replacement has none. */
@@ -3043,15 +3043,10 @@ export class ModelRegistry {
 		);
 		this.#runtimeDiscoveredModels.push(...discoveredModels);
 		for (const provider of touchedProviders) {
-			// The list the endpoint holds now: one this pass fetched, else what the pass left in the
-			// endpoint's cache row, read again at the next composition (`#leavesSeedsToList`).
-			if (this.#listedOnlySeeds(provider)) {
-				const cacheKey = this.#resolveStartupModelCacheProviderId(provider);
-				if (builtInDiscovery.replaceRuntimeProviders.has(provider)) {
-					this.#endpointListings.set(cacheKey, true);
-				} else {
-					this.#endpointListings.delete(cacheKey);
-				}
+			// A list this pass fetched; any other outcome is read from the cache at the next
+			// composition (`#leavesSeedsToList`).
+			if (this.#listedOnlySeeds(provider) && builtInDiscovery.replaceRuntimeProviders.has(provider)) {
+				this.#endpointListings.add(this.#resolveStartupModelCacheProviderId(provider));
 			}
 			if (authoritativeProviders.has(provider)) {
 				this.#runtimeAuthoritativeProviders.add(provider);

@@ -816,6 +816,24 @@ describe("ModelRegistry runtime discovery", () => {
 				});
 			});
 
+			test("a move back to an endpoint that another registry listed without the seed meanwhile hides it", async () => {
+				const { fetch, state } = seedGateway([OTHER_ROW]);
+				state.up = false;
+				const registry = newRegistry(fetch);
+				const coldEndpoint = seedState(registry);
+				registry.registerProvider("openai", { baseUrl: OTHER_GATEWAY });
+				state.up = true;
+				const other = newRegistry(fetch);
+				await other.refreshProvider("openai", "online");
+				const otherListedWithout = seedState(other);
+				registry.registerProvider("openai", { baseUrl: GATEWAY });
+				expect({ coldEndpoint, otherListedWithout, movedBack: seedState(registry) }).toEqual({
+					coldEndpoint: OFFERED,
+					otherListedWithout: HIDDEN,
+					movedBack: HIDDEN,
+				});
+			});
+
 			test("a session that offered the seed on a cold cache hides it once the endpoint lists without it", async () => {
 				const { fetch } = seedGateway([OTHER_ROW]);
 				const registry = newRegistry(fetch);
