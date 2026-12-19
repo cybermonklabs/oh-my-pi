@@ -200,6 +200,15 @@ pub fn recv_would_block(reads: u32) {
 	imp::RECV_WOULD_BLOCK.set(reads);
 }
 
+/// Test hook: whether the timers this thread polls are armed but never
+/// watched, so no timer wakes its waker when due: only a later poll finds it
+/// due, as a poll that comes between the deadline and the timer's own wake
+/// does.
+#[cfg(all(test, target_os = "macos"))]
+pub fn timers_unwatched(on: bool) {
+	imp::UNWATCHED.set(on);
+}
+
 /// Whether `e` says a macOS socket pair's drain found bytes queued but the
 /// receive lock held by a child (`Drain::recv_queued`): the pipe is busy, not
 /// empty. Never on other systems.
@@ -851,6 +860,8 @@ mod imp {
 		/// [`super::recv_would_block`].
 		#[cfg(target_os = "macos")]
 		pub static RECV_WOULD_BLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+		/// `timers_unwatched` (macOS).
+		pub static UNWATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 	}
 
 	pub struct TimerImp {
@@ -906,6 +917,14 @@ mod imp {
 			let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
 				return due_or(io::Error::other("the timer has no descriptor"));
 			};
+			#[cfg(test)]
+			if UNWATCHED.get() {
+				return if Instant::now() >= deadline {
+					Poll::Ready(Ok(()))
+				} else {
+					Poll::Pending
+				};
+			}
 			self.watch = None;
 			match ready::watch(fd, ready::READ, cx.waker()) {
 				Ok(w) => self.watch = Some(w),

@@ -66,7 +66,6 @@ pub mod syntax;
 
 #[cfg(test)]
 pub(crate) use crate::bash::fd::BEFORE_DIRECT_READ;
-pub(crate) use crate::bash::host::{FeedRead, ReadOn};
 /// zsh/newuser's startup check: the `newuser` scripts an interactive zsh
 /// sources after `/etc/zshenv` when the user has no startup files.
 pub use crate::bash::vm::newuser_startup_scripts;
@@ -101,4 +100,8 @@ pub use crate::bash::{
 		Budget, CallOutcome, ControlHandle, Cx, ExecRefusal, IoPoll, Profile, RunStdio, Script,
 		Shell, ShellApi, ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,
 	},
+};
+pub(crate) use crate::bash::{
+	host::{FeedRead, ReadOn},
+	mem::FeedLink,
 };
