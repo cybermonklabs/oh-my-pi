@@ -32,6 +32,7 @@ import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import {
+	chainServedNotice,
 	resolveDisabledRoleChain,
 	resolveUnservedSelectorChain,
 	type UnservedChainRegistry,
@@ -57,13 +58,22 @@ export function selectorCandidates(
 	settings: Settings,
 	registry: UnservedChainRegistry,
 ): Model<Api>[] {
+	return selectorCandidatesWithNotice(selector, settings, registry).map(candidate => candidate.model);
+}
+
+/** Candidates with the notice for the disabled role each one serves, if any. */
+function selectorCandidatesWithNotice(
+	selector: string,
+	settings: Settings,
+	registry: UnservedChainRegistry,
+): Array<{ model: Model<Api>; notice?: string }> {
 	// A model on a provider the settings disable is no candidate, as a typed selector reads it: the chain expansion
 	// below resolves entries, and a role's other models, among the enabled providers' models only.
 	const available = enabledProviderModels(registry.getAvailable(), disabledProviderIds(settings));
-	const unique = (models: Model<Api>[]): Model<Api>[] => {
+	const unique = (models: Array<{ model: Model<Api>; notice?: string }>) => {
 		const seen = new Set<string>();
 		return models.filter(candidate => {
-			const key = formatModelStringWithRouting(candidate);
+			const key = formatModelStringWithRouting(candidate.model);
 			if (seen.has(key)) return false;
 			seen.add(key);
 			return true;
@@ -72,7 +82,13 @@ export function selectorCandidates(
 	for (const pattern of normalizeModelPatternList(selector)) {
 		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: registry, settings });
 		const { model, configuredRole } = resolved;
-		if (model) return unique([model, ...expandOnlineTinyModelFallbacks(model, settings, available, configuredRole)]);
+		if (model) {
+			return unique(
+				[model, ...expandOnlineTinyModelFallbacks(model, settings, available, configuredRole)].map(candidate => ({
+					model: candidate,
+				})),
+			);
+		}
 		const preferences = getModelMatchPreferences(settings);
 		const chain =
 			resolved.disabledProvider !== undefined
@@ -87,7 +103,16 @@ export function selectorCandidates(
 						modelRegistry: registry,
 						preferences,
 					});
-		if (chain && chain.entries.length > 0) return unique(chain.entries.map(entry => entry.model));
+		if (chain && chain.entries.length > 0) {
+			return unique(
+				chain.entries.map(entry => ({
+					model: entry.model,
+					notice: chain.disabled
+						? chainServedNotice(pattern.trim(), { disabled: chain.disabled, via: entry.via })
+						: undefined,
+				})),
+			);
+		}
 	}
 	return [];
 }
@@ -126,7 +151,7 @@ export function createSelectorRouter(
 			: undefined;
 		if (!isRecord(body) || typeof body.model !== "string") return router.route(req, STDIO_PEER);
 		const selector = body.model;
-		const candidates = selectorCandidates(selector, settings, registry);
+		const candidates = selectorCandidatesWithNotice(selector, settings, registry);
 		let response = Response.json(
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
@@ -155,8 +180,8 @@ export function createSelectorRouter(
 		// chat route takes the request or its body does not parse, where dispatch
 		// answers for itself.
 		const admissions = candidates.map(candidate => {
-			const key = formatModelStringWithRouting(candidate);
-			routed.set(key, candidate);
+			const key = formatModelStringWithRouting(candidate.model);
+			routed.set(key, candidate.model);
 			try {
 				return gatewayChatAdmission({ resolveModel }, req, { ...body, model: key });
 			} catch {
@@ -179,7 +204,7 @@ export function createSelectorRouter(
 			}
 			return false;
 		};
-		for (const [index, model] of candidates.entries()) {
+		for (const [index, { model, notice }] of candidates.entries()) {
 			// A fallback the gateway refuses for this request before sending
 			// anything (a non-chat model on a chat route) is no candidate here; the
 			// selected model itself is sent, so its refusal reaches the client.
@@ -196,7 +221,10 @@ export function createSelectorRouter(
 			// here — there is no second pass, which is the point: the provider
 			// ladder is the latency being removed, and the last candidate still
 			// keeps its full retries.
-			if (response.status < 400 || response.status === 499 || response.status === 400) return response;
+			if (response.status < 400 || response.status === 499 || response.status === 400) {
+				if (response.status < 400 && notice) process.stderr.write(`${notice}\n`);
+				return response;
+			}
 			logger.warn("auth-gateway stdio attempt failed", {
 				selector,
 				model: formatModelStringWithRouting(model),

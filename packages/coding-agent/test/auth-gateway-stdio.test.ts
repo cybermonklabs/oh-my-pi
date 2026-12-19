@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import { serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -100,6 +101,107 @@ describe("auth-gateway stdio model selectors", () => {
 		expect(selectorCandidates("@commit", Settings.isolated({}), registry)).toEqual([]);
 	});
 });
+
+it("names a disabled role and the entry serving its stdio request on stderr, without changing JSON output", () =>
+	withoutAmbientCredentials(async () => {
+		const requests: string[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const body = (await request.json()) as { model: string };
+				requests.push(body.model);
+				const events = [
+					{ type: "message_start", message: { id: "msg_review", usage: { input_tokens: 1, output_tokens: 0 } } },
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+					{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+					{ type: "content_block_stop", index: 0 },
+					{
+						type: "message_delta",
+						delta: { stop_reason: "end_turn" },
+						usage: { input_tokens: 1, output_tokens: 1 },
+					},
+					{ type: "message_stop" },
+				];
+				return new Response(
+					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+					{
+						headers: { "content-type": "text/event-stream" },
+					},
+				);
+			},
+		});
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		auth.keys.setRuntime("litprov", "test-key");
+		const settings = Settings.isolated({
+			modelRoles: { review: "litprov/lit-router" },
+			"retry.fallbackChains": { review: ["anthropic/claude-sonnet-4-5"] },
+			disabledProviders: ["litprov"],
+		});
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-disabled-role-"));
+		const models = new ModelRegistry(auth, path.join(dir, "models.yml"), { settings });
+		const model = {
+			id: "lit-router",
+			name: "lit-router",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+		};
+		models.registerProvider("litprov", {
+			api: "anthropic-messages",
+			apiKey: "test-key",
+			baseUrl: server.url.origin,
+			models: [model],
+		});
+		models.registerProvider("anthropic", {
+			api: "anthropic-messages",
+			apiKey: "test-key",
+			baseUrl: server.url.origin,
+			models: [{ ...model, id: "claude-sonnet-4-5", name: "sonnet" }],
+		});
+		const stderr: string[] = [];
+		const spy = vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+			stderr.push(String(chunk));
+			return true;
+		});
+		const router = createSelectorRouter(auth, settings, models);
+		try {
+			const protocol: string[] = [];
+			await serveAuthGatewayStdio({
+				input: new Response(
+					`${JSON.stringify({
+						id: "review",
+						path: "/v1/messages",
+						body: {
+							model: "@review",
+							max_tokens: 64,
+							stream: false,
+							messages: [{ role: "user", content: "hi" }],
+						},
+					})}\n`,
+				).body!,
+				write: line => {
+					protocol.push(line);
+				},
+				route: router.route,
+				version: "test",
+			});
+			expect(requests).toEqual(["claude-sonnet-4-5"]);
+			expect(protocol).toHaveLength(2);
+			expect(protocol.map(line => JSON.parse(line))).toHaveLength(2);
+			expect(protocol[1]).toContain('"status":200');
+			expect(stderr.join("")).toContain('provider "litprov" is disabled');
+			expect(stderr.join("")).toContain('entry "anthropic/claude-sonnet-4-5"');
+		} finally {
+			spy.mockRestore();
+			router.close();
+			server.stop(true);
+			auth.close();
+		}
+	}));
 
 // A selector whose only match is another provider's copy without credentials runs on its own chain, as a session
 // starts on it: `openai` is keyed and lists its other models, and only the unkeyed kilo copy matches the selector.
