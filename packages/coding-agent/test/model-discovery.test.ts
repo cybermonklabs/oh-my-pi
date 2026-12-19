@@ -1333,20 +1333,15 @@ describe("ModelRegistry runtime discovery", () => {
 			if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
 			return Response.json({ data: [{ id: "openai/gpt-6.3-astra" }] });
 		};
-		// The gateway's cache is named after its address and the configured key. The registration
-		// below configures no key, so the earlier session's key is in its credential store.
-		const earlierAuth = await AuthStorage.create(":memory:");
-		try {
-			earlierAuth.keys.setRuntime("openai", "gateway-key");
-			writeRawModelsJson({ openai: { baseUrl: gateway } });
-			const earlier = new ModelRegistry(earlierAuth, modelsJsonPath, { fetch });
-			await earlier.refreshProvider("openai", "online");
-			expect(earlier.find("openai", "gpt-6.3-astra")?.requestModelId).toBe("openai/gpt-6.3-astra");
-		} finally {
-			earlierAuth.close();
-		}
+		// The gateway's cache is named after its address and the configured key, and the registry
+		// reads it only for that configured key: both sessions configure it.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ openai: { baseUrl: gateway, ...credentials } });
+		const earlier = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		await earlier.refreshProvider("openai", "online");
+		expect(earlier.find("openai", "gpt-6.3-astra")?.requestModelId).toBe("openai/gpt-6.3-astra");
 
-		writeRawModelsJson({});
+		writeRawModelsJson({ openai: { ...credentials } });
 		const offline: FetchImpl = async input => {
 			throw new Error(`Unexpected request: ${String(input)}`);
 		};
@@ -1361,6 +1356,40 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(
 			registry.getAll().some(candidate => candidate.provider === "openai" && candidate.id === "gpt-6.3-astra"),
 		).toBe(true);
+	});
+
+	test("a runtime move does not offer a gateway list cached for another account's credential", async () => {
+		// Account A's credential comes from its credential store, so the gateway's cache name holds no
+		// key: it does not say whose list it is. Account B moves openai to that gateway.
+		const gateway = "https://gateway.example/v1";
+		const privateId = "gpt-account-a-private";
+		const bearers: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			if (new URL(String(input)).host === "catalog.stencil.so") return Response.json({});
+			bearers.push(new Headers(init?.headers).get("authorization") ?? "");
+			return Response.json({ data: [{ id: privateId }] });
+		};
+		const accountA = await AuthStorage.create(":memory:");
+		try {
+			accountA.keys.setRuntime("openai", "account-a-key");
+			writeRawModelsJson({ openai: { baseUrl: gateway } });
+			await new ModelRegistry(accountA, modelsJsonPath, { fetch }).refreshProvider("openai", "online");
+			expect(new Set(bearers)).toEqual(new Set(["Bearer account-a-key"]));
+		} finally {
+			accountA.close();
+		}
+
+		authStorage.keys.setRuntime("openai", "account-b-key");
+		writeRawModelsJson({});
+		const offline: FetchImpl = async input => {
+			throw new Error(`Unexpected request: ${String(input)}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+		registry.find("openai", "gpt-4o");
+		expect(registry.find("openai", privateId)).toBeUndefined();
+		registry.registerProvider("openai", { baseUrl: gateway });
+		expect(registry.find("openai", privateId)).toBeUndefined();
+		expect(registry.getAll().some(model => model.provider === "openai" && model.id === privateId)).toBe(false);
 	});
 
 	test.each([

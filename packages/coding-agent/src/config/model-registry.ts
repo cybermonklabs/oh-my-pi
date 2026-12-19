@@ -5172,7 +5172,8 @@ export class ModelRegistry {
 
 	/**
 	 * Forgets the provider's discovered roster. The next composition reads the cache under the provider's new
-	 * cache name, the new endpoint's last answer, and offers the catalog where that endpoint has none.
+	 * cache name, the new endpoint's last answer, and offers the catalog where that endpoint has none. An
+	 * endpoint's cache is read only when its name holds the credential the provider's requests now send.
 	 */
 	#dropDiscoveredRoster(providerName: string): void {
 		if (this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol)) {
@@ -5190,10 +5191,22 @@ export class ModelRegistry {
 		if (
 			STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(providerName) &&
 			!isCredentialScopedModelCacheProvider(providerName) &&
-			!this.#activeConfiguredDiscoveries().some(provider => provider.provider === providerName)
+			!this.#activeConfiguredDiscoveries().some(provider => provider.provider === providerName) &&
+			(!this.#takesRosterFromEndpoint(providerName) || this.#sendsConfiguredEndpointKey(providerName))
 		) {
 			this.#pendingStandardCacheProviders.add(providerName);
 		}
+	}
+
+	/**
+	 * Whether a provider's requests send the configured key that its endpoint cache name holds
+	 * (`#endpointScopedCacheProviderId`). A credential from the credential store, or one that outranks
+	 * the configured key, is not in the name, so the cache under that name may be another account's.
+	 */
+	#sendsConfiguredEndpointKey(providerId: string): boolean {
+		const keyConfig =
+			this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ?? this.#providerOverrides.get(providerId)?.apiKey;
+		return Boolean(keyConfig) && this.authStorage.keys.source(providerId)?.kind === "config";
 	}
 
 	#applyProviderRegistration(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
