@@ -495,6 +495,8 @@ export interface UnservedSelectorChain {
 	refused: Model | undefined;
 	/** The disabled provider every model of the role is on, where `resolveCliModel` refused the role for it. */
 	disabled?: string;
+	/** An enabled entry before the first usable entry is not in the current catalog. */
+	hasUnresolvedEntry: boolean;
 	/**
 	 * The chain's entries that can serve, in order: each names a model with credentials, on a provider the settings do
 	 * not disable, that is no other provider's copy without credentials; with its own thinking level, else the
@@ -574,6 +576,8 @@ export function resolveUnservedSelectorChain(args: {
 	// An entry is named under the key it is written under: `default` for a role that takes the default chain.
 	const key = configuredRetryFallbackChainKey(cfgRetryFallbackChains.get(settings), chainKey);
 	const entries: UnservedSelectorChain["entries"] = [];
+	let hasUnresolvedEntry = false;
+	const disabledProviders = disabledProviderIds(settings);
 	for (const { selector: candidate, entry } of findRetryFallbackChainCandidates(
 		context,
 		chainKey,
@@ -582,14 +586,23 @@ export function resolveUnservedSelectorChain(args: {
 		{ allowMissingPrimary: true },
 	)) {
 		const resolved = usable(candidate.raw);
-		if (!resolved) continue;
+		if (!resolved) {
+			if (
+				entries.length === 0 &&
+				!disabledProviders.has(candidate.provider) &&
+				!modelRegistry.find(candidate.provider, candidate.id)
+			) {
+				hasUnresolvedEntry = true;
+			}
+			continue;
+		}
 		entries.push({
 			model: resolved.model,
 			thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : level,
 			via: entry === undefined ? undefined : { kind: "entry", key, entry, expanded: candidate.raw },
 		});
 	}
-	return { chainKey, refused, disabled, entries };
+	return { chainKey, refused, disabled, hasUnresolvedEntry, entries };
 }
 
 /**
@@ -600,8 +613,9 @@ export function resolveUnservedSelectorChain(args: {
  * chain is for, and nothing is sent to that provider. `--model` at launch (`main.ts`) and deferred (`sdk.ts`), a
  * task spawn, a typed selector ({@link resolveTypedModelSelector}: `/model`, `/switch`, a prewalk target,
  * `--plan-yolo-into`) and the stdio gateway (`selectorCandidates`) use this decision. Sessions name the provider and
- * the entry that serves ({@link chainServedNotice}). Undefined for a refusal that names no role (a direct pin keeps
- * its refusal), and for a role with no chain or no entry that can serve: the refusal stands.
+ * the entry that serves ({@link chainServedNotice}). An unresolved entry also returns the chain so launch can defer
+ * until extension registration. Undefined for a refusal that names no role (a direct pin keeps its refusal), and for
+ * a role with no chain or no usable or unresolved entry: the refusal stands.
  */
 export function resolveDisabledRoleChain(args: {
 	selector: string;
@@ -624,7 +638,7 @@ export function resolveDisabledRoleChain(args: {
 		preferences: args.preferences,
 		roleLookup: args.roleLookup,
 	});
-	return chain && chain.entries.length > 0 ? { ...chain, disabled } : undefined;
+	return chain && (chain.entries.length > 0 || chain.hasUnresolvedEntry) ? { ...chain, disabled } : undefined;
 }
 
 /**

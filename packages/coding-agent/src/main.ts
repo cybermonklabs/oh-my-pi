@@ -1828,10 +1828,9 @@ export async function buildSessionOptions(
 			preferences: modelMatchPreferences,
 		});
 		if (resolved.warning) warn(resolved.warning);
-		// A selector whose every model is on a disabled provider is refused here, since deferring it to the
-		// post-extension resolution would let it through (issue #13079). A role whose chain has an entry that can
-		// serve is not: session creation serves that entry as the role's fallback, naming the provider, and nothing
-		// reaches the provider (`resolveDisabledRoleChain`).
+		// Refuse a disabled selector unless its role's chain can serve or an entry is not in the launch catalog.
+		// Extensions may register the missing entry, so session creation makes that decision after they load.
+		// A direct pin keeps its refusal (issue #13079).
 		if (
 			resolved.disabledProvider !== undefined &&
 			!resolveDisabledRoleChain({
@@ -1858,8 +1857,8 @@ export async function buildSessionOptions(
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = parsed.model;
 		} else if (resolved.disabledProvider !== undefined) {
-			// A role on a disabled provider whose chain can serve: the deferred selection starts on that entry and
-			// records it as the role's fallback, as it does for a refused copy.
+			// A role on a disabled provider whose chain can serve, or may gain an entry from an extension: the
+			// deferred selection records a served entry as the role's fallback, as it does for a refused copy.
 			options.modelPattern = parsed.model;
 		} else if (
 			resolved.refusedSwap ||

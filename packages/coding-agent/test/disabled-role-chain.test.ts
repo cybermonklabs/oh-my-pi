@@ -47,6 +47,12 @@ describe("a role whose every model is on a disabled provider", () => {
 		],
 	};
 	const litExtension: ExtensionFactory = pi => pi.registerProvider("litprov", provider);
+	const lateExtension: ExtensionFactory = pi =>
+		pi.registerProvider("extprov", {
+			...provider,
+			apiKey: "EXT_KEY",
+			models: [{ ...provider.models[0], id: "ext-model", name: "ext-model" }],
+		});
 	let tempDir: string;
 
 	beforeAll(() => {
@@ -79,6 +85,8 @@ describe("a role whose every model is on a disabled provider", () => {
 		settings?: Record<string, unknown>;
 		/** A task spawn of this selector, in place of the launch. */
 		spawn?: string;
+		/** Register an enabled fallback provider only while creating the session. */
+		lateExtension?: boolean;
 	}
 
 	type Started = { session: AgentSession; notice: string | undefined; settings: Settings; warnings: string[] };
@@ -157,7 +165,10 @@ describe("a role whose every model is on a disabled provider", () => {
 					sessionManager: launched.options.sessionManager ?? SessionManager.inMemory(),
 					onPrewalkWarning: warning => warnings.push(warning),
 					disableExtensionDiscovery: true,
-					extensions: setup.source === "ext" ? [litExtension] : [],
+					extensions: [
+						...(setup.source === "ext" ? [litExtension] : []),
+						...(setup.lateExtension ? [lateExtension] : []),
+					],
 					skills: [],
 					contextFiles: [],
 					enableMCP: false,
@@ -275,6 +286,31 @@ describe("a role whose every model is on a disabled provider", () => {
 				).toEqual(startedOnChain(target, sonnet, "review"));
 			},
 		);
+
+		test.each(["yml", "ext"] as const)(
+			"%s, fallback provided only by an extension: starts on that entry",
+			async source => {
+				expect(
+					await launch({
+						source,
+						lateExtension: true,
+						keys: ["anthropic", "extprov"],
+						chains: { review: ["extprov/ext-model"] },
+					}),
+				).toEqual(startedOnChain("review", "extprov/ext-model", "review"));
+			},
+		);
+
+		test("a late first entry precedes a known keyed entry", async () => {
+			expect(
+				await launch({
+					source: "yml",
+					lateExtension: true,
+					keys: ["anthropic", "extprov"],
+					chains: { review: ["extprov/ext-model", sonnet] },
+				}),
+			).toEqual(startedOnChain("review", "extprov/ext-model", "review"));
+		});
 
 		// A role with no chain of its own takes `default`'s, as its chain does once the role serves.
 		test.each(["yml", "ext"] as const)("%s, review has no key: `default`'s chain serves", async source => {
@@ -458,6 +494,22 @@ describe("a role whose every model is on a disabled provider", () => {
 				chains,
 				keys: ["anthropic", "openai"],
 			});
+
+		test("a prewalk role target defers its extension-only chain entry", async () => {
+			expect(
+				await armed({
+					source: "yml",
+					args: ["--model", gpt, "--prewalk-into", "@review"],
+					lateExtension: true,
+					keys: ["openai", "extprov"],
+					chains: { review: ["extprov/ext-model"] },
+				}),
+			).toEqual({
+				armed: "extprov/ext-model",
+				asksAgainFor: "@review",
+				warnings: [served("@review", "extprov/ext-model", "review")],
+			});
+		});
 
 		test("`--prewalk-into @review` arms the role's chain entry, with the notice", async () => {
 			expect(await prewalkInto({ review: [sonnet] })).toEqual({

@@ -71,6 +71,7 @@ import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { ModelRegistry } from "./config/model-registry";
 import {
+	bareRoleNameAlias,
 	disabledProviderIds,
 	enabledProviderModels,
 	type FallbackChainSource,
@@ -80,6 +81,7 @@ import {
 	getModelMatchPreferences,
 	type ModelMatchPreferences,
 	modelNotFoundMessage,
+	normalizeModelPatternList,
 	type ParsedModelResult,
 	parseModelPattern,
 	pickDefaultAvailableModel,
@@ -275,6 +277,7 @@ import {
 	resolveDisabledRoleChain,
 	resolveRetryFallbackChainKey,
 	resolvePrewalkSelector,
+	resolveUnservedSelectorChain,
 	roleChainContext,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
@@ -1482,6 +1485,30 @@ export async function resolvePrewalkTarget(
 		preferences,
 		roleLookup,
 	});
+	// A chain entry ahead of the first usable entry may be supplied by an extension. Keep the target
+	// deferred until registration finishes; this applies to refused-copy roles as well as disabled roles.
+	if (deferUnregistered && (!resolved.model || resolved.fallbackOf)) {
+		for (const part of normalizeModelPatternList(target)) {
+			const selector = bareRoleNameAlias(part, roleLookup ?? settings) ?? part;
+			const candidate = resolveCliModel({ cliModel: selector, modelRegistry, settings, preferences, roleLookup });
+			if (candidate.model && modelRegistry.hasConfiguredAuth(candidate.model)) continue;
+			const role = candidate.configuredRole
+				? { name: candidate.configuredRole, patterns: candidate.configuredPatterns ?? [] }
+				: undefined;
+			if (candidate.disabledProvider && !role) continue;
+			const chain = resolveUnservedSelectorChain({
+				selector,
+				role,
+				keyless: candidate.model,
+				disabled: candidate.disabledProvider,
+				settings,
+				modelRegistry,
+				preferences,
+				roleLookup,
+			});
+			if (chain?.hasUnresolvedEntry) return { warnings: [], deferred: true };
+		}
+	}
 	if (resolved.model && resolved.fallbackOf) {
 		return {
 			prewalk: { target: resolved.model, thinkingLevel: resolved.thinkingLevel, fallbackOf: resolved.fallbackOf },
@@ -3726,7 +3753,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 										preferences: matchPreferences,
 									})
 								: undefined;
-						if (roleChain) {
+						if (roleChain && roleChain.entries.length > 0) {
 							const disabledOrigin = {
 								selector: trimmedSelector,
 								provider: roleChain.disabled,
