@@ -1,0 +1,27 @@
+{
+	"offered": {
+		"atStart": [
+			"claude-review-cache-transfer",
+			"review-foreign-cache-transfer"
+		],
+		"afterFailure": [
+			"claude-review-cache-transfer",
+			"review-foreign-cache-transfer"
+		]
+	},
+	"rows": [
+		{
+			"provider_id": "anthropic:models-v1:bkmtseoar544:endpoint-v2:39221aufn2uu8",
+			"version": 15,
+			"materialization_policy": "app-18.18.6:builder-2:rules-1-2gb2u46fge7vq",
+			"updated_at": 1797697068393,
+			"authoritative": 1,
+			"static_fingerprint": "merge-v5:18.18.6:authoritative:additive:pt2ak7zilvyv",
+			"header_omitted_model_ids": "[]",
+			"unrestorable_header_model_ids": "[]",
+			"header_restore_version": 1,
+			"models_hash": "268:2fv654veao0ux",
+			"models": "[{\"id\":\"claude-review-cache-transfer\",\"name\":\"Claude cache transfer\",\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"baseUrl\":\"https://gw.example\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":null,\"maxTokens\":null,\"identity\":{\"class\":\"anthropic\"},\"requiresGlyphTokenization\":true,\"tokenizer\":\"claude-v3\",\"supportsComputerUse\":false,\"supportsComputerUseConfig\":null,\"compat\":{\"officialEndpoint\":false,\"signingEndpoint\":false,\"supportsContextManagement\":true,\"supportsServerCompaction\":false,\"supportsMessageThreads\":false,\"firstPartyProvider\":true,\"honorsClaudeCodeBetaKillSwitch\":true,\"supportsOutputEffort\":true,\"disableStrictTools\":false,\"disableAdaptiveThinking\":false,\"allowAnthropicHeaderOverrides\":false,\"supportsEagerToolInputStreaming\":false,\"supportsLongCacheRetention\":false,\"supportsMidConversationSystem\":false,\"supportsTurnScopedSystem\":false,\"supportsMidConversationToolChanges\":false,\"supportsPerMessageEffort\":false,\"supportsThinkingBindingControls\":false,\"supportsBetweenToolsThinking\":false,\"supportsForcedToolChoice\":true,\"supportsSamplingParams\":true,\"requiresToolResultId\":false,\"requiresThinkingEnabled\":false,\"requiresThinkingPresence\":false,\"replayUnsignedThinking\":false,\"escapeBuiltinToolNames\":false,\"injectClaudeCodeInstruction\":true,\"stripImageInput\":false},\"webSearch\":\"anthropic\",\"promptCache\":{\"short\":300,\"long\":3600}},{\"id\":\"review-foreign-cache-transfer\",\"name\":\"Foreign cache transfer\",\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"baseUrl\":\"https://gw.example\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":null,\"maxTokens\":null,\"identity\":{\"class\":\"unknown\"},\"requiresGlyphTokenization\":false,\"supportsComputerUse\":false,\"supportsComputerUseConfig\":null,\"compat\":{\"officialEndpoint\":false,\"signingEndpoint\":false,\"supportsContextManagement\":true,\"supportsServerCompaction\":false,\"supportsMessageThreads\":false,\"firstPartyProvider\":true,\"honorsClaudeCodeBetaKillSwitch\":true,\"supportsOutputEffort\":true,\"disableStrictTools\":false,\"disableAdaptiveThinking\":false,\"allowAnthropicHeaderOverrides\":false,\"supportsEagerToolInputStreaming\":false,\"supportsLongCacheRetention\":false,\"supportsMidConversationSystem\":false,\"supportsTurnScopedSystem\":false,\"supportsMidConversationToolChanges\":false,\"supportsPerMessageEffort\":false,\"supportsThinkingBindingControls\":false,\"supportsBetweenToolsThinking\":false,\"supportsForcedToolChoice\":true,\"supportsSamplingParams\":true,\"requiresToolResultId\":false,\"requiresThinkingEnabled\":false,\"requiresThinkingPresence\":false,\"replayUnsignedThinking\":false,\"escapeBuiltinToolNames\":false,\"injectClaudeCodeInstruction\":true,\"stripImageInput\":false},\"webSearch\":\"anthropic\",\"promptCache\":{\"short\":300,\"long\":3600}}]"
+		}
+	]
+}

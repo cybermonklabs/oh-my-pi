@@ -682,18 +682,10 @@ describe("a built-in provider at a gateway offers what the gateway lists", () =>
 		});
 	}
 
-	/**
-	 * `cache-7cdd7604.json` holds the rows 7cdd7604's code cached for built-in anthropic and openai at
-	 * this gateway and key, written under that build's rules: its openai rows include the realtime
-	 * `gpt-live-1.1`, which no chat turn can use.
-	 */
-	test("a gateway list 7cdd7604's code cached is offered after the upgrade while the gateway answers 503, without the realtime gpt-live-1.1", async () => {
-		write({
-			anthropic: { baseUrl: GW, [KEY_FIELD]: "gw-key" },
-			openai: { baseUrl: `${GW}/v1`, [KEY_FIELD]: "gw-key" },
-		});
+	/** Inserts the `model_cache` rows of `fixture`, which 7cdd7604's code wrote, into this row's `models.db`. */
+	const seedCacheRows = (fixture: string) => {
 		const seeded: { rows: Record<string, string | number>[] } = JSON.parse(
-			fs.readFileSync(path.join(FIXTURES, "cache-7cdd7604.json"), "utf8"),
+			fs.readFileSync(path.join(FIXTURES, fixture), "utf8"),
 		);
 		const dbPath = path.join(tempDir, "models.db");
 		// A read creates the cache's tables; the rows then go in as 7cdd7604 wrote them.
@@ -709,6 +701,19 @@ describe("a built-in provider at a gateway offers what the gateway lists", () =>
 		} finally {
 			db.close();
 		}
+	};
+
+	/**
+	 * `cache-7cdd7604.json` holds the rows 7cdd7604's code cached for built-in anthropic and openai at
+	 * this gateway and key, written under that build's rules: its openai rows include the realtime
+	 * `gpt-live-1.1`, which no chat turn can use.
+	 */
+	test("a gateway list 7cdd7604's code cached is offered after the upgrade while the gateway answers 503, without the realtime gpt-live-1.1", async () => {
+		write({
+			anthropic: { baseUrl: GW, [KEY_FIELD]: "gw-key" },
+			openai: { baseUrl: `${GW}/v1`, [KEY_FIELD]: "gw-key" },
+		});
+		seedCacheRows("cache-7cdd7604.json");
 		const offers = (target: ModelRegistry) => ({
 			anthropic: offeredIds(target, "anthropic"),
 			openai: offeredIds(target, "openai"),
@@ -727,6 +732,164 @@ describe("a built-in provider at a gateway offers what the gateway lists", () =>
 			atStart: cached,
 			afterFailure: cached,
 		});
+	});
+
+	/**
+	 * `cache-anthropic-7cdd7604.json` holds the row 7cdd7604's code cached for built-in anthropic at
+	 * this gateway and key when the gateway listed `claude-review-cache-transfer` and a foreign bare
+	 * `review-foreign-cache-transfer`; 7cdd7604 offers both from it.
+	 */
+	test("an anthropic gateway list 7cdd7604's code cached is read under anthropic's gateway rules after the upgrade, at startup and while the gateway answers 503", async () => {
+		write({ anthropic: { baseUrl: GW, [KEY_FIELD]: "gw-key" } });
+		seedCacheRows("cache-anthropic-7cdd7604.json");
+		const down = gateway(() => new Response("upstream unavailable", { status: 503 }));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: down.fetch });
+		const atStart = offeredIds(registry, "anthropic");
+		await registry.refreshProvider("anthropic", "online");
+		expect({ asked: down.lists.length, atStart, afterFailure: offeredIds(registry, "anthropic") }).toEqual({
+			asked: 1,
+			atStart: ["claude-review-cache-transfer"],
+			afterFailure: ["claude-review-cache-transfer"],
+		});
+	});
+
+	/**
+	 * A declaration of an id the gateway lists both bare and under the provider's own name. Discovery
+	 * keeps one row for the two spellings; the declaration is offered all the same, as at 7cdd7604.
+	 * The openai `review-dup-alias` case is outside openai's names, so only the declaration keeps it.
+	 */
+	const DECLARED_BOTH_SPELLINGS: Record<
+		string,
+		{ provider: string; entry: Record<string, unknown>; declared: string; bare: string; control: string }
+	> = {
+		openai: {
+			provider: "openai",
+			entry: { baseUrl: `${GW}/v1`, api: "openai-responses" },
+			declared: "openai/gpt-review-duplicate",
+			bare: "gpt-review-duplicate",
+			control: "gpt-review-control",
+		},
+		"openai, outside the Responses names": {
+			provider: "openai",
+			entry: { baseUrl: `${GW}/v1`, api: "openai-responses" },
+			declared: "openai/review-dup-alias",
+			bare: "review-dup-alias",
+			control: "gpt-review-control",
+		},
+		anthropic: {
+			provider: "anthropic",
+			entry: { baseUrl: GW, api: "anthropic-messages" },
+			declared: "anthropic/claude-review-duplicate",
+			bare: "claude-review-duplicate",
+			control: "claude-review-control",
+		},
+		"google listing as Chat Completions": {
+			provider: "google",
+			entry: { baseUrl: `${GW}/v1`, api: "openai-completions" },
+			declared: "google/gemini-review-duplicate",
+			bare: "gemini-review-duplicate",
+			control: "gemini-review-control",
+		},
+	};
+	for (const [shape, { provider, entry, declared, bare, control }] of Object.entries(DECLARED_BOTH_SPELLINGS)) {
+		test(`a declared id the gateway lists under both spellings stays offered: ${shape}`, async () => {
+			write({
+				[provider]: {
+					...entry,
+					[KEY_FIELD]: "gw-key",
+					models: [{ id: declared, api: entry.api, name: "Declared under both spellings" }],
+				},
+			});
+			const listed = [declared, bare, control];
+			const net = gateway(({ headers }) =>
+				headers.has("anthropic-version")
+					? Response.json({
+							data: listed.map(listedId => ({ type: "model", id: listedId, display_name: listedId })),
+							has_more: false,
+						})
+					: Response.json({ object: "list", data: listed.map(listedId => ({ id: listedId, object: "model" })) }),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: net.fetch });
+			await registry.refreshProvider(provider, "online");
+			const ids = offeredIds(registry, provider);
+			expect({
+				asked: net.lists.length,
+				declaredOffered: ids.includes(declared),
+				controlOffered: ids.includes(control),
+				exact: registry.find(provider, declared)?.name ?? null,
+			}).toEqual({ asked: 1, declaredOffered: true, controlOffered: true, exact: "Declared under both spellings" });
+		});
+	}
+
+	test("google listing as Chat Completions offers a declared id the gateway lists as an embedding model", async () => {
+		write({
+			google: {
+				baseUrl: `${GW}/v1`,
+				[KEY_FIELD]: "gw-key",
+				api: "openai-completions",
+				models: [{ id: "gemini-embedding-review", api: "openai-completions", name: "Declared embedding" }],
+			},
+		});
+		const net = gateway(() =>
+			Response.json({
+				object: "list",
+				data: [
+					{ id: "gemini-embedding-review", object: "model", output_modalities: ["embeddings"] },
+					{ id: "gemini-review-control", object: "model" },
+				],
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: net.fetch });
+		await registry.refreshProvider("google", "online");
+		const ids = offeredIds(registry, "google");
+		expect({
+			declaredOffered: ids.includes("gemini-embedding-review"),
+			controlOffered: ids.includes("gemini-review-control"),
+			exact: registry.find("google", "gemini-embedding-review")?.name ?? null,
+		}).toEqual({ declaredOffered: true, controlOffered: true, exact: "Declared embedding" });
+	});
+
+	/**
+	 * Rows the list marks as embedding models, under namespaces that are not openai's, keep
+	 * 7cdd7604's rule for openai at a gateway: only openai's names for chat models change there.
+	 * The expected value is 7cdd7604's own output.
+	 */
+	test("built-in openai at a gateway keeps 7cdd7604's rule for listed embedding rows under other namespaces", async () => {
+		write({ openai: { baseUrl: `${GW}/v1`, [KEY_FIELD]: "gw-key" } });
+		const embeddings = { output_modalities: ["embeddings"] };
+		const net = gateway(() =>
+			Response.json({
+				object: "list",
+				data: [
+					{ id: "gpt-6.1-sol", object: "model" },
+					...[
+						"vertex_ai/text-embedding-005",
+						"openai/text-embedding-3-small",
+						"review-embed-unknown",
+						"together/review-embed-unknown",
+						"review-embed-solo",
+						"pbc/review-embed-acct",
+						"gemini-embedding-001",
+					].map(id => ({ id, object: "model", ...embeddings })),
+				],
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: net.fetch });
+		await registry.refreshProvider("openai", "online");
+		const rows = offered(registry, "openai")
+			.filter(row => row.id.includes("embed") || row.id === "gpt-6.1-sol")
+			.map(row => `${row.id} ${row.wire} ${row.kind}`)
+			.sort();
+		// `gemini-embedding-001` is in another vendor's family, so 7cdd7604 leaves it out too.
+		expect(rows).toEqual([
+			"gpt-6.1-sol gpt-6.1-sol chat",
+			"pbc/review-embed-acct pbc/review-embed-acct embedding",
+			"review-embed-solo review-embed-solo embedding",
+			"review-embed-unknown review-embed-unknown embedding",
+			"text-embedding-3-small openai/text-embedding-3-small embedding",
+			"together/review-embed-unknown together/review-embed-unknown embedding",
+			"vertex_ai/text-embedding-005 vertex_ai/text-embedding-005 embedding",
+		]);
 	});
 
 	test("a declared model sent to another address by its own baseUrl stays offered, whatever the gateway lists", async () => {

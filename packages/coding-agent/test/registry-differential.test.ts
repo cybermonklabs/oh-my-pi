@@ -1255,7 +1255,8 @@ describe("a provider at a gateway offers what the base offers on these paths", (
  * wrote, read after an upgrade while the endpoint answers HTTP 503, for a native built-in and for a
  * configured entry; `chat-latest` and the realtime `gpt-live` family at OpenAI's own endpoint; a
  * provider an extension registers; built-in google at a relay that serves Gemini's native list;
- * and a running session's switch into a session saved on a model only a gateway lists.
+ * a running session's switch into a session saved on a model only a gateway lists; and anthropic
+ * at a gateway address whose Foundry mode sends the list request to Anthropic's own endpoint.
  */
 const FROZEN_OTHER: Record<string, unknown> = {
 	"together at a proxy lists the ids the endpoint gives": {
@@ -1429,6 +1430,10 @@ const FROZEN_OTHER: Record<string, unknown> = {
 		switched: "Could not restore model openai/gpt-review-switch-only. Use --model to choose a model.",
 		model: "anthropic/claude-sonnet-4-5",
 		askedBySwitch: 0,
+	},
+	"anthropic configured at a gateway address whose Foundry mode lists Anthropic's own endpoint": {
+		asked: ["https://api.anthropic.com/v1/models"],
+		listedOffered: ["claude-review-control", "review-unknown-native"],
 	},
 };
 
@@ -1841,5 +1846,44 @@ describe("nothing else changes against the base", () => {
 			offered,
 			asked: net.asked,
 		});
+	});
+
+	// Anthropic's Foundry mode sends the list request to `FOUNDRY_BASE_URL`, here Anthropic's own
+	// address, whatever baseUrl models config gives the provider: that answer is not a gateway's list.
+	test("anthropic configured at a gateway address whose Foundry mode lists Anthropic's own endpoint", async () => {
+		write({ anthropic: { baseUrl: `${ORIGIN}/v1`, [KEY_FIELD]: "gw-key" } });
+		const foundry = ["CLAUDE_CODE_USE_FOUNDRY", "FOUNDRY_BASE_URL"] as const;
+		const before = foundry.map(name => [name, Bun.env[name]] as const);
+		Bun.env.CLAUDE_CODE_USE_FOUNDRY = "1";
+		Bun.env.FOUNDRY_BASE_URL = "https://api.anthropic.com";
+		try {
+			const asked: string[] = [];
+			const fetch: FetchImpl = async input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url === CATALOG) return Response.json({});
+				const parsed = new URL(url);
+				if (!parsed.pathname.endsWith("/models")) return new Response("", { status: 404 });
+				asked.push(`${parsed.origin}${parsed.pathname}`);
+				return Response.json({
+					data: [
+						{ type: "model", id: "review-unknown-native", display_name: "Unknown native" },
+						{ type: "model", id: "claude-review-control", display_name: "Control" },
+					],
+					has_more: false,
+				});
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			await registry.refreshProvider("anthropic", "online");
+			const offered = offeredIds(registry, "anthropic");
+			record("anthropic configured at a gateway address whose Foundry mode lists Anthropic's own endpoint", {
+				asked,
+				listedOffered: ["claude-review-control", "review-unknown-native"].filter(id => offered.includes(id)),
+			});
+		} finally {
+			for (const [name, value] of before) {
+				if (value === undefined) delete Bun.env[name];
+				else Bun.env[name] = value;
+			}
+		}
 	});
 });
