@@ -548,9 +548,13 @@ describe("cost gate in a running session", () => {
 			const session = await createSession();
 			const output = captureOutput();
 
+			// A print run disposes its session at the end, and a disposing session drops a new prompt: the first run's
+			// dispose is skipped, so the second run starts on the same live session with the first refusal recorded.
+			vi.spyOn(session, "dispose").mockResolvedValueOnce(undefined);
 			expect(await runPrintMode(session, { mode: "text", initialMessage: "first" })).toBe(
 				PRINT_MODE_COST_CAP_EXIT_CODE,
 			);
+			expect(session.costCapRefusal).toBeDefined();
 			cfgSessionMaxCost.override(session.settings, 10);
 			expect(await runPrintMode(session, { mode: "text", initialMessage: "second" })).toBe(0);
 			expect(output.stdout.join("")).toContain("Answer");

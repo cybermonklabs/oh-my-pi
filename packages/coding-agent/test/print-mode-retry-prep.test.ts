@@ -72,6 +72,6 @@ describe("print-mode dispatched builtins", () => {
 		expect(spies.prompt).toHaveBeenCalledTimes(1);
 		expect(spies.prompt.mock.calls[0]?.[0]).toBe("/stats");
 		expect(spies.retry).not.toHaveBeenCalled();
-		expect(spies.prompt.mock.calls[0]?.[1]).toMatchObject({ origin: "outside" });
+		expect(spies.prompt.mock.calls[0]?.[1]).toMatchObject({ origin: "outside", throwOnDrop: true });
 	});
 });

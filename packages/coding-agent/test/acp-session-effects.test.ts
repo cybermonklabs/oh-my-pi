@@ -20,7 +20,7 @@ import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/sessi
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { turnAbortKind } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
+import type { AgentSideConnection, PromptRequest } from "@oh-my-pi/pi-utils/acp";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
@@ -311,4 +311,39 @@ describe("an ACP session/close", () => {
 			AgentRegistry.resetGlobalForTests();
 		}
 	});
+});
+
+describe("an ACP prompt the session drops", () => {
+	it("settles its session/prompt request, and the next one, when the session is disposing", async () => {
+		// If this regresses, ACP reads the drop's `true` as a turn that will end with an `agent_end`, none comes, and
+		// the request holds the session's prompt slot forever: every later `session/prompt` queues behind it.
+		using dir = TempDir.createSync("@pi-acp-dropped-prompt-");
+		registerCustomApi(API, () => {
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				const message = createAssistantMessage("ok");
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		});
+		const { factory, cleanup } = await isolatedAcpFactory(dir);
+		const { acp, sessions } = recordingAcpAgent(factory);
+		try {
+			await acp.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await acp.newSession({ cwd: dir.path(), mcpServers: [] });
+			const session = sessions[0];
+			if (!session) throw new Error("Expected a live ACP session");
+			session.beginDispose();
+			// A request still holding the slot never settles: the test then fails on its timeout.
+			await expect(
+				acp.prompt({ sessionId, prompt: [{ type: "text", text: "dropped while disposing" }] } as PromptRequest),
+			).rejects.toThrow("Prompt dropped before provider dispatch.");
+			await expect(
+				acp.prompt({ sessionId, prompt: [{ type: "text", text: "next after the drop" }] } as PromptRequest),
+			).rejects.toThrow("Prompt dropped before provider dispatch.");
+		} finally {
+			await acp.dispose();
+			cleanup();
+		}
+	}, 30_000);
 });

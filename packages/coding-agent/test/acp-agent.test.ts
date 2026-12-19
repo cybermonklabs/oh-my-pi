@@ -42,7 +42,7 @@ import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	SILENT_ABORT_MARKER,
@@ -200,7 +200,13 @@ class FakeAgentSession {
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
 	customMessageOptions: Array<
-		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" } | undefined
+		| {
+				streamingBehavior?: "steer" | "followUp";
+				queueChipText?: string;
+				origin?: "outside" | "inside";
+				throwOnDrop?: boolean;
+		  }
+		| undefined
 	> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
@@ -279,7 +285,12 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" },
+		options?: {
+			streamingBehavior?: "steer" | "followUp";
+			queueChipText?: string;
+			origin?: "outside" | "inside";
+			throwOnDrop?: boolean;
+		},
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -2112,8 +2123,32 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
+		expect(session.customMessageOptions[0]).toEqual({
+			streamingBehavior: "steer",
+			origin: "outside",
+			throwOnDrop: true,
+		});
 	});
+
+	it("fails a skill command's session/prompt request when the session drops its message", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
+		// The session drops the skill's message with no turn, as a disposing session or a cost-cap refusal does: under
+		// `throwOnDrop` the call rejects; without it, it resolves and no `agent_end` follows.
+		session.promptCustomMessage = async (message, options) => {
+			session.customMessages.push(message);
+			session.customMessageOptions.push(options);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+		};
+
+		// A request still waiting for the turn never settles: the test then fails on its timeout.
+		await expect(
+			harness.agent.prompt({
+				sessionId,
+				prompt: [{ type: "text", text: "/skill:sample extra context" }],
+			} as PromptRequest),
+		).rejects.toThrow("Prompt dropped before provider dispatch.");
+	}, 30_000);
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
 		const { harness, sessionId, session } = await openSession();

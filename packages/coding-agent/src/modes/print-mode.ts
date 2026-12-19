@@ -25,7 +25,12 @@ import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
-import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	PromptDroppedError,
+	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+} from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
@@ -295,6 +300,9 @@ async function runPrintModeCore(
 	let admittedAgentTurn = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
+	// The drop of an input the session handed back unserved (it was disposing, say): no earlier answer is printed as
+	// that input's, and the run fails unless a signal's teardown owns its exit.
+	let droppedInput: PromptDroppedError | undefined;
 	// The route stop the last run ended with, when the router let no request go out. Only a run that starts clears
 	// it: an input that starts none (a local extension command) leaves the last run's outcome as the result.
 	let lastRunRouteStop: AgentRouteStop | undefined;
@@ -536,7 +544,19 @@ async function runPrintModeCore(
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
+		try {
+			await logger.time("print:prompt", () =>
+				submitCliPrompt(cliPromptHost, text, { images, commandStart, throwOnDrop: true }),
+			);
+		} catch (error) {
+			if (!(error instanceof PromptDroppedError)) throw error;
+			// The session handed the input back with no turn. A cost-cap refusal reports itself below. Any other drop
+			// leaves this input unserved, so no earlier answer is printed as its result; a signal's teardown still owns
+			// the error report and the exit status then.
+			if (session.costCapRefusal !== costCapRefusalBeforeTurn) return;
+			droppedInput = error;
+			if (!signalTeardownActive()) writeStderrLine(`Error: ${error.message}`);
+		}
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
@@ -547,7 +567,7 @@ async function runPrintModeCore(
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
-		if (strictMCPFailure) break;
+		if (strictMCPFailure || droppedInput) break;
 		if (await dispatchCliMessage(message)) {
 			readinessDirty = true;
 			continue;
@@ -574,7 +594,7 @@ async function runPrintModeCore(
 	// (dispose below) and fails the run. Signal teardown disposes the session, which
 	// ends the wait.
 	let asyncWaitExpired = false;
-	if (admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings)) {
+	if (admittedAgentTurn && !strictMCPFailure && !droppedInput && cfgAsyncPrintWake.get(session.settings)) {
 		const { deadline } = options;
 		const deadlineReached = Promise.withResolvers<true>();
 		// setTimeout overflows past 2^31-1 ms and fires in ~1 ms (#12375), and `--max-time 600h`
@@ -622,7 +642,9 @@ async function runPrintModeCore(
 	// refusal is pruned from active context at settle, and an aborted turn
 	// can trail synthetic tool results — both would hide the terminal
 	// assistant message (and its error) from a last-element read.
-	const assistantMsg = admittedAgentTurn && !routeStop ? session.getLastAssistantMessage() : undefined;
+	// After a dropped input the last assistant message answers an earlier input, not that one: it is not the result.
+	const assistantMsg =
+		admittedAgentTurn && !routeStop && !droppedInput ? session.getLastAssistantMessage() : undefined;
 	// The terminal stop reason decides the process exit code in every output
 	// mode: `--mode json` used to report success for the same turn-fatal error
 	// text mode exits 1 on (issue #11498). Silent aborts (plan-mode compaction
@@ -639,7 +661,7 @@ async function runPrintModeCore(
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
-	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped && !droppedInput) {
 		if (assistantMsg) {
 			if (
 				assistantMsg.errorMessage &&
@@ -668,7 +690,7 @@ async function runPrintModeCore(
 		// verdict is the point of a headless advisor run, so wait through recovery,
 		// and wait on `strict` reviewers past the budget like every primary boundary.
 		await session.waitForAdvisorCatchup(
-			terminalFailure || costCapped
+			terminalFailure || costCapped || droppedInput
 				? PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS
 				: PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 			{ waitThroughRecovery: true, strictWithoutDeadline: true },
@@ -717,6 +739,17 @@ async function runPrintModeCore(
 	}
 
 	await stderrTail;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+	// A signal's teardown owns the exit status of a run whose input it dropped (postmortem: 130/143/129).
+	const droppedFailure = droppedInput !== undefined && !signalTeardownActive();
+	if (
+		terminalFailure ||
+		durabilityFailure ||
+		strictMCPFailure ||
+		builtinFailed ||
+		asyncWaitExpired ||
+		droppedFailure
+	) {
+		return 1;
+	}
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }

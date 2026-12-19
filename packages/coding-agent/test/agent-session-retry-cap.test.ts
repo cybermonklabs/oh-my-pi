@@ -1916,9 +1916,22 @@ describe("AgentSession retry delay cap", () => {
 			],
 			settings: TRANSIENT,
 		});
+		// Whether the session was disposing when each model reply began: the turn under test must run on a
+		// disposing session, not be dropped.
+		const disposingAtReply: boolean[] = [];
+		session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "assistant") {
+				disposingAtReply.push(session.isDisposed);
+			}
+		});
+		// The prompt is admitted first, as a prompt made after disposal began is dropped; its turn still runs on the
+		// disposing session.
+		const prompting = session.prompt("Trigger empty aborted turn while disposing");
 		session.beginDispose();
-		await turn(session, "Trigger empty aborted turn while disposing");
+		await prompting;
+		await session.waitForIdle();
 
+		expect(disposingAtReply).toEqual([true]);
 		expect(events("auto_retry_start")).toHaveLength(0);
 		expect(requested).toHaveLength(1);
 		expect(lastAssistant(session).stopReason).toBe("aborted");

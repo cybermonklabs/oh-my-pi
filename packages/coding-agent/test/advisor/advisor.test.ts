@@ -1117,6 +1117,25 @@ describe("advisor", () => {
 			},
 		);
 
+		it("does not prompt the advisor when its update hook disposes the runtime", async () => {
+			const updateStarted = Promise.withResolvers<void>();
+			const h = advisorHarness({
+				messages: ["hello"],
+				host: h => ({
+					// The hook reaches the primary session's listeners, which can end the session and its advisors.
+					beginAdvisorUpdate: () => {
+						h.runtime.dispose();
+						updateStarted.resolve();
+					},
+				}),
+			});
+			h.runtime.onTurnEnd();
+			await updateStarted.promise;
+			await Promise.resolve();
+
+			expect(h.inputs).toHaveLength(0);
+		});
+
 		it("supersede cancels the review in flight and holds its update for the next dispatch", async () => {
 			const gate = heldPrompt();
 			const h = advisorHarness({
