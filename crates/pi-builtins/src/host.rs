@@ -1668,7 +1668,13 @@ impl Host {
 		};
 		let (id, done) = (finished.id, link.finished.1.clone());
 		send_request(&requests, request)?;
-		Ok(RunningCommand { response, id, done })
+		Ok(RunningCommand {
+			response,
+			id,
+			done,
+			#[cfg(test)]
+			waiting: link.waiting.clone(),
+		})
 	}
 
 	/// Async twin of [`Host::run_command`]; the adapter keeps serving command
@@ -1736,19 +1742,36 @@ fn send_request(
 struct CommandLink {
 	/// The adapter's queue, held weakly: the adapter owns it ([`Requests`]),
 	/// so the requests still in it go when the adapter stops serving.
-	requests: flume::WeakSender<CommandRequest>,
+	requests:   flume::WeakSender<CommandRequest>,
 	/// The ids of the commands started with [`Host::spawn_command`] whose
 	/// reply is in (or will never come), in the order they finished: what
 	/// [`RunningCommand::try_wait_any`] reads instead of asking every
 	/// command it holds.
-	finished: (flume::Sender<u64>, flume::Receiver<u64>),
+	finished:   (flume::Sender<u64>, flume::Receiver<u64>),
 	/// The id of the next command started.
-	next:     u64,
+	next:       u64,
+	/// Test-only: what each command started calls before the utility waits
+	/// for it ([`Host::on_command_wait`]).
+	#[cfg(test)]
+	waiting:    Option<WaitHook>,
+	/// Test-only: the strong sender of a test's queue
+	/// ([`Host::queue_commands`]), which the host keeps open as the adapter
+	/// keeps its own ([`Requests`]); dropping the host closes it.
+	#[cfg(test)]
+	queue_open: Option<flume::Sender<CommandRequest>>,
 }
 
 impl CommandLink {
 	fn new(requests: flume::WeakSender<CommandRequest>) -> Self {
-		Self { requests, finished: flume::unbounded(), next: 0 }
+		Self {
+			requests,
+			finished: flume::unbounded(),
+			next: 0,
+			#[cfg(test)]
+			waiting: None,
+			#[cfg(test)]
+			queue_open: None,
+		}
 	}
 
 	/// The [`Finished`] of the next command started.
@@ -1756,6 +1779,85 @@ impl CommandLink {
 		let id = self.next;
 		self.next += 1;
 		Finished { id, to: self.finished.0.clone() }
+	}
+}
+
+/// Test-only: the commands a test host starts ([`Host::queue_commands`]),
+/// for the test to answer in place of the adapter: an answer is the
+/// command's reply, and only then does the command count as finished, as
+/// in the adapter's `drive`.
+#[cfg(test)]
+pub(crate) struct CommandQueue(flume::Receiver<CommandRequest>);
+
+#[cfg(test)]
+impl CommandQueue {
+	/// Answers the oldest command started and not answered yet, if one is
+	/// waiting: `None` when none is. Returns its command line.
+	pub(crate) fn answer_next(
+		&self,
+		answer: impl FnOnce(&[OsString]) -> io::Result<CommandStatus>,
+	) -> Option<Vec<OsString>> {
+		self
+			.0
+			.try_recv()
+			.ok()
+			.map(|request| answer_request(request, answer))
+	}
+
+	/// Answers every command still waiting or started later, on a thread of
+	/// its own, and sends each one's command line to `served` once answered.
+	/// The thread ends once the host is dropped.
+	pub(crate) fn answer_all(
+		self,
+		mut answer: impl FnMut(&[OsString]) -> io::Result<CommandStatus> + Send + 'static,
+		served: flume::Sender<Vec<OsString>>,
+	) -> std::thread::JoinHandle<()> {
+		std::thread::spawn(move || {
+			for request in &self.0 {
+				let _ = served.send(answer_request(request, &mut answer));
+			}
+		})
+	}
+}
+
+/// Sends `request` its reply from `answer`, then marks it finished.
+#[cfg(test)]
+fn answer_request(
+	request: CommandRequest,
+	answer: impl FnOnce(&[OsString]) -> io::Result<CommandStatus>,
+) -> Vec<OsString> {
+	let CommandRequest { command, reply, finished } = request;
+	let argv = command.args().to_vec();
+	let _ = reply.send(answer(&argv));
+	drop(finished);
+	argv
+}
+
+/// Test-only: what [`RunningCommand::wait_any`] calls before it waits
+/// ([`Host::on_command_wait`]).
+#[cfg(test)]
+type WaitHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+impl Host {
+	/// Sends the commands this host starts ([`Host::spawn_command`],
+	/// [`Host::run_command`]) to the returned [`CommandQueue`] instead of an
+	/// adapter.
+	pub(crate) fn queue_commands(&mut self) -> CommandQueue {
+		let (requests, queue) = flume::unbounded();
+		let mut link = CommandLink::new(requests.downgrade());
+		link.queue_open = Some(requests);
+		self.commands = Some(link);
+		CommandQueue(queue)
+	}
+
+	/// Calls `waiting` on the utility's thread each time it is about to wait
+	/// for one of the commands it started ([`RunningCommand::wait_any`]),
+	/// before it waits: a test sees that the utility waits, and can answer a
+	/// command there so the wait ends. Set after [`Host::queue_commands`].
+	pub(crate) fn on_command_wait(&mut self, waiting: impl Fn() + Send + Sync + 'static) {
+		let link = self.commands.as_mut().expect("commands queued first");
+		link.waiting = Some(Arc::new(waiting));
 	}
 }
 
@@ -1797,6 +1899,9 @@ pub(crate) struct RunningCommand {
 	/// Its id in its host's [`CommandLink::finished`], and that channel.
 	id:       u64,
 	done:     flume::Receiver<u64>,
+	/// Test-only: the host's [`CommandLink::waiting`].
+	#[cfg(test)]
+	waiting:  Option<WaitHook>,
 }
 
 impl RunningCommand {
@@ -1832,6 +1937,10 @@ impl RunningCommand {
 	///
 	/// As for [`Host::run_command`], for the command that finished.
 	pub fn wait_any(running: &mut Vec<Self>) -> Option<(usize, io::Result<CommandStatus>)> {
+		#[cfg(test)]
+		if let Some(waiting) = running.first().and_then(|command| command.waiting.clone()) {
+			waiting();
+		}
 		loop {
 			let id = running.first()?.done.recv().ok()?;
 			if let Some(finished) = Self::take(running, id) {
@@ -2333,6 +2442,16 @@ pub trait CommandRunner: Send {
 	/// to start its program for a command that asks for that
 	/// ([`ShellCommand::refusal_is_error`]).
 	fn start(&mut self, command: ShellCommand) -> BoxFuture<'static, io::Result<CommandStatus>>;
+
+	/// A test hook: what the adapter calls once `command`'s reply has gone
+	/// out and the utility can take its end in (before its next start,
+	/// `xargs -P 0`); asked for just before [`CommandRunner::start`]. A test
+	/// waits for it to see that moment with no deadline. It runs inside the
+	/// adapter's loop, so it must return at once and never block. The
+	/// default asks for nothing, as every runner outside tests should.
+	fn on_finished(&mut self, _command: &ShellCommand) -> Option<Box<dyn FnOnce() + Send>> {
+		None
+	}
 }
 
 /// Buffered writer for a utility's output streams, with a flush policy
@@ -3522,11 +3641,15 @@ async fn drive(
 					// The answer goes nowhere once the utility stopped waiting
 					// (it was cancelled); the command still runs to its end.
 					let CommandRequest { command, reply, finished } = request;
+					let on_finished = runner.on_finished(&command);
 					let started = runner.start(command);
 					running.push(async move {
 						let _ = reply.send(started.await);
 						// After the reply: whoever reads the id finds it in.
 						drop(finished);
+						if let Some(on_finished) = on_finished {
+							on_finished();
+						}
 					});
 				}
 			},
