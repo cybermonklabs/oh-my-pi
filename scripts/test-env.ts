@@ -42,6 +42,13 @@ const UNSEEN: Record<string, string> = {
 	EMAIL: "git's committer address when its configuration names none",
 };
 
+/**
+ * Cargo's registry tokens (`CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_<name>_TOKEN`): credentials only
+ * `cargo fetch` needs (scripts/run-rs-task.ts runs it with the caller's own environment), which no test
+ * may read.
+ */
+const REGISTRY_TOKEN = /^CARGO_REGISTRY_TOKEN$|^CARGO_REGISTRIES_.+_TOKEN$/;
+
 /** Names a test process keeps, each with why it needs the developer's own value. */
 const KEEP: Record<string, string> = {
 	HOME: "Bun reads it once at startup (os.homedir() ignores later changes); tests that need a home build one",
@@ -84,7 +91,12 @@ const KEEP_PREFIXES = ["PI_TEST_", "OMP_TEST_"];
 /** Whether a test process starts without `name`. */
 export function isMachineEnvName(name: string): boolean {
 	if (name in KEEP || KEEP_PREFIXES.some(prefix => name.startsWith(prefix))) return false;
-	return CENSUS_NAMES.has(name) || name in UNSEEN || MACHINE_ENV_PREFIXES.some(prefix => name.startsWith(prefix));
+	return (
+		CENSUS_NAMES.has(name) ||
+		name in UNSEEN ||
+		REGISTRY_TOKEN.test(name) ||
+		MACHINE_ENV_PREFIXES.some(prefix => name.startsWith(prefix))
+	);
 }
 
 /** The names {@link createTestEnv} sets. */
@@ -133,12 +145,96 @@ export function createTestEnv(): Record<(typeof TEST_ENV_NAMES)[number], string>
 		OMP_CONFIG_ROOT: root,
 		// `CONFIG_DIR_NAME` in @oh-my-pi/pi-utils/dirs, which this file cannot import: its module
 		// state would be fixed from the developer's environment before the preload clears it.
-		OMP_DOWNLOAD_ROOT: path.join(os.homedir(), ".omp"),
+		OMP_DOWNLOAD_ROOT: testDownloadRoot(),
 		PI_CODING_AGENT_DIR: agentDir,
 		GIT_CONFIG_GLOBAL: gitConfig,
 		GIT_CONFIG_NOSYSTEM: "1",
 		JJ_CONFIG: jjConfig,
 	};
+}
+
+/**
+ * Where a test process reads omp's version-fixed downloads ({@link createTestEnv}): the home's
+ * `.omp`. `scripts/stage-test-downloads.ts` fills it before a run, since a test process has no
+ * network to fetch them ({@link createOfflineEnv}).
+ */
+export function testDownloadRoot(): string {
+	return path.join(os.homedir(), ".omp");
+}
+
+/**
+ * The proxy every proxied request of a test process and its children goes to: port 9 (discard) on
+ * loopback, where nothing listens, so the request is refused at once.
+ */
+const OFFLINE_PROXY = "http://127.0.0.1:9";
+
+/** The hosts that stay direct: the local servers tests start. */
+const OFFLINE_NO_PROXY = "localhost,127.0.0.1,::1";
+
+/**
+ * The proxy variables {@link createOfflineEnv} sets, as families: a family's names are one setting in
+ * two spellings. Bun reads the lower-case spelling first, curl reads only the lower-case `http_proxy`,
+ * and other clients read the upper-case one, so a family is set, or left alone, whole.
+ */
+const OFFLINE_ENV_FAMILIES = [
+	["HTTP_PROXY", "http_proxy"],
+	["HTTPS_PROXY", "https_proxy"],
+	["ALL_PROXY", "all_proxy"],
+	["NO_PROXY", "no_proxy"],
+] as const;
+
+/** The names {@link createOfflineEnv} sets: every spelling of each proxy variable. */
+export const OFFLINE_ENV_NAMES: readonly string[] = OFFLINE_ENV_FAMILIES.flat();
+
+/**
+ * The variables that opt a run into the network, each with the tests that need it. A run that sets
+ * one runs tests whose purpose is a live call, so its processes get no {@link createOfflineEnv}.
+ */
+const LIVE_NETWORK_SWITCHES: Record<string, string> = {
+	WEB_FETCH_INTEGRATION:
+		"the live-site tests (`const SKIP = !Bun.env.WEB_FETCH_INTEGRATION`), which fetch third-party sites",
+};
+
+/**
+ * The proxy settings a test process and its children start with, unless `base` sets a
+ * {@link LIVE_NETWORK_SWITCHES} name: every proxy variable names {@link OFFLINE_PROXY}, and only
+ * {@link OFFLINE_NO_PROXY} goes direct. Left alone, a process a test starts reached the internet on
+ * its own: a session warmed its model's connection (an HTTP `HEAD` to api.anthropic.com for an
+ * Anthropic model), an omp started without the test marker ran online model discovery, and other
+ * code fetched catalogs and versions. Those calls make a result depend on third-party sites and on
+ * the machine's network, and send traffic from CI.
+ *
+ * It covers what reads the proxy variables and is started with them: Bun's `fetch` (it reads them on
+ * each request), omp's provider requests (`getProxyForUrl` in `packages/ai/src/utils/proxy.ts`),
+ * Chromium, curl, git over HTTP and Python's HTTP clients. It is no sandbox: a raw socket, a DNS
+ * lookup, a client that reads no proxy variable (ssh, `node:https` without an agent) and a non-Bun
+ * child whose environment a test built itself still reach whatever they address. A test whose own
+ * process must reach an outside host removes these names from that process, or the run sets a
+ * switch.
+ */
+export function createOfflineEnv(base: Record<string, string | undefined>): Record<string, string> {
+	if (Object.keys(LIVE_NETWORK_SWITCHES).some(name => base[name])) return {};
+	return Object.fromEntries(
+		OFFLINE_ENV_NAMES.map(name => [name, name.toUpperCase() === "NO_PROXY" ? OFFLINE_NO_PROXY : OFFLINE_PROXY]),
+	);
+}
+
+/**
+ * `env` with each proxy family of `offline` ({@link createOfflineEnv}) that `env` does not set. A
+ * family `env` names in either spelling, even as `undefined`, is the caller's decision and stays as
+ * it is, so a site that sets only `NO_PROXY` does not get the offline `no_proxy`, which Bun would
+ * read first.
+ */
+export function withOfflineFamilies(
+	env: Record<string, string | undefined>,
+	offline: Record<string, string>,
+): Record<string, string | undefined> {
+	const added: Record<string, string> = {};
+	for (const family of OFFLINE_ENV_FAMILIES) {
+		if (family.some(name => name in env)) continue;
+		for (const name of family) if (offline[name] !== undefined) added[name] = offline[name];
+	}
+	return Object.keys(added).length === 0 ? env : { ...added, ...env };
 }
 
 /** The tools a test runs from PATH whose wrappers read the developer's machine. */
@@ -342,8 +438,8 @@ export function windowsLauncher(file: string, args: readonly string[] = []): str
  * `scripts/run-rs-task.ts test:rs`, and the `bun test` processes `scripts/ci-test-ts.ts` starts
  * (their preload applies the same again, and changes nothing more). `base` without the machine's
  * names, with this Bun as `bun` and the real `git` and `jj` first on PATH ({@link createTestPath}),
- * the omp directories and git and jj configuration of {@link createTestEnv}, and the test-runtime
- * marker.
+ * the omp directories and git and jj configuration of {@link createTestEnv}, the loopback-only
+ * network of {@link createOfflineEnv}, and the test-runtime marker.
  */
 export function createTestChildEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {};
@@ -355,6 +451,7 @@ export function createTestChildEnv(base: Record<string, string | undefined>): Re
 		...env,
 		[name]: createTestPath(env[name] ?? ""),
 		...createTestEnv(),
+		...createOfflineEnv(base),
 		PI_TEST_RUNTIME: "1",
 	};
 }
@@ -367,8 +464,9 @@ const PRODUCTION_CHILD_TOOLS = [...WRAPPED_TOOLS, "node", "python3", "python"] a
  * fixture or `--eval` probe that must not count as a test child (`isBunTestRuntime`). It is
  * `base` (the test's own environment, unless a site passes less) without the machine's names
  * ({@link isMachineEnvName}), which takes the test process's own omp directories and git and jj
- * configuration too, and without the test-runtime marker `PI_TEST_RUNTIME`. A site that needs
- * one of those, or any other name, sets it on the result. It is the child's whole environment,
+ * configuration too, and without the test-runtime marker `PI_TEST_RUNTIME`. It keeps the
+ * loopback-only network of {@link createOfflineEnv}: a production child is still started by a test.
+ * A site that needs one of those, or any other name, sets it on the result. It is the child's whole environment,
  * as `Bun.spawn` and `node:child_process` take `env`; a native `PtySession` or `Shell` lays `env`
  * over this process's own environment, which an overlay cannot take a name out of, so a site
  * that starts one sets `PI_TEST_RUNTIME: "0"` on the result.
@@ -410,7 +508,7 @@ export function createProductionChildEnv(
 	if (process.platform === "win32") env.USERPROFILE = home;
 	const name = pathKey(env);
 	env[name] = createTestPath(env[name] ?? "", PRODUCTION_CHILD_TOOLS);
-	return env;
+	return { ...env, ...createOfflineEnv(base) };
 }
 
 /**

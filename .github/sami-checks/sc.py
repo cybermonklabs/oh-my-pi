@@ -469,6 +469,11 @@ def cmd_plan():
         print(f"{k}={v}")
 
 
+# ts.sh's own controls (ts-selftest.sh: its setup-failure path on hand-made trees), a unit of the ts-small
+# job after its suites, so a control that fails reads in the report, not only in the job.
+TS_SELFTEST_UNIT = "ts.sh selftest"
+
+
 def cmd_ts_small():
     for unit, d, bound, args in TS_SMALL:
         print("\t".join([unit, d, str(bound)] + args))
@@ -1412,6 +1417,7 @@ def expected_units(build_dir):
             exp.append(("workspace", f"part {p}/{WORKSPACE_PARTS}", who))
     for unit, _, _, _ in TS_SMALL:
         exp.append(("ts-small", unit, "runner"))
+    exp.append(("ts-small", TS_SELFTEST_UNIT, "runner"))
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
@@ -1702,6 +1708,24 @@ def flaky_failed(result_path, known_path):
     known = read_known(known_path)
     return [f for f in r["failures"]
             if (known_reason(known, r["row"], r["who"], r["unit"], f) or "").startswith("flaky: ")]
+
+
+def record_setup_failure(result_path, log, label):
+    """Adds a setup failure to a result the unit already has (ts.sh: a flaky retry whose download staging
+    failed ran no test): the result reads FAIL, and keeps its first attempt's counts and failures, so the
+    report still lists every test that failed, with the setup failure, named by LABEL and the staging log's
+    last lines, after them. Returns the new status."""
+    r = json.load(open(result_path, encoding="utf-8"))
+    try:
+        tail = [ln.strip() for ln in open(log, encoding="utf-8", errors="replace").read().splitlines() if ln.strip()][-15:]
+    except OSError:
+        tail = ["(no log)"]
+    r["status"] = "FAIL"
+    r["failures"] = list(r.get("failures", [])) + [f"{label}: setup failure: " + " / ".join(tail)[-600:]]
+    r["note"] = "; ".join(x for x in (r.get("note", ""), f"{label} ran no test: its setup failed") if x)
+    with open(result_path, "w", encoding="utf-8") as f:
+        json.dump(r, f)
+    return r["status"]
 
 
 def record_retry(result_path, test, report, shape, scope="whole-unit"):
@@ -2804,6 +2828,15 @@ def selftest():
     end_ok = {"type": "suite", "event": "ok", "passed": 1, "failed": 0}
     end_f = {"type": "suite", "event": "failed", "passed": 1, "failed": 1}
     check("libtest pass", lt([s0, a_s, a_ok, end_ok], 0)["status"], "PASS")
+    sf = os.path.join(d, "setup.json")
+    with open(sf, "w") as f:
+        json.dump(result("ts-ca", "shard 1/1", "runner", "FAIL", "1", 1, 1, 2, failures=["a::flaky", "a::plain"]), f)
+    with open(os.path.join(d, "setup.log"), "w") as f:
+        f.write("stage-test-downloads: could not fetch grammar tlaplus\n")
+    record_setup_failure(sf, os.path.join(d, "setup.log"), "retry 1")
+    r = json.load(open(sf))
+    check("setup failure on a retry keeps the first attempt", (r["status"], r["passed"], r["failed"], r["failures"][:2],
+          any("could not fetch grammar" in f for f in r["failures"][2:])), ("FAIL", 1, 2, ["a::flaky", "a::plain"], True))
     check("libtest pass with raw lines", lt([s0, a_s, a_ok, end_ok], 0, "a child's line\n{not json\n")["status"], "PASS")
     r = lt([s0, a_s, a_slow, a_ok, end_ok], 0)
     check("libtest 60 s warning then ok", (r["status"], r["failed"], "a" in r["note"]), ("PASS", 0, True))
@@ -7221,6 +7254,8 @@ def main(argv):
             print(f)
     elif c == "retried":
         print(record_retry(*a))
+    elif c == "setup-failed":
+        print(record_setup_failure(*a))
     elif c == "junit-merge":
         print(f"{junit_merge(a[0], a[1:])} test cases in {a[0]}")
     elif c == "docs":

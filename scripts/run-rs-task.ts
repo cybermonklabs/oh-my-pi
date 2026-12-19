@@ -104,8 +104,20 @@ if (taskName !== "fmt:rs") {
 // Cargo's tests get the environment the preload gives a `bun test` process, since cargo has no
 // preload: without it a Rust test ran the developer's git wrapper, read their `~/.gitconfig` and
 // `JJ_CONFIG`, and saw the rest of their machine's environment. Cargo's and rustup's own names
-// (`CARGO_*`, `RUSTUP_*`, `RUST*`) are none the product reads, so they pass unchanged.
-const childEnv = taskName === "test:rs" ? createTestChildEnv(process.env) : process.env;
+// (`CARGO_*`, `RUSTUP_*`, `RUST*`) are none the product reads, so they pass unchanged, except the
+// registry tokens, which only the fetch needs and which that environment drops (isMachineEnvName). That
+// environment sends every proxied request to a loopback port where nothing listens
+// (createOfflineEnv), which crates.io's index and downloads are too: so the crates the tests build
+// from are fetched first, with the caller's own environment, and the tests then run with cargo told
+// it is offline, so a crate still missing fails by name instead of through the dead proxy. Root
+// `bun run test` (scripts/ci-test-ts.ts) starts this task with the caller's environment too, not the
+// test environment it gives its `bun test` children (scripts/rust-task-network.test.ts).
+if (taskName === "test:rs") {
+	const fetched = await runCommand(["cargo", "fetch"], process.env);
+	if (fetched !== 0) process.exit(fetched);
+}
+const childEnv =
+	taskName === "test:rs" ? { ...createTestChildEnv(process.env), CARGO_NET_OFFLINE: "true" } : process.env;
 for (const command of TASK_COMMANDS[taskName]) {
 	const exitCode = await runCommand(command, childEnv);
 	if (exitCode !== 0) {

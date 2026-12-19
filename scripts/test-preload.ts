@@ -24,9 +24,19 @@
  * them sets its own value; a test that gives a child a home of its own and wants omp to use
  * that home's `.omp` removes `OMP_CONFIG_ROOT` and `OMP_DOWNLOAD_ROOT` from the child.
  *
+ * It sets every proxy variable to a loopback port where nothing listens, with only localhost
+ * direct (`createOfflineEnv` in `scripts/test-env.ts`). A client that reads those variables, in
+ * the test or in an omp it starts, then has its outside request refused on this machine: an
+ * agent's connection warm-up and online model discovery reached third-party hosts before. It is
+ * no sandbox: raw sockets, DNS lookups and clients that read no proxy variable are not covered
+ * (that function says which). A run of tests whose purpose is a live call sets their switch
+ * (`WEB_FETCH_INTEGRATION`), and its processes keep the network. The version-fixed downloads
+ * tests read from `~/.omp` are fetched before a run, with the network:
+ * `scripts/stage-test-downloads.ts`.
+ *
  * A child takes its environment from one of three places, all filled from the environment
- * the process was started with, so the removal, the omp directories and the marker go into
- * each:
+ * the process was started with, so the removal, the omp directories, the proxy and the marker
+ * go into each:
  * - The environment of the process itself (`environ`). Native code builds a child's from it:
  *   the shell `Shell.run` uses and the terminal `PtySession` opens copy it when they start.
  *   So does a Worker for a child it spawns, since a Worker never sees this realm or its
@@ -40,10 +50,12 @@
  * A call that builds its `env` from nothing, or that removes the marker to run a child as
  * production, still decides for itself, and must keep the developer's broker variables,
  * `OTEL_*` collector and home directory from that child: `createProductionChildEnv` in
- * `scripts/test-env.ts` builds that environment.
+ * `scripts/test-env.ts` builds that environment. A `Bun.spawn` or `Bun.spawnSync` of Bun in this
+ * realm with an `env` of its own gets each proxy variable that `env` sets in neither spelling.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { createTestChildEnv } from "./test-env";
+import * as path from "node:path";
+import { createOfflineEnv, createTestChildEnv, withOfflineFamilies } from "./test-env";
 
 /**
  * Sets a variable in the environment of the process, which `process.env` does not reach, or
@@ -118,30 +130,48 @@ for (const [name, value] of Object.entries(testEnv)) {
 }
 // Taken before any test runs: the environment Bun started with, as this file left it.
 const defaultChildEnv: Record<string, string | undefined> = { ...process.env };
+// The loopback-only proxy (createOfflineEnv), for an omp a test starts with an `env` it built
+// itself: a site that starts one "as production" from nothing but PATH and HOME gets it too. Only a
+// Bun child gets it, since omp runs on Bun; any other program keeps the exact `env` its test built,
+// which tests of how a child's environment is passed compare. A proxy variable the `env` sets in
+// either spelling, even as `undefined`, is the site's own decision and stays as it is
+// (withOfflineFamilies).
+const offlineEnv = createOfflineEnv(process.env);
 
 interface EnvOption {
 	env?: Record<string, string | undefined>;
 }
 
-function withDefaultChildEnv<T extends EnvOption>(options: T): T {
-	return options.env === undefined ? { ...options, env: defaultChildEnv } : options;
+/** Whether `program` is Bun: this process's executable, or `bun` / `bunx` by name or path. */
+function isBun(program: string | undefined): boolean {
+	if (program === undefined) return false;
+	if (program === process.execPath) return true;
+	const name = path.basename(program).replace(/\.exe$/i, "");
+	return name === "bun" || name === "bunx";
+}
+
+function withDefaultChildEnv<T extends EnvOption>(options: T, program: string | undefined): T {
+	if (options.env === undefined) return { ...options, env: defaultChildEnv };
+	if (!isBun(program)) return options;
+	const env = withOfflineFamilies(options.env, offlineEnv);
+	return env === options.env ? options : { ...options, env };
 }
 
 const spawn = Bun.spawn;
 const spawnSync = Bun.spawnSync;
 const which = Bun.which;
 // One implementation cannot restate Bun's overloads, so each wrapper is cast to the type of
-// the function it forwards to: it fills in an omitted `env` (or `PATH`) and passes everything
-// else as is.
+// the function it forwards to: it fills in an omitted `env` (or `PATH`), adds the loopback-only
+// proxy to a Bun child's given `env`, and passes everything else as is.
 Object.assign(Bun, {
 	spawn: ((command: string[] | (EnvOption & { cmd: string[] }), options?: EnvOption) =>
 		Array.isArray(command)
-			? spawn(command, withDefaultChildEnv(options ?? {}))
-			: spawn(withDefaultChildEnv(command))) as unknown as typeof Bun.spawn,
+			? spawn(command, withDefaultChildEnv(options ?? {}, command[0]))
+			: spawn(withDefaultChildEnv(command, command.cmd[0]))) as unknown as typeof Bun.spawn,
 	spawnSync: ((command: string[] | (EnvOption & { cmd: string[] }), options?: EnvOption) =>
 		Array.isArray(command)
-			? spawnSync(command, withDefaultChildEnv(options ?? {}))
-			: spawnSync(withDefaultChildEnv(command))) as unknown as typeof Bun.spawnSync,
+			? spawnSync(command, withDefaultChildEnv(options ?? {}, command[0]))
+			: spawnSync(withDefaultChildEnv(command, command.cmd[0]))) as unknown as typeof Bun.spawnSync,
 	which: ((command: string, options?: { PATH?: string; cwd?: string }) =>
 		which(
 			command,

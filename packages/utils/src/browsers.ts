@@ -33,9 +33,23 @@ export enum BrowserPlatform {
 }
 type ChromeForTestingPlatform = Exclude<BrowserPlatform, BrowserPlatform.LINUX_ARM>;
 
+/** Whether Chrome for Testing publishes a build for `platform` (none for linux/arm64). */
+export function hasChromeForTestingBuild(platform: BrowserPlatform): platform is ChromeForTestingPlatform {
+	return platform !== BrowserPlatform.LINUX_ARM;
+}
+
+const NO_CHROME_FOR_TESTING_BUILD = "Chrome for Testing does not provide linux/arm64 builds";
+
+/**
+ * Whether `error` is, or wraps by message, the refusal this module raises for a platform with no Chrome
+ * for Testing build (launch.ts rethrows it inside its own message).
+ */
+export function isNoChromeForTestingBuildError(error: unknown): boolean {
+	return error instanceof Error && error.message.includes(NO_CHROME_FOR_TESTING_BUILD);
+}
+
 function requireChromeForTestingPlatform(platform: BrowserPlatform): ChromeForTestingPlatform {
-	if (platform === BrowserPlatform.LINUX_ARM)
-		throw new Error("Chrome for Testing does not provide linux/arm64 builds");
+	if (!hasChromeForTestingBuild(platform)) throw new Error(NO_CHROME_FOR_TESTING_BUILD);
 	return platform;
 }
 

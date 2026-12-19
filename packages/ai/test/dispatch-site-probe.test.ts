@@ -10,7 +10,7 @@
  * reads closed. The Cursor stream is also cancelled at each depth, and a
  * cancelled turn must neither open nor write it.
  */
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import http2 from "node:http2";
 import { NativeJudge } from "@oh-my-pi/pi-ai";
@@ -185,6 +185,23 @@ describe("Cursor HTTP/2", () => {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 200_000,
 		maxTokens: 1_000,
+	});
+
+	// Cursor's transport tunnels through HTTPS_PROXY / ALL_PROXY when set (getProxyForUrl), and then
+	// never reaches the mocked `http2.connect`. The test preload sets them to a loopback port where
+	// nothing listens (scripts/test-env.ts, createOfflineEnv); these cases test dispatch holds, not
+	// proxies, so they run without them.
+	const PROXY_NAMES = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
+	let savedProxies: [string, string | undefined][] = [];
+	beforeEach(() => {
+		savedProxies = PROXY_NAMES.map(name => [name, Bun.env[name]]);
+		for (const name of PROXY_NAMES) delete Bun.env[name];
+	});
+	afterEach(() => {
+		for (const [name, value] of savedProxies) {
+			if (value === undefined) delete Bun.env[name];
+			else Bun.env[name] = value;
+		}
 	});
 
 	/** The half of an HTTP/2 stream this fixture answers: it never replies, so only the open, its writes and its close matter. */

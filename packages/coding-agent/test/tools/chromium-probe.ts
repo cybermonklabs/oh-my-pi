@@ -4,17 +4,46 @@ import * as path from "node:path";
 import { findFreeCdpPort, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { type ChildProcess, ptree } from "@oh-my-pi/pi-utils";
 import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import {
+	detectBrowserPlatform,
+	hasChromeForTestingBuild,
+	isNoChromeForTestingBuildError,
+} from "@oh-my-pi/pi-utils/browsers";
 
 /**
  * Whether the Chromium puppeteer resolves can actually execute on this host.
  * CI runners without Chrome's system libraries (libnspr4 & co.) hold the
  * downloaded binary but cannot exec it. A wrapper can also print a version
  * without starting Chrome, so Linux requires a live headless CDP endpoint.
+ *
+ * A Chromium that could not be obtained rejects instead, as a setup failure: it says nothing about
+ * whether this host can run one. A test process sends every download to a dead loopback proxy
+ * (scripts/test-env.ts, createOfflineEnv), so with no system Chrome the managed Chrome for Testing has
+ * to be staged first (scripts/stage-test-downloads.ts); skipping the browser suites then would read as
+ * a pass. The one exception is a host whose `platform` Chrome for Testing has no build for (linux/arm64):
+ * with no system Chromium either, it has no Chromium to run, and the suites skip, saying why.
  */
-async function chromiumCanLaunch(): Promise<boolean> {
+export async function probeChromium(platform = detectBrowserPlatform()): Promise<boolean> {
+	let executable: string | undefined;
 	try {
-		const executable = await ensureChromiumExecutable();
-		if (!executable) return false;
+		executable = await ensureChromiumExecutable();
+	} catch (error) {
+		// Only browsers.ts's own refusal for a platform with no build is no Chromium; any other error fails.
+		if (platform !== undefined && !hasChromeForTestingBuild(platform) && isNoChromeForTestingBuildError(error)) {
+			process.stderr.write(
+				`The browser suites skip: no system Chromium was found, and Chrome for Testing has no build for ${platform}.\n`,
+			);
+			return false;
+		}
+		throw new Error(
+			`Chromium setup failed: ${error instanceof Error ? error.message : String(error)} A test process cannot ` +
+				"download Chromium (its proxy is a dead loopback port), so stage it before the tests: " +
+				"`bun run stage:test-downloads`. This is not evidence that this host cannot run Chromium, so the " +
+				"browser suites fail rather than skip.",
+		);
+	}
+	if (!executable) return false;
+	try {
 		// Only Linux runs the exec probe. Elsewhere the resolved candidate is a
 		// GUI application path, and running it is the hazard
 		// `isChromiumExecutable()` already refuses for the same reason (#8445): a
@@ -144,7 +173,7 @@ let probe: Promise<boolean> | undefined;
  * sequence. The probe runs once per process.
  */
 export function chromiumAvailable(): Promise<boolean> {
-	probe ??= chromiumCanLaunch();
+	probe ??= probeChromium();
 	return probe;
 }
 

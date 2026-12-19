@@ -5,9 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	createProductionChildEnv,
+	createTestChildEnv,
 	createTestPath,
 	isMachineEnvName,
 	type PathProbe,
+	OFFLINE_ENV_NAMES,
 	planTestPath,
 	TEST_ENV_NAMES,
 	windowsLauncher,
@@ -362,9 +364,9 @@ describe("test environment", () => {
 
 	it.skipIf(process.platform === "win32")("starts this process and its children without them", () => {
 		// The preload ran in this process: the ambient names are gone from every place a child
-		// reads, and the only machine names left are the omp directories and git and jj
-		// configuration it set itself.
-		const ownNames = new Set<string>(TEST_ENV_NAMES);
+		// reads, and the only machine names left are the omp directories, git and jj
+		// configuration and loopback-only proxy it set itself.
+		const ownNames = new Set<string>([...TEST_ENV_NAMES, ...OFFLINE_ENV_NAMES]);
 		const leaked = Object.keys(process.env).filter(isMachineEnvName);
 		expect(leaked.filter(name => !ownNames.has(name))).toEqual([]);
 		const child = Bun.spawnSync(["/usr/bin/env"], { stdout: "pipe" });
@@ -375,6 +377,62 @@ describe("test environment", () => {
 			.filter(name => name !== "" && !ownNames.has(name) && isMachineEnvName(name));
 		expect(childNames).toEqual([]);
 	});
+
+	it("gives no child cargo's registry tokens", () => {
+		// `cargo fetch` (scripts/run-rs-task.ts) runs with the caller's own environment and needs them; no test does.
+		const base = {
+			PATH: process.env.PATH,
+			CARGO_REGISTRY_TOKEN: "planted-registry-token",
+			CARGO_REGISTRIES_PRIVATE_TOKEN: "planted-private-token",
+			CARGO_REGISTRIES_PRIVATE_INDEX: "sparse+https://registry.invalid/",
+		};
+		const cargoNames = (env: Record<string, string | undefined>) =>
+			Object.keys(env)
+				.filter(name => name.startsWith("CARGO_REGISTR"))
+				.sort();
+		expect(cargoNames(createTestChildEnv(base))).toEqual(["CARGO_REGISTRIES_PRIVATE_INDEX"]);
+		expect(cargoNames(createProductionChildEnv(base))).toEqual(["CARGO_REGISTRIES_PRIVATE_INDEX"]);
+	});
+
+	it("leaves a child the network only in a run that opts into live calls", () => {
+		// The nightly live-site row runs its files with WEB_FETCH_INTEGRATION set: those tests fetch
+		// third-party sites, so their processes must not get the dead proxy every other run gets.
+		const proxies = (env: Record<string, string | undefined>) =>
+			OFFLINE_ENV_NAMES.filter(name => env[name] !== undefined).map(name => `${name}=${env[name]}`);
+		const offline = OFFLINE_ENV_NAMES.map(name =>
+			name.toUpperCase() === "NO_PROXY" ? `${name}=localhost,127.0.0.1,::1` : `${name}=http://127.0.0.1:9`,
+		);
+		const base = { PATH: process.env.PATH, HTTPS_PROXY: "http://developer-proxy:3128" };
+		expect(proxies(createTestChildEnv(base))).toEqual(offline);
+		expect(proxies(createProductionChildEnv(base))).toEqual(offline);
+		const live = { ...base, WEB_FETCH_INTEGRATION: "1" };
+		expect(proxies(createTestChildEnv(live))).toEqual([]);
+		expect(proxies(createProductionChildEnv(live))).toEqual([]);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"gives a Bun child the offline proxy for each variable its own env sets in neither spelling",
+		() => {
+			// Bun reads the lower-case spelling first: a site that sets only NO_PROXY must not also get
+			// the offline no_proxy, which would replace its list; a variable it does not set at all
+			// still gets the dead proxy in both spellings.
+			const child = Bun.spawnSync(
+				[
+					process.execPath,
+					"-e",
+					"const e = process.env; console.log(JSON.stringify([e.NO_PROXY, e.no_proxy, e.HTTPS_PROXY, e.https_proxy]))",
+				],
+				{ env: { PATH: process.env.PATH, NO_PROXY: "site.example" }, stdout: "pipe", stderr: "pipe" },
+			);
+			expect(child.stderr.toString()).toBe("");
+			expect(JSON.parse(child.stdout.toString())).toEqual([
+				"site.example",
+				null,
+				"http://127.0.0.1:9",
+				"http://127.0.0.1:9",
+			]);
+		},
+	);
 
 	it("keeps omp's state, data and caches out of the home's .omp, except the shared downloads", async () => {
 		const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-home-dirs-"));
@@ -557,8 +615,14 @@ describe("test environment", () => {
 						Bun.version,
 					],
 				});
-				// No marker, no machine name, none of this process's omp directories; a home of its own.
-				expect(Object.keys(env).filter(name => name === "PI_TEST_RUNTIME" || isMachineEnvName(name))).toEqual([]);
+				// No marker, no machine name but the loopback-only proxy, none of this process's omp
+				// directories; a home of its own.
+				const offline = new Set<string>(OFFLINE_ENV_NAMES);
+				expect(
+					Object.keys(env).filter(
+						name => name === "PI_TEST_RUNTIME" || (isMachineEnvName(name) && !offline.has(name)),
+					),
+				).toEqual([]);
 				expect(env.HOME).not.toBe(os.homedir());
 				expect(fs.readdirSync(env.HOME!)).toEqual([]);
 			} finally {

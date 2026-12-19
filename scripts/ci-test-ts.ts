@@ -26,6 +26,12 @@ interface TestCommand {
 	command: string[];
 	/** `bun test --parallel` width this chunk wants when it has the machine to itself. */
 	parallel?: number;
+	/**
+	 * The command builds its tests' environment itself (run-rs-task.ts gives cargo's tests the one the preload
+	 * gives `bun test`, after fetching crates with the network): it starts with the caller's environment
+	 * ({@link callerChildEnv}) and reads no staged download.
+	 */
+	ownTestEnv?: true;
 }
 
 type CodingAgentTestPartition = Record<CodingAgentBucket, string[]>;
@@ -230,6 +236,7 @@ function rustTestCommand(): TestCommand {
 		label: "rust (cargo nextest; skipped if no Rust changes)",
 		cwd: ".",
 		command: ["bun", "scripts/run-rs-task.ts", "test:rs"],
+		ownTestEnv: true,
 	};
 }
 
@@ -419,7 +426,7 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 		return;
 	}
 
-	const env = buildChildEnv();
+	const env = commandEnv(testCommand);
 	for (let attempt = 1; ; attempt++) {
 		const proc = Bun.spawn(testCommand.command, {
 			cwd,
@@ -482,17 +489,40 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 // cell), where no marker/concurrency knob applies. That residual crash is
 // handled by retrying crashed chunks in a fresh process (MAX_CHUNK_ATTEMPTS).
 function buildChildEnv(): Record<string, string | undefined> {
+	return {
+		...createTestChildEnv(unscrubbedEnv()),
+		...githubActionsEnv(),
+		BUN_JSC_useConcurrentGC: "0",
+		BUN_JSC_numberOfGCMarkers: "1",
+	};
+}
+
+/** This process's environment without the credentials {@link isScrubbedEnvVar} names. */
+function unscrubbedEnv(): Record<string, string | undefined> {
 	const unscrubbed: Record<string, string | undefined> = {};
 	for (const [key, value] of Object.entries(Bun.env)) {
 		if (!isScrubbedEnvVar(key)) unscrubbed[key] = value;
 	}
-	return {
-		...createTestChildEnv(unscrubbed),
-		GITHUB_ACTIONS: "",
-		...(Bun.env.GITHUB_ACTIONS === "true" ? { OMP_FORCE_RUST_TASKS: "1" } : {}),
-		BUN_JSC_useConcurrentGC: "0",
-		BUN_JSC_numberOfGCMarkers: "1",
-	};
+	return unscrubbed;
+}
+
+/**
+ * The caller's own environment, credentials scrubbed, for a child that builds its test environment
+ * itself ({@link TestCommand.ownTestEnv}) and for the download staging: its network is the caller's,
+ * proxies included.
+ */
+function callerChildEnv(): Record<string, string | undefined> {
+	return { ...unscrubbedEnv(), ...githubActionsEnv() };
+}
+
+/** Every child's `GITHUB_ACTIONS` is cleared; a GitHub Actions run forces the Rust task instead (run-rs-task.ts). */
+function githubActionsEnv(): Record<string, string> {
+	return { GITHUB_ACTIONS: "", ...(Bun.env.GITHUB_ACTIONS === "true" ? { OMP_FORCE_RUST_TASKS: "1" } : {}) };
+}
+
+/** The environment `testCommand` starts with. */
+function commandEnv(testCommand: TestCommand): Record<string, string | undefined> {
+	return testCommand.ownTestEnv ? callerChildEnv() : buildChildEnv();
 }
 
 // Per-chunk watchdog. A bun child that wedges (e.g. the panic handler
@@ -839,7 +869,6 @@ function formatChunkFailure(failure: ChunkOutcome, replayOutput: boolean): strin
 // failures are collected and reported together instead of failing fast, so one
 // run surfaces every broken chunk and exits non-zero without a runner stack trace.
 async function runTestCommandsInParallel(commands: TestCommand[], concurrency: number): Promise<void> {
-	const env = buildChildEnv();
 	const queue = [...commands];
 	const failures: ChunkOutcome[] = [];
 	let completed = 0;
@@ -897,7 +926,7 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 	): Promise<{ exitCode: number; output: string; timedOut: boolean }> {
 		const proc = Bun.spawn(testCommand.command, {
 			cwd: path.join(repoRoot, testCommand.cwd),
-			env,
+			env: commandEnv(testCommand),
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -994,6 +1023,66 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 	}
 }
 
+// The version-fixed downloads tests read from `~/.omp` (a wasm grammar, a Chromium), fetched before
+// the tests with the caller's own network, proxy included: a test process's proxy variables name a
+// loopback port where nothing listens (scripts/test-env.ts, createOfflineEnv). Only the coding-agent
+// tests read them, and only its browser tests (the files that probe Chromium) read a Chromium, so a
+// selection without them stages nothing, or no Chromium. A failure ends the run before any test, by
+// name: the tests that read a missing download would fail or, for the browser suites, skip as if this
+// host could not run Chromium.
+interface StagingPlan {
+	grammars: boolean;
+	chromium: boolean;
+}
+
+/** The package whose tests read the staged downloads. */
+const DOWNLOAD_READER = "packages/coding-agent";
+/** A test file that reads a Chromium: one that probes or resolves it. */
+const BROWSER_TEST = /chromium-probe|ensureChromiumExecutable/;
+
+async function stagingPlan(commands: TestCommand[]): Promise<StagingPlan> {
+	const readers = commands.filter(command => !command.ownTestEnv && command.cwd === DOWNLOAD_READER);
+	if (readers.length === 0) return { grammars: false, chromium: false };
+	for (const command of readers) {
+		const files = command.command.filter(arg => /\.test\.tsx?$/.test(arg));
+		// A chunk that names no file runs the whole package, browser tests included.
+		if (files.length === 0) return { grammars: true, chromium: true };
+		for (const file of files) {
+			if (BROWSER_TEST.test(await Bun.file(path.join(repoRoot, command.cwd, file)).text())) {
+				return { grammars: true, chromium: true };
+			}
+		}
+	}
+	return { grammars: true, chromium: false };
+}
+
+function describeStagingPlan(plan: StagingPlan): string {
+	if (!plan.grammars) return "staging: none (no coding-agent test selected)";
+	if (!plan.chromium) return "staging: the grammars (no browser test selected)";
+	return "staging: the grammars and Chromium (coding-agent tests and browser tests selected)";
+}
+
+async function stageTestDownloads(plan: StagingPlan): Promise<void> {
+	if (!plan.grammars) return;
+	const proc = Bun.spawn(
+		[
+			process.execPath,
+			path.join(repoRoot, "scripts", "stage-test-downloads.ts"),
+			...(plan.chromium ? [] : ["--no-chromium"]),
+		],
+		{ cwd: repoRoot, env: callerChildEnv(), stdout: "inherit", stderr: "inherit" },
+	);
+	const exitCode = await proc.exited;
+	if (exitCode !== 0) {
+		console.error(
+			`setup failure: scripts/stage-test-downloads.ts exited ${exitCode}, so the tests that read its downloads ` +
+				"cannot run; no test ran. Fix the download (its output is above), or run it by hand: " +
+				"bun run stage:test-downloads",
+		);
+		process.exit(1);
+	}
+}
+
 // `OMP_TEST_SHARD=i/n` splits a mode's chunk commands across n CI jobs; job i
 // runs every chunk whose index ≡ i-1 (mod n). Round-robin rather than
 // contiguous ranges because the chunk list follows sorted file order, so slow
@@ -1031,6 +1120,9 @@ const poolWidth = pooled
 	? testConcurrency(requestedCommands.length, Bun.env.OMP_TEST_CONCURRENCY, os.availableParallelism())
 	: 1;
 const testCommands = applyChunkBudget(requestedCommands, poolWidth);
+const plan = await stagingPlan(testCommands);
+console.log(describeStagingPlan(plan));
+if (!isDryRun) await stageTestDownloads(plan);
 if (pooled && !isDryRun) {
 	await runTestCommandsInParallel(testCommands, poolWidth);
 } else {

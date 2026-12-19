@@ -6,7 +6,8 @@
 # `flaky: ` fails, the unit's whole `bun test` runs again (the same files, flags and order), at most
 # twice, while such a test has not passed; the summary reads its failure KNOWN only when it passed in
 # such a retry.
-#   ts.sh small           the suites sc.py's TS_SMALL lists, one after another
+#   ts.sh small           the suites sc.py's TS_SMALL lists, one after another, then ts-selftest.sh as the
+#                         unit `ts.sh selftest`
 #   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1
 #   ts.sh checkts         bun run check:ts
 # The verdicts are the summary's: this script ends 0 once every unit wrote its result.
@@ -37,6 +38,12 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	bunrun "$dir" "$bound" "$junit" "$log" "$@"
 	rc=$?
 	secs=$(($(date +%s) - s))
+	if [ "$stage_failed" = 1 ]; then
+		# No test ran: the unit reads FAIL with the staging's own last lines, ending in the setup failure.
+		python3 "$tool/sc.py" plain 1 "$secs" "$row" "$unit" "$log" > "$SC/res/$safe.json"
+		echo "BUN $row $unit SETUP FAILURE: $(tail -n 1 "$log")"
+		return
+	fi
 	python3 "$tool/sc.py" bun "$junit" "$log" "$rc" "$secs" "$row" "$unit" > "$SC/res/$safe.json"
 	echo "BUN $row $unit exit=$rc ${secs}s $(grep -E '^Ran [0-9]+ tests? across' "$log" | tail -n 1)"
 	grep -E '^\(fail\)' "$log" | head -n 40 || true
@@ -46,6 +53,12 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rj=$SC/res/logs/$safe.retry$try.xml
 		bunrun "$dir" "$bound" "$rj" "$SC/res/logs/$safe.retry$try.log" "$@"
+		if [ "$stage_failed" = 1 ]; then
+			# The retry ran no test: the unit keeps its first attempt and adds the setup failure, by name, not a failed retry.
+			python3 "$tool/sc.py" setup-failed "$SC/res/$safe.json" "$SC/res/logs/$safe.retry$try.log" "retry $try" > /dev/null
+			echo "RETRY $row $unit: try $try of 2 SETUP FAILURE: $(tail -n 1 "$SC/res/logs/$safe.retry$try.log")"
+			return
+		fi
 		left=()
 		for t in "${flaky[@]}"; do
 			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments")
@@ -56,10 +69,41 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	done
 }
 
+# The caller's proxy settings, for the stager alone: a test process gets the tree's dead loopback proxy.
+proxy_env=()
+for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+	[ -n "${!name:-}" ] && proxy_env+=("$name=${!name}")
+done
+
+stage_failed=0
 bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one `bun test`; returns its exit
 	local dir=$1 bound=$2 junit=$3 log=$4 home rc
 	shift 4
 	home=$(mktemp -d)
+	stage_failed=0
+	# The version-fixed downloads the coding-agent tests read from this HOME's .omp, fetched first with the
+	# caller's network: a test process's proxy variables name a dead loopback port (the tree's
+	# scripts/test-env.ts). A Chromium is staged only when the unit holds a browser test (a file that probes
+	# or resolves Chromium); other units stage nothing; a tree without the stager stages nothing. A failed
+	# staging runs no test and sets stage_failed, so the unit reads FAIL by name: without the downloads the
+	# grammar cases fail and the browser suites cannot tell a missing download from a host without Chromium.
+	if [ "$dir" = packages/coding-agent ] && [ -f "$SC_TREE/scripts/stage-test-downloads.ts" ]; then
+		local stage_args=(--no-chromium) files=() a
+		for a in "$@"; do [[ $a == *.test.ts || $a == *.test.tsx ]] && files+=("$SC_TREE/$dir/$a"); done
+		if [ "${#files[@]}" -eq 0 ] || grep -lqE 'chromium-probe|ensureChromiumExecutable' "${files[@]}" 2>/dev/null; then
+			stage_args=()
+		fi
+		if ! (cd "$SC_TREE" && timeout -k 10 600 env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
+			${proxy_env[@]+"${proxy_env[@]}"} ${chrome_env[@]+"${chrome_env[@]}"} \
+			"$bun" scripts/stage-test-downloads.ts ${stage_args[@]+"${stage_args[@]}"} < /dev/null) > "$log.stage" 2>&1; then
+			cp "$log.stage" "$log"
+			echo "setup failure: scripts/stage-test-downloads.ts failed, so no test of this unit ran" >> "$log"
+			echo "::error title=stage-test-downloads::$(tail -n 2 "$log.stage" | head -n 1)"
+			stage_failed=1
+			rm -rf "${home:?}"
+			return 1
+		fi
+	fi
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
 		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
@@ -87,6 +131,14 @@ small)
 	while IFS=$'\t' read -r -a f; do
 		one ts-small "${f[0]}" "${f[1]}" "${f[2]}" "${f[@]:3}"
 	done < <(python3 "$tool/sc.py" ts-small)
+	# This script's own controls, a unit of the row (sc.py TS_SELFTEST_UNIT): a control that fails reads FAIL in
+	# the report, not only in the job's log.
+	s=$(date +%s)
+	rc=0
+	log=$SC/res/logs/ts-small-ts.sh_selftest.log
+	bash "$tool/ts-selftest.sh" > "$log" 2>&1 || rc=$?
+	python3 "$tool/sc.py" plain "$rc" "$(($(date +%s) - s))" ts-small "ts.sh selftest" "$log" > "$SC/res/ts-small-ts.sh_selftest.json"
+	echo "UNIT ts-small ts.sh selftest exit=$rc: $(tail -n 1 "$log")"
 	;;
 ca)
 	shard=$2
