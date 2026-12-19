@@ -203,6 +203,11 @@ const BUSY_FIRST: std::time::Duration = std::time::Duration::from_millis(1);
 /// macOS: the longest wait between two reads of a busy socket pair.
 #[cfg(target_os = "macos")]
 const BUSY_MOST: std::time::Duration = std::time::Duration::from_millis(64);
+/// macOS: how long after a busy wait's timer was due, with no reader back,
+/// the wait counts as given up and the next starts again at 1 ms: far above
+/// `BUSY_MOST` and a loaded machine's lateness in waking a reader.
+#[cfg(target_os = "macos")]
+const BUSY_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
@@ -571,6 +576,10 @@ pub enum Reach {
 	/// child gets, such as a process substitution's `/dev/fd/N`. macOS: a
 	/// FIFO, as a socket at end of file with nothing queued cannot be opened
 	/// by path.
+	#[cfg_attr(
+		not(unix),
+		allow(dead_code, reason = "only a Unix spawn hands a child a fed extra fd")
+	)]
 	Path,
 }
 
@@ -612,7 +621,7 @@ pub enum Reach {
 /// again, and a byte count before the read does not stop a child emptying
 /// it in between. So the shell reads the pipe only while our write end is
 /// open, where such a read says `WouldBlock`, and the pump closes it only
-/// once the pipe is empty ([`Feed::emptied`]), so nothing is left for the
+/// once the pipe is empty (`Feed::emptied`), so nothing is left for the
 /// shell to read or give back after. A socket pair keeps the same rules,
 /// which it does not need: its end of file is not taken by a read, and
 /// while bytes are queued it opens by path whether or not it has ended.
@@ -649,7 +658,7 @@ pub enum Reach {
 ///
 /// The feed therefore makes up for the missed close, as well as it can: once
 /// our write end has closed, it opens the FIFO for writing and closes it
-/// again ([`Feed::kick`]), [`KICKS`] times, the delays adding up to 2.047 s.
+/// again (`Feed::kick`), `KICKS` times, the delays adding up to 2.047 s.
 /// Each close wakes every reader asleep in the FIFO and gives the end of file
 /// to the first to return. What the kicks leave:
 ///
@@ -659,7 +668,7 @@ pub enum Reach {
 /// - Each kick takes the end-of-file mark away for the microseconds between its
 ///   open and its close: a non-blocking read then returns `EAGAIN` rather than
 ///   0, and an edge-triggered kqueue watcher sees one more `EV_EOF`, at most
-///   [`KICKS`] times.
+///   `KICKS` times.
 /// - No kick comes once the feed is dropped (its drain, and with it the FIFO's
 ///   name, goes with it): a process a child left behind that still reads the
 ///   FIFO then and misses its end of file has nobody to wake it.
@@ -711,8 +720,9 @@ pub enum Reach {
 ///   and the `n<>` socket pair already have this window.
 /// - Bytes still queued when the feed is dropped, after the drop's 1 s wait for
 ///   a busy socket, are not given back to the engine object: they stay with the
-///   children that share the socket. The child whose read holds the lock gets
-///   them; any no child reads go with the socket's last close.
+///   children that share the socket: any child that reads it later may get them
+///   (the one whose read holds the lock takes what its read asks for), and what
+///   no child reads goes with the socket's last close.
 /// - A live read of a busy socket waits as long as a child's read holds the
 ///   lock: a stopped child asleep in a `MSG_WAITALL` read keeps the shell's
 ///   read of the same engine object waiting until it runs again.
@@ -767,11 +777,65 @@ struct Kick {
 	every: std::time::Duration,
 }
 
-/// macOS: a live read's wait for a busy socket pair ([`Feed::park_busy`]).
+/// macOS: the readers waiting for a busy socket pair ([`Feed::park_busy`]),
+/// and the timer that wakes them.
 #[cfg(target_os = "macos")]
 struct Busy {
-	timer: os::Timer,
-	every: std::time::Duration,
+	timer:   os::Timer,
+	every:   std::time::Duration,
+	/// When `timer` is due.
+	due:     std::time::Instant,
+	/// Every reader waiting for the socket.
+	readers: Arc<BusyReaders>,
+	/// Wakes every reader in `readers`: the timer's waker.
+	waker:   Waker,
+}
+
+#[cfg(target_os = "macos")]
+impl Busy {
+	/// A wait whose timer is due after [`BUSY_FIRST`], with no reader yet.
+	fn new() -> Self {
+		let readers = Arc::new(BusyReaders::default());
+		Self {
+			timer: os::Timer::after(BUSY_FIRST),
+			every: BUSY_FIRST,
+			due: std::time::Instant::now() + BUSY_FIRST,
+			waker: Waker::from(Arc::clone(&readers)),
+			readers,
+		}
+	}
+}
+
+/// macOS: the wakers of the reads waiting for a busy socket pair; a wake
+/// wakes them all and empties the set, as each read that is still pending
+/// adds itself again.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct BusyReaders(Mutex<Vec<Waker>>);
+
+#[cfg(target_os = "macos")]
+impl BusyReaders {
+	/// `waker`'s read waits too, once however often it asks.
+	fn add(&self, waker: &Waker) {
+		let mut readers = self.0.lock();
+		if !readers.iter().any(|w| w.will_wake(waker)) {
+			readers.push(waker.clone());
+		}
+	}
+}
+
+#[cfg(target_os = "macos")]
+impl std::task::Wake for BusyReaders {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		let readers = std::mem::take(&mut *self.0.lock());
+		for waker in readers {
+			waker.wake();
+		}
+	}
 }
 
 impl Feed {
@@ -956,11 +1020,16 @@ impl Feed {
 
 	/// A live read found the socket pair busy: bytes queued, a child's read
 	/// holding the receive lock ([`os::busy`]). The read is pending, not
-	/// empty: a timer wakes `cx` to read again, first after [`BUSY_FIRST`],
-	/// then twice as long each time, at most every [`BUSY_MOST`], for as long
-	/// as the socket stays busy. No thread waits and the feed's lock is let go
-	/// on return, so other holders poll the pump meanwhile. Where the timer
-	/// cannot be armed, `cx` is woken at once.
+	/// empty. Every reader that waits so is kept (a feed's descriptor can
+	/// have several readers), and a timer wakes them all to read again: first
+	/// after 1 ms, then twice as long each time, at most every 64 ms, for as
+	/// long as the socket stays busy. A read that finds the socket not busy,
+	/// and the feed's drop, wake them too ([`Self::unpark`], [`Feed`]'s
+	/// `Drop`). A wait that no reader came back to for 1 s after its timer
+	/// was due (its read was given up, a `read -t` that timed out) starts
+	/// again at 1 ms. No thread waits and the feed's lock is let go on
+	/// return, so other holders poll the pump meanwhile. Where the timer
+	/// cannot be armed, the readers are woken at once.
 	#[cfg_attr(
 		not(target_os = "macos"),
 		allow(clippy::needless_pass_by_ref_mut, reason = "only a macOS socket pair is ever busy")
@@ -968,28 +1037,38 @@ impl Feed {
 	fn park_busy(st: &mut FeedState, cx: &Context<'_>) -> Poll<io::Result<usize>> {
 		#[cfg(target_os = "macos")]
 		{
-			let busy = st
-				.busy
-				.get_or_insert_with(|| Busy { timer: os::Timer::after(BUSY_FIRST), every: BUSY_FIRST });
+			let now = std::time::Instant::now();
+			let busy = st.busy.get_or_insert_with(Busy::new);
+			if now >= busy.due + BUSY_IDLE {
+				let stale = std::mem::replace(busy, Busy::new());
+				stale.waker.wake();
+			}
+			busy.readers.add(cx.waker());
+			let bcx = Context::from_waker(&busy.waker);
 			loop {
-				match busy.timer.poll_due(cx) {
+				match busy.timer.poll_due(&bcx) {
 					Poll::Pending => return Poll::Pending,
 					Poll::Ready(Ok(())) => {
 						busy.every = (busy.every * 2).min(BUSY_MOST);
 						busy.timer = os::Timer::after(busy.every);
+						busy.due = std::time::Instant::now() + busy.every;
 					},
 					Poll::Ready(Err(_)) => break,
 				}
 			}
+			busy.waker.wake_by_ref();
 		}
 		#[cfg(not(target_os = "macos"))]
-		let _ = st;
-		cx.waker().wake_by_ref();
+		{
+			let _ = st;
+			cx.waker().wake_by_ref();
+		}
 		Poll::Pending
 	}
 
-	/// A read that found the socket pair not busy: the next busy wait starts
-	/// again at [`BUSY_FIRST`].
+	/// A read that found the socket pair not busy: every reader still waiting
+	/// for it is woken to read too, and the next busy wait starts again at
+	/// 1 ms.
 	#[cfg_attr(
 		not(target_os = "macos"),
 		allow(
@@ -1000,8 +1079,8 @@ impl Feed {
 	)]
 	fn unpark(st: &mut FeedState) {
 		#[cfg(target_os = "macos")]
-		{
-			st.busy = None;
+		if let Some(busy) = st.busy.take() {
+			busy.waker.wake();
 		}
 		#[cfg(not(target_os = "macos"))]
 		let _ = st;
@@ -1083,6 +1162,12 @@ impl Drop for Feed {
 		if !back.is_empty() {
 			// An object that cannot take them back loses them.
 			let _ = self.fd.unread(&back);
+		}
+		// Reads waiting for a busy socket pair: their timer goes with the
+		// feed, so they are woken now, to read what came back.
+		#[cfg(target_os = "macos")]
+		if let Some(busy) = st.busy.take() {
+			busy.waker.wake();
 		}
 	}
 }
@@ -2221,13 +2306,40 @@ mod tests {
 		assert_eq!(read_through(&read, 6), b"abcdef", "the queued bytes came back first");
 	}
 
+	/// macOS: poll `read` with `cx` each time `woken` is set, until `until`
+	/// says so or `bound` passes; every such read must stay pending. How many
+	/// wakes came.
+	#[cfg(target_os = "macos")]
+	fn wakes_while_pending(
+		read: &FdRef,
+		cx: &mut Context<'_>,
+		woken: &Woken,
+		bound: std::time::Duration,
+		until: &mut dyn FnMut() -> bool,
+	) -> u32 {
+		use std::{sync::atomic::Ordering, time::Instant};
+		let mut buf = [0u8; 16];
+		let mut wakes = 0;
+		let deadline = Instant::now() + bound;
+		while !until() && Instant::now() < deadline {
+			if woken.0.swap(false, Ordering::SeqCst) {
+				wakes += 1;
+				let got = read.poll_read(cx, &mut buf).map_ok(|n| buf[..n].to_vec());
+				assert!(got.is_pending(), "a read while the socket stays busy, wake {wakes}: {got:?}");
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+		wakes
+	}
+
 	// Failure mode (macOS): a live read of a socket pair whose bytes a child's
-	// read keeps locked past a fixed wait took the socket for empty and gave
-	// the engine pipe's later bytes first (`def` before `abc`), after holding
-	// its thread for the wait. Here every read says `WouldBlock` with `abc`
-	// queued and `def` in the engine pipe: the read must say pending within
-	// 500 ms, give nothing yet, wake its waker on a timer, and once the hold
-	// ends give `abc`, then `def`.
+	// read keeps locked took the socket for empty after a fixed wait and gave
+	// the engine pipe's later bytes first (`def` before `abc`), or stopped
+	// waking its reader. Here every read says `WouldBlock` with `abc` queued
+	// and `def` in the engine pipe for 1.5 s, past round 11's 1 s cutoff: the
+	// first read must say pending within 500 ms, and every read the timer's
+	// wakes bring must stay pending. Then the hold ends: the next wake must
+	// come within 1 s and its read give `abc`, then `def`.
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn a_live_read_of_a_busy_socket_feed_waits_and_takes_the_queued_bytes_first() {
@@ -2246,23 +2358,150 @@ mod tests {
 			.poll_read(&mut cx, &mut buf)
 			.map_ok(|n| buf[..n].to_vec());
 		let took = started.elapsed();
-		let mut wakes = 0;
-		let deadline = Instant::now() + Duration::from_secs(2);
-		while wakes < 3 && Instant::now() < deadline {
-			if woken.0.swap(false, Ordering::SeqCst) {
-				wakes += 1;
-				assert!(
-					read.poll_read(&mut cx, &mut buf).is_pending(),
-					"a read while the socket stays busy"
-				);
-			}
-			std::thread::sleep(Duration::from_millis(1));
-		}
+		let held = Instant::now();
+		let wakes = wakes_while_pending(&read, &mut cx, &woken, Duration::from_secs(3), &mut || {
+			held.elapsed() >= Duration::from_millis(1500)
+		});
 		os::recv_would_block(0);
 		assert!(first.is_pending(), "the first read of the busy socket: {first:?}");
 		assert!(took < Duration::from_millis(500), "the first read held its thread {took:?}");
-		assert_eq!(wakes, 3, "the timer woke the waiting read");
-		assert_eq!(read_through(&read, 6), b"abcdef", "the queued bytes came first");
+		assert!(wakes >= 5, "the timer woke the waiting read {wakes} times in 1.5 s");
+		let released = Instant::now();
+		while !woken.0.swap(false, Ordering::SeqCst) {
+			assert!(released.elapsed() < Duration::from_secs(1), "no wake after the hold ended");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		let got = read
+			.poll_read(&mut cx, &mut buf)
+			.map_ok(|n| buf[..n].to_vec());
+		assert!(
+			matches!(&got, Poll::Ready(Ok(bytes)) if bytes == b"abc"),
+			"the wake-driven read after the hold: {got:?}"
+		);
+		assert_eq!(read_through(&read, 3), b"def", "then the engine pipe's bytes");
+	}
+
+	// Failure mode (macOS): two readers of one busy socket pair feed (a feed's
+	// descriptor can be read by independent callers) shared one timer whose
+	// wake was the last reader's, so the first was never woken. Here two
+	// reads with distinct wakers find the socket busy: the timer must wake
+	// both, within 1 s.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn every_reader_waiting_for_a_busy_socket_feed_is_woken() {
+		use std::{
+			sync::atomic::Ordering,
+			time::{Duration, Instant},
+		};
+		let (read, _write, _feed) = fed_abc_then_def(Reach::Inherited);
+		let (a, b) = (Arc::new(Woken::default()), Arc::new(Woken::default()));
+		let (wa, wb) = (Waker::from(Arc::clone(&a)), Waker::from(Arc::clone(&b)));
+		let mut buf = [0u8; 16];
+		os::recv_would_block(u32::MAX);
+		let ra = read
+			.poll_read(&mut Context::from_waker(&wa), &mut buf)
+			.is_pending();
+		let rb = read
+			.poll_read(&mut Context::from_waker(&wb), &mut buf)
+			.is_pending();
+		let started = Instant::now();
+		while !(a.0.load(Ordering::SeqCst) && b.0.load(Ordering::SeqCst))
+			&& started.elapsed() < Duration::from_secs(1)
+		{
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		os::recv_would_block(0);
+		assert!(ra && rb, "both reads of the busy socket were pending");
+		assert!(a.0.load(Ordering::SeqCst), "the first reader was woken");
+		assert!(b.0.load(Ordering::SeqCst), "the second reader was woken");
+	}
+
+	// Failure mode (macOS): a read waiting for a busy socket pair was not woken
+	// when the feed was dropped (its last external ended, the engine pipe
+	// holding only a weak reference): the drop took the bytes back to the
+	// engine pipe but cancelled the timer the reader was waiting on. Here the
+	// read waits until its wait has grown to 64 ms, then the hold ends and the
+	// feed is dropped at once: the reader must be woken by the drop, and its
+	// next read give `abc`, then `def`.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_read_waiting_for_a_busy_socket_feed_is_woken_when_the_feed_is_dropped() {
+		use std::{sync::atomic::Ordering, time::Duration};
+		let (read, _write, feed) = fed_abc_then_def(Reach::Inherited);
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(Arc::clone(&woken));
+		let mut cx = Context::from_waker(&waker);
+		let mut buf = [0u8; 16];
+		os::recv_would_block(u32::MAX);
+		assert!(read.poll_read(&mut cx, &mut buf).is_pending(), "the read of the busy socket");
+		let grown = || {
+			feed
+				.state
+				.lock()
+				.busy
+				.as_ref()
+				.is_some_and(|b| b.every >= BUSY_MOST)
+		};
+		let mut grown = grown;
+		wakes_while_pending(&read, &mut cx, &woken, Duration::from_secs(3), &mut grown);
+		assert!(grown(), "the wait grew to 64 ms");
+		woken.0.store(false, Ordering::SeqCst);
+		os::recv_would_block(0);
+		drop(feed);
+		assert!(woken.0.load(Ordering::SeqCst), "the drop woke the waiting reader");
+		assert_eq!(read_through(&read, 6), b"abcdef", "the bytes came back first");
+	}
+
+	// Failure mode (macOS): a read given up while it waited for a busy socket
+	// pair (a `read -t` that timed out) left the wait's doubled period, so the
+	// next read of a busy socket first waited up to 64 ms. Here a read waits
+	// until its wait has grown to 8 ms or more and is then given up; 1.2 s on
+	// (past the 1 s after which a wait no reader came back to is given up), a
+	// new read finds the socket busy: its wait must start again at 1 ms.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_new_wait_for_a_busy_socket_feed_after_a_given_up_one_starts_at_1_ms() {
+		use std::time::Duration;
+		let (read, _write, feed) = fed_abc_then_def(Reach::Inherited);
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(Arc::clone(&woken));
+		let mut cx = Context::from_waker(&waker);
+		let mut buf = [0u8; 16];
+		os::recv_would_block(u32::MAX);
+		assert!(read.poll_read(&mut cx, &mut buf).is_pending(), "the read of the busy socket");
+		let every = || feed.state.lock().busy.as_ref().map(|b| b.every);
+		let mut grown = || every().is_some_and(|e| e >= Duration::from_millis(8));
+		wakes_while_pending(&read, &mut cx, &woken, Duration::from_secs(3), &mut grown);
+		assert!(every().is_some_and(|e| e >= Duration::from_millis(8)), "the wait grew");
+		std::thread::sleep(Duration::from_millis(1200));
+		let other = Waker::from(Arc::new(Woken::default()));
+		let got = read
+			.poll_read(&mut Context::from_waker(&other), &mut buf)
+			.is_pending();
+		os::recv_would_block(0);
+		assert!(got, "the new read of the busy socket");
+		assert_eq!(every(), Some(BUSY_FIRST), "the new wait's first period");
+	}
+
+	// The fallback (macOS): where the busy wait's timer cannot be armed, the
+	// waiting read is woken at once rather than left with no wake.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_read_waiting_for_a_busy_socket_feed_without_a_timer_is_woken_at_once() {
+		use std::sync::atomic::Ordering;
+		let (read, _write, _feed) = fed_abc_then_def(Reach::Inherited);
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(Arc::clone(&woken));
+		let mut buf = [0u8; 16];
+		os::recv_would_block(u32::MAX);
+		os::fail_arming(true);
+		let got = read
+			.poll_read(&mut Context::from_waker(&waker), &mut buf)
+			.is_pending();
+		os::fail_arming(false);
+		os::recv_would_block(0);
+		assert!(got, "the read of the busy socket");
+		assert!(woken.0.load(Ordering::SeqCst), "the reader was woken at once");
 	}
 
 	// Failure mode (macOS): a live read of a busy socket pair waited on the

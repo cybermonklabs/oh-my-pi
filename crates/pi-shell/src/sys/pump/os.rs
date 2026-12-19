@@ -299,7 +299,7 @@ mod imp {
 
 		/// One read of the pipe through the drain, without waiting for bytes:
 		/// a read of the drain's own non-blocking description, or on a macOS
-		/// socket pair a `recv` with `MSG_DONTWAIT` ([`Self::recv_queued`]).
+		/// socket pair a `recv` with `MSG_DONTWAIT` (`Drain::recv_queued`).
 		fn read_once(&self, buf: &mut [u8]) -> io::Result<usize> {
 			#[cfg(target_os = "macos")]
 			if self.name.is_none() {
@@ -421,10 +421,10 @@ mod imp {
 		/// macOS: it reads only while the pipe holds bytes, so it never makes
 		/// the read that reports a FIFO's end of file and takes it from the
 		/// children ([`reclaim`]). A busy socket pair ([`busy`](super::busy)) is
-		/// read again every millisecond for up to [`LOCK_WAIT`] in all; the bytes
-		/// it still holds then are left to the children that share it: the child
-		/// whose read holds the lock gets them, and any it leaves go with the
-		/// socket's last close.
+		/// read again every millisecond for up to `LOCK_WAIT` (1 s) in all; the
+		/// bytes it still holds then are left to the children that share it, for
+		/// any of them to read; what none reads goes with the socket's last
+		/// close.
 		fn take_now(&self, back: &mut Vec<u8>, buf: &mut [u8]) -> usize {
 			let mut took = 0;
 			#[cfg(target_os = "macos")]
@@ -527,7 +527,7 @@ mod imp {
 	///   pump writes through the shell's write description, the children read
 	///   the externals' read one, the drain is the shell's read one, and the
 	///   externals' write one is closed. The drain keeps the FIFO's name, so the
-	///   feed can open it for writing again ([`Drain::kick`]); the FIFO and its
+	///   feed can open it for writing again (`Drain::kick`); the FIFO and its
 	///   directory go with the drain. Where neither can be made, an anonymous
 	///   pipe without a drain.
 	///
@@ -870,7 +870,7 @@ mod imp {
 		}
 
 		/// Ready with `Ok` once due, with the error once the timer cannot be
-		/// armed or watched ([`super::Timer::poll_due`]). A deadline that
+		/// armed or watched (`Timer::poll_due`, macOS). A deadline that
 		/// passes while an arm or a watch fails still reads as due: the clock
 		/// is read again before the error is returned.
 		pub fn poll_due(&mut self, cx: &Context<'_>) -> Poll<io::Result<()>> {
