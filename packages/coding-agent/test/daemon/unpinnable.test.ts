@@ -250,7 +250,11 @@ async function withMarklessUnit(
 		});
 		const pid = opened.unit.pids[0];
 		if (pid === undefined) throw new Error("unit has no pid");
+		// `track` opens the process now, and the spy refuses every other pid while `failing` is on; nothing
+		// else runs between these synchronous lines.
+		failing.now = false;
 		isolated.track(pid);
+		failing.now = true;
 		expect(persistedMark(dbPath)).toBeNull();
 		failing.now = false;
 		await body(table, store, pid, realFromPid(pid)?.startMark, dbPath, failing);
