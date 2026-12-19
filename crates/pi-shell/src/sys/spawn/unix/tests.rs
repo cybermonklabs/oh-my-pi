@@ -3126,6 +3126,27 @@ fn thread_mask() -> u64 {
 	}
 }
 
+/// A launcher or the reaper starts with the host's signals blocked
+/// ([`super::vfork::spawn_blocked`]), so a signal sent to the process reaches
+/// a thread of the host's, never one of these: a shell's handler then runs
+/// on the thread that sees a child's exit before that thread goes on, as a
+/// signal the child sent before it exited must (an `INT` trap bash runs
+/// inside `wait_for`). The spawning thread's own mask stays as it was.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launcher_or_the_reaper_starts_with_the_hosts_signals_blocked() {
+	let before = thread_mask();
+	// The kernel blocks neither `KILL` nor `STOP`.
+	let unblockable = (1 << (libc::SIGKILL - 1)) | (1 << (libc::SIGSTOP - 1));
+	let idle = *super::vfork::IDLE_SIGNALS & !unblockable;
+	let started = super::vfork::spawn_blocked(thread::Builder::new(), thread_mask)
+		.expect("the thread starts")
+		.join()
+		.expect("the thread ends");
+	assert_eq!(started & idle, idle, "the new thread's mask {started:#x}");
+	assert_eq!(thread_mask(), before, "the spawning thread's mask");
+}
+
 /// The environment variable that has this test binary report the mask it
 /// started with ([`report_start_mask`]), and the status it exits with once
 /// it did.

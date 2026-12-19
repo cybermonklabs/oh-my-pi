@@ -49,7 +49,9 @@
 //! when it started the launcher. Between spawns the launcher blocks every
 //! signal but the ones its libc keeps for itself ([`IDLE_SIGNALS`]), so the
 //! host's signals reach the host's threads; a launcher that cannot block
-//! them does not start.
+//! them does not start. It and the reaper start with those signals blocked
+//! ([`spawn_blocked`]): neither takes one sent to the process, even before
+//! the launcher's own block.
 //!
 //! This file builds on its own, with `std`, `libc` and `pi_builtins` (the
 //! OOM adjustment, [`pi_builtins::prefer_oom_kill`], shared with the fork
@@ -400,10 +402,8 @@ impl Launcher {
 		let slot =
 			Arc::new(Slot { state: AtomicU32::new(STARTING), job: UnsafeCell::new(Job::NONE) });
 		let theirs = Arc::clone(&slot);
-		thread::Builder::new()
-			.name("omp-spawn".into())
-			.stack_size(THREAD_STACK)
-			.spawn(move || serve(&theirs, &stack))?;
+		let builder = thread::Builder::new().name("omp-spawn".into());
+		spawn_blocked(builder.stack_size(THREAD_STACK), move || serve(&theirs, &stack))?;
 		if wait_for(&slot.state, |state| state != STARTING) == FAILED {
 			// SAFETY: `FAILED`: the launcher ended; it touches the job no more.
 			let job = unsafe { *slot.job.get() };
@@ -680,14 +680,42 @@ fn start_reaper() -> io::Result<()> {
 	let mut started = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
 	let process = std::process::id();
 	if *started != process {
-		thread::Builder::new()
-			.name("omp-reap".into())
-			.stack_size(THREAD_STACK)
-			.spawn(reaper)?;
+		let builder = thread::Builder::new().name("omp-reap".into());
+		spawn_blocked(builder.stack_size(THREAD_STACK), reaper)?;
 		*started = process;
 	}
 	drop(started);
 	Ok(())
+}
+
+/// Start `f` on a thread `builder` describes, with the host's signals
+/// ([`IDLE_SIGNALS`]) blocked from its first instruction: the calling thread
+/// blocks them around the spawn, the new thread inherits that mask, and the
+/// calling thread's own goes back as it was. So neither a launcher nor the
+/// reaper ever takes a signal sent to the process: the kernel gives it to a
+/// thread of the host's, whose handler then runs before that thread goes on
+/// past the exit of a child that sent the signal before it exited (bash's
+/// `INT` trap runs inside its `wait_for`). Fails, starting nothing, with the
+/// error of the block. The put-back of the mask the block read is not
+/// checked: only a syscall filter could refuse that set.
+pub(super) fn spawn_blocked<F, T>(
+	builder: thread::Builder,
+	f: F,
+) -> io::Result<thread::JoinHandle<T>>
+where
+	F: FnOnce() -> T + Send + 'static,
+	T: Send + 'static,
+{
+	let idle: &u64 = &IDLE_SIGNALS;
+	let mut old = 0u64;
+	// SAFETY: both sets are valid for the call.
+	if unsafe { sigprocmask(libc::SIG_BLOCK, idle, &raw mut old) } != 0 {
+		return Err(io::Error::from_raw_os_error(errno_now()));
+	}
+	let spawned = builder.spawn(f);
+	// SAFETY: the mask the block above read; no old set wanted.
+	unsafe { sigprocmask(libc::SIG_SETMASK, &raw const old, ptr::null_mut()) };
+	spawned
 }
 
 /// Hand `pid`, a child of ours this thread cannot wait for, to the reaper.
