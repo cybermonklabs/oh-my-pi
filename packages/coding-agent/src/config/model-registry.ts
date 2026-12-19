@@ -606,7 +606,7 @@ export class ModelRegistry {
 	/** Each cooling route's cooldown ({@link SelectorCooldown}); the model router writes them (`model-router.ts`). */
 	#suppressedSelectors: Map<string, SelectorCooldown> = new Map();
 	#backgroundRefresh?: Promise<void>;
-	/** Account rosters that unloads read again from the cache (`#rereadAccountRoster`). */
+	/** Account rosters that registrations and unloads read again from the cache (`#rereadAccountRoster`). */
 	#accountRosterReads?: Promise<void>;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
@@ -1214,8 +1214,8 @@ export class ModelRegistry {
 	 * catalog before discovery-backed providers have populated `#models`.
 	 * Awaiting the tracked promise ensures the response reflects every
 	 * configured provider once the initial background refresh resolves. It
-	 * also waits for the account roster that an unload reads again from the
-	 * cache (`#rereadAccountRoster`).
+	 * also waits for the account roster that a registration or an unload reads
+	 * again from the cache (`#rereadAccountRoster`).
 	 *
 	 * No-op when nothing is in flight (`#backgroundRefresh` cleared in the
 	 * `finally` of `refreshInBackground` on completion). Resolves immediately
@@ -4989,7 +4989,8 @@ export class ModelRegistry {
 		// for everyone else, where the slice is the extension's own discovery (or a
 		// non-credential-scoped built-in slice that baked this provider's now-removed
 		// override and must be recomposed). A moved provider's slice holds what another
-		// endpoint listed; the unload reads the account's list again (`#rereadAccountRoster`).
+		// endpoint listed; an unload that leaves the provider at its own endpoint, with no
+		// extension fetcher, reads the account's list again (`#rereadAccountRoster`).
 		const moved = !handoff && this.#accountRosterIdentity(providerName) !== accountEndpoint;
 		if (moved || !isCredentialScopedModelCacheProvider(providerName)) {
 			this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
@@ -5072,11 +5073,13 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Reads a credential-scoped provider's account roster from the cache again, in the background, under
-	 * the credential and endpoint it has now. Every registration and unload that changes its endpoint
-	 * runs it, so its roster is that account's list at that endpoint, whatever the credential or the
-	 * models config became meanwhile; the cache name holds the credential, so the list is this
-	 * account's. {@link awaitBackgroundRefresh} waits for it. A mirror gets the roster from its owner.
+	 * Reads a credential-scoped provider's account roster from the cache again, in the background: the list its
+	 * built-in discovery cached for the current credential at the endpoint it has now, whose cache name holds
+	 * that credential. It runs when a registration or an unload leaves the provider at its own endpoint with no
+	 * extension fetcher, and when a hand-off at the endpoint it stays at removes the extension fetcher that
+	 * listed it; a move to a gateway reads nothing. The read lands only for the credential it read for. A
+	 * provider an extension fetcher lists is never read here: that fetcher's cache name does not hold the
+	 * credential. {@link awaitBackgroundRefresh} waits for it. A mirror gets the roster from its owner.
 	 */
 	#rereadAccountRoster(providerName: string): void {
 		if (this.#owner) return;
