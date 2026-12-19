@@ -178,7 +178,8 @@
 # broken link by path, line and link text (docs.sh). The changelog job runs
 # `bun scripts/fix-changelogs.ts --check` on a checkout with the full history and tags (the tool
 # uses the tree's changelog baseline, or the latest v* tag) and names each CHANGELOG it would rewrite with
-# the first lines it changes (changelog.sh). Both start with the plan and add no time to the run.
+# the first lines it changes, and each CHANGELOG over the tool's own size ceiling, [Unreleased]
+# included (changelog.sh). Both start with the plan and add no time to the run.
 #
 # Caches. No job restores or saves a GitHub Actions cache (cache-mode: none for the whole run).
 # The build job compiles dev-dependencies, build scripts and proc macros that release_binary never
@@ -1391,8 +1392,9 @@ jobs:
           retention-days: 14
 
   changelog:
-    # fix-changelogs.ts --check (changelog.sh). The tool reads its changelog baseline or latest v* tag
-    # and its archive links from the history, so this checkout has the full history and tags.
+    # fix-changelogs.ts --check, then each CHANGELOG's size against the tool's ceiling
+    # (changelog.sh). The tool reads its changelog baseline or latest v* tag and its archive links
+    # from the history, so this checkout has the full history and tags.
     name: CHANGELOG format
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'changelog')
