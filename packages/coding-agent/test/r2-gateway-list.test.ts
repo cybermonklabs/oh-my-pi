@@ -1,8 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -590,6 +592,141 @@ describe("a built-in provider at a gateway offers what the gateway lists", () =>
 			"gpt-zz-prefixed",
 			"openai/gpt-zz-prefixed",
 		]);
+	});
+
+	test("built-in anthropic keeps an `anthropic/` row whose name is outside the claude- family, and still leaves a foreign bare id out", async () => {
+		write({ anthropic: { baseUrl: GW, [KEY_FIELD]: "gw-key" } });
+		const net = gateway(() =>
+			Response.json({
+				data: [
+					{ type: "model", id: "anthropic/review-custom-alias", display_name: "Custom alias" },
+					{ type: "model", id: "claude-review-control", display_name: "Control" },
+					{ type: "model", id: "review-foreign-alias", display_name: "Foreign" },
+				],
+				has_more: false,
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: net.fetch });
+		await registry.refreshProvider("anthropic", "online");
+		expect(
+			offered(registry, "anthropic")
+				.map(row => `${row.id} ${row.wire}`)
+				.sort(),
+		).toEqual(["claude-review-control claude-review-control", "review-custom-alias anthropic/review-custom-alias"]);
+	});
+
+	/**
+	 * A models.yml declaration of an id the gateway lists is offered, whatever spelling it is listed
+	 * under and whatever namespace or family it is in: the declaration says the provider serves it,
+	 * as at 7cdd7604. Each case lists the declared id beside one the provider owns.
+	 */
+	const DECLARED_LISTED: Record<
+		string,
+		{ provider: string; entry: Record<string, unknown>; declared: string; listed: string[]; offered: string }
+	> = {
+		"openai, declared as the gateway spells it (`openai/…`), outside the Responses names": {
+			provider: "openai",
+			entry: { baseUrl: `${GW}/v1`, api: "openai-responses" },
+			declared: "openai/review-custom-alias",
+			listed: ["openai/review-custom-alias", "gpt-review-control"],
+			offered: "openai/review-custom-alias",
+		},
+		"anthropic, declared under an account's namespace (`pbc/…`)": {
+			provider: "anthropic",
+			entry: { baseUrl: GW, api: "anthropic-messages" },
+			declared: "pbc/claude-custom-1",
+			listed: ["pbc/claude-custom-1", "claude-review-control"],
+			offered: "pbc/claude-custom-1",
+		},
+		"anthropic, declared bare outside the claude- family": {
+			provider: "anthropic",
+			entry: { baseUrl: GW, api: "anthropic-messages" },
+			declared: "deepseek-r1",
+			listed: ["deepseek-r1", "claude-review-control"],
+			offered: "deepseek-r1",
+		},
+		"google listing as Chat Completions, declared in the MedLM family": {
+			provider: "google",
+			entry: { baseUrl: `${GW}/v1`, api: "openai-completions" },
+			declared: "medlm-large",
+			listed: ["medlm-large", "gemini-4-neon"],
+			offered: "medlm-large",
+		},
+	};
+	for (const [shape, { provider, entry, declared, listed, offered: id }] of Object.entries(DECLARED_LISTED)) {
+		test(`a declared id the gateway lists stays offered: ${shape}`, async () => {
+			write({
+				[provider]: {
+					...entry,
+					[KEY_FIELD]: "gw-key",
+					models: [{ id: declared, api: entry.api, name: "Declared and listed" }],
+				},
+			});
+			const net = gateway(({ headers }) =>
+				headers.has("anthropic-version")
+					? Response.json({
+							data: listed.map(listedId => ({ type: "model", id: listedId, display_name: listedId })),
+							has_more: false,
+						})
+					: Response.json({ object: "list", data: listed.map(listedId => ({ id: listedId, object: "model" })) }),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: net.fetch });
+			await registry.refreshProvider(provider, "online");
+			const ids = offeredIds(registry, provider);
+			expect({
+				asked: net.lists.length,
+				declaredOffered: ids.includes(id),
+				controlOffered: ids.includes(listed[1]),
+				exact: registry.find(provider, declared)?.name ?? null,
+			}).toEqual({ asked: 1, declaredOffered: true, controlOffered: true, exact: "Declared and listed" });
+		});
+	}
+
+	/**
+	 * `cache-7cdd7604.json` holds the rows 7cdd7604's code cached for built-in anthropic and openai at
+	 * this gateway and key, written under that build's rules: its openai rows include the realtime
+	 * `gpt-live-1.1`, which no chat turn can use.
+	 */
+	test("a gateway list 7cdd7604's code cached is offered after the upgrade while the gateway answers 503, without the realtime gpt-live-1.1", async () => {
+		write({
+			anthropic: { baseUrl: GW, [KEY_FIELD]: "gw-key" },
+			openai: { baseUrl: `${GW}/v1`, [KEY_FIELD]: "gw-key" },
+		});
+		const seeded: { rows: Record<string, string | number>[] } = JSON.parse(
+			fs.readFileSync(path.join(FIXTURES, "cache-7cdd7604.json"), "utf8"),
+		);
+		const dbPath = path.join(tempDir, "models.db");
+		// A read creates the cache's tables; the rows then go in as 7cdd7604 wrote them.
+		readModelCache("schema", 0, Date.now, dbPath);
+		const db = new Database(dbPath);
+		try {
+			for (const row of seeded.rows) {
+				const columns = Object.keys(row);
+				db.query(
+					`INSERT INTO model_cache (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+				).run(...columns.map(column => row[column]));
+			}
+		} finally {
+			db.close();
+		}
+		const offers = (target: ModelRegistry) => ({
+			anthropic: offeredIds(target, "anthropic"),
+			openai: offeredIds(target, "openai"),
+		});
+		const down = gateway(() => new Response("upstream unavailable", { status: 503 }));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: down.fetch });
+		const atStart = offers(registry);
+		await registry.refreshProvider("anthropic", "online");
+		await registry.refreshProvider("openai", "online");
+		const cached = {
+			anthropic: ["claude-review-cached", "claude-review-prefixed", "claude-sonnet-4-5"],
+			openai: ["gpt-5", "gpt-review-cached"],
+		};
+		expect({ asked: down.lists.length, atStart, afterFailure: offers(registry) }).toEqual({
+			asked: 2,
+			atStart: cached,
+			afterFailure: cached,
+		});
 	});
 
 	test("a declared model sent to another address by its own baseUrl stays offered, whatever the gateway lists", async () => {

@@ -3,12 +3,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
+import { type FetchImpl, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
-import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 /**
@@ -1247,12 +1249,13 @@ describe("a provider at a gateway offers what the base offers on these paths", (
  * three at their own endpoints, keep the base's behaviour exactly. Each case's expected value is
  * what the base's own run gave.
  *
- * The paths are the ones an earlier, broader version of this change broke: an aggregator or a local
- * server at a proxy whose list is empty, whose first list fails, or whose models.yml declares a
- * model the endpoint does not list; a cache an earlier build wrote, read after an upgrade while the
- * endpoint answers HTTP 503, for a native built-in, for a configured entry and for the gateway
- * built-ins; `chat-latest` and the realtime `gpt-live` family at OpenAI's own endpoint; and a
- * provider an extension registers.
+ * The paths are the ones an earlier, broader version of this change, or a review of this one,
+ * found changed: an aggregator or a local server at a proxy whose list is empty, whose first list
+ * fails, or whose models.yml declares a model the endpoint does not list; a cache an earlier build
+ * wrote, read after an upgrade while the endpoint answers HTTP 503, for a native built-in and for a
+ * configured entry; `chat-latest` and the realtime `gpt-live` family at OpenAI's own endpoint; a
+ * provider an extension registers; built-in google at a relay that serves Gemini's native list;
+ * and a running session's switch into a session saved on a model only a gateway lists.
  */
 const FROZEN_OTHER: Record<string, unknown> = {
 	"together at a proxy lists the ids the endpoint gives": {
@@ -1411,21 +1414,21 @@ const FROZEN_OTHER: Record<string, unknown> = {
 	},
 	"a configured entry offers the list 7cdd7604's code cached for it, after the upgrade, while the endpoint answers 503":
 		{ atStart: ["review-config-cache-only"], afterFailure: ["review-config-cache-only"] },
-	"the gateway list 7cdd7604's code cached for anthropic and openai is offered after the upgrade, while the gateway answers 503":
-		{
-			atStart: {
-				anthropic: ["claude-review-cached", "claude-review-prefixed", "claude-sonnet-4-5"],
-				openai: ["gpt-5", "gpt-live-1.1", "gpt-review-cached"],
-			},
-			afterFailure: {
-				anthropic: ["claude-review-cached", "claude-review-prefixed", "claude-sonnet-4-5"],
-				openai: ["gpt-5", "gpt-live-1.1", "gpt-review-cached"],
-			},
-			asked: 2,
-		},
 	"a provider an extension registers at the gateway offers what the extension's manager lists": {
 		offered: ["ext-static-9"],
 		asked: [],
+	},
+	"a native Gemini relay with a declared model, and a cold resume of a model only it lists": {
+		asked: ["/v1beta/models"],
+		declaredOffered: true,
+		listedOffered: true,
+		exact: "gemini-manually-provisioned",
+		resume: { resumed: null, error: "SessionModelRestoreError", asked: 0 },
+	},
+	"a running session switching into a session saved on a model only the gateway lists": {
+		switched: "Could not restore model openai/gpt-review-switch-only. Use --model to choose a model.",
+		model: "anthropic/claude-sonnet-4-5",
+		askedBySwitch: 0,
 	},
 };
 
@@ -1661,9 +1664,6 @@ describe("nothing else changes against the base", () => {
 	const upgradeFixture: { rows: Record<string, string | number>[] } = JSON.parse(
 		fs.readFileSync(path.join(FIXTURES, "cache-upgrade-7cdd7604.json"), "utf8"),
 	);
-	const gatewayCacheFixture: { rows: Record<string, string | number>[] } = JSON.parse(
-		fs.readFileSync(path.join(FIXTURES, "cache-7cdd7604.json"), "utf8"),
-	);
 
 	test("a configured entry offers the list 7cdd7604's code cached for it, after the upgrade, while the endpoint answers 503", async () => {
 		write({
@@ -1691,25 +1691,123 @@ describe("nothing else changes against the base", () => {
 		);
 	});
 
-	test("the gateway list 7cdd7604's code cached for anthropic and openai is offered after the upgrade, while the gateway answers 503", async () => {
+	/** Writes a transcript whose saved model is `model` and returns its path. */
+	const transcript = (name: string, model: string) => {
+		const file = path.join(tempDir, `${name}.jsonl`);
+		const timestamp = "2026-12-19T00:00:00.000Z";
+		const entries = [
+			{ type: "session", version: 3, id: name, timestamp, cwd: tempDir },
+			{ type: "model_change", id: `${name}-model`, parentId: null, timestamp, model, role: "default" },
+		];
+		fs.writeFileSync(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		return file;
+	};
+	/** Opens `sessionFile` as a session with no model fallback, on `model` when one is given. */
+	const openSession = async (registry: ModelRegistry, sessionFile: string, model?: Model) =>
+		createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			authStorage,
+			modelRegistry: registry,
+			sessionManager: await SessionManager.open(sessionFile, path.join(tempDir, "sessions")),
+			settings: Settings.isolated(),
+			...(model ? { model } : {}),
+			hasUI: true,
+			allowSessionModelFallback: false,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			rules: [],
+			preloadedCustomToolPaths: [],
+			toolNames: ["read"],
+		});
+
+	// Built-in google at an address that serves Gemini's native list (a relay) is not a gateway the
+	// Chat Completions list reads: its declarations, and its saved-session restore, are the base's.
+	test("a native Gemini relay with a declared model, and a cold resume of a model only it lists", async () => {
 		write({
-			anthropic: { baseUrl: ORIGIN, [KEY_FIELD]: "gw-key" },
+			google: {
+				api: "google-generative-ai",
+				baseUrl: `${ORIGIN}/v1beta`,
+				[KEY_FIELD]: "relay-key",
+				models: [
+					{
+						id: "gemini-manually-provisioned",
+						name: "Manually provisioned",
+						input: ["text"],
+						contextWindow: 1_000_000,
+						maxTokens: 65_536,
+					},
+				],
+			},
+		});
+		const row = (id: string) => ({
+			name: `models/${id}`,
+			displayName: id,
+			supportedGenerationMethods: ["generateContent"],
+			inputTokenLimit: 1_000_000,
+			outputTokenLimit: 65_536,
+		});
+		const relay = () => endpoint({ models: [row("gemini-review-listed")] });
+		// The resume runs first, while nothing is cached.
+		const cold = relay();
+		const coldRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: cold.fetch });
+		let resumed: string | undefined;
+		let error: string | undefined;
+		try {
+			const { session } = await openSession(coldRegistry, transcript("relay-resume", "google/gemini-review-listed"));
+			resumed = session.model && `${session.model.provider}/${session.model.id}`;
+			await session.dispose();
+		} catch (failure) {
+			error = failure instanceof Error ? failure.name : String(failure);
+		}
+		const listing = relay();
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: listing.fetch });
+		await registry.refreshProvider("google", "online");
+		const offered = offeredIds(registry, "google");
+		record("a native Gemini relay with a declared model, and a cold resume of a model only it lists", {
+			asked: listing.asked,
+			declaredOffered: offered.includes("gemini-manually-provisioned"),
+			listedOffered: offered.includes("gemini-review-listed"),
+			exact: registry.find("google", "gemini-manually-provisioned")?.id ?? null,
+			resume: { resumed: resumed ?? null, error: error ?? null, asked: cold.asked.length },
+		});
+	});
+
+	// A running session's switch into another session restores its saved model from what is loaded.
+	test("a running session switching into a session saved on a model only the gateway lists", async () => {
+		write({
+			anthropic: { [KEY_FIELD]: "anthropic-key" },
 			openai: { baseUrl: `${ORIGIN}/v1`, [KEY_FIELD]: "gw-key" },
 		});
-		seedCacheRows(gatewayCacheFixture.rows);
-		const down = endpoint(null, 503);
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: down.fetch });
-		const atStart = { anthropic: offeredIds(registry, "anthropic"), openai: offeredIds(registry, "openai") };
-		await registry.refreshProvider("anthropic", "online");
-		await registry.refreshProvider("openai", "online");
-		record(
-			"the gateway list 7cdd7604's code cached for anthropic and openai is offered after the upgrade, while the gateway answers 503",
-			{
-				atStart,
-				afterFailure: { anthropic: offeredIds(registry, "anthropic"), openai: offeredIds(registry, "openai") },
-				asked: down.asked.length,
-			},
+		const net = endpoint(openAIList(["gpt-review-switch-only"]));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: net.fetch });
+		const initial = registry.find("anthropic", "claude-sonnet-4-5");
+		if (!initial) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
+		const { session } = await openSession(
+			registry,
+			transcript("switch-current", "anthropic/claude-sonnet-4-5"),
+			initial,
 		);
+		const askedBefore = net.asked.length;
+		let switched: boolean | string;
+		try {
+			switched = await session.switchSession(transcript("switch-target", "openai/gpt-review-switch-only"));
+		} catch (failure) {
+			switched = failure instanceof Error ? failure.message : String(failure);
+		}
+		const model = session.model && `${session.model.provider}/${session.model.id}`;
+		await session.dispose();
+		record("a running session switching into a session saved on a model only the gateway lists", {
+			switched,
+			model: model ?? null,
+			askedBySwitch: net.asked.length - askedBefore,
+		});
 	});
 
 	test("a provider an extension registers at the gateway offers what the extension's manager lists", async () => {
