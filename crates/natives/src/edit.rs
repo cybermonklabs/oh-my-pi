@@ -274,6 +274,16 @@ fn store_key(path: &str) -> Location {
 	Location::Disk(canonical_key(Path::new(path)))
 }
 
+/// A file snapshot recorded from disk, and the file as its read left it.
+#[napi(object)]
+pub struct RecordedFile {
+	/// 4-hex tag of the recorded text.
+	pub tag:   String,
+	/// `dev:ino:size:mtimeNs:ctimeNs` after the read; null where the platform
+	/// reports no file identity.
+	pub stamp: Option<String>,
+}
+
 /// Session-scoped snapshots, clipboard registers, and the no-op loop guard.
 #[napi]
 #[derive(Default)]
@@ -316,6 +326,19 @@ impl EditStore {
 		self
 			.inner
 			.record_file(Path::new(&absolute_path), seen_lines.as_deref())
+	}
+
+	/// [`Self::record_snapshot_file`] that also returns the file as the read
+	/// left it (`dev:ino:size:mtimeNs:ctimeNs`, grep's match `stamp` form; null
+	/// where the platform reports no file identity). Null when the file is
+	/// unreadable or larger than 64 MiB, or the store is closed; past 4 MiB
+	/// only the tag is recorded.
+	#[napi]
+	pub fn record_snapshot_file_with_stamp(&self, absolute_path: String) -> Option<RecordedFile> {
+		let (tag, version) = self
+			.inner
+			.record_file_versioned(Path::new(&absolute_path), None)?;
+		Some(RecordedFile { tag, stamp: version.as_ref().map(crate::grep::file_version_stamp) })
 	}
 
 	/// Merge displayed lines into the snapshot tagged `tag`.

@@ -1513,3 +1513,88 @@ async fn unbounded_search_below_a_cached_listing_refuses_a_swapped_directory() {
 	assert!(swapped.is_some_and(|open| open != Open::At), "the root was not cached: {swapped:?}");
 	assert!(!escaped(texts(&result)), "descended into the swapped link: {:?}", texts(&result));
 }
+
+/// A match carries its file's version only where that version tells two reads
+/// apart: a host file on a filesystem with fine local timestamps, found as the
+/// root or in a directory, does; a provider's file, a procfs file and a
+/// version naming no inode or ctime do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn matches_carry_a_version_only_where_it_tells_reads_apart() {
+	let dir = TempDir::new();
+	let file = dir.write("a.txt", "needle\n");
+	let engine = needle();
+	let root = run(&file, &options(&engine)).await;
+	let version = root.matches[0]
+		.version
+		.expect("a host file's match carries its version");
+	assert!(version.is_distinct());
+	assert_eq!(run(dir.path(), &options(&engine)).await.matches[0].version, Some(version));
+
+	let (_mem, vfs) = crate::testing::MemFs::with_files(&[("mem://v/a.txt", "needle\n")]);
+	let provided = grep(&Fs::Provider(vfs), Path::new("mem://v/a.txt"), options(&engine))
+		.await
+		.expect("grep a provider file");
+	assert_eq!(provided.matches[0].version, None);
+
+	#[cfg(target_os = "linux")]
+	{
+		let name = Arc::new(compile("^Name:"));
+		let procfs = run(Path::new("/proc/self/status"), &options(&name)).await;
+		assert_eq!(procfs.matches[0].version, None);
+	}
+
+	let mut no_inode = version;
+	no_inode.stamp.ino = 0;
+	let mut no_ctime = version;
+	no_ctime.stamp.ctime = 0;
+	assert!(!no_inode.is_distinct() && !no_ctime.is_distinct());
+}
+
+/// An open file's matches carry its version only when that version names a
+/// real inode and ctime: the same open with either set to 0 marks no match.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_file_reporting_no_inode_or_ctime_marks_no_match() {
+	let dir = TempDir::new();
+	let path = dir.write("a.txt", "needle\n");
+	let mut session = Fs::native().session();
+	let (file, info) = session.open_file(&path).await.expect("open the file");
+	assert_eq!(super::run::version_of(&file, info), Some(info.into()));
+	let mut no_inode = info;
+	no_inode.stamp.ino = 0;
+	assert_eq!(super::run::version_of(&file, no_inode), None);
+	let mut no_ctime = info;
+	no_ctime.stamp.ctime = 0;
+	assert_eq!(super::run::version_of(&file, no_ctime), None);
+}
+
+/// A file root empty at its open (a size of 0 reads on to end of file, as for
+/// a pseudo file) that grows past 4 MiB before its first read is opened again
+/// and streamed: its matches carry the version of that second open, not the
+/// first one's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_root_regrown_before_its_read_carries_the_reopened_version() {
+	use std::os::unix::fs::MetadataExt as _;
+	let dir = TempDir::new();
+	let path = dir.write("regrown.txt", "");
+	let grown = path.clone();
+	crate::fs::seam::before_read("regrown.txt", move |_| {
+		let tail = "x".repeat(1023) + "\n";
+		let mut text = String::from("needle\n");
+		while text.len() < 5 * 1024 * 1024 {
+			text.push_str(&tail);
+		}
+		let mut file = fs::OpenOptions::new()
+			.append(true)
+			.open(&grown)
+			.expect("open to append");
+		std::io::Write::write_all(&mut file, text.as_bytes()).expect("grow the file");
+	});
+	let res = run(&path, &options(&needle())).await;
+	let meta = fs::metadata(&path).expect("stat the grown file");
+	assert!(meta.len() > MAX_FILE_BYTES, "the hook grew the file past the window");
+	let version = res.matches[0]
+		.version
+		.expect("the streamed match carries a version");
+	assert_eq!((version.size, version.stamp.ino), (meta.len(), meta.ino()));
+}

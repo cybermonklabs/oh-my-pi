@@ -260,6 +260,14 @@ export declare class EditStore {
    * only the tag is returned: no snapshot is retained.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
+  /**
+   * [`Self::record_snapshot_file`] that also returns the file as the read
+   * left it (`dev:ino:size:mtimeNs:ctimeNs`, grep's match `stamp` form; null
+   * where the platform reports no file identity). Null when the file is
+   * unreadable or larger than 64 MiB, or the store is closed; past 4 MiB
+   * only the tag is recorded.
+   */
+  recordSnapshotFileWithStamp(absolutePath: string): RecordedFile | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
   recordSeenLines(absolutePath: string, tag: string, lines: Array<number>): void
   /**
@@ -2985,6 +2993,11 @@ export interface GrepMatch {
   column?: number
   /** Per-file match count (count mode only). */
   matchCount?: number
+  /**
+   * The file the match was read from, as the search opened it:
+   * `dev:ino:size:mtimeNs:ctimeNs` ([`file_version_stamp`]).
+   */
+  stamp?: string
 }
 
 /** Options for searching files on disk. */
@@ -4469,6 +4482,17 @@ export declare function readTextFromClipboard(): Promise<string | undefined | nu
 
 /** waitpid for a direct child (also one inherited across execReplace). */
 export declare function reapChild(pid: number): Promise<RawExit>
+
+/** A file snapshot recorded from disk, and the file as its read left it. */
+export interface RecordedFile {
+  /** 4-hex tag of the recorded text. */
+  tag: string
+  /**
+   * `dev:ino:size:mtimeNs:ctimeNs` after the read; null where the platform
+   * reports no file identity.
+   */
+  stamp?: string
+}
 
 /**
  * Move `source` to `destination` in one rename that never replaces an

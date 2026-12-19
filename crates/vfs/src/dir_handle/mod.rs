@@ -447,6 +447,14 @@ impl HostFile {
 		native::handle_metadata(&self.0)
 	}
 
+	/// Whether every change to a file on this file's filesystem (whose stamp
+	/// is `stamp`) yields a different stamp, as [`DirHandle::stable_stamps`]
+	/// says of a directory's: timestamps are fine-grained and maintained
+	/// locally.
+	pub fn stable_stamps(&self, stamp: &Stamp) -> bool {
+		native::stable_stamps(&self.0, stamp)
+	}
+
 	/// The open file as a [`std::fs::File`] (no reopen), reading from its
 	/// start.
 	pub fn into_std(self) -> std::fs::File {

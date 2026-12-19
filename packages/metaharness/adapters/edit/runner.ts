@@ -543,7 +543,7 @@ async function evaluateMutationIntent(
  * transforms `actual` into `expected`. Returns null when no changes are
  * needed or the diff isn't expressible as straight insert/replace/delete ops.
  */
-function buildGuidedHashlinePatch(file: string, actual: string, expected: string): string | null {
+export function buildGuidedHashlinePatch(file: string, actual: string, expected: string): string | null {
 	const changes = diffLines(actual, expected);
 	const actualLines = actual.split("\n");
 	// File-trailing newline produces a phantom empty last entry that is not a
@@ -613,9 +613,9 @@ function buildGuidedHashlinePatch(file: string, actual: string, expected: string
 	flush();
 
 	if (ops.length === 0) return null;
-	const normalizedActual = actual.replace(/\r\n?/g, "\n");
+	// recordSnapshot normalizes line ends as the edit engine does (a lone CR stays inside its line).
 	const snapshots = new EditStore();
-	const tag = snapshots.recordSnapshot(file, normalizedActual);
+	const tag = snapshots.recordSnapshot(file, actual);
 	const header = hashlineFormatHeader(file, tag);
 	return `${header}\n${ops.join("\n")}`;
 }

@@ -59,8 +59,8 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { cfgGrepMaxColumns } from "../tools/settings";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
-import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode } from "../tools/details/edit";
 import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
@@ -230,11 +230,17 @@ function operationFromNative(op: string): Operation | undefined {
 
 /**
  * Narrowest per-line cap, in UTF-8 bytes, at which any tool may have cut a line it displayed: grep's
- * fixed byte cap or read's `tools.outputMaxColumns` (UTF-16 units, which never exceed UTF-8 bytes).
+ * `grep.maxColumns` or read's `tools.outputMaxColumns` (UTF-16 units, which never exceed UTF-8 bytes),
+ * where 0 sets none. It never rises above grep's default of 512: whatever the column caps say, a
+ * read's byte budget can show only the head of a line longer than it.
  */
 function displayMaxColumns(settings: ToolSession["settings"]): number {
-	const readMaxColumns = resolveOutputMaxColumns(settings);
-	return readMaxColumns > 0 ? Math.min(readMaxColumns, DEFAULT_MAX_COLUMN) : DEFAULT_MAX_COLUMN;
+	let narrowest = cfgGrepMaxColumns.default;
+	const readMaxColumns = Math.floor(resolveOutputMaxColumns(settings));
+	const grepMaxColumns = Math.floor(cfgGrepMaxColumns.get(settings));
+	if (readMaxColumns > 0) narrowest = Math.min(narrowest, readMaxColumns);
+	if (grepMaxColumns > 0) narrowest = Math.min(narrowest, grepMaxColumns);
+	return narrowest;
 }
 
 function parseDiagnostics(json: string | undefined): FileDiagnosticsResult | undefined {

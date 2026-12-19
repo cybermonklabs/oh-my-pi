@@ -50,6 +50,8 @@ Pattern grammar and language support exposed to the model:
    - an optional `meta: NAME=value, …` line per match when ast-grep captured metavariables.
 - If no matches are found, text is `No matches found` or `No matches found. Parse issues mean the query may be mis-scoped; narrow \`path\` before concluding absence.` plus formatted parse issues.
 - If the wrapper truncates visible results, the text ends with `Result limit reached; narrow path or use skip to page through results.`
+- In a session whose spill applies, a text past `tools.artifactSpillThreshold` stops there (`truncateHead()`, room kept for the limit and parse notices after the cut). The full text is saved with `sessionManager.saveArtifact()` and the `meta.truncation` notice links it (`Read local://N.log for full output`), with no `:N` selector, so the spill never cuts out rows already recorded as seen and the whole result stays readable.
+- For `edit`, a printed line counts as seen only when it is the whole source line of the tagged snapshot (`EditStore.byHashText()`): a match inside a longer line prints only part of it. Seen lines come from each row's own line number, never from the output text, so a capture line such as `7: x` after `meta:` counts as nothing.
 - `details` includes counts and metadata, not full match payloads:
    - `matchCount`, `fileCount`, `filesSearched`, `limitReached`
    - optional `parseErrors`, `parseErrorsTotal`, `scopePath`, `searchPath`, `cwd`, `files`, `fileMatches`, `displayContent`, `meta`
@@ -83,7 +85,7 @@ Pattern grammar and language support exposed to the model:
 - Directory + optional glob: native scan walks the directory, then filters by compiled glob.
 - Multiple explicit paths/globs: wrapper unions them into one synthetic scope or runs per-target native calls when paths only meet at root.
 - Internal URL inputs: walked and read natively through the URL filesystem; hits are named by full URL (`local://src/a.ts`). Readable external URLs are materialized to immutable temporary files.
-- Hashline output mode vs plain line-number mode: controlled by `resolveFileDisplayMode()`; hashline mode requires the edit tool and hashline edit mode, and per-file anchors additionally require a successful whole-file snapshot (`getEditStore(session).recordSnapshotFile()`) — over-cap or unreadable files fall back to plain output. URL hits of immutable schemes get no anchor; a mutable file-backed URL (`local://`) is snapshotted against the host file `router.locate()` returns.
+- Hashline output mode vs plain line-number mode: controlled by `resolveFileDisplayMode()`; hashline mode requires the edit tool and hashline edit mode, and per-file anchors additionally require a successful whole-file snapshot (`getEditStore(session).recordSnapshotFile()`) — over-cap or unreadable files fall back to plain output. The snapshot numbers lines at LF alone, as ast-grep does: a CR no LF follows stays inside its line. URL hits of immutable schemes get no anchor; a mutable file-backed URL (`local://`) is snapshotted against the host file `router.locate()` returns.
 
 ## Side Effects
 
@@ -101,6 +103,7 @@ Pattern grammar and language support exposed to the model:
 - Wrapper-visible result cap: `DEFAULT_AST_LIMIT = 50` in `packages/coding-agent/src/tools/ast-grep.ts`.
    - Single-target calls rely on the native default limit of 50 in `crates/natives/src/ast.rs`.
    - Multi-target calls fetch `skip + 50 + 1` matches per target, then re-page after global sort.
+- Text cap: `tools.artifactSpillThreshold` bytes, only where the session's spill applies (`context.sessionManager`); the full text is then saved as an artifact. None otherwise.
 - Native `limit` is clamped to at least `1`; omitted `offset` defaults to `0` in `crates/natives/src/ast.rs`.
 - Parse issues are rendered with at most `PARSE_ERRORS_LIMIT = 20` lines in `packages/coding-agent/src/utils/render-utils.ts`; `capParseErrors()` also caps `details.parseErrors` to those 20 unique entries, with `details.parseErrorsTotal` holding the pre-cap deduplicated total.
 - Directory scans use `include_hidden: true`, `use_gitignore: true`, and skip `node_modules` unless the glob text explicitly mentions `node_modules` in `crates/natives/src/ast.rs`.
