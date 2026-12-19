@@ -143,13 +143,13 @@ impl Process {
 	/// before each signal it walks the process tree, and the hard signal also
 	/// walks the tree of each process the polite signal reached that has left
 	/// it; a walk can wait for processes to stop, up to about 5 s for each
-	/// level of the tree, and the polite signal's walk steps each stopped
-	/// process that blocks the signal, one after another, up to about 5 s of
-	/// steps for each, then one more wait of up to about 5 s for it to stop
-	/// (about 10 s in all). Each wait can also end past its bound by one
-	/// check, plus its first check when that alone outlasts the bound.
-	/// Resolves `false` when the tree was not seen gone by the end of the hard
-	/// wait.
+	/// level of the tree, and on Linux with a grace period the polite signal's
+	/// walk steps each process it stopped itself that blocks the signal, one
+	/// after another, up to about 5 s of steps for each, then one more wait of
+	/// up to about 5 s for it to stop (about 10 s in all). Each wait can also
+	/// end past its bound by one check, plus its first check when that alone
+	/// outlasts the bound. Resolves `false` when the tree was not seen gone by
+	/// the end of the hard wait.
 	#[napi]
 	pub fn terminate<'env>(
 		&self,
