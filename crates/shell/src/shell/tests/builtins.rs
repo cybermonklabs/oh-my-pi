@@ -1898,8 +1898,11 @@ async fn shebangless_background_script_with_fifo_stdin() {
 		("./s < input & wait; echo status=$?", "hi\ndata\nstatus=0\n"),
 		("./s & wait; echo status=$?", "hi\nstatus=0\n"),
 		("mkfifo f; printf 'data\\n' > f & ./s < f; wait; echo status=$?", "hi\ndata\nstatus=0\n"),
+		// A FIFO of its own: row 3's `< f` opened in this process, where a
+		// child another test forks can keep a copy of that read end for this
+		// row's writer to meet before this row's reader opens.
 		(
-			"./s < f & timeout 2 sh -c \"printf 'data\\n' > f\"; wait; echo status=$?",
+			"mkfifo g; ./s < g & timeout 2 sh -c \"printf 'data\\n' > g\"; wait; echo status=$?",
 			"hi\ndata\nstatus=0\n",
 		),
 	] {

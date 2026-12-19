@@ -96,16 +96,25 @@ async fn builtins_read_process_substitution_fds() {
 /// still open a FIFO as a blocking open does. A non-blocking open let a
 /// reader that reads the descriptor itself (an external `cat`, `$(< f)`)
 /// see EOF before a late writer connected; the writer then blocked forever.
+///
+/// Each writer and reader pair has a FIFO of its own. The shell opens
+/// `< f` and `$(< f)` in this process, where the tests run as threads and
+/// many fork: a child forked while the first reader holds its end keeps a
+/// copy, and a second writer on the same FIFO could meet that copy before
+/// `$(< f)` opened, which would then wait for a writer that had come and
+/// gone.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn fifo_redirect_waits_for_a_late_writer() {
 	let root = tempfile::tempdir().expect("scratch directory");
-	omp_vfs::BlockingFs::native()
-		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
-		.expect("create FIFO");
+	for name in ["f", "g"] {
+		omp_vfs::BlockingFs::native()
+			.make_node(root.path().join(name), omp_vfs::NodeKind::Fifo, 0o600)
+			.expect("create FIFO");
+	}
 	let (result, output) = run_command_capture(
 		"/bin/sh -c 'sleep 0.15; echo one > f' & /bin/cat < f; /bin/sh -c 'sleep 0.15; echo two > \
-		 f' & x=$(< f); echo \"x=$x\"; wait",
+		 g' & x=$(< g); echo \"x=$x\"; wait",
 		Some(root.path()),
 		None,
 		CancelToken::default(),
@@ -383,10 +392,32 @@ async fn background_external_command_opens_its_fifo_redirect_itself() {
 /// open it was waiting in is dropped, not cancelled. Its helper thread then
 /// stayed in `open` and took the next writer's connection, whose data was
 /// lost. A dropped open must leave no reader behind.
+///
+/// The release opens a real read end of the FIFO in this process for a
+/// moment, and a child another test forks then keeps a copy, which the
+/// check would read as a reader the drop left. So the body runs in a test
+/// process of its own, where no other test runs.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_job_leaves_no_reader_on_its_fifo() {
 	use std::os::unix::fs::OpenOptionsExt;
+	const NAME: &str = "shell::tests::session::killed_job_leaves_no_reader_on_its_fifo";
+	const ALONE: &str = "PI_SHELL_TEST_ALONE";
+	if std::env::var_os(ALONE).is_none_or(|name| name != NAME) {
+		let mut command =
+			tokio::process::Command::new(std::env::current_exe().expect("current test executable"));
+		command
+			.args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+			.env(ALONE, NAME)
+			.kill_on_drop(true);
+		crate::testkit::child::tokio_dies_with_this_process(&mut command);
+		let output = command.output().await.expect("the run of its own");
+		let (out, err) =
+			(String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		assert!(output.status.success(), "the run of its own failed:\n{out}\n{err}");
+		assert!(out.contains("1 passed"), "the run of its own ran no test:\n{out}\n{err}");
+		return;
+	}
 	let root = tempfile::tempdir().expect("scratch directory");
 	let fifo = root.path().join("f");
 	omp_vfs::BlockingFs::native()
@@ -473,6 +504,14 @@ async fn deferred_redirects_keep_descriptor_paths_and_the_environment() {
 /// every deferred redirection in the parent after all: the parent opened
 /// the FIFO and waited for its reader, the next command, so the shell
 /// never returned. The child now makes them all, in the order written.
+///
+/// Each reader of the FIFO is `/bin/cat f`, a process of its own. The
+/// builtin `cat <f` would open the FIFO in this process, where the tests run
+/// as threads and many fork: a child forked while one reader holds the read
+/// end keeps a copy, the next writer's open can meet that copy before the
+/// next reader opens, and that reader then waits for a writer that has come
+/// and gone. `redirections.rs` reads its FIFO with `/bin/cat` for the same
+/// reason.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn later_redirects_of_a_deferred_descriptor_stay_in_the_child() {
@@ -482,11 +521,11 @@ async fn later_redirects_of_a_deferred_descriptor_stay_in_the_child() {
 		.expect("create FIFO");
 	let (result, output) = run_command_capture(
 		concat!(
-			"/bin/echo replaced >f >/dev/null & cat <f; wait; echo \"replace=$?\"\n",
-			"/bin/echo closed 3>f >&3 3>&- & cat <f; wait\n",
-			"/bin/echo moved 3>f 1>&3- & cat <f; wait\n",
-			"/bin/echo both >f &>/dev/null & cat <f; wait; echo \"both=$?\"\n",
-			"/bin/echo descriptor >f >/dev/stdout & cat <f; wait",
+			"/bin/echo replaced >f >/dev/null & /bin/cat f; wait; echo \"replace=$?\"\n",
+			"/bin/echo closed 3>f >&3 3>&- & /bin/cat f; wait\n",
+			"/bin/echo moved 3>f 1>&3- & /bin/cat f; wait\n",
+			"/bin/echo both >f &>/dev/null & /bin/cat f; wait; echo \"both=$?\"\n",
+			"/bin/echo descriptor >f >/dev/stdout & /bin/cat f; wait",
 		),
 		Some(root.path()),
 		None,
@@ -503,7 +542,9 @@ async fn later_redirects_of_a_deferred_descriptor_stay_in_the_child() {
 /// A deferred duplication reads the descriptor this process holds, so the
 /// null device that stands in for a deferred descriptor must not take its
 /// place: `>f 1>&3 3>/dev/null` sent the output to the null device, the
-/// move `>f 1>&4-` lost it, and so did the swap idiom.
+/// move `>f 1>&4-` lost it, and so did the swap idiom. Each reader of the
+/// FIFO is `/bin/cat f`, a process of its own, for the reason
+/// `later_redirects_of_a_deferred_descriptor_stay_in_the_child` gives.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_duplications_read_the_descriptors_the_parent_holds() {
@@ -513,9 +554,9 @@ async fn deferred_duplications_read_the_descriptors_the_parent_holds() {
 		.expect("create FIFO");
 	let (result, output) = run_command_capture(
 		concat!(
-			"{ /bin/echo dup3 >f 1>&3 3>/dev/null & cat <f; wait; } 3>out3; cat out3\n",
-			"{ /bin/echo moved4 >f 1>&4- & cat <f; wait; } 4>out4; cat out4\n",
-			"/bin/echo sw 2>f 3>&1 1>&2 2>&3 3>&- & cat <f; wait",
+			"{ /bin/echo dup3 >f 1>&3 3>/dev/null & /bin/cat f; wait; } 3>out3; cat out3\n",
+			"{ /bin/echo moved4 >f 1>&4- & /bin/cat f; wait; } 4>out4; cat out4\n",
+			"/bin/echo sw 2>f 3>&1 1>&2 2>&3 3>&- & /bin/cat f; wait",
 		),
 		Some(root.path()),
 		None,
