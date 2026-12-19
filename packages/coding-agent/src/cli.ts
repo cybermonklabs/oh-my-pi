@@ -318,11 +318,9 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 	if (arg === DAEMON_BROKER_WORKER_ARG) {
 		// Worker selectors must dispatch before the normal command graph loads. The startup bound is
 		// armed before the broker's own modules load: a broker that has not listened within it, from
-		// its process start, ends itself, whatever became of the client that started it.
-		const { armBrokerStartupBound, brokerStartupTimeoutFromEnvironment } = await import("./launch/startup-bound");
-		const bound = armBrokerStartupBound(brokerStartupTimeoutFromEnvironment());
-		const { startDaemonBrokerFromEnvironment } = await import("./launch/broker");
-		await startDaemonBrokerFromEnvironment({ onListening: () => bound.listening() });
+		// its start, ends itself, whatever became of the client that started it.
+		const { runDaemonBrokerProcess } = await import("./launch/startup-bound");
+		await runDaemonBrokerProcess();
 		return true;
 	}
 	if (arg === LSP_MUX_WORKER_ARG) {

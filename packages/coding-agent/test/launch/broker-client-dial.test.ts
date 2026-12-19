@@ -1183,7 +1183,7 @@ describe("daemon broker client dialling", () => {
 		try {
 			const result = await client.request({ op: "ping" }).then(answer => answer.op, failureMessage);
 			expect(crashedAt, "the staging never crashed the broker").toBeDefined();
-			expect(result).toContain("exited with code 1 before it listened");
+			expect(result).toContain("exited with code 1 before it answered this client");
 			const reportedAfter = performance.now() - crashedAt!;
 			expect(reportedAfter, "the client went on waiting for an answer after its broker crashed").toBeLessThan(1_500);
 		} finally {

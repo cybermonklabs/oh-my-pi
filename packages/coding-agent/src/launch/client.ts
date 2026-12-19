@@ -7,6 +7,7 @@ import {
 	getGlobalDaemonRuntimeDir,
 	isEexist,
 	isEnoent,
+	isPidAlive,
 	isRecord,
 	logger,
 	postmortem,
@@ -19,6 +20,7 @@ import {
 	DAEMON_BROKER_CONNECT_TIMEOUT_MS,
 	DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS,
 	DAEMON_BROKER_STARTUP_TIMEOUT_ENV,
+	DAEMON_BROKER_STARTUP_TIMEOUT_MAX_MS,
 	DAEMON_BROKER_STARTUP_TIMEOUT_MS,
 	DAEMON_BROKER_WORKER_ARG,
 	DAEMON_IDLE_GRACE_ENV,
@@ -51,21 +53,20 @@ const RECONNECT_MAX_MS = 2_000;
 const TOKEN_FILE = "broker.token";
 /**
  * Past the startup bound of a broker this client started, how long it still waits for that broker
- * to answer or exit: the broker ends itself at its bound, counted from its own start (before
- * `Bun.spawn` returns here), or at the kernel alarm after it. The client kills nothing.
+ * to answer or exit: the broker ends itself at its bound, or at the kernel alarm 5 s after it,
+ * counted from its own runtime start, which comes a few milliseconds after `Bun.spawn` returns here;
+ * the 2 s over the alarm absorb that, unless the exec itself stalls that long. The client kills
+ * nothing.
  */
 const STARTUP_WAIT_GRACE_MS = DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + 2_000;
 /**
  * Each broker a client starts writes its stdout and stderr to a scope file of its own,
- * `broker-start.<id>.stderr`, so a crash is reported with that broker's output alone.
+ * `broker-start.<client pid>.<id>.stderr`, so a crash is reported with that broker's output alone.
+ * The connect removes it when it ends; a later start removes the files of clients that no longer
+ * run (one that died mid-connect), whatever the files' times say.
  */
 const BROKER_OUTPUT_PREFIX = "broker-start.";
 const BROKER_OUTPUT_SUFFIX = ".stderr";
-/**
- * A start removes the output files older than this that it can: their connect ended long ago. (A
- * broker that still holds one open keeps it where the platform refuses to remove an open file.)
- */
-const BROKER_OUTPUT_STALE_MS = 10 * 60_000;
 /** The most of a broker's output an error quotes. */
 const BROKER_OUTPUT_TAIL_BYTES = 2048;
 /** Delay before replaying a completion its sink failed to handle, without dropping browser leases. */
@@ -96,8 +97,9 @@ interface StartedBroker {
 	readonly outputPath: string | undefined;
 	/** Settles once it has exited and {@link exit} is set. */
 	readonly ended: Promise<void>;
-	/** How it ended, once it has exited. */
+	/** How it ended, once it has exited, and `performance.now()` then. */
 	exit?: { code: number | null; signal: NodeJS.Signals | null };
+	exitedAt?: number;
 }
 
 function describeExit(exit: NonNullable<StartedBroker["exit"]>): string {
@@ -128,7 +130,7 @@ function brokerOutput(broker: StartedBroker): string {
 /**
  * Remove a started broker's output file once its connect is over. One that still runs keeps writing
  * to the removed file on Linux and macOS; Windows refuses to remove a file a process holds open, and
- * a later start removes it once it is stale.
+ * a start after this client is gone removes it.
  */
 function removeBrokerOutput(broker: StartedBroker): void {
 	if (broker.outputPath === undefined) return;
@@ -139,7 +141,12 @@ function removeBrokerOutput(broker: StartedBroker): void {
 	}
 }
 
-/** Remove the scope's broker output files older than {@link BROKER_OUTPUT_STALE_MS} that can be removed. */
+/**
+ * Remove the scope's broker output files whose client no longer runs: its connect is over, so nobody
+ * reads them. Decided by the client's pid in the name, not by the files' times, so no step of the wall
+ * clock removes a file a waiting connect still reads. A pid reused by another process keeps its file
+ * until that process is gone too.
+ */
 function removeStaleBrokerOutputs(runtimeDir: string): void {
 	let names: string[];
 	try {
@@ -147,14 +154,14 @@ function removeStaleBrokerOutputs(runtimeDir: string): void {
 	} catch {
 		return;
 	}
-	const staleBefore = Date.now() - BROKER_OUTPUT_STALE_MS;
 	for (const name of names) {
 		if (!name.startsWith(BROKER_OUTPUT_PREFIX) || !name.endsWith(BROKER_OUTPUT_SUFFIX)) continue;
-		const file = path.join(runtimeDir, name);
+		const pid = Number.parseInt(name.slice(BROKER_OUTPUT_PREFIX.length), 10);
+		if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || isPidAlive(pid)) continue;
 		try {
-			if (fsSync.statSync(file).mtimeMs < staleBefore) fsSync.rmSync(file, { force: true });
+			fsSync.rmSync(path.join(runtimeDir, name), { force: true });
 		} catch {
-			// Removed meanwhile, or held open where that blocks removal: the next start tries again.
+			// Held open where that blocks removal (Windows): a later start tries again.
 		}
 	}
 }
@@ -279,9 +286,14 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#idleGraceMs = options.idleGraceMs;
 		const startupTimeoutMs = options.startupTimeoutMs ?? DAEMON_BROKER_STARTUP_TIMEOUT_MS;
 		// A broker must not end itself while a client may still wait for it inside its connect window.
-		if (!(startupTimeoutMs >= DAEMON_BROKER_CONNECT_TIMEOUT_MS)) {
+		if (
+			!Number.isFinite(startupTimeoutMs) ||
+			startupTimeoutMs < DAEMON_BROKER_CONNECT_TIMEOUT_MS ||
+			startupTimeoutMs > DAEMON_BROKER_STARTUP_TIMEOUT_MAX_MS
+		) {
 			throw new RangeError(
-				`Daemon broker startupTimeoutMs must be at least the ${DAEMON_BROKER_CONNECT_TIMEOUT_MS} ms connect window, got ${startupTimeoutMs}`,
+				`Daemon broker startupTimeoutMs must be at least the ${DAEMON_BROKER_CONNECT_TIMEOUT_MS} ms connect window ` +
+					`and at most ${DAEMON_BROKER_STARTUP_TIMEOUT_MAX_MS} ms, got ${startupTimeoutMs}`,
 			);
 		}
 		this.#startupTimeoutMs = startupTimeoutMs;
@@ -552,9 +564,29 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			if (broker?.exit && (broker.exit.code !== 0 || broker.exit.signal !== null)) {
 				throw new Error(
 					`Failed to start daemon broker at ${this.#endpoint}: the broker it started, pid ${broker.pid}, ` +
-						`${describeExit(broker.exit)} before it listened. ${brokerOutput(broker)} Scope: ${this.#runtimeDir}.`,
+						`${describeExit(broker.exit)} before it answered this client. ${brokerOutput(broker)} Scope: ${this.#runtimeDir}.`,
 				);
 			}
+		};
+		// Whether the one final dial after the window has been decided on.
+		let finalDialDecided = false;
+		// The final dial was decided on after a failed dial: the next pass makes it.
+		let finalDue = false;
+		/**
+		 * Whether the connect goes on at `now` ("dial"), ends ("end"), or makes its one final dial
+		 * ("final"): when the broker it started, waited for past the window, exited with code 0 after it,
+		 * having found the scope lease held. The lease holder lives and may listen by now (another
+		 * client's broker, as slow as this one was), so the connect dials it once before it fails.
+		 */
+		const nextPass = async (now: number): Promise<"dial" | "final" | "end"> => {
+			if (now < waitUntil()) return "dial";
+			if (finalDialDecided) return "end";
+			finalDialDecided = true;
+			const lostLeaseLate =
+				broker?.exit?.code === 0 && broker.exit.signal === null && (broker.exitedAt ?? 0) > deadline;
+			if (!lostLeaseLate) return "end";
+			const holder = await readLiveDaemonBrokerPid(this.#runtimeDir).catch(() => undefined);
+			return holder === undefined ? "end" : "final";
 		};
 		let answerMs = FIRST_ANSWER_MS;
 		let lastError: Error | undefined;
@@ -564,8 +596,11 @@ class SocketDaemonClient implements DaemonBrokerClient {
 					// An answer is read before a crash, the deadline or a start decide anything.
 					if (adoptAnswered()) return;
 					brokerExited();
-					if (performance.now() >= waitUntil()) break;
+					const pass = finalDue ? "final" : await nextPass(performance.now());
+					finalDue = false;
+					if (pass === "end") break;
 					this.#throwIfClosed();
+					const finalPass = pass === "final";
 					let dialled: IpcConnection | undefined;
 					let ended: Promise<void> | undefined;
 					try {
@@ -599,7 +634,8 @@ class SocketDaemonClient implements DaemonBrokerClient {
 					if (dialled) {
 						// An answer on any open candidate, this candidate's end, or this attempt's share of the
 						// window; then dial again beside the candidates still open.
-						if (await adoptNext(Math.min(answerMs, waitUntil() - performance.now()), ended)) return;
+						const answerWait = Math.min(answerMs, waitUntil() - performance.now());
+						if (await adoptNext(finalPass ? Math.max(answerWait, FIRST_ANSWER_MS) : answerWait, ended)) return;
 						if (candidates.has(dialled)) answerMs *= 2;
 					}
 					// An answer that arrived while this pass dialled is read before anything else, also after a
@@ -607,7 +643,12 @@ class SocketDaemonClient implements DaemonBrokerClient {
 					if (adoptAnswered()) return;
 					const now = performance.now();
 					brokerExited();
-					if (now >= waitUntil()) break;
+					const after = await nextPass(now);
+					if (after === "end") break;
+					if (after === "final") {
+						finalDue = true;
+						continue;
+					}
 					this.#throwIfClosed();
 					// Start a broker when none listens, and again while nothing answers once the one started
 					// has exited: it lost the scope lease to a broker that was shutting down. Multiple clients
@@ -641,11 +682,11 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			// the lease held.
 			const holder = await readLiveDaemonBrokerPid(this.#runtimeDir).catch(() => undefined);
 			const outcome = broker?.exit
-				? ` The broker it started last, pid ${broker.pid}, ${describeExit(broker.exit)} before it listened.`
+				? ` The broker it started last, pid ${broker.pid}, ${describeExit(broker.exit)} before it answered this client.`
 				: "";
 			const lease = holder === undefined ? "" : ` Broker pid ${holder} holds the scope lease.`;
 			throw new Error(
-				`Failed to start daemon broker at ${this.#endpoint} after ${DAEMON_BROKER_CONNECT_TIMEOUT_MS / 1000}s: ` +
+				`Failed to start daemon broker at ${this.#endpoint} after ${Math.round((performance.now() - started) / 1000)}s: ` +
 					`${lastError?.message ?? "socket unavailable"}.${outcome}${lease} Scope: ${this.#runtimeDir}. ` +
 					"Run `omp --smoke-test` to verify broker startup, or `omp ps` to inspect supervised processes.",
 			);
@@ -697,7 +738,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		removeStaleBrokerOutputs(this.#runtimeDir);
 		const outputPath = path.join(
 			this.#runtimeDir,
-			`${BROKER_OUTPUT_PREFIX}${crypto.randomUUID()}${BROKER_OUTPUT_SUFFIX}`,
+			`${BROKER_OUTPUT_PREFIX}${process.pid}.${crypto.randomUUID()}${BROKER_OUTPUT_SUFFIX}`,
 		);
 		let output: number | undefined;
 		try {
@@ -728,6 +769,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		child.unref();
 		const exited = child.exited.then(() => {
 			started.exit = { code: child.exitCode, signal: child.signalCode };
+			started.exitedAt = performance.now();
 			onExit();
 		});
 		const started: StartedBroker = {

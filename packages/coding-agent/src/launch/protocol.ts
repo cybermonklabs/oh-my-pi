@@ -40,6 +40,11 @@ export const DAEMON_BROKER_CONNECT_TIMEOUT_MS = 10_000;
 export const DAEMON_BROKER_STARTUP_TIMEOUT_MS = 60_000;
 /** The broker reads its startup bound here; the client that starts it always sets it. */
 export const DAEMON_BROKER_STARTUP_TIMEOUT_ENV = "OMP_DAEMON_BROKER_STARTUP_TIMEOUT_MS";
+/**
+ * The longest startup bound: the longest a JavaScript timer can wait (2^31 - 1 ms). Bun runs a
+ * longer timer after 1 ms, which would end the broker at once.
+ */
+export const DAEMON_BROKER_STARTUP_TIMEOUT_MAX_MS = 2 ** 31 - 1;
 /** The exit code of a broker that did not listen within its startup bound (EX_TEMPFAIL). */
 export const DAEMON_BROKER_STARTUP_EXIT_CODE = 75;
 /**

@@ -690,11 +690,11 @@ class DaemonBroker {
 		this.#runtimeDirIdentity = runtimeDirIdentity;
 	}
 
-	async run(onListening?: () => void): Promise<void> {
+	async run(hooks: Pick<DaemonBrokerStartOptions, "onBinding" | "onListening"> = {}): Promise<void> {
 		try {
 			this.#recovery = this.#recoverRecords();
 			await this.#recovery;
-			await this.#listen(onListening);
+			await this.#listen(hooks);
 		} catch (error) {
 			// The caller releases the scope lease once this rejects, so whatever startup opened
 			// closes first: a bound server would go on accepting clients for a broker that no
@@ -719,13 +719,17 @@ class DaemonBroker {
 	 * installing it. run() returns through the lease release only after this does, so the lease is
 	 * never released while that server still listens.
 	 */
-	async #listen(onListening?: () => void): Promise<void> {
+	async #listen({
+		onBinding,
+		onListening,
+	}: Pick<DaemonBrokerStartOptions, "onBinding" | "onListening">): Promise<void> {
 		if (this.#shuttingDown) return;
 		// The client that started this broker may reach it only now, slowed by load, and dials for its
 		// whole connect window: no idle shutdown before that window ends, whatever connects and leaves
 		// meanwhile without authenticating, until a client authenticates. Set before the bind: the
 		// native listener accepts, and a client can authenticate, before listen() resolves.
 		this.#firstIdleNotBefore = performance.now() + DAEMON_BROKER_CONNECT_TIMEOUT_MS;
+		onBinding?.();
 		const server = await IpcServer.listen(
 			this.#endpoint,
 			{ framing: "lines", maxFrameBytes: MAX_REQUEST_BYTES },
@@ -2363,6 +2367,11 @@ export interface DaemonBrokerStartOptions {
 	/** How long shutdown waits for a stopped daemon to exit before killing it; tests lengthen it. */
 	shutdownStopGraceMs?: number;
 	/**
+	 * Called just before the broker binds its endpoint. From then on a client can reach it, and be
+	 * served, before {@link onListening} runs.
+	 */
+	onBinding?: () => void;
+	/**
 	 * Called once the broker accepts connections. An embedding host connects its
 	 * clients after this; a client that connects earlier finds no endpoint and
 	 * spawns a competing broker process.
@@ -2428,7 +2437,7 @@ export async function startDaemonBrokerFromEnvironment(options: DaemonBrokerStar
 		);
 		const cancelCleanup = postmortem.register("daemon-broker", () => broker.shutdown());
 		try {
-			await broker.run(options.onListening);
+			await broker.run(options);
 		} finally {
 			cancelCleanup();
 		}
