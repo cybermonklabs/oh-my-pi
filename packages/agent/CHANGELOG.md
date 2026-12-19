@@ -76,6 +76,7 @@
 - Native Responses compaction resolves configured request headers, including command-backed headers.
 - A turn that fails with a thrown `CredentialUnavailableError` now carries its transient classification (`errorId`) on the error message, so a host's turn retry can treat it as retryable, and marks the message `credentialUnavailable`, so a resume can go on with the turn ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar)).
 - Synthetic results for tools that never ran now keep provider errors only in metadata, including aborted turns, while preserving local cancellation instructions through replay and custom converters.
+- The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut. After that the run ends on that turn, so the session's own length recovery can handle it. Known limits: text of only zero-width characters counts as visible, so it restarts the count; a reply with visible text and a tool call a hook blocks restarts it; and cuts that alternate with paused replies that show text are bounded by neither the cut cap nor the pause cap.
 
 ## [19.4.8] - 2026-12-07
 
