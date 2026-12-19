@@ -2116,9 +2116,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #withholdsQueuedMessage = (message: AgentMessage): boolean =>
 		this.#queuedMessageCohorts.get(message)?.withheld === true;
 	/**
-	 * Queued user messages, with their companions, that input from inside the session queued (`automatic`: an
-	 * extension's `sendUserMessage`, an inside or synthetic prompt): that input's, whatever their attribution, so a
-	 * refusal withholds them as it withholds what the agent queued itself ({@link #withholdAutomaticInput}).
+	 * Messages, with their companions, that input from inside the session made ({@link #isInsideInput}: an extension's
+	 * `sendUserMessage` or `sendMessage`, an inside or synthetic prompt), wherever they are queued: on the steering or
+	 * follow-up queue or the aside queue. They are that input's, whatever their attribution, so a refusal withholds them
+	 * as it withholds what the agent queued itself ({@link #withholdAutomaticInput}, {@link #withholdInsideAsides}).
 	 */
 	readonly #insideQueuedInput = new WeakSet<AgentMessage>();
 	/**
@@ -2707,6 +2708,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  so the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
+		// After a refused run, asides from inside the session are that run's input: no wake takes them.
+		if (this.#refusedRunHolds()) this.#withholdInsideAsides();
 		// One bracket over every exit, drain or not. Each guard below leaves the records somewhere
 		// — a queue, a fold, a wake, a client's next turn — and the single release asks the one
 		// question about all of them, so a resume that refuses can neither leave an open
@@ -2745,7 +2748,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Parked wake records resume alongside ordinary stranded asides; they were
 			// already decided wake-intended at deferral time. From the drain until the release the
 			// records are in no queue, so only this bracket can see what they still owe.
-			const records = [...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending()];
+			const records = [
+				...this.#irc.drainDeferredWakes(),
+				...this.#irc.drainPending({ withheld: this.#withholdsQueuedMessage }),
+			];
 			const wake = this.#foldStrandedIrcAsidesBeforeWake(records);
 			if (wake.length > 0) this.#wakeForIrc(wake);
 		} finally {
@@ -3493,7 +3499,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			!this.#routeStopped &&
 			!this.#acpDefersAgentInitiatedTurns() &&
-			this.#irc.somePending(record => this.#strandedRecordWakes(record))
+			this.#irc.somePending(record => !this.#withholdsQueuedMessage(record) && this.#strandedRecordWakes(record))
 		) {
 			return true;
 		}
@@ -4268,14 +4274,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
-		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
+		this.agent.hasQueuedAsides = () => this.#irc.hasAsides(this.#withholdsQueuedMessage);
 		this.agent.setAsideMessageProvider(boundary => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
 			// one: that turn's text is its result.
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
-			const records = this.#irc.drainPending({ keepPeerMessages });
+			const records = this.#irc.drainPending({ keepPeerMessages, withheld: this.#withholdsQueuedMessage });
 			this.#trackDrainedAsides(records);
 			const thunks: AsideMessage[] = records.map(record => () => record);
 			thunks.push(...this.yieldQueue.drainLazy());
@@ -11077,6 +11083,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		withhold(this.agent.peekSteeringQueue());
 		withhold(this.agent.peekFollowUpQueue());
+		this.#withholdInsideAsides(kept);
+	}
+
+	/**
+	 * Withholds the queued asides input from inside the session made ({@link #insideQueuedInput}), except those in
+	 * `kept`, as {@link #withholdAutomaticInput} withholds its queued input: when a run accepts its refusal, and when the
+	 * stranded asides would wake a turn after that run ended. The aside queue also holds input from outside the session
+	 * (a peer's message, a relayed aside), which keeps its own wake. Explicit input releases what this withholds.
+	 */
+	#withholdInsideAsides(kept?: ReadonlySet<AgentMessage>): void {
+		let cohort: QueuedMessageCohort | undefined;
+		for (const record of this.#irc.peekAsides()) {
+			if (kept?.has(record) || !this.#insideQueuedInput.has(record) || this.#queuedMessageCohorts.has(record))
+				continue;
+			cohort ??= {
+				releaseEpoch: this.#queuedMessageReleaseEpoch,
+				holdEpoch: this.#queuedMessageHoldEpoch,
+				withheld: true,
+			};
+			this.#queuedMessageCohorts.set(record, cohort);
+		}
 	}
 
 	/**
@@ -13245,10 +13272,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
-		const followUps = this.#createPromptFollowUps(
-			options?.followUps,
-			releasesWithheldInput(options?.origin, options?.synthetic === true),
-		);
+		const releasesWithheld = releasesWithheldInput(options?.origin, options?.synthetic === true);
+		const insideInput = this.#isInsideInput(!releasesWithheld, options?.callerCommandCounts === true);
+		const followUps = this.#createPromptFollowUps(options?.followUps, releasesWithheld, insideInput);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Idle compaction rewrites history without owning a prompt. Manual `/compact`
@@ -13257,9 +13283,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// pass supersedes its interrupted-turn resume only if it claims the session.
 			// Locally handled commands and failed dispatches release that claim.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
-			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, insideInput);
 			try {
-				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
+				return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps, insideInput);
 			} finally {
 				release(outcome.sessionClaimed);
 			}
@@ -13288,6 +13314,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
+		/** {@link #isInsideInput}, read where the prompt was submitted. */
+		insideInput: boolean,
 	): Promise<boolean> {
 		let admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
@@ -13435,6 +13463,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				queueId: heldSteer?.queueId,
 				onTaken: heldSteer?.onTaken,
 				automatic: !releasesWithheld,
+				insideInput,
 			});
 			if (admission?.withdrawn) return false;
 			// A held steer starts no turn, so it claims nothing.
@@ -13538,6 +13567,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				automatic: !releasesWithheld,
+				insideInput,
 			});
 			if (admission?.withdrawn) return false;
 			outcome.sessionClaimed = queued;
@@ -13678,7 +13708,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
-		const followUps = this.#createPromptFollowUps(options?.followUps, releasesWithheldInput(options?.origin, true));
+		const releasesWithheld = releasesWithheldInput(options?.origin, true);
+		const followUps = this.#createPromptFollowUps(
+			options?.followUps,
+			releasesWithheld,
+			this.#isInsideInput(!releasesWithheld),
+		);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
@@ -14845,7 +14880,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#eval.flushPending();
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
 			this.#ircAwaitingAssignment = false;
-			this.#recordWithoutTurn(this.#irc.drainPending());
+			this.#recordWithoutTurn(this.#irc.drainPending({ withheld: this.#withholdsQueuedMessage }));
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
@@ -15297,7 +15332,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			nextRun: options?.holdUntilNextRun,
 			queueId: options?.queueId,
 			onTaken: options?.onTaken,
-			automatic: !releasesWithheldInput(options?.origin, false),
+			...this.#automaticInput(options?.origin),
 		});
 	}
 
@@ -15324,7 +15359,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
-				automatic: !releasesWithheldInput(options?.origin, false),
+				...this.#automaticInput(options?.origin),
 			});
 			return;
 		}
@@ -15541,6 +15576,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * usual but releases no input a refusal withheld.
 			 */
 			automatic?: boolean;
+			/**
+			 * {@link #isInsideInput}, read before the caller's first await: the queued messages go to
+			 * {@link #insideQueuedInput}.
+			 */
+			insideInput?: boolean;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -15637,6 +15677,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
+			if (options?.insideInput) for (const record of records) this.#insideQueuedInput.add(record);
 			if (!options?.automatic) this.#releaseWithheldQueuedMessages();
 			options?.inputAdmission?.finish(true);
 			this.#irc.queueAside(records);
@@ -15663,7 +15704,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.automatic,
 		);
 		if (!queued) return false;
-		if (options?.automatic) for (const message of queued) this.#insideQueuedInput.add(message);
+		if (options?.insideInput) for (const message of queued) this.#insideQueuedInput.add(message);
 		if (options?.nextRun) {
 			for (const message of queued) this.#nextRunSteers.add(message);
 		}
@@ -15747,7 +15788,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Queue text follow-ups without yielding, as {@link followUp} queues them without images. */
-	#queueFollowUpTexts(texts: readonly string[], releasesWithheld: boolean): void {
+	#queueFollowUpTexts(texts: readonly string[], releasesWithheld: boolean, insideInput: boolean): void {
 		this.#advisors.autoResumeSuppressed = false;
 		if (releasesWithheld) this.#releaseWithheldQueuedMessages();
 		for (const text of texts) {
@@ -15764,7 +15805,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				undefined,
 				true,
 			);
-			if (!releasesWithheld) for (const message of queued ?? []) this.#insideQueuedInput.add(message);
+			if (insideInput) for (const message of queued ?? []) this.#insideQueuedInput.add(message);
 		}
 		this.#scheduleIdleQueueDrain();
 	}
@@ -15773,9 +15814,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#createPromptFollowUps(
 		texts: readonly string[] | undefined,
 		releasesWithheld: boolean,
+		insideInput: boolean,
 	): PromptFollowUps | undefined {
 		if (!texts?.length) return undefined;
-		return new PromptFollowUps(texts, released => this.#queueFollowUpTexts(released, releasesWithheld));
+		return new PromptFollowUps(texts, released => this.#queueFollowUpTexts(released, releasesWithheld, insideInput));
 	}
 
 	/** The follow-up queue cannot hold extension commands: refuse the batch before any of it is sent. */
@@ -16651,12 +16693,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * keeps its own eligibility.
 	 */
 	#holdsAfterRefusal(origin: InputOrigin | undefined, callerCommand = false): boolean {
+		return this.#refusedRunHolds() && origin !== "outside" && !this.#inUserCommand(callerCommand);
+	}
+
+	/**
+	 * Whether a command the user invoked runs now: one of this session, or with `callerCommand` one of the session the
+	 * input is sent for ({@link PromptOptions.callerCommandCounts}). Its scope ends as the command returns, so input
+	 * reads this before its first await.
+	 */
+	#inUserCommand(callerCommand = false): boolean {
 		const command = userCommandScope.getStore();
-		return (
-			this.#refusedRunHolds() &&
-			origin !== "outside" &&
-			!(command?.live === true && (callerCommand || command.session === this))
-		);
+		return command?.live === true && (callerCommand || command.session === this);
+	}
+
+	/**
+	 * Whether input that releases nothing a refusal withheld (`automatic`, {@link releasesWithheldInput}) is the
+	 * session's own ({@link #insideQueuedInput}). Input a command the user invoked makes while it runs is that
+	 * person's. Read before the input's first await, as {@link #inUserCommand} is.
+	 */
+	#isInsideInput(automatic: boolean, callerCommand = false): boolean {
+		return automatic && !this.#inUserCommand(callerCommand);
+	}
+
+	/** The `automatic` and `insideInput` options of {@link #queueUserMessage} for a steer or follow-up from `origin`. */
+	#automaticInput(origin: InputOrigin | undefined): { automatic: boolean; insideInput: boolean } {
+		const automatic = !releasesWithheldInput(origin, false);
+		return { automatic, insideInput: this.#isInsideInput(automatic) };
 	}
 
 	async #dispatchCustomMessage<T = unknown>(
@@ -16676,6 +16738,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
+		const insideInput = this.#isInsideInput(!releasesWithheldInput(options?.origin, true));
 		// The record belongs to the session current here, after any startup-deferred extension load
 		// the send waited for: count its admission in that session too.
 		if (admission) admission.sessionGeneration = sessionGeneration;
@@ -16726,6 +16789,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		// Marked before the branches below: several of them can put the message on the aside queue.
+		if (insideInput) this.#insideQueuedInput.add(normalizedAppMessage);
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -16998,9 +17063,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// An extension's message with no origin is its own input, not a person's: it releases nothing a refusal
 		// withheld. With the origin "outside" it relays a person's turn and does.
+		const automatic = !releasesWithheldInput(options?.origin, true);
 		const queueOptions = {
 			attribution: options?.attribution,
-			automatic: !releasesWithheldInput(options?.origin, true),
+			automatic,
+			insideInput: this.#isInsideInput(automatic),
 		};
 		let deliveredAsAside = false;
 		if (options?.deliverAs === "aside") {

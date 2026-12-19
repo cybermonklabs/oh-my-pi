@@ -88,9 +88,14 @@ export class IrcBridge {
 		return this.#interrupts.some(record => !this.#quietRecords.has(record));
 	}
 
-	/** Whether an aside is ready for step-boundary injection (not a parked wake). */
-	hasAsides(): boolean {
-		return this.#asides.length > 0;
+	/** Whether an aside is ready for step-boundary injection (not a parked wake, nor one `withheld` accepts). */
+	hasAsides(withheld?: (record: AgentMessage) => boolean): boolean {
+		return withheld ? this.#asides.some(record => !withheld(record)) : this.#asides.length > 0;
+	}
+
+	/** The queued asides, oldest first (not parked wakes). */
+	peekAsides(): readonly AgentMessage[] {
+		return this.#asides;
 	}
 
 	/** Whether any undelivered IRC record remains queued. */
@@ -143,13 +148,18 @@ export class IrcBridge {
 	}
 
 	/** Takes queued IRC records in interrupt-before-aside order; `keepPeerMessages` leaves a
-	 *  subagent's non-parent messages queued for their own wake turn. */
-	drainPending(options?: { keepPeerMessages?: boolean }): AgentMessage[] {
-		if (options?.keepPeerMessages) {
-			const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
-			const records = [...this.#interrupts, ...this.#asides].filter(record => !isPeer(record));
-			this.#interrupts = this.#interrupts.filter(isPeer);
-			this.#asides = this.#asides.filter(isPeer);
+	 *  subagent's non-parent messages queued for their own wake turn, and records `withheld`
+	 *  accepts stay queued too. */
+	drainPending(options?: {
+		keepPeerMessages?: boolean;
+		withheld?: (record: AgentMessage) => boolean;
+	}): AgentMessage[] {
+		if (options?.keepPeerMessages || options?.withheld) {
+			const keep = (record: AgentMessage) =>
+				(options.keepPeerMessages === true && this.isPeerMessage(record)) || options.withheld?.(record) === true;
+			const records = [...this.#interrupts, ...this.#asides].filter(record => !keep(record));
+			this.#interrupts = this.#interrupts.filter(keep);
+			this.#asides = this.#asides.filter(keep);
 			return records;
 		}
 		const records = [...this.#interrupts, ...this.#asides];

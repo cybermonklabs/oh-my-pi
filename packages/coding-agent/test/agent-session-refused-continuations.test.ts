@@ -814,6 +814,125 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		});
 	});
 
+	/**
+	 * A session whose first request streams until input is queued, then accepts its refusal and fails. The input is
+	 * `NOTE`: as an aside, an extension's `pi.sendUserMessage` (synchronously from its `message_start` listener of the
+	 * streamed reply, or from a timer it sets) or `pi.sendMessage`, or a peer's IRC message delivered while the request
+	 * streams. The person's `/again` command sends it through `pi.sendUserMessage` with `commandDelivers`, while the
+	 * request streams or once the refused run is over.
+	 */
+	async function asideAroundRefusedRun(
+		sender:
+			| "listener"
+			| "timer of a listener"
+			| "custom message"
+			| "peer"
+			| "command during the run"
+			| "command after the run",
+		commandDelivers: "aside" | "followUp" = "aside",
+	) {
+		const NOTE = "ASIDE-QUEUED-AROUND-THE-RUN";
+		const sessionManager = SessionManager.inMemory();
+		const runtime = new ExtensionRuntime();
+		const queued = Promise.withResolvers<void>();
+		let armed = sender === "listener" || sender === "timer of a listener" || sender === "custom message";
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("message_start", event => {
+					if (!armed || event.message.role !== "assistant") return;
+					armed = false;
+					const send = () =>
+						(sender === "custom message"
+							? pi.sendMessage(
+									{ customType: "extension-aside", content: NOTE, display: false },
+									{ deliverAs: "aside" },
+								)
+							: pi.sendUserMessage(NOTE, { deliverAs: "aside" })
+						).then(() => queued.resolve());
+					if (sender === "timer of a listener") setTimeout(() => void send(), 0);
+					else void send();
+				});
+				pi.registerCommand("again", { handler: () => pi.sendUserMessage(NOTE, { deliverAs: commandDelivers }) });
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"asides-around-run",
+		);
+		const { session, requests } = createSession({
+			sessionManager,
+			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+			respond: (current, count) => {
+				if (count > 1) return reply("Answered");
+				const recordRefusal = current.primaryRunRefusalRecorder();
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => stream.push({ type: "start", partial: assistant([]) }));
+				void (async () => {
+					if (sender === "peer")
+						await current.deliverIrcMessage({
+							id: "m1",
+							from: "peer",
+							to: MAIN_AGENT_ID,
+							body: NOTE,
+							ts: Date.now(),
+						});
+					else if (sender === "command during the run") await current.prompt("/again");
+					else if (sender !== "command after the run") await queued.promise;
+					recordRefusal(REFUSAL);
+					stream.push({ type: "error", reason: "error", error: assistant([], "error") });
+				})();
+				return stream;
+			},
+		});
+		await initializeExtensions(session, {
+			mode: "rpc",
+			drainSends: false,
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		await session.prompt("Answer").catch(() => {});
+		await session.waitForIdle();
+		if (sender === "command after the run") {
+			await session.prompt("/again");
+			await session.waitForIdle();
+		}
+		return { session, requests, NOTE };
+	}
+
+	// An aside an extension sends while the run streams is the extension's input: once the run ends on an accepted
+	// refusal, no wake of the stranded asides takes it, and the next explicit prompt carries it once. Failure mode: the
+	// stranded-aside drain wakes a new run with it.
+	it.each(["listener", "timer of a listener", "custom message"] as const)(
+		"keeps an extension's aside (%s) queued during the refused run for the next explicit prompt",
+		async sender => {
+			const { session, requests, NOTE } = await asideAroundRefusedRun(sender);
+			expect(requests).toHaveLength(1);
+
+			await session.prompt("Go on");
+			await session.waitForIdle();
+			expect({ requests: requests.length, carried: requests[1]?.split(NOTE).length - 1 }).toEqual({
+				requests: 2,
+				carried: 1,
+			});
+		},
+	);
+
+	// Controls: a peer's IRC message delivered while the run streams comes from outside the session, and what the
+	// person's command sends while it runs, as an aside or a follow-up, during the run or after it, is that person's
+	// input: each still starts a fresh run after the refusal.
+	it.each([
+		["a peer's IRC message", "peer", "aside"],
+		["the person's command's aside during the run", "command during the run", "aside"],
+		["the person's command's follow-up during the run", "command during the run", "followUp"],
+		["the person's command's aside after the run", "command after the run", "aside"],
+	] as const)("still starts a fresh run for %s after the refusal", async (_name, sender, commandDelivers) => {
+		const { requests, NOTE } = await asideAroundRefusedRun(sender, commandDelivers);
+		expect({ requests: requests.length, carried: requests[1]?.includes(NOTE) }).toEqual({
+			requests: 2,
+			carried: true,
+		});
+	});
+
 	// The prompt path holds every prompt from inside the session after the refused run: the shape an extension's plan
 	// review pick or refinement, its `sendUserInput` and its prompt to another agent submit (`origin: "inside"`). Idle or
 	// while the refused run's end still holds the session, the prompt waits for the next explicit prompt. Failure mode:
