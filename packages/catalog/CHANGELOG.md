@@ -16,6 +16,8 @@
 - Model discovery shares a 10 ms event-loop budget across fetched JSON decoding, parsing, model mapping, resolution and cache writes, with at most one work step of overrun ([#17121](https://github.com/can1357/oh-my-pi/issues/17121))
 - Concurrent refreshes merge each provider's latest cache row in fetch-completion order instead of losing rows or overwriting a later catalog
 - A sliced cache read no longer memoizes or deletes a row another write replaced while it paused
+- OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models, which OpenAI rejects with "not supported with the Responses API" ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
+- OpenAI discovery no longer lists the Chat-Completions-only audio models (`gpt-audio`, `gpt-audio-mini` and their snapshots) as Responses models; OpenAI rejects them there with "not supported with the Responses API" ([#23548](https://github.com/can1357/oh-my-pi/pull/23548) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.8] - 2026-12-07
 
