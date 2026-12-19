@@ -2136,8 +2136,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Setups of prompt runs that passed their run start's check with authority, until their run goes live. */
 	readonly #authorizedRunSetups = new Set<AbortController>();
 	/**
-	 * Explicit releases whose attempt has not started its run, with the run count at the release: an abort's in-flight
-	 * reset puts them back ({@link #resetInFlight}).
+	 * Explicit releases of prompt setups whose run has not started, with the run count at the release: an abort's
+	 * in-flight reset puts them back ({@link #resetInFlight}). A continuation's release is not kept here: it rides the
+	 * agent's claim in one synchronous span, and an abort waits for the continuation's task to end.
 	 */
 	readonly #outstandingReleasedHolds = new Map<ReleasedHold, number>();
 	/**
@@ -8305,9 +8306,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Runs `agent.continue()` under the single continuation preparation rule: if the run reaches its first model call
 	 * with no governing preparation (neither an open turn's nor a delivered batch's), the before-model-call hook applies
 	 * a wake preparation; if the attempt ends without starting a run (`agent_start`), any preparation it committed is
-	 * cleared so a later agent-only batch never reuses it.
+	 * cleared so a later agent-only batch never reuses it. `claim` runs after the last await, in the same synchronous
+	 * span as the agent's claim; when it returns false, nothing is claimed and this returns false.
 	 */
-	async #continueAgent(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
+	async #continueAgent(signal?: AbortSignal, options?: AgentContinueOptions, claim?: () => boolean): Promise<boolean> {
 		if (this.agent.state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -8317,6 +8319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#serveRequestedModel();
 		}
 		await this.applyPendingPrompt("stored prompt first request");
+		if (claim && !claim()) return false;
 		const epochBefore = this.#runEpoch;
 		const preparedBefore = this.#preparedRun;
 		this.#continueNeedsWakePreparation = true;
@@ -8336,6 +8339,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#tools.clearTurnSystemPromptOverride();
 			}
 		}
+		return true;
 	}
 
 	/**
@@ -8590,10 +8594,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
-			// What this continuation's release took off the held items, and the run count then: an exit with no run
-			// started since puts them back (`finally` below).
-			let releasedHold: ReleasedHold | undefined;
-			let epochAtRelease = this.#runEpoch;
+			// What this continuation's release took off the held items, and the run count at its claim: an exit with no run
+			// started by that claim puts them back (`finally` below).
+			const released: { hold?: ReleasedHold; epoch: number } = { epoch: this.#runEpoch };
 			try {
 				for (;;) {
 					try {
@@ -8612,27 +8615,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 							return { status: "skipped", reason: "should-continue-false" };
 						}
-						// The run that carries an explicit request (a resume, a retry, an explicit steer or follow-up
-						// waiting in the queue) releases what a refusal held back as it starts, past every check that could
-						// still block it.
-						epochAtRelease = this.#runEpoch;
-						releasedHold = this.#trackReleasedHold(
-							request.options.afterRefusal === "explicit"
-								? this.#releaseForExplicitRequest(true)
-								: this.#releasePendingExplicitRequest(),
+						const claimed = await this.#continueAgent(
+							signal,
+							{
+								toolChoice: request.options.toolChoice,
+								followUpWake: taggedFollowUpWake
+									? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
+									: undefined,
+							},
+							() => {
+								// An abort or a dispose during the awaits before the claim (a stored prompt's apply ignores
+								// the abort) starts no run: a run started on the aborted signal would end the refusal.
+								if (signal.aborted || this.#isDisposed || this.#abortInProgress) return false;
+								// The run that carries an explicit request (a resume, a retry, an explicit steer or
+								// follow-up waiting in the queue) releases what a refusal held back as it claims the agent,
+								// past every check and await that could still block it.
+								released.epoch = this.#runEpoch;
+								released.hold =
+									request.options.afterRefusal === "explicit"
+										? this.#releaseForExplicitRequest(true)
+										: this.#releasePendingExplicitRequest();
+								return true;
+							},
 						);
-						await this.#continueAgent(signal, {
-							toolChoice: request.options.toolChoice,
-							followUpWake: taggedFollowUpWake
-								? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
-								: undefined,
-						});
+						if (!claimed) return { status: "skipped", reason: "session-unavailable" };
 						return { status: "completed" };
 					} catch (error) {
 						if (!(error instanceof AgentBusyError)) throw error;
 						// Another run holds the agent: it must not carry what this request released while this waits.
-						releasedHold?.restore();
-						releasedHold = undefined;
+						released.hold?.restore();
+						released.hold = undefined;
 
 						// A local scheduling overlap is not a failed continuation. Let the
 						// active run and its async agent_end routing settle, then revalidate
@@ -8665,8 +8677,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// Released and no run started (a failed or withdrawn start): the items are held again as they were. Once a
 				// run started, what it took stays with it.
-				if (this.#runEpoch === epochAtRelease) releasedHold?.restore();
-				else if (releasedHold) this.#outstandingReleasedHolds.delete(releasedHold);
+				if (this.#runEpoch === released.epoch) released.hold?.restore();
 			}
 		} catch (error) {
 			logger.warn("agent.continue failed after scheduling", {

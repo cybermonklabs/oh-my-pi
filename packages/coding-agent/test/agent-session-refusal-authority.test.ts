@@ -1452,3 +1452,100 @@ describe("an abort while an explicit prompt's release is outstanding", () => {
 		}).toEqual({ requests: 1, first: [1, 1, 1] });
 	});
 });
+
+describe("an abort while an explicit continuation waits before its run starts", () => {
+	const JOB_RESULT = "Job result that arrived after the abort";
+
+	// Failure mode: the retry's continuation released the held input, then waited on an await that ignores the abort (a
+	// stored prompt's apply) before it claimed the agent; once that await ends it still starts its run on the aborted
+	// signal, whose start ends the refusal, so a model call goes out after the abort and the runs after it (the queued
+	// drain, a job's result) carry the released input.
+	it("starts no run after the abort: a job's result carries none of the held input, the next explicit prompt carries it once", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeld(h);
+		h.s.yieldQueue.register<string>("job-result", {
+			build: entries => ({
+				role: "custom",
+				customType: "job-result",
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+			outside: true,
+		});
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const applyPendingPrompt = h.s.applyPendingPrompt.bind(h.s);
+		let held = false;
+		vi.spyOn(h.s, "applyPendingPrompt").mockImplementation(async reason => {
+			if (reason === "stored prompt first request" && !held) {
+				held = true;
+				reached.resolve();
+				await gate.promise;
+			}
+			return applyPendingPrompt(reason);
+		});
+		expect(await h.s.retry()).toBe(true);
+		await reached.promise;
+		const aborting = h.s.abort();
+		gate.resolve();
+		await aborting;
+		await h.settle();
+		const afterAbort = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			requests: afterAbort.length,
+			heldText: mentions(afterAbort, HELD_TEXT),
+			heldTurn: mentions(afterAbort, HELD_TURN),
+		}).toEqual({ requests: 0, heldText: false, heldTurn: false });
+
+		const jobRunEnded = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "agent_end") jobRunEnded.resolve();
+		});
+		await h.s.yieldQueue.enqueueWithReceipt("job-result", JOB_RESULT);
+		await jobRunEnded.promise;
+		unsubscribe();
+		await h.settle();
+		const jobRun = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			requests: jobRun.length,
+			job: mentions(jobRun, JOB_RESULT),
+			heldText: mentions(jobRun, HELD_TEXT),
+			heldTurn: mentions(jobRun, HELD_TURN),
+		}).toEqual({ requests: 1, job: true, heldText: false, heldTurn: false });
+
+		await personPrompt(h);
+		expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN])).toEqual([1, 1]);
+	});
+});
+
+describe("an abort right after a retry drops the refused reply", () => {
+	// Guard: the retry drops the refused reply before it schedules its continuation, and the drop stays. The hold rides
+	// the refused run's record, not the reply: if it read the reply, the abort would leave the held input free for an
+	// unmarked prompt's model call.
+	it("starts no run: an unmarked prompt sends nothing, the next explicit prompt carries the held input once", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeld(h);
+		const replaceMessages = h.s.agent.replaceMessages.bind(h.s.agent);
+		let aborting: Promise<void> | undefined;
+		vi.spyOn(h.s.agent, "replaceMessages").mockImplementationOnce(messages => {
+			replaceMessages(messages);
+			aborting = h.s.abort();
+		});
+		expect(await h.s.retry()).toBe(true);
+		expect(aborting).toBeDefined();
+		await aborting;
+		await h.settle();
+		expect(h.provider.requests.length).toBe(afterSeed);
+
+		await h.s.prompt(AUTOMATIC);
+		await h.settle();
+		expect(h.provider.requests.length).toBe(afterSeed);
+
+		await personPrompt(h);
+		expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN])).toEqual([1, 1]);
+	});
+});
