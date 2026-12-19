@@ -1,16 +1,42 @@
-# The live-site tests of the sami release, every night: the coding-agent test files that skip
-# themselves unless WEB_FETCH_INTEGRATION is set, which fetch third-party sites (sc.py web_files).
+# The live-site tests of the sami release, every night: the coding-agent test blocks guarded by
+# `const SKIP = !Bun.env.WEB_FETCH_INTEGRATION`, which fetch third-party sites (sc.py web_guards).
 # They are no row of the release gate: a site that changes is no regression of the tree, and the
 # gate would be hostage to it. This workflow dispatches sami-checks.yml's nightly row `web` at the
 # head of sami, read from sami's own sami-checks.yml: the ts-ca job with its services, bun and
-# launch, running exactly those files with the variable set. Then it waits for that run and fails
-# when it fails. Its step summary holds that run's summary, which lists each failing test with what
-# bun printed for it.
-# Each failing test is a red row with an owner: that run's summary job keeps one issue per failing
-# test in this repository, labelled sami-checks-live-sites. Each issue names its owner in its body,
-# because GitHub assigns issues to accounts only. The job comments on the issue each later run the
-# test fails in, and closes it when the test passes again. The open rows:
-#   gh issue list --repo cybermonklabs/oh-my-pi --label sami-checks-live-sites
+# launch, running the live files without and then with the variable; the row fails when a case
+# that skipped without it fails, skips or does not run with it. Then this job waits for that run
+# and fails when it fails. The dispatch carries a token (its request_id, `nightly-<run id>-<attempt>`)
+# and is sent once, never again, as one POST that asks GitHub for the run's id (return_run_details).
+# The status of that answer decides: 2xx with the id is the run; a 4xx is a refusal (no run was
+# created); any other answer, or none, makes the job look for about 25 minutes for its own run
+# (sami-checks.yml, workflow_dispatch on the ref, actor and triggering actor github-actions[bot],
+# first attempt, created since the dispatch, titled exactly `sami checks <commit> (rows: web) ·
+# <token>`) and fail without resending. The job reads the run's first attempt, the one it dispatched,
+# and only a report whose run.json names that run and attempt 1. When the job stops first (a step
+# failed, the wait timed out, or it was cancelled, during the dispatch request too) it cancels its
+# own run, looking for it for about 5 minutes when it has no id, never another actor's, ref's,
+# attempt's or title's, and fails naming any it could not find or cancel. The cancel is one POST to
+# the REST endpoint right after the read that found the run owned (gh run cancel reads the run again
+# before its POST, which would widen the gap between the two).
+# The red scheduled run is the signal. Its step summary holds that run's summary, which lists each
+# failing test with what bun printed for it and the row's owner; whoever holds the sami checks rows
+# reads it each morning. Nothing is filed anywhere else.
+# Known limits:
+#   - The live Discogs API needs a Discogs account, which was not created: the live Discogs tests
+#     cannot pass here (fix/sami-checks-tsca-newly-run-web replaces them with stub tests, which
+#     leave this job by construction). No Discogs secret is set anywhere.
+#   - GitHub cancels by run id, not attempt: a person's re-run of the child that starts between the
+#     cleanup's ownership read and its cancel POST (one request) is cancelled with it. No API call
+#     closes that gap, and no run has shown it. The CANCELLED line names the run, which the read just
+#     before found on attempt 1; a cancelled attempt 2 of that run is the sign it happened.
+#   - sami's sami-checks.yml knows the row `web` only once fix/sami-checks-tsca-self-skips is in a
+#     sami release. Until then the scheduled run fails at the plan step ("the rows input names no
+#     row: 'web'").
+#   - This workflow is disabled (disabled_manually) on main, where main's first launcher (0d9c6b80)
+#     has no cancel step and can dispatch more than once. It is enabled only once this version is on
+#     main and the release above has landed.
+#   - Once the fork syncs past upstream 791261a9b92, which removed every WEB_FETCH_INTEGRATION test,
+#     the row finds no live file and reads UNKNOWN.
 # It lives on main because GitHub reads a scheduled workflow from the default branch only.
 # A dispatch by hand tests another commit or another branch's sami-checks.yml:
 #   gh workflow run sami-live-sites-nightly.yml --repo cybermonklabs/oh-my-pi --ref main \
@@ -45,10 +71,15 @@ concurrency:
 jobs:
   live-sites:
     runs-on: ubuntu-24.04
-    # The dispatched run builds the natives addon and then runs the row: 90 minutes at most each.
+    # The dispatched run builds the natives addon and then runs the row: 90 minutes at most each. The
+    # wait step ends at 200 minutes, so the step that cancels the child always has time to run.
     timeout-minutes: 240
     steps:
-      - name: Run the live-site row at the head of sami and wait for it
+      - name: Dispatch the live-site row at the head of sami
+        id: dispatch
+        # The search below ends after about 25 minutes; with the wait's 200 and the cleanup's 8, the job's 240
+        # minutes always leave the cleanup its time.
+        timeout-minutes: 30
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.ref || 'sami' }}
@@ -57,35 +88,217 @@ jobs:
           set -euo pipefail
           repo=$GITHUB_REPOSITORY
           fail() { echo "::error title=sami live sites nightly::$*"; exit 1; }
+          # retry <command>...: the command, tried three times 10 s apart; returns 1 after the third
+          # failure, and every caller stops by name then, never reading the failure as an empty answer.
+          retry() { local _; for _ in 1 2 3; do "$@" && return 0; sleep 10; done; echo "::warning::three tries failed: $*"; return 1; }
           commit=$COMMIT
-          [ -n "$commit" ] || commit=$(gh api "repos/$repo/commits/sami" --jq .sha)
+          if [ -z "$commit" ]; then
+            commit=$(retry gh api "repos/$repo/commits/sami" --jq .sha) || fail "the head of sami could not be read"
+          fi
           [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "no full commit id to test: '$commit'"
-          # sami-checks.yml's title ends with its request_id, by which this step finds the run.
+          [[ $REF =~ ^[A-Za-z0-9._/-]+$ ]] || fail "the ref '$REF' is not a plain branch name"
+          # The token: sami-checks.yml's title is `sami checks <commit> (rows: web) · <token>`. The dispatch is sent
+          # once and never again, as one POST to the dispatches endpoint with return_run_details, whose answer
+          # (gh api --include prints its status line first) says what happened: 2xx with workflow_run_id is the
+          # run; a 4xx is a refusal (refused=1): no run was created. Any other answer (a 5xx, a 2xx without the id,
+          # or no status line at all, as when the connection is cut) may have created a run: the step looks for it
+          # for about 25 minutes and then fails, sending nothing more. Before the request goes out, this step
+          # records that a dispatch may have happened (sent=1), so a cleanup after a cancel during the request
+          # still looks for its run. It adopts a listed run only when owned (below) says it is its own.
           req="nightly-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          gh workflow run sami-checks.yml --repo "$repo" --ref "$REF" -f commit="$commit" -f rows=web -f request_id="$req"
+          since=$(date -u -d '-2 minutes' +%Y-%m-%dT%H:%M:%SZ)
+          { echo "since=$since"; echo "commit=$commit"; echo "ref=$REF"; } >> "$GITHUB_OUTPUT"
+          # owned <run id>: 0 when the run is this job's dispatch: sami-checks.yml, workflow_dispatch on $REF, its
+          # actor and triggering actor github-actions[bot] (a dispatch made with GITHUB_TOKEN; a person re-running it
+          # changes the triggering actor), its first attempt, created since the dispatch, titled exactly with the
+          # commit, rows=web and the token; 1 when it is not; 2 when it cannot be read.
+          title="sami checks $commit (rows: web) · $req"
+          owned() {
+            local got
+            got=$(gh api "repos/$repo/actions/runs/$1" --jq ".path == \".github/workflows/sami-checks.yml\" and .event == \"workflow_dispatch\" and .head_branch == \"$REF\" and .actor.login == \"github-actions[bot]\" and .triggering_actor.login == \"github-actions[bot]\" and .run_attempt == 1 and .created_at >= \"$since\" and .display_title == \"$title\"") || return 2
+            [ "$got" = true ]
+          }
           id=
-          for _ in $(seq 1 30); do
-            id=$(gh run list --repo "$repo" --workflow sami-checks.yml --event workflow_dispatch --limit 50 \
-              --json databaseId,displayTitle --jq ".[] | select(.displayTitle | endswith(\" · $req\")) | .databaseId" | head -n 1)
-            [ -n "$id" ] && break
-            sleep 10
+          body=$(jq -n --arg ref "$REF" --arg commit "$commit" --arg req "$req" \
+            '{ref: $ref, inputs: {commit: $commit, rows: "web", request_id: $req}, return_run_details: true}')
+          resp=$(mktemp)
+          echo "sent=1" >> "$GITHUB_OUTPUT"
+          gh api --include --method POST "repos/$repo/actions/workflows/sami-checks.yml/dispatches" --input - \
+            <<< "$body" > "$resp" 2> "$resp.err" || true
+          code=$(sed -E -n '1s#^HTTP/[0-9.]+ ([0-9]{3})( .*)?\r?$#\1#p' "$resp")
+          case $code in
+          2??)
+            id=$(awk 'f; /^\r?$/ { f = 1 }' "$resp" | jq -r '.workflow_run_id // empty' 2> /dev/null) || id=
+            [[ $id =~ ^[0-9]+$ ]] || { id=; echo "::warning::GitHub took the dispatch (HTTP $code) and named no run; looking for its run, sending nothing more"; } ;;
+          4??)
+            echo "refused=1" >> "$GITHUB_OUTPUT"
+            fail "GitHub refused the dispatch (HTTP $code): $(awk 'f; /^\r?$/ { f = 1 }' "$resp" | head -c 600)" ;;
+          *)
+            what=${code:+HTTP $code}
+            echo "::warning::the dispatch's answer does not say whether a run was created (${what:-no status line}: $(head -c 300 "$resp.err")); looking for its run, sending nothing more" ;;
+          esac
+          if [ -z "$id" ]; then
+            others='' unread=''
+            for _ in $(seq 1 150); do
+              runs=$(retry gh run list --repo "$repo" --workflow sami-checks.yml --event workflow_dispatch --created ">=$since" \
+                --limit 200 --json databaseId,displayTitle --jq ".[] | select(.displayTitle == \"$title\") | .databaseId") ||
+                fail "the runs of sami-checks.yml could not be read"
+              for r in $runs; do
+                rc=0
+                owned "$r" || rc=$?
+                case $rc in
+                0) id=$r; break ;;
+                1) case " $others " in *" $r "*) ;; *) others+=" $r"
+                     echo "::warning::run $r carries this job's title but is not its dispatch (another actor, ref, attempt or time); left alone" ;;
+                   esac ;;
+                *) case " $unread " in *" $r "*) ;; *) unread+=" $r"
+                     echo "::warning::run $r could not be read to tell whose it is; reading it again on each listing" ;;
+                   esac ;;
+                esac
+              done
+              [ -n "$id" ] && break
+              sleep 10
+            done
+          fi
+          if [ -z "$id" ]; then
+            why="no run of this job's dispatch appeared within 25 minutes of its one dispatch"
+            [ -z "$others" ] || why+="; run(s)$others carry its title and are not its dispatch"
+            [ -z "$unread" ] || why+="; run(s)$unread carry its title and could not be read"
+            fail "$why"
+          fi
+          echo "RUN $GITHUB_SERVER_URL/$repo/actions/runs/$id: sami-checks.yml at $REF, rows=web, commit $commit"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Wait for it and read its summary
+        timeout-minutes: 200
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ steps.dispatch.outputs.id }}
+          COMMIT: ${{ steps.dispatch.outputs.commit }}
+        run: |
+          set -euo pipefail
+          repo=$GITHUB_REPOSITORY
+          url="$GITHUB_SERVER_URL/$repo/actions/runs/$ID"
+          fail() { echo "::error title=sami live sites nightly::$*"; exit 1; }
+          retry() { local _; for _ in 1 2 3; do "$@" && return 0; sleep 10; done; echo "::warning::three tries failed: $*"; return 1; }
+          # The first attempt's status, read every minute (the attempt this job dispatched; a person re-running the
+          # run starts another): a read that fails three times stops this step, and the next step cancels the run.
+          while :; do
+            status=$(retry gh api "repos/$repo/actions/runs/$ID/attempts/1" --jq .status) || fail "the run's status could not be read: $url"
+            [ "$status" = completed ] && break
+            sleep 60
           done
-          [ -n "$id" ] || fail "the dispatched sami-checks run ($req) did not appear within 5 minutes"
-          url="$GITHUB_SERVER_URL/$repo/actions/runs/$id"
-          echo "RUN $url: sami-checks.yml at $REF, rows=web, commit $commit"
-          gh run watch "$id" --repo "$repo" --interval 60 > /dev/null || true
-          conclusion=$(gh run view "$id" --repo "$repo" --json conclusion --jq .conclusion)
+          conclusion=$(retry gh api "repos/$repo/actions/runs/$ID/attempts/1" --jq .conclusion) || fail "the run's conclusion could not be read: $url"
+          attempt=$(retry gh api "repos/$repo/actions/runs/$ID" --jq .run_attempt) || fail "the run could not be read: $url"
           {
-            echo "## The live-site row at \`$commit\`: $conclusion"
+            echo "## The live-site row at \`$COMMIT\`: $conclusion"
             echo
-            echo "Run: $url. Open rows: $GITHUB_SERVER_URL/$repo/issues?q=is%3Aissue+is%3Aopen+label%3Asami-checks-live-sites"
+            echo "Run: $url/attempts/1"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
+          rerun() {
+            echo "The run was re-run ($1): its sc-report is not the attempt this job dispatched." >> "$GITHUB_STEP_SUMMARY"
+            fail "the run was re-run ($1), so its report is not the dispatched attempt's: $url"
+          }
+          [ "$attempt" = 1 ] || rerun "attempt $attempt"
+          # The report is bound to the attempt that wrote it: sami-checks.yml puts run.json (run_id, run_attempt)
+          # in sc-report, and a download by run id gets the latest attempt's. A re-run that lands after the check
+          # above shows here, in run.json or in the run read again after the download.
           report=$(mktemp -d)
-          if gh run download "$id" --repo "$repo" --name sc-report --dir "$report"; then
-            cat "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "The run left no sc-report artifact: read $url." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          retry gh run download "$ID" --repo "$repo" --name sc-report --dir "$report" || {
+            echo "The run left no sc-report artifact that could be read: read $url." >> "$GITHUB_STEP_SUMMARY"
+            fail "the run's sc-report could not be downloaded, so its report is not read: $url"
+          }
+          wrote=$(jq -r '"\(.run_id) \(.run_attempt)"' "$report/run.json" 2> /dev/null) || wrote="no run.json"
+          [ "$wrote" = "$ID 1" ] || rerun "its sc-report's run.json reads '$wrote', not '$ID 1'"
+          attempt=$(retry gh api "repos/$repo/actions/runs/$ID" --jq .run_attempt) || fail "the run could not be read again: $url"
+          [ "$attempt" = 1 ] || rerun "attempt $attempt, after the download"
+          cat "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
           echo "CONCLUSION $conclusion"
           [ "$conclusion" = success ] || fail "the live-site row reads $conclusion: $url"
+      # When this job stops before its child does (a step failed, the wait timed out, or the run was
+      # cancelled), it cancels its own run if that has not completed: the recorded id, or, with none and a
+      # dispatch that may have been sent (not refused), the run listed with this job's title that owned says is
+      # its own, looked for for about 5 minutes, since GitHub lists a new run late. Each cancel is one POST to
+      # the run's cancel endpoint right after the one read that found the run owned and not completed (not gh
+      # run cancel, which reads the run again first); GitHub cancels a run, not an attempt, so a person's re-run
+      # that starts between that read and the POST (one request's time) is cancelled with it: a known limit
+      # (header), which no API call closes.
+      # It cancels nothing owned rejects, and fails naming each run it could not read or cancel, a recorded run
+      # that is not its own now (a person's re-run of the child is theirs, and stays running), and a dispatch
+      # that may have been sent whose run it did not find (with any run that carried its title and failed owned).
+      - name: Cancel the live-site row if it still runs
+        if: ${{ failure() || cancelled() }}
+        timeout-minutes: 8
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ steps.dispatch.outputs.id }}
+          SINCE: ${{ steps.dispatch.outputs.since }}
+          SENT: ${{ steps.dispatch.outputs.sent }}
+          REFUSED: ${{ steps.dispatch.outputs.refused }}
+          REF: ${{ steps.dispatch.outputs.ref }}
+          COMMIT: ${{ steps.dispatch.outputs.commit }}
+        run: |
+          set -uo pipefail
+          repo=$GITHUB_REPOSITORY
+          req="nightly-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          title="sami checks $COMMIT (rows: web) · $req"
+          bad=()
+          # look <run id>: one read of the run; sets status, and returns 0 when it is this job's dispatch (as the
+          # dispatch step's owned says), 1 when it is not, 2 when it cannot be read.
+          look() {
+            local got
+            got=$(gh api "repos/$repo/actions/runs/$1" --jq "(.path == \".github/workflows/sami-checks.yml\" and .event == \"workflow_dispatch\" and .head_branch == \"$REF\" and .actor.login == \"github-actions[bot]\" and .triggering_actor.login == \"github-actions[bot]\" and .run_attempt == 1 and .created_at >= \"$SINCE\" and .display_title == \"$title\" | tostring) + \" \" + .status") || return 2
+            status=${got#* }
+            [ "${got%% *}" = true ]
+          }
+          # stop <run id>: cancels the run that look just read as owned, unless it has completed.
+          stop() {
+            [ "$status" != completed ] || { echo "DONE $GITHUB_SERVER_URL/$repo/actions/runs/$1"; return; }
+            if out=$(gh api --method POST "repos/$repo/actions/runs/$1/cancel" 2>&1); then
+              echo "CANCELLED $GITHUB_SERVER_URL/$repo/actions/runs/$1"
+            else
+              bad+=("run $1 (cancel: $out)")
+            fi
+          }
+          # GitHub runs this step under bash -e: a bare call returning 1 would end it, so each status is caught.
+          if [ -n "$ID" ]; then
+            rc=0
+            look "$ID" || rc=$?
+            case $rc in
+            0) stop "$ID" ;;
+            1) bad+=("run $ID, this job's recorded run, is not its dispatch now (another actor, ref, attempt, title or time; a person's re-run is theirs): left running") ;;
+            *) bad+=("run $ID (whose it is could not be read)") ;;
+            esac
+          elif [ "$SENT" = 1 ] && [ "$REFUSED" != 1 ] && [ -n "$SINCE" ]; then
+            found='' others='' unread='' lastlist=''
+            for _ in $(seq 1 30); do
+              if listed=$(gh run list --repo "$repo" --workflow sami-checks.yml --event workflow_dispatch --created ">=$SINCE" \
+                --limit 200 --json databaseId,displayTitle --jq ".[] | select(.displayTitle == \"$title\") | .databaseId" 2>&1); then
+                lastlist=
+                for r in $listed; do
+                  rc=0
+                  look "$r" || rc=$?
+                  case $rc in
+                  0) found=$r; stop "$r"; break ;;
+                  1) case " $others " in *" $r "*) ;; *) others+=" $r" ;; esac ;;
+                  *) case " $unread " in *" $r "*) ;; *) unread+=" $r" ;; esac ;;
+                  esac
+                done
+              else
+                lastlist=$listed
+              fi
+              [ -n "$found" ] && break
+              sleep 10
+            done
+            if [ -z "$found" ]; then
+              why="it may have been sent, and no run of it was found in 5 minutes of looking"
+              [ -z "$others" ] || why+="; run(s)$others carry its title and are not its dispatch"
+              [ -z "$unread" ] || why+="; run(s)$unread carry its title and could not be read"
+              [ -z "$lastlist" ] || why+="; the last listing failed: ${lastlist:0:300}"
+              bad+=("this job's dispatch ($why)")
+            fi
+          fi
+          if [ "${#bad[@]}" -gt 0 ]; then
+            for b in "${bad[@]}"; do echo "::error title=sami live sites nightly::not cancelled: $b"; done
+            exit 1
+          fi
