@@ -1,7 +1,9 @@
 //! The processes of one run of a shell (`process_support`'s
 //! `Run::go_signalled`): the run's shell starts a session of its own
 //! (`setsid`), whose id is its pid, so every process of the run, and no
-//! other, is of that session, and the run's end kills each of them.
+//! other, is of that session; a signal to the run's process group reaches
+//! each of its processes before those that wait for it ([`signal_group`]),
+//! and the run's end kills each of them.
 //!
 //! Only a process the run started is of its session: a session can only be
 //! started (`setsid`), not joined, and its members are the leader's
@@ -34,11 +36,12 @@ use std::{io, time::Instant};
 /// later process that takes the pid is another.
 pub type Id = (i32, u64);
 
-/// What the cleanup asks of the system: the list of processes, a process's
-/// session, [`Facts`] and [`Pin`], and the signals that stop and end the
-/// session's processes. Each is the system's ([`Kernel`]) unless a test
-/// replaces it ([`end_session_with`]: a test makes a list, a read, a pin or
-/// a signal fail, or a member start a child at a chosen moment).
+/// What the cleanup and a group signal ask of the system: the list of
+/// processes, a process's session, group, parent, [`Facts`] and [`Pin`], and
+/// the signals that stop, end and reach its processes. Each is the system's
+/// ([`Kernel`]) unless a test replaces it ([`end_session_with`],
+/// [`signal_group_with`]: a test makes a list, a read, a pin or a signal
+/// fail, a member start a child at a chosen moment, or records the signals).
 pub trait Os {
 	/// Every process's pid ([`list_processes`]).
 	///
@@ -133,12 +136,326 @@ pub trait Os {
 			_ => Err(e),
 		}
 	}
+
+	/// The process group of process `pid` (`getpgid`): `None` once it has
+	/// gone (`ESRCH`).
+	///
+	/// # Errors
+	///
+	/// As `getpgid`, but `ESRCH`.
+	fn group(&mut self, pid: i32) -> io::Result<Option<i32>> {
+		// SAFETY: getpgid takes an integer id.
+		let pgid = unsafe { libc::getpgid(pid) };
+		if pgid >= 0 {
+			return Ok(Some(pgid));
+		}
+		let e = io::Error::last_os_error();
+		if e.raw_os_error() == Some(libc::ESRCH) {
+			Ok(None)
+		} else {
+			Err(e)
+		}
+	}
+
+	/// The parent of process `pid` ([`parent_of`]).
+	///
+	/// # Errors
+	///
+	/// As [`parent_of`].
+	fn parent(&mut self, pid: i32) -> io::Result<i32> {
+		parent_of(pid)
+	}
+
+	/// Send `sig` to the process `pin` holds, which `pid` named
+	/// ([`signal_pinned`]): `ESRCH` where the pin names no process any more.
+	///
+	/// # Errors
+	///
+	/// As [`signal_pinned`].
+	fn signal(&mut self, pid: i32, pin: &Pin, sig: libc::c_int) -> io::Result<()> {
+		signal_pinned(pin, pid, sig)
+	}
 }
 
 /// The system itself, as [`end_session`] asks it.
 pub struct Kernel;
 
 impl Os for Kernel {}
+
+/// Send `sig` to each live process of the process group `pgid`, each
+/// before the processes that wait for it ([`group_order`]), and fail unless
+/// every one of them, the group's leader (the process whose pid is `pgid`)
+/// among them, was signalled ([`signal_group_with`]).
+///
+/// The order is the one guarantee of a group's `kill` that the shells'
+/// rule for `INT` rests on, and not every kernel gives it. bash acts on an
+/// `INT` that comes while it waits for a command only if the command died
+/// of it, and takes a command that died of one it never got as killed by
+/// another process (`jobs.c`, `set_job_status_and_cleanup`: "keyboard
+/// signals are sent to process groups", so the shell has already seen it).
+/// Linux's `kill` of a group (`__kill_pgrp_info`) walks the group newest
+/// first, children before their parents, but holds the task list
+/// (`tasklist_lock`) for the whole walk, and a process's exit
+/// (`exit_notify`) needs it: no process of the group can reap one the
+/// signal killed before its own signal is pending. gVisor's sends to each
+/// process in turn with no lock held, in map order (`Kill`,
+/// `pkg/sentry/syscalls/linux/sys_signal.go`): a parent that waits in
+/// `wait4` reaped a spinning child the group's `INT` killed before its own
+/// `INT` came, 7 times in 40,000 kills of the group under gVisor (as root
+/// and as uid 1000) and never in 40,000 on Linux (Jobs `infra-glint-r1-*`),
+/// and the real bash 5.2.21 there went on and printed `after`
+/// (`process_signals`' INT test, Job `infra-psigint-r6-gvisor-user-ftl7x`).
+/// Here a process has its signal before any process it can reap gets one,
+/// on every kernel.
+///
+/// What it keeps is narrower than `kill` of the group: a live leader, and
+/// each process that is a live member of the group through the whole call
+/// signalled, each before the processes that wait for it. The group is
+/// read before the first signal (listed twice, a member of either list
+/// read): a process that joins the group, or is forked, after that read
+/// gets no signal, where Linux's `fork` starts again once a group signal is
+/// pending, so its child gets it too; one that leaves the group after its
+/// read still gets it; a leader that has ended fails the call, where `kill`
+/// of the group succeeds. The harness signals only once each process of
+/// the run waits (`process_support`'s `Run::when_blocked` and
+/// `Run::when_it_waits`), and `process_signals`' `SENT` is a `cat` blocked
+/// on the run's FIFO, which forks nothing, so the membership that matters
+/// holds still.
+///
+/// The order matters on macOS too. XNU's `kill` of a group signals one
+/// process at a time, a child before its parent, and Apple's bash 3.2
+/// (macOS's `/bin/sh`) drops a trapped `INT` that arrives after it reaped
+/// its foreground child and before `wait_for` puts the trap handler back:
+/// the command's trap then never runs. With the child signalled first and
+/// the shell's `INT` 0 µs after the child was reaped, 61 of 100, 210 of 300
+/// and 143 of 200 runs lost the trap (the psig-macos-int worker's platform
+/// checks runs 50433353285, 50437837288 and 50432472359); with the shell
+/// signalled first, 0 of 200. This order, with `SENT` on the FIFO (no poll
+/// child that ends on its own in that gap), closes both ways the trap is
+/// lost on `bash_acts_on_int_only_once_its_foreground_command_died_of_it`'s
+/// row whose last stage is a `/bin/sh` trapping `INT` (red 1 in 100 at the
+/// release on macOS, run 50409637563); each alone leaves one way open.
+///
+/// # Errors
+///
+/// As [`signal_group_with`].
+pub fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), String> {
+	signal_group_with(pgid, sig, &mut Kernel)
+}
+
+/// [`signal_group`], asking `os`: it lists every process twice and merges
+/// the lists (a pid listed twice is one process; one list can leave out a
+/// process that ran all along, [`list_processes`]), finds the group's live
+/// ones (asking each process's group first, `getpgid`, which reads no
+/// file), pins each one ([`Pin`]), reads its start time and parent and asks
+/// its group again with it pinned, then signals each through its pin in
+/// [`group_order`]'s order ([`signal_member`]).
+///
+/// # Errors
+///
+/// A group id that is no pid (0 or below), before anything is listed; a
+/// list of the processes that failed (nothing is signalled); and, with
+/// every other process signalled, each process of the group whose group,
+/// pin, state or parent could not be read, each member that could not be
+/// signalled ([`signal_member`]), and a leader that was not signalled (not
+/// listed, ended, or its signal failed), each named.
+pub fn signal_group_with(pgid: i32, sig: libc::c_int, os: &mut dyn Os) -> Result<(), String> {
+	if pgid <= 0 {
+		return Err(format!("no process group {pgid}: a group's id is a pid, above 0"));
+	}
+	let mut pids = Vec::new();
+	for which in ["first", "second"] {
+		pids.extend(os.list().map_err(|e| {
+			format!(
+				"the process group {pgid}: the {which} list of processes failed ({e}); nothing was \
+				 signalled"
+			)
+		})?);
+	}
+	pids.sort_unstable();
+	pids.dedup();
+	let mut failed: Vec<String> = Vec::new();
+	let mut found: Vec<((i32, i32, u64), Pin)> = Vec::new();
+	for pid in pids {
+		match os.group(pid) {
+			Ok(Some(g)) if g == pgid => {},
+			Ok(_) => continue,
+			Err(e) => {
+				failed.push(format!("{pid}: its group: {e}"));
+				continue;
+			},
+		}
+		let pin = match os.pin(pid) {
+			Ok(Some(pin)) => pin,
+			Ok(None) => continue,
+			Err(e) => {
+				failed.push(format!("{pid} ({}): its pin: {e}", command_line(pid)));
+				continue;
+			},
+		};
+		let read = os.facts(pid).and_then(|facts| Ok((facts, os.parent(pid)?)));
+		let (facts, parent) = match read {
+			Ok(read) => read,
+			Err(e) if gone(&e) => continue,
+			Err(e) => {
+				failed.push(format!("{pid} ({}): its state: {e}", command_line(pid)));
+				continue;
+			},
+		};
+		if facts.zombie {
+			continue;
+		}
+		// Asked again with the process pinned: one that has gone or left the
+		// group by now gets no signal (one that leaves it later still does).
+		match os.group(pid) {
+			Ok(Some(g)) if g == pgid => {},
+			Ok(_) => continue,
+			Err(e) => {
+				failed.push(format!("{pid}: its group, asked again: {e}"));
+				continue;
+			},
+		}
+		found.push(((pid, parent, facts.start), pin));
+	}
+	let members: Vec<(i32, i32, u64)> = found.iter().map(|&(member, _)| member).collect();
+	let order = group_order(pgid, &members);
+	if order.len() != members.len() {
+		// [`group_order`] places each member once; one left out would go
+		// unsignalled.
+		let left: Vec<i32> = (0..members.len())
+			.filter(|i| !order.contains(i))
+			.map(|i| members[i].0)
+			.collect();
+		failed.push(format!("left out of the order, so not signalled: {left:?}"));
+	}
+	let mut leader = false;
+	for i in order {
+		let ((pid, _, start), pin) = &found[i];
+		match signal_member(os, *pid, *start, pin, sig) {
+			Ok(true) => leader |= *pid == pgid,
+			Ok(false) => {},
+			Err(e) => failed.push(format!("{pid} ({}): {e}", command_line(*pid))),
+		}
+	}
+	if !leader {
+		failed.push(format!(
+			"the leader {pgid} was not signalled ({} of the group's {} live processes listed)",
+			if members.iter().any(|m| m.0 == pgid) {
+				"it was one"
+			} else {
+				"it was none"
+			},
+			members.len()
+		));
+	}
+	if failed.is_empty() {
+		Ok(())
+	} else {
+		Err(format!("signals to the process group {pgid} failed: {failed:?}"))
+	}
+}
+
+/// Send `sig` to member `pid`, which started at `start`, through `pin`:
+/// whether it was signalled (`false`: it has ended), or why not. A signal
+/// that finds no process (`ESRCH`) is the member's end only once a read
+/// after it finds the member gone, a zombie, or another process in its pid.
+/// One that still runs with its start time holds a pin that names no
+/// process (on macOS, a pin from before it ran a new program: [`Pin`]), so
+/// it is pinned again and signalled once more, and fails, named, if that
+/// finds no process too.
+///
+/// # Errors
+///
+/// The signal's own error, but `ESRCH`; a read or pin that failed after
+/// `ESRCH`; or two signals that found no process while the member ran on.
+fn signal_member(
+	os: &mut dyn Os,
+	pid: i32,
+	start: u64,
+	pin: &Pin,
+	sig: libc::c_int,
+) -> Result<bool, String> {
+	/// Whether `pid` still runs with start time `start`, read after a
+	/// signal to it found no process.
+	fn runs_on(os: &mut dyn Os, pid: i32, start: u64) -> Result<bool, String> {
+		match os.facts(pid) {
+			Ok(now) => Ok(!now.zombie && now.start == start),
+			Err(e) if gone(&e) => Ok(false),
+			Err(e) => Err(format!("its state, once its signal found no process: {e}")),
+		}
+	}
+	let missed = |e: &io::Error| e.raw_os_error() == Some(libc::ESRCH);
+	match os.signal(pid, pin, sig) {
+		Ok(()) => return Ok(true),
+		Err(e) if !missed(&e) => return Err(e.to_string()),
+		Err(_) => {},
+	}
+	if !runs_on(os, pid, start)? {
+		return Ok(false);
+	}
+	let again = match os.pin(pid) {
+		Ok(Some(again)) => again,
+		Ok(None) => return Ok(false),
+		Err(e) => return Err(format!("its pin, once its signal found no process: {e}")),
+	};
+	match os.signal(pid, &again, sig) {
+		Ok(()) => Ok(true),
+		Err(e) if !missed(&e) => Err(e.to_string()),
+		Err(_) if runs_on(os, pid, start)? => {
+			Err("its signal found no process twice, yet it runs with its start time".to_owned())
+		},
+		Err(_) => Ok(false),
+	}
+}
+
+/// The order [`signal_group`] signals the group `pgid`'s `members` in, each
+/// a pid, its parent's pid and its start time: indexes into `members`, each
+/// once. The leader (the member whose pid is `pgid`) first, then each other
+/// member whose parent is no member (an orphan, or a child of a process
+/// outside the group), newest first; then, breadth first, the children of
+/// each member placed, newest first (siblings in the order Linux's
+/// `__kill_pgrp_info` walks them). A member left after that walk has a
+/// parent that is a member but no root above it: a cycle of parent links,
+/// which a pid taken again while the processes were read can make. The
+/// oldest such member is placed then, and the walk goes on from it, so
+/// every member is placed, each after its parent but the one that starts
+/// the cycle's walk.
+#[must_use]
+pub fn group_order(pgid: i32, members: &[(i32, i32, u64)]) -> Vec<usize> {
+	let mut newest: Vec<usize> = (0..members.len()).collect();
+	newest.sort_by_key(|&i| std::cmp::Reverse((members[i].2, members[i].0)));
+	let mut placed = vec![false; members.len()];
+	let mut order: Vec<usize> = Vec::with_capacity(members.len());
+	let mut roots: Vec<usize> = newest
+		.iter()
+		.copied()
+		.filter(|&i| !members.iter().any(|m| m.0 == members[i].1))
+		.collect();
+	roots.sort_by_key(|&i| members[i].0 != pgid);
+	loop {
+		for root in roots {
+			if !placed[root] {
+				placed[root] = true;
+				order.push(root);
+			}
+		}
+		let mut next = 0;
+		while let Some(&parent) = order.get(next) {
+			next += 1;
+			let parent = members[parent].0;
+			for &i in &newest {
+				if !placed[i] && members[i].1 == parent {
+					placed[i] = true;
+					order.push(i);
+				}
+			}
+		}
+		let Some(oldest) = newest.iter().rev().copied().find(|&i| !placed[i]) else {
+			return order;
+		};
+		roots = vec![oldest];
+	}
+}
 
 /// Kill with `SIGKILL` each live process of the session `leader` leads
 /// (but this one) until none is left, or fail at `deadline` naming each one
@@ -448,6 +765,54 @@ fn looks(
 /// Whether a read of a process failed because it has gone.
 fn gone(e: &io::Error) -> bool {
 	e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The parent of process `pid`: the 4th field of `/proc/PID/stat`.
+///
+/// # Errors
+///
+/// As the read of the file: a process that has gone reads `NotFound`
+/// ([`gone`]); a file it cannot parse, `InvalidData`.
+#[cfg(target_os = "linux")]
+pub fn parent_of(pid: i32) -> io::Result<i32> {
+	let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+	let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("/proc/{pid}/stat: {stat:?}"));
+	let close = stat.rfind(')').ok_or_else(bad)?;
+	stat[close + 1..]
+		.split_whitespace()
+		.nth(1)
+		.and_then(|p| p.parse().ok())
+		.ok_or_else(bad)
+}
+
+/// The parent of process `pid`: `pbi_ppid` of `proc_pidinfo`'s
+/// `PROC_PIDTBSDINFO`, asked with 0, which reads a zombie, as a process
+/// that has gone, as `ESRCH` ([`gone`]; a group signal skips both).
+///
+/// # Errors
+///
+/// The lookup's own; a reply of another size, `InvalidData`.
+#[cfg(target_os = "macos")]
+pub fn parent_of(pid: i32) -> io::Result<i32> {
+	let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+	let want = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
+		.map_err(|_| io::Error::other("proc_bsdinfo's size"))?;
+	// SAFETY: `info` has room for one `proc_bsdinfo`.
+	let got =
+		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), want) };
+	if got <= 0 {
+		return Err(io::Error::last_os_error());
+	}
+	if got != want {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			format!("proc_bsdinfo of {pid}: {got} bytes, not {want}"),
+		));
+	}
+	// SAFETY: proc_pidinfo filled it, as it returned its size.
+	let ppid = unsafe { info.assume_init() }.pbi_ppid;
+	i32::try_from(ppid)
+		.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("parent of {pid}: {ppid}")))
 }
 
 /// Process `pid`, named by pid and start time; `None` once it has gone, or
