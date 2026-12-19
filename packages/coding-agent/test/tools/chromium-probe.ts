@@ -20,15 +20,37 @@ async function chromiumCanLaunch(): Promise<boolean> {
 		// `isChromiumExecutable()` already refuses for the same reason (#8445): a
 		// GUI `chrome.exe --version` prints nothing to a detached stdout and does
 		// not exit, so this spawnSync never returns and every importing suite
-		// hangs during module evaluation. Check the file instead, so a stale
-		// PUPPETEER_EXECUTABLE_PATH — which `ensureChromiumExecutable()` hands
-		// back unvalidated — still skips the suites rather than failing them at
-		// launch.
-		if (process.platform !== "linux") return (await fs.stat(executable)).isFile();
-		return await chromiumCdpAvailable(executable);
-	} catch {
-		return false;
+		// hangs during module evaluation. Check the file instead. A
+		// PUPPETEER_EXECUTABLE_PATH, which `ensureChromiumExecutable()` hands
+		// back unvalidated, is probed the same way, and one that cannot start
+		// is a setup error ({@link pinnedCannotStart}), not a reason to skip.
+		if (process.platform !== "linux") return (await fs.stat(executable)).isFile() || pinnedCannotStart();
+		return (await chromiumCdpAvailable(executable)) || pinnedCannotStart();
+	} catch (error) {
+		if (error instanceof PinnedChromiumError) throw error;
+		return pinnedCannotStart(error);
 	}
+}
+
+/** A browser PUPPETEER_EXECUTABLE_PATH names that cannot start here. */
+class PinnedChromiumError extends Error {
+	override name = "PinnedChromiumError";
+}
+
+/**
+ * False when no run names its browser. A run that names one (PUPPETEER_EXECUTABLE_PATH: sami checks pins Chrome
+ * for Testing) chose it, and `ensureChromiumExecutable()` launches it with no fallback, so a named browser that
+ * cannot start is a broken setup: skipping the browser suites then would read as a pass. It throws instead, with
+ * `cause` (what failed while probing it) when there is one.
+ */
+function pinnedCannotStart(cause?: unknown): false {
+	const pinned = process.env.PUPPETEER_EXECUTABLE_PATH;
+	if (!pinned) return false;
+	const why = cause === undefined ? "" : `: ${cause instanceof Error ? cause.message : String(cause)}`;
+	throw new PinnedChromiumError(
+		`PUPPETEER_EXECUTABLE_PATH names ${pinned}, which cannot start a headless Chromium here${why}. ` +
+			"The browser suites fail rather than skip: fix the path or unset it.",
+	);
 }
 
 /**

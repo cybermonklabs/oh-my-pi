@@ -63,6 +63,8 @@ const KEEP: Record<string, string> = {
 	DEVELOPER_DIR: "the Xcode toolchain (macOS)",
 	LD_LIBRARY_PATH: "where the dynamic linker finds native libraries",
 	MISE_DATA_DIR: "where the version-manager shims on PATH find their tools",
+	PUPPETEER_EXECUTABLE_PATH:
+		"the Chrome the browser tests launch (launch.ts takes it before any Chrome it finds): a run that pins its Chrome names it here",
 	NODE_ENV: "the runtime's test signal",
 	BUN_ENV: "the runtime's test signal",
 	BUN_BE_BUN: "Bun's own re-exec marker",

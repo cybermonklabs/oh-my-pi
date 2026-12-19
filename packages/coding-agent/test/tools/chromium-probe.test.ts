@@ -55,6 +55,46 @@ describe("chromium probe", () => {
 		},
 		30_000,
 	);
+
+	/** What chromiumAvailable() gives in a process of its own (it probes once per process) with `pinned` named. */
+	function probeWithPin(pinned: string): { exitCode: number | null; out: string; stderr: string } {
+		const probe = path.join(import.meta.dir, "chromium-probe.ts");
+		const script = [
+			`const { chromiumAvailable } = await import(${JSON.stringify(probe)});`,
+			'const result = await chromiumAvailable().then(available => "available: " + available, error => "error: " + error.message);',
+			"process.stdout.write(result);",
+		].join("\n");
+		const child = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: path.join(import.meta.dir, "..", ".."),
+			env: { ...process.env, PUPPETEER_EXECUTABLE_PATH: pinned },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 60_000,
+		});
+		return { exitCode: child.exitCode, out: child.stdout.toString(), stderr: child.stderr.toString() };
+	}
+
+	// A run that names its browser (sami checks pins Chrome for Testing) must not have the browser suites skip when
+	// that browser is broken: launch.ts takes the name without a check, so the gate is the only place that sees it.
+	// Only Linux starts the browser to check it (see chromiumCanLaunch); elsewhere a named file that exists counts,
+	// and the suites then fail at launch rather than skip.
+	it.skipIf(process.platform !== "linux")(
+		"reports a browser PUPPETEER_EXECUTABLE_PATH names that cannot start as a setup error, not as no browser",
+		async () => {
+			const broken = await fakeExecutable("broken-pinned-browser", "exit 127");
+			const { exitCode, out, stderr } = probeWithPin(broken);
+			expect({ exitCode, out: out.slice(0, 7) }, stderr).toEqual({ exitCode: 0, out: "error: " });
+			expect(out).toContain(broken);
+		},
+		60_000,
+	);
+
+	it("reports a PUPPETEER_EXECUTABLE_PATH that names no file as a setup error, not as no browser", () => {
+		const missing = path.join(dir, "no-such-pinned-browser");
+		const { exitCode, out, stderr } = probeWithPin(missing);
+		expect({ exitCode, out: out.slice(0, 7) }, stderr).toEqual({ exitCode: 0, out: "error: " });
+		expect(out).toContain(missing);
+	}, 60_000);
 });
 
 // The wait a test makes for a Chromium it launched: Chromium's own report, or its exit.

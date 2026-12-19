@@ -68,6 +68,9 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	return "$rc"
 }
 
+# A coding-agent unit says first which Chrome its browser tests launch (chrome-launched.sh).
+[ "$mode" != ca ] || bash "$tool/chrome-launched.sh" "$SC_TREE" "$bun" "$omp_timeout"
+
 case $mode in
 webmcp-probe)
 	# A diagnostic, not a unit: test/tools/browser-webmcp.test.ts against the runner's own

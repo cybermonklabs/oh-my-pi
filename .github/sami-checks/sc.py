@@ -111,6 +111,8 @@ CODING_AGENT_SHARDS = 10
 # The small TypeScript suites, run one after another in one job (ts.sh small reads this):
 # (unit, directory in the tree, bound in seconds, `bun test` arguments).
 TS_SMALL = (
+    # The environment every test process starts with (scripts/test-env.ts, the preload): no other row runs it.
+    ("test-env", ".", 600, ["./scripts/test-env.test.ts"]),
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
@@ -5809,6 +5811,179 @@ def selftest():
         check(f"rust findings: {label} reads UNKNOWN, naming why", got[1], why)
     check("rust findings: a file that is not there reads UNKNOWN",
           read_findings(os.path.join(rt_dir, "nothing.tsv"))[1].startswith("it could not be read (FileNotFoundError"), True)
+    # The pinned Chrome (bun.sh chrome) and the CHROME line of each coding-agent unit (chrome-launched.sh), with
+    # stand-ins for bun (the tree's resolver under the preload, or chrome.ts) and for the browser. Each outcome
+    # reads apart; a pin that the resolver does not select, or that gives no version to `--version`, warns on the
+    # CHROME line and fails bun.sh chrome, so a broken pin cannot leave the browser suites to skip unseen.
+    import time
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    chrome_dir = tempfile.mkdtemp(prefix="chrome-", dir=d)
+    os.makedirs(os.path.join(chrome_dir, "tree", "packages", "coding-agent"))
+
+    def stand_in(path, body):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(path, 0o755)
+        return path
+
+    version = "Google Chrome for Testing 150.0.7871.24"
+    answers = stand_in(os.path.join(chrome_dir, "answers"), f'echo "{version}"')
+    on_stderr = stand_in(os.path.join(chrome_dir, "on-stderr"), f'echo "{version}" >&2')
+    empty = stand_in(os.path.join(chrome_dir, "empty"), "exit 0")
+    # A wrapper's diagnostic in place of a version, a diagnostic before a version on stderr (as Chrome's own GPU
+    # warnings), and a blank line before a version: a version is a line that names a browser and its version.
+    warns_only = stand_in(os.path.join(chrome_dir, "warns-only"), 'echo "warning: Chrome wrapper did not obtain a version"')
+    warn_then_version = stand_in(os.path.join(chrome_dir, "warn-then-version"),
+                                 f'echo "[1:2:ERROR:gpu_init.cc] Passthrough is not supported" >&2; echo "{version}" >&2')
+    blank_then_version = stand_in(os.path.join(chrome_dir, "blank-then-version"), f'echo "   "; echo "{version}"')
+    other = stand_in(os.path.join(chrome_dir, "other"), 'echo "Google Chrome 158.0.8127.88"')
+    exits3 = stand_in(os.path.join(chrome_dir, "exits3"), "echo broken >&2; exit 3")
+    exits124 = stand_in(os.path.join(chrome_dir, "exits124"), "exit 124")
+    # Prints what timeout(1) prints when it stops a command, and exits as a stopped command would.
+    says_timeout = stand_in(os.path.join(chrome_dir, "says-timeout"),
+                            "echo \"timeout: sending signal TERM to command 'chrome'\" >&2; exit 137")
+    # Exits at once and leaves a child that holds its output open for 20 s.
+    leaves_child = stand_in(os.path.join(chrome_dir, "leaves-child"), "sleep 20 & echo broken >&2; exit 3")
+    blocks = stand_in(os.path.join(chrome_dir, "blocks"), "exec sleep 30")
+    missing = os.path.join(chrome_dir, "missing-chrome")
+    resolvers = {  # what the stand-in bun does in place of launch.ts's ensureChromiumExecutable
+        "takes the pin": 'echo "$PUPPETEER_EXECUTABLE_PATH"',
+        "names another": f"echo {other}",
+        "fails": "echo 'error: Cannot find module launch.ts' >&2; exit 1",
+        "names none": "echo",
+        "blocks": "exec sleep 30",
+    }
+
+    def chrome_line(pin, resolver, **bounds):
+        bun = stand_in(os.path.join(chrome_dir, "bun-" + resolver.replace(" ", "-"), "bun"), resolvers[resolver])
+        env = {k: v for k, v in os.environ.items() if k != "PUPPETEER_EXECUTABLE_PATH"}
+        env.update({k: str(v) for k, v in bounds.items()})
+        if pin:
+            env["PUPPETEER_EXECUTABLE_PATH"] = pin
+        p = subprocess.run(["bash", os.path.join(here, "chrome-launched.sh"), os.path.join(chrome_dir, "tree"), bun, "120"],
+                           env=env, capture_output=True, text=True, timeout=120)
+        lines = p.stdout.splitlines()
+        return (p.returncode, [ln for ln in lines if ln.startswith("CHROME ")],
+                [ln.split("::", 2)[2] for ln in lines if ln.startswith("::warning title=Chrome::")])
+
+    version_bound = {"SC_CHROME_VERSION_BOUND": 1}
+    unknown = "which Chrome the tests launch is not known"
+    # With no pin, the resolver may download a browser; the banner runs before the tests stage their downloads.
+    before_downloads = "probed in a home of its own, before the tests stage or make any download"
+    for label, (pin, resolver, bounds), want_lines, want_warnings in [
+        ("the pin, answering", (answers, "takes the pin", {}),
+         [f"CHROME the resolver selects {answers} ({version})"], []),
+        ("the pin, answering on stderr", (on_stderr, "takes the pin", {}),
+         [f"CHROME the resolver selects {on_stderr} ({version})"], []),
+        ("no pin: the resolver's own choice", (None, "names another", {}),
+         [f"CHROME the resolver selects {other} (Google Chrome 158.0.8127.88)"], []),
+        ("a pin the resolver does not select", (answers, "names another", {}),
+         [f"CHROME the resolver selects {other} (Google Chrome 158.0.8127.88)"],
+         [f"the tests do not launch the pinned {answers}: the resolver selects {other}"]),
+        ("a missing pin", (missing, "takes the pin", {}),
+         None, [f"the pinned {missing} does not answer: {missing} exited 127 on --version"]),
+        ("a pin that gives an empty answer", (empty, "takes the pin", {}),
+         [f"CHROME the resolver selects {empty}, whose --version gave no version: no output"],
+         [f"the pinned {empty} does not answer: {empty} gave no version on --version"]),
+        ("a pin that prints a diagnostic and no version", (warns_only, "takes the pin", {}),
+         [f"CHROME the resolver selects {warns_only}, whose --version gave no version: "
+          "warning: Chrome wrapper did not obtain a version"],
+         [f"the pinned {warns_only} does not answer: {warns_only} gave no version on --version"]),
+        ("a pin that prints a diagnostic before its version", (warn_then_version, "takes the pin", {}),
+         [f"CHROME the resolver selects {warn_then_version} ({version})"], []),
+        ("a pin that prints a blank line before its version", (blank_then_version, "takes the pin", {}),
+         [f"CHROME the resolver selects {blank_then_version} ({version})"], []),
+        ("a pin that exits 3", (exits3, "takes the pin", {}),
+         [f"CHROME the resolver selects {exits3}, whose --version exited 3: broken"],
+         [f"the pinned {exits3} does not answer: {exits3} exited 3 on --version"]),
+        ("a pin that exits 124 by itself is no time-out", (exits124, "takes the pin", version_bound),
+         [f"CHROME the resolver selects {exits124}, whose --version exited 124: no output"],
+         [f"the pinned {exits124} does not answer: {exits124} exited 124 on --version"]),
+        ("a pin that prints timeout's words and exits 137 is no time-out", (says_timeout, "takes the pin", version_bound),
+         [f"CHROME the resolver selects {says_timeout}, whose --version exited 137: "
+          "timeout: sending signal TERM to command 'chrome'"],
+         [f"the pinned {says_timeout} does not answer: {says_timeout} exited 137 on --version"]),
+        ("a pin that does not answer in time", (blocks, "takes the pin", version_bound),
+         [f"CHROME the resolver selects {blocks}, which gave no answer to --version in 1 s"],
+         [f"the pinned {blocks} does not answer: {blocks} gave no answer to --version in 1 s"]),
+        ("a resolver that fails", (answers, "fails", {}),
+         ["CHROME the resolver failed: exit 1: error: Cannot find module launch.ts"],
+         [f"{unknown}, and the pin is {answers}: the resolver failed: exit 1: error: Cannot find module launch.ts"]),
+        ("no pin: a resolver that fails is a probe before the tests' downloads", (None, "fails", {}),
+         [f"CHROME the resolver failed, {before_downloads}: exit 1: error: Cannot find module launch.ts"], []),
+        ("no pin: a resolver that names none is a probe before the tests' downloads", (None, "names none", {}),
+         [f"CHROME the resolver named no browser, {before_downloads}"], []),
+        ("a resolver that names none", (answers, "names none", {}),
+         ["CHROME the resolver named no browser"],
+         [f"{unknown}, and the pin is {answers}: the resolver named no browser"]),
+        ("a resolver that does not answer in time", (answers, "blocks", {"SC_CHROME_RESOLVER_BOUND": 1}),
+         ["CHROME the resolver gave no answer in 1 s"],
+         [f"{unknown}, and the pin is {answers}: the resolver gave no answer in 1 s"]),
+    ]:
+        rc, got_lines, got_warnings = chrome_line(pin, resolver, **bounds)
+        if want_lines is None:  # a missing file's message is the system's own: the line need only say what it ran
+            got_lines = [ln.startswith(f"CHROME the resolver selects {missing}, whose --version exited 127: ") for ln in got_lines]
+            want_lines = [True]
+        check(f"CHROME line: {label}", (rc, got_lines, got_warnings), (0, want_lines, want_warnings))
+
+    def pin_step(exe, installer=None, runner=None, **bounds):
+        """(exit, ::error lines, GITHUB_ENV, seconds) of `bun.sh chrome` with a stand-in bun whose chrome.ts names
+        `exe` (or does `installer`), and, when given, a stand-in for the runner's own google-chrome that does
+        `runner`. Its output goes to a file, so a child a stand-in leaves behind cannot hold this read open."""
+        bun = stand_in(os.path.join(chrome_dir, "chrome-ts", "bun"), installer or f"echo {exe}")
+        path = [os.path.dirname(bun)]
+        if runner:
+            path.append(os.path.dirname(stand_in(os.path.join(chrome_dir, "runner", "google-chrome"), runner)))
+        github_env = os.path.join(chrome_dir, "github-env")
+        open(github_env, "w").close()
+        env = dict(os.environ, PATH=os.pathsep.join(path + [os.environ.get("PATH", "")]),
+                   SC_TREE=os.path.join(chrome_dir, "tree"), RUNNER_TEMP=chrome_dir, GITHUB_ENV=github_env)
+        env.update({k: str(v) for k, v in bounds.items()})
+        with tempfile.TemporaryFile(mode="w+", dir=chrome_dir) as out:
+            started = time.monotonic()
+            p = subprocess.run(["bash", os.path.join(here, "bun.sh"), "chrome"], env=env, stdout=out,
+                               stderr=subprocess.STDOUT, text=True, timeout=120)
+            seconds = time.monotonic() - started
+            out.seek(0)
+            errors = [ln for ln in out.read().splitlines() if ln.startswith("::error")]
+        return (p.returncode, errors, open(github_env).read(), seconds)
+
+    def broken_pin(exe, said):
+        return [f"::error title=Chrome::the pinned {exe} gave no version to --version: {said}"]
+
+    check("bun.sh chrome: a pin that answers is exported",
+          pin_step(answers)[:3], (0, [], f"PUPPETEER_EXECUTABLE_PATH={answers}\n"))
+    check("bun.sh chrome: a pin that answers on stderr is exported",
+          pin_step(on_stderr)[:3], (0, [], f"PUPPETEER_EXECUTABLE_PATH={on_stderr}\n"))
+    check("bun.sh chrome: a pin that prints a diagnostic before its version is exported",
+          pin_step(warn_then_version)[:3], (0, [], f"PUPPETEER_EXECUTABLE_PATH={warn_then_version}\n"))
+    check("bun.sh chrome: a pin that prints a blank line before its version is exported",
+          pin_step(blank_then_version)[:3], (0, [], f"PUPPETEER_EXECUTABLE_PATH={blank_then_version}\n"))
+    check("bun.sh chrome: a pin that does not start fails the step, and is not exported",
+          pin_step(exits3)[:3], (1, broken_pin(exits3, "exit 3: broken"), ""))
+    check("bun.sh chrome: a pin that gives an empty answer fails the step, and is not exported",
+          pin_step(empty)[:3], (1, broken_pin(empty, "exit 0: no output"), ""))
+    check("bun.sh chrome: a pin that prints a diagnostic and no version fails the step, and is not exported",
+          pin_step(warns_only)[:3],
+          (1, broken_pin(warns_only, "exit 0: warning: Chrome wrapper did not obtain a version"), ""))
+    rc, errors, exported, seconds = pin_step(leaves_child)
+    check("bun.sh chrome: a pin that exits and leaves a child holding its output fails the step at once",
+          (rc, errors, exported, seconds < 10), (1, broken_pin(leaves_child, "exit 3: broken"), "", True))
+    check("bun.sh chrome: a missing pin fails the step", pin_step(missing)[0:3:2], (1, ""))
+    # The rest of the step is bounded too: the runner's own google-chrome, whose version the step prints only as a
+    # diagnostic, and the step as a whole, whose installer (chrome.ts) is read through a pipe.
+    rc, errors, exported, seconds = pin_step(answers, runner="exec sleep 30", SC_CHROME_RUNNER_BOUND=1)
+    check("bun.sh chrome: a runner Chrome that does not answer neither holds the step nor stops the export",
+          (rc, errors, exported, seconds < 10), (0, [], f"PUPPETEER_EXECUTABLE_PATH={answers}\n", True))
+    for label, installer in (("leaves a child holding its output", f"sleep 20 & echo {answers}"),
+                             ("does not answer", "exec sleep 30")):
+        rc, errors, exported, seconds = pin_step(answers, installer=installer, SC_CHROME_STEP_BOUND=2)
+        check(f"bun.sh chrome: an installer that {label} fails the step at its bound, and exports nothing",
+              (rc, errors, exported, seconds < 15),
+              (1, ["::error title=Chrome::bun.sh chrome gave no answer in 2 s"], "", True))
+
     # The jobs RUST_FINDING_STEPS names are the jobs row_work gives the row: a job of a Rust row that
     # writes no findings file would otherwise be a gap nothing names.
     check("rust findings: its jobs are the row's jobs",

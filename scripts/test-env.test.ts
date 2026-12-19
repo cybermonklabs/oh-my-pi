@@ -506,6 +506,24 @@ describe("test environment", () => {
 		expect(result).toEqual({ processEnv: expected, env: expected, otelEnv: "http://127.0.0.1:9/otel" });
 	}, 20_000);
 
+	it("keeps the browser a run names for its browser tests, in the test process and its children", async () => {
+		// launch.ts launches PUPPETEER_EXECUTABLE_PATH before any Chrome it finds itself: a run that
+		// pins its Chrome (sami checks' Chrome for Testing) names it here, and losing it puts the
+		// browser tests on whatever Chrome the host has.
+		const chrome = path.join(os.tmpdir(), "pinned-chrome-for-testing", "chrome");
+		const script = [
+			"const child = Bun.spawnSync([process.execPath, '-e', 'process.stdout.write(process.env.PUPPETEER_EXECUTABLE_PATH ?? \"unset\")']);",
+			"process.stdout.write(JSON.stringify({",
+			"  process: process.env.PUPPETEER_EXECUTABLE_PATH ?? 'unset',",
+			"  child: child.stdout.toString(),",
+			"}));",
+		].join("\n");
+		const seen = await probe<{ process: string; child: string }>(preloadedEval(script), {
+			env: { ...process.env, PUPPETEER_EXECUTABLE_PATH: chrome },
+		});
+		expect(seen).toEqual({ process: chrome, child: chrome });
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"starts a production child without the marker or the machine, in an empty home, with the real tools",
 		() => {
