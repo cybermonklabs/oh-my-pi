@@ -18,6 +18,22 @@ const SUPPRESS_ANTHROPIC_ENV = {
 	ANTHROPIC_OAUTH_TOKEN: undefined,
 } as const;
 
+const STALE_REFRESH_REJECTION =
+	'HTTP 400 invalid_grant {"error":"invalid_grant","error_description":"Refresh token not found or invalid"}';
+
+/**
+ * Answers the token refresh as Anthropic's token endpoint does, without it: the selector refreshes an
+ * expired credential (`refreshOAuthToken`) before it asks `getOAuthApiKey`, so a test that mocks only
+ * the latter sends its refresh token to the real endpoint, and passes only while that endpoint answers
+ * `invalid_grant`.
+ */
+function mockAnthropicRefresh(rejects: (credential: { refresh: string }) => boolean): void {
+	vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async (_provider, credential) => {
+		if (rejects(credential)) throw new Error(STALE_REFRESH_REJECTION);
+		return credential;
+	});
+}
+
 describe("AuthStorage OAuth refresh race", () => {
 	let tempDir = "";
 	let store: AuthCredentialStore | null = null;
@@ -77,6 +93,7 @@ describe("AuthStorage OAuth refresh race", () => {
 
 		// Mock mirrors Anthropic: only the stale refresh token is rejected, because
 		// real rotation invalidates the previous refresh token on use.
+		mockAnthropicRefresh(credential => credential.refresh === "stale-refresh");
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, creds) => {
 			const credential = creds[provider];
 			if (credential?.refresh === "stale-refresh") {
@@ -127,6 +144,7 @@ describe("AuthStorage OAuth refresh race", () => {
 		// refresh token to our snapshot will therefore see the SAME stale token
 		// and fall through to the disable. We then race a peer rotation into the
 		// window between the pre-check and the CAS, which the CAS must detect.
+		mockAnthropicRefresh(credential => credential.refresh === "stale-refresh");
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, creds) => {
 			const credential = creds[provider];
 			if (credential?.refresh === "stale-refresh") {
@@ -188,6 +206,7 @@ describe("AuthStorage OAuth refresh race", () => {
 			},
 		]);
 
+		mockAnthropicRefresh(() => true);
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async () => {
 			throw new Error('invalid_grant {"error":"invalid_grant"}');
 		});
