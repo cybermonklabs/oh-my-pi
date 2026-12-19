@@ -5658,13 +5658,46 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		const keyConfig = this.#customProviderApiKeys.get(model.provider);
+		return this.hasConfiguredProviderAuth(model.provider);
+	}
+
+	/** {@link hasConfiguredAuth} for a provider, whatever models it currently lists. */
+	hasConfiguredProviderAuth(provider: string): boolean {
+		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
-			this.#keylessProviders.has(model.provider) ||
-			this.authStorage.keys.source(model.provider, { env: "aliases" }) !== undefined ||
-			this.authStorage.keys.keyless(model.provider)
+			this.#keylessProviders.has(provider) ||
+			this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
+			this.authStorage.keys.keyless(provider)
 		);
+	}
+
+	/**
+	 * {@link hasConfiguredProviderAuth} for a provider name a person typed, in any
+	 * case: true when the name as typed, or a registered spelling of it, has
+	 * credentials. Registered spellings are the configured providers (models.yml
+	 * keys and keyless providers), the discovery providers, the providers of
+	 * listed models, and the lowercase bundled id, so a models.yml `OpenAI`
+	 * whose roster is empty still counts when typed `openai`, and the bundled
+	 * `openai` when typed `OpenAI`.
+	 */
+	hasConfiguredProviderNameAuth(name: string): boolean {
+		if (this.hasConfiguredProviderAuth(name)) return true;
+		const lower = name.toLowerCase();
+		const spellings = new Set<string>([lower]);
+		const consider = (provider: string) => {
+			if (provider.toLowerCase() === lower) spellings.add(provider);
+		};
+		for (const provider of this.#customProviderApiKeys.keys()) consider(provider);
+		for (const provider of this.#keylessProviders) consider(provider);
+		for (const { provider } of this.#discoverableProviders) consider(provider);
+		for (const provider of this.#runtimeModelManagers.keys()) consider(provider);
+		for (const model of this.getAll()) consider(model.provider);
+		spellings.delete(name);
+		for (const spelling of spellings) {
+			if (this.hasConfiguredProviderAuth(spelling)) return true;
+		}
+		return false;
 	}
 
 	/**

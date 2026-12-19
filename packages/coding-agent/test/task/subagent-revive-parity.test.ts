@@ -131,6 +131,7 @@ const OPTION_COMPARES = {
 	// Replaced at a revive by the stored model.
 	modelPattern: "data",
 	modelPatternParentFallback: "data",
+	modelPatternFromAgentDefinition: "flag",
 	modelPatternFallbackRole: "data",
 	modelPatternDefaultFallbackChain: "data",
 	modelPatternChainFallback: "flag",
@@ -170,6 +171,7 @@ const OPTION_COMPARES = {
 	lspReadOnly: "data",
 	modelRole: "data",
 	modelSpeed: "data",
+	onModelRoleSelected: "data",
 	onPrewalkWarning: "data",
 	openAIServiceTier: "data",
 	planYolo: "data",
