@@ -530,30 +530,30 @@ describe("plugin extension discovery", () => {
 
 	it("preserves exact null package import exclusions ahead of wildcard fallbacks", async () => {
 		const { extensionPath } = writeNullExactPlugin(getPluginsDir(), "#src/internal");
-
 		const { result, evaluations } = await withNullExactSensor(() => discoverAndLoadExtensions([], projectDir.path()));
 		const extension = result.extensions.find(ext => ext.path === extensionPath);
-		const pluginError = result.errors.find(err => err.path === extensionPath);
-
-		// Native Bun's refusal of this fixture, as the NULL-EXACT witness observes it, under this run's root.
-		expect(pluginError?.error).toBe(
-			`Failed to load extension: Cannot find package '#src' imported from ${extensionPath}`,
-		);
+		const error = result.errors.find(err => err.path === extensionPath)?.error;
+		const words = error?.split(/[\s'"]+/);
+		// Bun owns the wording: the row reads the witness's not-found fragment and the key after the loader's real path.
+		const entry = fs.realpathSync(extensionPath);
+		expect(error, "Bun's not-found refusal of the package #src").toContain("Cannot find package '#src'");
+		const queries = words?.filter(word => word.startsWith(entry)).map(word => word.slice(entry.length));
+		expect(queries, "the entry's load key alone").toEqual([expect.stringMatching(/^\?(?:mtime|omp-context)=\d+$/)]);
 		expect(extension).toBeUndefined();
 		expect(evaluations, "the excluded file, the wildcard's target too, is never evaluated").toEqual([]);
 	});
 
 	it("preserves active null conditional package import exclusions", async () => {
 		const { extensionPath } = writeNullConditionalPlugin(getPluginsDir(), "#blocked", false);
-
 		const { result, evaluations } = await withNullExactSensor(() => discoverAndLoadExtensions([], projectDir.path()));
 		const extension = result.extensions.find(ext => ext.path === extensionPath);
-		const pluginError = result.errors.find(err => err.path === extensionPath);
-
-		// Native Bun's refusal of this fixture, as the NULL-EXACT witness observes it, under this run's root.
-		expect(pluginError?.error).toBe(
-			`Failed to load extension: Cannot find package '#blocked' imported from ${extensionPath}`,
-		);
+		const error = result.errors.find(err => err.path === extensionPath)?.error;
+		const words = error?.split(/[\s'"]+/);
+		// Bun owns the wording: the row reads the witness's not-found fragment and the key after the loader's real path.
+		const entry = fs.realpathSync(extensionPath);
+		expect(error, "Bun's not-found refusal of the package #blocked").toContain("Cannot find package '#blocked'");
+		const queries = words?.filter(word => word.startsWith(entry)).map(word => word.slice(entry.length));
+		expect(queries, "the entry's load key alone").toEqual([expect.stringMatching(/^\?(?:mtime|omp-context)=\d+$/)]);
 		expect(extension).toBeUndefined();
 		expect(evaluations, "the file that only `default` names is never evaluated").toEqual([]);
 	});
