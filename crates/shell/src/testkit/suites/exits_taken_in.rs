@@ -363,7 +363,7 @@ fn a_command_substitution_copies_a_pipeline_job_done_once_its_stages_ended() {
 // `sleep 30 | cat` in its place (`frozen_job_list_forks`): `w=0`, `jobs`
 // lists the job killed, and nothing goes to stderr. The first `/x/true` is
 // reaped before the `kill`, so the second reap depends on the flag the
-// `kill` sets again (`JobTable::unreaped_marked`).
+// `kill` sets again (`JobTable::mark_unreaped`).
 #[test]
 fn wait_passes_by_a_killed_job_a_foreground_program_reaped() {
 	let world = World::new();

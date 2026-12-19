@@ -1,7 +1,19 @@
 //! Signal parsing and `kill` behavior at the virtual-process boundary.
 
+use std::{
+	io,
+	sync::{
+		Arc,
+		atomic::{AtomicU32, Ordering},
+	},
+	task::{Context, Poll},
+};
+
 use crate::{
-	bash::{EngineConfig, ModeId, Platform, Script, ShellInit, SigSet, Signal},
+	bash::{
+		EngineConfig, ExitStatus, ExtProc, ModeId, Platform, Script, ShellInit, SigSet, Signal,
+		SpawnSpec,
+	},
 	testkit::{FakeHost, Fault, Rig, run_script},
 };
 
@@ -176,6 +188,84 @@ fn kill_numbered_job_terminates_its_pipeline_after_snapshot() {
 		assert_eq!(result.stdout, b"status=137\n", "{fault:?}");
 		assert_eq!(result.status, 0, "{fault:?}");
 	}
+}
+
+/// An external that exits with status 0 at its second poll: at the first
+/// it wakes the shell and is not done, so the shell runs its other vprocs
+/// before it takes the exit in, as a real program's run gives them time.
+struct ExitsNext {
+	polled: bool,
+}
+
+impl ExtProc for ExitsNext {
+	fn pid(&self) -> u32 {
+		78
+	}
+
+	fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
+		if self.polled {
+			return Poll::Ready(ExitStatus::Exited(0));
+		}
+		self.polled = true;
+		cx.waker().wake_by_ref();
+		Poll::Pending
+	}
+
+	fn signal(&mut self, _sig: Signal) -> io::Result<()> {
+		Ok(())
+	}
+
+	fn stop(&mut self) -> io::Result<()> {
+		Ok(())
+	}
+
+	fn cont(&mut self) -> io::Result<()> {
+		Ok(())
+	}
+}
+
+/// A job `kill` ends while its pid is still to be decided (`kill`'s held
+/// signal, so the job spawns no program) is one bash reaps as it waits for
+/// the next foreground external, also when another external was reaped
+/// before the `kill`: the plain `wait` then finds no job and reports none,
+/// and `jobs` reports the job killed. The externals are the fake host's
+/// ([`ExitsNext`]), so no clock or real process orders anything: the job
+/// ends while the shell waits for the second one.
+///
+/// Failure mode: the held path marked the job unreaped without clearing
+/// the flag that lets a reap skip its scan
+/// ([`crate::bash::vm::proc::JobTable::mark_unreaped`]); after the first
+/// external's reap the second one's skipped the job, so the `wait` waited
+/// for it and printed its notice, and `jobs` listed nothing.
+#[test]
+fn a_held_kill_is_reaped_by_the_next_foreground_external() {
+	let killed = Signal::Kill.description(EngineConfig::default().platform);
+	let mut found = Vec::new();
+	for (job, text) in [(":", ":"), ("f", "f"), ("read -r x </dev/null", "read -r x < /dev/null")] {
+		let spawns = Arc::new(AtomicU32::new(0));
+		let counted = Arc::clone(&spawns);
+		let host = FakeHost::new().with_spawner(Box::new(move |_: SpawnSpec<'_>| {
+			counted.fetch_add(1, Ordering::Relaxed);
+			Ok(Box::new(ExitsNext { polled: false }) as Box<dyn ExtProc>)
+		}));
+		let src = format!(
+			"f() {{ /x/true; }}; /x/true; {job} & kill -KILL %1; /x/true; wait; echo \"w=$?\"; jobs; \
+			 echo end"
+		);
+		let result = run_script(host, src.as_bytes(), &[], Fault::None);
+		// Two spawns: the foreground externals, and no program of the job's.
+		let got = (
+			String::from_utf8_lossy(&result.stdout).into_owned(),
+			String::from_utf8_lossy(&result.stderr).into_owned(),
+			result.status,
+			spawns.load(Ordering::Relaxed),
+		);
+		let want = (format!("w=0\n[1]+  {killed:<27}{text}\nend\n"), String::new(), 0, 2);
+		if got != want {
+			found.push(format!("`{src}`\n  want: {want:?}\n  got:  {got:?}"));
+		}
+	}
+	assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
 #[test]

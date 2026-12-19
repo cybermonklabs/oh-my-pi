@@ -1317,7 +1317,7 @@ impl JobTable {
 	/// it waits for a foreground command (`wait_for`'s `waitchld` takes in
 	/// each child that ended, not only the one it waits for). Nothing to do
 	/// in the common case, where no job was marked since
-	/// ([`Self::unreaped_marked`]).
+	/// ([`Self::mark_unreaped`]).
 	pub fn all_reaped(&mut self) {
 		if self.list.reaped {
 			return;
@@ -1332,9 +1332,14 @@ impl JobTable {
 		self.list.reaped = true;
 	}
 
-	/// A job was just marked [`Job::unreaped`] (`kill`'s, the one place that
-	/// marks one): [`Self::all_reaped`] has work again.
-	pub const fn unreaped_marked(&mut self) {
+	/// Job `number` is one this shell's `kill` ended and bash has not
+	/// reaped ([`Job::unreaped`]): mark it, and have [`Self::all_reaped`]
+	/// look again. The mark and that flag go together: `kill` marks here
+	/// and nowhere else, so a mark set without it would outlive every reap.
+	pub fn mark_unreaped(&mut self, number: u32) {
+		if let Some(job) = self.get_mut(number) {
+			job.unreaped = true;
+		}
 		self.list.reaped = false;
 	}
 
@@ -3473,7 +3478,10 @@ mod tests {
 	use bstr::BString;
 
 	use super::{BGP_MAX, JobTable, Vproc};
-	use crate::bash::{fd::FdTable, ids::Vpid};
+	use crate::bash::{
+		fd::FdTable,
+		ids::{JobId, Vpid},
+	};
 
 	// Failure mode: past `BGP_MAX` the status of the smallest vproc number
 	// went, not the oldest kept (bash's circular `bgpids.storage` overwrites
@@ -3530,5 +3538,23 @@ mod tests {
 		vp.zsh_state().chld_own = None;
 		assert!(vp.take_restore(1).is_none());
 		assert_eq!(held(&vp), None);
+	}
+
+	// Failure mode: `kill` marked a job unreaped past the flag that lets a
+	// reap skip the scan ([`JobTable::all_reaped`]), so the mark outlived
+	// the next foreground command's reap and a later `wait` waited for the
+	// job and reported it, where bash, which had reaped it, said nothing
+	// and left it for `jobs`.
+	#[test]
+	fn the_next_reap_takes_in_a_marked_job() {
+		let mut jobs = JobTable::default();
+		let number =
+			jobs.add(JobId(1), Vpid(2), BString::from("sleep 30"), false, BString::default());
+		// A reap with nothing marked: the next one may skip the scan.
+		jobs.all_reaped();
+		jobs.mark_unreaped(number);
+		jobs.all_reaped();
+		let job = jobs.get(number).expect("the job stays");
+		assert!(!job.unreaped, "the reap took the end in, as bash's waitchld does");
 	}
 }
