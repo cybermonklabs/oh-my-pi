@@ -436,9 +436,14 @@ const YIELDERS: usize = 8;
 /// forks `/bin/sleep 0.01` in a loop, so each look found another `sleep`
 /// (Job builds/infra-psigint-r13-gvisor-root-p9q4n).
 ///
-/// Held where context switches are counted: there two looks with the same
-/// counts prove a moment when all were blocked, and this process has none,
-/// so the test prints its `COUNTED:` line and makes no run.
+/// Where context switches are counted (natively) the same process is no
+/// still moment: each of 20 pairs of looks 100 ms apart, through which
+/// every one of its yielders has woken many times, finds counts that
+/// moved, so none proves a still moment ([`pty_support::two_looks`]) and
+/// `wait_blocked` takes two looks with the same counts there. One pair is
+/// not enough: a pair compared by thread states alone, counts ignored,
+/// finds every yielder asleep about two times in three. The test prints
+/// nothing on either platform.
 #[cfg(target_os = "linux")]
 #[test]
 fn where_no_switch_is_counted_one_look_ends_the_wait() {
@@ -456,15 +461,25 @@ fn where_no_switch_is_counted_one_look_ends_the_wait() {
 		let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
 		return;
 	}
-	if pty_support::switches_absent().is_none() {
-		println!("COUNTED: this system counts context switches; wait_blocked takes two looks here");
-		return;
-	}
+	let counted = pty_support::switches_absent().is_none();
 	let dir = tempfile::tempdir().expect("a directory for the file");
 	let file = dir.path().join("yielding");
 	let mut child = rerun(NAME, YIELDING, &file);
 	wait_for_file(&file, "the threads never started");
 	let pid = i32::try_from(child.id()).expect("a pid");
+	if counted {
+		let windows: Vec<(u64, u64)> = (0..20)
+			.filter_map(|_| pty_support::two_looks(pid, Duration::from_millis(100)))
+			.collect();
+		child.kill().expect("kill the process");
+		child.wait().expect("reap the process");
+		assert!(
+			windows.is_empty(),
+			"pairs of looks 100 ms apart at process {pid}, whose threads switch all through, proved \
+			 still moments {windows:?}"
+		);
+		return;
+	}
 	let began = Instant::now();
 	let (from, to) = pty_support::wait_blocked_window(pid);
 	let took = began.elapsed();

@@ -1205,6 +1205,20 @@ pub fn wait_blocked_window(pid: i32) -> (u64, u64) {
 	wait_looks(pid, still::Looks::default(), true)
 }
 
+/// Two looks at `pid` and below, `gap` apart, as [`wait_blocked`] takes
+/// them: the still moment they prove, if any. Where context switches are
+/// counted, none for a process whose counts move between the two looks;
+/// where they are not (gVisor), the second look's own span once it finds
+/// every thread blocked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[must_use]
+pub fn two_looks(pid: i32, gap: Duration) -> Option<(u64, u64)> {
+	let mut looks = still::Looks::default();
+	let _ = looks.take(pid, true);
+	std::thread::sleep(gap);
+	looks.take(pid, true).0
+}
+
 /// [`wait_blocked`] for `pid` and below, `pid` held to obash's park
 /// whatever program it runs: its first thread blocked in `poll` (Linux).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
