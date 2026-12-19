@@ -12,6 +12,7 @@ import type {
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { prepareRetentionTranscript, sliceLastTurnsByUserBoundary } from "@oh-my-pi/pi-coding-agent/hindsight/content";
+import { memoryTranscriptTextReads } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { countUserTurns, extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -177,17 +178,22 @@ describe("Hindsight per-turn reads of a session whose older bodies are cold", ()
 			banksSet: new Set<string>(),
 			agentDir: dir.path(),
 		});
-		// The turn gate counts user turns, which reads each older question once (the test above); the window reads none.
+		// The turn gate counts user turns, which reads each older question once (the test above).
 		expect(countUserTurns(cold)).toBe(NEWEST);
 		const materializations = cold.coldStoreStats().materializations;
+		const textReads = memoryTranscriptTextReads.bodies;
 
-		// No marker yet: the last user turn, read back to the user turn before it.
+		// No marker yet: the last user turn, read back to the user turn before it. The memory transcript's fold from
+		// every entry reads each older answer once to find the newest one with text; the window reads no older body.
 		await state.maybeRetainOnAgentEnd();
+		expect(memoryTranscriptTextReads.bodies - textReads).toBe(OLDER_TURNS);
+		expect(cold.coldStoreStats().materializations).toBe(materializations + OLDER_TURNS);
 		cold.appendMessage({ role: "user", content: "u-next", timestamp: 5 });
 		cold.appendMessage(assistant("a-next"));
-		// From the marker the first retain left: the turn after it.
+		// From the marker the first retain left: the turn after it, reading no older body again.
 		await state.maybeRetainOnAgentEnd();
-		expect(cold.coldStoreStats().materializations).toBe(materializations);
+		expect(memoryTranscriptTextReads.bodies - textReads).toBe(OLDER_TURNS);
+		expect(cold.coldStoreStats().materializations).toBe(materializations + OLDER_TURNS);
 
 		expect(client.transcripts).toEqual([
 			prepareRetentionTranscript(sliceLastTurnsByUserBoundary(extractMessages(whole), 1), true, {

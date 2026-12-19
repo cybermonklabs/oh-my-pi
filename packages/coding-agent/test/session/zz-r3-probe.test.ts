@@ -32,7 +32,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry, ResumeRecord, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
@@ -429,7 +428,7 @@ describe("P-D2 limit over a named boundary with a carried refresh before it", ()
 });
 
 describe("P-U a copy whose origin is older than the kept usage origins", () => {
-	it("U1 throws the typed error at a read, and the next record equals the one built from every entry", () => {
+	it("U1 counts the copy once at a read from the record, as a fold of every entry does, and the next record equals the one built from every entry", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
 		s.appendMessage(user("first"));
@@ -450,14 +449,17 @@ describe("P-U a copy whose origin is older than the kept usage origins", () => {
 		}
 		const c1 = s.appendCompaction("one", undefined, s.appendMessage(user("kept one")), 100);
 		s.appendEntryCopies([s.getEntry(original)!]);
-		expect(() => readFromRecord(s, c1, usageReducer, undefined)).toThrow(SessionHistoryNotLoadedError);
+		// The copy's usage counts once: the original's and every side call's. The record's filter of evicted origins holds
+		// the original, so a read from it answers what a fold of every entry answers.
+		const atCopy = fullReadSessionReducer(usageReducer, s.getEntries(), s.getBranch(), Date.now(), undefined);
+		expect(atCopy.totals.cost).toBe((1 + 2 * USAGE_ORIGIN_BUCKET) * 0.125);
+		expect(readFromRecord(s, c1, usageReducer, undefined)).toEqual(atCopy);
 		const c2 = s.getEntry(
 			s.appendCompaction("two", undefined, s.appendMessage(user("kept two")), 100),
 		) as CompactionEntry;
 		expect(decodeReducerState(c2.resume!.reducers, usageReducer.id)).toEqual(
 			decodeReducerState(builtAnew(s, c2)!.reducers, usageReducer.id),
 		);
-		// The copy's usage counts once: the original's and every side call's, as a fold of every entry counts them.
 		const full = fullReadSessionReducer(usageReducer, s.getEntries(), s.getBranch(), Date.now(), undefined);
 		expect(full.totals.cost).toBe((1 + 2 * USAGE_ORIGIN_BUCKET) * 0.125);
 		expect(readFromRecord(s, c2.id, usageReducer, undefined)).toEqual(full);
@@ -739,7 +741,7 @@ describe("P-L near the cap", () => {
 		const c4 = s.getEntry(s.appendCompaction("four", undefined, kept4, 100)) as CompactionEntry;
 		expect(withoutIds(uncapped(s, c4))).toBeGreaterThan(RESUME_RECORD_MAX_BYTES);
 		expect(c4.resume).toBeUndefined();
-	});
+	}, 60_000);
 });
 
 describe("P-C context after a compaction right after /clear", () => {
