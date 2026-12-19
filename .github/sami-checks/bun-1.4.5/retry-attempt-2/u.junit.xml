@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="2" failures="0" skipped="0" time="0.019874566">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="2" assertions="2" failures="0" skipped="0" time="0.00233646" hostname="sami-devbox">
+    <testcase name="lists pages, skipping discarded ones" classname="" time="0.000022" file="case.test.ts" line="3" assertions="1" />
+    <testcase name="passes plain" classname="" time="0.000033" file="case.test.ts" line="4" assertions="1" />
+  </testsuite>
+</testsuites>

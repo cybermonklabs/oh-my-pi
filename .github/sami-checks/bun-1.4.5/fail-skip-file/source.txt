@@ -1,0 +1,5 @@
+import {test, expect, describe, it} from "bun:test";
+test("renders the steering note", () => {
+	expect("a").toBe("b");
+});
+test("passes plain", () => { expect(1).toBe(1); });

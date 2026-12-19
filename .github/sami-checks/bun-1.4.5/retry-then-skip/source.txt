@@ -1,0 +1,7 @@
+import {test, expect, describe, it} from "bun:test";
+let n = 0;
+test("labels the row", () => {
+	n++;
+	if (n === 1) throw new Error("first attempt");
+	console.error("UNKNOWN: no server here");
+}, { retry: 2 });

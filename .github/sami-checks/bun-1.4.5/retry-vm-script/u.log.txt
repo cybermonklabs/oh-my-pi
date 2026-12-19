@@ -1,0 +1,12 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | (function work() { globalThis.__m = (globalThis.__m ?? 0) + 1; if (globalThis.__m === 1) throw new Error("Skipping is a display label"); })
+                                                                                                                                           ^
+error: Skipping is a display label
+      at work (my-script:1:136)
+(pass) labels the row (attempt 2) [0.02ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [31.00ms]

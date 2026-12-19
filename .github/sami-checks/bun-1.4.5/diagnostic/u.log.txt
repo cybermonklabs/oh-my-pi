@@ -1,0 +1,10 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+mapping status skipped: means field not read
+(pass) asserts normal behavior [0.09ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [16.00ms]

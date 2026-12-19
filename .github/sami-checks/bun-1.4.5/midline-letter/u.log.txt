@@ -1,0 +1,9 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+probeUNKNOWN: no device
+(pass) reads the device [104.81ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [129.00ms]
