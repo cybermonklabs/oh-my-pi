@@ -1899,6 +1899,16 @@ export async function buildSessionOptions(
 				options.thinkingLevel = resolved.thinkingLevel;
 			}
 		}
+		// Every deferral above leaves the selection to createAgentSession. A role alias (`--model @review`) still
+		// names the role there, as the role resolved at once does: the session keeps it, and its chain governs. The
+		// role's model it selects becomes `default` in these settings, which main.ts owns, as above.
+		if (options.modelPattern !== undefined && resolved.configuredRole) {
+			options.modelRole = resolved.configuredRole;
+			options.onModelRoleSelected = (selector, thinkingLevel) =>
+				activeSettings.overrideModelRoles({
+					default: formatModelSelectorValue(selector, parsed.thinking ?? thinkingLevel),
+				});
+		}
 	} else if (scopedModels.length > 0 && !restoringSession) {
 		const remembered = activeSettings.getModelRole("default");
 		if (remembered) {

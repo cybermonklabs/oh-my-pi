@@ -166,6 +166,7 @@ const OPTION_COMPARES = {
 	jobWidgetAuthor: "data",
 	lspReadOnly: "data",
 	modelRole: "data",
+	onModelRoleSelected: "data",
 	onPrewalkWarning: "data",
 	openAIServiceTier: "data",
 	planYolo: "data",

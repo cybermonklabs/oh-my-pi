@@ -2456,16 +2456,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			/**
 			 * A session started on `model` through `createAgentSession({ model })`, recorded under `modelRole` where given,
 			 * else under the implicit `default`; with `launch`, started instead by the real `--model <launch>` launch
-			 * (main.ts), which must start on `model`. Only `keys` have credentials. `model` answers 503 and every other
-			 * model answers: the role the session records and every request of one prompt.
+			 * (main.ts), with `providerExtension` loaded where `extension` is set. Only `keys` have credentials. `model`
+			 * answers `status` (503 unless given) and every other model answers: the role the session records, every
+			 * request of one prompt, and the first line of the prompt's error where it fails.
 			 */
-			const walkAfter503 = (setup: {
+			const walkAfterFailure = (setup: {
 				keys: string[];
 				roles: Record<string, string>;
 				chains: Record<string, string[]>;
 				model: string;
 				modelRole?: string;
 				launch?: string;
+				extension?: boolean;
+				status?: 429 | 503;
 			}) =>
 				withoutAmbientCredentials(async () => {
 					const authStorage = createInMemoryAuthStorage();
@@ -2502,7 +2505,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						settings,
 						sessionManager,
 						disableExtensionDiscovery: true,
-						extensions: [],
+						extensions: setup.extension ? [providerExtension] : [],
 						skills: [],
 						contextFiles: [],
 						promptTemplates: [],
@@ -2525,15 +2528,26 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							const requested = `${model.provider}/${model.id}`;
 							requests.push(requested);
 							mock.push(
-								requested === setup.model
-									? { throw: "overloaded_error: provider returned error 503" }
-									: { content: ["ok"] },
+								requested !== setup.model
+									? { content: ["ok"] }
+									: setup.status === 429
+										? { throw: "429 rate_limit_error: rate limit exceeded" }
+										: { throw: "overloaded_error: provider returned error 503" },
 							);
 							return mock.stream(model, context, streamOptions);
 						};
-						await session.prompt("hi");
-						await session.waitForIdle();
-						return { role: session.sessionManager.getLastModelChangeRole({ skipEphemeral: true }), requests };
+						let error: string | undefined;
+						try {
+							await session.prompt("hi");
+							await session.waitForIdle();
+						} catch (thrown) {
+							error = (thrown instanceof Error ? thrown.message : String(thrown)).split("\n")[0];
+						}
+						return {
+							role: session.sessionManager.getLastModelChangeRole({ skipEphemeral: true }),
+							requests,
+							...(error === undefined ? {} : { error }),
+						};
 					} finally {
 						await session.dispose();
 					}
@@ -2551,7 +2565,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				// current model at the chain's end, and lost openai/gpt-4-turbo.
 				test("keeps the default chain's entries where default names another model by an alias", async () => {
 					expect(
-						await walkAfter503({
+						await walkAfterFailure({
 							keys: ["openai", "anthropic"],
 							roles: { default: "@seed", seed: "openai/gpt-4o" },
 							chains: { default: ["openai/gpt-4-turbo", sonnet] },
@@ -2578,7 +2592,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					},
 				])("keeps the walk of the role naming the model where default is $name", async ({ model, roles }) => {
 					expect(
-						await walkAfter503({
+						await walkAfterFailure({
 							keys: everyProvider,
 							roles,
 							chains: { default: [sonnet], alt: [gemini] },
@@ -2599,7 +2613,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					{ name: "a list whose first entry has no credentials", review: "openai/gpt-4.1,claude-sonnet-4-5" },
 				])("walks the role's chain from the model it supplied: $name", async ({ review }) => {
 					expect(
-						await walkAfter503({
+						await walkAfterFailure({
 							keys: ["anthropic", "google"],
 							roles: { default: sonnet, review },
 							chains: { review: [gemini, sonnet] },
@@ -2638,7 +2652,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					},
 				])("walks the role's chain at launch: $name", async ({ review, chains, next }) => {
 					expect(
-						await walkAfter503({
+						await walkAfterFailure({
 							keys: ["openai", "anthropic", "google"],
 							roles: { default: "openai/gpt-4o", review },
 							chains,
@@ -2646,6 +2660,291 @@ describe("createAgentSession deferred model pattern resolution", () => {
 							launch: "@review",
 						}),
 					).toEqual({ role: "review", requests: [sonnet, next] });
+				});
+			});
+
+			// `--model @review` that main.ts leaves to createAgentSession keeps the role `review`, as a role resolved at
+			// once does: its own `retry.fallbackChains` key governs, `[]` stopping there, and without a key of its own it
+			// takes the `default` chain. 8cf606f8333 recorded the role only where main.ts resolved it at once, so these
+			// sessions recorded `default` (or the session's list, `session:list`) and walked another chain. main.ts defers
+			// the role where a later pattern of it matched (`missing-model,gpt-4o:high`: Sol's case), and where no
+			// pattern of it names a model at launch (an extension's model, models the catalog lacks, another
+			// provider's copy without credentials), each served by its chain.
+			describe("a role alias whose selection main.ts defers keeps the role", () => {
+				const sol = { default: "openai/gpt-4o", review: "@choices", choices: "missing-model,gpt-4o:high" };
+				const literal = { default: "openai/gpt-4o", review: "openai/gpt-4o" };
+				const gpt4o = "openai/gpt-4o";
+				const runtime = "runtime-provider/runtime-model";
+				const ownEmpty: Record<string, string[]> = { default: [sonnet], review: [] };
+				const ownSonnet: Record<string, string[]> = { default: [gemini], review: [sonnet] };
+				const defaultOnly: Record<string, string[]> = { default: [gemini] };
+				/** A launch of `--model @review`: what fails (`model`, gpt-4o unless given) and the requests it must make. */
+				interface DeferredRoleRow {
+					name: string;
+					roles: Record<string, string>;
+					chains: Record<string, string[]>;
+					model?: string;
+					extension?: boolean;
+					status?: 429 | 503;
+					requests: string[];
+				}
+				const rows: DeferredRoleRow[] = [
+					{ name: "Sol's case, 429", roles: sol, chains: ownEmpty, status: 429, requests: [gpt4o, gpt4o] },
+					{ name: "Sol's case, 503", roles: sol, chains: ownEmpty, status: 503, requests: [gpt4o, gpt4o] },
+					{ name: "Sol's role, its own chain", roles: sol, chains: ownSonnet, requests: [gpt4o, sonnet] },
+					{ name: "Sol's role, no key of its own", roles: sol, chains: defaultOnly, requests: [gpt4o, gemini] },
+					// The role's list names a model after the one that matched: the role's chain decides, not the list.
+					{
+						name: "a list with a model after the match",
+						roles: { ...sol, choices: "missing-model,gpt-4o:high,openai/gpt-4-turbo" },
+						chains: ownEmpty,
+						requests: [gpt4o, gpt4o],
+					},
+					// Controls: the role resolved at once, which recorded the role before.
+					{ name: "at once (control)", roles: literal, chains: ownEmpty, requests: [gpt4o, gpt4o] },
+					{
+						name: "at once, its own chain (control)",
+						roles: literal,
+						chains: ownSonnet,
+						requests: [gpt4o, sonnet],
+					},
+					{
+						name: "at once, no key of its own (control)",
+						roles: literal,
+						chains: defaultOnly,
+						requests: [gpt4o, gemini],
+					},
+					// No pattern of the role names a model at launch.
+					{
+						name: "a role naming an extension's model through another role",
+						roles: { default: gpt4o, review: "@rt", rt: runtime },
+						chains: { default: [gemini], review: [] },
+						model: runtime,
+						extension: true,
+						requests: [runtime, runtime],
+					},
+					{
+						name: "a role whose model the catalog lacks, served by its chain",
+						roles: { default: sonnet, review: "missing-model-x" },
+						chains: { default: [gemini], review: [gpt4o] },
+						requests: [gpt4o, gpt4o],
+					},
+					{
+						name: "a role whose model is another provider's copy without credentials, served by its chain",
+						roles: { default: gpt4o, review: `openai/${bare}` },
+						chains: { default: [gemini], review: [sonnet] },
+						model: sonnet,
+						requests: [sonnet, sonnet],
+					},
+				];
+				test.each(rows)(
+					"walks the role's chain: $name",
+					async ({ roles, chains, status, model, extension, requests }) => {
+						expect(
+							await walkAfterFailure({
+								keys: ["openai", "anthropic", "google"],
+								roles,
+								chains,
+								model: model ?? gpt4o,
+								launch: "@review",
+								extension,
+								status,
+							}),
+						).toEqual({ role: "review", requests });
+					},
+				);
+			});
+
+			// A deferred `--model @review` walks as the same role resolved at once, also where the role's only model has no
+			// key: the session's `default` is the role's model either way (main.ts rewrites it at once, and through
+			// `onModelRoleSelected` where it defers), so a role without a chain key of its own reads the `default` chain from
+			// that model. Without the rewrite, the deferred walk read that chain from the configured `default` role's model.
+			// openai has no key, so the session's model, openai/gpt-4o, makes no request; Sonnet answers 503.
+			describe("a deferred role whose model has no key walks as the role resolved at once", () => {
+				// Each setting twice: the role resolved at once (`review = gpt-4o`, the control), and the deferred launch,
+				// whose first pattern names no model.
+				const settings = [
+					{
+						name: "default chain [gemini], default gemini",
+						def: gemini,
+						chains: { default: [gemini] },
+						requests: [gemini],
+					},
+					{
+						name: "default chain [gemini], default Sonnet",
+						def: sonnet,
+						chains: { default: [gemini] },
+						requests: [gemini],
+					},
+					{
+						name: "default chain [gpt-4-turbo, Sonnet], default gemini",
+						def: gemini,
+						chains: { default: ["openai/gpt-4-turbo", sonnet] },
+						requests: [sonnet, sonnet],
+					},
+				];
+				test.each(
+					settings.flatMap(setting => [
+						{ ...setting, launch: "at once (control)", review: { review: "gpt-4o" } },
+						{ ...setting, launch: "deferred", review: { review: "@choices", choices: "missing-model,gpt-4o" } },
+					]),
+				)("$name, $launch", async ({ def, chains, requests, review }) => {
+					expect(
+						await walkAfterFailure({
+							keys: ["anthropic", "google"],
+							roles: { default: def, ...review },
+							chains,
+							model: sonnet,
+							launch: "@review",
+						}),
+					).toEqual({ role: "review", requests });
+				});
+			});
+
+			// A deferred role selected through the SDK (`createAgentSession({ modelPattern: "@review", modelRole })`)
+			// leaves its caller's `settings` as they were, as its resolved-at-once twin (`{ model, modelRole }`) does, so
+			// another session on the same settings keeps its `default` chain. A selection that wrote its model into the
+			// caller's `default` would change it for every session on those settings, and disposing the session would
+			// leave it there. Only the CLI makes a role's model `default`, in the settings main.ts owns.
+			test("a deferred SDK role leaves its caller's settings and their other sessions alone", () =>
+				withoutAmbientCredentials(async () => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, { keyOpenai: true });
+					for (const provider of ["anthropic", "google"]) authStorage.keys.setRuntime(provider, `${provider}-key`);
+					const settings = Settings.isolated({
+						modelRoles: { default: sonnet, review: "@choices", choices: "missing-model,gpt-4o" },
+						"retry.fallbackChains": { review: [], default: [gemini] },
+						"retry.enabled": true,
+						"retry.baseDelayMs": 1,
+						"retry.maxRetries": 1,
+					});
+					const common = {
+						cwd: tempDir,
+						agentDir: tempDir,
+						authStorage,
+						modelRegistry,
+						settings,
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						rules: [],
+						preloadedCustomToolPaths: [],
+						toolNames: ["read"],
+					};
+					const { session: first } = await createAgentSession({
+						...common,
+						model: modelRegistry.find("anthropic", "claude-sonnet-4-5"),
+						sessionManager: SessionManager.inMemory(tempDir),
+					});
+					try {
+						const before = settings.getModelRole("default");
+						const { session: second } = await createAgentSession({
+							...common,
+							modelPattern: "@review",
+							modelRole: "review",
+							sessionManager: SessionManager.inMemory(tempDir),
+						});
+						const whileSecondRuns = settings.getModelRole("default");
+						const secondModel = `${second.model?.provider}/${second.model?.id}`;
+						await second.dispose();
+						if (!schedulerClockMocked) {
+							mockSchedulerWaitWithClock();
+							schedulerClockMocked = true;
+						}
+						const requests: string[] = [];
+						const mock = createMockModel();
+						first.agent.streamFn = (model, context, streamOptions) => {
+							const requested = `${model.provider}/${model.id}`;
+							requests.push(requested);
+							mock.push(
+								requested === sonnet
+									? { throw: "overloaded_error: provider returned error 503" }
+									: { content: ["ok"] },
+							);
+							return mock.stream(model, context, streamOptions);
+						};
+						await first.prompt("hi");
+						await first.waitForIdle();
+						expect({
+							before,
+							whileSecondRuns,
+							secondModel,
+							afterDispose: settings.getModelRole("default"),
+							firstSession: requests,
+						}).toEqual({
+							before: sonnet,
+							whileSecondRuns: sonnet,
+							secondModel: "openai/gpt-4o",
+							afterDispose: sonnet,
+							firstSession: [sonnet, gemini],
+						});
+					} finally {
+						await first.dispose();
+					}
+				}));
+
+			// A deferred role takes the first of its models, in the role's order, that has credentials once extensions
+			// have loaded, as startup resolves a role (`resolveCliModel`); only where none has, the first that names a
+			// model. main.ts defers `gpt-4o,claude-sonnet-4-5` because its keyed match comes second, so that a model an
+			// extension registers late can still come first, not to start on a model that cannot run. The deferred
+			// selection took the keyless gpt-4o; with `review: []` its walk then asked Gemini or failed the first prompt.
+			// anthropic and google keyed, `default = gemini`; Sonnet answers 503. The role resolved at once, with Sonnet
+			// first, is the control.
+			describe("a deferred role takes its first model with credentials", () => {
+				const rows: { name: string; review: string; chains: Record<string, string[]>; requests: string[] }[] = [];
+				const settings: [string, Record<string, string[]>, string[]][] = [
+					["review: []", { review: [], default: [gemini] }, [sonnet, sonnet]],
+					["review: [Sonnet]", { review: [sonnet], default: [gemini] }, [sonnet, sonnet]],
+					["no key of its own", { default: [gemini] }, [sonnet, gemini]],
+				];
+				for (const [chainName, chains, requests] of settings) {
+					rows.push(
+						{
+							name: `at once, Sonnet first (control), ${chainName}`,
+							review: `${sonnet},gpt-4o`,
+							chains,
+							requests,
+						},
+						{
+							name: `deferred, gpt-4o first, ${chainName}`,
+							review: "gpt-4o,claude-sonnet-4-5",
+							chains,
+							requests,
+						},
+					);
+				}
+				test.each(rows)("$name", async ({ review, chains, requests }) => {
+					expect(
+						await walkAfterFailure({
+							keys: ["anthropic", "google"],
+							roles: { default: gemini, review },
+							chains,
+							model: sonnet,
+							launch: "@review",
+						}),
+					).toEqual({ role: "review", requests });
+				});
+
+				// The reason main.ts defers: a first model an extension registers, with credentials, still wins.
+				test("a first model an extension registers late still wins", async () => {
+					const runtime = "runtime-provider/runtime-model";
+					expect(
+						await walkAfterFailure({
+							keys: ["anthropic", "google"],
+							roles: { default: gemini, review: `${runtime},claude-sonnet-4-5` },
+							chains: { review: [], default: [gemini] },
+							model: runtime,
+							launch: "@review",
+							extension: true,
+						}),
+					).toEqual({ role: "review", requests: [runtime, runtime] });
 				});
 			});
 

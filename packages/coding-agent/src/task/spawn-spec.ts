@@ -239,6 +239,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	oauthAccountPools: "L",
 	model: "S",
 	modelRole: "N",
+	onModelRoleSelected: "N",
 	rebindModelAfterDiscovery: "N",
 	deferRetryFallbackValidation: "N",
 	modelPattern: "R",

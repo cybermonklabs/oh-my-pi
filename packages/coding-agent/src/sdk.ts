@@ -696,6 +696,13 @@ export interface CreateAgentSessionOptions {
 	/** Role whose alias selected {@link model} (CLI `--model pi/<role>`); retries walk that role's fallback chain. */
 	modelRole?: string;
 	/**
+	 * Called where a deferred {@link modelPattern} selects one of {@link modelRole}'s own models, with that model
+	 * (`provider/id`) and the thinking level the selection resolved. The CLI makes it `default` in the settings it
+	 * owns, as it does for a role it resolved at once (main.ts); the session itself writes nothing into `settings`,
+	 * which a caller may share with other sessions.
+	 */
+	onModelRoleSelected?: (selector: string, thinkingLevel: ConfiguredThinkingLevel | undefined) => void;
+	/**
 	 * Allow an explicit {@link model} to be rebound to its same-selector registry
 	 * entry after initial background discovery. The CLI enables this for models
 	 * it resolved from the registry; SDK-supplied model objects default to false
@@ -3626,6 +3633,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				 * says so and records it (`ModelChangeEntry.fallbackOf`).
 				 */
 				refusedOrigin?: { selector: string; model: Model; chainKey: string };
+				/** The role a role alias the session was given names (`@review`'s `review`), for its patterns and chain. */
+				role?: string;
 			};
 			/**
 			 * The candidates of `chainKey`'s chain after `selector`. A candidate's `via` names its entry as configured,
@@ -3704,6 +3713,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const primaryPatterns: DeferredPattern[] = resolved.configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
+							role: resolved.configuredRole,
 						}));
 						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
 							return primaryPatterns;
@@ -3737,7 +3747,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							originalSelector,
 							originalModel,
 							retryFallback,
-						);
+						).map(candidate => ({ ...candidate, role: resolved.configuredRole }));
 						// A role none of whose models the session may start on, and one of them only another provider's copy
 						// without credentials, serves its chain as that role selector's fallback, as a typed role alias does
 						// (`resolveUnservedSelectorChain`): marked, with the notice. A role whose models are absent or only
@@ -3793,9 +3803,43 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: parseModelPattern(pattern, allEnabledModels, matchPreferences);
 			};
 			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
+			// A session given only a role alias (`--model @review`, which main.ts defers until extensions load) keeps
+			// that role (`modelRole`), as the role resolved at once does: the role's chain governs its model, and the
+			// session's own list does not stand in for it. A spawn's or a revive's list keeps its own role and tail.
+			const namedRole =
+				options.modelPatternFallbackRole === undefined &&
+				options.modelPatternAuthFallback === undefined &&
+				options.modelPatternDefaultFallbackChain === undefined
+					? options.modelRole
+					: undefined;
 			let refusedSwap: RefusedMatch | undefined;
-			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback, via, refusedOrigin } = expandedModelPatterns[patternIndex];
+			// The named role's models, in the role's order: the first whose match has credentials, now that extensions
+			// have loaded, as startup resolves a role (`resolveCliModel`, `TurnRecovery`'s role reading); only where
+			// none has, the first that names a model. main.ts defers a role whose keyed match comes after another of
+			// its models so that a model an extension registers late can come first, not to start on one that cannot
+			// run. Every other list keeps its order: its first model is the requested one, keyed or not.
+			const order = expandedModelPatterns.map((_, index) => index);
+			const keyedOwnIndex =
+				namedRole === undefined
+					? -1
+					: expandedModelPatterns.findIndex(({ pattern, role, retryFallback }) => {
+							if (role !== namedRole || retryFallback !== undefined) return false;
+							const { model: owned } = parsePattern(pattern);
+							return (
+								owned !== undefined &&
+								!swapsToUncredentialedProvider(pattern, owned, swapCredentials) &&
+								hasModelAuth(owned)
+							);
+						});
+			if (keyedOwnIndex > 0) order.unshift(...order.splice(keyedOwnIndex, 1));
+			for (const patternIndex of order) {
+				const {
+					pattern,
+					retryFallback,
+					via,
+					refusedOrigin,
+					role: patternRole,
+				} = expandedModelPatterns[patternIndex];
 				const primary = parsePattern(pattern);
 				// The first pattern that names a model is the requested model. Startup passes over none for
 				// its key, usage or cooldown: the patterns after it, its configured chain and the parent's
@@ -3829,7 +3873,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				const seenSelectors = new Set<string>([primarySelector]);
 				const fallbackSelectors: string[] = [];
-				for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
+				// Through the named role, one of the role's own models takes no candidates: the role's chain serves it,
+				// from the settings, as for the role resolved at once. An entry of the role's chain, serving for the
+				// role's models, leads the rest of that chain.
+				const throughNamedRole = namedRole !== undefined && patternRole === namedRole;
+				const laterPatterns = expandedModelPatterns.slice(patternIndex + 1);
+				const candidatePatterns = !throughNamedRole
+					? laterPatterns
+					: retryFallback
+						? laterPatterns.filter(entry => entry.role === namedRole)
+						: [];
+				for (const fallbackEntry of candidatePatterns) {
 					const fallback = parsePattern(fallbackEntry.pattern);
 					if (
 						!fallback.model ||
@@ -3869,10 +3923,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// (`modelCandidates`), and the transcript keeps them, so a resume without the list has the same
 				// candidates (`MODEL_CANDIDATES_ENTRY_TYPE`). A spawn's role goes into its own settings overlay too,
 				// where its revival contract reads it back (`session_init`, the spawn spec); `settings` a caller
-				// passes may be another session's too, and takes no session's list.
+				// passes may be another session's too, and takes no session's list. The rest of the named role's
+				// chain is the session's under that role, also when nothing is left of it: the role's chain ends there.
 				const hasCandidates = fallbackSelectors.length > 0 || tailSelectors.length > 0;
-				const role = options.modelPatternFallbackRole ?? (hasCandidates ? SESSION_LIST_ROLE : undefined);
-				if (role && (hasCandidates || options.modelPatternDefaultFallbackChain?.length === 0)) {
+				const roleChainServes = throughNamedRole && retryFallback !== undefined;
+				const role =
+					options.modelPatternFallbackRole ??
+					(throughNamedRole ? namedRole : hasCandidates ? SESSION_LIST_ROLE : undefined);
+				if (role && (hasCandidates || roleChainServes || options.modelPatternDefaultFallbackChain?.length === 0)) {
 					if (options.modelPatternFallbackRole !== undefined) {
 						installRetryFallbackRole(settings, role, { primary: primarySelector, chain: fallbackSelectors });
 					}
@@ -3880,6 +3938,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					listCandidates = { role, primary: primarySelector, chain: fallbackSelectors, tail: tailSelectors };
 				}
 				model = primary.model;
+				// One of the named role's own models: the CLI makes it its `default`, as main.ts does for the role
+				// resolved at once, so the session walks as that one does. An SDK caller's settings stay as they were,
+				// as for its own resolved-at-once twin (`{ model, modelRole }`).
+				if (throughNamedRole && retryFallback === undefined) {
+					options.onModelRoleSelected?.(
+						formatModelString(primary.model),
+						selectedExplicitThinkingLevel ? selectedThinkingLevel : undefined,
+					);
+				}
 				if (selectedExplicitThinkingLevel) {
 					if (chainFallback) deferredSelectionThinkingLevel = selectedThinkingLevel;
 					else restoredSessionThinkingLevel = selectedThinkingLevel;
