@@ -2,6 +2,7 @@ import type { Protocol } from "devtools-protocol";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type {
+	BoundingBox,
 	ElementHandle,
 	Frame,
 	JSHandle,
@@ -16,6 +17,7 @@ import { ToolAbortError, throwIfAborted } from "../tool-errors";
 import { splitKeyCombo, ternKey } from "./tern/keys";
 import { devtoolsFrameId } from "./frames";
 import { untilAbortedOrReleased } from "./op-timeouts";
+import { waitForRenderFrame, whileDrawing } from "./screenshot";
 import {
 	createFilePicker,
 	openUploadSources,
@@ -27,6 +29,12 @@ import {
 	type UploadSource,
 	type UploadStaging,
 } from "./upload-files";
+
+/**
+ * Longest pointer input into a cross-process frame waits, timed by this process, for a visible page to draw two
+ * frames before it fails without sending anything (see {@link clickElement}).
+ */
+const CROSS_PROCESS_FRAME_WAIT_MS = 1_500;
 
 /** Options accepted by coordinate-based mouse clicks. */
 export interface ClickAtOptions {
@@ -302,24 +310,129 @@ export async function isClickActionable(
 	return await untilAborted(signal, () => handle.evaluate(clickActionableInPage, flags));
 }
 
-async function actionableClickPoint(
+/** A click point, and whether the page was hidden when it was last measured (see {@link clickElement}). */
+interface ClickTarget extends ClickPoint {
+	hidden: boolean;
+}
+
+/** What one look at an element's box gives: a point to send input to, or why not yet. */
+type PointerPick = { ok: true; x: number; y: number } | { ok: false; refusal: string; coveredBy?: string };
+
+/** Whether `handle`'s frame runs in another process than its page's main frame: Puppeteer gives such a frame its own session. */
+function inCrossProcessFrame(handle: ElementHandle): boolean {
+	return handle.frame.client !== handle.frame.page().mainFrame().client;
+}
+
+/**
+ * Wait for two frames of `page`'s main frame, so that Chrome's positions of its cross-process frames are no older
+ * than the layout before the wait. A hidden page draws nothing and the wait ends at once (`"hidden"`); a visible page
+ * that draws nothing within {@link CROSS_PROCESS_FRAME_WAIT_MS} fails with a named error before any input is sent.
+ */
+async function awaitDrawnFrames(
+	page: Page,
+	label: string,
+	signal: AbortSignal | undefined,
+): Promise<"drew" | "hidden"> {
+	const drawn = await waitForRenderFrame(page, signal, { frames: 2, boundMs: CROSS_PROCESS_FRAME_WAIT_MS });
+	if (drawn === "stalled") {
+		throw new ToolError(
+			`${label}: the page drew no frame within ${CROSS_PROCESS_FRAME_WAIT_MS}ms, so Chrome could route input into its cross-site frame by stale positions; nothing was sent`,
+		);
+	}
+	return drawn;
+}
+
+/**
+ * Run `act` while `page` is made to draw ({@link whileDrawing}): its cast starts within
+ * {@link CROSS_PROCESS_FRAME_WAIT_MS} or `act` runs without it, and the cast stops only after `act` has sent its
+ * input, so nothing between the last look at the page and the input waits on the cast.
+ */
+function whileDrawingForInput<T>(page: Page, signal: AbortSignal | undefined, act: () => Promise<T>): Promise<T> {
+	return whileDrawing(page, signal, act, { startBoundMs: CROSS_PROCESS_FRAME_WAIT_MS });
+}
+
+/**
+ * Drag from `start` to `end` ({@link dragBetween}). When either point lies in the box of a cross-process frame, the
+ * page first draws ({@link awaitDrawnFrames}) and the drag is sent before its cast stops: see {@link clickElement}.
+ * A drag elsewhere on the page is sent at once.
+ */
+export async function dragThroughFrames(
+	page: Page,
+	start: ClickPoint,
+	end: ClickPoint,
+	label: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const main = page.mainFrame().client;
+	let inFrame = false;
+	for (const frame of page.frames()) {
+		if (inFrame || frame.client === main) continue;
+		const element = await untilAborted(signal, () => frame.frameElement());
+		const box = await untilAborted(signal, () => element?.boundingBox() ?? Promise.resolve(null)).finally(() =>
+			element?.dispose().catch(() => undefined),
+		);
+		inFrame =
+			box !== null &&
+			[start, end].some(
+				point =>
+					point.x >= box.x && point.x < box.x + box.width && point.y >= box.y && point.y < box.y + box.height,
+			);
+	}
+	if (!inFrame) return await dragBetween(page, start, end, signal);
+	await whileDrawingForInput(page, signal, async () => {
+		await awaitDrawnFrames(page, label, signal);
+		await dragBetween(page, start, end, signal);
+	});
+}
+
+/**
+ * Scroll `handle` into view, then run `act` at a point on it that `pick` accepts once the element's box holds still
+ * across two looks. Between the looks, a same-process element waits 16 ms. An element in a cross-process frame waits
+ * for the page to draw ({@link awaitDrawnFrames}) with the page made to draw, and `act` sends its input inside that
+ * drawing window ({@link whileDrawingForInput}), so a point whose box held still across a drawn frame is where
+ * Chrome's last frame puts it when the input goes.
+ */
+async function atStablePoint<T>(
 	handle: ElementHandle,
 	label: string,
 	signal: AbortSignal | undefined,
-	options: ClickAtOptions,
-): Promise<ClickPoint> {
+	pick: (box: BoundingBox | null) => Promise<PointerPick>,
+	act: (target: ClickTarget) => Promise<T>,
+): Promise<T> {
 	await untilAborted(signal, () =>
 		handle.evaluate(el => {
 			const element = el as unknown as PageElement;
 			element.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
 		}),
 	);
+	if (!inCrossProcessFrame(handle)) {
+		const point = await stablePoint(handle, label, signal, pick, () => untilAborted(signal, () => Bun.sleep(16)));
+		return await act({ ...point, hidden: false });
+	}
+	const page = handle.frame.page();
+	return await whileDrawingForInput(page, signal, async () => {
+		let hidden = false;
+		const point = await stablePoint(handle, label, signal, pick, async () => {
+			hidden = (await awaitDrawnFrames(page, label, signal)) === "hidden";
+			if (hidden) await untilAborted(signal, () => Bun.sleep(16));
+		});
+		return await act({ ...point, hidden });
+	});
+}
+
+async function stablePoint(
+	handle: ElementHandle,
+	label: string,
+	signal: AbortSignal | undefined,
+	pick: (box: BoundingBox | null) => Promise<PointerPick>,
+	betweenLooks: () => Promise<void>,
+): Promise<ClickPoint> {
 	let previous = await untilAborted(signal, () => handle.boundingBox());
 	let refusal: string | undefined;
 	try {
 		while (true) {
 			throwIfAborted(signal);
-			await untilAborted(signal, () => Bun.sleep(16));
+			await betweenLooks();
 			const current = await untilAborted(signal, () => handle.boundingBox());
 			const stable =
 				previous !== null &&
@@ -328,13 +441,12 @@ async function actionableClickPoint(
 				Math.abs(previous.y - current.y) < 0.5 &&
 				Math.abs(previous.width - current.width) < 0.5 &&
 				Math.abs(previous.height - current.height) < 0.5;
-			const result = await isClickActionable(handle, signal, options);
-			// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
-			if (stable && result.ok && current) return { x: current.x + result.x, y: current.y + result.y };
+			const result = await pick(current);
+			if (stable && result.ok) return { x: result.x, y: result.y };
 			if (stable && !result.ok && result.coveredBy) {
 				throw new ToolError(`${label} blocked: covered by ${result.coveredBy}`);
 			}
-			refusal = result.ok ? "still moving" : result.coveredBy ? `covered by ${result.coveredBy}` : result.reason;
+			refusal = result.ok ? "still moving" : result.refusal;
 			previous = current;
 			await untilAborted(signal, () => Bun.sleep(34));
 		}
@@ -344,12 +456,65 @@ async function actionableClickPoint(
 	}
 }
 
+/** A click's pick: a point the element would get a click at, not covered ({@link isClickActionable}). */
+function clickPick(handle: ElementHandle, signal: AbortSignal | undefined, options: ClickAtOptions) {
+	return async (box: BoundingBox | null): Promise<PointerPick> => {
+		const result = await isClickActionable(handle, signal, options);
+		if (!result.ok) {
+			return {
+				ok: false,
+				refusal: result.coveredBy ? `covered by ${result.coveredBy}` : result.reason,
+				coveredBy: result.coveredBy,
+			};
+		}
+		// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
+		return box ? { ok: true, x: box.x + result.x, y: box.y + result.y } : { ok: false, refusal: "not rendered" };
+	};
+}
+
+/**
+ * Move the pointer onto `handle`. An element in a cross-process frame is hovered at the centre of its box once the box
+ * holds still across a drawn frame, with the move sent inside the drawing window ({@link atStablePoint}): Chrome
+ * routes a pointer move by the page's last drawn frame as it does a press, and a move has no delivery check to catch
+ * a miss. As Puppeteer's hover, it asks only for a box, not for a clickable element: a control drawn at `opacity:0`
+ * until hovered is hovered. Any other element is hovered by Puppeteer's `hover` (`fallback`).
+ */
+export async function hoverElement(
+	handle: ElementHandle,
+	label: string,
+	signal: AbortSignal | undefined,
+	fallback: () => Promise<void>,
+): Promise<void> {
+	if (!inCrossProcessFrame(handle)) return await untilAborted(signal, fallback);
+	const boxCentre = async (box: BoundingBox | null): Promise<PointerPick> =>
+		box && box.width >= 1 && box.height >= 1
+			? { ok: true, x: box.x + box.width / 2, y: box.y + box.height / 2 }
+			: { ok: false, refusal: "no box" };
+	await atStablePoint(handle, label, signal, boxCentre, point =>
+		untilAborted(signal, () => handle.frame.page().mouse.move(point.x, point.y)),
+	);
+}
+
 /**
  * Click an element only after verifying the dispatched point is not occluded, then confirm the browser
  * delivered the click to it: the target got the `mousedown` or `click` (a label's forwarded `click` counts
  * for its control), or the page consumed its `pointerdown` with `preventDefault()`, which suppresses the
  * mouse events after it. A disabled control gets only an unconsumed `pointerdown` and an inert subtree
  * nothing, so a click the page never saw fails instead of reporting success.
+ *
+ * Chrome sends a press to the frame that the hit-test data of the page's last drawn frame puts at the point
+ * (crbug.com/1334119). An element in a cross-process frame that appeared or moved since then is not there yet
+ * for Chrome: the press goes to the embedding page (its `<iframe>` element) and the element never sees it. A
+ * background tab may draw only about once a second. So for such an element the click's two looks at its box
+ * have the page draw between them, and it presses only at a point whose box held still across a drawn frame,
+ * before the cast that makes the page draw stops (see {@link atStablePoint}). A visible page that draws nothing
+ * for {@link CROSS_PROCESS_FRAME_WAIT_MS}, timed here, not by a timer in the page, fails with a named error and
+ * nothing is pressed.
+ *
+ * Known limit: a hidden page (a background tab of a windowed Chrome, a minimized window) draws no frames and runs
+ * no animation frames, so the click presses there as it did before this wait. Whether Chrome routes such a press by
+ * stale positions, and whether a screencast frame would make them fresh, has no reproduction yet. An undelivered
+ * click on a hidden page says so.
  */
 export async function clickElement(
 	handle: ElementHandle,
@@ -357,7 +522,30 @@ export async function clickElement(
 	signal?: AbortSignal,
 	options: ClickAtOptions = {},
 ): Promise<void> {
-	const point = await actionableClickPoint(handle, label, signal, options);
+	const { delivered, hidden } = await atStablePoint(
+		handle,
+		label,
+		signal,
+		clickPick(handle, signal, options),
+		async point => ({ delivered: await pressWatched(handle, point, signal, options), hidden: point.hidden }),
+	);
+	if (!delivered) {
+		throw new ToolError(
+			hidden
+				? `${label}: the browser did not deliver the click to the element; the page is hidden, so it draws no frames and Chrome may have routed the press into its cross-site frame by stale positions (or the element is disabled or inert)`
+				: `${label}: the browser did not deliver the click to the element (disabled or inert)`,
+		);
+	}
+}
+
+/** Press at `point` and report whether `handle`'s element got the click (see {@link clickElement}). */
+async function pressWatched(
+	handle: ElementHandle,
+	point: ClickPoint,
+	signal: AbortSignal | undefined,
+	options: ClickAtOptions,
+): Promise<boolean> {
+	const page = handle.frame.page();
 	const watch = await untilAborted(signal, () =>
 		handle.evaluateHandle(el => {
 			interface InputEvent {
@@ -399,7 +587,7 @@ export async function clickElement(
 		}),
 	);
 	try {
-		await clickPoint(handle.frame.page(), point.x, point.y, options, signal);
+		await clickPoint(page, point.x, point.y, options, signal);
 	} catch (error) {
 		// The page may be stuck; tidy up without waiting on it.
 		void watch
@@ -420,9 +608,7 @@ export async function clickElement(
 		return true;
 	});
 	await watch.dispose().catch(() => undefined);
-	if (!delivered) {
-		throw new ToolError(`${label}: the browser did not deliver the click to the element (disabled or inert)`);
-	}
+	return delivered;
 }
 
 /**

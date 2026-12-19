@@ -59,6 +59,28 @@ const server = Bun.serve({
 				{ headers },
 			);
 		}
+		if (pathname === "/moving-pad") {
+			// The cross-site frame of /moving-frame: hover targets (one drawn at opacity 0 until hovered), and a pad that
+			// records the presses it gets on its body (`data-presses`).
+			return new Response(
+				`<body style="margin: 0"><button id="hover" onmouseover="this.textContent = 'hovered'">Hover me</button>
+<button id="ghost" style="opacity: 0" onmouseover="this.textContent = 'shown'">Ghost</button>
+<div id="pad" style="position: absolute; left: 0; top: 40px; width: 200px; height: 80px; background: #eee"></div>
+<script>for (const type of ["pointerdown", "pointerup"]) addEventListener(type, event => { const { dataset } = document.body; dataset.presses = (dataset.presses ? dataset.presses + "," : "") + type + ":" + event.target.id; }, true);</script></body>`,
+				{ headers },
+			);
+		}
+		if (pathname === "/moving-frame") {
+			// localhost under 127.0.0.1: the frame runs in its own process. View transitions draw their end at once.
+			const pad = `http://localhost:${new URL(request.url).port}/moving-pad`;
+			return new Response(
+				`<style>::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none }</style>
+<iframe id="frame" style="position: absolute; left: 10px; top: 10px; width: 300px; height: 150px" src="${pad}"></iframe>
+<div id="top-pad" style="position: absolute; left: 400px; top: 10px; width: 200px; height: 80px; background: #ddd"></div>
+<script>for (const type of ["pointerdown", "pointerup"]) document.getElementById("top-pad").addEventListener(type, () => { const { dataset } = document.body; dataset.presses = (dataset.presses ? dataset.presses + "," : "") + type; });</script>`,
+				{ headers },
+			);
+		}
 		return new Response(
 			`<!doctype html><title>${pathname}</title><body data-path="${pathname}">${iframe}<script>
 				sessionStorage.setItem('loads', String(Number(sessionStorage.getItem('loads') || 0) + 1));
@@ -447,6 +469,98 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, dialogs, and t
 			"textbox:Card",
 			"button:Pay",
 		]);
+	}, 30_000);
+
+	// Moves /moving-frame's frame inside a view transition: the page draws nothing for 600 ms while its layout has the
+	// frame at its new place, so Chrome's last drawn frame keeps the frame where it was (see clickElement).
+	const MOVE_FRAME = `await tab.evaluate(() => new Promise(moved => document.startViewTransition(() => {
+	document.getElementById("frame").style.top = "300px";
+	moved();
+	return new Promise(drawn => setTimeout(drawn, 600));
+})));`;
+
+	test("hovers an element of a cross-site frame that moved after the page last drew", async () => {
+		const invoke = createHost();
+		await invoke({ action: "open", name: "moving-hover", url: `${baseUrl}/moving-frame` });
+		expect(
+			valueOf(
+				await invoke({
+					action: "run",
+					name: "moving-hover",
+					code: `const { elements } = await tab.observe();
+const target = elements.find(element => element.name === "Hover me");
+${MOVE_FRAME}
+await (await tab.id(target.id)).hover();
+return await (await tab.frame("#frame")).text("#hover");`,
+				}),
+			),
+		).toBe("hovered");
+	}, 30_000);
+
+	test("drags by coordinates inside a cross-site frame that moved after the page last drew", async () => {
+		const invoke = createHost();
+		await invoke({ action: "open", name: "moving-drag", url: `${baseUrl}/moving-frame` });
+		expect(
+			valueOf(
+				await invoke({
+					action: "run",
+					name: "moving-drag",
+					code: `${MOVE_FRAME}
+// Inside the pad at the frame's new place: its 2 px border, then the pad's top 40 px down.
+const from = await tab.evaluate(() => {
+	const box = document.getElementById("frame").getBoundingClientRect();
+	return { x: box.x + 2 + 100, y: box.y + 2 + 80 };
+});
+await tab.drag(from, { x: from.x + 50, y: from.y });
+return await (await tab.frame("#frame")).attr("body", "data-presses");`,
+				}),
+			),
+		).toBe("pointerdown:pad,pointerup:pad");
+	}, 30_000);
+
+	test("hovers a cross-site frame's control drawn at opacity 0 until hovered, as Puppeteer's hover does", async () => {
+		const invoke = createHost();
+		await invoke({ action: "open", name: "ghost-hover", url: `${baseUrl}/moving-frame` });
+		expect(
+			valueOf(
+				await invoke({
+					action: "run",
+					name: "ghost-hover",
+					code: `const { elements } = await tab.observe();
+const target = elements.find(element => element.name === "Ghost");
+await (await tab.id(target.id)).hover();
+return await (await tab.frame("#frame")).text("#ghost");`,
+				}),
+			),
+		).toBe("shown");
+	}, 30_000);
+
+	test("drags in the top page of a page with a cross-site frame without waiting for the page to draw", async () => {
+		const invoke = createHost();
+		await invoke({ action: "open", name: "top-drag", url: `${baseUrl}/moving-frame` });
+		expect(
+			valueOf(
+				await invoke({
+					action: "run",
+					name: "top-drag",
+					// For 3 s the page draws a frame only every 0.8 s, each one held up by a busy main thread: two drawn frames
+					// take longer than the 1.5 s bound, so a drag that waited for them would fail; a drag outside the frame
+					// does not wait.
+					code: `await tab.evaluate(() => {
+	const until = Date.now() + 3000;
+	const busy = () => {
+		if (Date.now() > until) return;
+		const end = Date.now() + 800;
+		while (Date.now() < end);
+		requestAnimationFrame(busy);
+	};
+	requestAnimationFrame(busy);
+});
+await tab.drag({ x: 450, y: 50 }, { x: 500, y: 50 });
+return await tab.attr("body", "data-presses");`,
+				}),
+			),
+		).toBe("pointerdown,pointerup");
 	}, 30_000);
 
 	test("lists managed tabs with live metadata", async () => {

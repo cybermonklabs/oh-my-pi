@@ -107,18 +107,25 @@ describe("browser handle enrichment — guarded actions", () => {
 	// handle.click() resolves a stable, unoccluded click point (boundingBox + the
 	// actionability probe), watches for the page receiving it, and then dispatches
 	// through the page mouse, so a stub stands in for those seams rather than a
-	// raw `click` method. The watch reports the click as delivered.
+	// raw `click` method. The watch reports the click as delivered. The element's
+	// frame shares the main frame's session, as a same-process element does.
 	/** A clickable handle whose page's mouse press is `mousePress`; the move before it and the release succeed. */
-	const clickableStub = (mousePress: () => Promise<void>, extra: Record<string, unknown> = {}): ElementHandle =>
-		({
+	const clickableStub = (mousePress: () => Promise<void>, extra: Record<string, unknown> = {}): ElementHandle => {
+		const client = {};
+		const page = {
+			mouse: { move: async () => {}, down: mousePress, up: async () => {} },
+			mainFrame: () => ({ client }),
+		};
+		return {
 			boundingBox: async () => ({ x: 10, y: 10, width: 20, height: 20 }),
 			evaluate: async () => ({ ok: true, x: 20, y: 20 }),
 			evaluateHandle: async () => ({ evaluate: async () => true, dispose: async () => {} }),
-			frame: { page: () => ({ mouse: { move: async () => {}, down: mousePress, up: async () => {} } }) },
+			frame: { client, page: () => page },
 			type: async () => {},
 			dispose: async () => {},
 			...extra,
-		}) as unknown as ElementHandle;
+		} as unknown as ElementHandle;
+	};
 
 	it("fails a stalled handle.click() fast with a named error instead of hanging", async () => {
 		const stalled = Promise.withResolvers<void>();

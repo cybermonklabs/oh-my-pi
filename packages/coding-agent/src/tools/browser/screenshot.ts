@@ -5,7 +5,6 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { CDPSession, ElementHandle, ElementScreenshotOptions, Page } from "puppeteer-core";
 import type { ScreenshotArea } from "../../utils/image-resize";
 import { encodeRawPng } from "../../utils/png-encode";
-import { untilAbortedOrReleased } from "./op-timeouts";
 
 /** Options accepted by tab.screenshot(). */
 export interface ScreenshotOptions {
@@ -128,35 +127,149 @@ export function screenshotQuality(opts: ScreenshotOptions): number | undefined {
 	return opts.quality;
 }
 
+/** What a wait for the page's main frame to draw saw: frames, a hidden document, or no frame within its bound. */
+export type RenderFrameWait = "drew" | "hidden" | "stalled";
+
 /**
- * Let pending style and layout changes paint before a capture. A hidden page (a
- * background tab, a minimized or fully covered window) runs no animation frames,
- * so the wait ends at once there, or as soon as the page turns hidden mid-wait.
+ * Let pending style and layout changes paint: wait for `frames` animation frames of the page's main frame (one
+ * before a capture). A hidden page (a background tab, a minimized or fully covered window) runs no animation frames,
+ * so the wait ends at once there, or as soon as the page turns hidden mid-wait, and the result is `"hidden"`. With
+ * `boundMs`, the wait ends after that long on this side, also when the page's main thread is blocked and answers
+ * nothing, and the result is `"stalled"`; the page-side wait is then left to end on its own.
  */
-async function waitForRenderFrame(page: Page, signal: AbortSignal | undefined): Promise<void> {
-	await untilAborted(signal, () =>
-		page.evaluate(
-			() =>
-				new Promise<void>(resolve => {
-					const pageGlobal = globalThis as unknown as {
-						document: {
-							visibilityState: string;
-							addEventListener(type: string, listener: () => void): void;
-							removeEventListener(type: string, listener: () => void): void;
-						};
-						requestAnimationFrame(callback: () => void): number;
+export async function waitForRenderFrame(
+	page: Page,
+	signal: AbortSignal | undefined,
+	options: { frames?: number; boundMs?: number } = {},
+): Promise<RenderFrameWait> {
+	const frames = page.evaluate(
+		(count: number) =>
+			new Promise<"drew" | "hidden">(resolve => {
+				const pageGlobal = globalThis as unknown as {
+					document: {
+						visibilityState: string;
+						addEventListener(type: string, listener: () => void): void;
+						removeEventListener(type: string, listener: () => void): void;
 					};
-					const { document } = pageGlobal;
-					if (document.visibilityState === "hidden") return resolve();
-					const done = (): void => {
-						document.removeEventListener("visibilitychange", done);
-						resolve();
-					};
-					document.addEventListener("visibilitychange", done);
-					pageGlobal.requestAnimationFrame(done);
-				}),
-		),
+					requestAnimationFrame(callback: () => void): number;
+				};
+				const { document } = pageGlobal;
+				if (document.visibilityState === "hidden") return resolve("hidden");
+				const finish = (outcome: "drew" | "hidden"): void => {
+					document.removeEventListener("visibilitychange", hidden);
+					resolve(outcome);
+				};
+				const hidden = (): void => finish("hidden");
+				document.addEventListener("visibilitychange", hidden);
+				let left = count;
+				const frame = (): void => {
+					if (--left > 0) pageGlobal.requestAnimationFrame(frame);
+					else finish("drew");
+				};
+				pageGlobal.requestAnimationFrame(frame);
+			}),
+		options.frames ?? 1,
 	);
+	const boundMs = options.boundMs;
+	if (boundMs === undefined) return await untilAborted(signal, () => frames);
+	frames.catch(() => {});
+	const stalled = Promise.withResolvers<"stalled">();
+	const timer = setTimeout(() => stalled.resolve("stalled"), boundMs);
+	try {
+		return await untilAborted(signal, () => Promise.race([frames, stalled.promise]));
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * The one screencast of a page that this process's helpers share. Over the omp relay every session of a tab shares
+ * one Chrome debugger attachment, and there a `Page.startScreencast` replaces the running cast's settings and a
+ * `Page.stopScreencast` ends it for every session; detaching a session leaves the cast running. A drawing helper that
+ * started and stopped a cast of its own would take over a recording's cast and then end it. So drawing helpers
+ * ({@link whileDrawing}) share one 1×1 cast, which the first starts and the last stops, and a recording owns the
+ * page's cast from the moment its own cast has started ({@link recordingCastStarted}) until it ends
+ * ({@link endRecordingCast}): its cast keeps the page drawing, and no drawing cast starts or stops meanwhile. A
+ * recording that asked for the cast ({@link beginRecordingCast}) but has not started yet leaves the drawing cast as
+ * it is, so a recording that fails to start leaves it to be stopped by its helpers. Casts of other processes on the
+ * same tab are not seen here.
+ */
+interface PageCast {
+	/** Drawing helpers running now. */
+	draws: number;
+	/** Recordings that asked for the page's cast and have not ended. */
+	recordings: number;
+	/** The session of the drawing cast, while the page's cast is believed to be it. */
+	session?: CDPSession;
+	/** Starts and stops in order, so no stop overtakes a later start. */
+	queue: Promise<void>;
+}
+
+/** Longest one screencast command may go unanswered before the page's cast queue moves on without it. */
+const CAST_COMMAND_MS = 5_000;
+
+const pageCasts = new WeakMap<Page, PageCast>();
+
+function pageCast(page: Page): PageCast {
+	let cast = pageCasts.get(page);
+	if (!cast) {
+		cast = { draws: 0, recordings: 0, queue: Promise.resolve() };
+		pageCasts.set(page, cast);
+	}
+	return cast;
+}
+
+/** A cast command that got no answer within {@link CAST_COMMAND_MS}: it may still take effect. */
+class CastCommandTimeout extends Error {}
+
+/** `command`, rejected with {@link CastCommandTimeout} once it has gone {@link CAST_COMMAND_MS} unanswered. */
+async function castCommand<T>(command: Promise<T>, what: string): Promise<T> {
+	command.catch(() => {});
+	const expired = Promise.withResolvers<never>();
+	const timer = setTimeout(
+		() => expired.reject(new CastCommandTimeout(`${what} got no answer within ${CAST_COMMAND_MS}ms`)),
+		CAST_COMMAND_MS,
+	);
+	try {
+		return await Promise.race([command, expired.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Queue `step` after every earlier change of `page`'s cast; a step that fails leaves the queue running. */
+function queueCast(cast: PageCast, step: () => Promise<void>): Promise<void> {
+	cast.queue = cast.queue.then(step).catch(error => {
+		logger.debug("Browser screencast change failed", { error: String(error) });
+	});
+	return cast.queue;
+}
+
+/** Start or end the drawing cast to match the page's helpers; resolves once every earlier change has settled. */
+function settlePageCast(page: Page, cast: PageCast): Promise<void> {
+	return queueCast(cast, async () => {
+		if (cast.draws > 0 && cast.recordings === 0 && !cast.session) {
+			let session: CDPSession | undefined;
+			try {
+				session = await castCommand(page.createCDPSession(), "Opening a screencast session");
+				await castCommand(
+					session.send("Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 1, maxHeight: 1 }),
+					"Page.startScreencast",
+				);
+				cast.session = session;
+			} catch (error) {
+				// A start that got no answer may still begin: keep its session, so the cast is stopped in time.
+				if (error instanceof CastCommandTimeout && session) cast.session = session;
+				else await session?.detach().catch(() => undefined);
+				logger.debug("Browser screencast unavailable; going on without it", { error: String(error) });
+			}
+		} else if (cast.draws === 0 && cast.recordings === 0 && cast.session) {
+			const session = cast.session;
+			cast.session = undefined;
+			await castCommand(session.send("Page.stopScreencast"), "Page.stopScreencast").catch(() => undefined);
+			await castCommand(session.detach(), "Detaching the screencast session").catch(() => undefined);
+		}
+	});
 }
 
 /**
@@ -166,31 +279,79 @@ async function waitForRenderFrame(page: Page, signal: AbortSignal | undefined): 
  * a page would wait until the op times out. A DevTools screencast makes Chromium
  * draw the page for capture without showing or activating it and without changing
  * its visibility. A browser that refuses the screencast is captured without it.
+ * The screencast is the page's shared one ({@link PageCast}); while a recording
+ * runs, its cast keeps the page drawing and none is started. With `startBoundMs`,
+ * `capture` runs without the cast once it has not started within that long. The
+ * cast's end is queued when `capture` settles and not waited for.
  */
 export async function whileDrawing<T>(
 	page: Page,
 	signal: AbortSignal | undefined,
 	capture: () => Promise<T>,
+	options: { startBoundMs?: number } = {},
 ): Promise<T> {
-	let session: CDPSession | undefined;
+	const cast = pageCast(page);
+	cast.draws++;
 	try {
-		try {
-			const screencast = await untilAbortedOrReleased(signal, page.createCDPSession(), late => late.detach());
-			session = screencast;
-			await untilAborted(signal, () =>
-				screencast.send("Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 1, maxHeight: 1 }),
-			);
-		} catch (error) {
-			signal?.throwIfAborted();
-			logger.debug("Browser screenshot screencast unavailable; capturing without it", { error: String(error) });
+		const started = settlePageCast(page, cast);
+		const boundMs = options.startBoundMs;
+		if (boundMs === undefined) {
+			await untilAborted(signal, () => started);
+		} else {
+			const late = Promise.withResolvers<void>();
+			const timer = setTimeout(late.resolve, boundMs);
+			try {
+				await untilAborted(signal, () => Promise.race([started, late.promise]));
+			} finally {
+				clearTimeout(timer);
+			}
 		}
 		return await capture();
 	} finally {
-		if (session) {
-			await session.send("Page.stopScreencast").catch(() => undefined);
-			await session.detach().catch(() => undefined);
-		}
+		cast.draws--;
+		void settlePageCast(page, cast);
 	}
+}
+
+/**
+ * Ask for `page`'s cast before a recording starts its own screencast: no drawing cast starts from now until
+ * {@link endRecordingCast}. A drawing cast already running keeps running until {@link recordingCastStarted}.
+ */
+export async function beginRecordingCast(page: Page): Promise<void> {
+	const cast = pageCast(page);
+	cast.recordings++;
+	await settlePageCast(page, cast);
+}
+
+/**
+ * A recording's own screencast has started and replaced the page's cast: a drawing cast's session is let go without
+ * a stop, which would end the recording's cast.
+ */
+export async function recordingCastStarted(page: Page): Promise<void> {
+	const cast = pageCast(page);
+	await queueCast(cast, async () => {
+		const session = cast.session;
+		cast.session = undefined;
+		if (session) await castCommand(session.detach(), "Detaching the screencast session").catch(() => undefined);
+	});
+}
+
+/**
+ * Give `page`'s cast back after a recording ended. `castTouched`: the recording's start reached Chrome or may have,
+ * and its stop has ended the page's cast; a drawing cast that was still the page's is then gone too. A drawing
+ * helper still running starts one again, and a drawing cast with no helper left is stopped.
+ */
+export async function endRecordingCast(page: Page, castTouched: boolean): Promise<void> {
+	const cast = pageCast(page);
+	if (castTouched) {
+		void queueCast(cast, async () => {
+			const session = cast.session;
+			cast.session = undefined;
+			if (session) await castCommand(session.detach(), "Detaching the screencast session").catch(() => undefined);
+		});
+	}
+	cast.recordings = Math.max(0, cast.recordings - 1);
+	await settlePageCast(page, cast);
 }
 
 /**

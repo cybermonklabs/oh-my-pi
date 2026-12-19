@@ -173,10 +173,11 @@ import {
 	clickElement,
 	composedContains,
 	clickQueryHandlerText,
-	dragBetween,
+	dragThroughFrames,
 	fillViaHandle,
 	highlightElement,
 	type HighlightOptions,
+	hoverElement,
 	type InteractionHandle,
 	installCancelledReleaseGuard,
 	keyDown,
@@ -931,6 +932,20 @@ export function toActionableHandle(
 				invalidate,
 			),
 		);
+	const hover = originals.interactive.hover;
+	if (hover) {
+		enriched.hover = () =>
+			guard<void>("handle.hover()", signal =>
+				runGuardedHandleAction(
+					enriched,
+					originals,
+					"handle.hover()",
+					signal,
+					() => hoverElement(enriched, "handle.hover()", signal, async () => void (await hover())),
+					invalidate,
+				),
+			);
+	}
 	const clearFiles = methods.uploadFile;
 	if (uploads) {
 		enriched.uploadFile = async (...filePaths: string[]) => {
@@ -3096,7 +3111,7 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							await untilAborted(sig, () => handle.hover());
+							await hoverElement(handle, `tab.hover(${JSON.stringify(selector)})`, sig, () => handle.hover());
 						} finally {
 							await handle.dispose().catch(() => undefined);
 						}
@@ -3491,7 +3506,7 @@ export class WorkerCore {
 		let end: { x: number; y: number; handle?: ElementHandle } | undefined;
 		try {
 			end = await resolveDragPoint(to, "to");
-			await dragBetween(page, start, end, signal);
+			await dragThroughFrames(page, start, end, "tab.drag()", signal);
 		} finally {
 			if (start.handle) await start.handle.dispose().catch(() => undefined);
 			if (end?.handle) await end.handle.dispose().catch(() => undefined);

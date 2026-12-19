@@ -5,12 +5,15 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import type { BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
+import { clickElement } from "@oh-my-pi/pi-coding-agent/tools/browser/interactions";
 import {
 	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
 	DEFAULT_VIEWPORT,
 	ensureChromiumExecutable,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { createCdpRecordingSource } from "@oh-my-pi/pi-coding-agent/tools/browser/recording";
+import { whileDrawing } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import { acquireBrowser, type BrowserHandle, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
@@ -32,7 +35,7 @@ import {
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
-import puppeteer, { type Browser, type Page } from "puppeteer-core";
+import puppeteer, { type Browser, type ElementHandle, type Page } from "puppeteer-core";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -468,6 +471,17 @@ ${background.replace(defaultPort, `var DEFAULT_PORT = ${port};`)}`,
 
 function chromeTabId(targetId: string): number {
 	return Number(targetId.slice(targetId.lastIndexOf(".") + 1));
+}
+
+/** The pixel width a JPEG's start-of-frame segment states. */
+function jpegWidth(data: Uint8Array): number {
+	for (let at = 2; at + 9 < data.length;) {
+		if (data[at] !== 0xff) throw new Error(`Not a JPEG segment at byte ${at}`);
+		const marker = data[at + 1]!;
+		if (marker >= 0xc0 && marker <= 0xc3) return (data[at + 7]! << 8) | data[at + 8]!;
+		at += 2 + ((data[at + 2]! << 8) | data[at + 3]!);
+	}
+	throw new Error("The JPEG has no start-of-frame segment");
 }
 
 /** Chrome's own view of a tab (`{ active }`), or null once it is closed. */
@@ -1061,6 +1075,79 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			await releaseBrowser(relay, { kill: false });
 			await fixture.close();
 		}
+	}, 60_000);
+
+	/**
+	 * A relay tab of the fixture's `/framed` page, reached through the relay, recording through its own screencast
+	 * while a moving element keeps it drawing. Every session of a relay tab shares one Chrome debugger attachment: a
+	 * screencast that `act` started there would replace the recording's settings, and its stop would end the
+	 * recording's frames. After `act`, the recording must get 5 more frames, all at its own size.
+	 */
+	async function keepsRecordingThrough(act: (page: Page, link: ElementHandle) => Promise<unknown>): Promise<void> {
+		const fixture = await launchRelayFixture();
+		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		if (!("browser" in relay)) throw new Error("Expected relay Chromium");
+		const url = `${fixture.origin}/framed`;
+		try {
+			await (await fixture.browser.newPage()).goto(url);
+			const page = await (await relay.browser.waitForTarget(target => target.url() === url)).page();
+			if (!page) throw new Error("The relay gives no page for the framed tab");
+			await page.evaluate(`document.body.insertAdjacentHTML("beforeend",
+				'<style>@keyframes spin { to { transform: rotate(360deg) } }</style><div style="width: 40px; height: 40px; background: red; animation: spin 0.5s linear infinite"></div>')`);
+			const frame = page.frames().find(candidate => candidate.url().startsWith("http://localhost:"));
+			if (!frame) throw new Error("The framed page has no cross-site frame");
+			expect(frame.client).not.toBe(page.mainFrame().client);
+			await frame.evaluate(
+				`document.querySelector("#report").addEventListener("click", event => event.preventDefault())`,
+			);
+			const link = await frame.waitForSelector("#report", { visible: true });
+			if (!link) throw new Error("Expected the frame's link");
+			const widths: number[] = [];
+			const arrived = { count: 0, next: Promise.withResolvers<void>() };
+			const source = createCdpRecordingSource(page);
+			const viewport = await source.viewport();
+			await source.start({
+				quality: 50,
+				maxWidth: viewport.width,
+				maxHeight: viewport.height,
+				everyNthFrame: 1,
+				onFrame: async recorded => {
+					widths.push(jpegWidth(recorded.data));
+					arrived.count++;
+					arrived.next.resolve();
+					arrived.next = Promise.withResolvers<void>();
+				},
+			});
+			/** Resolves once `count` frames have arrived in all; fails naming how many came within the row's own bound. */
+			const framesArrived = async (count: number) => {
+				const deadline = AbortSignal.timeout(10_000);
+				while (arrived.count < count) {
+					if (deadline.aborted) throw new Error(`The recording got ${arrived.count} of ${count} frames`);
+					await Promise.race([arrived.next.promise, Bun.sleep(100)]);
+				}
+			};
+			try {
+				await framesArrived(2);
+				await act(page, link);
+				const actedAt = arrived.count;
+				await framesArrived(actedAt + 5);
+				expect(new Set(widths)).toEqual(new Set([widths[0]]));
+				expect(widths[0]).toBeGreaterThan(1);
+			} finally {
+				await source.stop();
+			}
+		} finally {
+			await releaseBrowser(relay, { kill: false });
+			await fixture.close();
+		}
+	}
+
+	it("keeps a relay tab's recording running at its size through a click into a cross-site frame", async () => {
+		await keepsRecordingThrough((_page, link) => clickElement(link, "click #report"));
+	}, 60_000);
+
+	it("keeps a relay tab's recording running at its size through a screenshot", async () => {
+		await keepsRecordingThrough(page => whileDrawing(page, undefined, () => page.screenshot()));
 	}, 60_000);
 
 	it("reports each relay download's own file when a later download of the same URL finishes first", async () => {

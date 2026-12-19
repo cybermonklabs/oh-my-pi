@@ -12,6 +12,7 @@ import { buildChangedFrameContactSheetPng, requireMediaBinary, runFfmpeg } from 
 import { resolveToCwd } from "../path-utils";
 import { readPageViewport } from "./launch";
 import type { RunOutput } from "./run-output";
+import { beginRecordingCast, endRecordingCast, recordingCastStarted } from "./screenshot";
 
 const DEFAULT_FPS = 30;
 const DEFAULT_QUALITY = 80;
@@ -279,22 +280,51 @@ export function removeCursorOverlay(): void {
 	state.document.getElementById("__omp_recording_cursor__")?.remove();
 }
 
+/**
+ * The pixel size a JPEG's start-of-frame segment states, or undefined when the bytes hold none. Used to tell a
+ * drawing helper's 1×1 screencast frame from the recording's own (see PageCast in screenshot.ts).
+ */
+function jpegSize(data: Uint8Array): { width: number; height: number } | undefined {
+	for (let at = 2; at + 9 < data.length && data[at] === 0xff;) {
+		const marker = data[at + 1]!;
+		if (marker >= 0xc0 && marker <= 0xc3) {
+			return { height: (data[at + 5]! << 8) | data[at + 6]!, width: (data[at + 7]! << 8) | data[at + 8]! };
+		}
+		at += 2 + ((data[at + 2]! << 8) | data[at + 3]!);
+	}
+	return undefined;
+}
+
 class CdpRecordingSource implements RecordingFrameSource {
 	readonly #page: Page;
 	#session?: CDPSession;
 	#deliver?: (frame: RecordingFrame) => Promise<void>;
+	/** Whether frames of a drawing helper's 1×1 cast are dropped: the recording's own frames are larger. */
+	#dropDrawingFrames = false;
 	#stopping?: Promise<void>;
 	#cursorScriptId?: string;
+	/** Whether this source asked for the page's cast ({@link beginRecordingCast}) and has not given it back. */
+	#holdsCast = false;
+	/** Whether this source's `Page.startScreencast` reached Chrome or may have: then its stop must end the cast. */
+	#castTouched = false;
 
 	readonly #onScreencastFrame = (event: Protocol.Page.ScreencastFrameEvent): void => {
 		const session = this.#session;
 		const deliver = this.#deliver;
 		if (!session || !deliver) return;
-		const timestampMs = typeof event.metadata.timestamp === "number" ? event.metadata.timestamp * 1_000 : Date.now();
 		const ack = (): void => {
 			void session.send("Page.screencastFrameAck", { sessionId: event.sessionId }).catch(() => undefined);
 		};
-		void deliver({ data: Buffer.from(event.data, "base64"), timestampMs }).then(ack, ack);
+		const data = Buffer.from(event.data, "base64");
+		// Over the relay every session hears the tab's frames, and Chrome may still finish a frame of the drawing
+		// cast this recording's start replaced.
+		const size = this.#dropDrawingFrames ? jpegSize(data) : undefined;
+		if (size && size.width <= 1 && size.height <= 1) {
+			ack();
+			return;
+		}
+		const timestampMs = typeof event.metadata.timestamp === "number" ? event.metadata.timestamp * 1_000 : Date.now();
+		void deliver({ data, timestampMs }).then(ack, ack);
 	};
 
 	constructor(page: Page) {
@@ -307,19 +337,32 @@ class CdpRecordingSource implements RecordingFrameSource {
 
 	async start(params: RecordingFrameSourceStartParams, signal?: AbortSignal): Promise<void> {
 		this.#stopping = undefined;
+		this.#castTouched = false;
+		// Before this cast starts: over the relay a drawing helper's cast would share it (see PageCast in screenshot.ts).
+		const began = beginRecordingCast(this.#page);
+		this.#holdsCast = true;
+		await untilAborted(signal, () => began);
 		const session = await untilAborted(signal, () => this.#page.createCDPSession());
 		this.#session = session;
 		this.#deliver = params.onFrame;
+		this.#dropDrawingFrames = params.maxWidth > 1 || params.maxHeight > 1;
 		session.on("Page.screencastFrame", this.#onScreencastFrame);
-		await untilAborted(signal, () =>
-			session.send("Page.startScreencast", {
-				format: "jpeg",
-				quality: params.quality,
-				maxWidth: params.maxWidth,
-				maxHeight: params.maxHeight,
-				everyNthFrame: params.everyNthFrame,
-			}),
-		);
+		const starting = session.send("Page.startScreencast", {
+			format: "jpeg",
+			quality: params.quality,
+			maxWidth: params.maxWidth,
+			maxHeight: params.maxHeight,
+			everyNthFrame: params.everyNthFrame,
+		});
+		try {
+			await untilAborted(signal, () => starting);
+		} catch (error) {
+			// Chrome's refusal changed no cast; a start cut off on its way may still have replaced one.
+			if (signal?.aborted) this.#castTouched = true;
+			throw error;
+		}
+		this.#castTouched = true;
+		await recordingCastStarted(this.#page);
 	}
 
 	async stop(): Promise<void> {
@@ -346,14 +389,24 @@ class CdpRecordingSource implements RecordingFrameSource {
 
 	async #stopSession(): Promise<void> {
 		const session = this.#session;
-		if (!session) return;
+		const touched = this.#castTouched;
 		try {
-			await session.send("Page.stopScreencast");
+			if (!session) return;
+			try {
+				// After a refused start the page's cast is still a drawing helper's: a stop would end it.
+				if (touched) await session.send("Page.stopScreencast");
+			} finally {
+				session.off("Page.screencastFrame", this.#onScreencastFrame);
+				this.#session = undefined;
+				this.#deliver = undefined;
+				await session.detach().catch(() => undefined);
+			}
 		} finally {
-			session.off("Page.screencastFrame", this.#onScreencastFrame);
-			this.#session = undefined;
-			this.#deliver = undefined;
-			await session.detach().catch(() => undefined);
+			this.#castTouched = false;
+			if (this.#holdsCast) {
+				this.#holdsCast = false;
+				await endRecordingCast(this.#page, touched);
+			}
 		}
 	}
 }

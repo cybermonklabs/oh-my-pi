@@ -22,6 +22,7 @@ import {
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import type { ElementHandle, Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 import { holdHeadlessBrowserForFile } from "./held-browser";
@@ -1763,6 +1764,150 @@ document.getElementById("menu-item").addEventListener("pointerdown", event => {
 			await page.close().catch(() => undefined);
 			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
 		}
+	}, 30_000);
+
+	/**
+	 * A page with a cross-site frame (localhost under 127.0.0.1, so Chrome runs it in its own process) holding a link,
+	 * for clicks into that frame. The parent counts the presses it gets itself (`data-presses` on its root). `moveFrame(holdMs)`
+	 * moves the frame inside a view transition: the page then draws nothing until its own `holdMs` timer ends the
+	 * transition, while its script runs and its layout has the frame at its new place, so Chrome's last drawn frame
+	 * keeps the frame where it was. Its transition animations are off, so the frame is drawn at once when it ends.
+	 */
+	async function withCrossSiteFrame(
+		run: (page: Page, link: ElementHandle, moveFrame: (holdMs: number) => Promise<void>) => Promise<void>,
+	): Promise<void> {
+		const html = { headers: { "Content-Type": "text/html" } };
+		const server = Bun.serve({
+			port: 0,
+			fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname === "/child") {
+					// The frame's document counts the presses and clicks its link gets (`data-presses` on its root).
+					return new Response(
+						`<a id="report" href="#" onclick="event.preventDefault()">Report</a>
+<script>document.documentElement.dataset.presses = "0"; for (const type of ["pointerdown", "click"]) document.getElementById("report").addEventListener(type, () => { document.documentElement.dataset.presses = String(Number(document.documentElement.dataset.presses) + 1); });</script>`,
+						html,
+					);
+				}
+				return new Response(
+					`<style>::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none }</style>
+<iframe id="frame" style="position: absolute; left: 10px; top: 10px" src="http://localhost:${url.port}/child"></iframe>
+<script>document.documentElement.dataset.presses = "0"; addEventListener("pointerdown", () => { document.documentElement.dataset.presses = String(Number(document.documentElement.dataset.presses) + 1); }, true);</script>`,
+					html,
+				);
+			},
+		});
+		const browserHandle = await acquireHeldHeadless();
+		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
+		const page = await browserHandle.browser.newPage();
+		try {
+			await page.goto(`http://127.0.0.1:${server.port}/parent`);
+			const frame = await (await page.$("#frame"))?.contentFrame();
+			if (!frame) throw new Error("Expected the cross-site frame");
+			expect(frame.client).not.toBe(page.mainFrame().client);
+			const link = await frame.waitForSelector("#report", { visible: true });
+			if (!link) throw new Error("Expected the frame's link");
+			const moveFrame = (holdMs: number) =>
+				page.evaluate(
+					hold =>
+						new Promise<void>(moved => {
+							const doc = (globalThis as unknown as { document: unknown }).document as {
+								startViewTransition(update: () => Promise<void>): unknown;
+								getElementById(id: string): { style: { top: string } };
+							};
+							doc.startViewTransition(() => {
+								doc.getElementById("frame").style.top = "300px";
+								moved();
+								return new Promise(drawn => setTimeout(drawn, hold));
+							});
+						}),
+					holdMs,
+				);
+			try {
+				await run(page, link, moveFrame);
+			} finally {
+				await link.dispose();
+			}
+		} finally {
+			await page.close().catch(() => undefined);
+			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
+			server.stop(true);
+		}
+	}
+
+	test("clicks into a cross-site frame that moved after the page last drew", async () => {
+		// The page draws again 600 ms after the move, well inside the click's 1,500 ms wait for a drawn frame; the test
+		// cannot see that wait, so the page's own timer ends it. Without the wait the press lands on the parent page.
+		await withCrossSiteFrame(async (_page, link, moveFrame) => {
+			await moveFrame(600);
+			expect(await clickElement(link, "click #report").then(() => "clicked")).toBe("clicked");
+		});
+	}, 30_000);
+
+	test("measures a cross-site frame's link again when the frame moves while the click waits for the page to draw", async () => {
+		await withCrossSiteFrame(async (page, link) => {
+			// The click's first wait for an animation frame moves the frame: a point measured before that wait is stale.
+			await page.evaluate(() => {
+				const win = globalThis as unknown as {
+					requestAnimationFrame(callback: () => void): number;
+					document: {
+						startViewTransition(update: () => Promise<void>): unknown;
+						getElementById(id: string): { style: { top: string } };
+					};
+				};
+				const frame = win.requestAnimationFrame.bind(win);
+				let armed = true;
+				win.requestAnimationFrame = callback => {
+					if (armed) {
+						armed = false;
+						win.document.startViewTransition(() => {
+							win.document.getElementById("frame").style.top = "300px";
+							return new Promise(drawn => setTimeout(drawn, 600));
+						});
+					}
+					return frame(callback);
+				};
+			});
+			expect(await clickElement(link, "click #report").then(() => "clicked")).toBe("clicked");
+		});
+	}, 30_000);
+
+	test("sends nothing into a cross-site frame of a visible page that draws no frame, and names why", async () => {
+		await withCrossSiteFrame(async (page, link, moveFrame) => {
+			await moveFrame(3_000);
+			const error = await rejectionOf(clickElement(link, "click #report"));
+			expect(String(error)).toContain(
+				"click #report: the page drew no frame within 1500ms, so Chrome could route input into its cross-site frame by stale positions; nothing was sent",
+			);
+			const presses = (root: unknown) => (root as { dataset: Record<string, string> }).dataset.presses;
+			expect(await page.$eval("html", presses)).toBe("0");
+			expect(
+				await link.evaluate(
+					element =>
+						(element as unknown as { ownerDocument: { documentElement: { dataset: Record<string, string> } } })
+							.ownerDocument.documentElement.dataset.presses,
+				),
+			).toBe("0");
+		});
+	}, 30_000);
+
+	test("clicks into a cross-site frame of a hidden page at once, and names the hidden page when the click misses", async () => {
+		await withCrossSiteFrame(async (page, link, moveFrame) => {
+			// The page draws first, so Chrome has the frame where it is; then it reads as hidden, and a hidden page runs no
+			// animation frames: the click does not wait for any.
+			await page.evaluate(() => {
+				const win = globalThis as unknown as { requestAnimationFrame(callback: () => void): number };
+				return new Promise<void>(drawn => win.requestAnimationFrame(() => win.requestAnimationFrame(drawn)));
+			});
+			await page.evaluate(() => {
+				const { document } = globalThis as unknown as { document: object };
+				Object.defineProperty(document, "visibilityState", { get: () => "hidden" });
+			});
+			expect(await clickElement(link, "click #report").then(() => "clicked")).toBe("clicked");
+			await moveFrame(3_000);
+			const error = await rejectionOf(clickElement(link, "click #report"));
+			expect(String(error)).toContain("did not deliver the click to the element; the page is hidden");
+		});
 	}, 30_000);
 
 	test("skips an off-screen text match that stays clipped once scrolled to", async () => {
