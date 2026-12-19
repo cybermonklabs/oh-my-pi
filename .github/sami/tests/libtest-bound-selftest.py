@@ -1922,6 +1922,40 @@ def main():
         case("config-unknown-form", code not in (0, 101) and "odd.toml:3" in err and not argv_log,
              f"exit {code}, stderr {err.strip()[:120]!r}, binary runs {len(argv_log)}")
 
+        # Each `failed` event the runner writes names its cause in "stopped_by" (for the gvisor-absent
+        # composition's retry reading, which leaves out only an "outer" event of a retry that ended
+        # with 124 or 143): "outer" where SIGTERM stopped the runner, "budget" where the run passed
+        # its run budget, "stall" where libtest reported nothing past a test's silence bound; a
+        # failure libtest reported itself never carries the key. m::bad fails on its own here before
+        # m::stuck's bound stops the binary. Over every run stopped above, too: a runner event always
+        # carries one of the three, and libtest's own events never the key.
+        pf = os.path.join(td, "cause-pids")
+        code, out, err, secs, _ = run(td, {"m::bad": "fail", "m::stuck": "hang"}, [*JSON, "--test-threads", "1"],
+                                      extra={"pids_file": pf})
+        clean_up([pid_of(pf, "binary")])
+        own_evs = events(out)
+
+        def causes(evs):
+            return sorted({e.get("stopped_by", "-") for e in evs if e.get("type") == "test"
+                           and str(e.get("stdout", "")).startswith("libtest-bound:")})
+
+        by_case = dict(stops)
+        want = {"outer-stop": ["outer"], "wall-sigterm": ["outer"], "run-budget-crossed": ["budget"],
+                "hang-named": ["stall"]}
+        got_causes = {k: causes(by_case.get(k, [])) for k in want}
+        own_marked = [e.get("name") for _, evs in [*stops, ("cause", own_evs)] for e in evs
+                      if e.get("type") == "test" and "stopped_by" in e
+                      and not str(e.get("stdout", "")).startswith("libtest-bound:")]
+        unmarked = [(name, e.get("name")) for name, evs in [*stops, ("cause", own_evs)] for e in evs
+                    if str(e.get("stdout", "")).startswith("libtest-bound:") and e.get("type") == "test"
+                    and e.get("stopped_by") not in ("outer", "budget", "stall")]
+        bad_own = [e for e in own_evs if e.get("name") == "m::bad" and e.get("event") == "failed"]
+        case("stopped-by-names-the-cause", got_causes == want and causes(own_evs) == ["stall"] and len(bad_own) == 1
+             and "stopped_by" not in bad_own[0] and not own_marked and not unmarked,
+             f"causes by case {got_causes} (want {want}); here m::stuck {causes(own_evs)}, m::bad's own failure "
+             f"{[sorted(e) for e in bad_own]}; libtest's events with the key {own_marked}; runner events without "
+             f"a cause {unmarked}")
+
         # The runner never writes a result that libtest reported: in the record of every run it
         # stopped above, each event that carries the runner's name is a `failed` of a test whose
         # stdout starts with its note, and no test the runner failed has another result there.

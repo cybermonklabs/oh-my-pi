@@ -40,8 +40,9 @@ counts and drops every byte the binary's processes write after the cutoff. (A bi
 itself has every byte it wrote before it exited taken, whatever the runner's clock reads then.) The
 record then ends: a newline where its last line had none, a line giving the number of bytes dropped
 (where there were any), a `failed` event for each held test, saying why (in a silence stop, how
-long libtest had reported nothing, a grace included),
-written as libtest writes its events, and one suite end. The runner writes no result that libtest
+long libtest had reported nothing, a grace included) and naming its cause in "stopped_by" ("stall",
+"budget" or "outer", for SIGTERM), a key libtest never writes, written as libtest writes its
+events, and one suite end. The runner writes no result that libtest
 reported: a finished test whose event on stdout is not in the record (a child's write cut it, or it
 came after the cutoff) has no event there and is not named, and the suite end's counts then fall
 short of its tests. It runs nothing again: the tests that had not started have no result, and the
@@ -805,21 +806,30 @@ def main(argv):
         # exiting): the record holds every result, and a second suite end would count them twice.
         return 101 if failed_by_runner else 128 + signal.SIGTERM
     waiting = run.held
+    # Each `failed` event of the runner's names its cause in "stopped_by", a key libtest never writes:
+    # "budget" (the run passed its run budget), "outer" (SIGTERM: the caller's bound for the whole
+    # run, or a cancel) or "stall" (libtest reported nothing past a test's silence bound). It exists
+    # for fix/sami-checks-gvisor-absent's composition, whose retry reading leaves out an "outer"
+    # event of a retry that ended with 124 or 143, and only that event.
     for name in sorted(waiting):
         ran, bound = now - waiting[name], per_test.get(name, default)
         if spent is not None:
+            cause = "budget"
             why = (f"{NOTE} the binary had run {spent:.0f} s, past its run budget of {budget} s ({BUDGET}, "
                    f"{os.environ.get('TEST_TARGET') or binary}): libtest had started {name} {ran:.0f} s before "
                    f"and not reported it.\n")
         elif stalled is None:
+            cause = "outer"
             why = (f"{NOTE} SIGTERM stopped the runner (its caller's bound for the whole run, such as Bazel's "
                    f"test timeout, or a cancel), not a bound per test: libtest had started {name} {ran:.0f} s "
                    f"before and not reported it (its bound is {bound} s, .config/nextest.toml).\n")
         else:
+            cause = "stall"
             why = (f"{NOTE} libtest started {name} {ran:.0f} s before the runner stopped the binary, and "
                    f"had reported no test for {stalled:.0f} s, past the bound of each test it had not "
                    f"reported (this one's is {bound} s, .config/nextest.toml).\n")
-        run.record({"type": "test", "name": name, "event": "failed", "exec_time": round(ran, 3), "stdout": why})
+        run.record({"type": "test", "name": name, "event": "failed", "exec_time": round(ran, 3), "stdout": why,
+                    "stopped_by": cause})
     counts = {"ok": 0, "failed": 0, "ignored": 0}
     for e in run.in_record.values():
         counts[e] += 1
