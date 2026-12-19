@@ -10,7 +10,7 @@ const bankId = "test-bank";
 
 function sessionState(stored: HindsightMessage[] = []) {
 	const client = new HindsightApi({ baseUrl: "http://localhost" });
-	spyOn(client, "createBank").mockResolvedValue({});
+	const createBank = spyOn(client, "createBank").mockResolvedValue({});
 	const retain = spyOn(client, "retain").mockResolvedValue({});
 	const session = {
 		sessionId,
@@ -30,7 +30,7 @@ function sessionState(stored: HindsightMessage[] = []) {
 		config: hindsightConfig(),
 		banksSet: new Set(),
 	});
-	return { state, retain };
+	return { state, retain, createBank };
 }
 
 const messages = (...parts: string[]): HindsightMessage[] =>
@@ -92,6 +92,18 @@ describe("Hindsight incremental full-session retention cache", () => {
 			[bankId, firstBlocks.join("\n\n")],
 			[bankId, firstBlocks.join("\n\n")],
 		]);
+	});
+
+	it("names the session it read in a retain that waits for its bank, though the session changes meanwhile", async () => {
+		const { state, retain, createBank } = sessionState();
+		const bank = Promise.withResolvers<Record<string, unknown>>();
+		createBank.mockReturnValueOnce(bank.promise);
+		const sent = state.retainSession(first);
+		state.setSessionId("next-session");
+		bank.resolve({});
+		await sent;
+		expect(retain).toHaveBeenCalledTimes(1);
+		expect(retain.mock.calls[0]?.[2]).toMatchObject({ documentId: sessionId, metadata: { session_id: sessionId } });
 	});
 
 	it("rebuilds when only the retained prefix timestamp changes", async () => {

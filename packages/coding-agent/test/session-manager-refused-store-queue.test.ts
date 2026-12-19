@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
+	isSessionLeaseHeld,
 	MemorySessionStorage,
 	type SessionStorageWriteOptions,
 	type WriteTextAtomicOptions,
@@ -174,6 +175,214 @@ describe("a session the store refused is sent again once another session's write
 		expect({ holds: child.holdsTranscript(), held: heldIds(child) }).toEqual({ holds: false, held: ids });
 		child.releaseRetainedEntries();
 		expect(child.getEntries()).toHaveLength(0);
+	});
+
+	it("a transcript whose close the store refused keeps its session's claim until its held send lands", async () => {
+		const dir = tempDir();
+		const { disk, childDir } = subagentDisk(dir);
+		const child = await openChild(dir, childDir, "Claimed");
+		disk.full = true;
+		child.appendMessage(assistant("Claimed: refused answer"));
+		const ids = await closeRefused(child);
+		const file = child.getSessionFile() as string;
+		// Held: no other writer takes the session before the send.
+		expect(isSessionLeaseHeld(child.getSessionId())).toBe(true);
+
+		disk.full = false;
+		const parent = SessionManager.create(dir.path(), dir.join("main"));
+		parent.appendMessage(assistant("the parent's write lands"));
+		await parent.close();
+
+		expect(storedFile(file)).toEqual(ids);
+		// Sent: the claim goes with the hold.
+		expect(isSessionLeaseHeld(child.getSessionId())).toBe(false);
+	});
+
+	// A switch detaches the session's claim into its handle (takeSessionClaim), and a write before the switch settles
+	// shares that claim back: the held transcript of the close and the switch's handle then hold one claim.
+	for (const settle of ["commits", "rolls back"] as const) {
+		it(`a held transcript keeps the claim it shares with a switch that ${settle} after the refused close`, async () => {
+			const dir = tempDir();
+			const { disk, childDir } = subagentDisk(dir);
+			const child = await openChild(dir, childDir, "Switching");
+			const file = child.getSessionFile() as string;
+			const id = child.getSessionId();
+			const handle = child.takeSessionClaim();
+			expect(handle).toBeDefined();
+			disk.full = true;
+			child.appendMessage(assistant("Switching: refused answer"));
+			const ids = await closeRefused(child);
+			if (settle === "commits") child.commitSessionClaim(handle);
+			else child.restoreSessionClaim(handle, file);
+			// Held: no other writer takes the session before the send.
+			const contender = new FileSessionStorage().claimSession(id, file, { writer: true });
+			contender?.();
+			expect({ held: isSessionLeaseHeld(id), refused: contender === null }).toEqual({ held: true, refused: true });
+
+			disk.full = false;
+			const parent = SessionManager.create(dir.path(), dir.join("main"));
+			parent.appendMessage(assistant("the parent's write lands"));
+			await parent.close();
+
+			expect(storedFile(file)).toEqual(ids);
+			// Sent: the claim goes with the hold.
+			expect(isSessionLeaseHeld(id)).toBe(false);
+		});
+	}
+
+	// A switch admitted before a dispose can take the claim only after the close: AgentSession.switchSession waits for
+	// its advisors between its flush and takeSessionClaim, and the dispose does not wait for that switch.
+	for (const settle of ["commits", "rolls back"] as const) {
+		it(`a held transcript keeps its claim through a switch that takes it after the refused close and ${settle}`, async () => {
+			const dir = tempDir();
+			const { disk, childDir } = subagentDisk(dir);
+			const child = await openChild(dir, childDir, "LateSwitch");
+			const file = child.getSessionFile() as string;
+			const id = child.getSessionId();
+			disk.full = true;
+			child.appendMessage(assistant("LateSwitch: refused answer"));
+			const ids = await closeRefused(child);
+			const handle = child.takeSessionClaim();
+			if (settle === "commits") child.commitSessionClaim(handle);
+			else child.restoreSessionClaim(handle, file);
+			// Held: no other writer takes the session before the send.
+			const contender = new FileSessionStorage().claimSession(id, file, { writer: true });
+			contender?.();
+			expect({ taken: handle !== undefined, held: isSessionLeaseHeld(id), refused: contender === null }).toEqual({
+				taken: true,
+				held: true,
+				refused: true,
+			});
+
+			disk.full = false;
+			const parent = SessionManager.create(dir.path(), dir.join("main"));
+			parent.appendMessage(assistant("the parent's write lands"));
+			await parent.close();
+
+			expect(storedFile(file)).toEqual(ids);
+			// Sent: the claim goes with the hold.
+			expect(isSessionLeaseHeld(id)).toBe(false);
+		});
+	}
+
+	// The whole switch as AgentSession.switchSession runs it once the close is over: it captured the session before the
+	// dispose, takes the claim, loads the target, and on a failure rolls back (restoreSessionClaim, then restoreState).
+	for (const settle of ["rolls back", "commits"] as const) {
+		it(`a held transcript keeps its file, entries and claim through a switch to another session that ${settle} after the refused close`, async () => {
+			const dir = tempDir();
+			const { disk, childDir } = subagentDisk(dir);
+			const target = await openChild(dir, childDir, "Target");
+			const targetFile = target.getSessionFile() as string;
+			await target.close();
+			const child = await openChild(dir, childDir, "Leaving");
+			const file = child.getSessionFile() as string;
+			const id = child.getSessionId();
+			const previous = child.captureState();
+			disk.full = true;
+			child.appendMessage(assistant("Leaving: refused answer"));
+			const ids = await closeRefused(child);
+			const handle = child.takeSessionClaim();
+			const refusal = await child.setSessionFile(targetFile).then(
+				() => undefined,
+				(error: unknown) => String(error),
+			);
+			if (settle === "commits") child.commitSessionClaim(handle);
+			else {
+				child.restoreSessionClaim(handle, previous.sessionFile);
+				child.restoreState(previous);
+			}
+			// Held: the manager stays on its file with the entries the close kept, and no other writer takes it.
+			const contender = new FileSessionStorage().claimSession(id, file, { writer: true });
+			contender?.();
+			expect({
+				refusal,
+				file: child.getSessionFile(),
+				held: heldIds(child),
+				leased: isSessionLeaseHeld(id),
+				refused: contender === null,
+			}).toEqual({
+				refusal: expect.stringContaining("opens no other session"),
+				file,
+				held: ids,
+				leased: true,
+				refused: true,
+			});
+
+			disk.full = false;
+			const parent = SessionManager.create(dir.path(), dir.join("main"));
+			parent.appendMessage(assistant("the parent's write lands"));
+			await parent.close();
+
+			expect(storedFile(file)).toEqual(ids);
+			// Sent: the claim goes with the hold.
+			expect(isSessionLeaseHeld(id)).toBe(false);
+		});
+	}
+
+	// A move admitted before a dispose renames the transcript and only then names the new path; the dispose's close
+	// can come in between.
+	it("a close the store refuses while a move of the session is under way holds the transcript where the move puts it, and sends it there", async () => {
+		const dir = tempDir();
+		const { disk, childDir } = subagentDisk(dir);
+		const child = await openChild(dir, childDir, "Moving");
+		const source = child.getSessionFile() as string;
+		const movedDir = path.join(childDir, "moved");
+		const destination = path.join(movedDir, path.basename(source));
+		const id = child.getSessionId();
+		// The move stops once the transcript is renamed, before it names the new path.
+		const renamed = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const rename = FileSessionStorage.prototype.rename;
+		vi.spyOn(FileSessionStorage.prototype, "rename").mockImplementation(async function (
+			this: FileSessionStorage,
+			from: string,
+			to: string,
+		) {
+			await rename.call(this, from, to);
+			if (from !== source) return;
+			renamed.resolve();
+			await resume.promise;
+		});
+		const moving = child.moveTo(dir.path(), movedDir);
+		await renamed.promise;
+		disk.full = true;
+		child.appendMessage(assistant("Moving: refused answer"));
+		const ids = heldIds(child);
+		child.seal();
+		let closed = false;
+		const closing = child.close().then(
+			() => {
+				closed = true;
+			},
+			(error: unknown) => {
+				closed = true;
+				return error;
+			},
+		);
+		// Let the close run as far as it goes while the move is stopped: to its hold when it does not wait for the move.
+		for (let turn = 0; turn < 2000 && !closed; turn++) await nextTurn();
+		resume.resolve();
+		// A move that confirms the entries recorded while it ran reports the one the full disk refused as its failure;
+		// it has landed either way, as the file below shows.
+		await moving.catch((error: unknown) => expect(error).toMatchObject({ code: "ENOSPC" }));
+		expect(await closing).toBeInstanceOf(Error);
+		expect({ file: child.getSessionFile(), holds: child.holdsTranscript(), leased: isSessionLeaseHeld(id) }).toEqual({
+			file: destination,
+			holds: true,
+			leased: true,
+		});
+
+		disk.full = false;
+		const parent = SessionManager.create(dir.path(), dir.join("main"));
+		parent.appendMessage(assistant("the parent's write lands"));
+		await parent.close();
+
+		expect({ stored: storedFile(destination), source: fs.existsSync(source) }).toEqual({
+			stored: ids,
+			source: false,
+		});
+		// Sent: the claim goes with the hold.
+		expect(isSessionLeaseHeld(id)).toBe(false);
 	});
 
 	for (const refusal of ["read-only", "connection"] as const) {

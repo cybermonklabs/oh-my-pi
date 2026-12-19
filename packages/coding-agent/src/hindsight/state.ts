@@ -730,17 +730,17 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		sourceTimestamp: Date,
 		signal?: AbortSignal,
 	): Promise<void> {
+		// The session is read before the bank is made, as the document id was: a session change meanwhile must not
+		// file this transcript under the next session.
+		const request: RetainRequest = {
+			documentId,
+			transcript,
+			timestamp: sourceTimestamp,
+			metadataSessionId: this.sessionId,
+		};
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		signal?.throwIfAborted();
-		await this.client.retain(this.bankId, transcript, {
-			documentId,
-			context: this.config.retainContext,
-			metadata: { session_id: this.sessionId },
-			tags: this.retainTags,
-			timestamp: sourceTimestamp,
-			async: true,
-			signal,
-		});
+		await this.#postRetain(request, signal);
 	}
 
 	/**

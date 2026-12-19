@@ -1947,6 +1947,8 @@ export class SessionManager {
 	#heldBasis: StoredTranscriptState | undefined;
 	/** The send the store queue started for this session, while it runs (see {@link #sendOnce}). */
 	#storeSend: Promise<void> | undefined;
+	/** Settles once a move of this session (see {@link #moveTo}) has landed or rolled back. */
+	#relocation: Promise<void> | undefined;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
@@ -5079,6 +5081,9 @@ export class SessionManager {
 	}
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
+		// A switch refused while a transcript is held (see #refuseSwitchWhileHeld) changed nothing, and a rollback must
+		// not replace the entries or the file the hold sends.
+		if (this.#heldBasis !== undefined) return;
 		const previousSessionFile = this.#sessionFile;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
@@ -5146,7 +5151,11 @@ export class SessionManager {
 	 */
 	takeSessionClaim(): SessionClaimHandle | undefined {
 		let claim = this.#sessionClaim;
-		if (claim) {
+		if (claim?.release && this.#heldBasis) {
+			// The claim a held transcript keeps (see close) stays with the hold until its send: a switch that takes it
+			// after the close (one admitted before a dispose) shares it with a reference of its own.
+			claim.refs++;
+		} else if (claim) {
 			this.#sessionClaim = undefined;
 			if (!claim.release) {
 				SessionManager.#releaseClaimRef(claim);
@@ -5201,8 +5210,11 @@ export class SessionManager {
 	restoreSessionClaim(previousClaim: SessionClaimHandle | undefined, sessionFile: string | undefined): void {
 		const claim = previousClaim ? this.#switchClaims.get(previousClaim) : undefined;
 		if (previousClaim) this.#switchClaims.delete(previousClaim);
-		SessionManager.#releaseClaimRef(this.#sessionClaim);
-		this.#sessionClaim = undefined;
+		// The claim a held transcript keeps (see close) is the hold's, not one the switch took on its target.
+		if (!this.#heldBasis) {
+			SessionManager.#releaseClaimRef(this.#sessionClaim);
+			this.#sessionClaim = undefined;
+		}
 		if (!claim) return;
 		if (this.#released) {
 			SessionManager.#releaseClaimRef(claim);
@@ -5323,6 +5335,7 @@ export class SessionManager {
 		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		this.#refuseSwitchWhileHeld();
 		const previousSessionFile = this.#sessionFile;
 		const switched: { left?: { id: string; file: string } } = {};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
@@ -5666,6 +5679,8 @@ export class SessionManager {
 				// Writes and recoveries during the load still belong to the outgoing transcript: settle them,
 				// including conflict recovery and claim-loss recovery, before any target state is adopted.
 				await this.#drainBeforeSwitch();
+				// A close that held its transcript while the target loaded keeps this manager on it.
+				this.#refuseSwitchWhileHeld();
 			} catch (error) {
 				loaded.coldStore?.close();
 				throw error;
@@ -6181,6 +6196,7 @@ export class SessionManager {
 		} catch (error) {
 			failure = error;
 		}
+		this.#refuseSwitchWhileHeld();
 		const unsavedAfterDrain =
 			!abandoning &&
 			this.#persist &&
@@ -6477,6 +6493,7 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return undefined;
 
 		await this.#drainAndCloseWriter();
+		this.#refuseSwitchWhileHeld();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		// Read once the drain is over: a write it ran can move the session to a sibling, which is the session
@@ -6648,6 +6665,21 @@ export class SessionManager {
 					`Cannot move session "${file}": the file now holds a different session. Nothing was moved.`,
 				);
 			}
+		};
+		// A sealed session is being closed, and a held one sends its transcript where it is: a move would change the
+		// file under that close or that send.
+		if (this.#released || this.#heldBasis !== undefined) {
+			throw new SessionMoveRefusedError(
+				`Cannot move session "${this.#sessionFile}": it is closing, or its refused close holds the transcript for a later send. Nothing was moved.`,
+			);
+		}
+		const relocation = Promise.withResolvers<void>();
+		this.#relocation = relocation.promise;
+		using _relocationSettles = {
+			[Symbol.dispose]: () => {
+				if (this.#relocation === relocation.promise) this.#relocation = undefined;
+				relocation.resolve();
+			},
 		};
 		if (this.#persist && this.#sessionFile && this.#storage.claimSession) {
 			// Every persisted move rewrites the journal (at least its header cwd),
@@ -7261,6 +7293,9 @@ export class SessionManager {
 			this.#releaseColdStore();
 			return;
 		}
+		// A move admitted before this close renames the file before it adopts the new path: the close writes, and a
+		// refused close holds, the transcript where the move leaves it once it has landed or rolled back.
+		await this.#relocation;
 		let failed = false;
 		try {
 			await this.#closeLocked();
@@ -7289,7 +7324,10 @@ export class SessionManager {
 			// Owner closes revoke claims, including in-flight switches, after the final
 			// publish. An internal appender returns only its valid loan; it does not
 			// close the originating switch. Lost or stopped claims still fail closed.
-			// A later write reclaims the session.
+			// A later write reclaims the session. An owner's held transcript keeps the
+			// session's claim until it is sent (see #unhold), so no other writer takes
+			// the session before that send: a switch handle that shares that claim
+			// (see #shareDetachedSessionClaim) drops only its own reference.
 			if (
 				borrowedClaim &&
 				this.#sessionClaim === borrowedClaim &&
@@ -7297,11 +7335,15 @@ export class SessionManager {
 				!this.#storage.sessionClaimLost?.(this.#leaseId())
 			) {
 				SessionManager.#releaseClaimRef(borrowedClaim);
-			} else {
+				this.#sessionClaim = undefined;
+			} else if (borrowedClaim || !this.#heldBasis) {
 				SessionManager.#giveUpClaim(this.#sessionClaim);
+				this.#sessionClaim = undefined;
 			}
-			this.#sessionClaim = undefined;
-			for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
+			for (const claim of this.#switchClaims.values()) {
+				if (claim === this.#sessionClaim) SessionManager.#releaseClaimRef(claim);
+				else SessionManager.#giveUpClaim(claim);
+			}
 			this.#switchClaims.clear();
 			// SQL storage deletes its lease row after the release, giving up after
 			// 2 s; waiting for it lets a clean exit free the session at once. The
@@ -7478,6 +7520,18 @@ export class SessionManager {
 	}
 
 	/**
+	 * Refuse to leave this session while a close the store refused holds its transcript (see {@link #hold}): the hold
+	 * sends that transcript to this file under this session's claim, so the manager opens no other session and adopts no
+	 * other file until the hold ends. The switch that meets this rolls back, as one on a disposed session does.
+	 */
+	#refuseSwitchWhileHeld(): void {
+		if (this.#heldBasis === undefined) return;
+		throw new Error(
+			`Session ${this.#sessionId} holds the transcript its refused close left for a later send; it opens no other session.`,
+		);
+	}
+
+	/**
 	 * End the hold; a sealed session has nothing left to write, so it drops its
 	 * transcript too, unless its owner sealed it with `keepEntries`.
 	 */
@@ -7488,6 +7542,11 @@ export class SessionManager {
 		// The held transcript was the store's last reader on this closed manager, unless its owner keeps the entries.
 		if (held && !this.#keepsEntries) this.#releaseColdStore();
 		if (this.#released && !this.#keepsEntries && !this.#entriesReleased) this.releaseRetainedEntries();
+		// The claim close kept for the held send goes with the hold.
+		if (held) {
+			SessionManager.#giveUpClaim(this.#sessionClaim);
+			this.#sessionClaim = undefined;
+		}
 	}
 
 	/**
@@ -7540,10 +7599,12 @@ export class SessionManager {
 		}
 		let release: (() => void) | null | undefined;
 		try {
-			// A closed session gave up its claim: take it again for the send, and
-			// leave the transcript to a session that holds it now.
-			release = this.#storage.claimSession?.(this.#sessionId, sessionFile);
-			if (release === null) return this.#dropHeld(sessionFile, "another session owns the file");
+			// A close that kept no claim (an internal appender returns its loan) takes one
+			// again for the send, and leaves the transcript to a session that holds it now.
+			if (!this.#sessionClaim?.release) {
+				release = this.#storage.claimSession?.(this.#sessionId, sessionFile);
+				if (release === null) return this.#dropHeld(sessionFile, "another session owns the file");
+			}
 			// When the close could not read the store, the stored header says whose transcript it holds now.
 			const now = await this.#readStoredTranscript(left.kind === "unread");
 			if (now.state.kind === "unread") return;
@@ -9377,6 +9438,7 @@ export class SessionManager {
 		const branchPath = this.getBranch(leafId);
 		const samplingChange = this.#latestSamplingChange();
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
+		this.#refuseSwitchWhileHeld();
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
 		// Pending Hindsight records stay with the parent; carryRetainPosition writes

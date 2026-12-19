@@ -551,17 +551,21 @@ function isPgBouncerRefusal(message: string): boolean {
 	return message.startsWith(PGBOUNCER_LOGIN_RETRY) || PGBOUNCER_REFUSALS.includes(message);
 }
 
-/** A write conflict and a held publish lock are faults in who writes, never the store refusing. */
+/** A write conflict, a held publish lock and a lost lease are faults in who writes, never the store refusing. */
 function isWriterFault(error: unknown): boolean {
-	return error instanceof SessionWriteConflictError || error instanceof SessionLockError;
+	return (
+		error instanceof SessionWriteConflictError ||
+		error instanceof SessionLockError ||
+		error instanceof SessionLeaseLostError
+	);
 }
 
 /**
  * Whether `error` is the session store refusing a write, as opposed to a fault in the write itself or
  * in who writes. A session keeps its entries in memory through a refusal and writes them once the store
  * accepts writes again (see {@link isSessionStoreOutage} for which refusals other sessions' writes end).
- * A write conflict, a held publish lock, a database permission or schema error, a missing path, and
- * every other error are not refusals. An error that wraps others counts by what it wraps: a failed
+ * A write conflict, a held publish lock, a lost lease, a database permission or schema error, a missing
+ * path, and every other error are not refusals. An error that wraps others counts by what it wraps: a failed
  * repair (an `AggregateError`, such as `SessionPersistenceIndeterminateError`) is a refusal when the
  * store refused one of the writes it met and none of them was a writer's fault, and an uncoded error is
  * a refusal when its `cause` is.

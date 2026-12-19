@@ -11,6 +11,7 @@ import { SessionPersistenceIndeterminateError } from "@oh-my-pi/pi-coding-agent/
 import {
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
+	SessionLeaseLostError,
 	SessionLockError,
 	SessionWriteConflictError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -204,6 +205,13 @@ const cases: Array<[string, unknown, Kind]> = [
 		"a failed repair that also met a write conflict",
 		new SessionPersistenceIndeterminateError(shaped({ code: "ENOSPC" }), [
 			new SessionWriteConflictError("/s.jsonl", 10, 12),
+		]),
+		"none",
+	],
+	[
+		"a failed repair whose publish met a lost lease",
+		new SessionPersistenceIndeterminateError(shaped({ code: "ENOSPC" }), [
+			new SessionLeaseLostError("/s.jsonl", "s"),
 		]),
 		"none",
 	],
