@@ -42,6 +42,13 @@ name: sami rust tests
 on:
   workflow_call:
     inputs:
+      # The calling job's call path, which each job of this file states as its first step
+      # (.github/sami-checks/job-identity.py); a dispatch leaves it empty.
+      sc_call:
+        description: "Leave it empty: the calling job's call path, which a caller sets"
+        required: false
+        default: ""
+        type: string
       # Which job this call runs: linux (rust_test) or macos (rust_test_macos).
       job:
         description: "linux (rust_test) or macos (rust_test_macos)"
@@ -153,6 +160,15 @@ jobs:
       contents: read
       actions: read
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        working-directory: ${{ github.workspace }}
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}sami-rust-test.yml:rust_test"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -726,6 +742,15 @@ jobs:
       contents: read
       actions: read
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        working-directory: ${{ github.workspace }}
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}sami-rust-test.yml:rust_test_macos"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

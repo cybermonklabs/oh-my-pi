@@ -91,84 +91,107 @@ run-name: >-
 
 on:
   workflow_dispatch:
-    inputs: &inputs
-      head:
+    inputs:
+      head: &in_head
         description: "Commit to test: a full 40-character id, pushed to this repository"
         required: true
         type: string
-      base:
+      base: &in_base
         description: "Base commit to test the same way (optional)"
         required: false
         default: ""
         type: string
-      plant:
+      plant: &in_plant
         description: "Plant: a commit (on a scanned scratch branch) whose own change is applied to head (optional)"
         required: false
         default: ""
         type: string
-      platforms:
+      platforms: &in_platforms
         description: "Comma-separated, no spaces: macos, windows, ubuntu"
         required: false
         default: "macos,windows,ubuntu"
         type: string
-      crates:
+      crates: &in_crates
         description: "Comma-separated packages whose tests are built"
         required: false
         default: "omp-shell"
         type: string
-      filter:
+      filter: &in_filter
         description: "nextest filterset selecting the tests"
         required: false
         default: "all()"
         type: string
-      repeat:
+      repeat: &in_repeat
         description: "Runs of the filter per tree, platform and user (nextest stress runs)"
         required: false
         default: "1"
         type: string
-      legs:
+      legs: &in_legs
         description: "Parallel jobs the repeats are split over (each runs the same archive)"
         required: false
         default: "1"
         type: string
-      retries:
+      retries: &in_retries
         description: "nextest retries of a failed test (0: none)"
         required: false
         default: "0"
         type: string
-      flaky_passes:
+      flaky_passes: &in_flaky_passes
         description: "Count a test that passes only on a retry (FLAKY) as a pass"
         required: false
         default: false
         type: boolean
-      timeout_minutes:
+      timeout_minutes: &in_timeout_minutes
         description: "Time bound per test, in minutes (nextest ends the test: TIMEOUT)"
         required: false
         default: "10"
         type: string
-      partitions:
+      partitions: &in_partitions
         description: "Parallel legs that split the selected tests (nextest --partition count:k/N)"
         required: false
         default: "1"
         type: string
-      as_root:
+      as_root: &in_as_root
         description: "Also run the ubuntu legs as root"
         required: false
         default: false
         type: boolean
-      keep_success_output:
+      keep_success_output: &in_keep_success_output
         description: "Keep passing tests' output too (nextest success-output final, and in the JUnit report)"
         required: false
         default: false
         type: boolean
-      skip_bash_install:
+      skip_bash_install: &in_skip_bash_install
         description: "Control: the macOS legs skip the Homebrew bash install, and must read UNKNOWN"
         required: false
         default: false
         type: boolean
-  # A call from another workflow of this repository: the same inputs.
+  # A call from another workflow of this repository: the same inputs, each the dispatch's own (its alias), and
+  # sc_call, the calling job's call path, which each job of this file states as its first step
+  # (.github/sami-checks/job-identity.py). sc_call is no dispatch input: a standalone dispatch's jobs state the fixed
+  # root path platform-checks.yml:<job>, and cannot state a caller.
   workflow_call:
-    inputs: *inputs
+    inputs:
+      sc_call:
+        description: "The calling job's call path"
+        required: false
+        default: ""
+        type: string
+      head: *in_head
+      base: *in_base
+      plant: *in_plant
+      platforms: *in_platforms
+      crates: *in_crates
+      filter: *in_filter
+      repeat: *in_repeat
+      legs: *in_legs
+      retries: *in_retries
+      flaky_passes: *in_flaky_passes
+      timeout_minutes: *in_timeout_minutes
+      partitions: *in_partitions
+      as_root: *in_as_root
+      keep_success_output: *in_keep_success_output
+      skip_bash_install: *in_skip_bash_install
   # GitHub dispatches only a workflow it has seen run, and this file lives off the default
   # branch: a push that changes the tool runs it once, which registers it. That run is the
   # tool's own test: the classifier and scan controls, and the controls on real nextest output
@@ -228,6 +251,14 @@ jobs:
       plant_tree: ${{ steps.trees.outputs.plant_tree }}
       called: ${{ steps.plan.outputs.called }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:plan"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -239,6 +270,28 @@ jobs:
         id: plan
         if: github.event_name != 'push' || inputs.head != ''
         run: python3 .github/platform-checks/pc.py plan >> "$GITHUB_OUTPUT"
+      # The legs the report reads (needs.plan.outputs.legs), for main's runner retry, which judges a leg by its
+      # platform's row only when the plan of its call lists it: one notice, a compact JSON list of [platform, tree,
+      # who, first leg, last leg], one item for each run of consecutive leg numbers (at most 200 legs, so a list of
+      # each leg could pass the runner's 4,096-character cut of a notice).
+      - name: The legs the report reads
+        # The Inputs step's own condition: on the workflow's push trigger with no head there is no plan (and so no
+        # notice), and an empty list would not parse.
+        if: github.event_name != 'push' || inputs.head != ''
+        env:
+          PC_PLANNED: ${{ steps.plan.outputs.legs }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          runs = []
+          for leg in json.loads(os.environ["PC_PLANNED"]):
+              key = [leg["platform"], leg["tree"], leg["who"]]
+              if runs and runs[-1][:3] == key and runs[-1][4] + 1 == leg["leg"]:
+                  runs[-1][4] = leg["leg"]
+              else:
+                  runs.append(key + [leg["leg"], leg["leg"]])
+          print("::notice title=platform plan legs::" + json.dumps(runs, separators=(",", ":")))
+          EOF
       - name: Runner paths
         if: inputs.head != ''
         run: bash .github/platform-checks/tree.sh setup
@@ -266,6 +319,14 @@ jobs:
     cache-mode: none
     timeout-minutes: 20
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:controls"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -300,6 +361,7 @@ jobs:
     # caller's on a call); the test legs there declare none.
     uses: ./.github/workflows/platform-checks-platform.yml
     with:
+      sc_call: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:macos"
       builds: ${{ needs.plan.outputs.builds_macos }}
       legs: ${{ needs.plan.outputs.legs_macos }}
       plant_tree: ${{ needs.plan.outputs.plant_tree }}
@@ -320,6 +382,7 @@ jobs:
     # No cache-mode: as for macos.
     uses: ./.github/workflows/platform-checks-platform.yml
     with:
+      sc_call: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:windows"
       builds: ${{ needs.plan.outputs.builds_windows }}
       legs: ${{ needs.plan.outputs.legs_windows }}
       plant_tree: ${{ needs.plan.outputs.plant_tree }}
@@ -340,6 +403,7 @@ jobs:
     # No cache-mode: as for macos.
     uses: ./.github/workflows/platform-checks-platform.yml
     with:
+      sc_call: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:ubuntu"
       builds: ${{ needs.plan.outputs.builds_ubuntu }}
       legs: ${{ needs.plan.outputs.legs_ubuntu }}
       plant_tree: ${{ needs.plan.outputs.plant_tree }}
@@ -366,6 +430,14 @@ jobs:
       actions: read
       contents: read
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:report"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -438,6 +510,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}platform-checks.yml:cache-prune"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Delete superseded cargo caches of this ref
         run: |
           gh api --paginate "repos/$GH_REPO/actions/caches?key=v0-rust-platform-checks-&ref=$GITHUB_REF&per_page=100" \
