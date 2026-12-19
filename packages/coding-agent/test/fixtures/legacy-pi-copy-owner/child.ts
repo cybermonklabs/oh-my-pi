@@ -426,7 +426,9 @@ class Scenario {
 		results.computedNative = await this.#same(() => call("computedNative"), path);
 		results.cacheKeys = await this.#value(() => {
 			const keys = call("cacheKeys");
-			return Array.isArray(keys) ? keys.filter(key => typeof key === "string" && key.startsWith(this.work)) : keys;
+			if (!Array.isArray(keys)) return keys;
+			// Bun lists the ES records of require.cache in hash order, which differs between two runs of the same calls.
+			return keys.filter(key => typeof key === "string" && key.startsWith(this.work)).sort();
 		});
 		this.#probes.push({ label: as, load: label, results });
 	}
