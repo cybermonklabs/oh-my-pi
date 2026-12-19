@@ -6577,7 +6577,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 	describe("a credential-scoped provider's discovery pass replaces its rows", () => {
 		const provider = "opencode-go";
-		const keys = { a: "s11-account-a-key", b: "s11-account-b-key" };
+		const keys = { a: "s11-account-a-key", b: "s11-account-b-key", c: "s11-account-c-key" };
 		const accountModel = (id: string) =>
 			buildModel({
 				id,
@@ -6771,6 +6771,105 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(timeout).toHaveBeenCalled();
 				expect(accountIds(registry)).toEqual(["s11-account-a"]);
 			} finally {
+				auth.close();
+			}
+		});
+
+		/** The bearer token a list request carries. */
+		const bearer = (input: string | URL | Request, init?: RequestInit) =>
+			(input instanceof Request ? input.headers : new Headers(init?.headers)).get("authorization") ?? "";
+		/** A login to `account`: the store holds its key, then the provider is refreshed. */
+		const logIn = (auth: AuthStorage, account: keyof typeof keys) =>
+			auth.credentials.set(provider, { type: "api_key", key: keys[account], source: "login" });
+
+		test.each(["online", "offline"] as const)(
+			"account B's pass that times out after a login to C landed (%s) lands nothing",
+			async cRefresh => {
+				const { auth, registry } = await accountAListed(["a", "b", "c"], offline);
+				try {
+					await logIn(auth, "b");
+					const reached = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					vi.spyOn(providerDiscovery, "withModelDiscoveryTimeout").mockImplementationOnce(async () => {
+						reached.resolve();
+						await release.promise;
+						throw new Error("model discovery timed out after 15000ms");
+					});
+					const passB = registry.refreshProvider(provider, "online");
+					await reached.promise;
+					await logIn(auth, "c");
+					await registry.refreshProvider(provider, cRefresh);
+					const afterC = accountIds(registry);
+					release.resolve();
+					await passB;
+					expect({ afterC, afterB: accountIds(registry) }).toEqual({
+						afterC: ["s11-account-c"],
+						afterB: ["s11-account-c"],
+					});
+				} finally {
+					auth.close();
+				}
+			},
+		);
+
+		test.each(["fails", "answers"] as const)(
+			"account B's list fetch that hangs past a login to C, then %s, lands nothing",
+			async late => {
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const fetch: FetchImpl = async (input, init) => {
+					if (bearer(input, init).includes(keys.b)) {
+						reached.resolve();
+						await release.promise;
+						if (late === "answers") return Response.json({ data: [{ id: "s11-account-b-live" }] });
+					}
+					throw new Error(`offline: ${String(input)}`);
+				};
+				const { auth, registry } = await accountAListed(["a", "b", "c"], fetch);
+				try {
+					await logIn(auth, "b");
+					const passB = registry.refreshProvider(provider, "online");
+					await reached.promise;
+					await logIn(auth, "c");
+					await registry.refreshProvider(provider, "online");
+					const afterC = accountIds(registry);
+					release.resolve();
+					await passB;
+					expect({ afterC, afterB: accountIds(registry) }).toEqual({
+						afterC: ["s11-account-c"],
+						afterB: ["s11-account-c"],
+					});
+				} finally {
+					release.resolve();
+					auth.close();
+				}
+			},
+		);
+
+		test("account A's list fetch that hangs past a logout, then fails, lands nothing", async () => {
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let hang = false;
+			const fetch: FetchImpl = async (input, init) => {
+				if (hang && bearer(input, init).includes(keys.a)) {
+					reached.resolve();
+					await release.promise;
+				}
+				throw new Error(`offline: ${String(input)}`);
+			};
+			const { auth, registry } = await accountAListed(["a"], fetch);
+			try {
+				hang = true;
+				const passA = registry.refreshProvider(provider, "online");
+				await reached.promise;
+				await auth.credentials.remove(provider);
+				await registry.refreshProvider(provider, "online");
+				const afterLogout = accountIds(registry);
+				release.resolve();
+				await passA;
+				expect({ afterLogout, afterA: accountIds(registry) }).toEqual({ afterLogout: [], afterA: [] });
+			} finally {
+				release.resolve();
 				auth.close();
 			}
 		});

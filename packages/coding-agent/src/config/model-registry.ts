@@ -2875,10 +2875,13 @@ export class ModelRegistry {
 						})),
 					);
 		const generations = new Map(this.#endpointGenerations);
-		const [configuredDiscoveryResults, landedBuiltInDiscovery] = await Promise.all([
+		// The account each credential-scoped provider's answer is read for (`#credentialIdentity`).
+		const identities = new Map<string, string>();
+		const [configuredDiscoveryResults, landed] = await Promise.all([
 			configuredDiscoveriesPromise,
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, generations),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, generations, identities),
 		]);
+		let landedBuiltInDiscovery = landed;
 		// Before merges ran in slices, a pass committed in the step in which its
 		// fetches resolved, so passes committed in the order their fetches resolved.
 		// The commit chain keeps that order: a pass that finishes its merge early
@@ -2945,6 +2948,14 @@ export class ModelRegistry {
 				if (epoch !== this.#compositionEpoch) continue;
 				await earlierCommits;
 				if (epoch !== this.#compositionEpoch) continue;
+				// A credential-scoped answer lands only for the account it was read for: after a login, a logout or
+				// another process's login during the pass, it is another account's, and it lands nothing.
+				const changed = await this.#changedCredentials(identities, touchedProviders);
+				if (epoch !== this.#compositionEpoch) continue;
+				if (changed.size > 0) {
+					landedBuiltInDiscovery = this.#withoutProviders(landedBuiltInDiscovery, changed);
+					continue;
+				}
 				const snapshotChange = this.#commitRuntimeDiscoveries(
 					builtInDiscovery,
 					replacedConfiguredProviders,
@@ -3092,13 +3103,42 @@ export class ModelRegistry {
 		for (const [provider, generation] of this.#endpointGenerations) {
 			if (generation !== (generations.get(provider) ?? 0)) superseded.add(provider);
 		}
-		if (superseded.size === 0) return discovery;
-		const current = (provider: string) => !superseded.has(provider);
+		return this.#withoutProviders(discovery, superseded);
+	}
+
+	/** `discovery` without the answers for `providers`. */
+	#withoutProviders(discovery: BuiltInDiscoveryResult, providers: ReadonlySet<string>): BuiltInDiscoveryResult {
+		if (providers.size === 0) return discovery;
+		const kept = (provider: string) => !providers.has(provider);
 		return {
-			models: discovery.models.filter(model => current(model.provider)),
-			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(current)),
-			replaceRuntimeProviders: new Set([...discovery.replaceRuntimeProviders].filter(current)),
+			models: discovery.models.filter(model => kept(model.provider)),
+			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(kept)),
+			replaceRuntimeProviders: new Set([...discovery.replaceRuntimeProviders].filter(kept)),
 		};
+	}
+
+	/**
+	 * The account a credential-scoped provider's answer belongs to: the cache name of its current credential. An
+	 * expired token still names its account; no credential names none.
+	 */
+	async #credentialIdentity(providerId: string): Promise<string> {
+		return resolveModelCacheProviderId(providerId, {
+			apiKey: await this.#peekApiKeyForProvider(providerId, { includeExpired: true }),
+			baseUrl: this.#descriptorBaseUrl(providerId),
+		});
+	}
+
+	/** The providers among `providers` whose account is no longer the one recorded in `identities`. */
+	async #changedCredentials(
+		identities: ReadonlyMap<string, string>,
+		providers: ReadonlySet<string>,
+	): Promise<Set<string>> {
+		const changed = new Set<string>();
+		for (const provider of providers) {
+			const identity = identities.get(provider);
+			if (identity !== undefined && identity !== (await this.#credentialIdentity(provider))) changed.add(provider);
+		}
+		return changed;
 	}
 
 	#mergeDiscoveredModelMemoized(
@@ -3376,6 +3416,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		generations: ReadonlyMap<string, number>,
+		identities: Map<string, string>,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
@@ -3383,6 +3424,7 @@ export class ModelRegistry {
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
+			identities,
 		);
 		// A credential-scoped provider left with no credential (a logout) gets no manager. The rows it listed
 		// were the signed-out account's: the pass replaces them with nothing, so it offers its catalog rows.
@@ -3498,12 +3540,14 @@ export class ModelRegistry {
 
 	/**
 	 * The managers a built-in discovery pass runs, and the credential-scoped providers it skips because they
-	 * have no credential at all (`signedOut`).
+	 * have no credential at all (`signedOut`). Records in `identities` the account each credential-scoped
+	 * provider's answer is read for.
 	 */
 	async #collectBuiltInModelManagerOptions(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
+		identities: Map<string, string>,
 	): Promise<{ options: ModelManagerOptions<Api>[]; signedOut: string[] }> {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
@@ -3588,6 +3632,15 @@ export class ModelRegistry {
 			if (configuredDiscoveryProviders.has(descriptor.providerId)) return false;
 			return providerFilter ? providerFilter.has(descriptor.providerId) : true;
 		});
+		// Read before the keys resolve: a credential that changes while they do makes the answer another
+		// account's, never the current one's.
+		await Promise.all(
+			standardProviderDescriptors
+				.filter(descriptor => isCredentialScopedModelCacheProvider(descriptor.providerId))
+				.map(async descriptor => {
+					identities.set(descriptor.providerId, await this.#credentialIdentity(descriptor.providerId));
+				}),
+		);
 		const standardProviderKeys = await Promise.all(
 			standardProviderDescriptors.map(async descriptor => {
 				while (sliceExpired()) await nextSlice();
