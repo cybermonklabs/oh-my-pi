@@ -1294,7 +1294,8 @@ impl Process {
 	///
 	/// Each wait ends at its bound by the clock, the time its checks take
 	/// counted: the call returns within `graceful_ms` and `timeout_ms`, plus
-	/// its walks, and up to one tick's checks past each bound. It walks the
+	/// its walks, and past each bound up to one tick's checks, plus the
+	/// wait's first look when that alone outlasts the bound. It walks the
 	/// tree before each wave, and the hard wave also walks the tree of each
 	/// process the polite wave signalled that still runs and has left the
 	/// root's tree. In group mode a tick's checks are a scan of the process
@@ -2173,7 +2174,7 @@ fn tree_ended(root: &Process, descendants: &[Process]) -> bool {
 /// time too, a scan of the process table for a group, and on a loaded machine
 /// with a large process table those scans took many times the sleeps (a 2 s
 /// bound held for 10 s to 57 s). The wait returns at most one tick's checks
-/// after its bound.
+/// after its bound, plus its first look when that alone outlasts the bound.
 ///
 /// With `group` and a positive (or no) timeout, the wait looks at the group
 /// at least once, and each look that finds a live member sends it `resend`:
