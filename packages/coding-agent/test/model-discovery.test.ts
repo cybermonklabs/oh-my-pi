@@ -36,6 +36,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { EVENT_LOOP_SLICE_MS } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
+import { joinWorker } from "./helpers/model-route-rows-thread";
 
 withOfficialVendorEndpoints();
 
@@ -1315,6 +1316,122 @@ describe("ModelRegistry runtime discovery", () => {
 		const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
 		restarted.getAll();
 		expect(restarted.getProviderDiscoveryState("zai")?.models.length).toBeGreaterThan(0);
+	});
+
+	test.each([
+		{ lookup: "a provider-scoped lookup", look: (registry: ModelRegistry) => registry.find("openai", "gpt-4o") },
+		{ lookup: "a full catalog read", look: (registry: ModelRegistry) => registry.getAll() },
+	])("reads the cache of the endpoint a runtime registration moves a provider to, after $lookup", async ({ look }) => {
+		// An earlier session discovered openai at a gateway; its endpoint-scoped cache holds a
+		// model only that gateway lists. This session reads openai once at the vendor's
+		// endpoint, then an extension registers the gateway: the gateway's cached models appear.
+		const gateway = "https://gateway.example/v1";
+		expect(getBundledModel("openai", "gpt-6.3-astra")).toBeUndefined();
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+			return Response.json({ data: [{ id: "openai/gpt-6.3-astra" }] });
+		};
+		// The gateway's cache is named after its address and the configured key. The registration
+		// below configures no key, so the earlier session's key is in its credential store.
+		const earlierAuth = await AuthStorage.create(":memory:");
+		try {
+			earlierAuth.keys.setRuntime("openai", "gateway-key");
+			writeRawModelsJson({ openai: { baseUrl: gateway } });
+			const earlier = new ModelRegistry(earlierAuth, modelsJsonPath, { fetch });
+			await earlier.refreshProvider("openai", "online");
+			expect(earlier.find("openai", "gpt-6.3-astra")?.requestModelId).toBe("openai/gpt-6.3-astra");
+		} finally {
+			earlierAuth.close();
+		}
+
+		writeRawModelsJson({});
+		const offline: FetchImpl = async input => {
+			throw new Error(`Unexpected request: ${String(input)}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline });
+		look(registry);
+		expect(registry.find("openai", "gpt-6.3-astra")).toBeUndefined();
+		registry.registerProvider("openai", { baseUrl: gateway });
+
+		const model = registry.find("openai", "gpt-6.3-astra");
+		expect(model?.requestModelId).toBe("openai/gpt-6.3-astra");
+		expect(model?.baseUrl).toBe(gateway);
+		expect(
+			registry.getAll().some(candidate => candidate.provider === "openai" && candidate.id === "gpt-6.3-astra"),
+		).toBe(true);
+	});
+
+	test.each([
+		{ lookup: "lazy", full: false },
+		{ lookup: "full snapshot", full: true },
+	])("replaces a discovered roster after runtime registration: $lookup", async ({ full }) => {
+		const from = "https://gateway-a.example/v1";
+		const to = "https://gateway-b.example/v1";
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			if (url.origin === new URL(from).origin) return Response.json({ data: [{ id: "gpt-a-only-1" }] });
+			if (url.origin === new URL(to).origin) return Response.json({ data: [{ id: "openai/gpt-6.3-astra" }] });
+			throw new Error(`Unexpected discovery host: ${url.host}`);
+		};
+		writeRawModelsJson({ openai: { baseUrl: to, ...credentials } });
+		await new ModelRegistry(authStorage, modelsJsonPath, { fetch }).refreshProvider("openai", "online");
+		writeRawModelsJson({ openai: { baseUrl: from, ...credentials } });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		await registry.refreshProvider("openai", "online");
+		if (full) registry.getAll();
+		const before = registry.find("openai", "gpt-a-only-1");
+		expect(before?.baseUrl).toBe(from);
+		// The cache is named after the address and the configured key: registering the same key moves nothing.
+		registry.registerProvider("openai", { ...credentials });
+		expect(registry.find("openai", "gpt-a-only-1")).toEqual(before);
+		registry.registerProvider("openai", { baseUrl: to });
+		expect(registry.find("openai", "gpt-a-only-1")).toBeUndefined();
+		const restored = registry.find("openai", "gpt-6.3-astra");
+		expect(restored?.baseUrl).toBe(to);
+		expect(restored?.requestModelId).toBe("openai/gpt-6.3-astra");
+		expect(registry.getAll().some(model => model.provider === "openai" && model.id === "gpt-a-only-1")).toBe(false);
+	});
+
+	test("a mirror reads the cache of the endpoint its owner moves a provider to", async () => {
+		const from = "https://gateway-a.example/v1";
+		const to = "https://gateway-b.example/v1";
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			if (url.origin === new URL(from).origin) return Response.json({ data: [{ id: "gpt-a-only-1" }] });
+			if (url.origin === new URL(to).origin) return Response.json({ data: [{ id: "openai/gpt-6.3-astra" }] });
+			throw new Error(`Unexpected discovery host: ${url.host}`);
+		};
+		writeRawModelsJson({ openai: { baseUrl: to, ...credentials } });
+		await new ModelRegistry(authStorage, modelsJsonPath, { fetch }).refreshProvider("openai", "online");
+		writeRawModelsJson({ openai: { baseUrl: from, ...credentials } });
+		const owner = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		await owner.refreshProvider("openai", "online");
+		const cleanups: Array<() => void | Promise<void>> = [];
+		const unused = () => {
+			throw new Error("This test opens no session");
+		};
+		const link = joinWorker({ onCleanup: cleanup => void cleanups.push(cleanup), session: unused }, owner);
+		try {
+			expect(link.worker.find("openai", "gpt-a-only-1")?.baseUrl).toBe(from);
+			owner.registerProvider("openai", { baseUrl: to });
+			// The owner sends the registration in a microtask.
+			const sent = Promise.withResolvers<void>();
+			queueMicrotask(sent.resolve);
+			await sent.promise;
+			expect(link.toWorker.length).toBeGreaterThan(0);
+			link.deliverToWorker();
+			expect(owner.find("openai", "gpt-6.3-astra")?.baseUrl).toBe(to);
+			expect(link.worker.find("openai", "gpt-a-only-1")).toBeUndefined();
+			expect(link.worker.find("openai", "gpt-6.3-astra")?.baseUrl).toBe(to);
+		} finally {
+			for (const cleanup of cleanups) await cleanup();
+		}
 	});
 
 	test("a redirected provider that pins its own cache id keeps its full roster", async () => {

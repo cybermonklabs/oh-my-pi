@@ -576,16 +576,18 @@ describe("ModelRegistry runtime discovery", () => {
 			const rotated = { ["api" + "Key"]: "rotated-key" };
 			// Composed lazily, and composed whole by an earlier full read.
 			for (const fullSnapshot of [false, true]) {
+				// An endpoint that answered in an earlier pass offers its cached list at once: each pass moves to a new one.
+				const moved = `https://other-gateway-${fullSnapshot ? "full" : "lazy"}.example/v1`;
 				writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
 				const registry = newRegistry(
-					listing({ [GATEWAY]: ["claude-sonnet-4-5"], [OTHER_GATEWAY]: ["claude-gateway-only-4172"] }),
+					listing({ [GATEWAY]: ["claude-sonnet-4-5"], [moved]: ["claude-gateway-only-4172"] }),
 				);
 				if (fullSnapshot) registry.getAll();
 				await registry.refreshProvider("anthropic", "online");
 				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 
 				// Until the new endpoint answers, the catalog is offered, never the old endpoint's list.
-				registry.registerProvider("anthropic", { baseUrl: OTHER_GATEWAY });
+				registry.registerProvider("anthropic", { baseUrl: moved });
 				expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
 				await registry.refreshProvider("anthropic", "online");
 				expect(offered(registry, "anthropic")).toEqual(["claude-gateway-only-4172"]);

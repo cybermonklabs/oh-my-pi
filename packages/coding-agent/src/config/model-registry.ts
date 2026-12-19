@@ -5124,7 +5124,10 @@ export class ModelRegistry {
 		this.#endpointGenerations.set(providerId, (this.#endpointGenerations.get(providerId) ?? 0) + 1);
 	}
 
-	/** Forgets the provider's discovered roster, so its catalog is offered until its discovery answers again. */
+	/**
+	 * Forgets the provider's discovered roster. The next composition reads the cache under the provider's new
+	 * cache name, the new endpoint's last answer, and offers the catalog where that endpoint has none.
+	 */
 	#dropDiscoveredRoster(providerName: string): void {
 		if (this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol)) {
 			this.#cachedDiscoverableModels = this.#cachedDiscoverableModels.filter(
@@ -5136,6 +5139,15 @@ export class ModelRegistry {
 		this.#cachedStandardModelsByProvider.delete(providerName);
 		this.#cachedAuthoritativeProviders.delete(providerName);
 		this.#providerDiscoveryStates.delete(providerName);
+		// The old endpoint's discovery no longer replaces the cached rows, here or in a mirror.
+		this.#replacedCacheProviders.delete(providerName);
+		if (
+			STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(providerName) &&
+			!isCredentialScopedModelCacheProvider(providerName) &&
+			!this.#activeConfiguredDiscoveries().some(provider => provider.provider === providerName)
+		) {
+			this.#pendingStandardCacheProviders.add(providerName);
+		}
 	}
 
 	#applyProviderRegistration(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
