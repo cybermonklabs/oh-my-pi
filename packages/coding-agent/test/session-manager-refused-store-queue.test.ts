@@ -122,7 +122,8 @@ describe("a session the store refused is sent again once another session's write
 			client.writes.splice(0);
 			const parent = SessionManager.create("/cwd", path.resolve("/sessions/main"), storage);
 			parent.appendMessage(assistant("the parent's write lands"));
-			await until(() => client.writes.includes(file), "the child's entries sent after the parent's write");
+			// The send's statement, however many event-loop turns the send takes to reach the store.
+			await client.untilWrites(() => client.writes.includes(file));
 			// The send is on the store's queue now; the drain waits for it to land.
 			await storage.drain();
 
@@ -241,7 +242,8 @@ describe("a session the store refused is sent again once another session's write
 		const parent = SessionManager.create("/cwd", path.resolve("/sessions/main"), storage);
 		for (let landed = 1; landed <= 4; landed++) {
 			parent.appendMessage(assistant(`landed write ${landed}`));
-			await until(() => sends().length >= landed, `the send of landed write ${landed}`);
+			// The send of this landed write reaches the store, however many turns its spooled body takes.
+			await client.untilWrites(() => sends().length >= landed);
 			// The refused send settles in the microtasks after its write failed.
 			await nextTurn();
 		}
@@ -250,7 +252,8 @@ describe("a session the store refused is sent again once another session's write
 		client.refusal = undefined;
 		client.writes.splice(0);
 		parent.appendMessage(assistant("the store accepts writes"));
-		await until(() => sends().length >= 3, "every held transcript sent");
+		// Every held transcript sent: B's send lands and starts C's, and C's starts A's.
+		await client.untilWrites(() => sends().length >= 3);
 		await storage.drain();
 		expect(sends()).toEqual(["B.jsonl", "C.jsonl", "A.jsonl"]);
 		for (const [i, child] of children.entries()) {
