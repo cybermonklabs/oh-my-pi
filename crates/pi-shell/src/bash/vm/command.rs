@@ -5483,6 +5483,18 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					_ => break None,
 				};
 				match event {
+					// A signal that reached the shell before the program ended
+					// is taken first, while the shell still waits for it: bash's
+					// handler runs as the signal comes, before `waitpid` gives the
+					// status, so an `INT` trap runs inside `wait_for`, the job list
+					// frozen ([`super::trapped`]), and its `wait` takes a finished
+					// job before the wait's end reports it. The exit stays with the
+					// process: it is polled again once the scheduler has delivered
+					// the signals queued now (the host queues those its handler
+					// caught as it sees the exit).
+					Poll::Ready(ProcEvent::Exited(_)) if k.ctl.word() & super::control::SIGNAL != 0 => {
+						return Some(Flow::Block(WaitKey::Ext { pid }));
+					},
 					Poll::Ready(ProcEvent::Exited(status)) => break Some(status),
 					Poll::Ready(change) => {
 						if let Some(flow) = super::jobctl::ext_event(k, cx, vp, change) {
