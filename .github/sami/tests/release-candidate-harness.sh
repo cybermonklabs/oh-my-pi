@@ -101,7 +101,7 @@ fcase() { # name want msg json
   if [ -n "$msg" ] && ! { printf '%s\n' "$out"; cat "$W/fout" 2>/dev/null; } | grep -Eq -- "$msg"; then ok=0; fi
   if [ "$ok" = 1 ]; then pass=$((pass+1)); echo "PASS $name rc=$rc"; else failn=$((failn+1)); echo "FAIL $name rc=$rc"; printf '%s\n' "$out" | head -3 | sed 's/^/    | /'; fi; : > "$W/fout"
 }
-run() { printf '{"id":%s,"head_sha":"%s","event":"%s","head_branch":"%s","conclusion":"%s","path":".github/workflows/sami-build.yml","html_url":"u%s"}' "$1" "$2" "$3" "$4" "$5" "$1"; }
+run() { printf '{"id":%s,"head_sha":"%s","event":"%s","head_branch":"%s","conclusion":"%s","path":".github/workflows/sami-build.yml","html_url":"u%s","run_attempt":%s}' "$1" "$2" "$3" "$4" "$5" "$1" "${6:-1}"; }
 fcase F0-one-green 0 '^run_id=7$' "{\"total_count\":1,\"workflow_runs\":[$(run 7 $SHA push release-candidate success)]}"
 fcase F1-two-green-takes-max 0 '^run_id=9$' "{\"total_count\":2,\"workflow_runs\":[$(run 9 $SHA push release-candidate success),$(run 7 $SHA push release-candidate success)]}"
 fcase F2-page-short 1 'UNKNOWN' "{\"total_count\":3,\"workflow_runs\":[$(run 7 $SHA push release-candidate success)]}"
@@ -109,4 +109,8 @@ fcase F3-wrong-branch 1 'no green sami-build run' "{\"total_count\":1,\"workflow
 fcase F4-dispatch 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 $SHA workflow_dispatch release-candidate success)]}"
 fcase F5-red 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 $SHA push release-candidate failure)]}"
 fcase F6-other-sha 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 0000000000000000000000000000000000000000 push release-candidate success)]}"
+# The attempt that qualified goes with the run id: publish reads that attempt's artifacts and refuses
+# a run whose latest attempt is another by then (artifacts.py list OUT RUN ATTEMPT).
+fcase F7-the-qualified-attempt 0 '^run_attempt=2$' "{\"total_count\":2,\"workflow_runs\":[$(run 9 $SHA push release-candidate success 2),$(run 7 $SHA push release-candidate success)]}"
+fcase F8-no-attempt-given 1 'gives no attempt' "{\"total_count\":1,\"workflow_runs\":[{\"id\":7,\"head_sha\":\"$SHA\",\"event\":\"push\",\"head_branch\":\"release-candidate\",\"conclusion\":\"success\",\"path\":\".github/workflows/sami-build.yml\",\"html_url\":\"u7\"}]}"
 echo "release-candidate.sh harness: $pass passed, $failn failed"

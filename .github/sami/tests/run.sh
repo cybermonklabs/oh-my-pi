@@ -2908,7 +2908,7 @@ ylint() {
 }
 NOT_MSG='UNKNOWN' ylint Y1-the-release-reads-no-seed 0 'sami-build.yml: no line outside a comment names the gate.s build seed'
 ylint Y2-release-binary-downloads-a-seed 1 'sami-build.yml names the gate.s build seed.*name: sc-seed-linux' 's|^      - name: Restore the release build cache$|      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093\n        with:\n          name: sc-seed-linux\n&|'
-ylint Y3-publish-downloads-a-seed 1 'sami-build.yml names the gate.s build seed.*pattern: sc-seed' 's|^          pattern: mise-\*$|          pattern: sc-seed-*|'
+ylint Y3-publish-downloads-a-seed 1 "sami-build.yml names the gate.s build seed.*--own-folder 'sc-seed-\\*'" "s|'mise-\\*' 'release-notes-\\*'|'sc-seed-*' 'release-notes-*'|"
 NOT_MSG='UNKNOWN' ylint Y4-the-checks-run-holds-no-cache-token 0 'sami-checks.yml: cache-mode none, and no job sets another'
 ylint Y5-a-seed-job-with-a-cache-mode 1 'seed-linux has a cache-mode line other than \[    cache-mode: none\]: \[    cache-mode: read\]' '' 's/^  seed-linux:$/&\n    cache-mode: read/'
 ylint Y6-a-gate-call-without-cache-mode 1 'rust-test calls the Rust gate.s workflow without cache-mode: none' '' '/^  rust-test:$/,/^  rust-test-macos:$/{/^    cache-mode: none$/d;}'

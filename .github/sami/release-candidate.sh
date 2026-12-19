@@ -6,7 +6,10 @@
 #
 #   find    Finds that run with one REST call, checks each of the query's
 #           filters again on the answer, and writes the highest such run id
-#           to $GITHUB_OUTPUT as run_id. No such run: it fails.
+#           to $GITHUB_OUTPUT as run_id, and the attempt the answer gives for
+#           it (its latest, which succeeded) as run_attempt: publish reads
+#           that attempt's artifacts and refuses the run if its latest attempt
+#           is another by then. No such run, or no attempt given: it fails.
 #   verify  Checks run $RUN_ID's artifacts, downloaded under
 #           $RUNNER_TEMP/candidate. For each target of $RELEASE_TARGETS,
 #           mise-<target>/ holds exactly one omp-<tag>-<target>.tar.gz and its
@@ -53,7 +56,7 @@ need() { # <variable>...: each one must be set and not empty
 
 find_run() {
 	need GITHUB_REPOSITORY GITHUB_SHA CANDIDATE_BRANCH GITHUB_OUTPUT
-	local runs id url
+	local runs id url attempt
 	runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/sami-build.yml/runs?branch=$CANDIDATE_BRANCH&event=push&head_sha=$GITHUB_SHA&status=success&per_page=100")" ||
 		fail "the query for green sami-build runs of $CANDIDATE_BRANCH at $GITHUB_SHA failed; nothing is published"
 	# One page holds every run of one commit; if it did not, the newest
@@ -68,7 +71,10 @@ find_run() {
 		 | .id] | max // empty' <<<"$runs")"
 	[ -n "$id" ] || fail "no green sami-build run of $CANDIDATE_BRANCH at $GITHUB_SHA; nothing is published"
 	url="$(jq -r --argjson id "$id" '.workflow_runs[] | select(.id == $id) | .html_url' <<<"$runs")"
+	attempt="$(jq -r --argjson id "$id" '.workflow_runs[] | select(.id == $id) | .run_attempt // empty' <<<"$runs")"
+	[[ "$attempt" =~ ^[1-9][0-9]*$ ]] || fail "the answer for sami-build run $id gives no attempt; nothing is published"
 	echo "run_id=$id" >>"$GITHUB_OUTPUT"
+	echo "run_attempt=$attempt" >>"$GITHUB_OUTPUT"
 	echo "The candidate run: $url ($CANDIDATE_BRANCH at $GITHUB_SHA)"
 	printf 'Candidate run: [%s](%s), %s at %s\n\n' "$id" "$url" "$CANDIDATE_BRANCH" "$GITHUB_SHA" >>"$summary"
 }

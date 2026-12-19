@@ -28,13 +28,19 @@ by name takes an earlier attempt's artifact whenever its id is the higher, and a
 re-run's own id fails, "None of the provided artifact IDs were found" (probe run 50464366051: 4 of
 16 re-run builds).
 
-  artifacts.py list OUT     this run's jobs (attempt GITHUB_RUN_ATTEMPT) and artifacts, from `gh api`
-                            (GH_TOKEN with actions: read), to OUT/jobs.json and OUT/artifacts.json;
-                            exit 1 when a listing fails or holds fewer entries than its total_count
-  artifacts.py fetch LIST DEST STATUS [--merge] PATTERN...
+  artifacts.py list OUT [RUN ATTEMPT]
+                            this run's jobs (attempt GITHUB_RUN_ATTEMPT) and artifacts, or attempt
+                            ATTEMPT of run RUN's, only while ATTEMPT is that run's latest and it
+                            completed with success, from `gh api` (GH_TOKEN with actions: read), to
+                            OUT/jobs.json and OUT/artifacts.json; exit 1 when a listing fails or holds
+                            fewer entries than its total_count, or RUN's attempt is another by now
+  artifacts.py fetch LIST DEST STATUS [--merge [--own-folder]] PATTERN...
                             each artifact name a PATTERN matches, by the rule, read into DEST/<name>/,
                             or with --merge each top-level entry of it into DEST (download-artifact's
-                            merge-multiple; a name already there is refused). STATUS gets a TSV line
+                            merge-multiple; a name already there is refused), with --own-folder only
+                            when that entry is one folder, the artifact's name without its -<attempt>
+                            (sami-build.yml's publish: no artifact puts another's folder in place).
+                            STATUS gets a TSV line
                             per name: name, id, digest, status (read, unread or not uploaded), why.
                             With no listing (or no TSV for fetch-ids) it reads nothing, writes no
                             STATUS, and exits 1: a reader of STATUS then says it could not read it
@@ -220,9 +226,10 @@ def unpack(zpath, stage):
     return None
 
 
-def read_one(artifact, dest, merge, download, scratch):
+def read_one(artifact, dest, merge, download, scratch, own_folder=False):
     """Reads one ARTIFACT into DEST (see fetch); None, or why it was not read. Nothing reaches DEST
-    unless every check held."""
+    unless every check held. OWN_FOLDER (with MERGE): its zip must hold only its own folder, the
+    artifact's name without the attempt (-<n>)."""
     aid, name = artifact["id"], artifact["name"]
     zpath = scratch / f"{aid}.zip"
     why = None
@@ -242,6 +249,9 @@ def read_one(artifact, dest, merge, download, scratch):
         return why
     if merge:
         tops = sorted(os.listdir(stage))
+        own = re.sub(r"-[0-9]+$", "", name)
+        if own_folder and tops != [own]:
+            return f"its zip holds {', '.join(tops) or 'nothing'}, not its own folder {own} alone"
         taken = [t for t in tops if (dest / t).exists()]
         if taken:
             return "its entries are already in the folder: " + ", ".join(taken)
@@ -255,9 +265,9 @@ def read_one(artifact, dest, merge, download, scratch):
     return None
 
 
-def fetch(picks, dest, status_path, merge, download=None):
+def fetch(picks, dest, status_path, merge, download=None, own_folder=False):
     """Reads each artifact PICKS (select's or by_ids' shape) names to read into DEST, and writes
-    STATUS_PATH (None: none). Returns the status rows."""
+    STATUS_PATH (None: none). Returns the status rows. OWN_FOLDER: as read_one's."""
     download = download or (lambda aid, path: gh_api_file(zip_url(aid), path))
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -266,7 +276,7 @@ def fetch(picks, dest, status_path, merge, download=None):
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=dest) as scratch:
         for name, (art, status, why) in sorted(picks.items()):
             if art is not None:
-                failed = read_one(art, dest, merge, download, Path(scratch))
+                failed = read_one(art, dest, merge, download, Path(scratch), own_folder)
                 if failed:
                     status, why = "unread", failed
             if status != "read":
@@ -450,22 +460,37 @@ def gh_pages(path, key):
     return entries
 
 
-def cmd_list(out):
-    repo, run, attempt = (os.environ.get(k, "") for k in ("GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
-    if not repo or not run.isdigit() or not attempt.isdigit():
-        print("::error::no GITHUB_REPOSITORY, GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT: this run's artifacts were not listed")
-        return 1
+def cmd_list(out, run=None, attempt=None, pages=None, api=None):
+    """This run's jobs (attempt GITHUB_RUN_ATTEMPT) and artifacts, or with RUN and ATTEMPT that
+    attempt's: sami-build.yml's publish reads its candidate run so, ATTEMPT the attempt that
+    release-candidate.sh find qualified. The run's latest attempt must still be ATTEMPT and have
+    completed with success: a re-run after find (running, or ended otherwise) is another candidate,
+    and nothing is listed."""
+    pages, api = pages or gh_pages, api or gh_api_json
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
     try:
-        jobs = gh_pages(f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100", "jobs")
-        arts = gh_pages(f"repos/{repo}/actions/runs/{run}/artifacts?per_page=100", "artifacts")
+        if run is not None:
+            now = api(f"repos/{repo}/actions/runs/{run}") if repo and run.isdigit() and (attempt or "").isdigit() else {}
+            if (str(now.get("run_attempt", "")), now.get("status"), now.get("conclusion")) != (attempt, "completed", "success"):
+                print(f"::error::run {run}'s attempt {attempt or '(none named)'} was qualified, and its latest attempt is "
+                      f"{now.get('run_attempt', '(unknown)')}, {now.get('status', 'unknown')}/{now.get('conclusion') or 'none'}: "
+                      "no artifacts were listed")
+                return 1
+        else:
+            run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
+        if not repo or not run.isdigit() or not attempt.isdigit():
+            print(f"::error::no repository, run ({run or 'none'}) or attempt ({attempt or 'none'}): no artifacts were listed")
+            return 1
+        jobs = pages(f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        arts = pages(f"repos/{repo}/actions/runs/{run}/artifacts?per_page=100", "artifacts")
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
-        print(f"::error::this run's jobs and artifacts were not listed: {e}")
+        print(f"::error::the jobs and artifacts of run {run or 'none'} were not listed: {e}")
         return 1
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "jobs.json").write_text(json.dumps(jobs), encoding="utf-8")
     (out / "artifacts.json").write_text(json.dumps(arts), encoding="utf-8")
-    print(f"LISTED attempt {attempt}: {len(jobs)} jobs, {len(arts)} artifacts")
+    print(f"LISTED run {run} attempt {attempt}: {len(jobs)} jobs, {len(arts)} artifacts")
     return 0
 
 
@@ -479,8 +504,8 @@ def load_listing(listing):
 
 
 def cmd_fetch(listing, dest, status_path, args, by_id=False):
-    merge = "--merge" in args
-    args = [a for a in args if a != "--merge"]
+    merge, own_folder = "--merge" in args, "--own-folder" in args
+    args = [a for a in args if a not in ("--merge", "--own-folder")]
     got = load_listing(listing)
     if got is None:
         print(f"::error::no listing of this run's jobs and artifacts in {listing}: nothing was read")
@@ -494,7 +519,7 @@ def cmd_fetch(listing, dest, status_path, args, by_id=False):
         picks = by_ids(arts, rows)
     else:
         picks = select(jobs, arts, args)
-    fetch(picks, dest, status_path, merge)
+    fetch(picks, dest, status_path, merge, own_folder=own_folder)
     return 0
 
 
@@ -815,6 +840,21 @@ def read_selftest():
                 rows.append((f"get: an abrupt exit at {kind} {k}, then get again: the folder whole, nothing beside it",
                              crashed and after == installed and (why is None or "already in" in why),
                              f"crashed {crashed}; left {left}; second get: {why}; after {after}"))
+        # --own-folder (publish): with --merge, each artifact's zip holds only its own folder, its name
+        # without the attempt (-<n>), so one release leg cannot put another's folder in place.
+        planted = make({"mise-darwin-arm64/omp.tar.gz": "d", "mise-linux-x64/omp.tar.gz": "planted"})
+        notes = make({"release-notes/carry-notes.md": "n"})
+        zips[21], zips[22] = planted, notes
+        own = {"mise-darwin-arm64-1": (_art(21, "mise-darwin-arm64-1", "", digest(planted)), "read", ""),
+               "release-notes-2": (_art(22, "release-notes-2", "", digest(notes)), "read", "")}
+        dest = d / "candidate"
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = {r[0]: (r[3], r[4]) for r in fetch(own, dest, None, True, zipdown, own_folder=True)}
+        rows.append(("--own-folder: a zip that also holds another artifact's folder is not read, and leaves nothing",
+                     got["mise-darwin-arm64-1"][0] == "unread" and "mise-linux-x64" in got["mise-darwin-arm64-1"][1]
+                     and not (dest / "mise-linux-x64").exists() and not (dest / "mise-darwin-arm64").exists(), str(got)))
+        rows.append(("--own-folder: a zip that holds its own folder alone is read",
+                     got["release-notes-2"][0] == "read" and (dest / "release-notes" / "carry-notes.md").exists(), str(got)))
         # The download's time limit grows with the artifact's size (the API's size_in_bytes): a 2.3 GB
         # seed gets more than the 600 s a small artifact gets, and get's own download uses it.
         rows.append(("the download's time limit: 600 s for a small artifact", download_timeout(1000) == 600, str(download_timeout(1000))))
@@ -843,14 +883,63 @@ def read_selftest():
     return bad
 
 
+def list_selftest():
+    """list OUT RUN ATTEMPT: the jobs of attempt ATTEMPT of another run, and its artifacts, only while
+    that attempt is the run's latest and it completed with success (publish's candidate, as find
+    qualified it); anything else, and a run the API does not give, is listed as nothing, exit 1."""
+    import contextlib
+    import io
+    asked = []
+    runs = {"555": {"id": 555, "run_attempt": 3, "status": "completed", "conclusion": "success"},
+            "557": {"id": 557, "run_attempt": 2, "status": "in_progress", "conclusion": None},
+            "558": {"id": 558, "run_attempt": 2, "status": "completed", "conclusion": "failure"}}
+
+    def pages(path, key):
+        asked.append(path)
+        return [{"name": "x"}]
+
+    def api(path):
+        got = runs.get(path.rsplit("/", 1)[1]) if path.startswith("repos/o/r/actions/runs/") else None
+        if got is None:
+            raise RuntimeError("HTTP 404: Not Found")
+        return got
+
+    kept = os.environ.get("GITHUB_REPOSITORY")
+    os.environ["GITHUB_REPOSITORY"] = "o/r"
+    rows = []
+    try:
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            cases = [("the qualified attempt, the run's latest, a success", "555", "3",
+                      (0, ["repos/o/r/actions/runs/555/attempts/3/jobs?per_page=100", "repos/o/r/actions/runs/555/artifacts?per_page=100"], True)),
+                     ("attempt 1 qualified, and attempt 2 is running: nothing listed", "557", "1", (1, [], False)),
+                     ("attempt 1 qualified, and attempt 2 failed: nothing listed", "558", "1", (1, [], False)),
+                     ("the run's latest attempt named, and it failed: nothing listed", "558", "2", (1, [], False)),
+                     ("a run the API does not give: nothing listed", "556", "1", (1, [], False)),
+                     ("a run and no attempt: nothing listed", "555", None, (1, [], False))]
+            for i, (label, run, attempt, want) in enumerate(cases):
+                asked.clear()
+                rc = cmd_list(Path(d) / str(i), run, attempt, pages, api)
+                rows.append((f"list OUT RUN ATTEMPT: {label}", (rc, list(asked), (Path(d) / str(i) / "jobs.json").exists()), want))
+    finally:
+        if kept is None:
+            os.environ.pop("GITHUB_REPOSITORY", None)
+        else:
+            os.environ["GITHUB_REPOSITORY"] = kept
+    bad = 0
+    for label, got, want in rows:
+        bad |= got != want
+        print(f"{'OK      ' if got == want else 'MISMATCH'} artifact listing: {label}: {got}")
+    return bad
+
+
 def selftest():
-    return 1 if rule_selftest() | replay_selftest() | read_selftest() else 0
+    return 1 if rule_selftest() | replay_selftest() | read_selftest() | list_selftest() else 0
 
 
 def main(argv):
     cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
-    if cmd == "list" and len(args) == 1:
-        return cmd_list(args[0])
+    if cmd == "list" and len(args) in (1, 3):
+        return cmd_list(*args)
     if cmd == "fetch" and len(args) >= 4:
         return cmd_fetch(args[0], args[1], args[2], args[3:])
     if cmd == "fetch-ids" and len(args) in (4, 5):
