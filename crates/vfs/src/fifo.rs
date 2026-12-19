@@ -140,11 +140,15 @@ use crate::file::POLL_SLICE;
 /// in the child. For a write-only open (a `>` or `>>` redirection) that copy
 /// is a writer, so the FIFO's next reader can read end of file when the child
 /// ends, as with a killed reader's release before; the window is the
-/// helper's few steps between `open(2)` and its check. Where `close_range`
-/// cannot give the drop's thread a descriptor table of its own (a kernel or
-/// seccomp filter that refuses it), the drop holds its end on the dropping
-/// thread, as before, without an error, and a process forked meanwhile can
-/// copy that end too.
+/// helper's few steps between `open(2)` and its check. The drop's own end is
+/// held on a thread whose descriptor table is not the process's ([`Peer`]):
+/// one table, made once by a releaser thread for every drop, or one made for
+/// a single drop where the releaser cannot serve (its start failed, the shared
+/// table is full, or this process was forked from the one it started in).
+/// Where `close_range` cannot give a thread a descriptor table of its own (a
+/// kernel or seccomp filter that refuses it), the drop holds its end on the
+/// dropping thread, as before, without an error, and a process forked
+/// meanwhile can copy that end too.
 ///
 /// A read-only open started with [`FifoOpen::start_reading`] (or
 /// [`FifoOpen::start_pinned_reading`]) under gVisor ([`on_gvisor`]) does
@@ -255,7 +259,11 @@ static WATCHING: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
 	thread::Builder::new()
 		.name("fifo-watch".to_owned())
 		.stack_size(64 << 10)
-		.spawn(|| WATCH.run())
+		.spawn(|| {
+			#[cfg(test)]
+			seam::note_watcher();
+			WATCH.run();
+		})
 		.is_ok()
 });
 
@@ -388,8 +396,14 @@ struct Slot<T> {
 	/// The look provided the result rather than the helper.
 	rescued:   bool,
 	look:      Option<Look<T>>,
-	/// A look step is outside the lock; drop waits for it.
+	/// A look step is outside the lock; the drop, and a helper whose
+	/// `open(2)` returned, wait for it.
 	looking:   bool,
+	/// A step of the look runs the caller's `adopt` on the end it found,
+	/// outside the lock: the drop waits until it has ended, so the end never
+	/// outlives it, but the helper does not, as the callback may wait for the
+	/// helper.
+	adopting:  bool,
 	#[cfg(test)]
 	looks:     usize,
 	/// Test hook: after its check, the helper waits until the drop is about
@@ -444,6 +458,7 @@ impl<T> Default for Slot<T> {
 			rescued:                false,
 			look:                   None,
 			looking:                false,
+			adopting:               false,
 			#[cfg(test)]
 			looks:                  0,
 			#[cfg(test)]
@@ -731,29 +746,42 @@ impl Node {
 		self.open_pinned(libc::O_RDWR)
 	}
 
+	/// [`Node::peer`], telling a failed open (`Err`) from no peer.
+	#[cfg(target_os = "linux")]
+	fn try_peer(&self) -> io::Result<Option<fs::File>> {
+		self.try_open_pinned(libc::O_RDWR)
+	}
+
 	/// Open the pinned FIFO without waiting: a read end for the look, a
 	/// write end to wake its helper, or both for the drop's peer.
 	fn open_pinned(&self, access: libc::c_int) -> Option<fs::File> {
-		let pin = self.pin.as_ref()?;
+		self.try_open_pinned(access).ok().flatten()
+	}
+
+	/// [`Node::open_pinned`], telling a failed open (`Err`) from nothing
+	/// pinned or another file (`Ok(None)`).
+	fn try_open_pinned(&self, access: libc::c_int) -> io::Result<Option<fs::File>> {
+		let Some(pin) = self.pin.as_ref() else {
+			return Ok(None);
+		};
 		let peer = if let Some(reopen) = &self.reopen {
 			fs::OpenOptions::new()
 				.read(access != libc::O_WRONLY)
 				.write(access != libc::O_RDONLY)
 				.custom_flags(libc::O_NONBLOCK)
-				.open(reopen)
-				.ok()?
+				.open(reopen)?
 		} else {
 			if !self.name.names(pin) {
-				return None;
+				return Ok(None);
 			}
 			#[cfg(test)]
 			if access == libc::O_RDWR {
 				hooks::run_before_peer_open(self.name.path());
 			}
-			self.name.open_without_wait(access).ok()?
+			self.name.open_without_wait(access)?
 		};
 		// A peer of another FIFO is closed at once.
-		pin.is(peer.as_fd()).then_some(peer)
+		Ok(pin.is(peer.as_fd()).then_some(peer))
 	}
 
 	/// Whether a thread with an empty private descriptor table can reach
@@ -919,6 +947,8 @@ impl<T: Send + 'static> Looked for Shared<T> {
 	/// While the helper is in `open(2)`: a look ([`Shared::look`]). Once the
 	/// look took the open: a wake-up of the helper ([`Shared::wake`]).
 	fn step(&self) -> Option<Duration> {
+		#[cfg(all(test, target_os = "linux"))]
+		seam::note_stepper();
 		let waking = self.slot.lock().look.as_ref()?.adopt.is_none();
 		if waking { self.wake() } else { self.look() }
 	}
@@ -984,12 +1014,16 @@ impl<T: Send + 'static> Shared<T> {
 			return wait;
 		}
 		let adopt = s.look.as_mut().and_then(|look| look.adopt.take());
+		// The look's own calls are over: a helper whose `open(2)` returned
+		// need not wait for the callback, which may wait for it. A drop waits
+		// for `adopting` too, so the end never outlives it.
+		s.looking = false;
+		s.adopting = true;
 		drop(s);
-		// Still `looking`: a drop waits for this step, so the end never
-		// outlives it.
+		self.done.notify_all();
 		let adopted = held.zip(adopt).map(|(end, adopt)| adopt(end));
 		let mut s = self.slot.lock();
-		s.looking = false;
+		s.adopting = false;
 		let (wait, waker) = match adopted {
 			Some(Ok(result)) if !s.over() => {
 				s.result = Some(Ok(result));
@@ -1280,6 +1314,19 @@ where
 			}
 			let mut s = shared.slot.lock();
 			helper_returned(&mut s);
+			// The look's end goes once the helper's `open(2)` returned: the
+			// helper's end reads what the FIFO holds. Closed under the lock,
+			// so a drop never finds it afterwards. A step of the look in
+			// flight holds that end outside the lock: it closes it once it
+			// sees the open over, and the helper waits for that before it
+			// hands over its own, so the caller's end is then the FIFO's only
+			// reader. The helper does not wait for a step that runs the
+			// caller's `adopt` on an end it found (bytes waited), as the
+			// callback may wait for the helper: that end is closed when the
+			// callback returns, as the open has the helper's end by then.
+			while s.looking {
+				shared.done.wait(&mut s);
+			}
 			if let Some(look) = s.look.as_mut() {
 				drop(look.held.take());
 			}
@@ -1354,29 +1401,80 @@ impl Drop for SignalsBlocked {
 /// On Linux with the system call on the kernel's 64-signal set, the first
 /// word of `old`: glibc's `pthread_sigmask` leaves its internal signals 32
 /// and 33 out of a set it sets, so it would drop a block of them the thread
-/// had (one made with the system call). The twin of
-/// `omp_shell::sys::restore_mask`, which this crate cannot call: omp-shell
-/// depends on it.
+/// had (one made with the system call). A restore that fails ends the
+/// process ([`mask_not_restored`]): the thread would go on with the signals
+/// it blocked. The twin of `omp_shell::sys::restore_mask`, which this crate
+/// cannot call: omp-shell depends on it.
 fn restore_mask(old: &libc::sigset_t) {
+	// A size the kernel refuses (`EINVAL`), where a test asks for the call to
+	// fail ([`seam::fail_restore`]).
+	#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+	let size = if seam::restore_fails() {
+		1
+	} else {
+		size_of::<u64>()
+	};
+	#[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
+	let size = size_of::<u64>();
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
 		const _: () = assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
 		// SAFETY: `old` is an initialized set at least as large as the
 		// kernel's, which the kernel only reads; no old set is wanted.
-		unsafe {
+		let rc = unsafe {
 			libc::syscall(
 				libc::SYS_rt_sigprocmask,
 				libc::SIG_SETMASK,
 				std::ptr::from_ref(old).cast::<u64>(),
 				std::ptr::null_mut::<u64>(),
-				size_of::<u64>(),
+				size,
 			)
 		};
+		if rc != 0 {
+			mask_not_restored(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+		}
 	}
 	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	{
 		// SAFETY: `old` is the mask pthread_sigmask gave this thread.
-		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+		let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+		if rc != 0 {
+			mask_not_restored(rc);
+		}
+	}
+}
+
+/// Says on standard error that a thread's signal mask could not be put back
+/// ([`restore_mask`]), with the `errno`, and ends the process (`abort`), as
+/// `omp_shell::sys::restore_mask` does. Async-signal-safe: it writes from a
+/// buffer on the stack.
+fn mask_not_restored(errno: i32) -> ! {
+	const HEAD: &[u8] = b"omp-vfs: the signal mask could not be restored (errno ";
+	const TAIL: &[u8] = b"); the thread would go on with the signals it blocked\n";
+	let mut line = [0u8; HEAD.len() + 11 + TAIL.len()];
+	line[..HEAD.len()].copy_from_slice(HEAD);
+	let mut digits = [0u8; 11];
+	let mut at = digits.len();
+	let mut n = errno.unsigned_abs();
+	loop {
+		at -= 1;
+		digits[at] = b'0' + (n % 10) as u8;
+		n /= 10;
+		if n == 0 {
+			break;
+		}
+	}
+	let number = &digits[at..];
+	let mut len = HEAD.len();
+	line[len..len + number.len()].copy_from_slice(number);
+	len += number.len();
+	line[len..len + TAIL.len()].copy_from_slice(TAIL);
+	len += TAIL.len();
+	// SAFETY: write and abort are async-signal-safe; `line` is valid for
+	// `len` bytes.
+	unsafe {
+		libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), len);
+		libc::abort()
 	}
 }
 
@@ -1417,7 +1515,7 @@ impl<T> Drop for FifoOpen<T> {
 		self.release();
 		let mut s = self.shared.slot.lock();
 		s.cancelled = true;
-		while s.looking {
+		while s.looking || s.adopting {
 			self.shared.done.wait(&mut s);
 		}
 		// Release the look's pin as well: a helper not past its first check
@@ -1497,19 +1595,34 @@ impl<T> FifoOpen<T> {
 /// has ended or been left.
 ///
 /// On Linux it is opened and held on a thread of its own, whose descriptor
-/// table is its own and starts empty (`close_range` with
-/// `CLOSE_RANGE_UNSHARE`). A process another thread forks copies that
-/// thread's table, so it gets no copy of this end. A copy would outlive the
-/// drop in the child, until its `exec` or its exit: the FIFO's next reader
-/// would then open against it as against a writer and read end of file once
-/// it closed, and the next real writer would wait for a reader that has gone.
-/// The table starts empty, so the thread holds no copy of another descriptor
-/// of the process either. `/proc/self/fd/N` still reaches the pin there: it
-/// goes by the table of the process's first thread. Where that table cannot
-/// be had or serve (off Linux, a thread that cannot start, a kernel or filter
-/// without `close_range`'s unshare, a FIFO reached only through a directory's
-/// descriptor: `Node::peer_needs_no_descriptor`), the end is opened and
-/// held on the dropping thread, open to such a fork.
+/// table is not the process's: a thread the [`releaser`] starts, which
+/// shares the one table the releaser made its own once, when it started
+/// ([`own_empty_table`]), and that holds nothing else but such ends. A
+/// process another thread forks copies that thread's table, so it gets no
+/// copy of this end. A copy would outlive the drop in the child, until its
+/// `exec` or its exit: the FIFO's next reader would then open against it as
+/// against a writer and read end of file once it closed, and the next real
+/// writer would wait for a reader that has gone. `/proc/self/fd/N` still
+/// reaches the pin there: it goes by the table of the process's first
+/// thread.
+///
+/// The table is made once, not for each drop: making one takes a reference
+/// to each of the process's first 64 descriptors for a moment (see
+/// [`own_empty_table`]), and a descriptor another thread closes meanwhile is
+/// released only then: a FIFO end that thread closed is still a reader or a
+/// writer of its FIFO. Made for each drop, that moment came on every drop;
+/// made once, it comes when the releaser starts.
+///
+/// Where the releaser cannot serve (it cannot start, or not yet: another
+/// drop is starting it; in a process forked from the one it started in,
+/// where its thread is not; its thread cannot start one, or the end cannot
+/// be opened in the shared table, which a lowered descriptor limit can fill),
+/// the end is opened on a thread that makes a table of its own for this drop
+/// alone, as every drop did before the releaser, with that moment. Where
+/// that cannot be had or serve either (off Linux, a thread that cannot
+/// start, a kernel or filter without `close_range`'s unshare, a FIFO reached
+/// only through a directory's descriptor: `Node::peer_needs_no_descriptor`),
+/// the end is opened and held on the dropping thread, open to such a fork.
 enum Peer {
 	/// Held on its own thread; dropping it closes it there and waits.
 	Private { release: Option<mpsc::Sender<()>>, thread: Option<thread::JoinHandle<()>> },
@@ -1517,66 +1630,219 @@ enum Peer {
 	Shared { _end: fs::File },
 }
 
+/// Gives the calling thread a descriptor table of its own, empty:
+/// `close_range` with `CLOSE_RANGE_UNSHARE` over every descriptor. False
+/// when the kernel (or a filter) refuses it. The kernel copies the table
+/// before it closes the copy's descriptors, and copies at least its first 64
+/// slots (`NR_OPEN_DEFAULT`, `sane_fdtable_size` and `dup_fd` in Linux's
+/// `fs/file.c`), taking a reference to each open file there, which it drops
+/// as it closes them: for that moment a file another thread closes is not
+/// yet released.
+#[cfg(target_os = "linux")]
+fn own_empty_table() -> bool {
+	/// `CLOSE_RANGE_UNSHARE` (`<linux/close_range.h>`): the caller's
+	/// descriptor table is unshared before the range is closed.
+	const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
+	// SAFETY: close_range takes scalars; it gives this thread a descriptor
+	// table of its own and closes nothing of the process's.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_close_range,
+			0 as libc::c_uint,
+			libc::c_uint::MAX,
+			CLOSE_RANGE_UNSHARE,
+		)
+	};
+	rc == 0
+}
+
+/// Gives the calling thread the CPU affinity and the nice value of the
+/// process's first thread, where it may: a thread inherits both from the
+/// thread that starts it, and the releaser, started by whichever thread
+/// drops a FIFO open first, starts every thread that holds a drop's end.
+/// A seccomp filter and capabilities the starting thread has are inherited
+/// too and cannot be taken back; a filter that refuses `close_range` there
+/// makes that start fail, and a later drop starts the releaser again.
+#[cfg(target_os = "linux")]
+fn as_first_thread() {
+	let first = std::process::id() as libc::pid_t;
+	// SAFETY: the calls read and write the set and the errno given, which
+	// outlive them; a failure changes nothing.
+	unsafe {
+		let mut cpus: libc::cpu_set_t = std::mem::zeroed();
+		if libc::sched_getaffinity(first, size_of::<libc::cpu_set_t>(), &raw mut cpus) == 0 {
+			libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const cpus);
+		}
+		*libc::__errno_location() = 0;
+		let nice = libc::getpriority(libc::PRIO_PROCESS, first as libc::id_t);
+		if *libc::__errno_location() == 0 {
+			libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+		}
+	}
+}
+
+/// Opens `node`'s peer on the calling thread, which has a table of its own,
+/// tells `opened` how that went, and holds it until `release` disconnects.
+/// `Ok(false)`: no peer, as the node has none (nothing pinned, another FIFO)
+/// or the open fails as it would in any table (a FIFO this process may not
+/// open for reading and writing); `Err`: this table is full (`EMFILE`), and
+/// a table of its own may serve. Making that table takes a reference to the
+/// process's first descriptors for a moment ([`own_empty_table`]), so a drop
+/// does it only where it can help: an open refused for its permissions,
+/// which every drop of such a FIFO meets, took that moment each time.
+#[cfg(target_os = "linux")]
+fn hold_peer(node: &Node, opened: &mpsc::Sender<Result<bool, ()>>, release: &mpsc::Receiver<()>) {
+	let peer = node.try_peer();
+	let told = match &peer {
+		Ok(end) => Ok(end.is_some()),
+		Err(e) if e.raw_os_error() == Some(libc::EMFILE) => Err(()),
+		Err(_) => Ok(false),
+	};
+	if opened.send(told).is_ok() && matches!(peer, Ok(Some(_))) {
+		let _ = release.recv();
+	}
+	drop(peer);
+}
+
+/// What runs on a thread the [`releaser`] starts, and where the releaser
+/// sends that thread's handle, or why it could not start it.
+#[cfg(target_os = "linux")]
+type ReleaseJob = (Box<dyn FnOnce() + Send>, mpsc::Sender<io::Result<thread::JoinHandle<()>>>);
+
+/// The releaser that started: the process it started in, and its queue.
+#[cfg(target_os = "linux")]
+struct Releaser {
+	pid:  u32,
+	jobs: mpsc::Sender<ReleaseJob>,
+}
+
+#[cfg(target_os = "linux")]
+static RELEASER: std::sync::OnceLock<Releaser> = std::sync::OnceLock::new();
+
+/// Held while a drop starts the releaser.
+#[cfg(target_os = "linux")]
+static RELEASER_START: Mutex<()> = Mutex::new(());
+
+/// The queue of the thread that starts the threads holding the drops' ends
+/// ([`Peer`]), started by the first drop that needs it. Its descriptor table
+/// is its own, made once when it starts ([`own_empty_table`]), and the
+/// threads it starts share it. `None` in a process forked from the one it
+/// started in (its thread is not there), while another drop starts it (the
+/// lock is not waited for: a fork during a start leaves it held in the
+/// child), and when it cannot start, which is not remembered: a later drop
+/// starts it again. It starts with every signal blocked but those a fault
+/// raises ([`SignalsBlocked`]), and the affinity and nice value of the
+/// process's first thread ([`as_first_thread`]), as the threads it starts
+/// then do.
+#[cfg(target_os = "linux")]
+fn releaser() -> Option<&'static mpsc::Sender<ReleaseJob>> {
+	let pid = std::process::id();
+	let here = |releaser: &'static Releaser| (releaser.pid == pid).then_some(&releaser.jobs);
+	if let Some(started) = RELEASER.get() {
+		return here(started);
+	}
+	let _starting = RELEASER_START.try_lock()?;
+	if let Some(started) = RELEASER.get() {
+		return here(started);
+	}
+	let (jobs, queue) = mpsc::channel::<ReleaseJob>();
+	let (ready_tx, ready) = mpsc::channel::<bool>();
+	let _blocked = SignalsBlocked::new();
+	thread::Builder::new()
+		.name("fifo-releaser".to_owned())
+		.stack_size(64 << 10)
+		.spawn(move || {
+			as_first_thread();
+			let own = own_empty_table();
+			let _ = ready_tx.send(own);
+			if !own {
+				return;
+			}
+			for (job, started) in queue {
+				let _ = started.send(
+					thread::Builder::new()
+						.name("fifo-release".to_owned())
+						.stack_size(64 << 10)
+						.spawn(job),
+				);
+			}
+		})
+		.ok()?;
+	if !ready.recv().unwrap_or(false) {
+		return None;
+	}
+	here(RELEASER.get_or_init(|| Releaser { pid, jobs }))
+}
+
 impl Peer {
 	/// Opens the drop's end of `node`; `None` as for [`Node::peer`].
 	fn open(node: &Arc<Node>) -> Option<Self> {
 		#[cfg(target_os = "linux")]
-		if node.peer_needs_no_descriptor()
-			&& let Ok(held) = Self::private(node)
-		{
-			return held;
+		if node.peer_needs_no_descriptor() {
+			if let Ok(held) = Self::on_releaser(node) {
+				return held;
+			}
+			if let Ok(held) = Self::on_own_table(node) {
+				return held;
+			}
 		}
 		node.peer().map(|end| Self::Shared { _end: end })
 	}
 
-	/// [`Peer::open`] on a thread with a private, empty descriptor table;
-	/// `Err` when that table cannot be had.
+	/// [`Peer::open`] on a thread the [`releaser`] starts; `Err` when the
+	/// releaser, its thread or the open fails.
 	#[cfg(target_os = "linux")]
-	fn private(node: &Arc<Node>) -> Result<Option<Self>, ()> {
-		/// `CLOSE_RANGE_UNSHARE` (`<linux/close_range.h>`): the caller's
-		/// descriptor table is unshared before the range is closed, and the
-		/// kernel copies none of the range into the new table.
-		const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
-		let (opened_tx, opened_rx) = mpsc::channel::<Option<bool>>();
-		let (release, released) = mpsc::channel::<()>();
+	fn on_releaser(node: &Arc<Node>) -> Result<Option<Self>, ()> {
+		let releaser = releaser().ok_or(())?;
+		let (opened_tx, opened) = mpsc::channel();
+		let (release, released) = mpsc::channel();
 		let node = Arc::clone(node);
+		let job: Box<dyn FnOnce() + Send> = Box::new(move || hold_peer(&node, &opened_tx, &released));
+		let (started_tx, started) = mpsc::channel();
+		releaser.send((job, started_tx)).map_err(|_| ())?;
+		let thread = started.recv().map_err(|_| ())?.map_err(|_| ())?;
+		Self::held(thread, opened.recv(), release)
+	}
+
+	/// [`Peer::open`] on a thread that makes a table of its own for this
+	/// drop alone ([`own_empty_table`]); `Err` when that thread, its table or
+	/// the open fails.
+	#[cfg(target_os = "linux")]
+	fn on_own_table(node: &Arc<Node>) -> Result<Option<Self>, ()> {
+		#[cfg(test)]
+		let _noted = seam::OwnTableDrop::new(node.name.path());
+		let (opened_tx, opened) = mpsc::channel();
+		let (release, released) = mpsc::channel();
+		let node = Arc::clone(node);
+		let _blocked = SignalsBlocked::new();
 		let thread = thread::Builder::new()
 			.name("fifo-release".to_owned())
 			.stack_size(64 << 10)
 			.spawn(move || {
-				// SAFETY: close_range takes scalars; it gives this thread a
-				// descriptor table of its own and closes nothing of the
-				// process's.
-				let own = unsafe {
-					libc::syscall(
-						libc::SYS_close_range,
-						0 as libc::c_uint,
-						libc::c_uint::MAX,
-						CLOSE_RANGE_UNSHARE,
-					)
-				} == 0;
-				if !own {
-					let _ = opened_tx.send(None);
-					return;
+				if own_empty_table() {
+					hold_peer(&node, &opened_tx, &released);
 				}
-				let peer = node.peer();
-				if opened_tx.send(Some(peer.is_some())).is_ok() && peer.is_some() {
-					// Until the drop is done with it: the sender's drop ends
-					// the wait.
-					let _ = released.recv();
-				}
-				drop(peer);
 			})
 			.map_err(|_| ())?;
-		match opened_rx.recv() {
-			Ok(Some(true)) => {
-				Ok(Some(Self::Private { release: Some(release), thread: Some(thread) }))
-			},
-			Ok(Some(false)) => {
+		Self::held(thread, opened.recv(), release)
+	}
+
+	/// What a thread that opens the end told ([`hold_peer`]): the end it
+	/// holds until `release` is dropped, `Ok(None)` when the node has no
+	/// peer, `Err` when the open failed or the thread ended without one.
+	#[cfg(target_os = "linux")]
+	fn held(
+		thread: thread::JoinHandle<()>,
+		opened: Result<Result<bool, ()>, mpsc::RecvError>,
+		release: mpsc::Sender<()>,
+	) -> Result<Option<Self>, ()> {
+		match opened {
+			Ok(Ok(true)) => Ok(Some(Self::Private { release: Some(release), thread: Some(thread) })),
+			Ok(Ok(false)) => {
 				let _ = thread.join();
 				Ok(None)
 			},
-			Ok(None) | Err(_) => {
+			Ok(Err(())) | Err(_) => {
 				let _ = thread.join();
 				Err(())
 			},
@@ -1692,6 +1958,83 @@ pub(crate) mod seam {
 	static BY_NAME: AtomicBool = AtomicBool::new(false);
 	static HELPERS: Mutex<Vec<Helper>> = Mutex::new(Vec::new());
 	static AFTER_CHECK: Mutex<Option<(std::sync::mpsc::Sender<()>, bool)>> = Mutex::new(None);
+	static WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+	#[cfg(target_os = "linux")]
+	static OWN_TABLE_DROPS: Mutex<(Vec<std::path::PathBuf>, usize)> = Mutex::new((Vec::new(), 0));
+	#[cfg(target_os = "linux")]
+	static STEPPERS: Mutex<std::collections::BTreeSet<libc::c_long>> =
+		Mutex::new(std::collections::BTreeSet::new());
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	static FAIL_RESTORE: AtomicBool = AtomicBool::new(false);
+
+	/// A drop that opens its end on a table of its own
+	/// ([`super::Peer::on_own_table`]), recorded by its FIFO's path and
+	/// counted as in flight until it has its end or has given up.
+	#[cfg(target_os = "linux")]
+	pub(super) struct OwnTableDrop;
+
+	#[cfg(target_os = "linux")]
+	impl OwnTableDrop {
+		pub(super) fn new(path: &std::path::Path) -> Self {
+			let mut drops = OWN_TABLE_DROPS.lock();
+			drops.0.push(path.to_owned());
+			drops.1 += 1;
+			Self
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for OwnTableDrop {
+		fn drop(&mut self) {
+			OWN_TABLE_DROPS.lock().1 -= 1;
+		}
+	}
+
+	/// Whether a drop of the FIFO at `path` opened its end on a table of its
+	/// own.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn own_table_drop_of(path: &std::path::Path) -> bool {
+		OWN_TABLE_DROPS.lock().0.iter().any(|p| p == path)
+	}
+
+	/// The drops opening their end on a table of their own just now.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn own_table_drops_in_flight() -> usize {
+		OWN_TABLE_DROPS.lock().1
+	}
+
+	/// Counts a watch thread ([`super::Watch`]) that starts.
+	pub(super) fn note_watcher() {
+		WATCHERS.fetch_add(1, Ordering::SeqCst);
+	}
+
+	/// The watch threads started in this process.
+	pub(crate) fn watchers() -> usize {
+		WATCHERS.load(Ordering::SeqCst)
+	}
+
+	/// Records the thread that makes a step of a look.
+	#[cfg(target_os = "linux")]
+	pub(super) fn note_stepper() {
+		STEPPERS.lock().insert(crate::tests::thread_id());
+	}
+
+	/// Every thread that has made a step of a look in this process.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn steppers() -> std::collections::BTreeSet<libc::c_long> {
+		STEPPERS.lock().clone()
+	}
+
+	/// Makes every later restore of a signal mask in this process fail.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub(crate) fn fail_restore() {
+		FAIL_RESTORE.store(true, Ordering::SeqCst);
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub(super) fn restore_fails() -> bool {
+		FAIL_RESTORE.load(Ordering::SeqCst)
+	}
 
 	/// Has the next FIFO helper in this process tell `reached` once it has
 	/// passed its check of the cancel, before its open; with `hold`, it then
@@ -1912,10 +2255,15 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a reader: a write-only open that does
 	/// not wait fails with ENXIO when it has none. No other test's process
-	/// spawn is under way meanwhile ([`crate::tests::SPAWNS`]), so an end this
-	/// process closed is not seen in a copy.
+	/// spawn or fork is under way meanwhile ([`crate::tests::SPAWNS`]), so an
+	/// end this process closed is not seen in a copy.
 	fn has_reader(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
+		reader_there(path)
+	}
+
+	/// [`has_reader`] for a test that holds [`crate::tests::SPAWNS`] itself.
+	fn reader_there(path: &Path) -> bool {
 		match fs::OpenOptions::new()
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -1929,10 +2277,15 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a writer: a reader that does not wait
 	/// reads end of file when it has none, and would block when it has one.
-	/// No other test's process spawn is under way meanwhile, as for
+	/// No other test's process spawn or fork is under way meanwhile, as for
 	/// [`has_reader`].
 	fn has_writer(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
+		writer_there(path)
+	}
+
+	/// [`has_writer`] for a test that holds [`crate::tests::SPAWNS`] itself.
+	fn writer_there(path: &Path) -> bool {
 		let mut reader = fs::OpenOptions::new()
 			.read(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -2090,13 +2443,16 @@ mod tests {
 	}
 
 	/// A reader of `path` that holds bytes a writer wrote and left: `ab` waits
-	/// in the FIFO, which has no writer.
+	/// in the FIFO, which has no writer. No other test's process spawn or fork
+	/// is under way while the writer is open ([`crate::tests::SPAWNS`]), so no
+	/// child holds a copy of it that would end a read open's wait.
 	fn leftover(path: &Path) -> fs::File {
 		let other = fs::OpenOptions::new()
 			.read(true)
 			.custom_flags(libc::O_NONBLOCK)
 			.open(path)
 			.unwrap();
+		let _no_spawn = crate::tests::SPAWNS.read();
 		let mut writer = fs::OpenOptions::new()
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -2307,13 +2663,416 @@ mod tests {
 			.expect("no result 10 s after the writer opened")
 			.unwrap();
 		assert!(!opened.shared.slot.lock().rescued, "a look took the open");
+		// No other test's process spawn or fork is under way from the close
+		// to the write ([`crate::tests::SPAWNS`]), so no child's copy of an
+		// end this process closed is still a reader.
+		let no_spawn = crate::tests::SPAWNS.read();
 		drop(reader);
 		let wrote = writer.write_all(b"x");
+		drop(no_spawn);
 		drop((opened, writer));
 		assert_eq!(
 			wrote.as_ref().map_err(io::Error::kind).err(),
 			Some(io::ErrorKind::BrokenPipe),
 			"a write after the caller closed its end: {wrote:?}"
+		);
+	}
+
+	/// The helper hands over its end only once no look holds one: a look in
+	/// flight when the helper's `open(2)` returns (the `pause` hook holds it
+	/// there, its end open) closes its end first, so once the caller closes
+	/// the helper's end a writer of the FIFO has no reader and its write fails
+	/// with `EPIPE`. A helper that handed over its end while the look still
+	/// held one left the writer a reader, for as long as that look ran.
+	#[test]
+	fn the_helper_hands_over_its_end_once_a_look_in_flight_has_closed_its_own() {
+		const LIMIT: Duration = Duration::from_secs(10);
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot { pause: true, ..Slot::default() });
+		// Declared after the open, so it drops first: an assertion that fails
+		// while the look is paused lets the look go before the open's drop
+		// waits for it, and the test fails instead of hanging.
+		let unpause = Unpause(Arc::clone(&opened.shared));
+		let shared = Arc::clone(&opened.shared);
+		let deadline = std::time::Instant::now() + LIMIT;
+		while !shared.slot.lock().paused {
+			assert!(std::time::Instant::now() < deadline, "no look in {LIMIT:?}");
+			thread::sleep(Duration::from_millis(1));
+		}
+		// The paused look's end is a reader, so this open does not wait, and
+		// the helper's open returns.
+		let mut writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path)
+			.unwrap();
+		let deadline = std::time::Instant::now() + LIMIT;
+		while !shared.slot.lock().returned {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the helper's open had not returned after {LIMIT:?}"
+			);
+			thread::sleep(Duration::from_millis(1));
+		}
+		let handed_over = shared.slot.lock().result.is_some();
+		drop(unpause);
+		let reader = opened
+			.wait_for(LIMIT)
+			.unwrap_or_else(|| panic!("no result {LIMIT:?} after the look went on"))
+			.unwrap();
+		// No other test's process spawn or fork is under way from the close
+		// to the write ([`crate::tests::SPAWNS`]).
+		let no_spawn = crate::tests::SPAWNS.read();
+		drop(reader);
+		let wrote = writer.write_all(b"x");
+		drop(no_spawn);
+		drop((opened, writer));
+		assert!(!handed_over, "the helper handed over its end while a look held one");
+		assert_eq!(
+			wrote.as_ref().map_err(io::Error::kind).err(),
+			Some(io::ErrorKind::BrokenPipe),
+			"a write after the caller closed its end: {wrote:?}"
+		);
+	}
+
+	/// Lets a look the `pause` hook holds go on when dropped.
+	struct Unpause(Arc<Shared<fs::File>>);
+
+	impl Drop for Unpause {
+		fn drop(&mut self) {
+			self.0.slot.lock().pause = false;
+			self.0.done.notify_all();
+		}
+	}
+
+	/// A look's `adopt`, the caller's callback, runs outside the window the
+	/// helper waits for once its `open(2)` returns: a callback that waits for
+	/// the helper to end does not keep it from ending. The helper's open here
+	/// returns once the callback lets it go, and the callback then waits for
+	/// the helper to end; the open's result is then the helper's end, and the
+	/// look's end is closed.
+	#[test]
+	fn a_helper_ends_while_a_looks_adopt_waits_for_it() {
+		const LIMIT: Duration = Duration::from_secs(10);
+		let (_dir, path) = new_fifo();
+		let node = Arc::new(Node::new(&path, &fs::metadata(&path).unwrap(), false, false));
+		let (go, gone) = std::sync::mpsc::channel::<()>();
+		let (ended_tx, ended) = std::sync::mpsc::channel::<bool>();
+		let slot_of: Arc<Mutex<Weak<Shared<fs::File>>>> = Arc::new(Mutex::new(Weak::new()));
+		let in_adopt = Arc::clone(&slot_of);
+		let adopt: Adopt<fs::File> = Box::new(move |end| {
+			let _ = go.send(());
+			let shared = in_adopt.lock().upgrade();
+			let seen = shared.is_some_and(|shared| {
+				let deadline = std::time::Instant::now() + LIMIT;
+				let mut s = shared.slot.lock();
+				while !s.exited && !shared.done.wait_until(&mut s, deadline).timed_out() {}
+				s.exited
+			});
+			let _ = ended_tx.send(seen);
+			Ok(end)
+		});
+		let look = Look::new(Arc::clone(&node), adopt);
+		let slot =
+			Slot { look: Some(look), first: Some(Duration::from_millis(10)), ..Slot::default() };
+		let shared = Arc::new(Shared { slot: Mutex::new(slot), done: Condvar::new() });
+		*slot_of.lock() = Arc::downgrade(&shared);
+		// The helper's open: once the callback lets it go, a read end that
+		// does not wait.
+		let open = move |at: &Path, _: bool| {
+			let _ = gone.recv_timeout(LIMIT);
+			fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(at)
+		};
+		let helper = spawn_helper(Arc::clone(&shared), &node, open).unwrap();
+		let mut opened = FifoOpen { shared: Arc::clone(&shared), node, helper: Some(helper) };
+		let deadline = std::time::Instant::now() + LIMIT;
+		while {
+			let s = shared.slot.lock();
+			s.looks == 0 || s.looking
+		} {
+			assert!(std::time::Instant::now() < deadline, "no look in {LIMIT:?}");
+			thread::sleep(Duration::from_millis(1));
+		}
+		// Bytes for the next look to find: the look's end is the reader that
+		// lets this writer open.
+		let mut writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path)
+			.unwrap();
+		writer.write_all(b"ab").unwrap();
+		drop(writer);
+		let seen = ended
+			.recv_timeout(LIMIT * 2)
+			.expect("the look never adopted its end");
+		let result = opened.wait_for(LIMIT);
+		assert!(seen, "helper did not return while adopt awaited its result");
+		assert!(result.is_some_and(|r| r.is_ok()), "the open has no result");
+		assert!(!shared.slot.lock().rescued, "the look's end was made the result after the helper's");
+	}
+
+	/// A FIFO end another thread closes while drops are under way is closed
+	/// when `close` returns: 20,000 times this thread closes the only reader
+	/// of its FIFO and writes, while four threads drop opens whose helpers
+	/// wait in `open(2)` (each drop opens its end on a thread with a
+	/// descriptor table of its own, see [`Peer`]); every write fails with
+	/// `EPIPE`. A drop that made its table with `close_range`'s unshare held a
+	/// reference to each of the process's first 64 descriptors for a moment,
+	/// and some of the writes found the closed reader. One drop runs first,
+	/// and the count starts once the releaser has started and no drop that
+	/// came while it started (and made a table for itself alone) is still
+	/// making one, so the tables made for the process are made before it.
+	/// No process spawn or fork is under way from each close to its write
+	/// ([`crate::tests::SPAWNS`]).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_fifo_end_closed_during_drops_is_closed() {
+		use std::sync::atomic::AtomicBool;
+		const PAIRS: usize = 20_000;
+		let (_warm_dir, warm) = new_fifo();
+		drop(opening(&warm, false, read_end));
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while releaser().is_none() || seam::own_table_drops_in_flight() > 0 {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the releaser had not started, or a drop was still making a table, after 10 s"
+			);
+			thread::yield_now();
+		}
+		let stop = Arc::new(AtomicBool::new(false));
+		#[allow(clippy::needless_collect, reason = "the threads drop opens while the pairs run")]
+		let droppers: Vec<_> = (0..4)
+			.map(|_| {
+				let stop = Arc::clone(&stop);
+				thread::spawn(move || {
+					let (_dir, path) = new_fifo();
+					let mut drops = 0usize;
+					while !stop.load(Ordering::Relaxed) {
+						drop(opening(&path, false, read_end));
+						drops += 1;
+					}
+					drops
+				})
+			})
+			.collect();
+		let (_dir, path) = new_fifo();
+		let mut kept = 0usize;
+		for _ in 0..PAIRS {
+			let reader = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+				.unwrap();
+			let mut writer = fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+				.unwrap();
+			let no_spawn = crate::tests::SPAWNS.read();
+			drop(reader);
+			if writer.write_all(b"x").is_ok() {
+				kept += 1;
+			}
+			drop(no_spawn);
+		}
+		stop.store(true, Ordering::Relaxed);
+		let drops: usize = droppers.into_iter().map(|d| d.join().unwrap()).sum();
+		assert!(drops > 0, "no open was dropped while the pairs ran");
+		assert_eq!(
+			kept, 0,
+			"{kept} of {PAIRS} writes after the only reader's close found a reader ({drops} drops)"
+		);
+	}
+
+	/// A drop whose end this process may not open for reading and writing (a
+	/// FIFO of mode 0400) makes no descriptor table for itself: that open
+	/// fails in every table, and making one takes a reference to each of the
+	/// process's first descriptors for a moment ([`own_empty_table`]), in
+	/// which a FIFO end another thread closes outlives its close. The releaser
+	/// starts first, so this drop is not one that comes while it starts. As
+	/// root the open succeeds, and the case cannot arise.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_drop_refused_its_end_makes_no_table_of_its_own() {
+		use std::os::unix::fs::PermissionsExt as _;
+		const LIMIT: Duration = Duration::from_secs(10);
+		let (_dir, path) = new_fifo();
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+		let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `c_path` is a NUL-terminated string alive for the call.
+		if unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) }
+			== 0
+		{
+			eprintln!(
+				"skipped: this process may write a mode 0400 FIFO (root), so the case cannot arise"
+			);
+			return;
+		}
+		let deadline = std::time::Instant::now() + LIMIT;
+		while releaser().is_none() {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the releaser had not started after {LIMIT:?}"
+			);
+			thread::yield_now();
+		}
+		let opened = opening(&path, false, read_end);
+		let shared = Arc::clone(&opened.shared);
+		drop(opened);
+		let made = seam::own_table_drop_of(&path);
+		// The drop could not release the helper: a writer does, once the mode
+		// lets one open.
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+		let _writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path);
+		let deadline = std::time::Instant::now() + LIMIT;
+		while Arc::strong_count(&shared) > 1 {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the left helper had not ended after {LIMIT:?}"
+			);
+			thread::sleep(Duration::from_millis(5));
+		}
+		assert!(!made, "a drop whose end every table refuses made a table of its own");
+	}
+
+	/// A drop whose end cannot be opened on the shared table of the threads
+	/// that hold drops' ends (that table is full: `EMFILE` under a lowered
+	/// descriptor limit) opens it on a table of its own, and releases its
+	/// helper. The first drop holds its end (fd 0 of that table) while its
+	/// helper is held; the limit is then lowered to 1, so the second drop's
+	/// end cannot be fd 1 there. A drop that left its helper instead left it
+	/// waiting in `open(2)`. In a process of its own, for the limit.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_drop_whose_shared_table_is_full_still_releases_its_helper() {
+		const LIMIT: Duration = Duration::from_secs(10);
+		if crate::dir_handle::alone(
+			"fifo::tests::a_drop_whose_shared_table_is_full_still_releases_its_helper",
+		) {
+			return;
+		}
+		let ((_d1, first), (_d2, second)) = (new_fifo(), new_fifo());
+		let held =
+			helper(&first, Slot { hold: true, hold_long: true, ..Slot::default() }, false, read_end);
+		while !held.shared.slot.lock().opening {
+			thread::yield_now();
+		}
+		let (tid_tx, tid) = std::sync::mpsc::channel();
+		hooks::before_open(&second, move || {
+			let _ = tid_tx.send(crate::tests::thread_id());
+		});
+		let waiting = opening(&second, false, read_end);
+		wait_in_open(
+			tid.recv_timeout(LIMIT)
+				.expect("the second helper never reached its open"),
+			LIMIT,
+		);
+		let (held_shared, waiting_shared) = (Arc::clone(&held.shared), Arc::clone(&waiting.shared));
+		let first_drop = thread::spawn(move || drop(held));
+		let deadline = std::time::Instant::now() + LIMIT;
+		while !held_shared.slot.lock().joining {
+			assert!(std::time::Instant::now() < deadline, "the first drop never held its end");
+			thread::sleep(Duration::from_millis(1));
+		}
+		let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: getrlimit and setrlimit read and write the struct given.
+		unsafe {
+			assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut old), 0, "getrlimit");
+			let low = libc::rlimit { rlim_cur: 1, rlim_max: old.rlim_max };
+			assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const low), 0, "setrlimit");
+		}
+		drop(waiting);
+		let deadline = std::time::Instant::now() + LIMIT;
+		while Arc::strong_count(&waiting_shared) > 1 && std::time::Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(5));
+		}
+		let released = Arc::strong_count(&waiting_shared) == 1;
+		// SAFETY: as above.
+		unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const old) };
+		if !released {
+			// A writer ends the left helper's open, so the process can end.
+			let _writer = fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&second);
+			while Arc::strong_count(&waiting_shared) > 1 {
+				thread::yield_now();
+			}
+		}
+		held_shared.slot.lock().hold_long = false;
+		first_drop.join().unwrap();
+		assert!(released, "second private peer did not open: the drop left its helper in open(2)");
+	}
+
+	/// A child that a process forks and that runs no `exec` can drop a FIFO
+	/// open: the thread that holds drops' ends is the parent's, and is not in
+	/// the child, so the child's drop opens its end another way. A drop that
+	/// asked that thread waited for ever. In a process of its own.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_forked_child_can_drop_a_fifo_open() {
+		if crate::dir_handle::alone("fifo::tests::a_forked_child_can_drop_a_fifo_open") {
+			return;
+		}
+		let (_warm_dir, warm) = new_fifo();
+		drop(opening(&warm, false, read_end));
+		let (_dir, path) = new_fifo();
+		// SAFETY: the child drops an open (threads, allocation) in a process
+		// where no other thread holds a lock this test takes, then `_exit`s.
+		let pid = unsafe { libc::fork() };
+		assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+		if pid == 0 {
+			let ended = catch_unwind(AssertUnwindSafe(|| drop(opening(&path, false, read_end))));
+			// SAFETY: ends the child.
+			unsafe { libc::_exit(i32::from(ended.is_err())) };
+		}
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		let mut status = 0;
+		let mut done = 0;
+		while done == 0 && std::time::Instant::now() < deadline {
+			// SAFETY: `pid` is this test's child; `status` is writable.
+			done = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+			thread::sleep(Duration::from_millis(10));
+		}
+		if done == 0 {
+			// SAFETY: as above; the child is killed and reaped.
+			unsafe {
+				libc::kill(pid, libc::SIGKILL);
+				libc::waitpid(pid, &raw mut status, 0);
+			}
+		}
+		assert_ne!(done, 0, "the forked child's drop had not returned after 10 s");
+		assert!(
+			libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+			"the forked child's drop failed: status {status:#x}"
+		);
+	}
+
+	/// A signal mask that cannot be put back ends the process with a line
+	/// that says so, as omp-shell's does: a thread that went on would run with
+	/// the signals the helper blocked. The restore is made to fail (the
+	/// `seam`), in a process of its own, which must end on `SIGABRT`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_signal_mask_that_cannot_be_restored_ends_the_process() {
+		const NAME: &str = "fifo::tests::a_signal_mask_that_cannot_be_restored_ends_the_process";
+		let Some((status, out, err)) = crate::dir_handle::alone_run(NAME) else {
+			seam::fail_restore();
+			drop(SignalsBlocked::new());
+			println!("the mask's restore returned");
+			return;
+		};
+		use std::os::unix::process::ExitStatusExt as _;
+		assert_eq!(status.signal(), Some(libc::SIGABRT), "the process did not abort:\n{out}\n{err}");
+		assert!(
+			err.contains("omp-vfs: the signal mask could not be restored (errno "),
+			"no line says why:\n{err}"
 		);
 	}
 
@@ -2351,8 +3110,12 @@ mod tests {
 	}
 
 	/// The looks of every open are made by one thread for the process, not
-	/// a thread per open: four opens that have each been looked at leave
-	/// one thread named `fifo-watch`.
+	/// a thread per open: once four opens have each been looked at, one watch
+	/// thread has started in this process, every step of every look so far
+	/// was made by one thread, and that thread is named `fifo-watch`. The
+	/// threads are counted as they start and as they step (the `seam`), not
+	/// by a listing of `/proc/self/task`, which can skip a thread while other
+	/// threads start and end.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn one_thread_looks_at_every_open() {
@@ -2368,13 +3131,15 @@ mod tests {
 				thread::sleep(Duration::from_millis(10));
 			}
 		}
-		let watchers = fs::read_dir("/proc/self/task")
-			.unwrap()
-			.filter_map(|task| fs::read_to_string(task.ok()?.path().join("comm")).ok())
-			.filter(|comm| comm.trim_end() == "fifo-watch")
-			.count();
+		let (watchers, steppers) = (seam::watchers(), seam::steppers());
 		drop(opens);
-		assert_eq!(watchers, 1, "threads named fifo-watch while four opens are looked at");
+		assert_eq!(watchers, 1, "watch threads started in this process");
+		let only = match steppers.iter().collect::<Vec<_>>()[..] {
+			[only] => *only,
+			ref more => panic!("threads that made a look's step: {more:?}"),
+		};
+		let name = fs::read_to_string(format!("/proc/self/task/{only}/comm")).unwrap();
+		assert_eq!(name.trim_end(), "fifo-watch", "the thread that made every look's step");
 	}
 
 	/// Lets a helper the `stay` hook holds go when dropped, so a test that
@@ -2558,8 +3323,13 @@ mod tests {
 	/// a reader for ever: omp-shell's `cat < f & kill %%; /bin/cat < f &` then
 	/// `echo hi > f`, while a sibling test forked. The child here is forked
 	/// from the dropping thread once the drop holds its end, and keeps what it
-	/// got until the test has looked at the FIFO. For a helper that opens the
-	/// pin, and one that opens the path (an open that creates).
+	/// got until the test has looked at the FIFO. The child never runs `exec`,
+	/// so until it exits it holds a copy of every descriptor of this process,
+	/// other tests' FIFO ends included: the test holds
+	/// [`crate::tests::SPAWNS`] for writing from before the fork until the
+	/// child has exited, so no other test looks for an end meanwhile, and it
+	/// looks at its own FIFO without taking that lock again. For a helper that
+	/// opens the pin, and one that opens the path (an open that creates).
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_process_forked_while_the_drop_holds_its_end_gets_no_copy_of_it() {
@@ -2570,8 +3340,8 @@ mod tests {
 		};
 		for creates in [false, true] {
 			for (open, end_left, what) in [
-				(read_end as Open, has_writer as fn(&Path) -> bool, "writer"),
-				(write_end, has_reader, "reader"),
+				(read_end as Open, writer_there as fn(&Path) -> bool, "writer"),
+				(write_end, reader_there, "reader"),
 			] {
 				let (_dir, path) = new_fifo();
 				let opened = helper(&path, Slot { hold: true, ..Slot::default() }, creates, open);
@@ -2596,6 +3366,7 @@ mod tests {
 					}
 					child_pid.store(pid, Ordering::SeqCst);
 				});
+				let spawning = crate::tests::SPAWNS.write();
 				drop(opened);
 				let pid = child.load(Ordering::SeqCst);
 				assert!(pid > 0, "creates {creates}: the hook did not fork: {pid}");
@@ -2604,6 +3375,7 @@ mod tests {
 				let mut status = 0;
 				// SAFETY: `pid` is this test's child; `status` is writable.
 				assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid, "waitpid");
+				drop(spawning);
 				drop(go_r);
 				assert!(
 					!left,
