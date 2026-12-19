@@ -923,28 +923,94 @@ describe("ModelRegistry runtime discovery", () => {
 				});
 			});
 
-			test("with a cache it cannot write, a list without the seed hides it, and the next failed list offers it again", async () => {
+			/** A mirror of `owner` that composes only from the batches its owner sends. */
+			const mirrorOf = (owner: ModelRegistry) => {
+				const batches: Parameters<ModelRegistry["applyMirrorBatch"]>[0][] = [];
+				const { snapshot, unsubscribe } = owner.subscribeMirror(batch => batches.push(batch));
+				const inputs = owner.mirrorInputs();
+				// The mirror only composes here; it calls its owner for nothing.
+				const inertOwner = new Proxy({}, { get: () => () => undefined }) as ModelRegistryOwner;
+				const mirror = new ModelRegistry(owner.authStorage, inputs.modelsPath, {
+					ignoreLocalModelConfig: inputs.ignoreLocalModelConfig,
+					cacheDbPath: inputs.cacheDbPath,
+					settings: inputs.settings,
+					owner: inertOwner,
+				});
+				mirror.applyMirrorBatch(snapshot);
+				/** The seed's state on owner and mirror once the owner's pending batches are applied. */
+				const both = async () => {
+					// The owner sends its batches from a microtask (`#scheduleMirrorFlush`).
+					await Promise.resolve();
+					for (const batch of batches.splice(0)) mirror.applyMirrorBatch(batch);
+					return { owner: seedState(owner), mirror: seedState(mirror) };
+				};
+				return { both, unsubscribe };
+			};
+
+			test("with a cache it cannot write, a list without the seed keeps it hidden through a failed refresh and a reload, on a mirror too", async () => {
 				const { fetch, state } = seedGateway([OTHER_ROW]);
 				fs.chmodSync(tempDir, 0o555);
 				try {
-					const registry = newRegistry(fetch);
-					const coldStart = seedState(registry);
-					await registry.refreshProvider("openai", "online");
-					const listedWithout = seedState(registry);
+					const owner = newRegistry(fetch);
+					const { both, unsubscribe } = mirrorOf(owner);
+					const cold = await both();
+					await owner.refreshProvider("openai", "online");
+					const listedWithout = await both();
 					state.up = false;
-					await registry.refreshProvider("openai", "online");
+					await owner.refreshProvider("openai", "online");
+					const failed = await both();
+					// Registering and unregistering an unrelated provider reloads the static catalog.
+					owner.registerProvider(
+						"seed-unrelated",
+						{ baseUrl: "https://unrelated.example/v1", ["api" + "Key"]: "k" },
+						"ext://unrelated",
+					);
+					owner.unregisterProvider("seed-unrelated");
+					const reloaded = await both();
+					unsubscribe();
+					const hidden = { owner: HIDDEN, mirror: HIDDEN };
 					expect({
 						cacheWritten: fs.existsSync(cacheDbPath),
-						coldStart,
+						asked: fetch.to(GATEWAY).length,
+						cold,
 						listedWithout,
-						failed: seedState(registry),
+						failed,
+						reloaded,
 					}).toEqual({
 						cacheWritten: false,
-						coldStart: OFFERED,
-						listedWithout: HIDDEN,
-						// No list is kept anywhere, so the next failed list has none, as for the model manager.
-						failed: OFFERED,
+						asked: 2,
+						cold: { owner: OFFERED, mirror: OFFERED },
+						listedWithout: hidden,
+						failed: hidden,
+						reloaded: hidden,
 					});
+				} finally {
+					fs.chmodSync(tempDir, 0o755);
+				}
+			});
+
+			test("opencode-zen with a cache it cannot write keeps hiding the Jev seed its gateway listed without after a failed refresh", async () => {
+				rewriteModelsJson({ "opencode-zen": { baseUrl: GATEWAY, ...credentials } });
+				const { fetch, state } = seedGateway([{ id: "glm-5", object: "model" }]);
+				const jev = (registry: ModelRegistry) => ({
+					offered: registry
+						.getAvailableForProviders(new Set(["opencode-zen"]), "all")
+						.some(model => model.id === "jev-1.13"),
+					known: registry.find("opencode-zen", "jev-1.13") !== undefined,
+				});
+				fs.chmodSync(tempDir, 0o555);
+				try {
+					const registry = newRegistry(fetch);
+					await registry.refreshProvider("opencode-zen", "online");
+					const listedWithout = jev(registry);
+					state.up = false;
+					await registry.refreshProvider("opencode-zen", "online");
+					expect({
+						cacheWritten: fs.existsSync(cacheDbPath),
+						asked: fetch.to(GATEWAY).length,
+						listedWithout,
+						failed: jev(registry),
+					}).toEqual({ cacheWritten: false, asked: 2, listedWithout: HIDDEN, failed: HIDDEN });
 				} finally {
 					fs.chmodSync(tempDir, 0o755);
 				}
@@ -995,24 +1061,7 @@ describe("ModelRegistry runtime discovery", () => {
 				fs.chmodSync(tempDir, 0o555);
 				try {
 					const owner = newRegistry(fetch);
-					const batches: Parameters<ModelRegistry["applyMirrorBatch"]>[0][] = [];
-					const { snapshot, unsubscribe } = owner.subscribeMirror(batch => batches.push(batch));
-					const inputs = owner.mirrorInputs();
-					// The mirror only composes here; it calls its owner for nothing.
-					const inertOwner = new Proxy({}, { get: () => () => undefined }) as ModelRegistryOwner;
-					const mirror = new ModelRegistry(owner.authStorage, inputs.modelsPath, {
-						ignoreLocalModelConfig: inputs.ignoreLocalModelConfig,
-						cacheDbPath: inputs.cacheDbPath,
-						settings: inputs.settings,
-						owner: inertOwner,
-					});
-					mirror.applyMirrorBatch(snapshot);
-					const both = async () => {
-						// The owner sends its batches from a microtask (`#scheduleMirrorFlush`).
-						await Promise.resolve();
-						for (const batch of batches.splice(0)) mirror.applyMirrorBatch(batch);
-						return { owner: seedState(owner), mirror: seedState(mirror) };
-					};
+					const { both, unsubscribe } = mirrorOf(owner);
 					const cold = await both();
 					await owner.refreshProvider("openai", "online");
 					const listedWithout = await both();

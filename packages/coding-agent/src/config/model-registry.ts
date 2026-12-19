@@ -539,6 +539,11 @@ export class ModelRegistry {
 	// forward), whereas a key without one can gain one from another registry or process at any
 	// time, so it is read again at every composition, a move back to it included.
 	#endpointListings = new Set<string>();
+	// Cache keys whose list one of this registry's model managers fetched (`knownListings`): the
+	// managers' own record, which also names a credential-scoped provider's key. Separate from
+	// `#endpointListings`, which changes at a commit, in the same step as the rows it decides,
+	// while a manager adds its key when the fetch answers, before those rows land.
+	#managerListings = new Set<string>();
 	#catalogMetrics = new CatalogMetricsIndex();
 	// The scored rows `#catalogMetrics` was built from, in order, so a mirror rebuilds the same index.
 	// A row whose id and metrics an earlier row already carried adds nothing to the index and is skipped,
@@ -3352,6 +3357,7 @@ export class ModelRegistry {
 			cacheProviderId,
 			cacheTtlMs,
 			fetchDynamicModels,
+			knownListings: this.#managerListings,
 		});
 		const result = await manager.refresh(effectiveStrategy);
 		const status = discoveryError
@@ -3766,7 +3772,11 @@ export class ModelRegistry {
 				const modelsDev = managerOptions.modelsDev
 					? { ...managerOptions.modelsDev, additiveOnly: true }
 					: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
-				const withModelsDev = modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
+				// Every built-in manager records the lists it fetches in this registry (`knownListings`).
+				const withModelsDev = {
+					...(modelsDev ? { ...managerOptions, modelsDev } : managerOptions),
+					knownListings: this.#managerListings,
+				};
 				// A redirected endpoint's model list is the roster: a successful fetch
 				// prunes the bundled slice to what it listed, of every kind, in its own
 				// namespace, and what it says about a listed model replaces the catalog's.

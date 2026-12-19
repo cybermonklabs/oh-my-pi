@@ -125,11 +125,17 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * Ids offered only when the endpoint lists them: authored seeds whose API is routed to
 	 * the redirected endpoint (`listedOnlySeedIds`). After the static, cache and dynamic merge
 	 * such a row stays when this cycle's listing holds it or, with no successful fetch, a
-	 * cached list (`CacheEntry.listed`) written while its requests went to that endpoint does
-	 * (`incompatibleSeedIds`). Until a list has succeeded for the endpoint (none this cycle and
-	 * none cached), the catalog keeps it.
+	 * cached list (`CacheEntry.listed`, or `knownListings`) written while its requests went to
+	 * that endpoint does (`incompatibleSeedIds`). Until a list has succeeded for the endpoint
+	 * (none this cycle and none known), the catalog keeps it.
 	 */
 	listedOnlyModelIds?: ReadonlySet<string>;
+	/**
+	 * Cache keys known to have a list that their cache row may not show: one this session listed
+	 * while the cache could not be written. The manager adds the cache key of each list it fetches
+	 * and counts a key found here as a cached list. The model registry passes one set per registry.
+	 */
+	knownListings?: Pick<Set<string>, "add" | "has">;
 	/**
 	 * Trusted, provider-wide request headers that can be safely re-derived at
 	 * cache-read time. The cache never persists their values. Models whose live
@@ -477,6 +483,14 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		? normalizedModelsDevModels.filter(model => !modelsDevAdditiveStaticModelIds.has(model.id))
 		: normalizedModelsDevModels;
 	const dynamicFetchSucceeded = fetchedDynamicModels !== null;
+	if (dynamicFetchSucceeded) options.knownListings?.add(cacheProviderId);
+	/**
+	 * Whether a list stands behind the endpoint's cache key when this cycle fetched none: the
+	 * cached row's mark (`CacheEntry.listed`), or a list this session fetched that the cache
+	 * could not keep (`knownListings`).
+	 */
+	const listedBehind = (entry: { readonly listed: boolean } | null): boolean =>
+		(entry?.listed ?? false) || (options.knownListings?.has(cacheProviderId) ?? false);
 	const anyRemoteFetchSucceeded = modelsDevFetchSucceeded || dynamicFetchSucceeded;
 	const allConfiguredRemoteFetchesSucceeded =
 		hasRemoteFetcher &&
@@ -540,12 +554,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				true,
 			);
 	// A listed-only row (a seed at a redirected endpoint) stays only when this cycle's listing,
-	// or with no successful fetch a cached list (`CacheEntry.listed`), holds it; with neither, it
-	// stays with the catalog. A snapshot written after a failed first list is no list.
+	// or with no successful fetch a known list (`listedBehind`), holds it; with neither, it stays
+	// with the catalog. A snapshot written after a failed first list is no list.
 	const offeredModels = withoutUnlistedModels(
 		mergedModels,
 		dynamicFetchSucceeded ? dynamicModels : preparedCacheModels,
-		dynamicFetchSucceeded || cache?.listed ? options.listedOnlyModelIds : undefined,
+		dynamicFetchSucceeded || listedBehind(cache) ? options.listedOnlyModelIds : undefined,
 	);
 	const models = await runInSlices(
 		collapseBuiltVariantsSteps(
@@ -560,8 +574,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork && (options.shouldWriteCache?.() ?? true)) {
 		// The list marker says whether a successful listing stands behind the snapshot: this
-		// cycle's, or the cached row's, which a write after a failed fetch carries forward.
-		const cacheListed = cache?.listed ?? false;
+		// cycle's, or a known one (`listedBehind`), which a write after a failed fetch carries forward.
+		const cacheListed = listedBehind(cache);
 		const persist = (updatedAt: number, snapshot: Model<TApi>[], authoritative: boolean, listed: boolean) =>
 			writeModelCacheInSlices(
 				cacheProviderId,
@@ -640,7 +654,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			const offeredFallbackModels = withoutUnlistedModels(
 				mergedFallbackModels,
 				preparedLatestCacheModels,
-				latestListing?.listed ? options.listedOnlyModelIds : undefined,
+				listedBehind(latestListing) ? options.listedOnlyModelIds : undefined,
 			);
 			const fallbackSnapshotModels = await runInSlices(
 				collapseBuiltVariantsSteps(
@@ -653,7 +667,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
 			) {
-				const latestListed = latestListing?.listed ?? false;
+				const latestListed = listedBehind(latestListing);
 				if (retainsLatestRoster) {
 					await persistRetained(fallbackSnapshotModels, latestListing!.updatedAt, now(), latestListed);
 				} else {

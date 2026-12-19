@@ -610,8 +610,9 @@ endpoint's own model: it is offered and sent under the id it was listed by (`gpt
 never under the unlisted target.
 A proxy can serve an authored seed such as the Decisions judge by listing its request target
 (`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
-Until a list from the proxy has succeeded (in this refresh, or a cached one), a seed sent there is
-offered from its catalog row; after that, only a list that holds it offers it.
+Until a list from the proxy has succeeded (in this refresh, a cached one, or one this session fetched
+when the cache could not be written), a seed sent there is offered from its catalog row; after that,
+only a list that holds it offers it.
 If the URL override applies only to a particular API, only seeds using that API need a proxy
 listing. A judge that still calls the vendor keeps its vendor URL and target, regardless of
 the proxy's listing. A provider-wide `pi-native` override still redirects all APIs. When the
