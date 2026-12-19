@@ -149,15 +149,13 @@ function manualClock() {
 	};
 }
 
-/** `work`'s outcome, or `late` if a real `ms` pass first: a stuck wait fails the test at its assertion, by name. */
-async function within<T>(work: Promise<T>, ms: number, late: string): Promise<T | string> {
-	const watchdog = Promise.withResolvers<string>();
-	const timer = setTimeout(() => watchdog.resolve(late), ms);
-	try {
-		return await Promise.race([work, watchdog.promise]);
-	} finally {
-		clearTimeout(timer);
-	}
+/**
+ * `work`'s outcome if it settles before the next macrotask runs, else `late`. Promise jobs all run before the next
+ * macrotask, whatever the load, so a result that needs only promise jobs is always in; one held by any timer (the
+ * clock seam's, a global one, a sleep) or by I/O is not, and the test fails at its assertion, by name, at once.
+ */
+async function byNextMacrotask<T>(work: Promise<T>, late: string): Promise<T | string> {
+	return await Promise.race([work, new Promise<string>(resolve => setImmediate(() => resolve(late)))]);
 }
 
 describe("launchWithExtensionReady", () => {
@@ -227,13 +225,18 @@ describe("launchWithExtensionReady", () => {
 				},
 			},
 		).catch((error: unknown) => error);
-		await preparing.promise;
+		// The call reaches its preparation; one that ended first (it rejected before preparing) fails here, by name.
+		const started = await Promise.race([
+			preparing.promise.then(() => "preparing"),
+			call.then(early => `the call ended before it prepared: ${early instanceof Error ? early.message : early}`),
+		]);
+		expect(started).toBe("preparing");
 		// The preparation runs and the deadline is the one timer set: fire it, and nothing else.
 		expect(time.pendingAt()).toEqual([100]);
 		time.fireNext();
-		// The named error needs no more time to pass than the deadline. One that waited on any other timer (a
-		// grace, a later deadline) never arrives on this clock, and the real watchdog fails the test here.
-		const outcome = await within(call, 10_000, "no error 10 s after the deadline fired");
+		// From the deadline the named error needs promise jobs only. One held by any other wait (a timer on the clock
+		// seam, a global timer, a sleep) is not in by the next macrotask, and the test fails here, by name.
+		const outcome = await byNextMacrotask(call, "no error by the next macrotask after the deadline fired");
 		expect(outcome).toBeInstanceOf(ExtensionNotReadyError);
 		expect((outcome as Error).message).toMatch(
 			/^extension not ready 100 ms after launch \(deadline 100 ms\), still waiting for the launch's preparation/,
