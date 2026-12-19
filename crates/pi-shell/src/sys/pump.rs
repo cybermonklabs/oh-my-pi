@@ -1227,8 +1227,11 @@ impl FeedRead for Feed {
 		let Some(drain) = self.drain.as_ref() else {
 			return next(cx, buf);
 		};
-		// Wakes owed to waiting readers run once the lock is let go, so no
-		// waker runs under it.
+		// The busy-wait wakes this read owes other readers (`Self::park_busy`,
+		// `Self::unpark`) run after this feed's mutex is released. Other wakes
+		// still can run under it: `next` and `advance` reach the engine pipe's
+		// own read, which wakes that pipe's waiters, and a nested feed's read
+		// (`next`) runs with this mutex held.
 		let mut later = Vec::new();
 		let mut st = self.state.lock();
 		let read = self.read_through_locked(drain, &mut st, cx, buf, next, &mut later);
