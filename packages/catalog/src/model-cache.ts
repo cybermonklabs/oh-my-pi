@@ -561,9 +561,11 @@ export function* readModelCacheSteps<TApi extends Api>(
 }
 
 /**
- * Whether `providerId`'s row holds a list (`CacheEntry.listed`), read from its scalar columns
- * alone. False when it has no row that {@link readModelCache} would read (none, or another schema
- * or materialization policy), or when the cache cannot be read.
+ * Whether a list stands behind `providerId`'s row (`rowListed`), read from its scalar columns
+ * alone. A list is a fact about the endpoint, not about how a build materialises rows, so a row
+ * under another schema version or materialization policy (another app version's, which
+ * {@link readModelCache} reads as absent) answers too. False with no row, or when the cache
+ * cannot be read.
  */
 export function readModelCacheListed(providerId: string, dbPath?: string): boolean {
 	try {
@@ -571,12 +573,7 @@ export function readModelCacheListed(providerId: string, dbPath?: string): boole
 		const row = runModelCacheDb(resolvedPath, shared, db =>
 			queryRow<CacheRowMeta>(db, SELECT_CACHE_ROW_META, providerId),
 		);
-		return (
-			row !== null &&
-			row.version === CACHE_SCHEMA_VERSION &&
-			row.materialization_policy === materializationPolicy() &&
-			rowListed(row)
-		);
+		return row !== null && rowListed(row);
 	} catch {
 		return false;
 	}

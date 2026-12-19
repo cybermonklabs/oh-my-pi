@@ -12,7 +12,12 @@ import { buildModel } from "./build";
 import { collapseBuiltVariantsSteps } from "./compat/collapse";
 import { seedModels } from "./compat/providers";
 import { applyCatalogMetricsSteps, CatalogMetricsIndex } from "./identity/metrics";
-import { readModelCacheSteps, takeModelCacheRowTurn, writeModelCacheInSlices } from "./model-cache";
+import {
+	readModelCacheListed,
+	readModelCacheSteps,
+	takeModelCacheRowTurn,
+	writeModelCacheInSlices,
+} from "./model-cache";
 import { type GeneratedProvider, getBundledModels } from "./models";
 import { TimeBasedCostShape } from "./pricing";
 import { toModelSpec } from "./provider-models/bundled-references";
@@ -486,11 +491,13 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	if (dynamicFetchSucceeded) options.knownListings?.add(cacheProviderId);
 	/**
 	 * Whether a list stands behind the endpoint's cache key when this cycle fetched none: the
-	 * cached row's mark (`CacheEntry.listed`), or a list this session fetched that the cache
-	 * could not keep (`knownListings`).
+	 * cached row's mark (`CacheEntry.listed`; for a row this build reads as absent, such as
+	 * another app version's, the key's mark, `readModelCacheListed`), or a list this session
+	 * fetched that the cache could not keep (`knownListings`).
 	 */
 	const listedBehind = (entry: { readonly listed: boolean } | null): boolean =>
-		(entry?.listed ?? false) || (options.knownListings?.has(cacheProviderId) ?? false);
+		(entry ? entry.listed : readModelCacheListed(cacheProviderId, dbPath)) ||
+		(options.knownListings?.has(cacheProviderId) ?? false);
 	const anyRemoteFetchSucceeded = modelsDevFetchSucceeded || dynamicFetchSucceeded;
 	const allConfiguredRemoteFetchesSucceeded =
 		hasRemoteFetcher &&

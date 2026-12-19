@@ -560,7 +560,9 @@ runs. Beside each row, the `model_cache_listed` table records whether a successf
 behind it: a snapshot written after a failed fetch keeps the mark of the row before it, and with
 none it is no list. An older build rewrites only the row, so it cannot erase the mark. A row without
 a mark, or whose "no list" mark names a payload another build has since replaced, counts as a list
-when its payload is authoritative.
+when its payload is authoritative. The mark is read by the cache key alone: after an app upgrade,
+the previous version's rows read as absent, but they still say whether the endpoint listed, so a
+seed sent there waits for the endpoint's next list.
 The model-manager default cache TTL is two hours (individual providers can override it);
 non-authoritative snapshots use a five-minute retry interval.
 

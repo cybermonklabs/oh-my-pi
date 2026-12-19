@@ -1016,6 +1016,37 @@ describe("ModelRegistry runtime discovery", () => {
 				}
 			});
 
+			// Another app version materialises rows under another policy, so this build reads its rows as
+			// absent (as in packages/catalog/test/build.test.ts). Its list mark is a fact about the endpoint.
+			// After a list, the list's rows are unreadable: a seed waits for the endpoint, as on 7cdd7604.
+			test.each([
+				["a list without the seed", [OTHER_ROW], true, HIDDEN],
+				["a list with the seed", [OTHER_ROW, SEED_ROW], true, HIDDEN],
+				["a failed first list", [OTHER_ROW, SEED_ROW], false, OFFERED],
+			] as const)(
+				"after %s by a build with another materialization policy, a first launch with the list down follows the list mark",
+				async (_, rows, listed, expected) => {
+					const { fetch, state } = seedGateway([...rows]);
+					state.up = listed;
+					await newRegistry(fetch).refreshProvider("openai", "online");
+					state.up = false;
+					withCacheDb(db => {
+						const { changes } = db.run("UPDATE model_cache SET materialization_policy = ?", [
+							"another-app-version:another-builder",
+						]);
+						expect(changes).toBeGreaterThan(0);
+					});
+					const restarted = newRegistry(fetch);
+					const atStart = seedState(restarted);
+					await restarted.refreshProvider("openai", "online");
+					expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: seedState(restarted) }).toEqual({
+						asked: 2,
+						atStart: expected,
+						afterFailure: expected,
+					});
+				},
+			);
+
 			test("with a cache it cannot write, a list without the seed outlasts reloads and hand-offs that keep runtime discovery", async () => {
 				const { fetch } = seedGateway([OTHER_ROW]);
 				fs.chmodSync(tempDir, 0o555);
