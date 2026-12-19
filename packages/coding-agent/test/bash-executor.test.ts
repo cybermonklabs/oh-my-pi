@@ -54,6 +54,20 @@ function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+/**
+ * Make `dir` a zsh `$ZDOTDIR` that loads only the fixture's own startup files. The command runs through an
+ * interactive login zsh, which also reads the system's `/etc/zprofile`, `/etc/zshrc` and `/etc/zlogin` (Debian:
+ * `/etc/zsh/…`). Those belong to the machine, not the test: Ubuntu's `/etc/zsh/zshrc` runs `compinit`, which asks
+ * before it loads completions from an fpath directory `compaudit` calls insecure ("not interactive and can't open
+ * terminal" without a terminal, a prompt that waits for a key on one), and macOS's pulls in
+ * `/etc/zshrc_Apple_Terminal`, which appends "Saving session..." lines under Apple Terminal. The `.zshenv` written
+ * here turns `GLOBAL_RCS` off, so zsh skips every system startup file after `/etc/zshenv`; it is also a startup
+ * file, so zsh does not start `zsh-newuser-install`.
+ */
+function writeZshFixtureEnv(dir: string): void {
+	fs.writeFileSync(path.join(dir, ".zshenv"), "unsetopt GLOBAL_RCS\n");
+}
+
 async function pollUntil(predicate: () => boolean, deadlineMs = Date.now() + 4000): Promise<void> {
 	while (!predicate() && Date.now() < deadlineMs) await Bun.sleep(2);
 }
@@ -581,12 +595,12 @@ describe("executeBash", () => {
 		}
 	});
 
-	// zsh reads rc files from $ZDOTDIR (terminal integrations export their own); macOS
-	// /etc/zshrc_Apple_Terminal appends "Saving session..." unless SHELL_SESSIONS_DISABLE=1.
-	const zshEnv = (dir: string) => ({ HOME: dir, ZDOTDIR: dir, SHELL_SESSIONS_DISABLE: "1" });
+	// zsh reads rc files from $ZDOTDIR (terminal integrations export their own).
+	const zshEnv = (dir: string) => ({ HOME: dir, ZDOTDIR: dir });
 
 	it.skipIf(!unix || !zshPath)("loads zshrc aliases for user-shell shortcut commands", async () => {
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "alias pi_shell_alias='printf zsh-alias-ok\\\\n'\n");
+		writeZshFixtureEnv(tempDir);
 		pinShell(zshPath!, zshEnv(tempDir));
 		const result = await run("pi_shell_alias", { sessionKey: "zsh-shell-path", useUserShell: true });
 		expect(result).toMatchObject({ cancelled: false, exitCode: 0 });
@@ -607,6 +621,7 @@ describe("executeBash", () => {
 
 	it.skipIf(!pty || !zshPath)("runs zsh shortcut commands on a headless PTY with a color-capable TTY", async () => {
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "alias pi_pty_alias='printf pty-alias-ok'\n");
+		writeZshFixtureEnv(tempDir);
 		pinShell(zshPath!, zshEnv(tempDir));
 		const rawChunks: string[] = [];
 		const result = await run("pi_pty_alias; [ -t 1 ] && printf ' is-tty'; printf ' \\033[31mred\\033[0m'", {
@@ -626,8 +641,7 @@ describe("executeBash", () => {
 	it.skipIf(!pty || !zshPath)(
 		"lets the user answer a prompt in a zsh shortcut command through the PTY stdin writer (#17210)",
 		async () => {
-			// Without any startup file zsh-newuser-install (Debian/Ubuntu) blocks on a menu first.
-			fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+			writeZshFixtureEnv(tempDir);
 			pinShell(zshPath!, zshEnv(tempDir));
 			// Answer once the prompt is on screen and stdin is writable, in either callback order.
 			let screen = "";
@@ -663,7 +677,7 @@ describe("executeBash", () => {
 	it.skipIf(!pty || !zshPath)(
 		"answers a terminal cursor query from a zsh shortcut command so the probe gets its reply (#10214)",
 		async () => {
-			fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+			writeZshFixtureEnv(tempDir);
 			pinShell(zshPath!, zshEnv(tempDir));
 			// The probe writes a cursor-position query and waits 3 s for the reply, as gh's terminal probe does.
 			const result = await run(
