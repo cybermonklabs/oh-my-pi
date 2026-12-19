@@ -48,8 +48,9 @@
 //! priority, capabilities): the launcher has what its spawning thread had
 //! when it started the launcher. Between spawns the launcher blocks every
 //! signal but the ones its libc keeps for itself ([`IDLE_SIGNALS`]), and the
-//! reaper blocks them from its start, so the host's signals reach the host's
-//! threads; a launcher that cannot block them does not start.
+//! reaper blocks them from its start but the ones a fault raises
+//! ([`REAPER_SIGNALS`]), so the host's signals reach the host's threads; a
+//! launcher that cannot block them does not start.
 //!
 //! This file builds on its own, with `std`, `libc` and `omp_builtins` (the
 //! OOM adjustment, [`omp_builtins::prefer_oom_kill`], shared with the fork
@@ -91,6 +92,22 @@ pub(super) static ALL_SIGNALS: u64 = !0;
 /// tell this change of mask from others.
 pub(super) static IDLE_SIGNALS: LazyLock<u64> =
 	LazyLock::new(|| (32..libc::SIGRTMIN()).fold(ALL_SIGNALS, |set, n| set & !(1 << (n - 1))));
+
+/// The signals a fault raises in the thread that faults, bit `n - 1` for
+/// signal `n`. Linux delivers such a signal with its default action when
+/// the thread blocks it, so the process would die without Rust's
+/// stack-overflow report or an embedding runtime's crash handler.
+pub(super) const FAULTS: u64 = 1 << (libc::SIGSEGV - 1)
+	| 1 << (libc::SIGBUS - 1)
+	| 1 << (libc::SIGILL - 1)
+	| 1 << (libc::SIGFPE - 1)
+	| 1 << (libc::SIGTRAP - 1)
+	| 1 << (libc::SIGSYS - 1);
+
+/// The signals the reaper blocks from its start: those a launcher blocks
+/// between spawns ([`IDLE_SIGNALS`]) but the ones a fault raises
+/// ([`FAULTS`]).
+pub(super) static REAPER_SIGNALS: LazyLock<u64> = LazyLock::new(|| *IDLE_SIGNALS & !FAULTS);
 
 /// How long the reaper first waits before it asks again for a child that
 /// has not exited, and at most.
@@ -490,7 +507,9 @@ pub(super) fn prepare() -> io::Result<()> {
 /// `EACCES`, `ENOEXEC`, `E2BIG` from the exec; `EPERM` from a refused
 /// `setpgid`, …) and that step, a disposition or mask change that a syscall
 /// filter refuses included. The calling thread's signal mask does not
-/// change.
+/// change: where starting the reaper blocked signals on it and the restore
+/// is refused, the spawn fails with that error and [`Stage::Launcher`]
+/// instead.
 ///
 /// Where the launcher cannot block its signals, the spawn fails with that
 /// error and does not clone. Where it cannot unblock them after the clone,
@@ -668,41 +687,90 @@ static ORPHANED: Condvar = Condvar::new();
 /// not the thread.
 static REAPER: Mutex<u32> = Mutex::new(0);
 
-/// The signal mask the reaper read as its thread started ([`reaper`]), for
-/// the tests: another thread's mask has no portable read (gVisor writes no
-/// `SigBlk` in `/proc`).
+/// The signal mask the reaper read as its thread started ([`reaper`]), or
+/// the errno of that read, for the tests: another thread's mask has no
+/// portable read (gVisor writes no `SigBlk` in `/proc`).
 #[cfg(test)]
-pub(super) static REAPER_MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+pub(super) static REAPER_MASK: std::sync::OnceLock<Result<u64, c_int>> = std::sync::OnceLock::new();
+
+/// A block of signals in the calling thread, undone on every way out: by
+/// [`Self::restore`], which reports a refused restore, or by its drop on an
+/// unwind, which aborts the process where the restore is refused (nothing
+/// could report it, and the thread would run on with the host's signals
+/// blocked).
+struct Blocked {
+	/// The calling thread's mask before the block.
+	old:      u64,
+	restored: bool,
+}
+
+impl Blocked {
+	/// Block `set` in the calling thread, on top of what it blocks; the
+	/// error where the block is refused.
+	fn new(set: &u64) -> io::Result<Self> {
+		let mut old = 0u64;
+		// SAFETY: both sets are valid for the call.
+		if unsafe { sigprocmask(libc::SIG_BLOCK, set, &raw mut old) } == 0 {
+			Ok(Self { old, restored: false })
+		} else {
+			Err(io::Error::from_raw_os_error(errno_now()))
+		}
+	}
+
+	/// Put the calling thread's mask back, exactly as the block read it; the
+	/// error where that is refused, and the thread keeps the block.
+	fn restore(mut self) -> io::Result<()> {
+		self.restored = true;
+		// SAFETY: the set the block read back; no old set wanted.
+		if unsafe { sigprocmask(libc::SIG_SETMASK, &raw const self.old, ptr::null_mut()) } == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::from_raw_os_error(errno_now()))
+		}
+	}
+}
+
+impl Drop for Blocked {
+	fn drop(&mut self) {
+		if self.restored {
+			return;
+		}
+		// SAFETY: as in `restore`.
+		let rc = unsafe { sigprocmask(libc::SIG_SETMASK, &raw const self.old, ptr::null_mut()) };
+		if rc != 0 {
+			std::process::abort();
+		}
+	}
+}
 
 /// Start the process's reaper where it has none: a thread that waits for the
 /// children launchers hand it ([`own`]). It has what the thread that started
 /// the process's first launcher had (its syscall filter), so it can wait
 /// where a launcher started later, under a filter that refuses its waits,
-/// cannot. It starts with the signals a launcher blocks between spawns
-/// blocked ([`IDLE_SIGNALS`]; the calling thread blocks them across the
-/// thread's start, which the thread inherits), so a signal sent to the
-/// process reaches the host's own threads: one the reaper took ran the
+/// cannot. It starts with [`REAPER_SIGNALS`] blocked (the calling thread
+/// blocks them around the thread's start, [`Blocked`]), so a signal sent to
+/// the process reaches the host's own threads: one the reaper took ran the
 /// host's handler on the reaper's time, and the host could see the exit of
-/// the child that sent it before the signal. Where the block is refused
-/// the reaper starts with the calling thread's mask.
+/// the child that sent it before the signal. Where the block is refused, no
+/// reaper starts and this fails with that error; the next call tries again.
+/// Where the restore of the calling thread's mask is refused, the reaper
+/// runs and this fails with that error: the calling thread keeps the block,
+/// which nothing can undo, and the spawn that asked fails rather than
+/// succeed with it.
 fn start_reaper() -> io::Result<()> {
 	let mut started = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
 	let process = std::process::id();
 	if *started != process {
-		let idle: &u64 = &IDLE_SIGNALS;
-		let mut old = 0u64;
-		// SAFETY: both sets are valid for the call.
-		let blocked = unsafe { sigprocmask(libc::SIG_BLOCK, idle, &raw mut old) } == 0;
+		let blocked = Blocked::new(&REAPER_SIGNALS)?;
 		let spawned = thread::Builder::new()
 			.name("omp-reap".into())
 			.stack_size(THREAD_STACK)
 			.spawn(reaper);
-		if blocked {
-			// SAFETY: the set the block above read back; no old set wanted.
-			unsafe { sigprocmask(libc::SIG_SETMASK, &raw const old, ptr::null_mut()) };
+		if spawned.is_ok() {
+			*started = process;
 		}
+		blocked.restore()?;
 		spawned?;
-		*started = process;
 	}
 	drop(started);
 	Ok(())
@@ -725,9 +793,12 @@ fn reaper() {
 	{
 		let mut mask = 0u64;
 		// SAFETY: a null new set only reads the mask, into a valid set.
-		if unsafe { sigprocmask(libc::SIG_BLOCK, ptr::null(), &raw mut mask) } == 0 {
-			let _ = REAPER_MASK.set(mask);
-		}
+		let read = if unsafe { sigprocmask(libc::SIG_BLOCK, ptr::null(), &raw mut mask) } == 0 {
+			Ok(mask)
+		} else {
+			Err(errno_now())
+		};
+		let _ = REAPER_MASK.set(read);
 	}
 	let mut held: Vec<c_int> = Vec::new();
 	let mut pause = REAP_PAUSE.0;
