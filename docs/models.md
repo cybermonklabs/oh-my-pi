@@ -572,7 +572,8 @@ sent there, lists that endpoint's OpenAI-shaped `GET {baseUrl}/models` with a be
 `/compat/v3/models`), as a models.yml entry of that protocol does. Google's rows listed there (by
 the rules above) are what it offers, each as a Chat Completions model at that address; a row that
 names another output, such as an embedding model, is left out, since nothing says that address
-serves it. A model listed under `google/` appears under its bare id and is sent under the listed
+serves it, unless the provider's `models` declares its id: then it is offered as the declaration
+describes it. A model listed under `google/` appears under its bare id and is sent under the listed
 id. Catalog models at Google's own endpoint are not offered beside them. Google at its own
 endpoint, or with no such declaration, keeps its native list:
 

@@ -2257,25 +2257,32 @@ export class ModelRegistry {
 	 * `{baseUrl}/models`, read as a models config entry of that protocol reads it
 	 * (`discoverOpenAIModelsList`, with `baseUrl` taken as the complete root that Chat Completions
 	 * requests use, `injectV1: false`), each row a Chat Completions row at `baseUrl`. A row the list
-	 * gives another API (an embedding model, from its advertised output) is left out: models config
-	 * declares that URL for Chat Completions alone, so nothing says it serves that API, and as a chat
-	 * model the row would fail every turn. A listing under the provider's own prefix (`google/gemma-…`)
-	 * is offered under its bare id and sent under the listed one; when the endpoint lists a model both
-	 * ways, the bare listing stands. The gateway rules (`ownsGatewayListing`) then keep Google's own
-	 * rows of it.
+	 * gives another API (an embedding model, from its advertised output) is left out unless models
+	 * config declares its id (`#declaredAtEndpoint`): models config declares that URL for Chat
+	 * Completions alone, so nothing says it serves that API, and as a chat model the row would fail
+	 * every turn. A declared row is the declaration's to describe, so it is kept as a Chat
+	 * Completions row, as the declaration says. A listing under the provider's own prefix
+	 * (`google/gemma-…`) is offered under its bare id and sent under the listed one; when the endpoint
+	 * lists a model both ways, the bare listing stands. The gateway rules (`ownsGatewayListing`) then
+	 * keep Google's own rows of it.
 	 */
 	async #chatCompletionsList(providerId: string, baseUrl: string, apiKey: string): Promise<ModelSpec<Api>[]> {
-		const listed = (
-			await discoverOpenAIModelsList(
-				{
-					provider: providerId,
-					api: "openai-completions",
-					baseUrl,
-					discovery: { type: "openai-models-list", injectV1: false },
-				},
-				{ fetch: this.#fetch, getBearerApiKeyResolver: async () => apiKey },
-			)
-		).filter(model => model.api === "openai-completions");
+		const declared = this.#declaredAtEndpoint(providerId);
+		const listed: Model<Api>[] = [];
+		for (const model of await discoverOpenAIModelsList(
+			{
+				provider: providerId,
+				api: "openai-completions",
+				baseUrl,
+				discovery: { type: "openai-models-list", injectV1: false },
+			},
+			{ fetch: this.#fetch, getBearerApiKeyResolver: async () => apiKey },
+		)) {
+			if (model.api === "openai-completions") listed.push(model);
+			else if (declared.has(model.id) || declared.has(bareListingId(providerId, model.id) ?? model.id)) {
+				listed.push({ ...model, api: "openai-completions", kind: undefined });
+			}
+		}
 		const bareListed = new Set(listed.map(model => model.id));
 		const rows: ModelSpec<Api>[] = [];
 		for (const model of listed) {
