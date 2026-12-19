@@ -171,7 +171,7 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(listed?.contextWindow).toBe(getBundledModel("anthropic", "claude-sonnet-4-5")?.contextWindow);
 		});
 
-		test("a model declared under the provider stays offered though its endpoint did not list it", async () => {
+		test("a model declared under the provider is not offered while its gateway does not list it, and still resolves by its exact selector", async () => {
 			writeRawModelsJson({
 				anthropic: {
 					baseUrl: GATEWAY,
@@ -182,7 +182,8 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 			const registry = newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] }));
 			await registry.refreshProvider("anthropic", "online");
-			expect(offered(registry, "anthropic")).toEqual(["claude-declared-4172", "claude-sonnet-4-5"]);
+			expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+			expect(registry.find("anthropic", "claude-declared-4172")?.id).toBe("claude-declared-4172");
 		});
 
 		test("a prefixed-only gateway listing keeps its wire id and endpoint limits", async () => {

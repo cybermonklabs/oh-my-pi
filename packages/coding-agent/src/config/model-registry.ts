@@ -2345,11 +2345,16 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Ids offered by a provider that takes its roster from its endpoint, of every
-	 * kind: the ids its endpoint listed in the discovery pass or fresh cache that
-	 * made it authoritative, plus every model that models config or an extension
-	 * declares for it. Undefined while no such answer stands, so the catalog is
-	 * offered.
+	 * Ids offered by a provider that takes its roster from its endpoint, of every kind: the ids its
+	 * endpoint listed in the discovery pass or fresh cache that made it authoritative, plus every
+	 * model an extension registers for it, plus every model models config declares for it.
+	 *
+	 * At a gateway (`#atGateway`) the declarations are read differently, because there the list is
+	 * the account of what the address serves: a declared model sets that model's metadata when the
+	 * gateway lists it, under either spelling the gateway uses for it, and adds nothing when the
+	 * gateway does not list it. An exact selector still finds such a model (`find`). A declared
+	 * model whose own `baseUrl` sends it to another address is not that gateway's to list, so it
+	 * stays offered. Undefined while no answer stands, so the catalog is offered.
 	 */
 	#endpointRoster(providerId: string): ReadonlySet<string> | undefined {
 		const listed = this.#runtimeAuthoritativeProviders.has(providerId)
@@ -2359,8 +2364,26 @@ export class ModelRegistry {
 				: undefined;
 		if (!listed || !this.#takesRosterFromEndpoint(providerId)) return undefined;
 		const ids = new Set<string>();
-		for (const rows of [listed, this.#customModelOverlays, this.#runtimeModelOverlays]) {
-			for (const row of rows) if (row.provider === providerId) ids.add(row.id);
+		for (const row of listed) if (row.provider === providerId) ids.add(row.id);
+		for (const row of this.#runtimeModelOverlays) if (row.provider === providerId) ids.add(row.id);
+		if (!this.#atGateway(providerId)) {
+			for (const row of this.#customModelOverlays) if (row.provider === providerId) ids.add(row.id);
+			return ids;
+		}
+		const endpoint = this.#providerOverrides.get(providerId)?.baseUrl;
+		// The id the gateway lists a row under, where discovery mapped it to a bare id.
+		const listedWire = new Set<string>();
+		for (const row of listed) {
+			if (row.provider === providerId) listedWire.add(row.requestModelId ?? row.id);
+		}
+		for (const row of this.#customModelOverlays) {
+			if (row.provider !== providerId) continue;
+			const elsewhere =
+				row.baseUrl !== undefined &&
+				row.baseUrl.length > 0 &&
+				endpoint !== undefined &&
+				endpointAddress(row.baseUrl) !== endpointAddress(endpoint);
+			if (elsewhere || listedWire.has(row.id)) ids.add(row.id);
 		}
 		return ids;
 	}
