@@ -28,10 +28,10 @@ import {
 	openSqliteDatabaseSync,
 	stripWindowsExtendedLengthPathPrefix,
 } from "@oh-my-pi/pi-utils";
-import { JSONC } from "bun";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 import { assertBunCanImport } from "../module-path";
 import {
+	parseFirstWinsJsonc,
 	STARTUP_COMPILER_OPTIONS,
 	type StartupCompilerOptions,
 	type StartupLoader,
@@ -2118,6 +2118,11 @@ interface ExtensionKindFacts {
 	readonly pragma: "none" | "bun" | "commonjs";
 	/** The original function expression of a pre-wrapped CommonJS bundle. */
 	readonly commonJsWrapper: SourceSpan | null;
+	/**
+	 * The verbatim text of each comment that holds `@jsx`, in source order: the
+	 * comments in which Bun's JSX transform looks for its pragmas.
+	 */
+	readonly jsxComments: readonly string[];
 }
 
 function isCommonJsName(name: unknown): name is CommonJsName {
@@ -2438,7 +2443,7 @@ function collectExtensionKindFacts(
 	}
 	const first = asAstNode(ast.program.body[0]);
 	// The original file's interpreter line, which Babel's view of a kept BOM
-	// reads as a comment ({@link parserInput}), is no pragma comment.
+	// reads as a comment ({@link parserInput}), is no comment of the file.
 	const interpreter = interpreterLineStart(source);
 	let pragma: ExtensionKindFacts["pragma"] = "none";
 	for (const comment of ast.comments ?? []) {
@@ -2447,6 +2452,14 @@ function collectExtensionKindFacts(
 		if (!/^\s*@bun(?:\s|$)/.test(comment.value)) continue;
 		pragma = /(?:^|\s)@bun-cjs(?:\s|$)/.test(comment.value) ? "commonjs" : "bun";
 		break;
+	}
+	const jsxComments: string[] = [];
+	for (const comment of ast.comments ?? []) {
+		if (comment.start === interpreter || typeof comment.start !== "number" || typeof comment.end !== "number") {
+			continue;
+		}
+		const text = source.slice(comment.start, comment.end);
+		if (text.includes("@jsx")) jsxComments.push(text);
 	}
 	const expression = first?.type === "ExpressionStatement" ? asAstNode(first.expression) : null;
 	const commonJsWrapper =
@@ -2479,6 +2492,7 @@ function collectExtensionKindFacts(
 		shebang: interpreter !== -1,
 		pragma,
 		commonJsWrapper,
+		jsxComments,
 	};
 }
 
@@ -2549,8 +2563,26 @@ function isExtensionKindFacts(value: unknown, source: string): value is Extensio
 				value.commonJsWrapper.start >= 0 &&
 				typeof value.commonJsWrapper.end === "number" &&
 				value.commonJsWrapper.end > value.commonJsWrapper.start &&
-				value.commonJsWrapper.end <= source.length))
+				value.commonJsWrapper.end <= source.length)) &&
+		isJsxComments(value.jsxComments, source)
 	);
+}
+
+/**
+ * Whether `value` lists comment texts as {@link collectExtensionKindFacts}
+ * lists them for `source`: strings that hold `@jsx`, each found in the source
+ * after the one before it.
+ */
+function isJsxComments(value: unknown, source: string): boolean {
+	if (!isStringList(value)) return false;
+	let from = 0;
+	for (const text of value) {
+		if (!text.includes("@jsx")) return false;
+		const at = source.indexOf(text, from);
+		if (at === -1) return false;
+		from = at + text.length;
+	}
+	return true;
 }
 
 /**
@@ -2710,7 +2742,7 @@ const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
 // version, it keeps the table, its columns and the rows that other omp
 // versions sharing the cache still read under their own keys. The
 // `references` column stores every field of {@link ExtensionSourceReferences}.
-const EXTENSION_SOURCE_ANALYSIS_REVISION = 11;
+const EXTENSION_SOURCE_ANALYSIS_REVISION = 12;
 const CREATE_EXTENSION_PARSE_CACHE_TABLE =
 	"CREATE TABLE IF NOT EXISTS extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)";
 const EXTENSION_PARSE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
@@ -2809,6 +2841,79 @@ export function __closeExtensionParseCacheForTests(): void {
 	extensionParseCacheDb = undefined;
 }
 
+/**
+ * Whether every span that `analysis` stores is a span of `source`: safe
+ * integers with `0 <= start <= end <= source.length`, an empty span included;
+ * the literal and the options of an `import()` inside its call; and no two
+ * spans crossing, since each is the range of one node of the source's syntax
+ * tree, and two nodes of one tree are nested or apart.
+ */
+function hasSourceSpans(analysis: ExtensionSourceAnalysis, source: string): boolean {
+	const spans: SourceSpan[] = [
+		...analysis.createRequireCallees,
+		...analysis.factoryValues,
+		...analysis.importMetaRequires,
+		...analysis.builtinGetterCalls,
+		...analysis.importedCalls,
+		...analysis.commonJsMetaSpans,
+	];
+	if (analysis.kindFacts.commonJsWrapper) spans.push(analysis.kindFacts.commonJsWrapper);
+	const within = (inner: SourceSpan, outer: SourceSpan): boolean =>
+		outer.start <= inner.start && inner.end <= outer.end;
+	for (const reference of analysis.references) {
+		spans.push(reference);
+		const { runtimeImport } = reference;
+		if (!runtimeImport) continue;
+		if (!within(reference, runtimeImport.call) || !within(runtimeImport.options, runtimeImport.call)) return false;
+		spans.push(runtimeImport.call, runtimeImport.options);
+	}
+	for (const { call, source: specifier, options } of analysis.computedImports) {
+		if (!within(specifier, call) || (options !== null && !within(options, call))) return false;
+		spans.push(call, specifier);
+		if (options) spans.push(options);
+	}
+	if (
+		!spans.every(
+			({ start, end }) =>
+				Number.isSafeInteger(start) &&
+				Number.isSafeInteger(end) &&
+				start >= 0 &&
+				start <= end &&
+				end <= source.length,
+		)
+	) {
+		return false;
+	}
+	spans.sort((left, right) => left.start - right.start || right.end - left.end);
+	const holderEnds: number[] = [];
+	for (const { start, end } of spans) {
+		let innermost = holderEnds.at(-1);
+		while (innermost !== undefined && innermost <= start) {
+			holderEnds.pop();
+			innermost = holderEnds.at(-1);
+		}
+		if (innermost !== undefined && end > innermost) return false;
+		holderEnds.push(end);
+	}
+	return true;
+}
+
+/**
+ * Whether an analysis of `source` that either cache holds, SQLite or memory,
+ * is one that the producer gives `source`; the caller evicts one that is not
+ * and parses the source again.
+ */
+function isAdmissibleAnalysis(analysis: ExtensionSourceAnalysis, source: string): boolean {
+	return (
+		isExtensionKindFacts(analysis.kindFacts, source) &&
+		analysis.kindFacts.importMeta === analysis.hasImportMeta &&
+		analysis.kindFacts.strictDirective === analysis.strictDirective &&
+		analysis.kindFacts.hasJsx === analysis.hasJsx &&
+		isParserDiagnostics(analysis.parserDiagnostics, source) &&
+		hasSourceSpans(analysis, source)
+	);
+}
+
 function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): ExtensionSourceAnalysis | null {
 	try {
 		if (row.source_type !== "script" && row.source_type !== "module") return null;
@@ -2904,16 +3009,11 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): Exten
 				span => isSpan(span) && typeof span.form === "string" && Object.hasOwn(COMMONJS_META_TEXT, span.form),
 			) ||
 			typeof strictDirective !== "boolean" ||
-			typeof hasJsx !== "boolean" ||
-			!isExtensionKindFacts(kindFacts, source) ||
-			kindFacts.importMeta !== hasImportMeta ||
-			kindFacts.strictDirective !== strictDirective ||
-			kindFacts.hasJsx !== hasJsx ||
-			!isParserDiagnostics(parserDiagnostics, source)
+			typeof hasJsx !== "boolean"
 		) {
 			return null;
 		}
-		return {
+		const analysis: ExtensionSourceAnalysis = {
 			sourceType: row.source_type,
 			references: references as ExtensionSpecifierReference[],
 			createRequireCallees: createRequireCallees as CreateRequireCallee[],
@@ -2934,9 +3034,11 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): Exten
 			commonJsMetaSpans: commonJsMetaSpans as CommonJsMetaSpan[],
 			strictDirective,
 			hasJsx,
-			kindFacts,
-			parserDiagnostics,
+			// Both are validated with the rest of the analysis below.
+			kindFacts: kindFacts as ExtensionKindFacts,
+			parserDiagnostics: parserDiagnostics as ParserDiagnostic[],
 		};
+		return isAdmissibleAnalysis(analysis, source) ? analysis : null;
 	} catch {
 		return null;
 	}
@@ -2975,16 +3077,7 @@ function writeExtensionSourceAnalysis(cacheKey: string, analysis: ExtensionSourc
 function getExtensionSourceAnalysis(source: string, importerPath: string): ExtensionSourceAnalysis {
 	const cacheKey = extensionParseCacheKey(source, importerPath);
 	const memoryCached = extensionSourceAnalysisCache.get(cacheKey);
-	if (
-		memoryCached &&
-		isExtensionKindFacts(memoryCached.kindFacts, source) &&
-		memoryCached.kindFacts.importMeta === memoryCached.hasImportMeta &&
-		memoryCached.kindFacts.strictDirective === memoryCached.strictDirective &&
-		memoryCached.kindFacts.hasJsx === memoryCached.hasJsx &&
-		isParserDiagnostics(memoryCached.parserDiagnostics, source)
-	) {
-		return memoryCached;
-	}
+	if (memoryCached && isAdmissibleAnalysis(memoryCached, source)) return memoryCached;
 	if (memoryCached) extensionSourceAnalysisCache.delete(cacheKey);
 
 	const db = getExtensionParseCacheDb();
@@ -4297,18 +4390,25 @@ function findWorkspaceMemberPackageRoot(dir: string, packageName: string): strin
 	return null;
 }
 
+/** A value of {@link parseFirstWinsJsonc} with each object a plain object, as `JSON.parse` makes one. */
+function plainJsonValue(value: unknown): unknown {
+	if (value instanceof Map) return Object.fromEntries(Array.from(value, ([key, item]) => [key, plainJsonValue(item)]));
+	return Array.isArray(value) ? value.map(plainJsonValue) : value;
+}
+
 /**
  * The `package.json` of `packageRoot` as Bun reads a manifest: JSON with
- * comments, trailing commas and a leading BOM (`JSONC.parse`), taken only
- * when it is an object. A file that cannot be read, or holds no object, gives
- * none, which is not remembered: a later read sees its repair.
+ * comments, trailing commas and a leading BOM, in which a repeated key keeps
+ * its first value ({@link parseFirstWinsJsonc}), taken only when it is an
+ * object. A file that cannot be read, or holds no object, gives none, which
+ * is not remembered: a later read sees its repair.
  */
 function readPackageManifest(packageRoot: string): Record<string, unknown> | null {
 	const cached = packageManifestCache.get(packageRoot);
 	if (cached) return cached;
 	let parsed: unknown;
 	try {
-		parsed = JSONC.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+		parsed = plainJsonValue(parseFirstWinsJsonc(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")));
 	} catch {
 		parsed = undefined;
 	}
@@ -7547,10 +7647,15 @@ async function loadAsOwner(resolvedPath: string, options: { reload?: boolean } =
 			if (prepared.nativeRefusal && error instanceof SyntaxError && error.cause === undefined) {
 				error.cause = prepared.nativeRefusal;
 			}
+			// A load whose walk found no entry file holds no record, and native
+			// loading keeps no failure to find a file: a later call loads again.
+			if (!prepared.load.graph.modules.has(entryRealPath) && memoLegacyPiLoads.get(entryRealPath)?.rank === rank) {
+				memoLegacyPiLoads.delete(entryRealPath);
+			}
 			throw error;
 		} finally {
-			// Import/evaluation failures retain native caching. Only preparation
-			// failures above evict a memo; unused bodies do not stay for lazy code.
+			// Every other import or evaluation failure keeps native caching.
+			// Unused bodies do not stay for lazy code.
 			prepared.clear();
 		}
 	};

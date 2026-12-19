@@ -112,7 +112,7 @@ const IDENTIFIER = /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*$/u;
  * duplicate key as Bun's tsconfig reader does (`Bun.JSONC.parse` keeps the
  * last). Null for malformed text.
  */
-function parseFirstWinsJsonc(text: string): JsonValue | null {
+export function parseFirstWinsJsonc(text: string): JsonValue | null {
 	let at = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 	const fail = (): never => {
 		throw new SyntaxError(`Unexpected input at ${at}`);
