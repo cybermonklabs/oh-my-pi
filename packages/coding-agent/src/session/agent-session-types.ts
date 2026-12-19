@@ -95,11 +95,11 @@ export interface AgentSessionDisposeOptions {
 	 * and the jobs it owns ({@link OwnedJobsEnd}). Only the process exit cuts them off: every
 	 * dispose while the process goes on says `"stop"`, and a dispose that names none cuts them
 	 * off, as `"shutdown"` does. A top-level session's dispose passes its kind on to every job
-	 * left on the job manager it owns. At the process exit (the last session that binds process
-	 * state, not saying `"stop"`, with no other top-level session live, closing or starting) it
-	 * passes it on to the agents the lifecycle teardown releases; any other end releases the
-	 * agents of the session's own tree once its turn and jobs have stopped, and stops them unless
-	 * it says `"shutdown"` or binds process state.
+	 * left on the job manager it owns. At the process exit ({@link processExit}, or a fallback
+	 * close that is the last of its process) it passes it on to the agents the lifecycle
+	 * teardown releases; any other end releases the agents of the session's own tree once its
+	 * turn and jobs have stopped, and stops them unless it says `"shutdown"` or binds process
+	 * state.
 	 * Apart from {@link reason}, so the process teardown cuts off an idle subagent's jobs
 	 * while its `session_exit` record stays a plain dispose.
 	 */
@@ -112,6 +112,34 @@ export interface AgentSessionDisposeOptions {
 	 * store did not take. Every other caller releases it, as after a close that lands.
 	 */
 	keepTranscriptAfterFailedClose?: boolean;
+	/**
+	 * This dispose is the process exit. The guarantee an embedder uses at its own exit, and what each CLI mode's exit
+	 * says: the dispose tears down the global agent lifecycle (every agent it holds, of any session) before the
+	 * session's own dispose, and drops the process's model clients (the tiny-model and Mnemopi embedding clients)
+	 * after it, whatever other sessions are live. A repeat call with it, after the first dispose settled, tears the
+	 * lifecycle down again; the clients drop once per session.
+	 *
+	 * A dispose without it is the process exit only by inference: the plain close of the last session that binds
+	 * process state, with no other top-level session live, closing or starting. A session that never closes, or a
+	 * start that never ends, keeps that inference from ever holding.
+	 */
+	processExit?: boolean;
+}
+
+/**
+ * A dispose reserved before its close starts ({@link AgentSession.reserveDispose}): every dispose call until
+ * {@link start} returns {@link promise} and starts nothing.
+ */
+export interface ReservedDispose {
+	/** Settles as the reserved close does. */
+	readonly promise: Promise<void>;
+	/** Start the reserved close with the options it was reserved with; returns {@link promise}. */
+	start(): Promise<void>;
+	/**
+	 * Give the reservation up before it started, when a step before the close failed: {@link promise} rejects with
+	 * `error`, and a later dispose call starts a close of its own.
+	 */
+	release(error: unknown): void;
 }
 
 /** Listener notified when command metadata changes. */

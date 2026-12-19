@@ -2450,9 +2450,14 @@ export class SessionManager {
 	 * This process's ownership claim on the session it last wrote or opened
 	 * for writing, keyed by session id so every path to the journal meets it.
 	 * `release` is unset while another live process holds the session, after
-	 * {@link close} gave the claim up, and once the claim was lost.
+	 * {@link close} gave the claim up, and once the claim was lost. `sessionFile`
+	 * is the journal the claim was taken on.
 	 */
-	#sessionClaim: { sessionId: string; release: (() => void) | undefined } | undefined;
+	#sessionClaim: { sessionId: string; sessionFile?: string; release: (() => void) | undefined } | undefined;
+	/** Observers of {@link onSessionClaimReleasing}. */
+	#claimReleasingCallbacks = new Set<(sessionFile: string) => void>();
+	/** Observers of {@link onSessionClaimReleasing}'s undo. */
+	#claimReleaseUndoneCallbacks = new Set<(sessionFile: string) => void>();
 	/**
 	 * Set once an `OMP_SESSION_EXCLUSIVE=1` session began to stop (see {@link #stopExclusive}): what a flush or close
 	 * that finds an entry unsaved rejects with, once `announced` (the stop line is on stderr), and whether the seal
@@ -2709,6 +2714,55 @@ export class SessionManager {
 	}
 
 	/**
+	 * Observe this manager giving up its writer claim on a journal as it leaves it for another: a switch (a resume,
+	 * a branch, a new session), a move, a rolled-back switch, a dropped file. The callback gets the journal left and
+	 * runs synchronously just before the claim is released, after the switch's fallible preparation, while this
+	 * manager still holds that journal: no other writer can have taken it yet. A reread of the same session keeps its
+	 * claim and notifies nothing; nor does {@link close}. `undone` runs, with the same journal, when a switch that
+	 * released the claim failed before it left: the manager stays on that journal and claims it again at its next
+	 * write. Returns the unsubscribe.
+	 */
+	onSessionClaimReleasing(
+		callback: (sessionFile: string) => void,
+		undone?: (sessionFile: string) => void,
+	): () => void {
+		this.#claimReleasingCallbacks.add(callback);
+		if (undone) this.#claimReleaseUndoneCallbacks.add(undone);
+		return () => {
+			this.#claimReleasingCallbacks.delete(callback);
+			if (undone) this.#claimReleaseUndoneCallbacks.delete(undone);
+		};
+	}
+
+	/** A failed switch stayed on `sessionFile`, whose claim it released: tell the observers. */
+	#notifyClaimReleaseUndone(sessionFile: string): void {
+		for (const observer of this.#claimReleaseUndoneCallbacks) {
+			try {
+				observer(sessionFile);
+			} catch (error) {
+				logger.warn("Session claim release undo observer failed", { sessionFile, error: String(error) });
+			}
+		}
+	}
+
+	/** Release `claim` as this manager leaves its journal for another, telling {@link onSessionClaimReleasing} first. */
+	#releaseLeftClaim(claim: { sessionFile?: string; release: (() => void) | undefined } | undefined): void {
+		const release = claim?.release;
+		if (!release) return;
+		const sessionFile = claim.sessionFile;
+		if (sessionFile) {
+			for (const observer of this.#claimReleasingCallbacks) {
+				try {
+					observer(sessionFile);
+				} catch (error) {
+					logger.warn("Session claim release observer failed", { sessionFile, error: String(error) });
+				}
+			}
+		}
+		release();
+	}
+
+	/**
 	 * Hold this process's ownership claim on `#sessionId`, moving it off a
 	 * previous session. Write paths claim, so the first process to write a
 	 * session owns it and inspection (`omp share`, `--export`, `render`) never
@@ -2729,7 +2783,7 @@ export class SessionManager {
 		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
 		const current = this.#sessionClaim;
 		if (current?.sessionId === sessionId && current.release) return;
-		if (current && current.sessionId !== sessionId) current.release?.();
+		if (current && current.sessionId !== sessionId) this.#releaseLeftClaim(current);
 		const handover = options?.handover === true || this.#reclaimsJournalHandedToClone(sessionId, sessionFile);
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
@@ -2737,6 +2791,7 @@ export class SessionManager {
 		// A storage that learns only later that the claim is not held says so through `onLost`.
 		this.#sessionClaim = {
 			sessionId,
+			sessionFile,
 			release:
 				this.#storage.claimSession(sessionId, sessionFile, {
 					writer: true,
@@ -2910,7 +2965,7 @@ export class SessionManager {
 		const sessionId = this.#sessionId;
 		const current = this.#sessionClaim;
 		if (current?.sessionId === sessionId && current.release) return "held";
-		if (current && current.sessionId !== sessionId) current.release?.();
+		if (current && current.sessionId !== sessionId) this.#releaseLeftClaim(current);
 		this.#sessionClaim = undefined;
 		// Opening for writing claims as the journal's one writer, as #claimSession does.
 		const release = await this.#storage.acquireSessionClaim(sessionId, sessionFile, {
@@ -2923,7 +2978,7 @@ export class SessionManager {
 			release?.();
 			return "superseded";
 		}
-		this.#sessionClaim = { sessionId, release: release ?? undefined };
+		this.#sessionClaim = { sessionId, sessionFile, release: release ?? undefined };
 		return release ? "held" : "refused";
 	}
 
@@ -3242,7 +3297,7 @@ export class SessionManager {
 		await this.#storage.load?.({ paths: [next] });
 		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
 		this.#closeWriterEventually();
-		this.#sessionClaim?.release?.();
+		this.#releaseLeftClaim(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
 		this.#heldAdoptionFile = undefined;
@@ -6452,7 +6507,7 @@ export class SessionManager {
 		// A rolled-back switch gives up the claim it took on the session it opened.
 		const claim = this.#sessionClaim;
 		if (claim && claim.sessionId !== this.#sessionId) {
-			claim.release?.();
+			this.#releaseLeftClaim(claim);
 			this.#sessionClaim = undefined;
 		}
 
@@ -6691,8 +6746,12 @@ export class SessionManager {
 		// write does, or claimOpenedSession(), so inspecting a session never counts
 		// as owning it. A reread of the same session under its claim keeps it. A
 		// manager a running agent loop owns re-claims the new file below.
+		// The journal this switch gives up its claim on, if the switch fails before it points elsewhere: the manager
+		// stays on it, and {@link onSessionClaimReleasing}'s observers learn they hold it again.
+		const releasedFile =
+			!options?.keepClaim && this.#sessionClaim?.release ? this.#sessionClaim.sessionFile : undefined;
 		if (!options?.keepClaim) {
-			this.#sessionClaim?.release?.();
+			this.#releaseLeftClaim(this.#sessionClaim);
 			this.#sessionClaim = undefined;
 			this.#forgetMoveOffs();
 		}
@@ -6860,6 +6919,7 @@ export class SessionManager {
 		} catch (error) {
 			// A load this switch does not adopt closes the store of older entry bodies it opened, now, not at a collection.
 			loaded?.coldStore?.close();
+			if (releasedFile && this.#sessionFile === releasedFile) this.#notifyClaimReleaseUndone(releasedFile);
 			throw error;
 		} finally {
 			if (switching) {
@@ -6969,8 +7029,12 @@ export class SessionManager {
 				// A reload kept the manager's own claim through the load: the switch's slot duplicates it.
 				claimed.release();
 			} else {
-				if (prior && prior.sessionId !== claimed.sessionId) prior.release?.();
-				this.#sessionClaim = { sessionId: claimed.sessionId, release: claimed.release ?? undefined };
+				if (prior && prior.sessionId !== claimed.sessionId) this.#releaseLeftClaim(prior);
+				this.#sessionClaim = {
+					sessionId: claimed.sessionId,
+					sessionFile: this.#sessionFile,
+					release: claimed.release ?? undefined,
+				};
 			}
 			// The held session (or a subagent transcript under a held parent) was never this manager's: the switch leaves
 			// the one it had (setSessionFile), so neither the follow's fork nor the move-off records it as left, and a
@@ -7864,7 +7928,7 @@ export class SessionManager {
 		this.#draftOnlySessionCleanupArmed = false;
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
-		this.#sessionClaim?.release?.();
+		this.#releaseLeftClaim(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 	}
 

@@ -13,6 +13,7 @@ import securityCoordinatorPrompt from "../prompts/security/scan-coordinator.md" 
 import securityRequestPrompt from "../prompts/security/scan-request.md" with { type: "text" };
 import securityPublishDescription from "../prompts/tools/security-publish.md" with { type: "text" };
 import { createAgentSession } from "../sdk";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import type { AuthStorage } from "../session/auth-storage";
@@ -86,6 +87,10 @@ export interface SecurityCoordinatorHost {
 	activeModel?: Model;
 	sessionId?: string;
 	agentId?: string;
+	/** The root owner of the host's agent tree (`AgentRef.rootOwner`), which the scan and its reviewers join. */
+	rootOwner?: string;
+	/** The main session whose subagent tree the host is in, which the scan's reviewers join for cost and roster. */
+	rootSessionId?: string;
 	asyncJobManager?: AsyncJobManagerApi;
 }
 
@@ -234,6 +239,11 @@ function initialBundle(
 	};
 }
 
+/** The agent id the scan session registers under, its reviewers' parent. */
+export function securityScanAgentId(scanId: string): string {
+	return `Security-${scanId.slice(-12)}`;
+}
+
 async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInput): Promise<AgentSession> {
 	const scanSettings = await input.host.settings.cloneForCwd(input.executionRoot);
 	const modelSelector = `${input.model.provider}/${input.model.id}`;
@@ -276,10 +286,20 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		hasUI: false,
 		autoApprove: true,
 		skipPythonPreflight: true,
-		agentId: `Security-${input.scanId.slice(-12)}`,
+		agentId: securityScanAgentId(input.scanId),
 		agentDisplayName: "security",
-		// A helper for the host session: the host keeps the process-wide effects and provider toggles.
-		bindProcessState: false,
+		// A child of the host session, never a root: it and its reviewers join the host's agent tree (their
+		// ancestry reaches the host, they carry its root owner, its job manager runs them, its main session sums
+		// their cost), so the root that owns the host releases them. No task depth: the reviewers spawn at depth 1,
+		// whatever the host's depth. The framing (personality, the subagent flag, eager task steering) and the
+		// rules stay those of a top-level session.
+		parentTaskPrefix: securityScanAgentId(input.scanId),
+		parentAgentId: input.host.agentId,
+		agentRootOwner: input.host.rootOwner,
+		rootSessionId: input.host.rootSessionId,
+		asyncJobManager: input.host.asyncJobManager,
+		agentName: "main",
+		mainPromptFraming: true,
 	});
 	return session;
 }
@@ -721,6 +741,21 @@ export class SecurityCoordinator {
 		} finally {
 			// The host session goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
 			await session?.dispose({ ownedJobsEnd: "stop" }).catch(() => undefined);
+			// The scan is a child session, whose dispose releases nothing: release its own agents (its reviewers) as
+			// a finished scan did when it was a top-level helper, those of the host root's tree only.
+			if (session) {
+				await AgentLifecycleManager.global()
+					.releaseUnder(securityScanAgentId(record.snapshot.scanId), {
+						ownedJobsEnd: "stop",
+						rootOwner: this.#host.rootOwner,
+					})
+					.catch(error => {
+						logger.warn("Security scan: releasing the scan's agents failed", {
+							scanId: record.snapshot.scanId,
+							error: error instanceof Error ? error.message : String(error),
+						});
+					});
+			}
 			await executionTarget?.cleanup().catch(() => undefined);
 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);
 		}

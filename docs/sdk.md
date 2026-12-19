@@ -99,16 +99,26 @@ function createAgentSession(options?: CreateAgentSessionOptions): Promise<Create
 For multiple concurrent top-level sessions in one process, pass a private
 `AgentRegistry` to each session. The default process-global registry admits
 only one `"Main"` identity per generation. Disposing one of them releases only
-the agents of its own tree (its Task children and theirs, and an agent that
-records no owner only when its transcript lies in the session's transcript tree
-or no other top-level session holds the session's agent id); the others keep
-theirs. The dispose of the last session that binds process
-state (`bindProcessState`, default `true`) is the process exit, unless it passes
-`ownedJobsEnd: "stop"`. It tears down the global agent lifecycle and the
-process-wide model clients only when no other top-level session (bound or not)
-is live, closing or starting; otherwise the end of the last of them does. A
-top-level `createAgentSession()` that starts during that teardown waits for it.
-A session's `dispose()` runs once: a repeat call returns the first call's promise.
+the agents of its own tree: those recording its root owner, and an agent that
+records none when the session's current transcript tree holds its transcript
+most deeply, or, when no session's tree holds it, when no other top-level
+session holds the session's agent id. The others keep theirs.
+
+To end the process, pass `processExit: true` to the dispose of the session the
+process ends with. That dispose tears down the global agent lifecycle (every
+agent it holds, of any session) before the session's own dispose, and drops the
+process-wide model clients after it, whatever other sessions are live. It is the
+embedder's guarantee: OMP's own modes pass it at their exits. Without it, the
+exit is inferred: the plain dispose of the last session that binds process state
+(`bindProcessState`, default `true`) is the process exit when no other top-level
+session (bound or not) is live, closing or starting; otherwise the end of the
+last of them runs the teardown. A session that never closes, or a start that
+never ends, keeps that inference from ever holding. A top-level
+`createAgentSession()` that starts during the teardown waits for it.
+
+A session's `dispose()` runs once: a call while it runs returns its promise, and
+so does a later call, except that a later `processExit: true` call tears the
+global lifecycle down again (the model clients drop once per session).
 
 ## Session manager behavior (persistent vs in-memory)
 

@@ -41,12 +41,8 @@ import {
 } from "./agent-registry";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getAgentTombstonePath } from "./agent-tombstone";
-import {
-	type LiveJournalHolder,
-	liveJournalRefusal,
-	sessionFileBelongsToRoot,
-	suppressedTranscriptNote,
-} from "./persisted-agents";
+import { type LiveJournalHolder, liveJournalRefusal, suppressedTranscriptNote } from "./persisted-agents";
+import { bindToContainingRoot, rootOwnsAgent } from "./process-roots";
 
 /** Recreates a parked agent's live session from its sessionFile. */
 export type AgentReviver = (expected: AgentRef) => Promise<AgentSessionHandle>;
@@ -292,18 +288,10 @@ export interface AgentLifecycleDisposeOptions {
 	ownedJobsEnd?: OwnedJobsEnd;
 	/**
 	 * For {@link AgentLifecycleApi.releaseUnder}: the {@link AgentRef.rootOwner} of the top-level session that ends.
-	 * Only agents of its tree are released: another top-level session under the same id, in another registry or
-	 * generation, keeps its agents. An agent that records no root owner is released only when its provenance makes it
-	 * the ending session's: its transcript lies in {@link rootSessionFile}'s tree, or {@link onlyRootUnderId}.
+	 * Only the agents of its tree are released ({@link rootOwnsAgent}): another top-level session under the same id,
+	 * in another registry or generation, keeps its agents.
 	 */
 	rootOwner?: string;
-	/** With {@link rootOwner}: the ending top-level session's own transcript, which proves an ownerless agent its own. */
-	rootSessionFile?: string;
-	/**
-	 * With {@link rootOwner}: no other top-level session of the process holds the ancestor id, so an agent under it
-	 * that records no root owner is the ending session's, or one an ended session left.
-	 */
-	onlyRootUnderId?: boolean;
 }
 
 /** Public surface of the process-global agent lifecycle, implemented locally on main and by a proxy in workers. */
@@ -801,6 +789,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			const holder = sessionJournalLiveness(ref.sessionFile);
 			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
 		}
+		// A ref recording no root owner is bound, as its revival starts, to the root that verifies as its own (the
+		// unique deepest live or closing root whose transcript tree holds it), so a handoff or a close during the
+		// revival sees it owned.
+		bindToContainingRoot(this.#registry, ref);
 		const revival = this.#resolveAndRevive(id, ref, coldRevive);
 		const pending: RevivingAgent = { ref, promise: revival };
 		this.#revivals.set(id, pending);
@@ -1124,24 +1116,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * scan of that session's root register its transcript as `aborted`, not `parked`. An agent a revive or
 	 * a reopen is bringing back is released through its registered ref, so the revive finds it gone and
 	 * fails. With {@link AgentLifecycleDisposeOptions.rootOwner}, only the agents of that root's tree are
-	 * released: those recording that owner, and ownerless ones whose provenance makes them its own (a
-	 * transcript in {@link AgentLifecycleDisposeOptions.rootSessionFile}'s tree, or no other root under
-	 * `ancestorId`: {@link AgentLifecycleDisposeOptions.onlyRootUnderId}). Every other agent, this manager
-	 * and its revivers go on.
+	 * released ({@link rootOwnsAgent}). Every other agent, this manager and its revivers go on.
 	 */
 	async releaseUnder(ancestorId: string, options: AgentLifecycleDisposeOptions = {}): Promise<void> {
-		const { rootOwner, rootSessionFile, onlyRootUnderId } = options;
-		const ownedByTheEndingRoot = (ref: AgentRef): boolean =>
-			rootOwner === undefined ||
-			ref.rootOwner === rootOwner ||
-			(ref.rootOwner === undefined &&
-				(onlyRootUnderId === true ||
-					(rootSessionFile !== undefined &&
-						typeof ref.sessionFile === "string" &&
-						sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile))));
+		const { rootOwner } = options;
 		const under = this.#registry
 			.list()
-			.filter(ref => agentHasAncestor(this.#registry, ref, ancestorId) && ownedByTheEndingRoot(ref));
+			.filter(
+				ref =>
+					agentHasAncestor(this.#registry, ref, ancestorId) &&
+					(rootOwner === undefined || rootOwnsAgent(ref, rootOwner, ancestorId)),
+			);
 		// Each agent is released as the record this selection checked: a record that replaced it under the same id
 		// meanwhile (a release hook, another root's spawn) is another agent, and stays.
 		await this.#releaseAll(

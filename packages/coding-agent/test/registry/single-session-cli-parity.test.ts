@@ -6,24 +6,30 @@
  * read's, an agent:// read's), then ends the session the way the host ends it. This file runs unchanged on the
  * shipping release's tree and on the candidate's: every expected value is the shipping release's.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { disposeSessionQuietly } from "@oh-my-pi/pi-coding-agent/main";
+import * as embedClient from "@oh-my-pi/pi-coding-agent/mnemopi/embed-client";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createExtensionAgentActions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import * as titleClient from "@oh-my-pi/pi-coding-agent/tiny/title-client";
+import { postmortem, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 
 /**
  * How the process ends its one session and wires its extension agent actions. `terminal-ownerless`: a terminal whose
@@ -216,6 +222,263 @@ describe("a single-session CLI process, as the shipping release runs it", () => 
 		expect(await run("print")).toEqual(SHIPPING.print);
 	}, 60_000);
 });
+
+/**
+ * How the process ends with a helper session live, and what the helper is: `scan-inside` an unbound helper (the
+ * security scan as the shipping release ran it) whose close the host's dispose starts; `generator-outlives` an unbound
+ * helper (the Agent Hub generator) closed after the host's exit; `leaked-bound` a session that binds process state
+ * (one the legacy extension shim made) that never closes; `print-full` the print path (`runPrintMode`, then main's
+ * second close) with an unbound helper live; `acp-runner` the standalone ACP runner's teardown with two records and an
+ * unbound helper live; `rpc-eof` an RPC-mode process, its stdin ended, with an unbound helper live
+ * (`fixtures/process-exit-parity-rpc-agent.ts`).
+ */
+type ExitCase = "scan-inside" | "generator-outlives" | "leaked-bound" | "print-full" | "acp-runner" | "rpc-eof";
+
+describe("a single-session CLI process with a helper session live at its exit, as the shipping release runs it", () => {
+	const tempDirs: string[] = [];
+	const open: AgentSession[] = [];
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	let trace: string[];
+	let host: AgentSession | undefined;
+	/** The ACP runner's second record. */
+	let secondRecord: AgentSession | undefined;
+
+	beforeAll(async () => {
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage);
+	});
+
+	afterAll(() => {
+		authStorage.close();
+	});
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		trace = [];
+		host = undefined;
+		secondRecord = undefined;
+		// The trace: the lifecycle teardown, the host's and the helper's own dispose, each model client's drop.
+		const lifecycleDispose = AgentLifecycleManager.prototype.dispose;
+		vi.spyOn(AgentLifecycleManager.prototype, "dispose").mockImplementation(function (
+			this: AgentLifecycleManager,
+			...args: Parameters<AgentLifecycleManager["dispose"]>
+		) {
+			trace.push("lifecycle");
+			return lifecycleDispose.apply(this, args);
+		});
+		const sessionDispose = AgentSession.prototype.dispose;
+		vi.spyOn(AgentSession.prototype, "dispose").mockImplementation(function (
+			this: AgentSession,
+			...args: Parameters<AgentSession["dispose"]>
+		) {
+			trace.push(this === host ? "session" : this === secondRecord ? "session2" : "helper");
+			return sessionDispose.apply(this, args);
+		});
+		const tiny = titleClient.shutdownTinyTitleClient;
+		vi.spyOn(titleClient, "shutdownTinyTitleClient").mockImplementation(async () => {
+			trace.push("tiny");
+			await tiny();
+		});
+		const embed = embedClient.shutdownMnemopiEmbedClient;
+		vi.spyOn(embedClient, "shutdownMnemopiEmbedClient").mockImplementation(async () => {
+			trace.push("embed");
+			await embed();
+		});
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const session of open.splice(0).reverse()) await session.dispose({ ownedJobsEnd: "stop" }).catch(() => {});
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		for (const dir of tempDirs.splice(0)) removeSyncWithRetries(dir);
+	});
+
+	async function start(options: { bind?: boolean; agentId?: string } = {}): Promise<AgentSession> {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `omp-single-session-exit-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		const cwd = path.join(tempDir, "project");
+		const agentDir = path.join(tempDir, "agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the bundled anthropic model");
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			modelRegistry,
+			sessionManager: SessionManager.create(cwd, path.join(agentDir, "sessions")),
+			model,
+			settings: Settings.isolated(),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			...(options.bind === false ? { bindProcessState: false } : {}),
+			...(options.agentId ? { agentId: options.agentId } : {}),
+		});
+		open.push(session);
+		return session;
+	}
+
+	/** A finished worker of the host's tree that the global lifecycle holds; its dispose shows in the trace. */
+	function adoptWorker(session: AgentSession): void {
+		const worker = {
+			dispose: async (options?: { ownedJobsEnd?: string }) => {
+				trace.push(`worker:${options?.ownedJobsEnd ?? "default"}`);
+			},
+		} as unknown as AgentSession;
+		const ref = AgentRegistry.global().register({
+			id: "Worker",
+			displayName: "task",
+			kind: "sub",
+			parentId: session.getAgentId() ?? MAIN_AGENT_ID,
+			rootOwner: session.getAgentRootOwner?.(),
+			session: worker,
+			status: "idle",
+		});
+		AgentLifecycleManager.global().adopt("Worker", { idleTtlMs: 0 }, ref);
+	}
+
+	/** The terminal's teardown as InteractiveMode builds it, ending `session` as the process exit. */
+	function terminalTeardown(session: AgentSession) {
+		const exit = (reason?: postmortem.Reason) => ({
+			reason,
+			keepTranscriptAfterFailedClose: true,
+			processExit: true,
+		});
+		return createSessionTeardown({
+			reserveDispose: (reason?: postmortem.Reason) => session.reserveDispose(exit(reason)),
+			getDraftText: () => "",
+			beginDispose: () => session.beginDispose(),
+			saveDraft: async () => {},
+			disposeSession: async (reason?: postmortem.Reason, reservation?: { start(): Promise<void> }) => {
+				await (reservation ? reservation.start() : session.dispose(exit(reason)));
+			},
+		} as Parameters<typeof createSessionTeardown>[0]);
+	}
+
+	/** RPC mode in its own process, as `omp --mode rpc` runs: its stdin ends, and it exits as it does. */
+	async function runRpc(): Promise<string[]> {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `omp-single-session-rpc-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		const tracePath = path.join(tempDir, "trace.txt");
+		fs.writeFileSync(tracePath, "");
+		const child = Bun.spawn(
+			[process.execPath, path.join(import.meta.dir, "..", "fixtures", "process-exit-parity-rpc-agent.ts")],
+			{
+				cwd: tempDir,
+				env: {
+					PATH: Bun.env.PATH,
+					HOME: path.join(tempDir, "home"),
+					PI_CODING_AGENT_DIR: path.join(tempDir, "agent"),
+					XDG_CONFIG_HOME: path.join(tempDir, "config"),
+					XDG_DATA_HOME: path.join(tempDir, "data"),
+					XDG_CACHE_HOME: path.join(tempDir, "cache"),
+					CI: "true",
+					PI_NO_TITLE: "1",
+					PARITY_TRACE: tracePath,
+				},
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		try {
+			const decoder = new TextDecoder();
+			let output = "";
+			const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+			while (!output.includes('"type":"ready"')) {
+				const { value, done } = await reader.read();
+				if (done)
+					throw new Error(`The RPC agent ended before it was ready: ${await new Response(child.stderr).text()}`);
+				output += decoder.decode(value);
+			}
+			// Keep draining stdout, so the agent never writes into a full pipe.
+			void (async () => {
+				while (!(await reader.read()).done) {}
+			})().catch(() => {});
+			child.stdin.end();
+			await child.exited;
+		} finally {
+			child.kill();
+			await child.exited;
+		}
+		return fs.readFileSync(tracePath, "utf8").split("\n").filter(Boolean);
+	}
+
+	async function run(exitCase: ExitCase): Promise<string[]> {
+		if (exitCase === "rpc-eof") return await runRpc();
+		const main = await start();
+		host = main;
+		adoptWorker(main);
+		if (exitCase === "scan-inside") {
+			const scan = await start({ bind: false, agentId: "Security-scan" });
+			let scanClose: Promise<void> | undefined;
+			main.addDisposer(() => {
+				scanClose = scan.dispose({ ownedJobsEnd: "stop" });
+			});
+			await terminalTeardown(main)();
+			await scanClose;
+		} else if (exitCase === "generator-outlives") {
+			const generator = await start({ bind: false, agentId: "AgentsHub-generator" });
+			await terminalTeardown(main)();
+			await generator.dispose();
+		} else if (exitCase === "leaked-bound") {
+			await start({ agentId: "Shim-session" });
+			await terminalTeardown(main)();
+		} else if (exitCase === "print-full") {
+			await start({ bind: false, agentId: "AgentsHub-generator" });
+			await runPrintMode(main, { mode: "text", messages: [], processExit: true } as Parameters<
+				typeof runPrintMode
+			>[1]);
+			await disposeSessionQuietly(main);
+		} else {
+			await start({ bind: false, agentId: "Security-scan" });
+			const second = await start();
+			secondRecord = second;
+			const connection = {
+				sessionUpdate: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const acp = new AcpAgent(connection, async () => second, main, { processExit: true } as ConstructorParameters<
+				typeof AcpAgent
+			>[3]);
+			// The runner's second record, a session a client opened.
+			await acp.newSession({ cwd: second.sessionManager.getCwd(), mcpServers: [] });
+			await acp.dispose(postmortem.Reason.EXIT);
+		}
+		return [...trace];
+	}
+
+	for (const exitCase of [
+		"scan-inside",
+		"generator-outlives",
+		"leaked-bound",
+		"print-full",
+		"acp-runner",
+		"rpc-eof",
+	] as const) {
+		it(`${exitCase}: ends the process as the shipping release does`, async () => {
+			expect(await run(exitCase)).toEqual(SHIPPING_EXIT[exitCase]);
+		}, 60_000);
+	}
+});
+
+/** The shipping release's traces (v18.18.6-sami.20261218-232750, hotfix 4), observed by running this file there. */
+const SHIPPING_EXIT: Record<ExitCase, string[]> = {
+	"scan-inside": ["helper", "lifecycle", "worker:shutdown", "session", "tiny", "embed"],
+	"generator-outlives": ["lifecycle", "worker:shutdown", "session", "tiny", "embed", "helper"],
+	"leaked-bound": ["lifecycle", "worker:shutdown", "session", "tiny", "embed"],
+	"print-full": ["lifecycle", "worker:shutdown", "session", "tiny", "embed", "lifecycle", "session"],
+	"acp-runner": ["lifecycle", "worker:shutdown", "session2", "tiny", "embed", "lifecycle", "session", "tiny", "embed"],
+	"rpc-eof": ["lifecycle", "worker:shutdown", "session", "tiny", "embed", "lifecycle", "session"],
+};
 
 /** The shipping release's outcomes (v18.18.6-sami.20261218-232750, hotfix 4), observed by running this file there. */
 const SHIPPING: Record<Host, Outcome> = {

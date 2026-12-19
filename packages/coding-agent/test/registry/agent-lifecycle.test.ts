@@ -8,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { addProcessRoot } from "@oh-my-pi/pi-coding-agent/registry/process-roots";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -568,28 +569,38 @@ describe("AgentLifecycleManager", () => {
 		// A matching parent id proves no ownership: a ref handed no root owner records none, whatever its parent's.
 		expect(registry.get("Other-Grandchild")?.rootOwner).toBeUndefined();
 
-		await lifecycle.releaseUnder(MAIN_AGENT_ID, {
-			ownedJobsEnd: "stop",
-			rootOwner: "root-closing",
-			rootSessionFile: closingRoot,
+		// Two live roots hold `Main`: the closing one, whose transcript tree holds the restored child, and another.
+		const retireClosing = addProcessRoot({
+			agentId: MAIN_AGENT_ID,
+			owner: () => "root-closing",
+			transcript: () => closingRoot,
 		});
-
-		// An ownerless agent is the closing session's only by its transcript while another root holds the id.
-		expect(
-			[closingChild, closingGrandchild, otherChild, unrooted, unboundUnderOther, restoredFromClosing].map(stub =>
-				stub.disposeCalls(),
-			),
-		).toEqual([1, 1, 0, 0, 0, 1]);
-		expect(lifecycle.has("Other-Child")).toBe(true);
-		expect(registry.get("Other-Child")?.rootOwner).toBe("root-other");
-
-		// Control: the only root under the id owns the ownerless agents under it, never another owner's.
-		await lifecycle.releaseUnder(MAIN_AGENT_ID, {
-			ownedJobsEnd: "stop",
-			rootOwner: "root-closing",
-			onlyRootUnderId: true,
+		const retireOther = addProcessRoot({
+			agentId: MAIN_AGENT_ID,
+			owner: () => "root-other",
+			transcript: () => path.join(path.sep, "sessions", "other-root.jsonl"),
 		});
-		expect([otherChild, unrooted, unboundUnderOther].map(stub => stub.disposeCalls())).toEqual([0, 1, 1]);
+		try {
+			await lifecycle.releaseUnder(MAIN_AGENT_ID, { ownedJobsEnd: "stop", rootOwner: "root-closing" });
+
+			// An ownerless agent is the closing root's only by its transcript while another root holds the id.
+			expect(
+				[closingChild, closingGrandchild, otherChild, unrooted, unboundUnderOther, restoredFromClosing].map(stub =>
+					stub.disposeCalls(),
+				),
+			).toEqual([1, 1, 0, 0, 0, 1]);
+			expect(lifecycle.has("Other-Child")).toBe(true);
+			expect(registry.get("Other-Child")?.rootOwner).toBe("root-other");
+
+			// Control: with the other root ended, the closing root is the only one under the id. It owns the ownerless
+			// agents no root's tree contains, never an agent recording another owner.
+			retireOther();
+			await lifecycle.releaseUnder(MAIN_AGENT_ID, { ownedJobsEnd: "stop", rootOwner: "root-closing" });
+			expect([otherChild, unrooted, unboundUnderOther].map(stub => stub.disposeCalls())).toEqual([0, 1, 1]);
+		} finally {
+			retireOther();
+			retireClosing();
+		}
 	});
 
 	for (const { start, name } of [

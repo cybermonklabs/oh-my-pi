@@ -2113,10 +2113,13 @@ const DEFAULT_RUN_ROOT_DEPENDENCIES: RunRootCommandDependencies = {};
  * Settle the session's dispose promise without letting a failure the caller has
  * already reported escape as a raw fatal dump. `AgentSession.dispose()` memoizes
  * its first call, so awaiting it again after print mode swallowed a store
- * failure rethrows the identical rejection (issue #11493).
+ * failure rethrows the identical rejection (issue #11493). It is `omp -p`'s
+ * second close of its process exit: flagged, after the first one settled, it
+ * tears the agent lifecycle down again, as hotfix 4 did
+ * (`AgentSessionDisposeOptions.processExit`).
  */
 export async function disposeSessionQuietly(session: AgentSession): Promise<void> {
-	await session.dispose().catch(() => undefined);
+	await session.dispose({ processExit: true }).catch(() => undefined);
 }
 
 export async function runRootCommand(
@@ -3036,7 +3039,8 @@ export async function runRootCommand(
 			try {
 				validateToolNames(initialArgs.tools, sessionToolNames);
 			} catch (error) {
-				await session.dispose();
+				// The process exits with this error: the close is its exit.
+				await session.dispose({ processExit: true });
 				// With no working eval backend, `--tools eval` is rejected here, before the startup
 				// notification path; carry the interpreter diagnosis instead of a bare "Unknown tool".
 				const evalWarning = sessionToolNames.includes("eval") ? undefined : await pythonEvalWarningPromise;
@@ -3291,6 +3295,7 @@ export async function runRootCommand(
 					planYolo: parsedArgs.planYolo,
 					mcpManager,
 					deadline: sessionOptions.deadline,
+					processExit: true,
 				});
 				if ($env.PI_TIMING) {
 					logger.printTimings();

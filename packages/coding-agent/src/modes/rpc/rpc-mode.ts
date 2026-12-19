@@ -1612,7 +1612,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		dictationBridge?.dispose();
 		// Through postmortem's cleanup, which gives back any session lease the dispose left (a subagent's). Stdout
 		// failed, so nothing waits for it to drain.
-		void session.dispose().finally(() => postmortem.exitAfterCleanup(1, { drainStdout: false }));
+		// The close is the process exit (`AgentSessionDisposeOptions.processExit`).
+		void session.dispose({ processExit: true }).finally(() => postmortem.exitAfterCleanup(1, { drainStdout: false }));
 	});
 	outputWriter.write(
 		frameEncoder.encodeFrames({
@@ -2036,7 +2037,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Close the realtime call (microphone, socket) before the session it delegates into.
 			dictationBridge.dispose();
 			await liveBridge.stop();
-			await session.dispose();
+			// The close is the process exit (`AgentSessionDisposeOptions.processExit`): stdin EOF and `performShutdown`.
+			await session.dispose({ processExit: true });
 		} catch (error) {
 			if (error instanceof SessionExclusiveStopError) {
 				// The stop line is on stderr already (the rejection waits for it), and the stop ends the process 1 too.
@@ -2088,7 +2090,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		dictationBridge.dispose();
 		await liveBridge.stop().catch(() => undefined);
 		await btw.close().catch(() => undefined);
-		await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+		await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS, processExit: true });
 	});
 
 	const inputGate = new RpcUserInputGate();

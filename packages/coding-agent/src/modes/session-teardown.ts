@@ -10,9 +10,16 @@
  * is directly unit-testable without instantiating the full TUI stack.
  */
 import { logger, type postmortem } from "@oh-my-pi/pi-utils";
+import type { ReservedDispose } from "../session/agent-session-types";
 
 /** Dependencies the teardown captures at construction time. */
 export interface SessionTeardownDeps {
+	/**
+	 * Reserve the session's dispose, with the exit's options, before any other step: every dispose call until the
+	 * close starts (a plain one from a disposer that `beginDispose` runs) joins it instead of starting another
+	 * ({@link AgentSession.reserveDispose}). Called first, synchronously.
+	 */
+	reserveDispose?: (reason?: postmortem.Reason) => ReservedDispose;
 	/** Snapshot the current editor text; called once, before disposal touches session state. */
 	getDraftText: () => string;
 	/**
@@ -30,9 +37,10 @@ export interface SessionTeardownDeps {
 	 * Dispose the session — emits `session_shutdown`, drains async jobs, closes
 	 * the manager. Receives the postmortem reason that triggered the teardown
 	 * (undefined on the keypress/`/exit` path) so `AgentSession.dispose()` can
-	 * persist the real exit reason instead of the generic `"dispose"`.
+	 * persist the real exit reason instead of the generic `"dispose"`, and the
+	 * reservation {@link reserveDispose} made, which it starts.
 	 */
-	disposeSession: (reason?: postmortem.Reason) => Promise<void>;
+	disposeSession: (reason?: postmortem.Reason, reservation?: ReservedDispose) => Promise<void>;
 }
 
 /**
@@ -66,14 +74,23 @@ export type SessionTeardown = (reason?: postmortem.Reason) => Promise<void>;
 export function createSessionTeardown(deps: SessionTeardownDeps): SessionTeardown {
 	let pending: Promise<void> | undefined;
 	const run = async (reason?: postmortem.Reason): Promise<void> => {
-		const draftText = deps.getDraftText();
-		deps.beginDispose();
+		const reservation = deps.reserveDispose?.(reason);
 		try {
-			await deps.saveDraft(draftText);
-		} catch (err) {
-			logger.warn("Failed to save session draft during teardown", { error: String(err) });
+			const draftText = deps.getDraftText();
+			deps.beginDispose();
+			try {
+				await deps.saveDraft(draftText);
+			} catch (err) {
+				logger.warn("Failed to save session draft during teardown", { error: String(err) });
+			}
+			await deps.disposeSession(reason, reservation);
+		} catch (error) {
+			// A step that failed before the close started (a disposer `beginDispose` ran, a flush before the close)
+			// gives the reservation up: whoever holds its promise settles, and a later close can run. Once the
+			// close started, this is a no-op.
+			reservation?.release(error);
+			throw error;
 		}
-		await deps.disposeSession(reason);
 	};
 	return (reason?: postmortem.Reason) => {
 		if (!pending) pending = run(reason);

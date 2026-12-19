@@ -12,10 +12,12 @@ import {
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { $ } from "bun";
+import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
+import * as sdk from "../../src/sdk";
 import {
 	createNativeSecurityProvenance,
 	DEFAULT_SECURITY_GIT_ADAPTER,
@@ -24,6 +26,7 @@ import {
 	type SecurityScanBundle,
 	SecurityStore,
 } from "../../src/security";
+import { securityScanAgentId } from "../../src/security/coordinator";
 import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { SessionManager } from "../../src/session/session-manager";
@@ -133,6 +136,9 @@ function coordinatorWithMockSession(responses: MockResponseSource, handler?: Moc
 			activeModel: mock.model,
 			sessionId: "parent-session",
 			agentId: "Main",
+			// The host's own job manager, as `security_scan` and `/security` pass: the scan, its child, runs its
+			// reviewers there.
+			asyncJobManager: new AsyncJobManager({ maxRunningJobs: () => 8 }),
 		},
 		{ openStore: storeFactory, gitAdapter },
 	);
@@ -267,8 +273,11 @@ describe("native security coordinator", () => {
 			expect(AgentLifecycleManager.global()).toBe(lifecycle);
 			expect(lifecycle.has("Host-Sub", hostRef)).toBe(true);
 			// The security-reviewer agents the scan adopted are released with it.
-			const scanAgentId = registered.find(ref => ref.kind === "main" && ref.displayName === "security")?.id;
-			if (!scanAgentId) throw new Error("Expected the scan session to register its own agent");
+			// The scan joined the host's tree: a child of the host's `Main`, never a top-level agent.
+			const scanRef = registered.find(ref => ref.displayName === "security");
+			if (!scanRef) throw new Error("Expected the scan session to register its own agent");
+			expect({ kind: scanRef.kind, parentId: scanRef.parentId }).toEqual({ kind: "sub", parentId: MAIN_AGENT_ID });
+			const scanAgentId = scanRef.id;
 			const reviewers = registered.filter(ref => ref.parentId === scanAgentId).map(ref => ref.id);
 			expect(reviewers).not.toEqual([]);
 			expect(adopt.mock.calls.map(([id]) => id)).toEqual(expect.arrayContaining(reviewers));
@@ -325,7 +334,7 @@ describe("native security coordinator", () => {
 				scanEnd.then(() => "the scan ended"),
 			]);
 			expect(first).toBe("a reviewer runs");
-			const scanAgentId = registered.find(ref => ref.kind === "main" && ref.displayName === "security")?.id;
+			const scanAgentId = registered.find(ref => ref.displayName === "security")?.id;
 			if (!scanAgentId) throw new Error("Expected the scan session to register its own agent");
 			reviewers = registered.filter(ref => ref.parentId === scanAgentId).map(ref => ref.id);
 			expect(reviewers).not.toEqual([]);
@@ -605,5 +614,223 @@ describe("native security coordinator", () => {
 			error: "Security scan was interrupted by a process restart",
 		});
 		expect((await restarted.listOperations()).map(operation => operation.operationId)).toContain(operationId);
+	});
+
+	describe("the scan session", () => {
+		/** Record every session `createAgentSession` makes, with its options and its system prompt as created. */
+		function recordCreatedSessions(): { options: sdk.CreateAgentSessionOptions; prompt: string[] }[] {
+			const created: { options: sdk.CreateAgentSessionOptions; prompt: string[] }[] = [];
+			const create = sdk.createAgentSession;
+			vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
+				const result = await create(options);
+				created.push({ options: options ?? {}, prompt: [...result.session.systemPrompt] });
+				return result;
+			});
+			return created;
+		}
+
+		test("an unrelated top-level session's plain close keeps a scan a subagent hosts, with its running reviewers", async () => {
+			// If this regresses, a scan that a subagent of another root runs (as on a worker thread, where it is never
+			// one of the main thread's roots) loses its reviewers to an unrelated session's close under the same id.
+			const registry = AgentRegistry.global();
+			// The host: a subagent of a root whose owner token its tree carries.
+			registry.register({
+				id: "Task-Host",
+				displayName: "task",
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				rootOwner: "host-root-owner",
+				session: { dispose: async () => {} } as unknown as AgentSession,
+				status: "running",
+			});
+			const reviewerRuns = Promise.withResolvers<void>();
+			const handler: MockHandler = context => {
+				const tools = context.tools ?? [];
+				if (tools.length > 0 && !tools.some(tool => tool.name === "security_publish")) {
+					reviewerRuns.resolve();
+					return { delayMs: 600_000, content: ["Reviewing src/app.ts."] };
+				}
+				if (!context.messages.some(message => message.role === "toolResult" && message.toolName === "task")) {
+					return {
+						content: [
+							{
+								type: "toolCall",
+								name: "task",
+								arguments: {
+									context: "Review the fixture repository.",
+									tasks: [{ task: "Review src/app.ts", solutionSpace: "open" }],
+								},
+							},
+						],
+					};
+				}
+				return { content: ["Waiting for the security-reviewer result."] };
+			};
+			const registered: AgentRef[] = [];
+			const unsubscribe = registry.onChange(event => {
+				if (event.type === "registered") registered.push(event.ref);
+			});
+			let reviewers: string[] = [];
+			try {
+				const mock = createMockModel({ id: "security-mock", provider: "openai-codex", responses: [], handler });
+				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([mock.model]);
+				const coordinator = new SecurityCoordinator(
+					{
+						cwd: repositoryRoot,
+						settings,
+						authStorage,
+						modelRegistry,
+						activeModel: mock.model,
+						sessionId: "task-host-session",
+						agentId: "Task-Host",
+						rootOwner: "host-root-owner",
+						rootSessionId: "host-root-session",
+						asyncJobManager: new AsyncJobManager({ maxRunningJobs: () => 8 }),
+					},
+					{ openStore: storeFactory, gitAdapter },
+				);
+				const plan = await coordinator.preflight({ credentialId, model: mock.model });
+				const started = await coordinator.start({ planId: plan.id });
+				const scanEnd = coordinator.wait(started.operationId);
+				await reviewerRuns.promise;
+				const scanId = securityScanAgentId((await coordinator.status(started.operationId))?.scanId ?? "");
+				reviewers = registered.filter(ref => ref.parentId === scanId).map(ref => ref.id);
+				expect(reviewers).not.toEqual([]);
+
+				// An unrelated top-level session under the same `Main` id, with its own registry, closes plainly.
+				const { session: unrelated } = await sdk.createAgentSession({
+					cwd: repositoryRoot,
+					authStorage,
+					modelRegistry,
+					model: mock.model,
+					settings: Settings.isolated({ "compaction.enabled": false }),
+					sessionManager: SessionManager.inMemory(repositoryRoot),
+					agentRegistry: new AgentRegistry(),
+					bindProcessState: false,
+					disableExtensionDiscovery: true,
+					enableMCP: false,
+					enableLsp: false,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+				});
+				await unrelated.dispose();
+
+				expect(reviewers.map(id => registry.get(id)?.status)).toEqual(reviewers.map(() => "running"));
+				expect(await coordinator.cancel(started.operationId)).toBeTrue();
+				expect(await scanEnd).toMatchObject({ phase: "cancelled" });
+				// Control: the scan's own end releases them.
+				expect(reviewers.filter(id => Boolean(registry.get(id)?.session))).toEqual([]);
+			} finally {
+				unsubscribe();
+				for (const id of reviewers) await AgentLifecycleManager.global().release(id);
+				await AgentLifecycleManager.global().release("Task-Host");
+				registry.unregister?.("Task-Host");
+			}
+		}, 30_000);
+
+		test("joins the host's agent tree under its own registered id, its reviewers counted in the host's root session", async () => {
+			// If this regresses, the scan's agents are released under an id nothing registers (they outlive the scan),
+			// or the reviewers sit outside the host root's tree and its cost total.
+			const created = recordCreatedSessions();
+			const registry = AgentRegistry.global();
+			const registered: AgentRef[] = [];
+			const unsubscribe = registry.onChange(event => {
+				if (event.type === "registered") registered.push(event.ref);
+			});
+			try {
+				const mock = createMockModel({
+					id: "security-mock",
+					provider: "openai-codex",
+					responses: [],
+					handler: reviewerScanHandler,
+				});
+				const coordinator = new SecurityCoordinator(
+					{
+						cwd: repositoryRoot,
+						settings,
+						authStorage,
+						modelRegistry,
+						activeModel: mock.model,
+						sessionId: "host-session",
+						agentId: "Main",
+						rootOwner: "host-root-owner",
+						rootSessionId: "host-root-session",
+						asyncJobManager: new AsyncJobManager({ maxRunningJobs: () => 8 }),
+					},
+					{ openStore: storeFactory, gitAdapter },
+				);
+				const plan = await coordinator.preflight({ credentialId, model: mock.model });
+				const started = await coordinator.start({ planId: plan.id });
+				const terminal = await coordinator.wait(started.operationId);
+				expect(terminal).toMatchObject({ phase: "completed" });
+				const scan = created.find(entry => entry.options.agentDisplayName === "security");
+				if (!scan) throw new Error("Expected the scan session");
+				const scanId = securityScanAgentId(terminal.scanId);
+				expect({
+					agentId: scan.options.agentId,
+					parentTaskPrefix: scan.options.parentTaskPrefix,
+					parentAgentId: scan.options.parentAgentId,
+					agentRootOwner: scan.options.agentRootOwner,
+					rootSessionId: scan.options.rootSessionId,
+					taskDepth: scan.options.taskDepth,
+				}).toEqual({
+					agentId: scanId,
+					parentTaskPrefix: scanId,
+					parentAgentId: MAIN_AGENT_ID,
+					agentRootOwner: "host-root-owner",
+					rootSessionId: "host-root-session",
+					taskDepth: undefined,
+				});
+				// Its reviewers join the host root's tree, and the scan's end released them.
+				const reviewers = registered.filter(ref => ref.parentId === scanId);
+				expect(reviewers).not.toEqual([]);
+				expect(reviewers.map(ref => ref.rootOwner)).toEqual(reviewers.map(() => "host-root-owner"));
+				for (const ref of reviewers) expect(registry.get(ref.id)).toBeUndefined();
+			} finally {
+				unsubscribe();
+			}
+		});
+
+		for (const [label, overrides] of [
+			["the default personality and delegation", {}],
+			["a pragmatic personality and eager delegation", { personality: "pragmatic", "task.eager": "always" }],
+		] as const) {
+			test(`renders its system prompt as a top-level session's, under ${label}`, async () => {
+				// If this regresses, the scan, now a child of the host, renders a subagent's prompt (no personality, the
+				// subagent flag, no eager task steering), unlike the top-level helper the shipping release ran.
+				settings = Settings.isolated({ "security.enabled": true, "compaction.enabled": false, ...overrides });
+				const created = recordCreatedSessions();
+				const { coordinator, mock } = coordinatorWithMockSession([
+					{ content: [{ type: "toolCall", name: "security_publish", arguments: FIXTURE_PUBLICATION }] },
+					{ content: ["Security publication completed."] },
+				]);
+				const plan = await coordinator.preflight({ credentialId, model: mock.model });
+				const started = await coordinator.start({ planId: plan.id });
+				expect(await coordinator.wait(started.operationId)).toMatchObject({ phase: "completed" });
+				const scan = created.find(entry => entry.options.agentDisplayName === "security");
+				if (!scan) throw new Error("Expected the scan session");
+				// The same session made top-level: the scan's options without the ones that make it a child.
+				const {
+					parentTaskPrefix: _prefix,
+					parentAgentId: _parent,
+					agentRootOwner: _owner,
+					rootSessionId: _root,
+					asyncJobManager: _jobs,
+					mainPromptFraming: _framing,
+					...topLevel
+				} = scan.options as sdk.CreateAgentSessionOptions & { mainPromptFraming?: boolean };
+				const { session: reference } = await sdk.createAgentSession({
+					...topLevel,
+					sessionManager: SessionManager.inMemory(repositoryRoot),
+					bindProcessState: false,
+				});
+				try {
+					expect(scan.prompt).toEqual(reference.systemPrompt);
+				} finally {
+					await reference.dispose({ ownedJobsEnd: "stop" });
+				}
+			});
+		}
 	});
 });

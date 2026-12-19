@@ -101,7 +101,8 @@ export async function runAcpMode(
 		createdAgent => {
 			agent = createdAgent;
 		},
-		options,
+		// This runner owns the process: the connection's end is its exit.
+		{ ...options, processExit: true },
 	);
 	await connection.closed;
 	await postmortem.quit(0);

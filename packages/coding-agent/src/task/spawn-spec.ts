@@ -322,6 +322,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	outputSchemaMode: "S",
 	requireYieldTool: "S",
 	bindProcessState: "N",
+	// Set only by the security scan's coordinator for its child session; no subagent build passes it.
+	mainPromptFraming: "N",
 	taskDepth: "S",
 	parentHindsightSessionState: "L",
 	parentMnemopiSessionState: "L",

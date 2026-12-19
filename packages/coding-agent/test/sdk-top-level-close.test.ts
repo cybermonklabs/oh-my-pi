@@ -5,19 +5,24 @@
  * called.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as titleClient from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { type postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const storage = new FileSessionStorage();
@@ -39,8 +44,11 @@ function child(onDispose?: () => void): Child {
 	return { calls, session };
 }
 
-/** A finished subagent of a top-level session (`owner`, its root owner) that the global lifecycle holds. */
-function adopt(id: string, owner: string | undefined, onDispose?: () => void): Child {
+/**
+ * A finished subagent of a top-level session (`owner`, its root owner) that the global lifecycle holds, its
+ * transcript at `sessionFile` when given.
+ */
+function adopt(id: string, owner: string | undefined, onDispose?: () => void, sessionFile?: string): Child {
 	const agent = child(onDispose);
 	const ref = AgentRegistry.global().register({
 		id,
@@ -50,9 +58,87 @@ function adopt(id: string, owner: string | undefined, onDispose?: () => void): C
 		rootOwner: owner,
 		session: agent.session,
 		status: "idle",
+		...(sessionFile === undefined ? {} : { sessionFile }),
 	});
 	AgentLifecycleManager.global().adopt(id, { idleTtlMs: 0 }, ref);
 	return agent;
+}
+
+/** Write a root transcript's header to `file`. */
+async function writeSessionHeader(file: string, id: string, cwd: string): Promise<void> {
+	const timestamp = new Date().toISOString();
+	await Bun.write(
+		file,
+		`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd })}\n`,
+	);
+}
+
+/** Write the transcript of a task worker `id` in `rootFile`'s tree; returns its path. */
+async function writeWorkerTranscript(rootFile: string, id: string, cwd: string): Promise<string> {
+	const timestamp = new Date().toISOString();
+	const file = `${rootFile.slice(0, -".jsonl".length)}/${id}.jsonl`;
+	const entries = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd },
+		{
+			type: "session_init",
+			id: "init",
+			parentId: null,
+			timestamp,
+			systemPrompt: ["review"],
+			task: "review",
+			tools: ["read"],
+			agent: "task",
+		},
+		{
+			type: "message",
+			id: "msg",
+			parentId: "init",
+			timestamp,
+			message: { role: "user", content: "review", timestamp: Date.parse(timestamp) },
+		},
+	];
+	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	return file;
+}
+
+/** Register `rootFile`'s parked workers with no root owner, as a scan handed none does. */
+async function scanWithoutOwner(rootFile: string): Promise<void> {
+	await registerPersistedSubagents(AgentRegistry.global(), rootFile, { storage });
+}
+
+/** Revive the parked worker `id` into a recording stand-in. */
+async function revive(id: string): Promise<Child> {
+	const worker = child();
+	await AgentLifecycleManager.global().ensureLive(id, { reviverFactory: async () => async () => worker.session });
+	return worker;
+}
+
+/**
+ * A session storage whose next refresh waits until released, or fails: a switch paused, or failed, after it gave up
+ * its old journal.
+ */
+class PausingStorage extends FileSessionStorage {
+	#pause: { reached: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+	#fail = false;
+	pauseNextRefresh(): { reached: Promise<void>; release: () => void } {
+		const pause = { reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		this.#pause = pause;
+		return { reached: pause.reached.promise, release: () => pause.release.resolve() };
+	}
+	failNextRefresh(): void {
+		this.#fail = true;
+	}
+	async refresh(): Promise<void> {
+		if (this.#fail) {
+			this.#fail = false;
+			throw new Error("refresh failed");
+		}
+		const pause = this.#pause;
+		if (!pause) return;
+		this.#pause = undefined;
+		pause.reached.resolve();
+		await pause.release.promise;
+	}
 }
 
 interface Root {
@@ -77,16 +163,25 @@ describe("closing one of several top-level sessions in one process", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		for (const session of sessions.splice(0).reverse()) await session.dispose({ ownedJobsEnd: "stop" });
+		// A close a test made fail returns its rejection again; the test already checked it.
+		for (const session of sessions.splice(0).reverse())
+			await session.dispose({ ownedJobsEnd: "stop" }).catch(() => {});
 		closeAuth();
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
 		dir.removeSync();
 	});
 
-	/** A top-level session with its own agent registry, as an SDK embedder runs several (`docs/sdk.md`). */
-	async function root(name: string, options: { bind?: boolean } = {}): Promise<Root> {
+	/**
+	 * A top-level session with its own agent registry, as an SDK embedder runs several (`docs/sdk.md`): on a new
+	 * transcript under `name`, or resuming `transcript`.
+	 */
+	async function root(
+		name: string,
+		options: { bind?: boolean; transcript?: string; storage?: FileSessionStorage } = {},
+	): Promise<Root> {
 		const registry = new AgentRegistry();
+		const sessionStorage = options.storage ?? storage;
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
@@ -94,7 +189,9 @@ describe("closing one of several top-level sessions in one process", () => {
 			settings: Settings.isolated({ "async.enabled": false }),
 			bindProcessState: options.bind ?? true,
 			agentRegistry: registry,
-			sessionManager: SessionManager.create(dir.path(), dir.join(name), storage),
+			sessionManager: options.transcript
+				? await SessionManager.open(options.transcript, path.dirname(options.transcript), sessionStorage)
+				: SessionManager.create(dir.path(), dir.join(name), sessionStorage),
 			enableMCP: false,
 			enableLsp: false,
 			disableExtensionDiscovery: true,
@@ -105,6 +202,14 @@ describe("closing one of several top-level sessions in one process", () => {
 		});
 		sessions.push(session);
 		return { session, owner: registry.get(MAIN_AGENT_ID)?.rootOwner };
+	}
+
+	/** `root`'s transcript, its header written so another root can resume it. */
+	async function transcriptOf(root: Root): Promise<string> {
+		const file = root.session.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session file");
+		if (!(await Bun.file(file).exists())) await writeSessionHeader(file, path.basename(file, ".jsonl"), dir.path());
+		return file;
 	}
 
 	/** Holds the next session close at its first teardown step until the returned `proceed` resolves. */
@@ -247,4 +352,368 @@ describe("closing one of several top-level sessions in one process", () => {
 		expect([first.calls.length, replacement?.calls.length]).toEqual([1, 0]);
 		expect(AgentRegistry.global().get("Slot")?.rootOwner).toBe(b.owner);
 	}, 60_000);
+
+	it("ends a worker it revived after a /new, and keeps the worker a root that resumed the journal it left revived", async () => {
+		// If this regresses, a root that moved to a new transcript no longer owns the worker it revived from the one it
+		// left (the close looked only at its current transcript), and that worker outlives its root's close.
+		const a = await root("a");
+		const b = await root("b");
+		const other = adopt("Other", b.owner);
+		const aFile = await transcriptOf(a);
+		await writeWorkerTranscript(aFile, "Worker", dir.path());
+		await scanWithoutOwner(aFile);
+		const worker = await revive("Worker");
+		await a.session.newSession();
+		// A third root resumes the journal A left and revives a worker of its own from it.
+		const c = await root("c", { transcript: aFile });
+		await writeWorkerTranscript(aFile, "Later", dir.path());
+		await scanWithoutOwner(aFile);
+		const later = await revive("Later");
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect([worker.calls.length, later.calls.length, other.calls.length]).toEqual([1, 0, 0]);
+		await c.session.dispose({ ownedJobsEnd: "stop" });
+		expect(later.calls.length).toBe(1);
+	}, 60_000);
+
+	it("owns a worker whose revival it started before a /new, though another root resumed the journal it left", async () => {
+		// If this regresses, a worker still being revived at the handoff is parked then, so the handoff leaves it
+		// unbound, and the root that resumed the journal takes it by containment: the reviving root's close keeps it.
+		const a = await root("a");
+		const aFile = await transcriptOf(a);
+		await writeWorkerTranscript(aFile, "Reviving", dir.path());
+		await scanWithoutOwner(aFile);
+		const worker = child();
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const revival = AgentLifecycleManager.global().ensureLive("Reviving", {
+			reviverFactory: async () => {
+				entered.resolve();
+				await gate.promise;
+				return async () => worker.session;
+			},
+		});
+		let c: Root | undefined;
+		try {
+			await entered.promise;
+			await a.session.newSession();
+			c = await root("c", { transcript: aFile });
+		} finally {
+			gate.resolve();
+			await revival;
+		}
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(worker.calls.length).toBe(1);
+		await c?.session.dispose({ ownedJobsEnd: "stop" });
+	}, 60_000);
+
+	it("keeps the worker of a root that resumed a transcript nested in the closing root's tree", async () => {
+		// If this regresses, the containment fallback hands the outer root a worker the nested root revived from its own
+		// subtree: the outer root's close disposes it.
+		const a = await root("a");
+		const aFile = await transcriptOf(a);
+		const nestedFile = `${aFile.slice(0, -".jsonl".length)}/Nested.jsonl`;
+		await writeSessionHeader(nestedFile, "nested", dir.path());
+		const b = await root("b", { transcript: nestedFile });
+		await writeWorkerTranscript(nestedFile, "Revived", dir.path());
+		await scanWithoutOwner(nestedFile);
+		const revived = await revive("Revived");
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(revived.calls.length).toBe(0);
+		// Control: the nested root's own close releases it.
+		await b.session.dispose({ ownedJobsEnd: "stop" });
+		expect(revived.calls.length).toBe(1);
+	}, 60_000);
+
+	it("does not bind a nested root's live worker to the outer root at the outer root's /new", async () => {
+		// If this regresses, the handoff binds to the departing root a live worker it is not the deepest container of:
+		// the outer root's close then disposes the nested root's worker.
+		const a = await root("a");
+		const aFile = await transcriptOf(a);
+		const nestedFile = `${aFile.slice(0, -".jsonl".length)}/Nested.jsonl`;
+		await writeSessionHeader(nestedFile, "nested", dir.path());
+		const b = await root("b", { transcript: nestedFile });
+		const live = adopt("Live", undefined, undefined, `${nestedFile.slice(0, -".jsonl".length)}/Live.jsonl`);
+		await a.session.newSession();
+		expect(AgentRegistry.global().get("Live")?.rootOwner).toBeUndefined();
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(live.calls.length).toBe(0);
+		await b.session.dispose({ ownedJobsEnd: "stop" });
+		expect(live.calls.length).toBe(1);
+	}, 60_000);
+
+	it("releases an ownerless agent that no root's tree contains when the only root under its id closes", async () => {
+		const a = await root("a");
+		const stray = adopt("Stray", undefined, undefined, path.join(dir.path(), "elsewhere", "Stray.jsonl"));
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(stray.calls.length).toBe(1);
+	}, 60_000);
+
+	it("leaves a parked worker unbound at the handoff, for the root that revives it", async () => {
+		// If this regresses, the handoff binds a parked worker to the departing root: the root that resumes that journal
+		// and revives the worker cannot keep it past the departing root's close.
+		const a = await root("a");
+		const aFile = await transcriptOf(a);
+		await writeWorkerTranscript(aFile, "Parked", dir.path());
+		await scanWithoutOwner(aFile);
+		await a.session.newSession();
+		expect(AgentRegistry.global().get("Parked")?.rootOwner).toBeUndefined();
+		const b = await root("b", { transcript: aFile });
+		const parked = await revive("Parked");
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(parked.calls.length).toBe(0);
+		await b.session.dispose({ ownedJobsEnd: "stop" });
+		expect(parked.calls.length).toBe(1);
+	}, 60_000);
+
+	it("binds its live workers before it gives up the journal it leaves, while another root resumes that journal", async () => {
+		// If this regresses, a live worker of the departing root stays ownerless after its switch, so the departing
+		// root's close no longer ends it; or the departing root keeps claiming the journal it handed off, and takes the
+		// worker another root revives there meanwhile.
+		const pausing = new PausingStorage();
+		const a = await root("a", { storage: pausing });
+		const aFile = await transcriptOf(a);
+		await a.session.sessionManager.claimOpenedSession();
+		const live = adopt("Live", undefined, undefined, `${aFile.slice(0, -".jsonl".length)}/Live.jsonl`);
+		const otherFile = path.join(dir.join("a-other"), "other.jsonl");
+		await writeSessionHeader(otherFile, "other", dir.path());
+		const pause = pausing.pauseNextRefresh();
+		const switching = a.session.sessionManager.setSessionFile(otherFile);
+		let b: Root | undefined;
+		let parked: Child | undefined;
+		try {
+			await pause.reached;
+			// The switch gave up the old journal: its live worker is A's, and A no longer holds that journal.
+			expect(AgentRegistry.global().get("Live")?.rootOwner).toBe(a.owner);
+			b = await root("b", { transcript: aFile });
+			await writeWorkerTranscript(aFile, "Parked", dir.path());
+			await scanWithoutOwner(aFile);
+			parked = await revive("Parked");
+		} finally {
+			pause.release();
+			await switching;
+		}
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect([live.calls.length, parked?.calls.length]).toEqual([1, 0]);
+		await b?.session.dispose({ ownedJobsEnd: "stop" });
+		expect(parked?.calls.length).toBe(1);
+	}, 60_000);
+
+	it("keeps the nested root's worker when the nested root's switch failed, at the outer root's close", async () => {
+		// If this regresses, a nested root's live worker is left ownerless by a switch that gave up its journal and
+		// failed, and the outer root's close takes it by containment.
+		const a = await root("a");
+		const aFile = await transcriptOf(a);
+		const nestedFile = `${aFile.slice(0, -".jsonl".length)}/Nested.jsonl`;
+		await writeSessionHeader(nestedFile, "nested", dir.path());
+		const failing = new PausingStorage();
+		const b = await root("b", { transcript: nestedFile, storage: failing });
+		await b.session.sessionManager.claimOpenedSession();
+		const live = adopt("Live", undefined, undefined, `${nestedFile.slice(0, -".jsonl".length)}/Live.jsonl`);
+		const otherFile = path.join(dir.join("b-other"), "other.jsonl");
+		await writeSessionHeader(otherFile, "other", dir.path());
+		failing.failNextRefresh();
+		await expect(b.session.sessionManager.setSessionFile(otherFile)).rejects.toThrow("refresh failed");
+		expect(b.session.sessionManager.getSessionFile()).toBe(nestedFile);
+		await a.session.dispose({ ownedJobsEnd: "stop" });
+		expect(live.calls.length).toBe(0);
+		// Control: the nested root, back on its journal, ends it.
+		await b.session.dispose({ ownedJobsEnd: "stop" });
+		expect(live.calls.length).toBe(1);
+	}, 60_000);
+
+	it("retires a close whose cleanup throws, and rejects it with the dispose's own error", async () => {
+		// If this regresses, a cleanup callback that throws skips the close's retirement: the root stays counted, and
+		// the process exit never comes. Or its error hides the dispose's own.
+		vi.spyOn(modelRegistry.authStorage.credentials, "onDisabled").mockReturnValueOnce(() => {
+			throw new Error("unsubscribe failed");
+		});
+		const originalDispose = AgentSession.prototype.dispose;
+		vi.spyOn(AgentSession.prototype, "dispose").mockImplementationOnce(async function (
+			this: AgentSession,
+			options?: AgentSessionDisposeOptions,
+		) {
+			await originalDispose.call(this, options);
+			throw new Error("close failed");
+		});
+		const a = await root("a");
+		const b = await root("b");
+		const residual = adopt("Residual", "an-ended-root");
+		await expect(a.session.dispose({ ownedJobsEnd: "stop" })).rejects.toThrow("close failed");
+		await b.session.dispose();
+		expect(residual.calls.length).toBe(1);
+	}, 60_000);
+
+	it("joins a dispose a disposer makes during the close, with the first close's options", async () => {
+		// If this regresses, a plain dispose made by a disposer while a stopping close runs starts a second close, which
+		// takes itself for the process exit and tears the lifecycle down with another root's agent.
+		const a = await root("a");
+		const foreign = adopt("Foreign", "another-root");
+		const lifecycleDispose = vi.spyOn(AgentLifecycleManager.prototype, "dispose");
+		let inner: Promise<void> | undefined;
+		a.session.addDisposer(() => {
+			inner = a.session.dispose();
+		});
+		const outer = a.session.dispose({ ownedJobsEnd: "stop" });
+		await outer;
+		expect(inner).toBe(outer);
+		expect([lifecycleDispose.mock.calls.length, foreign.calls.length]).toEqual([0, 0]);
+	}, 60_000);
+
+	describe("the terminal's teardown", () => {
+		/** The teardown InteractiveMode builds: the exit's close reserved first, then beginDispose, the draft, the close. */
+		function terminalTeardown(session: AgentSession) {
+			const exit = (reason?: postmortem.Reason): AgentSessionDisposeOptions => ({
+				reason,
+				keepTranscriptAfterFailedClose: true,
+				processExit: true,
+			});
+			return createSessionTeardown({
+				reserveDispose: reason => session.reserveDispose(exit(reason)),
+				getDraftText: () => "",
+				beginDispose: () => session.beginDispose(),
+				saveDraft: async () => {},
+				disposeSession: async (reason, reservation) => {
+					await (reservation ? reservation.start() : session.dispose(exit(reason)));
+				},
+			});
+		}
+
+		it("joins a disposer's plain dispose to the reserved exit, flag included", async () => {
+			// If this regresses, a disposer that `beginDispose` runs makes the first, plain close, and the exit's flag
+			// is lost: with a helper live, the process exit does not tear the lifecycle down.
+			const a = await root("a");
+			const helper = await root("helper", { bind: false });
+			const helperWorker = adopt("HelperWorker", helper.owner);
+			const lifecycleDispose = vi.spyOn(AgentLifecycleManager.prototype, "dispose");
+			let taken: Promise<void> | undefined;
+			a.session.addDisposer(() => {
+				taken = a.session.dispose();
+			});
+			await terminalTeardown(a.session)();
+			expect(a.session.dispose()).toBe(taken as Promise<void>);
+			expect([lifecycleDispose.mock.calls.length, helperWorker.calls.length]).toEqual([1, 1]);
+		}, 60_000);
+
+		it("settles the reserved promise when a step before the close throws, and lets a later close run", async () => {
+			// If this regresses, a disposer that took the reserved promise and then threw leaves that promise pending
+			// forever, and no later close of the session can run.
+			const a = await root("a");
+			let taken: Promise<void> | undefined;
+			a.session.addDisposer(() => {
+				taken = a.session.dispose();
+				throw new Error("disposer failed");
+			});
+			await expect(terminalTeardown(a.session)()).rejects.toThrow("disposer failed");
+			await expect(taken as Promise<void>).rejects.toThrow("disposer failed");
+			await a.session.dispose({ ownedJobsEnd: "stop" });
+			expect(a.session.isDisposed).toBe(true);
+		}, 60_000);
+	});
+
+	it("does not take an embedded ACP connection's disconnect for the process exit", async () => {
+		// If this regresses, an embedder's reusable ACP connection that disconnects tears the agent lifecycle down, with
+		// the agents of the embedder's other roots.
+		const a = await root("a");
+		const own = adopt("Own", a.owner);
+		const b = await root("b");
+		const connection = {
+			sessionUpdate: async () => {},
+			signal: new AbortController().signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const acp = new AcpAgent(
+			connection,
+			async () => {
+				throw new Error("No new sessions");
+			},
+			b.session,
+		);
+		const lifecycleDispose = vi.spyOn(AgentLifecycleManager.prototype, "dispose");
+		await acp.dispose();
+		expect([own.calls.length, lifecycleDispose.mock.calls.length]).toEqual([0, 0]);
+	}, 60_000);
+
+	describe("the process exit's teardown", () => {
+		/** Counts the drops of the process's tiny-model client: one per process-wide teardown. */
+		let drops: number;
+		beforeEach(() => {
+			drops = 0;
+			const shutdown = titleClient.shutdownTinyTitleClient;
+			vi.spyOn(titleClient, "shutdownTinyTitleClient").mockImplementation(async () => {
+				drops++;
+				await shutdown();
+			});
+		});
+
+		it("runs at a close that says it is the process exit, whatever other root is live", async () => {
+			// If this regresses, an embedder's own exit cannot end the process-wide state while one of its sessions
+			// (here one that does not bind process state) is still live: its clients stay connected.
+			const a = await root("a");
+			const unbound = await root("unbound", { bind: false });
+			const other = adopt("Other", unbound.owner);
+			await a.session.dispose({ processExit: true });
+			expect([drops, other.calls.length]).toEqual([1, 1]);
+		}, 60_000);
+
+		it("is owed past unbound and failed starts, and runs at the last root's end", async () => {
+			const a = await root("a");
+			const first = await root("first", { bind: false });
+			await a.session.dispose();
+			expect(drops).toBe(0);
+			const second = await root("second", { bind: false });
+			// A start that fails: its session manager throws at its first use.
+			const broken = new Proxy(
+				{},
+				{
+					get: () => {
+						throw new Error("start failed");
+					},
+				},
+			) as unknown as SessionManager;
+			await expect(
+				createAgentSession({ cwd: dir.path(), agentDir: dir.path(), modelRegistry, sessionManager: broken }),
+			).rejects.toThrow("start failed");
+			await first.session.dispose({ ownedJobsEnd: "stop" });
+			expect(drops).toBe(0);
+			await second.session.dispose({ ownedJobsEnd: "stop" });
+			expect(drops).toBe(1);
+		}, 60_000);
+
+		it("is cancelled by a bound root that starts while the eligible close waits", async () => {
+			// If this regresses, a close that was the process exit when it began tears the process down at the end of a
+			// bound root started during its wait, though that root's own close said "stop".
+			const a = await root("a");
+			const held = holdNextClose();
+			const closing = a.session.dispose();
+			let b: Root | undefined;
+			try {
+				await held.reached;
+				b = await root("b");
+			} finally {
+				held.proceed();
+				await closing;
+			}
+			await b?.session.dispose({ ownedJobsEnd: "stop" });
+			expect(drops).toBe(0);
+		}, 60_000);
+
+		it("is cancelled by the bound start when a bound and an unbound root start in the same wait", async () => {
+			const a = await root("a");
+			const held = holdNextClose();
+			const closing = a.session.dispose();
+			let bound: Root | undefined;
+			let unbound: Root | undefined;
+			try {
+				await held.reached;
+				unbound = await root("unbound", { bind: false });
+				bound = await root("bound");
+			} finally {
+				held.proceed();
+				await closing;
+			}
+			await unbound?.session.dispose({ ownedJobsEnd: "stop" });
+			await bound?.session.dispose({ ownedJobsEnd: "stop" });
+			expect(drops).toBe(0);
+		}, 60_000);
+	});
 });

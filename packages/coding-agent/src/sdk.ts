@@ -207,6 +207,7 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "./registry/agent-registry";
+import { addProcessRoot, bindAtHandoff, type ProcessRoot, processRoots } from "./registry/process-roots";
 import {
 	buildSecretObfuscator,
 	deobfuscateSessionContext,
@@ -1055,6 +1056,12 @@ export interface CreateAgentSessionOptions {
 	 * (`ToolSession.getAgentRootOwner`). Absent: it records none. A top-level session mints its own.
 	 */
 	agentRootOwner?: string;
+	/**
+	 * For a child session (`parentTaskPrefix`, `taskDepth`): render its system prompt framed as a top-level session's:
+	 * the configured personality, no subagent flag, and `task.eager` steering. The security scan's coordinator, a
+	 * child of the session that runs `security_scan`, keeps the framing it had as a top-level helper this way.
+	 */
+	mainPromptFraming?: boolean;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -1661,33 +1668,24 @@ const SESSION_LIST_ROLE = "session:list";
  */
 const processBoundSessions = new Set<object>();
 
-/**
- * Every top-level session of this process (bound to the process state or not) with its agent id, from its creation
- * until its dispose has ended, and the top-level starts not yet among them. The process-wide teardown (the global
- * agent lifecycle, the process's model clients) runs only when none is left: until then a close, the process exit's
- * too, ends only the agents of its own tree.
- */
-const processSessions = new Map<object, string>();
+/** Top-level session starts not yet among the process roots ({@link processRoots}). */
 let processSessionStarts = 0;
 
 /**
- * The process exit's teardown, owed when the last session that binds process state closed while other top-level
- * sessions were still live, closing or starting: the end of the last of them runs it.
+ * The process exit's fallback teardown (a dispose without {@link AgentSessionDisposeOptions.processExit}). An eligible
+ * close, the plain close of the last session that binds process state not saying `"stop"`, records it, pending, at its
+ * start. At its lifecycle step that close runs it when it still stands and no other root is live, closing or starting;
+ * otherwise it stays owed, and any close or failed start that leaves no root and no start behind runs it. A bound
+ * root's successful start cancels it, an unbound one defers it, and a flagged close clears it.
  */
 let owedProcessTeardown: { ownedJobsEnd?: OwnedJobsEnd } | undefined;
 
 /** The process-wide teardown in flight: a top-level start waits for it, so it never ends a session started after it. */
 let processTeardownInFlight: Promise<void> | undefined;
 
-/** Whether `binding`'s session is the only top-level session of the process, none starting. */
-function isLastProcessSession(binding: object): boolean {
-	return processSessionStarts === 0 && [...processSessions.keys()].every(session => session === binding);
-}
-
-/** Whether no top-level session of the process but `binding`'s holds `agentId`. */
-function isOnlyProcessSessionUnder(binding: object, agentId: string): boolean {
-	for (const [session, id] of processSessions) if (session !== binding && id === agentId) return false;
-	return true;
+/** Whether `root` is the only root of the process, none starting. */
+function isLastProcessRoot(root: ProcessRoot): boolean {
+	return processSessionStarts === 0 && [...processRoots()].every(other => other === root);
 }
 
 /** Run `teardown` as the process-wide teardown in flight. */
@@ -1699,6 +1697,15 @@ async function runProcessTeardown(teardown: () => Promise<void>): Promise<void> 
 	} finally {
 		if (processTeardownInFlight === done.promise) processTeardownInFlight = undefined;
 		done.resolve();
+	}
+}
+
+/** Tear the global agent lifecycle down: every agent it holds, of any session, ends as `ownedJobsEnd` says. */
+async function disposeAgentLifecycle(ownedJobsEnd: OwnedJobsEnd | undefined): Promise<void> {
+	try {
+		await AgentLifecycleManager.global().dispose({ ownedJobsEnd });
+	} catch (error) {
+		logger.warn("Session dispose: agent lifecycle teardown failed", { error: String(error) });
 	}
 }
 
@@ -1719,18 +1726,14 @@ async function shutdownProcessClients(): Promise<void> {
 	}
 }
 
-/** Run the owed process teardown once no top-level session is left, none starting. */
+/** Run the owed process teardown once no root is left, none starting. */
 async function settleOwedProcessTeardown(): Promise<void> {
 	const owed = owedProcessTeardown;
-	if (!owed || processSessions.size > 0 || processSessionStarts > 0) return;
+	if (!owed || processRoots().size > 0 || processSessionStarts > 0) return;
 	owedProcessTeardown = undefined;
 	await runProcessTeardown(async () => {
-		// Each session's close released its own tree; what the lifecycle still holds has no session left.
-		try {
-			await AgentLifecycleManager.global().dispose({ ownedJobsEnd: owed.ownedJobsEnd });
-		} catch (error) {
-			logger.warn("Session dispose: agent lifecycle teardown failed", { error: String(error) });
-		}
+		// Each root's close released its own tree; what the lifecycle still holds has no root left.
+		await disposeAgentLifecycle(owed.ownedJobsEnd);
 		await shutdownProcessClients();
 	});
 }
@@ -2242,7 +2245,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	while (processTeardownInFlight) await processTeardownInFlight;
 	processSessionStarts++;
 	try {
-		return await run();
+		const result = await run();
+		// The process goes on with a session that binds its state: its own close decides the exit, so a pending
+		// fallback teardown no longer stands. An unbound start defers it instead: the debt stays owed.
+		if (options.bindProcessState !== false) owedProcessTeardown = undefined;
+		return result;
 	} finally {
 		processSessionStarts--;
 		// A start that failed may have been the last thing the owed process teardown waited for.
@@ -2870,6 +2877,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
 	const resolvedAgentName = (options.agentName ?? agentKind).trim().toLowerCase();
+	// The system prompt's framing (personality, the subagent flag, eager task steering): a top-level session's, or a
+	// child's that asks for it ({@link CreateAgentSessionOptions.mainPromptFraming}).
+	const framedAsMain = agentKind === "main" || options.mainPromptFraming === true;
 
 	// Discover rules and bucket them in one pass to avoid repeated scans over large rule sets.
 	const discovered = await logger.time("discoverTtsrRules", async () => {
@@ -4988,8 +4998,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Spotlight ranks output against the call's intent: experiment sessions ask what each call's output is for.
 				intentGuidance: spotlightExperiment ? SPOTLIGHT_INTENT_GUIDANCE : undefined,
 				// task.eager steers the top-level agent only; subagents keep the model's own delegation policy.
-				eagerTasks: agentKind === "main" && cfgTaskEager.get(renderSettings) !== "default",
-				eagerTasksAlways: agentKind === "main" && cfgTaskEager.get(renderSettings) === "always",
+				eagerTasks: framedAsMain && cfgTaskEager.get(renderSettings) !== "default",
+				eagerTasksAlways: framedAsMain && cfgTaskEager.get(renderSettings) === "always",
 				taskBatch: cfgTaskBatch.get(renderSettings),
 				taskMaxConcurrency: cfgTaskMaxConcurrency.get(renderSettings),
 				scoutAvailable: isScoutSpawnable(cfgTaskDisabledAgents.get(renderSettings), options.spawns ?? "*"),
@@ -5014,8 +5024,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// on the hop's model.
 				model: session?.promptModelString ?? getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
-				personality: agentKind === "sub" ? "none" : cfgPersonality.get(renderSettings),
-				subagent: agentKind === "sub",
+				personality: framedAsMain ? cfgPersonality.get(renderSettings) : "none",
+				subagent: !framedAsMain,
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(renderSettings),
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(renderSettings),
 				autoGraph: tuiTranscript && cfgTuiAutoGraph.get(renderSettings) !== "off",
@@ -6341,24 +6351,82 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		{
 			const originalDispose = session.dispose.bind(session);
-			// This session holds the process-wide state until its dispose starts, and is one of the process's top-level
-			// sessions until its dispose ends.
+			// This session holds the process-wide state until its dispose starts.
 			const processBinding = {};
 			if (bindsProcessState) processBoundSessions.add(processBinding);
-			if (agentKind === "main") processSessions.set(processBinding, resolvedAgentId);
-			const disposeOnce = async (disposeOptions?: AgentSessionDisposeOptions): Promise<void> => {
-				// The process exit is the dispose of the last session that binds process state, when it does not say it
-				// stops ({@link AgentSessionDisposeOptions.ownedJobsEnd}). Every other end (a helper session's, an ACP
-				// session's close, a failed start, an SDK session closed while another bound session goes on) leaves
-				// the process-wide state to the sessions the process goes on serving.
+			// A top-level session is a root of the process until its dispose has ended (`registry/process-roots.ts`).
+			// From a transcript handoff until it points at another journal, or claims the one it handed off again (a
+			// failed switch, which stays on it), it holds no transcript: another root may resume that journal meanwhile.
+			let handedOff: string | undefined;
+			const root: ProcessRoot = {
+				agentId: resolvedAgentId,
+				owner: () => registeredAgentRef?.rootOwner,
+				transcript: () => {
+					const file = sessionManager.getSessionFile() ?? undefined;
+					if (handedOff !== undefined) {
+						if (file === handedOff) return undefined;
+						handedOff = undefined;
+					}
+					return file;
+				},
+			};
+			const retireRoot = agentKind === "main" ? addProcessRoot(root) : undefined;
+			const stopHandoffs: (() => void)[] = [];
+			if (retireRoot) {
+				// A transcript handoff (`/new`, a resume, a fork, a move): just before the manager gives up its claim on
+				// the journal it leaves, after the switch's fallible preparation, bind to this root the live agents
+				// under that journal that verify as its own while it still holds it, then retire its claim on it; a
+				// failed switch that stays on that journal takes the claim back. A switch away from a journal it never
+				// claimed (never written) hands off after the change instead.
+				let boundAtRelease: string | undefined;
+				let held = root.transcript();
+				stopHandoffs.push(
+					sessionManager.onSessionClaimReleasing(
+						previous => {
+							bindAtHandoff(AgentRegistry.global(), root, previous);
+							boundAtRelease = previous;
+							handedOff = previous;
+						},
+						() => {
+							handedOff = undefined;
+							boundAtRelease = undefined;
+						},
+					),
+					sessionManager.onSessionFileChanged(() => {
+						if (held && held !== boundAtRelease) bindAtHandoff(AgentRegistry.global(), root, held);
+						boundAtRelease = undefined;
+						held = root.transcript();
+					}),
+				);
+			}
+			// The model clients drop at most once per session, as on hotfix 4.
+			let clientsDropped = false;
+			const dropClientsOnce = async (): Promise<void> => {
+				if (clientsDropped) return;
+				clientsDropped = true;
+				await runProcessTeardown(shutdownProcessClients);
+			};
+			const runClose = async (disposeOptions?: AgentSessionDisposeOptions): Promise<void> => {
+				// The process exit is a dispose that says so ({@link AgentSessionDisposeOptions.processExit}): it runs
+				// hotfix 4's three steps, whatever other sessions are live. Without the flag, the fallback infers it:
+				// an eligible close (the plain close of the last session that binds process state, not saying
+				// "stop") records the teardown, pending, here at its start, before any await.
+				const flagged = disposeOptions?.processExit === true && agentKind === "main";
 				processBoundSessions.delete(processBinding);
-				const processExit =
-					bindsProcessState && disposeOptions?.ownedJobsEnd !== "stop" && processBoundSessions.size === 0;
-				// The process exit tears the process-wide state down itself only as the process's last top-level
-				// session, none starting. Otherwise it ends its own tree as any close does, and the end of the last
-				// top-level session runs the rest.
+				const eligible =
+					!flagged &&
+					bindsProcessState &&
+					disposeOptions?.ownedJobsEnd !== "stop" &&
+					processBoundSessions.size === 0;
+				let pending: { ownedJobsEnd?: OwnedJobsEnd } | undefined;
+				if (flagged) owedProcessTeardown = undefined;
+				else if (eligible) {
+					pending = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
+					owedProcessTeardown = pending;
+				}
 				let tearsDownProcess = false;
 				const rootOwner = registeredAgentRef?.rootOwner;
+				let closeError: { error: unknown } | undefined;
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
@@ -6388,21 +6456,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						} catch (error) {
 							logger.warn("Session dispose: suspending vibe workers failed", { error: String(error) });
 						}
-						if (processExit && isLastProcessSession(processBinding)) {
+						// The fallback runs the teardown only while its pending record still stands (no bound root started
+						// since) and no other root is live, closing or starting; otherwise the record stays owed.
+						const fallbackExit =
+							pending !== undefined && owedProcessTeardown === pending && isLastProcessRoot(root);
+						if (flagged || fallbackExit) {
 							tearsDownProcess = true;
-							owedProcessTeardown = undefined;
+							if (fallbackExit) owedProcessTeardown = undefined;
 							// The process exit tears the global agent lifecycle down (park timers, adopted
 							// subagent sessions, revivers) while shared resources (kernels, MCP, LSP) are
 							// still live. Adopted agents end as this dispose says.
-							await runProcessTeardown(async () => {
-								try {
-									await AgentLifecycleManager.global().dispose({ ownedJobsEnd: disposeOptions?.ownedJobsEnd });
-								} catch (error) {
-									logger.warn("Session dispose: agent lifecycle teardown failed", { error: String(error) });
-								}
-							});
-						} else if (processExit) {
-							owedProcessTeardown = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
+							await runProcessTeardown(() => disposeAgentLifecycle(disposeOptions?.ownedJobsEnd));
 						}
 					}
 					try {
@@ -6410,18 +6474,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					} finally {
 						if (agentKind === "main" && !tearsDownProcess) {
 							// Once the session's turn and its own jobs have stopped (and a subagent whose run they ended
-							// has finalized), release every agent of its own tree, one still running too: those recording
-							// its root owner, and those recording none whose transcript lies in its transcript's tree or,
-							// when no other top-level session holds its id, under its id. The lifecycle and every other
-							// session's agents go on, another top-level session's under the same id too. A session that
-							// binds process state ends its agents as its dispose ends them at the process exit, unless it
-							// says otherwise.
+							// has finalized), release every agent of its own tree, one still running too
+							// ({@link rootOwnsAgent}). The lifecycle and every other session's agents go on, another
+							// top-level session's under the same id too. A session that binds process state ends its
+							// agents as its dispose ends them at the process exit, unless it says otherwise.
 							try {
 								await AgentLifecycleManager.global().releaseUnder(resolvedAgentId, {
 									ownedJobsEnd: disposeOptions?.ownedJobsEnd ?? (bindsProcessState ? "shutdown" : "stop"),
 									rootOwner,
-									rootSessionFile: sessionManager.getSessionFile() ?? undefined,
-									onlyRootUnderId: isOnlyProcessSessionUnder(processBinding, resolvedAgentId),
 								});
 							} catch (error) {
 								logger.warn("Session dispose: releasing the session's agents failed", {
@@ -6431,36 +6491,120 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							}
 						}
 					}
-				} finally {
+				} catch (error) {
+					closeError = { error };
+				}
+				// The cleanups run whatever failed before: each one's failure is caught and the first kept, so a
+				// throwing callback can neither skip the rest nor keep this root counted.
+				let cleanupError: { error: unknown } | undefined;
+				const cleanup = (step: (() => void) | undefined): void => {
+					try {
+						step?.();
+					} catch (error) {
+						cleanupError ??= { error };
+						logger.warn("Session dispose: a cleanup step failed", { error: String(error) });
+					}
+				};
+				try {
 					// The process's model clients go with the process-wide teardown, after the session's own dispose,
-					// whose memory consolidation may still embed. A top-level session started meanwhile defers them,
-					// with the rest of the teardown, to the end of the last one.
-					if (tearsDownProcess) {
-						if (isLastProcessSession(processBinding)) await runProcessTeardown(shutdownProcessClients);
+					// whose memory consolidation may still embed. A fallback teardown that finds a root started
+					// meanwhile owes them, with the rest, to the end of the last root.
+					if (flagged) await dropClientsOnce();
+					else if (tearsDownProcess) {
+						if (isLastProcessRoot(root)) await dropClientsOnce();
 						else owedProcessTeardown = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
 					}
-					unregisterUnlessParked();
-					unsubscribeCredentialDisabled();
-					unbindSessionEffects?.();
-					restoreProviderToggles?.();
-					unsubscribeMcpNotifications?.();
-					unregisterMcpPostmortem?.();
-					for (const callback of disposeCallbacks) callback();
+					cleanup(unregisterUnlessParked);
+					cleanup(unsubscribeCredentialDisabled);
+					cleanup(unbindSessionEffects);
+					cleanup(restoreProviderToggles);
+					cleanup(unsubscribeMcpNotifications);
+					cleanup(unregisterMcpPostmortem);
+					for (const stop of stopHandoffs.splice(0)) cleanup(stop);
+					for (const callback of disposeCallbacks) cleanup(callback);
 					disposeCallbacks.clear();
 					// Drop refs so the process-global postmortem list doesn't retain
 					// the bridge closure past explicit dispose.
 					unsubscribeMcpNotifications = undefined;
 					unregisterMcpPostmortem = undefined;
-					processSessions.delete(processBinding);
+				} finally {
+					retireRoot?.();
 					await settleOwedProcessTeardown();
 				}
+				if (closeError) throw closeError.error;
+				if (cleanupError) throw cleanupError.error;
 			};
-			// One teardown per session: a repeat dispose gets the first one's, whatever it says, and so never ends
-			// what a session started since the first one owns.
-			let teardown: Promise<void> | undefined;
+			// A flagged call after the first close settled repeats hotfix 4's exit steps: the lifecycle is torn
+			// down again, the session's own dispose returns its settled result, and the clients do not drop again.
+			const repeatExit = async (disposeOptions: AgentSessionDisposeOptions): Promise<void> => {
+				owedProcessTeardown = undefined;
+				await runProcessTeardown(() => disposeAgentLifecycle(disposeOptions.ownedJobsEnd));
+				try {
+					await originalDispose(disposeOptions);
+				} finally {
+					await dropClientsOnce();
+				}
+			};
+			// One close per session, published before any of it runs: a call while it is reserved or under way (a
+			// disposer that `beginDispose` runs, a signal) gets its promise and its options.
+			interface Close {
+				options: AgentSessionDisposeOptions | undefined;
+				promise: Promise<void>;
+				started: boolean;
+				settled: boolean;
+				settle: PromiseWithResolvers<void>;
+			}
+			let close: Close | undefined;
+			const reserve = (disposeOptions: AgentSessionDisposeOptions | undefined): Close => {
+				const settle = Promise.withResolvers<void>();
+				const entry: Close = {
+					options: disposeOptions,
+					promise: settle.promise,
+					started: false,
+					settled: false,
+					settle,
+				};
+				settle.promise.then(
+					() => {
+						entry.settled = true;
+					},
+					() => {
+						entry.settled = true;
+					},
+				);
+				return entry;
+			};
+			const start = (entry: Close): Promise<void> => {
+				if (!entry.started) {
+					entry.started = true;
+					runClose(entry.options).then(entry.settle.resolve, entry.settle.reject);
+				}
+				return entry.promise;
+			};
 			session.dispose = disposeOptions => {
-				teardown ??= disposeOnce(disposeOptions);
-				return teardown;
+				if (close && !close.settled) return close.promise;
+				if (close)
+					return disposeOptions?.processExit === true && agentKind === "main"
+						? repeatExit(disposeOptions)
+						: close.promise;
+				close = reserve(disposeOptions);
+				return start(close);
+			};
+			session.reserveDispose = disposeOptions => {
+				const existing = close;
+				if (existing) return { promise: existing.promise, start: () => existing.promise, release: () => {} };
+				const entry = reserve(disposeOptions);
+				close = entry;
+				return {
+					promise: entry.promise,
+					start: () => start(entry),
+					release: error => {
+						if (entry.started || close !== entry) return;
+						entry.started = true;
+						close = undefined;
+						entry.settle.reject(error);
+					},
+				};
 			};
 		}
 

@@ -155,6 +155,7 @@ const OPTION_COMPARES = {
 	autoApprove: "data",
 	autoTitle: "data",
 	bindProcessState: "data",
+	mainPromptFraming: "data",
 	customSystemPrompt: "data",
 	deadline: "data",
 	deferRetryFallbackValidation: "data",

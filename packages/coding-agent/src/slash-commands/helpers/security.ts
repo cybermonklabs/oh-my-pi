@@ -44,6 +44,9 @@ function coordinatorFor(runtime: SlashCommandRuntime) {
 		activeModel: runtime.session.model,
 		sessionId: runtime.session.sessionId,
 		agentId: runtime.session.getAgentId(),
+		rootOwner: runtime.session.getAgentRootOwner?.(),
+		// A slash command runs in the person's top-level session: its own id is the root session.
+		rootSessionId: runtime.session.sessionId,
 		asyncJobManager: runtime.session.asyncJobManager,
 	});
 }

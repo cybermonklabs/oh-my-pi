@@ -481,6 +481,13 @@ export interface AcpAgentOptions {
 	 * Defaults to true.
 	 */
 	persistSessions?: boolean;
+	/**
+	 * The connection's end is the process exit (`AgentSessionDisposeOptions.processExit`): the standalone runner
+	 * (`runAcpMode`) sets it, so its teardown (the connection's abort, the runner's postmortem) disposes each session
+	 * as the process exit. An embedder's reusable connection leaves it unset: its abort ends only the connection's
+	 * own sessions and their agents. `session/close` stops a session either way.
+	 */
+	processExit?: boolean;
 }
 
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
@@ -1047,6 +1054,7 @@ export class AcpAgent implements Agent {
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
 	readonly #persistSessions: boolean;
+	readonly #processExit: boolean;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
@@ -1062,6 +1070,7 @@ export class AcpAgent implements Agent {
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
 		this.#persistSessions = options.persistSessions ?? true;
+		this.#processExit = options.processExit === true;
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -3684,7 +3693,7 @@ export class AcpAgent implements Agent {
 					try {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
 						await this.#cancelPromptForClose(record);
-						await this.#disposeSessionRecord(record, { reason });
+						await this.#disposeSessionRecord(record, this.#teardownDisposeOptions(reason));
 					} catch (error) {
 						logger.warn("Failed to clean up ACP session", { acpSessionId: sessionId, error });
 					}
@@ -3694,10 +3703,15 @@ export class AcpAgent implements Agent {
 			const initialSession = this.#initialSession;
 			this.#initialSession = undefined;
 			if (initialSession) {
-				await this.#disposeStandaloneSession(initialSession, { reason });
+				await this.#disposeStandaloneSession(initialSession, this.#teardownDisposeOptions(reason));
 			}
 		})();
 
 		await this.#disposePromise;
+	}
+
+	/** How this connection's teardown disposes each session: as the process exit when the runner owns the process. */
+	#teardownDisposeOptions(reason: postmortem.Reason | undefined): AgentSessionDisposeOptions {
+		return this.#processExit ? { reason, processExit: true } : { reason };
 	}
 }

@@ -59,6 +59,12 @@ export interface PrintModeOptions {
 	mcpManager?: MCPManager;
 	/** `--max-time` deadline (epoch ms). It aborts running turns; the background-job wait enforces it itself. */
 	deadline?: number;
+	/**
+	 * The run's end is the process exit (`AgentSessionDisposeOptions.processExit`): `omp -p` sets it. An
+	 * embedder that runs print mode on a session of its own leaves it unset, so the close ends only that session's
+	 * own agents while the embedder's other sessions go on.
+	 */
+	processExit?: boolean;
 }
 
 /** Matches the longest built-in provider request deadline while bounding tool-loop stalls. */
@@ -180,7 +186,11 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		// bounded run drain, so a tool settling there still enqueues its terminal
 		// record. Postmortem exits once this callback settles (issue #18450).
 		try {
-			await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+			await session.dispose({
+				reason,
+				mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+				...(options.processExit ? { processExit: true } : {}),
+			});
 		} catch (error) {
 			// The disposal failure stays primary; a write error behind it is secondary.
 			await stdout.drained().catch(() => {});
@@ -702,7 +712,10 @@ async function runPrintModeCore(
 	// stop line on stderr already names the reason.
 	let durabilityFailure = false;
 	try {
-		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+		await session.dispose({
+			mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+			...(options.processExit ? { processExit: true } : {}),
+		});
 	} catch (error) {
 		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
 		else {

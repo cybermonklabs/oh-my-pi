@@ -156,7 +156,7 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
-import type { InputOrigin } from "../session/agent-session-types";
+import type { AgentSessionDisposeOptions, InputOrigin } from "../session/agent-session-types";
 import type { AgentViewSession, AgentViewSessionManager } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -2526,15 +2526,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		// callback and `shutdown()` share one promise-memoized teardown, so a
 		// signal arriving mid-Ctrl+C no-ops instead of racing a second dispose.
 		this.#signalTeardown = createSessionTeardown({
+			// The exit's close is reserved before `beginDispose`: a disposer's plain dispose joins it, flag included.
+			reserveDispose: reason => this.session.reserveDispose(this.#exitDisposeOptions(reason)),
 			getDraftText: () => this.#inputController.getDraftText(),
 			beginDispose: () => {
 				this.session.beginDispose();
 				this.statusLine.dispose();
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
-			disposeSession: async reason => {
+			disposeSession: async (reason, reservation) => {
 				await this.#btwController.dispose();
-				await this.#disposeSession(reason);
+				await (reservation ? reservation.start() : this.#disposeSession(reason));
 			},
 		});
 		// Forward the postmortem reason (SIGTERM/SIGHUP/uncaughtException/…) so the
@@ -8514,11 +8516,20 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * so the conversation stays in memory and `/export` and `/dump` still have it.
 	 */
 	#disposeSession(reason?: postmortem.Reason): Promise<void> {
-		return this.session.dispose({
+		return this.session.dispose(this.#exitDisposeOptions(reason));
+	}
+
+	/**
+	 * The options of this mode's dispose: its teardown is the process exit ({@link AgentSessionDisposeOptions.processExit}),
+	 * as on every path that reaches it (keypress, `/exit`, a signal, a restart, shutdown before initialization).
+	 */
+	#exitDisposeOptions(reason?: postmortem.Reason): AgentSessionDisposeOptions {
+		return {
 			mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 			reason,
 			keepTranscriptAfterFailedClose: true,
-		});
+			processExit: true,
+		};
 	}
 
 	#handleTeardownError(action: "close" | "restart", error: unknown): void {

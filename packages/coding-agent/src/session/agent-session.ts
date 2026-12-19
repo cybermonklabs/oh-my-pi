@@ -385,6 +385,7 @@ import type {
 	QueuedInputAdmission,
 	QueuedMessageTarget,
 	ResetSessionContextResult,
+	ReservedDispose,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
 	RoleModelCycle,
@@ -9928,6 +9929,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#settledEverything = true;
 		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
 		return this.#disposeCall;
+	}
+
+	/**
+	 * Reserve this session's dispose with `options` before its close starts, as a teardown that runs steps first
+	 * does (the terminal's: `beginDispose`, then the draft save, then the close). Every dispose call until
+	 * {@link ReservedDispose.start} returns the reserved promise and starts nothing, so a plain call from a disposer
+	 * that `beginDispose` runs joins this close and its options. A close already reserved or under way is returned
+	 * as it is.
+	 */
+	reserveDispose(options: AgentSessionDisposeOptions = {}): ReservedDispose {
+		const existing = this.#disposeCall;
+		if (existing) return { promise: existing, start: () => existing, release: () => {} };
+		const settled = Promise.withResolvers<void>();
+		const reserved = settled.promise;
+		// A released reservation rejects for the callers holding it; none may be left to see it.
+		reserved.catch(() => {});
+		this.#disposeCall = reserved;
+		let open = true;
+		return {
+			promise: reserved,
+			start: () => {
+				if (open) {
+					open = false;
+					this.#settledEverything = true;
+					this.#doDispose(options).then(settled.resolve, settled.reject);
+				}
+				return reserved;
+			},
+			release: error => {
+				if (!open) return;
+				open = false;
+				if (this.#disposeCall === reserved) this.#disposeCall = undefined;
+				settled.reject(error);
+			},
+		};
 	}
 
 	/** Ends the jobs this session owns as it is disposed, the way `ownedJobsEnd` says ({@link OwnedJobsEnd}). */
