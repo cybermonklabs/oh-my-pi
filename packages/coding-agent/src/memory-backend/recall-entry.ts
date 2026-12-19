@@ -645,6 +645,14 @@ export const recallStateReader: SessionReducer<RecallState, RecallState, { reado
 };
 
 /**
+ * What a first-turn recall of `backend` counts in `SessionManager.historyFallbacks` where its read of `reducer` meets a
+ * partial resume's history fence and it loads the entries before the cut, so it reads them as a full open does.
+ */
+export function firstTurnRecallLoadReason(backend: "Hindsight" | "Mnemopi", reducer: { readonly id: string }): string {
+	return `read ${reducer.id} (${backend} first-turn recall)`;
+}
+
+/**
  * `entry` as the frozen recall capture of a deferred prompt restore keeps it ({@link SessionManager.captureReducerBranch}).
  * Neither {@link recallStateReader} nor the capture's fallback passes read a stored system prompt record's `data`, or
  * any field of a `session_init` but its place in the branch. So the record keeps every field but `data`, and a

@@ -29,6 +29,7 @@ import {
 } from "../hindsight/memory-transcript";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import {
+	firstTurnRecallLoadReason,
 	type MemoryRecallChangesDetails,
 	type PersistedRecall,
 	persistRecall,
@@ -40,6 +41,7 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
 import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import memoryRecallChangesPrompt from "../prompts/system/memory-recall-changes.md" with { type: "text" };
 import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with { type: "text" };
@@ -821,17 +823,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		// recall reducer answers from a partial resume's record, where a walk of the branch would
 		// meet the history fence.
 		const scope = getMnemopiRecallScope(this.config);
+		const manager = this.session.sessionManager;
 		let persisted: PersistedRecall | undefined;
 		try {
-			persisted = this.session.sessionManager.readReducer(recallReducer, { scope }).persisted;
+			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			this.#logLifecycleFailure(
-				"prompt recall",
-				this.#local().recall.map(target => target.bank),
-				error,
-			);
-			return undefined;
+			if (!(await this.#loadRecallHistory(manager, recallReducer))) return undefined;
+			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		}
 		if (persisted !== undefined) {
 			const reused = persisted;
@@ -849,20 +848,15 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				commit: () => this.#commitRecall(generation, reused.text, undefined),
 			};
 		}
+		const recallTurns = { recallTurns: this.config.recallContextTurns };
 		let history: MemoryTranscriptAnswer;
 		try {
 			// The read's synchronous part (the reducer fold, and the answer where no older body is read) is recall work.
-			history = await withLoopPhase("mnemopi.recall", () =>
-				readMemoryTranscript(this.session.sessionManager, { recallTurns: this.config.recallContextTurns }),
-			);
+			history = await withLoopPhase("mnemopi.recall", () => readMemoryTranscript(manager, recallTurns));
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			this.#logLifecycleFailure(
-				"prompt recall",
-				this.#local().recall.map(target => target.bank),
-				error,
-			);
-			return undefined;
+			if (!(await this.#loadRecallHistory(manager, memoryTranscriptReducer))) return undefined;
+			history = await withLoopPhase("mnemopi.recall", () => readMemoryTranscript(manager, recallTurns));
 		}
 		const truncated = withLoopPhase("mnemopi.recall", () => {
 			const queryMessages = [...history.recallMessages!, { role: "user" as const, content: latestPrompt }];
@@ -1052,6 +1046,24 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		});
 	}
 
+	/**
+	 * Loads the entries before a partial resume's cut for a first-turn recall whose read of `reducer` met the history
+	 * fence, so the recall reads them as a full open does. False where they cannot be read: the recall fails, reported.
+	 */
+	async #loadRecallHistory(manager: SessionManager, reducer: { readonly id: string }): Promise<boolean> {
+		try {
+			await manager.loadHistory(firstTurnRecallLoadReason("Mnemopi", reducer));
+			return true;
+		} catch (error) {
+			this.#logLifecycleFailure(
+				"prompt recall",
+				this.#local().recall.map(target => target.bank),
+				error,
+			);
+			return false;
+		}
+	}
+
 	async maybeRecallOnAgentStart(): Promise<void> {
 		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return;
 		// On a model that binds thinking to its prompt the run's request is on its way, and a recall landing now would
@@ -1060,18 +1072,29 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (this.session.model?.thinking?.prefixBinding === true) return;
 		const generation = this.#recallGeneration;
 		// No message can join a turn already started, so a reused recall's changes wait for
-		// the next resume to be reported.
-		const persisted = this.session.sessionManager.readReducer(recallReducer, {
-			scope: getMnemopiRecallScope(this.config),
-		}).persisted;
+		// the next resume to be reported. A history load that fails rejects this recall, for its listener to report.
+		const manager = this.session.sessionManager;
+		const scope = getMnemopiRecallScope(this.config);
+		let persisted: PersistedRecall | undefined;
+		try {
+			persisted = manager.readReducer(recallReducer, { scope }).persisted;
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			await manager.loadHistory(firstTurnRecallLoadReason("Mnemopi", recallReducer));
+			persisted = manager.readReducer(recallReducer, { scope }).persisted;
+		}
 		let context = persisted?.text;
 		let record: PersistedRecall | undefined;
 		if (persisted === undefined) {
-			const read = await withLoopPhase("mnemopi.recall", () =>
-				readMemoryTranscript(this.session.sessionManager, {
-					recallTurns: Math.max(1, this.config.recallContextTurns),
-				}),
-			);
+			const recallTurns = { recallTurns: Math.max(1, this.config.recallContextTurns) };
+			let read: MemoryTranscriptAnswer;
+			try {
+				read = await withLoopPhase("mnemopi.recall", () => readMemoryTranscript(manager, recallTurns));
+			} catch (error) {
+				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				await manager.loadHistory(firstTurnRecallLoadReason("Mnemopi", memoryTranscriptReducer));
+				read = await withLoopPhase("mnemopi.recall", () => readMemoryTranscript(manager, recallTurns));
+			}
 			const messages = read.recallMessages!;
 			const lastUser = messages.findLast(message => message.role === "user");
 			if (!lastUser) return;

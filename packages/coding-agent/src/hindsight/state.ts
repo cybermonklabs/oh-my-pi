@@ -4,7 +4,12 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { type PersistedRecall, persistRecall, recallReducer } from "../memory-backend/recall-entry";
+import {
+	firstTurnRecallLoadReason,
+	type PersistedRecall,
+	persistRecall,
+	recallReducer,
+} from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry, SessionMessageEntry } from "../session/session-entries";
@@ -1844,14 +1849,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
 		// memories cannot be looked up by id, so changes since are not reported. The recall reducer
 		// answers from a partial resume's record, where a walk of the branch would meet the history fence.
+		const manager = this.session.sessionManager;
+		const scope = hindsightRecallScope(this.config, this);
 		let persisted: PersistedRecall | undefined;
 		try {
-			persisted = this.session.sessionManager.readReducer(recallReducer, {
-				scope: hindsightRecallScope(this.config, this),
-			}).persisted;
+			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return this.#recallHistoryUnavailable(error);
+			if (!(await this.#loadRecallHistory(manager, recallReducer))) return undefined;
+			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		}
 		if (persisted !== undefined) {
 			const { text } = persisted;
@@ -1867,15 +1873,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// A query of one turn or less is the newest prompt alone (`composeRecallQuery`): no history to read.
 		let history: HindsightMessage[] = [];
 		if (this.config.recallContextTurns > 1) {
+			const recallTurns = { recallTurns: this.config.recallContextTurns };
 			try {
-				history = (
-					await readMemoryTranscript(this.session.sessionManager, {
-						recallTurns: this.config.recallContextTurns,
-					})
-				).recallMessages!;
+				history = (await readMemoryTranscript(manager, recallTurns)).recallMessages!;
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-				return this.#recallHistoryUnavailable(error);
+				if (!(await this.#loadRecallHistory(manager, memoryTranscriptReducer))) return undefined;
+				history = (await readMemoryTranscript(manager, recallTurns)).recallMessages!;
 			}
 		}
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
@@ -1891,15 +1895,27 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		};
 	}
 
-	/** A recall that cannot read the history it needs is reported and skipped: nothing is stored, the turn goes on. */
-	#recallHistoryUnavailable(error: SessionHistoryNotLoadedError): undefined {
-		logger.warn("Hindsight: recall history unavailable", { bankId: this.bankId, error: error.message });
-		this.session.emitNotice(
-			"warning",
-			`Memory recall skipped: ${noticeErrorText(error.message)}`,
-			HINDSIGHT_NOTICE_SOURCE,
-		);
-		return undefined;
+	/**
+	 * Loads the entries before a partial resume's cut for a first-turn recall whose read of `reducer` met the history
+	 * fence, so the recall reads them as a full open does. False where they cannot be read: the recall fails, reported.
+	 */
+	async #loadRecallHistory(manager: SessionManager, reducer: { readonly id: string }): Promise<boolean> {
+		try {
+			await manager.loadHistory(firstTurnRecallLoadReason("Hindsight", reducer));
+			return true;
+		} catch (error) {
+			const errorText = error instanceof Error ? error.message : String(error);
+			logger.warn("Hindsight: recall failed to read the session's older entries", {
+				bankId: this.bankId,
+				error: errorText,
+			});
+			this.session.emitNotice(
+				"warning",
+				`Memory recall failed to read the session's older entries: ${noticeErrorText(errorText)}`,
+				HINDSIGHT_NOTICE_SOURCE,
+			);
+			return false;
+		}
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
