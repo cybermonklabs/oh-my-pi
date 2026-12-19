@@ -52,9 +52,9 @@ const runtime = new ExtensionRuntime();
 const slowLoadMs = Number(Bun.env.SETTLE_HOLD_SLOW_LOAD_MS ?? 0);
 if (slowLoadMs > 0) {
 	const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
-	sessionManager.setSessionFile = async sessionFile => {
+	sessionManager.setSessionFile = async (sessionFile, options) => {
 		await Bun.sleep(slowLoadMs);
-		await setSessionFile(sessionFile);
+		await setSessionFile(sessionFile, options);
 	};
 }
 

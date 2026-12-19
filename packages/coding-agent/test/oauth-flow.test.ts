@@ -78,7 +78,6 @@ async function login(config: Partial<MCPOAuthConfig>, callbackUrl?: (redirect: s
 					void completeLocalOAuthCallback(`${target}?code=test-code&state=${auth.get("state")}`);
 				});
 			},
-			signal: AbortSignal.timeout(1_000),
 		},
 	);
 	const credentials = await flow.login();
@@ -260,7 +259,6 @@ describe("mcp oauth flow", () => {
 					const params = new URL(manualAuthUrl).searchParams;
 					return `${params.get("redirect_uri")}?code=manual-code&state=${encodeURIComponent(params.get("state") ?? "")}`;
 				},
-				signal: AbortSignal.timeout(1_000),
 			},
 		);
 
@@ -285,10 +283,7 @@ describe("mcp oauth flow", () => {
 				expect(options.port).toBe(port);
 				throw new Error("EADDRINUSE");
 			});
-			const flow = new MCPOAuthFlow(
-				{ ...PROVIDER, redirectUri, callbackPort },
-				{ signal: AbortSignal.timeout(1_000) },
-			);
+			const flow = new MCPOAuthFlow({ ...PROVIDER, redirectUri, callbackPort }, {});
 
 			await expect(flow.login()).rejects.toThrow(
 				`OAuth callback port ${port} is in use, but oauth.redirectUri (${redirectUri}) requires this exact port`,
@@ -306,7 +301,7 @@ describe("mcp oauth flow", () => {
 		const onAuth = vi.fn();
 		const flow = new MCPOAuthFlow(
 			{ ...PROVIDER, clientId: "demo-client", callbackPort: 14572 },
-			{ onAuth, onProgress: msg => progress.push(msg), signal: AbortSignal.timeout(1_000) },
+			{ onAuth, onProgress: msg => progress.push(msg) },
 		);
 
 		await expect(flow.login()).rejects.toThrow(

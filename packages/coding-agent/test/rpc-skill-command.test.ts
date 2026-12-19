@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildSkillPromptMessage, renderSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { dispatchRpcSkillPrompt, tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type { RpcSkillCommandSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-skill-invocation";
+import {
+	type RpcSkillCommandSession,
+	resolveRpcSkillInvocation,
+	runRpcSkillCommand,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-skill-invocation";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -94,6 +98,17 @@ describe("tryRunRpcSkillCommand", () => {
 		const { session, calls } = recordingSession();
 		expect(await tryRunRpcSkillCommand(session, text)).toBe(false);
 		expect(calls).toHaveLength(0);
+	});
+});
+
+describe("runRpcSkillCommand", () => {
+	test("passes onPromptQueued to promptCustomMessage", async () => {
+		// A regression leaves a queued skill prompt untracked: when the host takes it back, it never reports.
+		const { session, calls } = recordingSession();
+		const invocation = resolveRpcSkillInvocation(session, "/skill:reviewer go");
+		const onPromptQueued = () => {};
+		await runRpcSkillCommand(session, invocation!, { streamingBehavior: "followUp", onPromptQueued });
+		expect(calls[0]?.[1]?.onPromptQueued).toBe(onPromptQueued);
 	});
 });
 
