@@ -4894,6 +4894,27 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Canonical id of a provider that could still supply a saved session's model after a
+	 * provider-scoped refresh: a discovery provider, or one of the three built-ins at a gateway
+	 * (`#atGateway`), since only that gateway's list names some of its models. A cold resume of a
+	 * model the gateway lists would otherwise raise `SessionModelRestoreError` without ever asking
+	 * the gateway for its list. This lookup is the resume path's alone: `getDiscoveryProviderId`,
+	 * which also serves the startup prewalk and the retired-selector migration, is unchanged, so a
+	 * prewalk pattern still waits for extensions and sends no list request at startup.
+	 */
+	getSessionModelProviderId(requestedId: string): string | undefined {
+		const discovery = this.getDiscoveryProviderId(requestedId);
+		if (discovery !== undefined) return discovery;
+		const normalized = requestedId.toLowerCase();
+		for (const overrides of [this.#providerOverrides, this.#runtimeProviderOverrides]) {
+			for (const provider of overrides.keys()) {
+				if (provider.toLowerCase() === normalized && this.#atGateway(provider)) return provider;
+			}
+		}
+		return undefined;
+	}
+
+	/**
 	 * Whether `providerId` is known to the registry: it has at least one live
 	 * model, or it is configured for dynamic discovery (models.yml `discovery:`
 	 * or a runtime extension provider) and is not disabled. Discovery-only
