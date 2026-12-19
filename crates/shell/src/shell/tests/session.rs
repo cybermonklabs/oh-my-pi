@@ -4045,18 +4045,57 @@ async fn streaming_output_backpressures_on_bounded_channel_without_loss() {
 	assert_eq!(received, TOTAL_BYTES, "streamed bytes were dropped under backpressure");
 }
 
+/// How many of this process's descriptors are open on `path`.
+#[cfg(target_os = "linux")]
+fn descriptors_on(path: &std::path::Path) -> usize {
+	std::fs::read_dir("/proc/self/fd")
+		.expect("list this process's descriptors")
+		.flatten()
+		.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
+		.count()
+}
+
 /// The point of the tap: while `tail` holds its input back, the bytes the
-/// producer already wrote are readable as stream 1.
+/// producer already wrote are readable as stream 1. The abort then ends
+/// the run, and with it the producer: `sleep infinity`, an extra that only
+/// a cancel ends. Its writer can be released after the run reports: the
+/// aborted extra unwinds on the session's runtime, and a task on that
+/// runtime closes its descriptor, which a cancelled run does not wait for.
+/// So the test waits, with no bound of its own (`testkit::child`), until
+/// the tapped pipe has no writer left, and then requires the stream to be
+/// closed. The stream's end alone would not do: it also ends when the last
+/// reader (`tail`) goes, while the producer still holds the writer. A
+/// writer that is never released keeps the test waiting until the test
+/// runner stops it.
+///
+/// On Linux the test first waits until the producer's invocation exists,
+/// so that the abort meets its writer: the producer's stderr is a file in
+/// a fresh directory, and this process then holds two descriptors on it,
+/// the shell's redirection and the `sleep` extra's duplicate of it, which
+/// the invocation makes just after the extra's stdout handle. Elsewhere an
+/// abort that lands before the producer exists passes, rightly: no writer
+/// of the producer's is then held.
 #[tokio::test(flavor = "multi_thread")]
 async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 	let _guard = shell_test_lock().lock().await;
+	#[cfg(target_os = "linux")]
+	let (_dir, stderr_path) = {
+		let dir = tempfile::tempdir().expect("the producer's directory");
+		let path = dir
+			.path()
+			.canonicalize()
+			.expect("canonical path")
+			.join("stderr");
+		(dir, path)
+	};
+	#[cfg(target_os = "linux")]
+	let stderr = format!(" 2>{}", quote_arg(&stderr_path.to_string_lossy()));
+	#[cfg(not(target_os = "linux"))]
+	let stderr = String::new();
 	let mut cancel = CancelToken::default();
 	let abort = cancel.emplace_abort_token();
 	let (taps, run, rx) = run_tapped(
-		&format!(
-			"{{ printf 'a\\nb\\nc\\n'; sleep {}; }} | tail -n 1",
-			crate::testkit::child::LIFETIME.as_secs()
-		),
+		&format!("{{ printf 'a\\nb\\nc\\n'; sleep infinity{stderr}; }} | tail -n 1"),
 		None,
 		cancel,
 	);
@@ -4069,9 +4108,26 @@ async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 		}
 		time::sleep(Duration::from_millis(20)).await;
 	};
+	#[cfg(target_os = "linux")]
+	while descriptors_on(&stderr_path) < 2 {
+		time::sleep(Duration::from_millis(20)).await;
+	}
 	assert!(seen.open);
 	assert!(rx.try_recv().is_err(), "tail printed before its input ended");
-	let [stream] = taps.list().try_into().expect("one pipe");
+	// The taps list each regular file a redirection writes, so the producer's
+	// stderr file is a stream of its own beside the pipe.
+	let (pipes, files): (Vec<_>, Vec<_>) = taps.list().into_iter().partition(|stream| !stream.file);
+	let [stream] = pipes.try_into().expect("one pipe");
+	#[cfg(target_os = "linux")]
+	assert_eq!(
+		files
+			.iter()
+			.map(|file| std::path::Path::new(&file.consumer))
+			.collect::<Vec<_>>(),
+		[stderr_path.as_path()]
+	);
+	#[cfg(not(target_os = "linux"))]
+	assert!(files.is_empty(), "{files:?}");
 	assert!(stream.producer.contains("printf"), "producer text: {}", stream.producer);
 	assert!(stream.consumer.contains("tail"), "consumer text: {}", stream.consumer);
 	assert_eq!(stream.node, None, "a run without a trace names no node");
@@ -4079,6 +4135,9 @@ async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 	abort.abort(AbortReason::Signal);
 	let result = run.await.expect("run task panicked").expect("run");
 	assert!(result.cancelled);
+	while taps.writers_gone(1) != Some(true) {
+		time::sleep(Duration::from_millis(20)).await;
+	}
 	assert!(!taps.read(1, None).expect("stream 1").open);
 }
 

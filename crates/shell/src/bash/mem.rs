@@ -32,18 +32,22 @@ pub const PIPE_CAPACITY: usize = 64 << 10;
 /// The shared state of a [`pipe`].
 #[derive(Default)]
 pub struct PipeState {
-	buf:     VecDeque<u8>,
-	readers: usize,
-	writers: usize,
+	buf:           VecDeque<u8>,
+	readers:       usize,
+	writers:       usize,
 	/// Tasks waiting for data (readers) or room (writers).
-	waiters: Vec<Waker>,
+	waiters:       Vec<Waker>,
 	/// Gets a copy of every byte written ([`tapped_pipe`]); closed and
 	/// dropped once the last writer or the last reader is gone. Not imaged:
 	/// a restored pipe is untapped.
-	mirror:  Option<Arc<dyn PipeMirror>>,
+	mirror:        Option<Arc<dyn PipeMirror>>,
 	/// Host feeds read before this pipe's own bytes. Not imaged: a restored
 	/// pipe feeds no external.
-	feeds:   Vec<Weak<dyn FeedRead>>,
+	feeds:         Vec<Weak<dyn FeedRead>>,
+	/// Tests: the tap told when the last writer goes, also after a reader's
+	/// end closed the mirror ([`PipeMirror::writers_gone`]).
+	#[cfg(test)]
+	writers_watch: Option<Arc<dyn PipeMirror>>,
 }
 
 impl PipeState {
@@ -91,6 +95,8 @@ pub fn tapped_pipe(mirror: Arc<dyn PipeMirror>) -> (PipeReader, PipeWriter) {
 	let state = Arc::new(Mutex::new(PipeState {
 		readers: 1,
 		writers: 1,
+		#[cfg(test)]
+		writers_watch: Some(Arc::clone(&mirror)),
 		mirror: Some(mirror),
 		..PipeState::default()
 	}));
@@ -147,6 +153,10 @@ impl Drop for PipeWriter {
 		s.writers -= 1;
 		if s.writers == 0 {
 			s.close_mirror();
+			#[cfg(test)]
+			if let Some(watch) = s.writers_watch.take() {
+				watch.writers_gone();
+			}
 		}
 		s.wake_all();
 	}
