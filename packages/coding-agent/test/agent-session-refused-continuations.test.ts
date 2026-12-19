@@ -1712,4 +1712,103 @@ describe("automatic continuations after a run's accepted refusal", () => {
 		await session.runIdleCompaction();
 		expect(idleCompactions()).toBe(1);
 	});
+
+	const REVIEW_MCP = "REVIEW-MCP-NOTICE-AFTER-THE-REFUSAL";
+
+	/** Registers a yield kind for `kind`; `outside` marks it outside input, as a background job's result is. */
+	function registerYieldKind(target: AgentSession, kind: string, outside?: true): void {
+		target.yieldQueue.register<string>(kind, {
+			build: entries => ({
+				role: "custom",
+				customType: kind,
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+			...(outside ? { outside } : {}),
+		});
+	}
+
+	/** A background job's completion (a daemon that exited), which the session delivers in a turn of its own. */
+	function queueLaunchCompletion(target: AgentSession): Promise<void> {
+		const owner = target.sessionManager.getSessionId();
+		return target.queueLaunchCompletion({
+			event: "daemon-completed",
+			completionId: "job-completion",
+			owner,
+			daemon: {
+				name: "worker",
+				id: "daemon-id",
+				state: "exited",
+				createdAt: 1,
+				startedAt: 1,
+				exitedAt: 2,
+				exitCode: 0,
+				restartCount: 0,
+				outputBytes: 0,
+				owner,
+				persist: false,
+				detached: false,
+			},
+		});
+	}
+
+	// An MCP notice (a yield kind that is not outside input) queued after the refusal waits for the next explicit
+	// request. A run with its own input after the refusal (a peer's message, a job's result) does not carry it.
+	// Failure mode: the hold is read only by the idle flush, so the own run's aside poll drains the notice into its
+	// request once that run starts.
+	it.each(["a peer's IRC message", "a job's result"] as const)(
+		"keeps an MCP notice queued after the refusal out of the run %s starts",
+		async source => {
+			const { session, requests } = createSession({
+				respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+			});
+			registerYieldKind(session, "review-mcp");
+			await session.prompt("Answer", { origin: "outside" }).catch(() => {});
+			await session.waitForIdle();
+			session.yieldQueue.enqueue("review-mcp", REVIEW_MCP);
+			await session.waitForIdle();
+			expect(requests).toHaveLength(1);
+
+			if (source === "a peer's IRC message") {
+				await session.deliverIrcMessage({
+					id: "peer",
+					from: "peer",
+					to: MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+			} else {
+				await queueLaunchCompletion(session);
+			}
+			await session.waitForIdle();
+			// The own run makes one request, which does not carry the notice.
+			expect({
+				requests: requests.length,
+				carried: requests.slice(1).some(request => request.includes(REVIEW_MCP)),
+			}).toEqual({ requests: 2, carried: false });
+
+			await session.prompt("Go on", { origin: "outside" });
+			await session.waitForIdle();
+			expect(requests.slice(2).join("\n").split(REVIEW_MCP).length - 1).toBe(1);
+		},
+	);
+
+	// Control: a yield kind marked outside input (a background job's result) still starts a run of its own after the
+	// refusal, and that run carries it.
+	it("still starts a run for an outside yield kind queued after the refusal", async () => {
+		const { session, requests } = createSession({
+			respond: (target, count) => (count === 1 ? refuse(target) : reply("Answered")),
+		});
+		registerYieldKind(session, "review-job", true);
+		await session.prompt("Answer", { origin: "outside" }).catch(() => {});
+		await session.waitForIdle();
+		await session.yieldQueue.enqueueWithReceipt("review-job", "OUTSIDE-JOB-RESULT");
+		await session.waitForIdle();
+		expect({ requests: requests.length, carried: requests[1]?.includes("OUTSIDE-JOB-RESULT") }).toEqual({
+			requests: 2,
+			carried: true,
+		});
+	});
 });

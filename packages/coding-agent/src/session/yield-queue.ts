@@ -9,9 +9,8 @@ export interface YieldDispatcher<P> {
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
 	skipIdleFlush?: boolean;
 	/**
-	 * Entries are outside input (a background job's result or notice): while {@link YieldQueueOptions.insideHeld} holds,
-	 * an idle flush still delivers them, and entries of other kinds stay queued. Their idle messages are recorded in
-	 * {@link YieldQueue.outsideMessages}.
+	 * Entries are outside input (a background job's result or notice): {@link YieldQueue.holdInside} never holds them.
+	 * Their idle messages are recorded in {@link YieldQueue.outsideMessages}.
 	 */
 	outside?: boolean;
 }
@@ -25,8 +24,6 @@ export interface YieldQueueOptions {
 	 * writes them to the transcript later, and each one's commit or discard hook settles its receipt there.
 	 */
 	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "deferred">;
-	/** Whether an idle flush delivers only {@link YieldDispatcher.outside} kinds' entries; the rest stay queued. */
-	insideHeld?(): boolean;
 	/** Runs `run` as host-scheduled work, passing the signal that cancels it. */
 	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>): void;
 }
@@ -44,6 +41,8 @@ interface StoredEntry {
 	value: unknown;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
+	/** Held back by a refusal ({@link YieldQueue.holdInside}): no delivery takes it until the hold is released. */
+	held?: boolean;
 }
 
 interface BuiltMessage {
@@ -66,6 +65,7 @@ export class YieldQueue {
 	/** The idle messages built from {@link YieldDispatcher.outside} kinds' entries. */
 	readonly outsideMessages = new WeakSet<AgentMessage>();
 	#idleFlushPending = false;
+	#holdingInside = false;
 
 	constructor(options: YieldQueueOptions) {
 		this.#options = options;
@@ -109,8 +109,10 @@ export class YieldQueue {
 			entries = [];
 			this.#entries.set(kind, entries);
 		}
+		const dispatcher = this.#dispatchers.get(kind)!;
+		if (this.#holdingInside && !dispatcher.outside) entry.held = true;
 		entries.push(entry);
-		if (!this.#options.isStreaming() && !this.#dispatchers.get(kind)!.skipIdleFlush) {
+		if (!entry.held && !this.#options.isStreaming() && !dispatcher.skipIdleFlush) {
 			this.#scheduleIdleFlush();
 		}
 		return true;
@@ -127,14 +129,15 @@ export class YieldQueue {
 	/**
 	 * Non-consuming check for an entry of `kind` that the drain would deliver.
 	 * Unlike {@link has}, it skips entries the dispatcher reports stale, since
-	 * the drain drops those without a message.
+	 * the drain drops those without a message, and entries a refusal holds.
 	 */
 	hasDeliverable(kind: string): boolean {
 		const entries = this.#entries.get(kind);
 		if (!entries || entries.length === 0) return false;
 		const isStale = this.#dispatchers.get(kind)?.isStale;
-		if (!isStale) return true;
 		return entries.some(entry => {
+			if (entry.held) return false;
+			if (!isStale) return true;
 			try {
 				return !isStale(entry.value);
 			} catch {
@@ -144,10 +147,31 @@ export class YieldQueue {
 		});
 	}
 
+	/**
+	 * Holds every queued entry of a kind that is not {@link YieldDispatcher.outside}, and each such entry queued until
+	 * {@link releaseHeld}: no idle flush, streaming flush or lazy drain takes a held entry. A run that accepted a refusal
+	 * holds them, so a run with its own input (a peer's message, a job's result) does not carry them.
+	 */
+	holdInside(): void {
+		this.#holdingInside = true;
+		for (const [kind, entries] of this.#entries) {
+			if (this.#dispatchers.get(kind)?.outside) continue;
+			for (const entry of entries) entry.held = true;
+		}
+	}
+
+	/** Ends {@link holdInside}: the next delivery (an explicit request's run) takes the held entries, once. */
+	releaseHeld(): void {
+		this.#holdingInside = false;
+		for (const entries of this.#entries.values()) {
+			for (const entry of entries) entry.held = undefined;
+		}
+	}
+
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
 	requestIdleFlush(): void {
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (!dispatcher.skipIdleFlush && this.has(kind)) {
+			if (!dispatcher.skipIdleFlush && this.#entries.get(kind)?.some(entry => !entry.held)) {
 				this.#scheduleIdleFlush();
 				return;
 			}
@@ -159,9 +183,8 @@ export class YieldQueue {
 			this.#idleFlushPending = false;
 		}
 		const idleMessages: BuiltMessage[] = [];
-		const insideHeld = mode === "idle" && this.#options.insideHeld?.() === true;
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (mode === "idle" && (dispatcher.skipIdleFlush || (insideHeld && !dispatcher.outside))) continue;
+			if (mode === "idle" && dispatcher.skipIdleFlush) continue;
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
 			const built = this.#build(kind, dispatcher, entries);
@@ -262,11 +285,18 @@ export class YieldQueue {
 		}
 	}
 
+	/** Takes `kind`'s entries that no refusal holds; held entries stay queued in order. */
 	#drain(kind: string): StoredEntry[] {
 		const entries = this.#entries.get(kind);
 		if (!entries || entries.length === 0) return [];
-		this.#entries.delete(kind);
-		return entries;
+		const taken = entries.filter(entry => !entry.held);
+		if (taken.length === entries.length) this.#entries.delete(kind);
+		else
+			this.#entries.set(
+				kind,
+				entries.filter(entry => entry.held),
+			);
+		return taken;
 	}
 
 	#build(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): BuiltMessage | null {

@@ -80,11 +80,11 @@ export interface SlashCommandRuntime {
 	/** Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. */
 	output: (text: string) => Promise<void> | void;
 	/**
-	 * `"outside"` when a client or a person typed the command over RPC, ACP or print, or when an extension
-	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to
-	 * a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the TUI's
-	 * `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when
-	 * the session or an extension runs a command of its own.
+	 * `"outside"` when a client or a person typed the command over RPC, ACP or print; commands that send the
+	 * history to a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the
+	 * TUI's `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset
+	 * when the session or an extension runs a command of its own, including a command an extension relays
+	 * through `sendUserInput`.
 	 */
 	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */

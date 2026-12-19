@@ -1068,3 +1068,92 @@ describe("RPC entries after an accepted refusal", () => {
 		60_000,
 	);
 });
+
+describe("side calls while a run that accepted its refusal unwinds", () => {
+	/**
+	 * A run whose usage check denies its second request (after its tool call) and records the denial on the live run,
+	 * then holds the run open (unwinding) until `unwind` resolves. Resolves once the denial is recorded.
+	 */
+	async function startUnwindingRefusedRun() {
+		const h = await startSession({ refusal: "usage preflight" });
+		const denied = Promise.withResolvers<void>();
+		const unwind = Promise.withResolvers<void>();
+		let denyNext = false;
+		h.s.subscribe(event => {
+			if (event.type === "tool_execution_end") denyNext = true;
+		});
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
+			async (_signal, _confirmer, onDenial) => {
+				if (!denyNext) return false;
+				denyNext = false;
+				onDenial?.(DENIAL);
+				denied.resolve();
+				await unwind.promise;
+				throw DENIAL;
+			},
+		);
+		await personPrompt(h, EARLIER);
+		h.provider.probeNext = true;
+		const running = h.s.prompt(REFUSED, { origin: "outside" }).catch(() => {});
+		await denied.promise;
+		return { h, running, unwind };
+	}
+
+	// Failure mode: the side-call hold reads only the ended run's refusal, which is not in force while the refused run
+	// still unwinds, so an unmarked side turn reaches the side stream.
+	it("sends no unmarked ephemeral turn while the refused run unwinds", async () => {
+		const { h, running, unwind } = await startUnwindingRefusedRun();
+		const sideBefore = h.provider.sent("side").length;
+		const [outcome] = await Promise.allSettled([h.s.runEphemeralTurn({ promptText: AUTOMATIC, tools: false })]);
+		unwind.resolve();
+		await running;
+		await h.settle();
+
+		expect(h.provider.sent("side").length - sideBefore).toBe(0);
+		expect(outcome).toMatchObject({ status: "rejected" });
+	});
+
+	// The same for an unmarked compaction, which aborts the run it interrupts. Failure mode: it passes its entry while
+	// the refused run unwinds, and the abort drops that run's refusal before the compaction sends.
+	it("sends no unmarked compaction while the refused run unwinds", async () => {
+		const { h, running, unwind } = await startUnwindingRefusedRun();
+		const sideBefore = h.provider.sent("side").length;
+		const compacting = h.s.compact().then(
+			() => ({ status: "fulfilled" as const }),
+			(reason: unknown) => ({ status: "rejected" as const, reason }),
+		);
+		await scheduler.yield();
+		unwind.resolve();
+		const outcome = await compacting;
+		await running;
+		await h.settle();
+
+		expect(h.provider.sent("side").length - sideBefore).toBe(0);
+		expect(outcome.status).toBe("rejected");
+	});
+
+	// An abort of the run that accepted its refusal, while it unwinds, keeps that refusal in force: what the session
+	// would start on its own afterwards waits, and the next explicit input carries it once. Failure mode: the abort
+	// replaces the live run's state without its refusal, and the automatic calls after it start model calls.
+	it("keeps the refusal of a run aborted while it unwinds in force for automatic calls after the abort", async () => {
+		const { h, running, unwind } = await startUnwindingRefusedRun();
+		const aborting = h.s.abort();
+		await scheduler.yield();
+		unwind.resolve();
+		await aborting;
+		await running;
+		await h.settle();
+		const afterAbort = h.provider.requests.length;
+
+		const [ephemeral] = await Promise.allSettled([h.s.runEphemeralTurn({ promptText: AUTOMATIC, tools: false })]);
+		await h.s.prompt(AUTOMATIC);
+		await h.s.sendCustomMessage({ customType: "held-turn", content: HELD_TURN, display: false }, { triggerTurn: true });
+		await h.settle();
+		expect(h.provider.requests.length).toBe(afterAbort);
+		expect(ephemeral).toMatchObject({ status: "rejected" });
+
+		await personPrompt(h);
+		expect(h.provider.requests.length).toBe(afterAbort + 1);
+		expect(lastRequestCounts(h.provider.sent(), [AUTOMATIC, HELD_TURN])).toEqual([1, 1]);
+	});
+});

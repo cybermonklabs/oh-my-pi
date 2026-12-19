@@ -2709,7 +2709,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
 		// After a refused run, asides without authority wait for the next explicit request: no wake takes them.
-		if (this.#refusedRunHolds()) this.#withholdUnauthorizedInput();
+		if (this.#refusalInForce()) this.#withholdUnauthorizedInput();
 		// One bracket over every exit, drain or not. Each guard below leaves the records somewhere
 		// — a queue, a fold, a wake, a client's next turn — and the single release asks the one
 		// question about all of them, so a resume that refuses can neither leave an open
@@ -3006,7 +3006,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// The run start's check, before setup: after a refused run the wake carries only its records with authority (a
 		// peer's message, a job's result); the others wait, withheld, with the input that refusal held back.
-		if (this.#refusedRunHolds()) {
+		if (this.#refusalInForce()) {
 			const unauthorized = records.filter(record => !this.#irc.authorizedInput.has(record));
 			if (unauthorized.length > 0) {
 				this.#irc.queueAside(unauthorized);
@@ -4251,9 +4251,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					void this.#finishTurnObservation(observation, turnError);
 				}
 			},
-			// After a refused run only a background job's result or notice (an `outside` kind) starts a run of its own;
-			// MCP notices, late diagnostics and advisor notes wait for the next run's aside poll.
-			insideHeld: () => this.#refusedRunHolds(),
 			scheduleIdleFlush: run => {
 				this.#schedulePostPromptTask(
 					async signal => {
@@ -4427,7 +4424,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			promptGeneration: () => this.#promptGeneration,
 			ruleJudge: () => this.ruleJudge(),
-			latestRunRefused: () => this.#refusedRunHolds(),
+			latestRunRefused: () => this.#refusalInForce(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,
 			persistAppendedMessage: message => this.#persistAppendedMessage(message),
@@ -4638,7 +4635,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSseEvent: this.#onSseEvent,
 			isDisposed: () => this.#isDisposed,
 			abortInProgress: () => this.#abortInProgress,
-			primaryRefused: () => this.#refusedRunHolds(),
+			primaryRefused: () => this.#refusalInForce(),
 			allowAgentInitiatedTurns: () => this.#allowAcpAgentInitiatedTurns,
 			planModeState: () => this.#planModeState,
 			clientBridge: () => this.#clientBridge,
@@ -4718,9 +4715,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A session held to its own chain never promotes to a model outside it.
 			modelFallbackDisabled: () => this.#disableModelFallback || config.exclusiveRetryFallbackRole !== undefined,
 			isStreaming: () => this.isStreaming,
-			// A live run's compactions are its own; between runs, only a run start's setup that passed its check compacts.
-			refusalHoldsCompaction: () =>
-				this.#refusedRunHolds() && this.#liveRunStopState() === undefined && this.#authorizedRunSetups.size === 0,
+			// A live run's compactions are its own, unless that run accepted its refusal and unwinds; between runs only a
+			// run start's setup that passed its check compacts.
+			refusalHoldsCompaction: () => {
+				if (!this.#refusalInForce() || this.#authorizedRunSetups.size > 0) return false;
+				const live = this.#liveRunStopState();
+				return live === undefined || firstRunRefusal(live) !== undefined;
+			},
 			isGeneratingHandoff: () => this.isGeneratingHandoff,
 			promptGeneration: () => this.#promptGeneration,
 			sessionId: () => this.sessionId,
@@ -5060,7 +5061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#isDisposed || this.#idleMaintenance) return;
 		const maintenance = new IdleMaintenance(this, {
 			...options,
-			isBlocked: () => this.#refusedRunHolds() || options.isBlocked?.() === true,
+			isBlocked: () => this.#refusalInForce() || options.isBlocked?.() === true,
 		});
 		this.#idleMaintenance = maintenance;
 		this.addDisposer(() => maintenance.dispose());
@@ -8917,10 +8918,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#agentRunStopState.hiddenContinuationEnd = undefined;
 		// No run owns the state a cancellation leaves: the next run opens its own ({@link #openRunStopState}). A run
 		// that already ended on an accepted refusal stays the latest run until then, so its refusal records go with the
-		// state and the holds after a refused run ({@link #refusedRunHolds}) do not end with an abort.
+		// state and the holds after a refused run ({@link #refusalInForce}) do not end with an abort, also of a run that
+		// accepted its refusal and still unwinds.
 		const ended = this.#agentRunStopState;
 		const carried: AgentRunStopState =
-			ended.runEnded && firstRunRefusal(ended) !== undefined
+			firstRunRefusal(ended) !== undefined
 				? {
 						runEnded: true,
 						dispatchRefusals: ended.dispatchRefusals,
@@ -9676,6 +9678,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// run's refusal signal aborts as the first one is accepted, with its value, never on a cancellation.
 			const record = (stopState[field] ??= recordDispatchRefusal(undefined, error => {
 				this.#withholdUnauthorizedInput();
+				// MCP notices, late diagnostics and advisor notes queued now or until the next explicit request wait for
+				// it: no run with its own input (a peer's message, a job's result) carries them.
+				this.yieldQueue.holdInside();
 				this.#agentRefusalOf(stopState).controller.abort(error);
 			}));
 			record.refuse(value);
@@ -11067,22 +11072,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * carries the queued input too: that run's end would otherwise withhold it again.
 	 */
 	#releaseForExplicitRequest(carryNextTurn: boolean): void {
-		const refusedRunHolds = this.#refusedRunHolds();
-		if (refusedRunHolds) {
+		if (this.#refusalInForce()) {
 			this.#heldNextTurnMessages = new WeakSet();
 			if (carryNextTurn) {
 				const take = this.#takePromptNextTurnMessages("explicit");
 				this.#nextTurnTakes.delete(take);
 				for (const message of take.messages) this.agent.followUp(message);
 			}
-		}
-		const live = this.#liveRunStopState();
-		if (refusedRunHolds || (live !== undefined && firstRunRefusal(live) !== undefined)) {
 			this.#recordAuthority(
 				[...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue(), ...this.#irc.peekAsides()],
 				"explicit",
 			);
 		}
+		this.yieldQueue.releaseHeld();
 		this.#releaseWithheldQueuedMessages();
 	}
 
@@ -12222,7 +12224,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Trigger idle compaction through the automatic maintenance flow. */
 	async runIdleCompaction(): Promise<void> {
-		if (this.#refusedRunHolds()) return;
+		if (this.#refusalInForce()) return;
 		// A pending async wake means the session is waiting, not idle: a
 		// background job (bash/task) owned by this agent re-wakes the loop when it
 		// completes, and the async-result delivery continues the run. Idle
@@ -13405,7 +13407,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// After a refused run, input without authority that would start or join a turn (an extension's message or
 		// prompt, a plan review pick, a loop's resubmission, a synthetic notice) is an automatic continuation of that run:
 		// it waits as a next-run steer that only explicit input releases.
-		const refusalHold = authority === undefined && this.#refusedRunHolds();
+		const refusalHold = authority === undefined && this.#refusalInForce();
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -13779,7 +13781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// After a refused run, a custom prompt without authority (a goal continuation, an extension's skill) would be an
 		// automatic continuation of that run: it starts no run and reports itself not dispatched. A goal continuation is
 		// scheduled again after the next run.
-		if (!options?.queueOnly && authority === undefined && this.#refusedRunHolds()) return false;
+		if (!options?.queueOnly && authority === undefined && this.#refusalInForce()) return false;
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		if (!options?.queueOnly && !this.isStreaming) this.#trackRunSetup(outcome, options?.inputAdmission);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, outcome, authority), outcome);
@@ -16338,7 +16340,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#takePromptNextTurnMessages(authority: InputAuthority | undefined): NextTurnTake {
 		if (authority === "explicit") this.#heldNextTurnMessages = new WeakSet();
-		const refused = authority !== "explicit" && this.#refusedRunHolds();
+		const refused = authority !== "explicit" && this.#refusalInForce();
 		const messages: CustomMessage[] = [];
 		const kept: CustomMessage[] = [];
 		for (const message of this.#pendingNextTurnMessagesValue) {
@@ -16785,14 +16787,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether the latest run ended on an accepted refusal, a usage-preflight denial included. Until then a model call
-	 * starts only with authority ({@link InputAuthority}): work the session would start on its own (idle compaction,
-	 * the idle recap, an extension's turn) is an automatic act of the refused run, and waits. The next run's stop state
-	 * ends the hold.
+	 * Whether an accepted refusal is in force: the live run's, accepted while that run unwinds, or the ended run's, a
+	 * usage-preflight denial included, until the next run's stop state replaces it. While it is, a model call starts
+	 * only with authority ({@link InputAuthority}): work the session would start on its own (a side turn, idle
+	 * compaction, the idle recap, an extension's turn) is an automatic act of the refused run, and waits. Every hold
+	 * reads this one predicate.
 	 */
-	#refusedRunHolds(): boolean {
-		const stopState = this.#agentRunStopState;
-		return stopState.runEnded === true && firstRunRefusal(stopState) !== undefined;
+	#refusalInForce(): boolean {
+		return firstRunRefusal(this.#agentRunStopState) !== undefined;
 	}
 
 	/**
@@ -16829,7 +16831,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * request (which releases it, {@link #releaseForExplicitRequest}) takes it along.
 	 */
 	#refusalHolds(authority: InputAuthority | undefined): boolean {
-		if (authority === "explicit" || !this.#refusedRunHolds()) return false;
+		if (authority === "explicit" || !this.#refusalInForce()) return false;
 		this.#withholdUnauthorizedInput();
 		return authority === undefined;
 	}
@@ -16840,7 +16842,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `userCommand` before the request's first await.
 	 */
 	#sideCallHeld(origin: InputOrigin | undefined, userCommand = this.#inUserCommand()): boolean {
-		return origin !== "outside" && !userCommand && this.#refusedRunHolds();
+		return origin !== "outside" && !userCommand && this.#refusalInForce();
 	}
 
 	/** Records `messages` as queued input that carries `authority` ({@link InputAuthority}); without it, nothing. */
@@ -16925,7 +16927,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = this.agent.state.isStreaming;
 			// The refused run's end (its own `agent_end` listeners) comes before the session is idle: a turn asked for
 			// without authority then waits for the next explicit request.
-			if (options?.triggerTurn && authority === undefined && this.#refusedRunHolds()) {
+			if (options?.triggerTurn && authority === undefined && this.#refusalInForce()) {
 				this.#holdNextTurnMessage(normalizedAppMessage);
 				return false;
 			}
