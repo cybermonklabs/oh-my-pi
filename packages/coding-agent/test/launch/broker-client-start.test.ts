@@ -4,6 +4,7 @@
 // FIFO that stalls the real broker's record recovery, stands for a broker that a loaded or stalled
 // machine holds up before it listens.
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileLock, IpcConnection, Process } from "@oh-my-pi/pi-natives";
@@ -11,7 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { daemonBrokerLockPath } from "../../src/launch/broker";
 import { createDaemonBrokerClient } from "../../src/launch/client";
 import { daemonBrokerEndpoint } from "../../src/launch/paths";
-import { readLiveDaemonBrokerPid } from "../../src/launch/presence";
+import { daemonProcessDomain, readLiveDaemonBrokerPid } from "../../src/launch/presence";
 import {
 	DAEMON_BROKER_STARTUP_TIMEOUT_ENV,
 	DAEMON_PROJECT_DIR_ENV,
@@ -340,130 +341,140 @@ describe("daemon broker client starting a broker", () => {
 	}, 40_000);
 
 	// A broker that listens is past its startup bound for good: the real broker, with a 10 s bound,
-	// still serves after the bound and its kernel alarm would have ended it.
-	it.skipIf(!POSIX)(
-		"keeps a broker that listened alive past its startup bound and the bound's kernel alarm",
-		async () => {
-			const { projectDir, runtimeDir } = await scope("listened");
-			const started = onStart(() => undefined);
-			const client = await createDaemonBrokerClient(projectDir, {
-				runtimeDir,
-				idleGraceMs: 100,
-				startupTimeoutMs: STARTUP_BOUND_MS,
-			});
-			cleanups.push(() => client.close());
-			expect((await client.request({ op: "ping" })).op).toBe("ping");
-			const { child, spawnedAt } = started[0]!;
-			const pastAlarm = spawnedAt + STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + BOUND_SLACK_MS;
-			await Bun.sleep(pastAlarm - performance.now());
-			expect((await client.request({ op: "ping" })).op, "the broker stopped serving past its bound").toBe("ping");
-			expect(child.exitCode).toBeNull();
-			expect(child.signalCode).toBeNull();
-		},
-		40_000,
-	);
+	// still serves after the bound and after its kernel alarm (where there is one) would have ended it.
+	it("keeps a broker that listened alive past its startup bound and the bound's kernel alarm", async () => {
+		const { projectDir, runtimeDir } = await scope("listened");
+		const started = onStart(() => undefined);
+		const client = await createDaemonBrokerClient(projectDir, {
+			runtimeDir,
+			idleGraceMs: 100,
+			startupTimeoutMs: STARTUP_BOUND_MS,
+		});
+		cleanups.push(() => client.close());
+		expect((await client.request({ op: "ping" })).op).toBe("ping");
+		const { child, spawnedAt } = started[0]!;
+		const pastAlarm = spawnedAt + STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + BOUND_SLACK_MS;
+		await Bun.sleep(pastAlarm - performance.now());
+		expect((await client.request({ op: "ping" })).op, "the broker stopped serving past its bound").toBe("ping");
+		expect(child.exitCode).toBeNull();
+		expect(child.signalCode).toBeNull();
+	}, 40_000);
 
 	// The broker begins to bind before its bound and the bind returns only after it: a client reaches
 	// the broker and is served in between. The bound's timer stands down at the bind, so the broker
-	// does not end itself, and the alarm stands down once the bind returns.
-	it.skipIf(!POSIX)(
-		"does not end a broker at its bound once it began to bind, though the bind returns after the bound",
-		async () => {
-			const { projectDir, runtimeDir } = await scope("slow-bind");
-			const bindReturnsAt = STARTUP_BOUND_MS + 2_000;
-			const started = onStart(() => ({ mode: "slow-bind", delayMs: bindReturnsAt }));
-			const client = await createDaemonBrokerClient(projectDir, {
-				runtimeDir,
-				idleGraceMs: 100,
-				startupTimeoutMs: STARTUP_BOUND_MS,
-			});
-			cleanups.push(() => client.close());
-			expect((await client.request({ op: "ping" })).op).toBe("ping");
-			const { child, spawnedAt } = started[0]!;
-			expect(performance.now() - spawnedAt, "the staging served the client only after the bound").toBeLessThan(
-				STARTUP_BOUND_MS - TIMER_EARLY_MS,
-			);
-			const pastAlarm = spawnedAt + STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + BOUND_SLACK_MS;
-			await Bun.sleep(pastAlarm - performance.now());
-			expect((await client.request({ op: "ping" })).op, "the broker ended itself after it served").toBe("ping");
-			expect(child.exitCode).toBeNull();
-			expect(child.signalCode).toBeNull();
-		},
-		40_000,
-	);
+	// does not end itself, and the alarm (where there is one) stands down once the bind returns.
+	it("does not end a broker at its bound once it began to bind, though the bind returns after the bound", async () => {
+		const { projectDir, runtimeDir } = await scope("slow-bind");
+		const bindReturnsAt = STARTUP_BOUND_MS + 2_000;
+		const started = onStart(() => ({ mode: "slow-bind", delayMs: bindReturnsAt }));
+		const client = await createDaemonBrokerClient(projectDir, {
+			runtimeDir,
+			idleGraceMs: 100,
+			startupTimeoutMs: STARTUP_BOUND_MS,
+		});
+		cleanups.push(() => client.close());
+		expect((await client.request({ op: "ping" })).op).toBe("ping");
+		const { child, spawnedAt } = started[0]!;
+		expect(performance.now() - spawnedAt, "the staging served the client only after the bound").toBeLessThan(
+			STARTUP_BOUND_MS - TIMER_EARLY_MS,
+		);
+		const pastAlarm = spawnedAt + STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + BOUND_SLACK_MS;
+		await Bun.sleep(pastAlarm - performance.now());
+		expect((await client.request({ op: "ping" })).op, "the broker ended itself after it served").toBe("ping");
+		expect(child.exitCode).toBeNull();
+		expect(child.signalCode).toBeNull();
+	}, 40_000);
 
 	// A broker that finds the scope lease held ends its start without listening: its bound is cleared
-	// then, so one that stays alive a while longer is not ended by the kernel alarm.
-	it.skipIf(!POSIX)(
-		"clears the bound of a broker that found the scope lease held",
-		async () => {
-			const { projectDir, runtimeDir } = await scope("loser");
-			await fs.mkdir(runtimeDir, { recursive: true });
-			const lease = FileLock.tryAcquire(daemonBrokerLockPath(runtimeDir));
-			expect(lease.acquired).toBeTrue();
-			cleanups.push(() => lease.release());
-			const exitAt = STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + BOUND_SLACK_MS;
-			const spawnedAt = performance.now();
-			const loser = Bun.spawn([process.execPath, STAND_IN], {
-				env: {
-					...process.env,
-					[DAEMON_PROJECT_DIR_ENV]: projectDir,
-					[DAEMON_RUNTIME_DIR_ENV]: runtimeDir,
-					[DAEMON_BROKER_STARTUP_TIMEOUT_ENV]: String(STARTUP_BOUND_MS),
-					OMP_TEST_STAND_IN: "loser",
-					OMP_TEST_STAND_IN_DELAY_MS: String(exitAt),
-				},
-				stdout: "ignore",
-				stderr: "pipe",
-			});
-			cleanups.push(async () => {
-				if (loser.exitCode === null && loser.signalCode === null) loser.kill("SIGKILL");
-				await loser.exited;
-			});
+	// then, so one that stays alive a while longer is not ended by the kernel alarm (where there is one).
+	it("clears the bound of a broker that found the scope lease held", async () => {
+		const { projectDir, runtimeDir } = await scope("loser");
+		await fs.mkdir(runtimeDir, { recursive: true });
+		const lease = FileLock.tryAcquire(daemonBrokerLockPath(runtimeDir));
+		expect(lease.acquired).toBeTrue();
+		cleanups.push(() => lease.release());
+		const exitAt = STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + BOUND_SLACK_MS;
+		const spawnedAt = performance.now();
+		const loser = Bun.spawn([process.execPath, STAND_IN], {
+			env: {
+				...process.env,
+				[DAEMON_PROJECT_DIR_ENV]: projectDir,
+				[DAEMON_RUNTIME_DIR_ENV]: runtimeDir,
+				[DAEMON_BROKER_STARTUP_TIMEOUT_ENV]: String(STARTUP_BOUND_MS),
+				OMP_TEST_STAND_IN: "loser",
+				OMP_TEST_STAND_IN_DELAY_MS: String(exitAt),
+			},
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		cleanups.push(async () => {
+			if (loser.exitCode === null && loser.signalCode === null) loser.kill("SIGKILL");
 			await loser.exited;
-			const stderr = await new Response(loser.stderr).text();
-			expect(loser.signalCode, `the alarm ended the losing broker: ${stderr}`).toBeNull();
-			expect(loser.exitCode, stderr).toBe(0);
-			expect(performance.now() - spawnedAt, "the losing broker left before the alarm was due").toBeGreaterThan(
-				STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS,
-			);
-		},
-		40_000,
-	);
+		});
+		await loser.exited;
+		const stderr = await new Response(loser.stderr).text();
+		expect(loser.signalCode, `the alarm ended the losing broker: ${stderr}`).toBeNull();
+		expect(loser.exitCode, stderr).toBe(0);
+		expect(performance.now() - spawnedAt, "the losing broker left before the alarm was due").toBeGreaterThan(
+			STARTUP_BOUND_MS + DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS,
+		);
+	}, 40_000);
 
-	// A start removes the output files of clients that no longer run, and keeps those of clients that
-	// do, however old: the files' times decide nothing, so no step of the wall clock removes the file
-	// of a connect that still waits.
-	it.skipIf(!POSIX)(
-		"removes the broker output files of clients that are gone, and only those",
-		async () => {
-			const { projectDir, runtimeDir } = await scope("stale");
-			await fs.mkdir(runtimeDir, { recursive: true });
-			const gone = Bun.spawn(["true"]);
-			await gone.exited;
-			const alive = Bun.spawn(["sleep", "60"]);
-			cleanups.push(async () => {
-				alive.kill("SIGKILL");
-				await alive.exited;
-			});
-			const goneFile = path.join(runtimeDir, `broker-start.${gone.pid}.recent.stderr`);
-			const aliveFile = path.join(runtimeDir, `broker-start.${alive.pid}.old.stderr`);
-			await fs.writeFile(goneFile, "");
-			await fs.writeFile(aliveFile, "");
-			const hourAgo = new Date(Date.now() - 3_600_000);
-			await fs.utimes(aliveFile, hourAgo, hourAgo);
-			onStart(() => ({ mode: "crash" }));
-			const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 100 });
-			cleanups.push(() => client.close());
-			expect(await client.request({ op: "ping" }).then(answer => answer.op, failureMessage)).toContain(
-				"exited with code 3",
-			);
-			const names = await fs.readdir(runtimeDir);
-			expect(names, "a gone client's output file was kept").not.toContain(path.basename(goneFile));
-			expect(names, "a running client's output file was removed").toContain(path.basename(aliveFile));
-		},
-		40_000,
-	);
+	// A start removes the broker output files whose connect is over: those of clients of its own pid
+	// domain that no longer run, however recent, and keeps those of running clients, however old (the
+	// files' times decide nothing), and every file of another domain, whose pid names nothing here.
+	// Files of older builds: one with a pid and no domain gets the pid test; one with neither goes
+	// once it is an hour old. A name in no such form is left alone.
+	it("removes the broker output files of gone clients of its own domain, and only those", async () => {
+		const { projectDir, runtimeDir } = await scope("stale");
+		await fs.mkdir(runtimeDir, { recursive: true });
+		const gone = Bun.spawn([process.execPath, "-e", ""]);
+		await gone.exited;
+		const alive = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60_000)"]);
+		cleanups.push(async () => {
+			alive.kill("SIGKILL");
+			await alive.exited;
+		});
+		const domain = createHash("sha256")
+			.update(await daemonProcessDomain())
+			.digest("hex")
+			.slice(0, 16);
+		// Another domain's tag, all digits: read as a bare pid, it would name the gone client.
+		const foreign = String(gone.pid).padStart(16, "0");
+		const id = (n: number) => `a${String(n).padStart(7, "0")}-0000-4000-8000-000000000000`;
+		const rows: { name: string; kept: boolean; ageMs?: number; why: string }[] = [
+			{ name: `broker-start.${domain}.${gone.pid}.${id(1)}.stderr`, kept: false, why: "a gone client's file" },
+			{
+				name: `broker-start.${domain}.${alive.pid}.${id(2)}.stderr`,
+				kept: true,
+				ageMs: 3_600_000,
+				why: "a running client's old file",
+			},
+			{ name: `broker-start.${foreign}.${gone.pid}.${id(3)}.stderr`, kept: true, why: "another domain's file" },
+			{ name: `broker-start.${gone.pid}.${id(4)}.stderr`, kept: false, why: "a gone client's file, no domain" },
+			{ name: `broker-start.${alive.pid}.${id(5)}.stderr`, kept: true, why: "a running client's file, no domain" },
+			{ name: `broker-start.${id(6)}.stderr`, kept: false, ageMs: 2 * 3_600_000, why: "a clientless file, 2 h old" },
+			{ name: `broker-start.${id(7)}.stderr`, kept: true, why: "a recent clientless file" },
+			{ name: `broker-start.${gone.pid}x.${id(8)}.stderr`, kept: true, why: "a name in no known form" },
+		];
+		for (const row of rows) {
+			const file = path.join(runtimeDir, row.name);
+			await fs.writeFile(file, "");
+			if (row.ageMs) {
+				const then = new Date(Date.now() - row.ageMs);
+				await fs.utimes(file, then, then);
+			}
+		}
+		onStart(() => ({ mode: "crash" }));
+		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 100 });
+		cleanups.push(() => client.close());
+		expect(await client.request({ op: "ping" }).then(answer => answer.op, failureMessage)).toContain(
+			"exited with code 3",
+		);
+		const names = new Set(await fs.readdir(runtimeDir));
+		const wrong = rows.filter(row => names.has(row.name) !== row.kept).map(row => `${row.why}: ${row.name}`);
+		expect(wrong, "files kept or removed against the rule").toEqual([]);
+	}, 40_000);
 
 	// The broker this client started finds the scope lease held and exits 0 after the connect window;
 	// by then the lease holder (another client's broker) listens. The client dials it once more and

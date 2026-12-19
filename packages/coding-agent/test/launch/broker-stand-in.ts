@@ -8,15 +8,14 @@
 // - "noisy": writes a line to stderr every 5 ms and never takes the lease or listens, until killed;
 // - "wedge": arms the broker's startup bound as the worker host does (cli.ts), takes the lease, and
 //   then blocks its event loop in a synchronous loop, so only the bound's kernel alarm can end it;
-// - "slow-bind": runs the broker process as the worker host does (runDaemonBrokerProcess), but the
-//   broker's onListening reaches the bound only once OMP_TEST_STAND_IN_DELAY_MS have passed since
-//   the process started, as when IpcServer.listen() resolves late: the endpoint listens, and serves,
-//   from the real bind on;
+// - "slow-bind": runs the broker process as the worker host does (runDaemonBrokerProcess), with
+//   IpcServer.listen() held: the endpoint is bound, and serves, at once, but the call returns only
+//   once OMP_TEST_STAND_IN_DELAY_MS have passed since the process started;
 // - "loser": runs the broker process as the worker host does, where the test holds the scope lease,
 //   and then stays alive until OMP_TEST_STAND_IN_DELAY_MS have passed since the process started.
 // A stand-in that finds the lease taken exits 0 at once, as the real broker does.
-import { FileLock } from "@oh-my-pi/pi-natives";
-import type { DaemonBrokerStartOptions } from "../../src/launch/broker";
+import { spyOn } from "bun:test";
+import { FileLock, IpcServer } from "@oh-my-pi/pi-natives";
 import { daemonBrokerLockPath, startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
 import { DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
 
@@ -30,27 +29,24 @@ if (mode === "crash") {
 	process.exit(3);
 }
 if (mode === "slow-bind" || mode === "loser") {
-	type Hooks = Pick<DaemonBrokerStartOptions, "onBinding" | "onListening">;
-	// Hold the broker's onListening back until the delay has passed since the process started.
-	const start = (hooks: Hooks): Promise<void> =>
-		startDaemonBrokerFromEnvironment(
-			mode === "slow-bind"
-				? {
-						onBinding: hooks.onBinding,
-						onListening: () => setTimeout(() => hooks.onListening?.(), Math.max(0, delayMs - performance.now())),
-					}
-				: hooks,
-		);
+	if (mode === "slow-bind") {
+		const listen = IpcServer.listen.bind(IpcServer);
+		spyOn(IpcServer, "listen").mockImplementation(async (...args: Parameters<typeof IpcServer.listen>) => {
+			const server = await listen(...args);
+			await Bun.sleep(Math.max(0, delayMs - performance.now()));
+			return server;
+		});
+	}
 	// Imported here alone, as for "wedge". The worker host's broker path of this tree: through
 	// runDaemonBrokerProcess where it exists, else as the tree's cli.ts did it (6f929eee and before),
 	// so the tests' reds there are read for the behaviour, not a missing export.
 	const bound: Record<string, unknown> = await import("../../src/launch/startup-bound");
 	if (typeof bound.runDaemonBrokerProcess === "function") {
-		await (bound.runDaemonBrokerProcess as (run: (hooks: Hooks) => Promise<void>) => Promise<void>)(start);
+		await (bound.runDaemonBrokerProcess as () => Promise<void>)();
 	} else {
 		const arm = bound.armBrokerStartupBound as (ms: number) => { listening(): void };
 		const armed = arm((bound.brokerStartupTimeoutFromEnvironment as () => number)());
-		await start({ onListening: () => armed.listening() });
+		await startDaemonBrokerFromEnvironment({ onListening: () => armed.listening() });
 	}
 	if (mode === "loser") setTimeout(() => process.exit(0), Math.max(0, delayMs - performance.now()));
 } else if (mode === "noisy") {

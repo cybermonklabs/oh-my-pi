@@ -12,6 +12,7 @@ import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { type DaemonBrokerStartOptions, startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
 import { daemonBrokerEndpoint } from "../../src/launch/paths";
+import * as presence from "../../src/launch/presence";
 import { readLiveDaemonBrokerPid } from "../../src/launch/presence";
 import { DAEMON_IDLE_GRACE_ENV, DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
 import { expectOwnBroker } from "./helpers";
@@ -1327,6 +1328,214 @@ describe("daemon broker client dialling", () => {
 		try {
 			expect(await client.request({ op: "ping" }).then(answer => answer.op, failureMessage)).toBe("ping");
 			expect(starts, "the client started a broker while a connection had answered").toBe(0);
+		} finally {
+			client.close();
+			await fake.close();
+		}
+	}, 30_000);
+
+	/**
+	 * Run `inject` inside the client's first clock read after a dial failed (the read its start decision
+	 * uses), once that read is at least `afterMs` past the clock `since()` gives: once, or at every such
+	 * read (`every`). The client reads the clock right after it last looked for an answer and a crash
+	 * and before it decides on a start, so what `inject` sets in motion lands at the earliest moment
+	 * those looks can no longer see it. Returns whether it ran.
+	 */
+	function injectAtStartDecision(
+		afterMs: number,
+		since: () => number | undefined,
+		inject: () => void,
+		every = false,
+	): () => boolean {
+		const clock = performance.now.bind(performance);
+		let dialFailed = false;
+		let fired = false;
+		const connectSpy = spyOn(IpcConnection, "connect").mockImplementation(target => {
+			dialFailed = true;
+			return Promise.reject(new Error(`connect ${target}: No such file or directory (os error 2)`));
+		});
+		const clockSpy = spyOn(performance, "now").mockImplementation(() => {
+			const now = clock();
+			const from = since();
+			if (dialFailed) {
+				dialFailed = false;
+				if ((every || !fired) && from !== undefined && now - from >= afterMs) {
+					fired = true;
+					inject();
+				}
+			}
+			return now;
+		});
+		restores.push(
+			() => connectSpy.mockRestore(),
+			() => clockSpy.mockRestore(),
+		);
+		return () => fired;
+	}
+
+	// The broker the client started crashes just after the client last looked for a crash and before it
+	// decides whether to start another: the decision sees what that look saw, so the client starts no
+	// second broker, and reports the crash on its next look.
+	it("reports a crash that lands just before its start decision and starts no second broker", async () => {
+		using tempDir = TempDir.createSync("@omp-launch-dial-crash-decision-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		await fs.mkdir(projectDir);
+		const client = await createDaemonBrokerClient(projectDir, {
+			runtimeDir,
+			idleGraceMs: IDLE_GRACE_MS,
+			startupTimeoutMs: 10_000,
+		});
+		const crash = crashableBroker();
+		let firstStartAt: number | undefined;
+		let startsAfterCrash = 0;
+		const clock = performance.now.bind(performance);
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+			if (firstStartAt === undefined) {
+				firstStartAt = clock();
+				return crash.child;
+			}
+			if (crash.child.exitCode !== null) startsAfterCrash++;
+			return liveBroker();
+		}) as unknown as typeof Bun.spawn);
+		restores.push(() => spawnSpy.mockRestore());
+		// Past the 1 s after which a broker that has exited would be started again.
+		const fired = injectAtStartDecision(
+			1_100,
+			() => firstStartAt,
+			() => crash.exit(1),
+		);
+		try {
+			const result = await client.request({ op: "ping" }).then(answer => answer.op, failureMessage);
+			expect(fired(), "the staging never reached a start decision").toBeTrue();
+			expect(startsAfterCrash, "the client started a broker after the one it started crashed").toBe(0);
+			expect(result).toContain("exited with code 1 before it answered this client");
+		} finally {
+			client.close();
+		}
+	}, 40_000);
+
+	// A start is decided in the same step as the client's last look for an answer: no other task runs
+	// between them, so no answer can arrive unseen and be followed by a broker start (as a pause there
+	// would allow, starting a broker though a connection had answered).
+	it("decides a broker start in the same step as its last look for an answer", async () => {
+		using tempDir = TempDir.createSync("@omp-launch-dial-start-step-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		await fs.mkdir(projectDir);
+		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: IDLE_GRACE_MS });
+		let firstStartAt: number | undefined;
+		// The microtasks run since the client's latest decision read, counted afresh at each one.
+		let tasks = 0;
+		let generation = 0;
+		let tasksAtSecondStart: number | undefined;
+		const secondStart = Promise.withResolvers<void>();
+		const clock = performance.now.bind(performance);
+		// Each start returns a broker that has exited with code 0 (it found the scope lease held), so the
+		// client starts again once 1 s has passed.
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+			if (firstStartAt === undefined) firstStartAt = clock();
+			else if (tasksAtSecondStart === undefined) {
+				tasksAtSecondStart = tasks;
+				secondStart.resolve();
+			}
+			return exitedBroker();
+		}) as unknown as typeof Bun.spawn);
+		restores.push(() => spawnSpy.mockRestore());
+		// From each clock read of a decision past 950 ms on, count the microtasks that run (the client
+		// starts again at the first decision 1 s after its start).
+		const fired = injectAtStartDecision(
+			950,
+			() => firstStartAt,
+			() => {
+				const mine = ++generation;
+				tasks = 0;
+				const count = (): void => {
+					if (mine !== generation) return;
+					tasks++;
+					if (tasks < 100) queueMicrotask(count);
+				};
+				queueMicrotask(count);
+			},
+			true,
+		);
+		try {
+			const result = client.request({ op: "ping" }).then(answer => answer.op, failureMessage);
+			await Promise.race([secondStart.promise, result]);
+			expect(fired(), "the staging never reached a start decision").toBeTrue();
+			expect(tasksAtSecondStart, "the decision came before the client started a broker again").toBeDefined();
+			expect(tasksAtSecondStart, "other tasks ran between the look for an answer and the start").toBe(0);
+			client.close();
+			await result;
+		} finally {
+			client.close();
+		}
+	}, 30_000);
+
+	// Past the window the client reads whether a broker holds the scope lease before its final dial; an
+	// answer that arrives while it reads is taken, not dropped with the connection it came on.
+	it("takes an answer that arrives while it reads the lease holder after the window", async () => {
+		using tempDir = TempDir.createSync("@omp-launch-dial-holder-answer-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		await fs.mkdir(projectDir);
+		const client = await createDaemonBrokerClient(projectDir, {
+			runtimeDir,
+			idleGraceMs: IDLE_GRACE_MS,
+			startupTimeoutMs: 10_000,
+		});
+		const endpoint = daemonBrokerEndpoint(runtimeDir);
+		const clock = performance.now.bind(performance);
+		let offset = 0;
+		const clockSpy = spyOn(performance, "now").mockImplementation(() => clock() + offset);
+		restores.push(() => clockSpy.mockRestore());
+		const crash = crashableBroker();
+		// A listener that holds the client's ping until the test answers it.
+		let held: { connection: IpcConnection; line: string } | undefined;
+		const fake = await IpcServer.listen(endpoint, { framing: "lines" }, connection => {
+			connection.start(
+				line => {
+					// Once the held ping is answered, the listener answers what follows (the request).
+					if (held) {
+						if (readHolder) answerPing(connection, line, projectDir);
+						return;
+					}
+					held = { connection, line };
+					// The window passes while the broker the client started still lives; then that broker
+					// exits with code 0 (it found the scope lease held).
+					setTimeout(() => {
+						offset += 11_000;
+						crash.exit(0);
+					}, 50);
+				},
+				() => {},
+			);
+		});
+		// The first dial finds nothing, so the client starts its broker; the second reaches the listener;
+		// later ones find nothing.
+		const connect = IpcConnection.connect.bind(IpcConnection);
+		let dials = 0;
+		const dialSpy = spyOn(IpcConnection, "connect").mockImplementation((target, options) =>
+			++dials === 2
+				? connect(target, options)
+				: Promise.reject(new Error(`connect ${target}: No such file or directory (os error 2)`)),
+		);
+		restores.push(() => dialSpy.mockRestore());
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => crash.child) as unknown as typeof Bun.spawn);
+		restores.push(() => spawnSpy.mockRestore());
+		// While the client reads the lease holder, the listener answers; the read finds none.
+		let readHolder = false;
+		const holderSpy = spyOn(presence, "readLiveDaemonBrokerPid").mockImplementation(async () => {
+			readHolder = true;
+			answerPing(held!.connection, held!.line, projectDir);
+			await Bun.sleep(300);
+			return undefined;
+		});
+		restores.push(() => holderSpy.mockRestore());
+		try {
+			const result = await client.request({ op: "ping" }).then(answer => answer.op, failureMessage);
+			expect(readHolder, "the staging never reached the read of the lease holder").toBeTrue();
+			expect(result).toBe("ping");
 		} finally {
 			client.close();
 			await fake.close();

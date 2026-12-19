@@ -11,9 +11,12 @@
  * - On Linux and macOS a kernel alarm ({@link DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS} later) ends a
  *   broker whose event loop never runs that timer, one wedged in a synchronous call: SIGALRM's
  *   default action terminates the process, and nothing in omp handles it. It stays armed until the
- *   broker listens, or its start ends without listening (a broker that found the scope lease held).
- *   Windows has no such alarm; there the timer alone bounds the start. A stopped process (SIGSTOP)
- *   ends only once it continues.
+ *   broker listens, or its start ends without listening (a broker that found the scope lease held),
+ *   so it also ends a broker whose bind never returns.
+ * - Where there is no kernel alarm (Windows, or a system where neither `libc.so.6` nor `libc.so`
+ *   loads, such as musl), the timer alone bounds the start, and only up to the bind: a broker whose
+ *   bind never returns keeps the scope lease until it is killed. Ending it there could end a broker
+ *   that already serves. A stopped process (SIGSTOP) ends only once it continues.
  *
  * Armed by the worker host (cli.ts, through {@link runDaemonBrokerProcess}) for the broker process
  * alone, before it loads the broker's modules, and never by an in-process broker, whose process-wide
@@ -21,7 +24,6 @@
  */
 import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
-import type { DaemonBrokerStartOptions } from "./broker";
 import {
 	DAEMON_BROKER_CONNECT_TIMEOUT_MS,
 	DAEMON_BROKER_STARTUP_EXIT_CODE,
@@ -40,17 +42,14 @@ export interface BrokerStartupBound {
 
 /**
  * Run this process as the scope's daemon broker, under the startup bound its starting client gave:
- * the worker host's broker selector. `start` starts the broker with the bound's hooks; tests pass
- * one that wraps the real start.
+ * the worker host's broker selector.
  */
-export async function runDaemonBrokerProcess(
-	start?: (hooks: Required<Pick<DaemonBrokerStartOptions, "onBinding" | "onListening">>) => Promise<void>,
-): Promise<void> {
+export async function runDaemonBrokerProcess(): Promise<void> {
 	const bound = armBrokerStartupBound(brokerStartupTimeoutFromEnvironment());
 	try {
 		// The broker's modules load only once the bound is armed (a selector boundary, as in cli.ts).
-		const run = start ?? (await import("./broker")).startDaemonBrokerFromEnvironment;
-		await run({ onBinding: () => bound.binding(), onListening: () => bound.clear() });
+		const { startDaemonBrokerFromEnvironment } = await import("./broker");
+		await startDaemonBrokerFromEnvironment({ onBinding: () => bound.binding(), onListening: () => bound.clear() });
 	} finally {
 		// The start is over: the broker listened and has since shut down, it found the scope lease
 		// held, or its start failed. None of these may end in SIGALRM.
