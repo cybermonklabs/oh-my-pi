@@ -109,12 +109,16 @@ SET_WHO = ("runner", "root")
 WORKSPACE_PARTS = 2
 CODING_AGENT_SHARDS = 10
 # The small TypeScript suites, run one after another in one job (ts.sh small reads this):
-# (unit, directory in the tree, bound in seconds, `bun test` arguments).
+# (unit, directory in the tree, bound in seconds, `bun test` arguments). A bound stops a hung unit:
+# a multiple of 300 s, about 10 times the unit's measured run or more.
 TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
+    ("catalog", "packages/catalog", 300, ["--isolate", "test"]),
+    ("ai", "packages/ai", 1800, ["--isolate", "test"]),
+    ("agent", "packages/agent", 600, ["--isolate", "test"]),
 )
 PI_SHELL = "pi-shell"
 # The gVisor rows (sami-checks-gvisor.yml): the pi-shell set, one libtest process per binary, over
