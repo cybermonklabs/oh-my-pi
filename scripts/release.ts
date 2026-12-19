@@ -301,17 +301,23 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 
 	await checkUpToDate();
 
-	// The version tag the bump starts from, and step 5's CHANGELOG baseline, read now with the fixer's own git reads
-	// (grafts and replace refs ignored, a shallow clone refused, any read error a failure), before the release changes
-	// the working tree: a history the fixer cannot read stops the release here, not in step 5 after the rewrite.
+	// The version tag the bump starts from, and step 5's CHANGELOG baseline as a commit ID, read once now with the
+	// fixer's own git reads (grafts and replace refs ignored, a non-canary shallow clone refused, any `error:` line
+	// from describe a failure), before the release changes the working tree: these reads stop the release here, not
+	// in step 5 after the rewrite. Step 5 still reads the baseline's blobs and diffs.
 	let latestTag: string;
+	let changelogBaseline: { name: string; commit: string } | undefined;
 	try {
 		const read = await releaseBaseline(process.cwd(), { canary: versionOrBump === "canary" });
 		latestTag = read.versionTag;
-		if (read.baseline) console.log(`  Full history; the CHANGELOG step's baseline: ${read.baseline}`);
+		changelogBaseline = read.baseline;
 	} catch (error) {
 		console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
 		process.exit(1);
+	}
+	if (changelogBaseline) {
+		const { name, commit } = changelogBaseline;
+		console.log(`  Full history; the CHANGELOG step's baseline: ${name} (${commit.slice(0, 12)})`);
 	}
 
 	const nixBunDepsGenerator = resolveNixBunDepsGenerator();
@@ -424,10 +430,10 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 		console.log("Skipping CHANGELOGs for canary release.\n");
 	} else {
 		console.log("Updating CHANGELOGs...");
-		// Omit `since` so the fixer resolves its own baseline: the `clog` tag (last
-		// authoritative rewrite) when newer than `latestTag`, else `latestTag`. This
-		// keeps a release run from re-promoting bullets a prior `--recover` restored.
-		const fixResult = await runChangelogFixer({});
+		// The baseline the preflight read, as its commit ID: the `clog` ref (last authoritative rewrite) when newer
+		// than `latestTag`, else `latestTag`. This keeps a release run from re-promoting bullets a prior `--recover`
+		// restored, and a tag pruned or moved since the preflight cannot change it.
+		const fixResult = await runChangelogFixer({ since: changelogBaseline?.commit });
 		for (const fixed of fixResult.changedFiles) {
 			console.log(
 				`  Fixed ${fixed.path}: ${fixed.promotedItems} promoted, ` +

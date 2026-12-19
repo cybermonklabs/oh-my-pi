@@ -3899,17 +3899,17 @@ describe("--verify-compose fetches no object", () => {
 	});
 
 	/**
-	 * `bun scripts/release.ts patch` in `clone`, with bazel on PATH and `sd` (step 2's first working-tree write) only
+	 * `bun scripts/release.ts <bump>` in `clone`, with bazel on PATH and `sd` (step 2's first working-tree write) only
 	 * recording that it was called: the exit, stderr, and whether the release reached its first write.
 	 */
-	async function releasePatch(clone: string) {
+	async function releasePatch(clone: string, bump = "patch") {
 		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
 		try {
 			const steps = path.join(shims, "steps");
 			await Bun.write(path.join(shims, "bazelisk"), "#!/bin/sh\nexit 0\n");
 			await Bun.write(path.join(shims, "sd"), `#!/bin/sh\necho sd >> "${steps}"\nexit 1\n`);
 			for (const tool of ["bazelisk", "sd"]) await fs.chmod(path.join(shims, tool), 0o755);
-			const run = await $`${process.execPath} ${path.join(import.meta.dir, "release.ts")} patch`
+			const run = await $`${process.execPath} ${path.join(import.meta.dir, "release.ts")} ${bump}`
 				.cwd(clone)
 				.env({
 					...process.env,
@@ -3964,34 +3964,167 @@ describe("--verify-compose fetches no object", () => {
 		}
 	});
 
-	it("bun scripts/release.ts refuses, before it changes the working tree, a clone whose graft hides a missing parent (GPT's case)", async () => {
+	/**
+	 * A copy of `releaseOrigin(origin, 2)` at `clone`, its objects loose, fetching from the origin; then the middle
+	 * commit's object removed and a graft that makes the head's parent v1.0.0. Returns the missing commit.
+	 */
+	async function graftedClone(origin: string, clone: string): Promise<string> {
+		const [tagged = "", missing = "", head = ""] = await releaseOrigin(origin, 2);
+		await fs.cp(origin, clone, { recursive: true });
+		const git = fixtureGit(clone);
+		await git("remote", "add", "origin", `file://${origin}`);
+		await git("fetch", "--quiet", "origin");
+		const object = path.join(clone, ".git", "objects", missing.slice(0, 2), missing.slice(2));
+		expect(await Bun.file(object).exists()).toBe(true);
+		await fs.rm(object);
+		await Bun.write(path.join(clone, ".git", "info", "grafts"), `${head} ${tagged}\n`);
+		// The control: not shallow, and git's own describe, which reads the graft, still answers v1.0.0.
+		expect((await git("rev-parse", "--is-shallow-repository")).text().trim()).toBe("false");
+		expect((await git("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD")).text().trim()).toBe("v1.0.0");
+		return missing;
+	}
+
+	for (const bump of ["patch", "canary"]) {
+		it(`bun scripts/release.ts ${bump} refuses, before it changes the working tree, a clone whose graft hides a missing parent (GPT's case)`, async () => {
+			const origin = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-origin-"));
+			const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-graft-"));
+			try {
+				const missing = await graftedClone(origin, clone);
+
+				const run = await releasePatch(clone, bump);
+
+				expect(run.exitCode).toBe(1);
+				expect(run.stderr).toContain("git describe");
+				expect(run.stderr).toContain(`Could not read ${missing}`);
+				expect(run.wrote).toBe(false);
+				expect((await fixtureGit(clone)("status", "--porcelain")).text()).toBe("");
+			} finally {
+				for (const directory of [origin, clone]) await fs.rm(directory, { recursive: true, force: true });
+			}
+		});
+
+		it(`bun scripts/release.ts ${bump} names a history with no v* tag, before it changes the working tree`, async () => {
+			const origin = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-origin-"));
+			const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-untagged-"));
+			try {
+				await releaseOrigin(origin, 1);
+				await fixtureGit(origin)("tag", "-d", "v1.0.0");
+				await fixtureGit(clone)("clone", "--quiet", `file://${origin}`, ".");
+
+				const run = await releasePatch(clone, bump);
+
+				expect(run.exitCode).toBe(1);
+				expect(run.stderr).toContain("no v* tag below HEAD in");
+				expect(run.stderr).not.toContain("shallow");
+				expect(run.wrote).toBe(false);
+			} finally {
+				for (const directory of [origin, clone]) await fs.rm(directory, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("bun scripts/release.ts canary in a shallow clone goes on when the tag lies inside the shallow history (the control)", async () => {
 		const origin = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-origin-"));
-		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-graft-"));
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-shallow-"));
 		try {
-			const [tagged = "", missing = "", head = ""] = await releaseOrigin(origin, 2);
-			// A copy of the repository, its objects loose, fetching from the origin; then the middle commit's object
-			// removed and a graft that makes the head's parent v1.0.0.
-			await fs.cp(origin, clone, { recursive: true });
-			const git = fixtureGit(clone);
-			await git("remote", "add", "origin", `file://${origin}`);
-			await git("fetch", "--quiet", "origin");
-			const object = path.join(clone, ".git", "objects", missing.slice(0, 2), missing.slice(2));
-			expect(await Bun.file(object).exists()).toBe(true);
-			await fs.rm(object);
-			await Bun.write(path.join(clone, ".git", "info", "grafts"), `${head} ${tagged}\n`);
-			// The control: not shallow, and git's own describe, which reads the graft, still answers v1.0.0.
-			expect((await git("rev-parse", "--is-shallow-repository")).text().trim()).toBe("false");
-			expect((await git("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD")).text().trim()).toBe("v1.0.0");
+			await releaseOrigin(origin, 1);
+			await fixtureGit(origin)("tag", "v1.1.0");
+			await fixtureGit(clone)("clone", "--quiet", "--depth=1", `file://${origin}`, ".");
 
-			const run = await releasePatch(clone);
+			const run = await releasePatch(clone, "canary");
 
-			expect(run.exitCode).toBe(1);
-			expect(run.stderr).toContain("git describe");
-			expect(run.stderr).toContain(`Could not read ${missing}`);
-			expect(run.wrote).toBe(false);
-			expect((await git("status", "--porcelain")).text()).toBe("");
+			// Past the preflight: the release reaches step 2's first write, which the shim stops.
+			expect(run.wrote).toBe(true);
 		} finally {
 			for (const directory of [origin, clone]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("bun scripts/release.ts canary in a shallow clone whose tag lies below the boundary names the shallow history (Claude's case)", async () => {
+		const origin = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-origin-"));
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-shallow-"));
+		try {
+			await releaseOrigin(origin, 1);
+			await fixtureGit(clone)("clone", "--quiet", "--depth=1", `file://${origin}`, ".");
+
+			const run = await releasePatch(clone, "canary");
+
+			expect(run.exitCode).toBe(1);
+			expect(run.stderr).toContain("no v* tag below HEAD in the shallow history of");
+			expect(run.stderr).toContain("git fetch --unshallow");
+			expect(run.wrote).toBe(false);
+		} finally {
+			for (const directory of [origin, clone]) await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("bun scripts/release.ts runs step 5 from the baseline commit its preflight read, though the tag is pruned in between (GPT's case)", async () => {
+		const origin = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-origin-"));
+		const clone = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-pruned-"));
+		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
+		try {
+			// A repository that carries the release scripts under test, so that steps 2-4 write only inside it.
+			const scripts = ["scripts/release.ts", "scripts/fix-changelogs.ts", "scripts/gen-nix-bun.ts"];
+			const utils = ["version.ts", "which.ts", "path.ts"].map(name => `packages/utils/src/${name}`);
+			const root = path.join(import.meta.dir, "..");
+			for (const file of [...scripts, ...utils]) await fs.cp(path.join(root, file), path.join(origin, file));
+			await Bun.write(path.join(origin, "package.json"), '{ "name": "root", "private": true }\n');
+			await Bun.write(path.join(origin, "bun.lock"), '{\n  "lockfileVersion": 1,\n  "workspaces": {}\n}\n');
+			await Bun.write(path.join(origin, "Cargo.toml"), '[workspace.package]\nversion = "1.1.0"\n');
+			await Bun.write(path.join(origin, "packages/foo/package.json"), '{ "name": "foo", "version": "1.1.0" }\n');
+			// v1.0.0, then v1.1.0 adds `- Late.` to the released [1.0.0] section, then one more commit. From v1.1.0 the
+			// CHANGELOG step changes nothing; from v1.0.0 it moves `- Late.` into the new release's section.
+			const released = fooChangelog();
+			const late = released.replace("- Old.", "- Old.\n- Late.");
+			const source = fixtureGit(origin);
+			await source("init", "-q", "-b", "main");
+			await Bun.write(path.join(origin, FOO), released);
+			await source("add", "-A");
+			await source("commit", "-qm", "1.0.0");
+			await source("tag", "v1.0.0");
+			await Bun.write(path.join(origin, FOO), late);
+			await source("commit", "-qam", "1.1.0");
+			await source("tag", "v1.1.0");
+			const tagged = (await source("rev-parse", "HEAD")).text().trim();
+			await Bun.write(path.join(origin, "note.md"), "note\n");
+			await source("add", "-A");
+			await source("commit", "-qm", "a later commit");
+			const git = fixtureGit(clone);
+			await git("clone", "--quiet", `file://${origin}`, ".");
+			// Step 2's `sd` prunes v1.1.0, as a concurrent `git fetch --prune --prune-tags` would; steps 3-4 do nothing;
+			// step 6's `bun run check` stops the release.
+			const steps = path.join(shims, "steps");
+			const script = (body: string) => `#!/bin/sh\n${body}\n`;
+			await Bun.write(path.join(shims, "bazelisk"), script("exit 0"));
+			await Bun.write(path.join(shims, "cargo"), script("exit 0"));
+			await Bun.write(path.join(shims, "bun2nix"), script("mkdir -p nix && printf '{ }\\n' > nix/bun.nix"));
+			await Bun.write(path.join(shims, "sd"), script(`git tag -d v1.1.0 >/dev/null 2>&1; echo sd >> "${steps}"`));
+			await Bun.write(
+				path.join(shims, "bun"),
+				script(`if [ "$1" = run ] && [ "$2" = check ]; then echo check >> "${steps}"; exit 1; fi\nexit 0`),
+			);
+			for (const tool of ["bazelisk", "cargo", "bun2nix", "sd", "bun"])
+				await fs.chmod(path.join(shims, tool), 0o755);
+
+			const run = await $`${process.execPath} ${path.join(clone, "scripts", "release.ts")} patch`
+				.cwd(clone)
+				.env({
+					...process.env,
+					PATH: `${shims}:${process.env.PATH}`,
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_CONFIG_SYSTEM: "/dev/null",
+				})
+				.quiet()
+				.nothrow();
+
+			// The release went through step 5 to step 6, and v1.1.0 was gone before step 5 read anything.
+			expect((await Bun.file(steps).text()).split("\n")).toContain("check");
+			expect((await git("tag", "-l", "v1.1.0").nothrow()).text().trim()).toBe("");
+			// From v1.1.0's commit: the changelog is as it was (from v1.0.0 the step moves `- Late.` into [1.1.1]).
+			expect(await Bun.file(path.join(clone, FOO)).text()).toBe(late);
+			expect(run.stdout.toString()).toContain(`the CHANGELOG step's baseline: v1.1.0 (${tagged.slice(0, 12)})`);
+		} finally {
+			for (const directory of [origin, clone, shims]) await fs.rm(directory, { recursive: true, force: true });
 		}
 	});
 

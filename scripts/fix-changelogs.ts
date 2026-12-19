@@ -1437,14 +1437,18 @@ async function changelogBaselineCommit(repoRoot: string): Promise<string | undef
 	return (await gitMaybe(["rev-parse", "--verify", "--quiet", CHANGELOG_BASELINE_REF], repoRoot))?.trim() || undefined;
 }
 
+/** Whether `repoRoot` is a shallow clone. */
+async function isShallow(repoRoot: string): Promise<boolean> {
+	return (await git(["rev-parse", "--is-shallow-repository"], repoRoot)).trim() === "true";
+}
+
 /**
  * Refuses a shallow repository: `git describe` stops at its boundary, so it cannot reliably find the latest version
- * tag (it finds it only when that tag is inside the shallow history), and a miss prints no error: a baseline read
- * there can be another one than a full clone's. scripts/release.ts runs it, through {@link releaseBaseline}, before
- * it changes the working tree, so that a release never stops half-written.
+ * tag. It finds it when that tag lies inside the shallow history; otherwise it can return an older reachable tag with
+ * no warning, or find none (`fatal: No names found`), so a baseline read there can be another one than a full clone's.
  */
 async function refuseShallowHistory(repoRoot: string): Promise<void> {
-	if ((await git(["rev-parse", "--is-shallow-repository"], repoRoot)).trim() === "true") {
+	if (await isShallow(repoRoot)) {
 		throw new Error(
 			`${repoRoot} is a shallow clone, so git describe cannot reliably find the latest version tag, the CHANGELOG step's baseline: fetch the whole history first (git fetch --unshallow), or use a full clone`,
 		);
@@ -1452,20 +1456,32 @@ async function refuseShallowHistory(repoRoot: string): Promise<void> {
 }
 
 /**
- * What a release reads from the history, with the fixer's own git reads (grafts and replace refs ignored, any read
- * error a failure): the latest `v*` tag below HEAD, from which the release bumps its version, and the CHANGELOG
- * step's baseline ({@link resolveSince}). scripts/release.ts calls it before it changes the working tree, so that a
- * history the fixer cannot read (a shallow clone, a graft over a missing commit) stops the release there, not in the
- * CHANGELOG step after the version rewrite. `baseline` is undefined for a canary release, which writes no CHANGELOG.
+ * What a release reads from the history, once, with the fixer's own git reads (grafts and replace refs ignored, any
+ * `error:` line from describe a failure): the latest `v*` tag below HEAD, from which the release bumps its version,
+ * and, unless canary, the CHANGELOG step's baseline ({@link baselineOf}) with the commit it names. A non-canary
+ * release refuses a shallow clone first. scripts/release.ts calls it before it changes the working tree, so that these
+ * reads stop the release there, not after the version rewrite; it then passes `baseline.commit` to the CHANGELOG step
+ * as `since`, so that the step diffs from the commit checked here even if a tag or `refs/clog` moves in between. The
+ * step itself still reads the baseline's blobs and diffs after the version rewrite. `baseline` is undefined for a
+ * canary release, which writes no CHANGELOG; a canary release in a shallow clone goes on when describe finds a tag.
  */
 export async function releaseBaseline(
 	repoRoot: string,
 	options: { canary: boolean },
-): Promise<{ versionTag: string; baseline?: string }> {
-	const baseline = options.canary ? undefined : await resolveSince(repoRoot, undefined, "HEAD");
+): Promise<{ versionTag: string; baseline?: { name: string; commit: string } }> {
+	if (!options.canary) await refuseShallowHistory(repoRoot);
 	const versionTag = await latestTag(repoRoot, "HEAD");
-	if (!versionTag) throw new Error(`no v* tag below HEAD in ${repoRoot}: the release bumps its version from one`);
-	return { versionTag, baseline };
+	if (!versionTag) {
+		throw new Error(
+			(await isShallow(repoRoot))
+				? `no v* tag below HEAD in the shallow history of ${repoRoot}: the release bumps its version from one, and a tag below the shallow boundary is not seen; fetch the whole history first (git fetch --unshallow), or use a full clone`
+				: `no v* tag below HEAD in ${repoRoot}: the release bumps its version from one`,
+		);
+	}
+	if (options.canary) return { versionTag };
+	const name = await baselineOf(repoRoot, versionTag);
+	const commit = (await git(["rev-parse", "--verify", `${name}^{commit}`], repoRoot)).trim();
+	return { versionTag, baseline: { name, commit } };
 }
 
 /**
@@ -1484,7 +1500,11 @@ export async function releaseBaseline(
 async function resolveSince(repoRoot: string, since: string | undefined, head: string): Promise<string> {
 	if (since) return since;
 	await refuseShallowHistory(repoRoot);
-	const versionTag = await latestTag(repoRoot, head);
+	return baselineOf(repoRoot, await latestTag(repoRoot, head));
+}
+
+/** {@link resolveSince}'s choice between `versionTag` (the latest `v*` tag, or "") and the `clog` baseline. */
+async function baselineOf(repoRoot: string, versionTag: string): Promise<string> {
 	const baseline = await changelogBaselineCommit(repoRoot);
 	if (!baseline) return versionTag;
 	if (!versionTag) return CHANGELOG_BASELINE_REF;
