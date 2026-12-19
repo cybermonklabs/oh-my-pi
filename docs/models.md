@@ -462,10 +462,10 @@ this list:
   and for `google` only where it reads that address's Chat Completions list (below). `google` at a
   relay that serves Gemini's native list, and `anthropic` in Foundry mode, whose list request goes
   to `FOUNDRY_BASE_URL`, keep the rules above this one:
-  - Each offers only its own rows of the list: an id under the provider's own name
-    (`anthropic/…`, `google/…`), or, for Google, under Vertex AI's `vertex_ai/…`; a bare id in
-    one of its model families; and a bare id in no known family, unless the list also names that
-    id under another vendor's namespace (`vertex_ai/medlm-large` makes `medlm-large` Google's).
+  - `anthropic` and `google` offer only their own rows of the list: an id under the provider's
+    own name (`anthropic/…`, `google/…`), or, for Google, under Vertex AI's `vertex_ai/…`; a bare
+    id in one of its model families; and a bare id in no known family, unless the list also names
+    that id under another vendor's namespace (`vertex_ai/medlm-large` makes `medlm-large` Google's).
     `anthropic` keeps no bare id outside its `claude-…` family, but an id the gateway lists under
     `anthropic/…` is its own whatever its name. An account's namespace such as `pbc/…` is not a
     built-in provider's unless its `models` declares the id (below): give the account a models.yml
@@ -477,13 +477,15 @@ this list:
     one say: a declared `pbc/…`, `azure/…` or `medlm-large` id is offered. A declared model whose
     own `baseUrl` is another address is not sent to the gateway, so that list does not decide it:
     it stays offered.
-  - A listed OpenAI id the catalog lacks is offered as a Responses chat model when it starts with
+  - `openai` offers a listed id the catalog lacks as a Responses chat model when it starts with
     `gpt-`, `o1`, `o3`, `o4`, `chatgpt` or `chat-latest` and is not an embedding, `whisper-`,
     `tts-`, `omni-` moderation, transcription or speech, `gpt-image-`, or realtime
     (`gpt-realtime`, `gpt-live-`) id; a listed id that the provider's `models` declares is
-    offered whatever these names say. A LiteLLM gateway's `GET /v1/model/info` gives each model's
-    `mode` (`chat`, `responses`, `realtime`), which would be a better source than these names for
-    whether a listed model can answer a chat turn. `google` reading a gateway's Chat Completions
+    offered whatever these names say. Past these names `openai` keeps the rule above this one: a
+    row the list marks as another task, such as an embedding model under `vertex_ai/…`, is offered
+    as that kind. A LiteLLM gateway's `GET /v1/model/info` gives each model's `mode` (`chat`,
+    `responses`, `realtime`), which would be a better source than these names for whether a listed
+    model can answer a chat turn. `google` reading a gateway's Chat Completions
     list (below) does not offer its MedLM (`medlm-…`) or Deep Research (`deep-research-…`)
     models unless its `models` declares one: one Chat Completions turn on each through a LiteLLM
     gateway came back with no answer. A native Gemini list that advertises `generateContent` for

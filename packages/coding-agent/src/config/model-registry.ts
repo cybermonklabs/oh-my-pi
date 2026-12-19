@@ -465,19 +465,28 @@ function listedNamespacesByName(
 }
 
 /**
+ * The built-ins whose rows at a gateway must be their own by the gateway's namespaces and families
+ * (`ownsGatewayListing`): anthropic and google. openai's gateway rule is its names for what it
+ * serves (`GATEWAY_LISTED_ROW_RULES`), after which it keeps 7cdd7604's rule for a row, so a row the
+ * list marks as another task (an embedding model under `vertex_ai/`, say) is offered as at
+ * 7cdd7604.
+ */
+const GATEWAY_NAMESPACE_RULE: Readonly<Record<string, true>> = Object.freeze({ anthropic: true, google: true });
+
+/**
  * The rows of an endpoint's list that a built-in provider there offers. `gateway`: the provider is
- * one of `GATEWAY_PROVIDER_IDS` at an address that is not its vendor's, so only its own rows are
- * its (`ownsGatewayListing`). Any other provider, and any of the three at its own endpoint, keeps
- * the rule it has at 7cdd7604: every id the endpoint lists when it takes its roster from the
- * endpoint (`redirected`), also one in no known family, but never one of another vendor's family;
- * otherwise only ids of its own families. Discovery already maps a listing under the provider's own
- * prefix to its bare id (`ListingRoster`). A built-in provider at another endpoint keeps an unnamed
- * prefixed listing's listed id as its name, even where models.dev names the bare id: its
- * `unnamedListing` mark is dropped here. At a gateway a row whose id models config declares for the
- * provider there (`declared`), under either spelling the gateway lists it by (its id, or the
- * listed id it is sent as), is offered: the declaration says the provider serves it, as at
- * 7cdd7604. Every other row must pass the provider's own names for what it serves
- * (`GATEWAY_LISTED_ROW_RULES`) and be its own (`ownsGatewayListing`).
+ * one of `GATEWAY_PROVIDER_IDS` at an address that is not its vendor's. There anthropic and google
+ * offer only their own rows (`ownsGatewayListing`, `GATEWAY_NAMESPACE_RULE`), and openai the rows
+ * its names keep (`GATEWAY_LISTED_ROW_RULES`). Any other provider, any of the three at its own
+ * endpoint, and openai after its names keep the rule they have at 7cdd7604: every id the endpoint
+ * lists when it takes its roster from the endpoint (`redirected`), also one in no known family, but
+ * never one of another vendor's family; otherwise only ids of its own families. Discovery already
+ * maps a listing under the provider's own prefix to its bare id (`ListingRoster`). A built-in
+ * provider at another endpoint keeps an unnamed prefixed listing's listed id as its name, even
+ * where models.dev names the bare id: its `unnamedListing` mark is dropped here. At a gateway a row
+ * whose id models config declares for the provider there (`declared`), under either spelling the
+ * gateway lists it by (its id, or the listed id it is sent as), is offered: the declaration says
+ * the provider serves it, as at 7cdd7604.
  */
 function offeredGatewayRows(
 	providerId: string,
@@ -488,7 +497,8 @@ function offeredGatewayRows(
 	declared: ReadonlySet<string> = new Set(),
 ): ModelSpec<Api>[] {
 	const listedRowRule = gateway ? GATEWAY_LISTED_ROW_RULES[providerId] : undefined;
-	const namespacesByName = gateway ? listedNamespacesByName(models) : new Map<string, string[]>();
+	const namespacesByName =
+		gateway && GATEWAY_NAMESPACE_RULE[providerId] === true ? listedNamespacesByName(models) : undefined;
 	const offered: ModelSpec<Api>[] = [];
 	for (const model of models) {
 		const isDeclared =
@@ -496,11 +506,11 @@ function offeredGatewayRows(
 			(declared.has(model.id) || (model.requestModelId !== undefined && declared.has(model.requestModelId)));
 		if (
 			!isDeclared &&
-			(gateway
-				? (listedRowRule !== undefined && !listedRowRule(model)) ||
-					!ownsGatewayListing(providerId, model, namespacesByName, chatCompletions)
-				: !providerOwnsModelId(providerId, model.id) &&
-					!(redirected && classifyModel(providerId, model.id, { lenient: true }).class === "unknown"))
+			((listedRowRule !== undefined && !listedRowRule(model)) ||
+				(namespacesByName
+					? !ownsGatewayListing(providerId, model, namespacesByName, chatCompletions)
+					: !providerOwnsModelId(providerId, model.id) &&
+						!(redirected && classifyModel(providerId, model.id, { lenient: true }).class === "unknown")))
 		) {
 			continue;
 		}
