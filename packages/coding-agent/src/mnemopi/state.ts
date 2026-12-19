@@ -39,7 +39,7 @@ import { type MnemopiBackendConfig, type MnemopiBankConfig, type MnemopiScoping,
 import { requireMnemopi } from "./module";
 import { filterRelevantMemories } from "./relevance";
 import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRelevance } from "./settings";
-import type { MnemopiRetentionCursorRow, MnemopiStoredMemoryRow } from "./store-protocol";
+import type { MnemopiRetentionCursorRow } from "./store-protocol";
 
 /** A rendered recall block and where each tracked memory's text starts in it. */
 interface RecallBlock {
@@ -239,6 +239,7 @@ export interface MnemopiSessionStateApi {
 	getScopedRecallTargets(): readonly MnemopiBankTarget[];
 	getGlobalRetainTarget(): MnemopiBankTarget;
 	getScopedMemory(id: string): Promise<MnemopiScopedMemoryHit | null>;
+	hasScopedMemory(id: string): Promise<boolean>;
 	editScopedMemory(
 		op: MnemopiMemoryEditOperation,
 		id: string,
@@ -451,17 +452,17 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			if (!raw) continue;
 			const store: MnemopiMemoryStore =
 				raw.memory_store === "episodic" || raw.memory_store === "fact" ? raw.memory_store : "working";
-			// A fact is retired with its source the way recall decides it: only a retired
-			// working-memory source hides the fact.
-			const factSource = store === "fact" ? await factSourceRow(target.memory, raw) : null;
-			const source = store !== "fact" ? raw : factSource?.memory_store === "working" ? factSource : null;
+			// Retired by the rule recall applies (Mnemopi's source-lifecycle rule): a fact with its
+			// source, which takes one query; a memory row from the row this lookup already read,
+			// with the same expiry parser, so an unparseable expiry counts as expired here too.
+			const invalidated =
+				store === "fact"
+					? typeof raw.id === "string" && (await target.memory.factSourceRetired(raw.id))
+					: await target.memory.memoryRowRetired(raw);
 			return {
 				bank: target.bank,
 				store,
-				invalidated:
-					source !== null &&
-					((typeof source.superseded_by === "string" && source.superseded_by.length > 0) ||
-						(typeof source.valid_until === "string" && Date.parse(source.valid_until) <= Date.now())),
+				invalidated,
 				row: {
 					id: typeof raw.id === "string" ? raw.id : id,
 					content: typeof raw.content === "string" ? raw.content : "",
@@ -477,6 +478,21 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			};
 		}
 		return null;
+	}
+
+	/**
+	 * Whether {@link getScopedMemory} finds `id` in scope, without judging retirement: the
+	 * lookup alone, for a fresh recall that only needs to know each result resolves.
+	 */
+	async hasScopedMemory(id: string): Promise<boolean> {
+		const parent = this.#remoteParent();
+		if (parent) return parent.hasScopedMemory(id);
+		const scoped = this.#local();
+		const targets = dedupeScopedTargets([scoped.retain, ...scoped.recall, ...(scoped.global ? [scoped.global] : [])]);
+		for (const target of targets) {
+			if ((await target.memory.get(id)) !== null) return true;
+		}
+		return false;
 	}
 
 	async editScopedMemory(
@@ -687,9 +703,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (!results) return undefined;
 		if (results.length === 0) return { text: "", memories: [] };
 		const { text, offsets } = formatRecallBlock(results);
-		const stored = await Promise.all(results.map(result => (result.id ? this.getScopedMemory(result.id) : null)));
+		// Only whether each result resolves: a fresh recall needs no retirement judgment.
+		const resolves = await Promise.all(results.map(result => (result.id ? this.hasScopedMemory(result.id) : false)));
 		const memories = results.flatMap((result, index) =>
-			result.id && stored[index]
+			result.id && resolves[index]
 				? [{ id: result.id, text: recalledText(result.content), offset: offsets[index], cut: result.cut }]
 				: [],
 		);
@@ -1507,16 +1524,6 @@ function factRecallContent(metadata: unknown): string {
 	const { subject, predicate, object } = factMetadata(metadata);
 	if (typeof object === "string" && object.length > 0) return object;
 	return `${typeof subject === "string" ? subject : ""} ${typeof predicate === "string" ? predicate : ""}`.trim();
-}
-
-/** The memory a fact was extracted from, or null when the fact has no source or it no longer exists. */
-async function factSourceRow(
-	memory: MnemopiBank,
-	fact: MnemopiStoredMemoryRow,
-): Promise<MnemopiStoredMemoryRow | null> {
-	const sourceId = factMetadata(fact.metadata).source_msg_id;
-	if (typeof sourceId !== "string" || sourceId.length === 0) return null;
-	return memory.get(sourceId);
 }
 
 function flattenAgentMessages(messages: AgentMessage[]): Array<{ role: "user" | "assistant"; content: string }> {

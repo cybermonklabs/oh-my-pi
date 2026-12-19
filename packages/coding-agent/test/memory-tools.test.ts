@@ -517,6 +517,57 @@ describe("Mnemopi retain and learn", () => {
 		);
 	});
 
+	it("stores deliberate saves as written with their graph entities, and sends only conversation turns to the extraction model", async () => {
+		// Extracted facts are recalled without their source, so a record of what someone said
+		// came back as a bare order ("Instruction: …", "<name>'s rule: …").
+		const modelCalls: string[] = [];
+		const llm = async (_prompt: string, options?: { task?: { kind?: string } }) => {
+			modelCalls.push(options?.task?.kind ?? "other");
+			return "NO_FACTS";
+		};
+		const base = makeMnemopiConfig();
+		const state = registerMnemopiState(
+			makeMnemopiConfig({ proactiveLinking: true, providerOptions: { ...base.providerOptions, llm } }),
+		);
+		const session = makeSession(Settings.isolated({ "memory.backend": "mnemopi", "autolearn.enabled": true }));
+		const memory = state.getScopedRetainTarget().memory;
+		// Each record names a subject the graph's entity extractor reads ("X uses Y").
+		const records = [
+			"Tracker uses the Inbox for asks, the release owner wrote on 2026-11-27.",
+			"Mnemopi uses SQLite banks for team records.",
+			"Fleet uses the GitHub merge queue for pull requests.",
+		];
+
+		await MemoryRetainTool.createIf(session)!.execute("call-record", { items: [{ content: records[0]! }] });
+		await LearnTool.createIf(session)!.execute("learn-record", { memory: records[1]! });
+		await mnemopiBackend.save!(
+			{ agentDir: "/tmp/agent", cwd: "/tmp", session: state.session },
+			{ content: records[2]! },
+		);
+		await memory.flushExtractions();
+
+		using db = bankDb(memory);
+		const stored = db.query("SELECT id, content FROM working_memory ORDER BY rowid").all() as {
+			id: string;
+			content: string;
+		}[];
+		expect(stored.map(row => row.content)).toEqual(records);
+		const entities = db.query("SELECT COUNT(*) AS count FROM facts WHERE source_msg_id = ?");
+		for (const row of stored) expect((entities.get(row.id) as { count: number }).count).toBeGreaterThan(0);
+		expect(modelCalls).toEqual([]);
+
+		// Control: a retained conversation turn still goes to the extraction model.
+		await state.retainMessages(
+			[
+				{ role: "user", content: "I deploy with Bun on Fridays." },
+				{ role: "assistant", content: "Noted." },
+			],
+			"turn-control",
+		);
+		await memory.flushExtractions();
+		expect(modelCalls).toEqual(["memory-extraction"]);
+	});
+
 	// A failed write stored nothing, so reporting the whole batch as stored
 	// misleads the caller about the failure, its cause, and what was kept.
 	it("reports what a batch stored and why a later write failed instead of claiming success", async () => {

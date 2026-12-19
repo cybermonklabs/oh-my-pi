@@ -11,7 +11,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Judge, Model } from "@oh-my-pi/pi-ai";
-import { Mnemopi } from "@oh-my-pi/pi-mnemopi";
+import { Mnemopi, type RecallResult } from "@oh-my-pi/pi-mnemopi";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -26,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
+import { MnemopiBank } from "@oh-my-pi/pi-coding-agent/mnemopi/bank";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import { filterRelevantMemories } from "@oh-my-pi/pi-coding-agent/mnemopi/relevance";
@@ -35,6 +36,7 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import type { MnemopiRecallOptions, MnemopiStoredMemoryRow } from "@oh-my-pi/pi-coding-agent/mnemopi/store-protocol";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { clipRecallContent } from "@oh-my-pi/pi-mnemopi";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -144,6 +146,24 @@ async function firstTurn(
 
 function newSession(dir: TempDir): SessionManager {
 	return SessionManager.create(dir.path(), dir.join("sessions"));
+}
+
+/**
+ * A Mnemopi on `live`'s store and bank, on this thread, as another client of the store: the session's own
+ * bank runs on the store worker, out of a test's reach. Close it when done.
+ */
+function openSeeder(live: MnemopiSessionState): Mnemopi {
+	const bank = live.getScopedRetainTarget().bank;
+	return new Mnemopi({
+		dbPath: live.memory.dbPath,
+		bank,
+		sessionId: bank,
+		channelId: bank,
+		authorId: "coding-agent",
+		authorType: "agent",
+		noEmbeddings: true,
+		llm: false,
+	});
 }
 
 /** Persists a turn as the session does: the user message, the delivered note if any, then the reply. */
@@ -342,50 +362,188 @@ describe("Mnemopi recall across a resume", () => {
 		expect(await recallCutInRunbook(0)).not.toContain(runbook.slice(0, 10));
 	});
 
-	it("reports a recalled fact retired the way recall retires it", async () => {
-		/** Recalls a fact extracted from `source`, retires the source, and returns the resumed turn's note. */
-		const retireFactSource = async (source: (live: MnemopiSessionState) => Promise<string>) => {
-			const dir = tempDir();
-			const live = startProcess(dir, newSession(dir));
-			const sourceId = await source(live);
-			{
-				using db = new Database(live.memory.dbPath!);
-				db.prepare(
-					"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
-				).run("fact-deploy-host", live.getScopedRetainTarget().bank, "deploy host", "is", "zeta-5", sourceId);
-			}
-			const { block } = await firstTurn(live);
-			expect(block).toContain("zeta-5");
-			expect((await live.editScopedMemory("invalidate", sourceId)).status).toBe("invalidated");
-			const sessionFile = await writeTranscript(live.session.sessionManager);
-			const turn = await firstTurn(await resume(dir, sessionFile));
-			expect(turn.block).toBe(block);
-			return turn.notice?.content;
-		};
+	it("reports recalled facts whose working or episodic source was retired, and not a live one", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const workingSource = await live.rememberScoped("Ops notes for the week.");
+		const seeder = openSeeder(live);
+		let episodicSource: string;
+		try {
+			const beam = seeder.beam;
+			episodicSource = beam.consolidateToEpisodic("Ops summary for the week.", [
+				await live.rememberScoped("Ops notes."),
+			]);
+			const liveSource = await live.rememberScoped("Release notes for the week.");
+			const insertFact = beam.db.prepare(
+				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+			);
+			insertFact.run("fact-working", beam.sessionId, "deploy host", "is", "zeta-5", workingSource);
+			insertFact.run("fact-episodic", beam.sessionId, "deploy host", "was", "kappa-2", episodicSource);
+			insertFact.run("fact-live", beam.sessionId, "deploy host", "uses", "sigma-8", liveSource);
+		} finally {
+			seeder.close();
+		}
+		const { block } = await firstTurn(live);
+		for (const value of ["zeta-5", "kappa-2", "sigma-8"]) expect(block).toContain(value);
 
-		// Recall hides a fact once its working-memory source is retired.
-		expect(await retireFactSource(live => live.rememberScoped("Ops notes for the week."))).toContain("zeta-5");
-		// Recall keeps showing a fact whose source is an episodic memory, so no change to report.
-		const episodic = async (live: MnemopiSessionState) => {
-			const wmId = await live.rememberScoped("Ops notes.");
-			const bank = live.getScopedRetainTarget().bank;
-			const seeder = new Mnemopi({
-				dbPath: live.memory.dbPath,
-				bank,
-				sessionId: bank,
-				channelId: bank,
-				authorId: "coding-agent",
-				authorType: "agent",
-				noEmbeddings: true,
-				llm: false,
-			});
-			try {
-				return seeder.beam.consolidateToEpisodic("Ops summary for the week.", [wmId]);
-			} finally {
-				seeder.close();
-			}
+		// Recall hides a fact once its source is retired, in either tier.
+		expect((await live.editScopedMemory("invalidate", workingSource)).status).toBe("invalidated");
+		expect((await live.editScopedMemory("invalidate", episodicSource)).status).toBe("invalidated");
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		const turn = await firstTurn(await resume(dir, sessionFile));
+		// The delivered block is resent unchanged; the note reports what changed since.
+		expect(turn.block).toBe(block);
+		expect(turn.notice?.content).toContain("No longer in memory");
+		expect(turn.notice?.content).toContain("zeta-5");
+		expect(turn.notice?.content).toContain("kappa-2");
+		expect(turn.notice?.content).not.toContain("sigma-8");
+	});
+
+	it("judges a fact's source by the rule recall uses when a bank already holds one id in both tiers", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const sharedId = await live.rememberScoped("Ops notes for the week.");
+		const seeder = openSeeder(live);
+		try {
+			const beam = seeder.beam;
+			beam.db.run(
+				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, ?, ?, ?, ?)",
+				["fact-shared", beam.sessionId, "deploy host", "is", "zeta-5", sharedId],
+			);
+			expect(beam.factRecall("deploy host", 10).map(row => row.id)).toContain("fact-shared");
+			expect((await live.getScopedMemory("fact-shared"))?.invalidated).toBe(false);
+
+			// A bank collided before import refused such rows: a retired episodic row with the
+			// working row's id. get() reads the live working row; recall retires the fact.
+			beam.db.run(
+				"INSERT INTO episodic_memory (id, content, source, timestamp, session_id, importance, superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				[
+					sharedId,
+					"Ops summary for the week.",
+					"import",
+					new Date().toISOString(),
+					beam.sessionId,
+					0.6,
+					"replaced",
+				],
+			);
+			expect(beam.factRecall("deploy host", 10).map(row => row.id)).not.toContain("fact-shared");
+			expect((await live.getScopedMemory("fact-shared"))?.invalidated).toBe(true);
+		} finally {
+			seeder.close();
+		}
+	});
+
+	it("judges a memory row's expiry by the rule recall uses, an unparseable one included", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const ids = {
+			invalid: await live.rememberScoped("Zirconium ops note one."),
+			empty: await live.rememberScoped("Zirconium ops note two."),
+			none: await live.rememberScoped("Zirconium ops note three."),
 		};
-		expect(await retireFactSource(episodic)).toBeUndefined();
+		// Written straight into the open bank, as an older client would: the seeder opens first, so its
+		// own open does not rewrite them.
+		const seeder = openSeeder(live);
+		try {
+			seeder.beam.db.run("UPDATE working_memory SET valid_until = 'invalid-expiry' WHERE id = ?", [ids.invalid]);
+			seeder.beam.db.run("UPDATE working_memory SET valid_until = '' WHERE id = ?", [ids.empty]);
+
+			// Recall hides both; the resume check must agree.
+			const recalled = (await seeder.recall("zirconium ops note", 10)).map(row => row.id);
+			expect(recalled).toEqual([ids.none]);
+		} finally {
+			seeder.close();
+		}
+		expect({
+			invalid: (await live.getScopedMemory(ids.invalid))?.invalidated,
+			empty: (await live.getScopedMemory(ids.empty))?.invalidated,
+			none: (await live.getScopedMemory(ids.none))?.invalidated,
+		}).toEqual({ invalid: true, empty: true, none: false });
+	});
+
+	it("assembles a fresh prompt from three recalled memories with no expiry query per memory", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const memories = [
+			"The deploy host is alpha-7.",
+			"The deploy host listens on port 8443.",
+			"The deploy host reboots on Sundays.",
+		];
+		for (const memory of memories) await live.rememberScoped(memory);
+		// The session's bank runs on the store worker, whose SQL a test cannot see. For this test each bank call
+		// runs on this thread instead, as the worker serves it (store-worker.ts), on a Mnemopi opened on the same
+		// bank as `openBank` opens it; a call it does not serve here fails the test.
+		const bank = live.getScopedRetainTarget().bank;
+		const local = new Mnemopi({
+			dbPath: live.memory.dbPath,
+			bank,
+			sessionId: bank,
+			authorId: "coding-agent",
+			authorType: "agent",
+			channelId: bank,
+			...live.config.providerOptions,
+			proactiveLinking: live.config.proactiveLinking,
+			polyphonicRecall: live.config.polyphonicRecall,
+			enhancedRecall: live.config.enhancedRecall,
+		});
+		const served: Record<string, (...args: never[]) => unknown> = {
+			get: (id: string) => {
+				const row = local.get(id);
+				return typeof row === "object" && row !== null ? row : null;
+			},
+			factSourceRetired: (factId: string) => local.beam.factSourceRetired(factId),
+			memoryRowRetired: (row: MnemopiStoredMemoryRow) => local.beam.memoryRowRetired(row),
+			recallEnhanced: (query: string, limit: number, options: MnemopiRecallOptions) =>
+				local.recallEnhanced(query, limit, options),
+			embedQuery: async (query: string, signal?: AbortSignal) => {
+				const vector = await local.embedQuery(query, signal);
+				return vector && Array.from(vector);
+			},
+			formatContext: (results: readonly RecallResult[], format: "bullet" | "json") =>
+				local.beam.formatContext(results, format),
+		};
+		const unserved: string[] = [];
+		const bankCalls = Object.getOwnPropertyNames(MnemopiBank.prototype)
+			.filter(name => !["constructor", "dbPath", "opened", "close"].includes(name))
+			.map(name =>
+				vi.spyOn(MnemopiBank.prototype, name as never).mockImplementation((async (...args: never[]) => {
+					const serve = served[name];
+					if (!serve) {
+						unserved.push(name);
+						throw new Error(`MnemopiBank.${name} is not served on this thread in this test`);
+					}
+					return serve(...args);
+				}) as never),
+			);
+		const db = local.beam.db;
+		const statements: string[] = [];
+		const spies = (["query", "prepare"] as const).map(method => {
+			const original = db[method].bind(db);
+			return vi.spyOn(db, method).mockImplementation(((sql: string) => {
+				statements.push(sql);
+				return original(sql);
+			}) as never);
+		});
+		let block: string | undefined;
+		try {
+			block = (await firstTurn(live)).block;
+		} finally {
+			for (const spy of [...spies, ...bankCalls]) spy.mockRestore();
+			local.close();
+		}
+		for (const memory of memories) expect(block).toContain(memory);
+		// A point query that judges one memory's expiry: keyed on a memory or fact id, and calling
+		// the expiry parser. Recall itself filters by expiry in bulk; prompt assembly needs none.
+		const expiryPointQueries = statements.filter(
+			sql => sql.includes("mnemopi_expiry_ms") && /\b(?:\w+\.)?(?:id|fact_id) = \?/.test(sql),
+		);
+		expect({ statements: statements.length > 0, expiryPointQueries, unserved }).toEqual({
+			statements: true,
+			expiryPointQueries: [],
+			unserved: [],
+		});
 	});
 
 	it("reports a recalled fact whose value changed in place", async () => {

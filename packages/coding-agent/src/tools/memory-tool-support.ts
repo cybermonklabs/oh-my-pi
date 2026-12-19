@@ -37,7 +37,7 @@ export async function logFailure<T>(op: string, fields: Record<string, unknown>,
 	}
 }
 
-/** Stores `content` from the `tool` tool as an extracted Mnemopi bank fact in `target` (the scoped bank when omitted). */
+/** Stores `content` from the `tool` tool as a Mnemopi bank fact in `target` (the scoped bank when omitted). */
 export function rememberToolFact(
 	state: MnemopiSessionState,
 	content: string,
@@ -56,7 +56,10 @@ export function rememberToolFact(
 				tool: fact.tool,
 			},
 			scope: "bank",
-			extract: true,
+			// The stored text is the record. LLM-extracted facts are recalled
+			// alone, without who said what or when, and turned records of what
+			// someone said into orders ("Instruction: …", "the user's rule: …").
+			extract: false,
 			extractEntities: true,
 			veracity: "tool",
 			memoryType: "fact",

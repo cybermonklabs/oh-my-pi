@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
+import { registerExpiryFunctions } from "../../db";
 
 type PragmaTableInfoRow = {
 	name: string;
@@ -39,6 +40,9 @@ function replaceTrigger(db: Database, name: string, sql: string): void {
 /** Creates and migrates a bank's BEAM tables; a current bank is only read (`initializeSqliteSchema`). */
 export function initBeam(db: Database): void {
 	initializeSqliteSchema(db, () => applyBeamSchema(db));
+	// Outside the schema step's transaction, so the rewrite's first read holds no lock (normalizeStoredExpiries).
+	registerExpiryFunctions(db);
+	normalizeStoredExpiries(db);
 }
 
 function applyBeamSchema(db: Database): void {
@@ -460,4 +464,27 @@ function applyBeamSchema(db: Database): void {
 		"CREATE INDEX IF NOT EXISTS idx_triples_object ON triples(object)",
 		"CREATE INDEX IF NOT EXISTS idx_triples_valid_from ON triples(valid_from)",
 	]);
+}
+
+/**
+ * Rewrites each working and episodic `valid_until` that is not already what `normalizeExpiry`
+ * stores for it (`mnemopi_normalize_expiry`): a value `Date.parse` reads becomes its UTC
+ * instant, a non-null value that does not parse (the empty string included, and a
+ * canonical-looking one such as `9999-99-99T00:00:00.000Z`) becomes an expired instant, null
+ * stays null. Older writers stored an expiry as given. It runs at every open, because an older
+ * client sharing the bank can still write such a value.
+ *
+ * A read outside any transaction decides whether anything needs fixing, so opening a bank with
+ * nothing to fix takes no write lock. The rewrite is one UPDATE: it takes the write lock and
+ * computes each new value in SQL from the value it finds then. So an expiry another connection
+ * changed after the first read (an invalidation, say) is never overwritten with a stale value,
+ * and no row is matched by a key read into JavaScript: a recovered row can have a NULL id, and a
+ * rowid above 2^53 does not survive a JavaScript number.
+ */
+function normalizeStoredExpiries(db: Database): void {
+	const needsRewrite = "valid_until IS NOT NULL AND valid_until IS NOT mnemopi_normalize_expiry(valid_until)";
+	for (const table of ["working_memory", "episodic_memory"] as const) {
+		if (db.query(`SELECT 1 FROM ${table} WHERE ${needsRewrite} LIMIT 1`).get() === null) continue;
+		db.run(`UPDATE ${table} SET valid_until = mnemopi_normalize_expiry(valid_until) WHERE ${needsRewrite}`);
+	}
 }

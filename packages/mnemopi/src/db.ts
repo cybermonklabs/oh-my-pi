@@ -2,6 +2,43 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { dbPath } from "./config";
+import { expiryMs, normalizeExpiry } from "./util/datetime";
+
+/**
+ * `Database.prototype.function(name, options, fn)` of bun:sqlite, which registers a SQL
+ * function on one connection. Bun 1.4.4 (this package's `engines.bun`) ships it; @types/bun
+ * 1.4.2 does not declare it yet.
+ */
+type DatabaseWithFunctions = Database & {
+	function(name: string, options: { deterministic?: boolean }, fn: (value: unknown) => string | number | null): void;
+};
+
+/** Connections the expiry functions are registered on. */
+const expiryFunctionConnections = new WeakSet<Database>();
+
+/**
+ * SQL functions over a stored memory expiry, by `normalizeExpiry`'s policy and its parser:
+ * - `mnemopi_expiry_ms(value)`: the instant in ms; NULL for NULL; 0 (long past) for a value
+ *   that does not parse, so it counts as expired;
+ * - `mnemopi_normalize_expiry(value)`: the stored form `normalizeExpiry` writes.
+ * Every expiry comparison in SQL goes through `mnemopi_expiry_ms` (beam/source-lifecycle.ts).
+ * Registers once per connection. `openDatabase` and `initBeam` call it; so does each exported
+ * function or class that runs an expiry predicate on a connection it was given, so a caller's
+ * own connection works too.
+ */
+export function registerExpiryFunctions(db: Database): void {
+	if (expiryFunctionConnections.has(db)) return;
+	const withFunctions = db as DatabaseWithFunctions;
+	withFunctions.function("mnemopi_expiry_ms", { deterministic: true }, value => {
+		if (value === null || value === undefined) return null;
+		const ms = expiryMs(String(value));
+		return Number.isNaN(ms) ? 0 : ms;
+	});
+	withFunctions.function("mnemopi_normalize_expiry", { deterministic: true }, value =>
+		value === null || value === undefined ? null : normalizeExpiry(String(value)),
+	);
+	expiryFunctionConnections.add(db);
+}
 
 export type SqlitePageSize = number | "os";
 
@@ -86,6 +123,7 @@ export function openDatabase(path: DatabasePath = dbPath(), options: OpenDatabas
 	if (options.pragmas !== false) enablePragmas(db, path, options.pageSize);
 	else if (options.readwrite !== false) applyPageSize(db, path, options.pageSize);
 	if (options.loadExtension !== undefined) loadExtensions(db, options.loadExtension);
+	registerExpiryFunctions(db);
 	return db;
 }
 
@@ -112,9 +150,9 @@ export function loadExtensions(db: Database, extensions: string | readonly strin
 	}
 }
 
-/** Opens a deferred transaction this helper owns and marks `db` as inside it. */
-function beginOwnedTransaction(db: TxDatabase): TxState {
-	db.exec("BEGIN DEFERRED");
+/** Opens a transaction this helper owns with `begin` and marks `db` as inside it. */
+function beginOwnedTransaction(db: TxDatabase, begin: "BEGIN DEFERRED" | "BEGIN IMMEDIATE"): TxState {
+	db.exec(begin);
 	const state = { depth: 1 };
 	db[TX_STATE] = state;
 	return state;
@@ -131,6 +169,19 @@ function rollbackOwnedTransaction(db: Database, state: TxState): void {
 }
 
 export function transaction<T>(db: Database, fn: () => T): T {
+	return runTransaction(db, fn, "BEGIN DEFERRED");
+}
+
+/**
+ * Like {@link transaction}, but takes the write lock first (`BEGIN IMMEDIATE`), so what `fn`
+ * reads stays true until it commits: no other connection commits in between. Inside a caller's
+ * transaction it runs in that transaction.
+ */
+export function immediateTransaction<T>(db: Database, fn: () => T): T {
+	return runTransaction(db, fn, "BEGIN IMMEDIATE");
+}
+
+function runTransaction<T>(db: Database, fn: () => T, begin: "BEGIN DEFERRED" | "BEGIN IMMEDIATE"): T {
 	const txDb = db as TxDatabase;
 	const state = txDb[TX_STATE];
 	if (state !== undefined && state.depth > 0) {
@@ -144,7 +195,7 @@ export function transaction<T>(db: Database, fn: () => T): T {
 	// Caller-owned Bun/SQLite transactions already batch these writes; do not
 	// commit or roll them back from this helper.
 	if (db.inTransaction) return fn();
-	const owned = beginOwnedTransaction(txDb);
+	const owned = beginOwnedTransaction(txDb, begin);
 	try {
 		const result = fn();
 		owned.depth = 0;

@@ -1,5 +1,5 @@
 import { beamState, owned } from "./helpers/Umnemopi1";
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import {
 	clipRecallContent,
 	factRecall,
@@ -557,5 +557,95 @@ describe("fact recall respects source lifecycle", () => {
 		expect(find()).toEqual(["fact-live", "fact-orphan"]);
 		expect(invalidate(beam, "src-live", "src-live-v2")).toBe(true);
 		expect(find()).toEqual(["fact-orphan"]);
+	});
+
+	it("hides a fact extracted from an episodic summary once that summary is superseded", () => {
+		const beam = makeBeam();
+		insertEpisodic(beam, "ep-summary", "release process uses canary");
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			[
+				"fact-from-summary",
+				beam.sessionId,
+				"release process",
+				"uses",
+				"canary",
+				"2026-05-30T00:00:00.000Z",
+				0.8,
+				"ep-summary",
+			],
+		);
+
+		expect(factRecall(beam, "release process uses", 10).map(row => row.fact_id)).toContain("fact-from-summary");
+		expect(invalidate(beam, "ep-summary", "wm-rewritten")).toBe(true);
+		expect(factRecall(beam, "release process uses", 10).map(row => row.fact_id)).not.toContain("fact-from-summary");
+	});
+
+	it("does not serve a cached fact once its source has expired", async () => {
+		const beam = makeBeam();
+		beam.config.enhancedRecall = true;
+		const now = Date.now();
+		insertWorking(beam, "src-soon", "release process notes", { importance: 0.6 });
+		beam.db.run("UPDATE working_memory SET valid_until = ? WHERE id = ?", [
+			new Date(now + 60_000).toISOString(),
+			"src-soon",
+		]);
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			[
+				"fact-soon",
+				beam.sessionId,
+				"release process",
+				"uses",
+				"canary",
+				"2026-05-30T00:00:00.000Z",
+				0.8,
+				"src-soon",
+			],
+		);
+		const options = { includeFacts: true, queryEmbedding: null };
+
+		expect((await recallEnhanced(beam, "release process uses", 10, options)).map(row => row.id)).toContain(
+			"fact-soon",
+		);
+		// No write happens between the two reads: only the clock retires the source.
+		setSystemTime(new Date(now + 61_000));
+		try {
+			const later = await recallEnhanced(beam, "release process uses", 10, options);
+			expect(later.map(row => row.id)).not.toContain("fact-soon");
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	it("serves a cached memory ranking when a retired fact shares a ranked memory's id", async () => {
+		const beam = makeBeam();
+		beam.config.enhancedRecall = true;
+		insertWorking(beam, "wm-live", "release process notes", { importance: 0.6 });
+		insertWorking(beam, "src-retired", "older notes", { importance: 0.6 });
+		beam.db.run("UPDATE working_memory SET superseded_by = 'wm-live' WHERE id = 'src-retired'");
+		// The fact's id equals the ranked memory's id; facts are not ranked here.
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence, source_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			[
+				"wm-live",
+				beam.sessionId,
+				"release process",
+				"uses",
+				"canary",
+				"2026-05-30T00:00:00.000Z",
+				0.8,
+				"src-retired",
+			],
+		);
+		const options = { includeFacts: false, queryEmbedding: null };
+
+		const first = await recallEnhanced(beam, "release process notes", 10, options);
+		expect(first.map(row => row.id)).toContain("wm-live");
+		const put = spyOn(beam.caches.queryCache!, "put");
+		const second = await recallEnhanced(beam, "release process notes", 10, options);
+		expect(second.map(row => row.id)).toEqual(first.map(row => row.id));
+		// A cache hit stores nothing; a recomputed ranking is stored again.
+		expect(put).not.toHaveBeenCalled();
 	});
 });

@@ -1,7 +1,7 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { transaction } from "../../db";
-import { toUtcIso } from "../../util/datetime";
+import { immediateTransaction, transaction } from "../../db";
+import { normalizeExpiry, toUtcIso } from "../../util/datetime";
 import { generateId } from "../../util/ids";
 import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, embed, embeddingsDisabled } from "../embeddings";
 import { EpisodicGraph } from "../episodic-graph";
@@ -19,6 +19,7 @@ import {
 	vecAvailable,
 	vecInsert,
 } from "./helpers";
+import { unexpiredSql } from "./source-lifecycle";
 import type {
 	BeamEvent,
 	BeamMemoryState,
@@ -655,7 +656,7 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 	const veracity = clampVeracity(options.veracity);
 	const trustTier = normalizeTrustTier(options.trustTier, source);
 	const memoryType = options.memoryType ?? "unknown";
-	const validUntil = options.validUntil ?? options.valid_until ?? null;
+	const validUntil = normalizeExpiry(options.validUntil ?? options.valid_until ?? null);
 	const authorId = options.authorId ?? options.author_id ?? beam.authorId;
 	const authorType = options.authorType ?? options.author_type ?? beam.authorType;
 	const channelId = options.channelId ?? options.channel_id ?? beam.channelId;
@@ -846,7 +847,7 @@ export function getContext(beam: BeamMemoryState, limit = 10): Row[] {
 		SELECT id, content, source, timestamp, importance, scope
 		FROM working_memory
 		WHERE (session_id = ? OR scope = 'global')
-		  AND (valid_until IS NULL OR valid_until > ?)
+		  AND ${unexpiredSql("valid_until")}
 		  AND superseded_by IS NULL
 		ORDER BY
 			CASE WHEN scope = 'global' THEN 0 ELSE 1 END,
@@ -1098,6 +1099,53 @@ export function exportToDict(beam: BeamMemoryState): Record<string, unknown> {
 	};
 }
 
+/** An import that would give a working row and an episodic row the same id; nothing was written. */
+export class ImportIdConflictError extends Error {
+	constructor(readonly conflicts: readonly string[]) {
+		super(
+			`Import refused, nothing was written: ${conflicts.length} id(s) would be held by both working_memory and episodic_memory. Facts and projections name their source by id alone. ${conflicts.join("; ")}`,
+		);
+		this.name = "ImportIdConflictError";
+	}
+}
+
+/** Ids the import would put in both tiers, each named with where its two rows come from. */
+function importIdConflicts(beam: BeamMemoryState, data: Record<string, unknown>): string[] {
+	const ids = (rows: unknown) =>
+		new Set(
+			(Array.isArray(rows) ? rows : []).map(raw => String(jsonObject(raw).id ?? "")).filter(id => id.length > 0),
+		);
+	const working = ids(data.working_memory);
+	const episodic = ids(data.episodic_memory);
+	const inBank = (table: string) => beam.db.query(`SELECT 1 FROM ${table} WHERE id = ?`);
+	const bankWorking = inBank("working_memory");
+	const bankEpisodic = inBank("episodic_memory");
+	const conflicts: string[] = [];
+	for (const id of working) {
+		if (episodic.has(id)) conflicts.push(`${id}: working_memory and episodic_memory in the import`);
+		else if (bankEpisodic.get(id) !== null)
+			conflicts.push(`${id}: working_memory in the import, episodic_memory in the bank`);
+	}
+	for (const id of episodic) {
+		if (!working.has(id) && bankWorking.get(id) !== null)
+			conflicts.push(`${id}: episodic_memory in the import, working_memory in the bank`);
+	}
+	return conflicts;
+}
+
+/** A stored expiry for an imported `valid_until`, by `normalizeExpiry`'s policy. */
+function importedExpiry(value: unknown): string | null {
+	if (value === null || value === undefined) return null;
+	return normalizeExpiry(value instanceof Date ? value : String(value));
+}
+
+/**
+ * Restores an export. Ids are unique across the two tiers: an import that would give a
+ * working row and an episodic row the same id, within the import or against the bank, is
+ * refused before anything is written ({@link ImportIdConflictError}), even with `force`.
+ * The check and the writes run in one transaction that holds the write lock from its start,
+ * so no other connection can add a conflicting row between them.
+ */
 export function importFromDict(beam: BeamMemoryState, data: Record<string, unknown>, force = false): ImportStats {
 	const stats = {
 		working_memory: { inserted: 0, skipped: 0, overwritten: 0 },
@@ -1120,7 +1168,9 @@ export function importFromDict(beam: BeamMemoryState, data: Record<string, unkno
 	const episodicRowid = db.query("SELECT rowid FROM episodic_memory WHERE id = ?");
 	const scratchExists = db.query("SELECT 1 FROM scratchpad WHERE id = ?");
 	const vecEpisodesAvailable = vecAvailable(db);
-	transaction(db, () => {
+	immediateTransaction(db, () => {
+		const conflicts = importIdConflicts(beam, data);
+		if (conflicts.length > 0) throw new ImportIdConflictError(conflicts);
 		for (const raw of Array.isArray(data.working_memory) ? data.working_memory : []) {
 			const item = jsonObject(raw);
 			const id = String(item.id ?? "");
@@ -1154,7 +1204,7 @@ export function importFromDict(beam: BeamMemoryState, data: Record<string, unkno
 					sqlBinding(item.session_id, "default"),
 					sqlBinding(item.importance, 0.5),
 					sqlBinding(item.metadata_json, "{}"),
-					sqlBinding(item.valid_until, null),
+					importedExpiry(item.valid_until),
 					sqlBinding(item.superseded_by, null),
 					sqlBinding(item.scope, "session"),
 					sqlBinding(item.recall_count, 0),
@@ -1218,7 +1268,7 @@ export function importFromDict(beam: BeamMemoryState, data: Record<string, unkno
 					sqlBinding(item.importance, 0.5),
 					sqlBinding(item.metadata_json, "{}"),
 					sqlBinding(item.summary_of, ""),
-					sqlBinding(item.valid_until, null),
+					importedExpiry(item.valid_until),
 					sqlBinding(item.superseded_by, null),
 					sqlBinding(item.scope, "session"),
 					sqlBinding(item.recall_count, 0),

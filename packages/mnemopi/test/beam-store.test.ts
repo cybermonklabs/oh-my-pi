@@ -8,6 +8,7 @@ import {
 	getContext,
 	getGlobalWorkingStats,
 	getWorkingStats,
+	ImportIdConflictError,
 	importFromDict,
 	invalidate,
 	remember,
@@ -217,6 +218,79 @@ describe("beam store free functions", () => {
 		expect(get(dest, id)?.content).toBe("Exported working memory");
 		expect(dest.db.prepare("SELECT COUNT(*) AS count FROM scratchpad").get()).toEqual({ count: 1 });
 		expect(scratchpadRead(dest).map(row => row.content)).toEqual([]);
+	});
+
+	it("refuses, before writing anything, an import that would give the two tiers one id", () => {
+		const dest = makeState("dest-session");
+		const live = remember(dest, "Live working memory");
+		const retired = remember(dest, "Retired working memory");
+		expect(invalidate(dest, retired)).toBe(true);
+		const episode = (id: string, supersededBy: string | null) => ({
+			id,
+			content: "Imported episode",
+			source: "import",
+			timestamp: "2026-05-30T00:00:00.000Z",
+			session_id: "dest-session",
+			importance: 0.6,
+			summary_of: "",
+			superseded_by: supersededBy,
+		});
+		const counts = () =>
+			dest.db
+				.prepare(
+					"SELECT (SELECT COUNT(*) FROM working_memory) AS working, (SELECT COUNT(*) FROM episodic_memory) AS episodic, (SELECT COUNT(*) FROM scratchpad) AS scratch",
+				)
+				.get();
+		const before = counts();
+		const refused = (data: Record<string, unknown>, force: boolean) => {
+			try {
+				importFromDict(dest, data, force);
+			} catch (error) {
+				expect(error).toBeInstanceOf(ImportIdConflictError);
+				return (error as ImportIdConflictError).conflicts;
+			}
+			throw new Error("import was not refused");
+		};
+		const scratch = [{ id: "scratch-1", content: "would be written", session_id: "dest-session" }];
+
+		for (const force of [false, true]) {
+			// Episodes with the ids of a live and a retired working row in the bank.
+			expect(
+				refused(
+					{ episodic_memory: [episode(live, "elsewhere"), episode(retired, null)], scratchpad: scratch },
+					force,
+				),
+			).toEqual([
+				`${live}: episodic_memory in the import, working_memory in the bank`,
+				`${retired}: episodic_memory in the import, working_memory in the bank`,
+			]);
+			// A legacy export that holds one id in both tiers.
+			expect(
+				refused(
+					{ working_memory: [{ id: "both", content: "w" }], episodic_memory: [episode("both", null)] },
+					force,
+				),
+			).toEqual(["both: working_memory and episodic_memory in the import"]);
+		}
+		expect(counts()).toEqual(before);
+
+		// The reverse: a working row whose id an existing episode holds.
+		expect(importFromDict(dest, { episodic_memory: [episode("episode-first", null)] }).episodic_memory).toMatchObject(
+			{
+				inserted: 1,
+			},
+		);
+		for (const force of [false, true]) {
+			expect(refused({ working_memory: [{ id: "episode-first", content: "w" }] }, force)).toEqual([
+				"episode-first: working_memory in the import, episodic_memory in the bank",
+			]);
+		}
+		expect(dest.db.prepare("SELECT COUNT(*) AS count FROM working_memory WHERE id = 'episode-first'").get()).toEqual({
+			count: 0,
+		});
+		expect(dest.db.prepare("SELECT content FROM episodic_memory WHERE id = 'episode-first'").get()).toEqual({
+			content: "Imported episode",
+		});
 	});
 
 	it("retains durable rows and removes artifacts on trim, overwrite and forget (#4819)", () => {

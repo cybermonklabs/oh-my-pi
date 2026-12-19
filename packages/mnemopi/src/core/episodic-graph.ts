@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { closeQuietly, type DatabasePath, openDatabase, transaction } from "../db";
+import { closeQuietly, type DatabasePath, openDatabase, registerExpiryFunctions, transaction } from "../db";
+import { unexpiredSql } from "./beam/source-lifecycle";
 
 export interface Gist {
 	readonly id: string;
@@ -126,7 +127,7 @@ const LINK_COMPACTION_DONE = "link_compaction_done";
 
 /** SQL predicate: the row of table `alias` is neither superseded nor expired at the bound time. */
 function liveSql(alias: string): string {
-	return `${alias}.superseded_by IS NULL AND (${alias}.valid_until IS NULL OR ${alias}.valid_until > ?)`;
+	return `${alias}.superseded_by IS NULL AND ${unexpiredSql(`${alias}.valid_until`)}`;
 }
 
 /** FTS5 query matching any of the first `limit` searchable `tokens`, each as a quoted phrase. */
@@ -344,6 +345,7 @@ export class EpisodicGraph {
 		this.dbPath = options.dbPath ?? ":memory:";
 		this.db = options.db ?? openDatabase(this.dbPath);
 		this.ownsConnection = options.db === undefined;
+		registerExpiryFunctions(this.db);
 		this.initTables();
 	}
 

@@ -64,4 +64,33 @@ describe("CLI user-facing errors and export counts", () => {
 			stdout: expect.stringContaining("Imported 1 working, 0 episodic"),
 		});
 	});
+
+	it("refuses a legacy export that holds one id in both tiers, exiting non-zero and writing nothing", async () => {
+		// A bank made before ids were kept unique across tiers: a retired working row and a live episode share an id.
+		const filename = path.join(root(), "legacy.json");
+		await Bun.write(
+			filename,
+			JSON.stringify({
+				working_memory: [
+					{
+						id: "shared",
+						content: "retired working row",
+						superseded_by: "elsewhere",
+						valid_until: "2000-01-01T00:00:00.000Z",
+					},
+				],
+				episodic_memory: [{ id: "shared", content: "live episode", summary_of: "" }],
+			}),
+		);
+		const restored = path.join(root(), "restored");
+		const result = await cli(["import", filename], restored);
+		expect(result).toMatchObject({ code: 1, stdout: "" });
+		expect(result.stderr).toContain("nothing was written");
+		expect(result.stderr).toContain("shared: working_memory and episodic_memory in the import");
+
+		expect(await cli(["export", path.join(root(), "after.json")], restored)).toMatchObject({
+			code: 0,
+			stdout: expect.stringContaining("Exported 0 working, 0 episodic"),
+		});
+	});
 });

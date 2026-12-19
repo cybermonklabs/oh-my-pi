@@ -51,6 +51,8 @@ function storedRow(row: unknown): MnemopiStoredMemoryRow | null {
 const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	remember: (bank, memory, options) => bank.remember(memory, options),
 	get: (bank, id) => storedRow(bank.get(id)),
+	factSourceRetired: (bank, factId) => bank.beam.factSourceRetired(factId),
+	memoryRowRetired: (bank, row) => bank.beam.memoryRowRetired(row),
 	update: (bank, id, content, importance) => bank.update(id, content, importance),
 	forget: (bank, id) => bank.forget(id),
 	invalidate: (bank, id, replacementId) => bank.beam.invalidate(id, replacementId),

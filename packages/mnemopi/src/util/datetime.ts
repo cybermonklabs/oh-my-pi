@@ -27,3 +27,50 @@ export function parseQueryTime(value: QueryTime): Date {
 export function toUtcIso(value: Date = new Date()): string {
 	return normalizeDateTimeUtc(value).toISOString();
 }
+
+/** The stored form of a non-null expiry that does not parse: an instant long past, so it counts as expired. */
+export const UNPARSEABLE_EXPIRY = "1970-01-01T00:00:00.000Z";
+
+/** An ISO-8601 date-time with no zone, which `Date.parse` would read as local time. */
+const ZONELESS_ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
+/**
+ * The instant an expiry names, in ms since the epoch, by the policy of {@link normalizeExpiry};
+ * NaN when it does not parse. One parser for writes and reads: SQL compares expiries through
+ * it (`mnemopi_expiry_ms`, registered on every connection in db.ts), so a value an older
+ * client wrote in a spelling SQLite's date functions cannot read (`+0200`, an expanded year)
+ * still expires at its instant.
+ */
+export function expiryMs(value: string | Date): number {
+	if (value instanceof Date) return value.getTime();
+	return Date.parse(ZONELESS_ISO_DATE_TIME.test(value) ? `${value.replace(" ", "T")}Z` : value);
+}
+
+/**
+ * When an expiry retires its memory, in ms since the epoch, by {@link normalizeExpiry}'s policy:
+ * null for no expiry (never); `-Infinity` for a non-null value that does not parse, so it
+ * counts as already passed and sorts before every instant. The comparison key for an expiry
+ * read into JavaScript; SQL compares through `mnemopi_expiry_ms`, built on the same parser.
+ */
+export function expiryRetiresAt(value: unknown): number | null {
+	if (value === null || value === undefined) return null;
+	const ms = expiryMs(value instanceof Date ? value : String(value));
+	return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
+}
+
+/**
+ * A memory expiry (`valid_until`) as stored. One policy for every path that writes or reads
+ * an expiry (remember, import, consolidation, the migration at open, recall, polyphonic
+ * recall, context, fact visibility):
+ * - null means no expiry: the memory stays live;
+ * - a value `Date.parse` reads is stored as its UTC instant in `toISOString` form
+ *   (`…T05:30:00.000Z`; `+010000-…` past year 9999). An ISO date-time with no zone is read as
+ *   UTC, as SQLite's date functions read it;
+ * - a non-null value that does not parse, the empty string included, counts as expired, and
+ *   is stored as {@link UNPARSEABLE_EXPIRY}. No value that hid a memory before can revive it.
+ */
+export function normalizeExpiry(value: string | Date | null | undefined): string | null {
+	if (value === null || value === undefined) return null;
+	const ms = expiryMs(value);
+	return Number.isNaN(ms) ? UNPARSEABLE_EXPIRY : new Date(ms).toISOString();
+}

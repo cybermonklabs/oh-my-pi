@@ -22,6 +22,7 @@ import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
 import { cosineSimilarity } from "../vector-math";
+import { retiredRowSql, sourceLiveParams, sourceLiveSql, unexpiredSql } from "./source-lifecycle";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
 type DbValue = string | number | null | Uint8Array;
@@ -549,14 +550,14 @@ function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where
 	const scope = factsHaveScopeColumn(beam)
 		? `(${prefix}session_id = ? OR ${prefix}scope = 'global')`
 		: `${prefix}session_id = ?`;
-	// A fact is a derivative of the working_memory row it was extracted from: once that row is
-	// explicitly superseded (`memory_edit invalidate`) or has expired, the fact must stop
-	// surfacing — otherwise an explicit invalidation is silently defeated at the fact layer.
-	// Correlated EXISTS probes the source's primary key (same shape as the fts_working /
-	// fts_episodes visibility predicates). Facts whose source row no longer exists stay
-	// visible: nothing contradicts them.
-	const sourceSuperseded = `NOT EXISTS (SELECT 1 FROM working_memory w WHERE w.id = ${prefix}source_msg_id AND (w.superseded_by IS NOT NULL OR (w.valid_until IS NOT NULL AND w.valid_until <= ?)))`;
-	return { where: `${scope} AND ${sourceSuperseded}`, params: [beam.sessionId, nowIso()] };
+	// A fact is a derivative of the working_memory or episodic_memory row it was extracted from
+	// (sleep consolidation extracts facts from each episodic summary): once that row is retired,
+	// the fact must stop surfacing, or an explicit invalidation is silently defeated at the fact
+	// layer.
+	return {
+		where: `${scope} AND ${sourceLiveSql(`${prefix}source_msg_id`)}`,
+		params: [beam.sessionId, ...sourceLiveParams(nowIso())],
+	};
 }
 
 function buildWhere(
@@ -565,7 +566,8 @@ function buildWhere(
 	options: RecallOptionsInternal,
 ): { where: string; params: DbValue[] } {
 	const prefix = tableAlias.length === 0 ? "" : `${tableAlias}.`;
-	const clauses = [`(${prefix}valid_until IS NULL OR ${prefix}valid_until > ?)`, `${prefix}superseded_by IS NULL`];
+	// The same expiry rule as fact visibility and the cache check (source-lifecycle.ts).
+	const clauses = [unexpiredSql(`${prefix}valid_until`), `${prefix}superseded_by IS NULL`];
 	const params: DbValue[] = [nowIso()];
 	const channelId = options.channelId ?? null;
 	const authorId = options.authorId ?? null;
@@ -643,7 +645,7 @@ function ftsRows(
 				`SELECT f.id, f.rank FROM fts_working f
 				 WHERE f.fts_working MATCH ?
 				   AND EXISTS (SELECT 1 FROM working_memory w WHERE w.id = f.id AND w.superseded_by IS NULL
-				       AND (w.valid_until IS NULL OR w.valid_until > ?))
+				       AND ${unexpiredSql("w.valid_until")})
 				 ORDER BY f.rank, f.id LIMIT ?`,
 				[ftsQuery(query, useSynonyms), nowIso(), limit],
 			);
@@ -653,7 +655,7 @@ function ftsRows(
 			`SELECT f.rowid, f.rank FROM fts_episodes f
 			 WHERE f.fts_episodes MATCH ?
 			   AND EXISTS (SELECT 1 FROM episodic_memory e WHERE e.rowid = f.rowid AND e.superseded_by IS NULL
-			       AND (e.valid_until IS NULL OR e.valid_until > ?))
+			       AND ${unexpiredSql("e.valid_until")})
 			 ORDER BY f.rank, f.rowid LIMIT ?`,
 			[ftsQuery(query, useSynonyms), nowIso(), limit],
 		);
@@ -1197,7 +1199,8 @@ export async function recallEnhanced(
 			}
 			scope = enhancedRecallCacheScope(beam, topK, options, polyphonic);
 			const cached = cache.get(query, queryEmbedding, scope);
-			if (cached !== null) {
+			// A ranking that shows a row retired since it was ranked is recomputed, not served.
+			if (cached !== null && !rankingShowsRetiredRow(beam, cached)) {
 				const results = structuredClone(cached) as RecallResult[];
 				if (countRecalls) countRecallsKeepingCache(beam, results, runOptions, token);
 				return results;
@@ -1322,6 +1325,34 @@ function databaseWriteToken(beam: BeamMemoryState): string {
 	const version = beam.db.query("PRAGMA data_version").get() as { data_version: number };
 	const changes = beam.db.query("SELECT total_changes() AS changes").get() as { changes: number };
 	return `${version.data_version}:${changes.changes}`;
+}
+
+/**
+ * Whether a cached ranking shows a row retired since it was ranked: a ranked working or
+ * episodic memory that is now retired in its own tier, or a ranked fact whose source is, by
+ * the same rule as fact recall. A retirement by hand is a write, which already drops the
+ * cache; the clock retires a row without one. One statement covers the whole ranking.
+ */
+function rankingShowsRetiredRow(beam: BeamMemoryState, results: readonly RecallResult[]): boolean {
+	const ranked: string[] = [];
+	for (const result of results) {
+		const tier = result.tier_label ?? result.tier;
+		if (typeof result.id !== "string" || result.id.length === 0) continue;
+		if (tier === "working" || tier === "episodic" || tier === "fact") ranked.push(result.id, tier);
+	}
+	if (ranked.length === 0) return false;
+	const now = nowIso();
+	const values = Array.from({ length: ranked.length / 2 }, () => "(?, ?)").join(",");
+	const hit = queryGet(
+		beam,
+		`WITH ranked(id, tier) AS (VALUES ${values})
+		 SELECT 1 FROM ranked r JOIN working_memory w ON r.tier = 'working' AND w.id = r.id WHERE ${retiredRowSql("w")}
+		 UNION ALL SELECT 1 FROM ranked r JOIN episodic_memory e ON r.tier = 'episodic' AND e.id = r.id WHERE ${retiredRowSql("e")}
+		 UNION ALL SELECT 1 FROM ranked r JOIN facts f ON r.tier = 'fact' AND f.fact_id = r.id WHERE NOT ${sourceLiveSql("f.source_msg_id")}
+		 LIMIT 1`,
+		[...ranked, now, now, ...sourceLiveParams(now)],
+	);
+	return hit !== null;
 }
 
 /**

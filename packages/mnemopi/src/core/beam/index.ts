@@ -22,6 +22,7 @@ import {
 } from "./consolidate";
 import { factRecall, formatContext, recall, recallEnhanced } from "./recall";
 import { initBeam } from "./schema";
+import { factSourceRetired, memoryRowRetired } from "./source-lifecycle";
 import {
 	exportToDict,
 	forgetWorking,
@@ -301,6 +302,19 @@ export class BeamMemory implements BeamMemoryState {
 
 	factRecall(query: string, topK = 30): RecallResult[] {
 		return factRecall(this, query, topK);
+	}
+
+	/** Whether recall hides the fact `factId` because its source is retired. */
+	factSourceRetired(factId: string): boolean {
+		return factSourceRetired(this, factId);
+	}
+
+	/**
+	 * Whether recall hides a working or episodic memory row already read (`get`): superseded, or
+	 * expired by the expiry policy. Runs no query.
+	 */
+	memoryRowRetired(row: { readonly superseded_by?: unknown; readonly valid_until?: unknown }): boolean {
+		return memoryRowRetired(row);
 	}
 
 	getEpisodicStats(
