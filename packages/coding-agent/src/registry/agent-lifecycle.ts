@@ -41,7 +41,12 @@ import {
 } from "./agent-registry";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getAgentTombstonePath } from "./agent-tombstone";
-import { type LiveJournalHolder, liveJournalRefusal, suppressedTranscriptNote } from "./persisted-agents";
+import {
+	type LiveJournalHolder,
+	liveJournalRefusal,
+	sessionFileBelongsToRoot,
+	suppressedTranscriptNote,
+} from "./persisted-agents";
 
 /** Recreates a parked agent's live session from its sessionFile. */
 export type AgentReviver = (expected: AgentRef) => Promise<AgentSessionHandle>;
@@ -287,10 +292,18 @@ export interface AgentLifecycleDisposeOptions {
 	ownedJobsEnd?: OwnedJobsEnd;
 	/**
 	 * For {@link AgentLifecycleApi.releaseUnder}: the {@link AgentRef.rootOwner} of the top-level session that ends.
-	 * Only agents of its tree, and agents that record no root owner, are released: another top-level session under
-	 * the same id, in another registry or generation, keeps its agents.
+	 * Only agents of its tree are released: another top-level session under the same id, in another registry or
+	 * generation, keeps its agents. An agent that records no root owner is released only when its provenance makes it
+	 * the ending session's: its transcript lies in {@link rootSessionFile}'s tree, or {@link onlyRootUnderId}.
 	 */
 	rootOwner?: string;
+	/** With {@link rootOwner}: the ending top-level session's own transcript, which proves an ownerless agent its own. */
+	rootSessionFile?: string;
+	/**
+	 * With {@link rootOwner}: no other top-level session of the process holds the ancestor id, so an agent under it
+	 * that records no root owner is the ending session's, or one an ended session left.
+	 */
+	onlyRootUnderId?: boolean;
 }
 
 /** Public surface of the process-global agent lifecycle, implemented locally on main and by a proxy in workers. */
@@ -1089,7 +1102,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#unsubscribe?.();
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
-		await this.#releaseAll([...new Set([...this.#adopted.keys(), ...this.#parks.keys()])], options);
+		// The process exit ends every agent this manager holds, whatever record now holds its id.
+		await this.#releaseAll(
+			[...new Set([...this.#adopted.keys(), ...this.#parks.keys()])].map(id => ({ id })),
+			options,
+		);
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
@@ -1106,28 +1123,41 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * unregistered, so no message reopens it under the ended session; its tombstone on disk makes a later
 	 * scan of that session's root register its transcript as `aborted`, not `parked`. An agent a revive or
 	 * a reopen is bringing back is released through its registered ref, so the revive finds it gone and
-	 * fails. Every other agent, this manager and its revivers go on.
+	 * fails. With {@link AgentLifecycleDisposeOptions.rootOwner}, only the agents of that root's tree are
+	 * released: those recording that owner, and ownerless ones whose provenance makes them its own (a
+	 * transcript in {@link AgentLifecycleDisposeOptions.rootSessionFile}'s tree, or no other root under
+	 * `ancestorId`: {@link AgentLifecycleDisposeOptions.onlyRootUnderId}). Every other agent, this manager
+	 * and its revivers go on.
 	 */
 	async releaseUnder(ancestorId: string, options: AgentLifecycleDisposeOptions = {}): Promise<void> {
-		const { rootOwner } = options;
+		const { rootOwner, rootSessionFile, onlyRootUnderId } = options;
+		const ownedByTheEndingRoot = (ref: AgentRef): boolean =>
+			rootOwner === undefined ||
+			ref.rootOwner === rootOwner ||
+			(ref.rootOwner === undefined &&
+				(onlyRootUnderId === true ||
+					(rootSessionFile !== undefined &&
+						typeof ref.sessionFile === "string" &&
+						sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile))));
 		const under = this.#registry
 			.list()
-			.filter(
-				ref =>
-					agentHasAncestor(this.#registry, ref, ancestorId) &&
-					(rootOwner === undefined || ref.rootOwner === undefined || ref.rootOwner === rootOwner),
-			);
+			.filter(ref => agentHasAncestor(this.#registry, ref, ancestorId) && ownedByTheEndingRoot(ref));
+		// Each agent is released as the record this selection checked: a record that replaced it under the same id
+		// meanwhile (a release hook, another root's spawn) is another agent, and stays.
 		await this.#releaseAll(
-			under.map(ref => ref.id),
+			under.map(ref => ({ id: ref.id, expected: ref })),
 			options,
 		);
 	}
 
 	/**
-	 * Release each of `ids`, distinct, as `options` says, waiting for each until the deadline; a release
-	 * past it goes on as late cleanup.
+	 * Release each of `targets`, distinct, as `options` says, waiting for each until the deadline; a release
+	 * past it goes on as late cleanup. A target's `expected` record is the one released, and no other.
 	 */
-	async #releaseAll(ids: readonly string[], options: AgentLifecycleDisposeOptions): Promise<void> {
+	async #releaseAll(
+		targets: readonly { id: string; expected?: AgentRef }[],
+		options: AgentLifecycleDisposeOptions,
+	): Promise<void> {
 		const deadlineAt = options.deadlineAt ?? Date.now() + AGENT_RELEASE_GRACE_MS;
 		const ownedJobsEnd = options.ownedJobsEnd ?? "shutdown";
 		// At the process exit, the subagents of an agent's own jobs are parked, not stopped, so
@@ -1139,9 +1169,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const running: AgentReleaseOptions =
 			ownedJobsEnd === "stop" ? idle : { dispose: { reason: postmortem.Reason.EXIT, ownedJobsEnd } };
 		await Promise.all(
-			ids.map(async id => {
-				const releaseOptions = this.#registry.get(id)?.status === "running" ? running : idle;
-				const release = this.release(id, undefined, releaseOptions).then(() => {});
+			targets.map(async ({ id, expected }) => {
+				const releaseOptions = (expected ?? this.#registry.get(id))?.status === "running" ? running : idle;
+				const release = this.release(id, expected, releaseOptions).then(() => {});
 				try {
 					await untilAborted(AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())), () => release);
 				} catch (error) {

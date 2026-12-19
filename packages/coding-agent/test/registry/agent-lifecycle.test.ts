@@ -531,18 +531,27 @@ describe("AgentLifecycleManager", () => {
 
 	it("releases only the agents of the closing top-level session's tree when two share its id", async () => {
 		// If this regresses, an SDK embedder closing one of two top-level sessions under one id (each with a private
-		// registry, their Task children here) ends the other session's agents too.
+		// registry, their Task children here) ends the other session's agents too, an ownerless one included.
 		const closingChild = makeSessionStub();
 		const closingGrandchild = makeSessionStub();
 		const otherChild = makeSessionStub();
 		const unrooted = makeSessionStub();
 		const unboundUnderOther = makeSessionStub();
-		for (const [id, parentId, rootOwner, stub] of [
-			["Closing-Child", MAIN_AGENT_ID, "root-closing", closingChild],
-			["Closing-Grandchild", "Closing-Child", "root-closing", closingGrandchild],
-			["Other-Child", MAIN_AGENT_ID, "root-other", otherChild],
-			["Unrooted-Child", MAIN_AGENT_ID, undefined, unrooted],
-			["Other-Grandchild", "Other-Child", undefined, unboundUnderOther],
+		const restoredFromClosing = makeSessionStub();
+		const closingRoot = path.join(path.sep, "sessions", "closing-root.jsonl");
+		for (const [id, parentId, rootOwner, stub, sessionFile] of [
+			["Closing-Child", MAIN_AGENT_ID, "root-closing", closingChild, undefined],
+			["Closing-Grandchild", "Closing-Child", "root-closing", closingGrandchild, undefined],
+			["Other-Child", MAIN_AGENT_ID, "root-other", otherChild, undefined],
+			["Unrooted-Child", MAIN_AGENT_ID, undefined, unrooted, undefined],
+			["Other-Grandchild", "Other-Child", undefined, unboundUnderOther, undefined],
+			[
+				"Restored-Child",
+				MAIN_AGENT_ID,
+				undefined,
+				restoredFromClosing,
+				path.join(path.sep, "sessions", "closing-root", "Restored-Child.jsonl"),
+			],
 		] as const) {
 			registry.register({
 				id,
@@ -552,19 +561,35 @@ describe("AgentLifecycleManager", () => {
 				rootOwner,
 				session: stub.session,
 				status: "idle",
+				...(sessionFile === undefined ? {} : { sessionFile }),
 			});
 			lifecycle.adopt(id, { idleTtlMs: 0 });
 		}
 		// A matching parent id proves no ownership: a ref handed no root owner records none, whatever its parent's.
 		expect(registry.get("Other-Grandchild")?.rootOwner).toBeUndefined();
 
-		await lifecycle.releaseUnder(MAIN_AGENT_ID, { ownedJobsEnd: "stop", rootOwner: "root-closing" });
+		await lifecycle.releaseUnder(MAIN_AGENT_ID, {
+			ownedJobsEnd: "stop",
+			rootOwner: "root-closing",
+			rootSessionFile: closingRoot,
+		});
 
-		expect([closingChild, closingGrandchild, otherChild, unrooted].map(stub => stub.disposeCalls())).toEqual([
-			1, 1, 0, 1,
-		]);
+		// An ownerless agent is the closing session's only by its transcript while another root holds the id.
+		expect(
+			[closingChild, closingGrandchild, otherChild, unrooted, unboundUnderOther, restoredFromClosing].map(stub =>
+				stub.disposeCalls(),
+			),
+		).toEqual([1, 1, 0, 0, 0, 1]);
 		expect(lifecycle.has("Other-Child")).toBe(true);
 		expect(registry.get("Other-Child")?.rootOwner).toBe("root-other");
+
+		// Control: the only root under the id owns the ownerless agents under it, never another owner's.
+		await lifecycle.releaseUnder(MAIN_AGENT_ID, {
+			ownedJobsEnd: "stop",
+			rootOwner: "root-closing",
+			onlyRootUnderId: true,
+		});
+		expect([otherChild, unrooted, unboundUnderOther].map(stub => stub.disposeCalls())).toEqual([0, 1, 1]);
 	});
 
 	for (const { start, name } of [

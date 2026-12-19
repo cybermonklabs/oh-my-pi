@@ -299,6 +299,33 @@ describe("process-wide model clients on session dispose", () => {
 		}
 	});
 
+	it("keeps an unbound session's embedding request answered when the last bound session closes, until it ends too", async () => {
+		// If this regresses, the close of the last session that binds process state drops the embedding-server
+		// connections while a session that does not bind it is still live: a memory request it has in flight fails.
+		using tempDir = TempDir.createSync("@pi-embed-client-unbound-survivor-");
+		const { start, close } = starter(tempDir);
+		const { server, embedInFlight } = embedServer(tempDir);
+		try {
+			const settings = Settings.isolated({ "compaction.enabled": false });
+			const bound = await start(settings);
+			const unbound = await start(await settings.cloneForCwd(tempDir.path()), { bindProcessState: false });
+
+			const request = await embedInFlight();
+			await bound.dispose();
+			server.emit({ type: "vectors", id: request.id, vectors: [[0.75]] });
+			expect(await request.vectors).toEqual([[0.75]]);
+			expect(server.terminated).toBe(false);
+
+			// The process exit the bound session asked for is owed to the end of the last top-level session.
+			const late = await embedInFlight();
+			await unbound.dispose();
+			await expect(late.vectors).rejects.toThrow("mnemopi embed worker terminated");
+			expect(server.terminated).toBe(true);
+		} finally {
+			close();
+		}
+	});
+
 	it("drops the embedding-server connections at the process exit", async () => {
 		// If this regresses, the process exit leaves its embedding-server connections open: an SDK embedder that goes
 		// on keeps a transport whose requests can outlive every session that made them.

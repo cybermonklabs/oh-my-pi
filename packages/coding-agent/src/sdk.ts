@@ -222,7 +222,7 @@ import {
 	type PlanYolo,
 	type Prewalk,
 } from "./session/agent-session";
-import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
+import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "./session/agent-session-types";
 import {
 	createAuthStorageSettingsSync,
 	discoverAuthStorage as discoverAuthStorageFromConfig,
@@ -1656,9 +1656,84 @@ const SESSION_LIST_ROLE = "session:list";
 
 /**
  * The sessions in this process that bind its process state (`bindProcessState`) and have not begun to dispose. The
- * dispose of the last of them is the process exit; an SDK embedder closing one of several top-level sessions is not.
+ * dispose of the last of them, when it does not say it stops, is the process exit; an SDK embedder closing one of
+ * several top-level sessions is not.
  */
 const processBoundSessions = new Set<object>();
+
+/**
+ * Every top-level session of this process (bound to the process state or not) with its agent id, from its creation
+ * until its dispose has ended, and the top-level starts not yet among them. The process-wide teardown (the global
+ * agent lifecycle, the process's model clients) runs only when none is left: until then a close, the process exit's
+ * too, ends only the agents of its own tree.
+ */
+const processSessions = new Map<object, string>();
+let processSessionStarts = 0;
+
+/**
+ * The process exit's teardown, owed when the last session that binds process state closed while other top-level
+ * sessions were still live, closing or starting: the end of the last of them runs it.
+ */
+let owedProcessTeardown: { ownedJobsEnd?: OwnedJobsEnd } | undefined;
+
+/** The process-wide teardown in flight: a top-level start waits for it, so it never ends a session started after it. */
+let processTeardownInFlight: Promise<void> | undefined;
+
+/** Whether `binding`'s session is the only top-level session of the process, none starting. */
+function isLastProcessSession(binding: object): boolean {
+	return processSessionStarts === 0 && [...processSessions.keys()].every(session => session === binding);
+}
+
+/** Whether no top-level session of the process but `binding`'s holds `agentId`. */
+function isOnlyProcessSessionUnder(binding: object, agentId: string): boolean {
+	for (const [session, id] of processSessions) if (session !== binding && id === agentId) return false;
+	return true;
+}
+
+/** Run `teardown` as the process-wide teardown in flight. */
+async function runProcessTeardown(teardown: () => Promise<void>): Promise<void> {
+	const done = Promise.withResolvers<void>();
+	processTeardownInFlight = done.promise;
+	try {
+		await teardown();
+	} finally {
+		if (processTeardownInFlight === done.promise) processTeardownInFlight = undefined;
+		done.resolve();
+	}
+}
+
+/**
+ * Drop the connections of the process's model clients: the tiny-model client and the Mnemopi embedding client are
+ * process singletons every session shares, and dropping them fails every request still in flight.
+ */
+async function shutdownProcessClients(): Promise<void> {
+	try {
+		await shutdownTinyTitleClient();
+	} catch (error) {
+		logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
+	}
+	try {
+		await shutdownMnemopiEmbedClient();
+	} catch (error) {
+		logger.warn("Session dispose: Mnemopi embedding client shutdown failed", { error: String(error) });
+	}
+}
+
+/** Run the owed process teardown once no top-level session is left, none starting. */
+async function settleOwedProcessTeardown(): Promise<void> {
+	const owed = owedProcessTeardown;
+	if (!owed || processSessions.size > 0 || processSessionStarts > 0) return;
+	owedProcessTeardown = undefined;
+	await runProcessTeardown(async () => {
+		// Each session's close released its own tree; what the lifecycle still holds has no session left.
+		try {
+			await AgentLifecycleManager.global().dispose({ ownedJobsEnd: owed.ownedJobsEnd });
+		} catch (error) {
+			logger.warn("Session dispose: agent lifecycle teardown failed", { error: String(error) });
+		}
+		await shutdownProcessClients();
+	});
+}
 
 let sshCleanupRegistered = false;
 
@@ -2160,7 +2235,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const extensionRoots = options.extensionRoots?.();
 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
 	const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
-	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
+	const run = () => withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
+	if ((options.taskDepth ?? 0) > 0 || options.parentTaskPrefix) return await run();
+	// A top-level start is one of the process's sessions from here: a process-wide teardown in flight ends first, and
+	// none begins while it starts.
+	while (processTeardownInFlight) await processTeardownInFlight;
+	processSessionStarts++;
+	try {
+		return await run();
+	} finally {
+		processSessionStarts--;
+		// A start that failed may have been the last thing the owed process teardown waited for.
+		await settleOwedProcessTeardown();
+	}
 }
 
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
@@ -6254,21 +6341,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		{
 			const originalDispose = session.dispose.bind(session);
-			let processClientsReleased = false;
-			// This session holds the process-wide state until its dispose starts.
+			// This session holds the process-wide state until its dispose starts, and is one of the process's top-level
+			// sessions until its dispose ends.
 			const processBinding = {};
 			if (bindsProcessState) processBoundSessions.add(processBinding);
-			let processExitDecided: boolean | undefined;
-			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+			if (agentKind === "main") processSessions.set(processBinding, resolvedAgentId);
+			const disposeOnce = async (disposeOptions?: AgentSessionDisposeOptions): Promise<void> => {
 				// The process exit is the dispose of the last session that binds process state, when it does not say it
-				// stops ({@link AgentSessionDisposeOptions.ownedJobsEnd}); only it tears process-wide state down. Every
-				// other end (a helper session's, an ACP session's close, a failed start, an SDK session closed while
-				// another top-level session goes on) leaves that state to the sessions the process goes on serving.
-				// Decided once: a repeat dispose ends the way the first did.
+				// stops ({@link AgentSessionDisposeOptions.ownedJobsEnd}). Every other end (a helper session's, an ACP
+				// session's close, a failed start, an SDK session closed while another bound session goes on) leaves
+				// the process-wide state to the sessions the process goes on serving.
 				processBoundSessions.delete(processBinding);
-				processExitDecided ??=
+				const processExit =
 					bindsProcessState && disposeOptions?.ownedJobsEnd !== "stop" && processBoundSessions.size === 0;
-				const processExit = processExitDecided;
+				// The process exit tears the process-wide state down itself only as the process's last top-level
+				// session, none starting. Otherwise it ends its own tree as any close does, and the end of the last
+				// top-level session runs the rest.
+				let tearsDownProcess = false;
 				const rootOwner = registeredAgentRef?.rootOwner;
 				try {
 					// Reject new session work (eval starts) the moment disposal
@@ -6299,30 +6388,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						} catch (error) {
 							logger.warn("Session dispose: suspending vibe workers failed", { error: String(error) });
 						}
-						if (processExit) {
+						if (processExit && isLastProcessSession(processBinding)) {
+							tearsDownProcess = true;
+							owedProcessTeardown = undefined;
 							// The process exit tears the global agent lifecycle down (park timers, adopted
 							// subagent sessions, revivers) while shared resources (kernels, MCP, LSP) are
 							// still live. Adopted agents end as this dispose says.
-							try {
-								await AgentLifecycleManager.global().dispose({ ownedJobsEnd: disposeOptions?.ownedJobsEnd });
-							} catch (error) {
-								logger.warn("Session dispose: agent lifecycle teardown failed", { error: String(error) });
-							}
+							await runProcessTeardown(async () => {
+								try {
+									await AgentLifecycleManager.global().dispose({ ownedJobsEnd: disposeOptions?.ownedJobsEnd });
+								} catch (error) {
+									logger.warn("Session dispose: agent lifecycle teardown failed", { error: String(error) });
+								}
+							});
+						} else if (processExit) {
+							owedProcessTeardown = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
 						}
 					}
 					try {
 						await originalDispose(disposeOptions);
 					} finally {
-						if (agentKind === "main" && !processExit) {
-							// The process goes on. Once the session's turn and its own jobs have stopped (and a
-							// subagent whose run they ended has finalized), release every agent of its own tree, one
-							// still running too; the lifecycle and every other session's agents go on, another
-							// top-level session's under the same id too. A session that binds process state ends its
-							// agents as its dispose ends them at the process exit, unless it says otherwise.
+						if (agentKind === "main" && !tearsDownProcess) {
+							// Once the session's turn and its own jobs have stopped (and a subagent whose run they ended
+							// has finalized), release every agent of its own tree, one still running too: those recording
+							// its root owner, and those recording none whose transcript lies in its transcript's tree or,
+							// when no other top-level session holds its id, under its id. The lifecycle and every other
+							// session's agents go on, another top-level session's under the same id too. A session that
+							// binds process state ends its agents as its dispose ends them at the process exit, unless it
+							// says otherwise.
 							try {
 								await AgentLifecycleManager.global().releaseUnder(resolvedAgentId, {
 									ownedJobsEnd: disposeOptions?.ownedJobsEnd ?? (bindsProcessState ? "shutdown" : "stop"),
 									rootOwner,
+									rootSessionFile: sessionManager.getSessionFile() ?? undefined,
+									onlyRootUnderId: isOnlyProcessSessionUnder(processBinding, resolvedAgentId),
 								});
 							} catch (error) {
 								logger.warn("Session dispose: releasing the session's agents failed", {
@@ -6333,22 +6432,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 					}
 				} finally {
-					// The tiny-model client and the Mnemopi embedding client are process singletons shared by every
-					// session: dropping their connections fails every request still in flight. Only the process exit
-					// drops them, once (a repeat dispose must not cancel requests other sessions made since), and
-					// after the session's own dispose, whose memory consolidation may still embed.
-					if (processExit && !processClientsReleased) {
-						processClientsReleased = true;
-						try {
-							await shutdownTinyTitleClient();
-						} catch (error) {
-							logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
-						}
-						try {
-							await shutdownMnemopiEmbedClient();
-						} catch (error) {
-							logger.warn("Session dispose: Mnemopi embedding client shutdown failed", { error: String(error) });
-						}
+					// The process's model clients go with the process-wide teardown, after the session's own dispose,
+					// whose memory consolidation may still embed. A top-level session started meanwhile defers them,
+					// with the rest of the teardown, to the end of the last one.
+					if (tearsDownProcess) {
+						if (isLastProcessSession(processBinding)) await runProcessTeardown(shutdownProcessClients);
+						else owedProcessTeardown = { ownedJobsEnd: disposeOptions?.ownedJobsEnd };
 					}
 					unregisterUnlessParked();
 					unsubscribeCredentialDisabled();
@@ -6362,7 +6451,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// the bridge closure past explicit dispose.
 					unsubscribeMcpNotifications = undefined;
 					unregisterMcpPostmortem = undefined;
+					processSessions.delete(processBinding);
+					await settleOwedProcessTeardown();
 				}
+			};
+			// One teardown per session: a repeat dispose gets the first one's, whatever it says, and so never ends
+			// what a session started since the first one owns.
+			let teardown: Promise<void> | undefined;
+			session.dispose = disposeOptions => {
+				teardown ??= disposeOnce(disposeOptions);
+				return teardown;
 			};
 		}
 
