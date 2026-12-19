@@ -160,19 +160,30 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 
 	let lastError: string | undefined;
 	let lastBlockedResponse: LoadPageResult | undefined;
+	// The latest error status a server answered (a refusal a rotation passed over, a 429 waited on,
+	// or an error whose body stalls): when the deadline ends the attempts before another answer,
+	// its status is the answer, not "timed out". A refusal that names its bot wall
+	// (lastBlockedResponse) still outranks it, since the wall says why the page was refused.
+	let lastRefusal: LoadPageResult | undefined;
 	let retried429 = false;
 	// Header names are case-insensitive, so a caller's header replaces ours whatever its spelling.
 	const callerHeaders = new Headers(headers);
 	// A caller's own User-Agent replaces every rotated one, so a refusal of it is final; a
-	// transport error still retries.
+	// transport error still retries while time is left.
 	const rotates = !callerHeaders.has("user-agent");
+	// One deadline for every attempt: another User-Agent can get past a refusal but not a
+	// stall, and a request that stalls until the timeout leaves no time for another. It is kept on
+	// the monotonic clock, so a wall-clock step (NTP, a suspend) neither ends it early nor stretches it.
+	const deadline = performance.now() + timeout * 1000;
 	for (let attempt = 0; attempt < USER_AGENTS.length; attempt++) {
 		if (signal?.aborted) {
 			throw new ToolAbortError();
 		}
+		const remainingMs = deadline - performance.now();
+		if (remainingMs <= 0) break;
 
 		const userAgent = USER_AGENTS[attempt];
-		const requestSignal = ptree.combineSignals(signal, timeout * 1000);
+		const requestSignal = ptree.combineSignals(signal, remainingMs);
 
 		try {
 			const requestHeaders = new Headers({
@@ -214,19 +225,30 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 						status: response.status,
 						blockedBy: headerWall,
 					};
+				} else {
+					lastRefusal = { content: "", contentType, finalUrl, ok: false, status: response.status };
 				}
 				continue;
 			}
 
-			if (response.status === 429 && !retried429) {
+			const retryAfterMs = response.status === 429 ? parseRetryAfterMs(response.headers.get("retry-after")) : 0;
+			if (response.status === 429 && !retried429 && retryAfterMs < deadline - performance.now()) {
 				// Rate limited under the last user agent: retry it once, honoring a bounded
-				// Retry-After. The wait observes the caller's signal so an Esc during the backoff
-				// does not stall for up to the full delay.
+				// Retry-After that fits in the time left (a longer one returns the 429 below at
+				// once). The wait observes the caller's signal so an Esc during the backoff does
+				// not stall for up to the full delay.
 				retried429 = true;
-				const delayMs = parseRetryAfterMs(response.headers.get("retry-after"));
+				lastRefusal = {
+					content: "",
+					contentType,
+					finalUrl,
+					ok: false,
+					status: response.status,
+					blockedBy: botWallOf(response, contentType, ""),
+				};
 				void response.body?.cancel().catch(() => {});
 				try {
-					await scheduler.wait(delayMs, { signal });
+					await scheduler.wait(retryAfterMs, { signal });
 				} catch {
 					throw new ToolAbortError();
 				}
@@ -239,6 +261,21 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 				return { content: "", contentType, finalUrl, ok: true, status: response.status, bodySkipped: true };
 			}
 
+			// An error status is the answer if its body never finishes inside the deadline, with the
+			// wall its headers name. A served response clears any older refusal, a walled one included:
+			// a page being served whose body stalls is a timeout, not the refusal another user agent got.
+			// A served page whose body proves to be a challenge is saved as a wall again below.
+			if (response.ok) lastBlockedResponse = undefined;
+			lastRefusal = response.ok
+				? undefined
+				: {
+						content: "",
+						contentType,
+						finalUrl,
+						ok: false,
+						status: response.status,
+						blockedBy: botWallOf(response, contentType, ""),
+					};
 			const responseBody = await readBodyCapped(response, maxBytes);
 			if (!responseBody) {
 				// Once a wall is known, an error under another agent only means trying the next one.
@@ -280,13 +317,18 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 				throw new ToolAbortError();
 			}
 			lastError = error instanceof Error ? error.message : String(error);
+			// The deadline ended this attempt: no time is left for another.
+			if (requestSignal?.aborted) break;
 			if (attempt === USER_AGENTS.length - 1) {
 				return lastBlockedResponse ?? { content: "", contentType: "", finalUrl: url, ok: false, error: lastError };
 			}
 		}
 	}
 
-	return { content: "", contentType: "", finalUrl: url, ok: false, error: lastError };
+	return (
+		lastBlockedResponse ??
+		lastRefusal ?? { content: "", contentType: "", finalUrl: url, ok: false, error: lastError ?? "timed out" }
+	);
 }
 
 /** Module-level Turndown instance — built lazily on first use. */
