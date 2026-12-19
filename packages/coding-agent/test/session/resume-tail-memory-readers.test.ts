@@ -8,6 +8,8 @@ import {
 	persistAppendClaim,
 	persistAppendMarker,
 } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
+import { hindsightRecallScope } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
+import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import {
 	MEMORY_ENTITIES_BEFORE_UNION,
 	MEMORY_ENTITIES_REFUSED,
@@ -25,6 +27,13 @@ import { persistRetainedThrough, toCodes } from "@oh-my-pi/pi-coding-agent/hinds
 import type { HindsightConversationTracking } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import {
+	firstTurnRecallPastBound,
+	MEMORY_RECALL_MESSAGE_TYPE,
+	persistRecall,
+	recallReducer,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import {
+	getMnemopiRecallScope,
 	loadMnemopi,
 	loadMnemopiCore,
 	MnemopiSessionState,
@@ -58,12 +67,14 @@ import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistantMessage,
 	FakeBank,
+	makeConfig,
 	Process,
 	retainScope,
 	startClock,
 	stopClock,
 	transcriptOf,
 } from "../hindsight-retain-harness";
+import { withoutCacheControl } from "../helpers/anthropic-gateway";
 import {
 	installMemoryTranscript,
 	MEMORY_STORES,
@@ -349,15 +360,19 @@ interface MnemopiProcess {
 	end(): Promise<void>;
 }
 
-function mnemopi(manager: SessionManager): MnemopiProcess {
-	const dir = directory();
-	const settings = Settings.isolated({
+/** The settings of a {@link mnemopi} state whose store is in `dir`. */
+function mnemopiSettings(dir: TempDir): Settings {
+	return Settings.isolated({
 		...settingsFor("mnemopi"),
 		"mnemopi.scoping": "global",
 		"mnemopi.dbPath": dir.join("memory.db"),
 		"mnemopi.noEmbeddings": true,
 		"mnemopi.llmMode": "none",
 	});
+}
+
+function mnemopi(manager: SessionManager, dir = directory()): MnemopiProcess {
+	const settings = mnemopiSettings(dir);
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	const session = {
 		sessionId: manager.getSessionId(),
@@ -454,6 +469,64 @@ function hindsightReader(engine: Exclude<Engine, "mnemopi">, manager: SessionMan
 		force: () => process.state.forceRetainCurrentSession(),
 		queries: () => query.mock.calls.map(([, text]) => text),
 		transcripts: () => bank.retains.map(request => request.transcript),
+	};
+}
+
+/** What a first-turn recall finds in each Hindsight bank and Mnemopi store a test fills. */
+const MEMORY = "The earlier conversation kept every stored-user question.";
+/** The text of the recall of the reader's scope in a {@link recallFenceFixture} that holds one. */
+const OWN_RECALL = "<memories>\nthe recall a full open reuses\n</memories>";
+/** The backend each engine's first-turn recall names in its counted reason ({@link firstTurnRecallPastBound}). */
+const RECALL_BACKEND = { "hindsight-last-turn": "Hindsight", mnemopi: "Mnemopi" } as const;
+
+/** {@link reader} of `engine` over `manager`, whose recall finds {@link MEMORY}. */
+async function remembering(engine: keyof typeof RECALL_BACKEND, manager: SessionManager, data: Fixture) {
+	const recalling = await reader(engine, manager, data);
+	if ("bank" in recalling) recalling.bank.recallResponse = { results: [{ id: "m", text: MEMORY }] };
+	else recalling.state.rememberScoped(MEMORY);
+	return recalling;
+}
+
+/**
+ * Five turns of `engine`'s session and a compaction that keeps turn 5 on, whose recall state fences the read of every
+ * scope on a partial open: before the cut, a third recall of another scope moves its first recall's text out of the
+ * texts a bounded state keeps, and a hidden recall message repeats that text, which only a fold from every entry
+ * places. With `ownScope`, a recall of that scope comes first, which turn 1 follows: the recall a full open reuses.
+ */
+async function recallFenceFixture(engine: Engine, ownScope?: string): Promise<Fixture> {
+	await initSettings(engine);
+	const dir = directory();
+	const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	manager.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read"] });
+	manager.appendModelChange("anthropic/claude-sonnet-4-6");
+	for (let index = 0; index < 4; index++)
+		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+	if (ownScope) persistRecall(manager, ownScope, { text: OWN_RECALL, memories: [] });
+	const turns: Fixture["turns"] = [];
+	for (const text of ["pushed out", "second", "third"]) {
+		persistRecall(manager, "another scope", { text, memories: [] });
+		turns.push(turn(manager, turns.length + 1));
+	}
+	manager.appendCustomMessageEntry(MEMORY_RECALL_MESSAGE_TYPE, "pushed out", false);
+	for (const number of [4, 5]) turns.push(turn(manager, number));
+	await manager.flush();
+	const id = manager.appendCompaction("summary before turn five", undefined, turns[4]!.user, 100);
+	await manager.flush();
+	const file = manager.getSessionFile();
+	const compaction = manager.getEntry(id);
+	if (!file || compaction?.type !== "compaction") throw new Error("Expected the stored session and its compaction");
+	const bytes = await Bun.file(file).bytes();
+	await manager.close();
+	return {
+		dir,
+		file,
+		bytes,
+		compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry,
+		turns,
+		seedText: "",
+		scope: retainScope(),
 	};
 }
 
@@ -1172,37 +1245,30 @@ describe("memory refusal and later delivery", () => {
 	}
 
 	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
-		it(`${engine} reports a refused recall without persisting a recall or changing retention state`, async () => {
+		it(`${engine} loads the history for a recall whose stream read fails, and recalls as the full open does, counted once`, async () => {
 			const data = await fixture(engine);
 			const store = await newStore({ kind: "file" });
-			const { partial } = await pair(data, store);
-			const actual = await reader(engine, partial, data);
+			const { partial, full } = await pair(data, store);
+			const reference = await remembering(engine, full, data);
+			const expected = await reference.recall(PROMPT);
+			const actual = await remembering(engine, partial, data);
 			const before = await store.storage.readText(store.target);
-			const warn = vi.spyOn(logger, "warn");
 			aroundStreams(store.storage, () => ({
 				[Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new Error("recall body temporarily absent")) }),
 			}));
-			expect(await actual.recall(PROMPT)).toBeUndefined();
-			expect(actual.queries()).toEqual([]);
-			expect(actual.state.hasRecalledForFirstTurn).toBe(false);
-			expect(actual.position()).toBe(2);
-			expect(await store.storage.readText(store.target)).toBe(before);
-			expect(
-				warn.mock.calls.some(
-					([, detail]) =>
-						isRecord(detail) &&
-						typeof detail.error === "string" &&
-						detail.error.includes("recall body temporarily absent"),
-				),
-			).toBe(true);
-			// The next turn can still be appended and delivered by the owning turn loop.
-			const next = turn(partial, 6);
-			await partial.flush();
-			expect(partial.getEntry(next.answer)).toMatchObject({
-				type: "message",
-				message: { role: "assistant", stopReason: "stop" },
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const prepared = await actual.recall(PROMPT);
+			expect(actual.queries()).toEqual(reference.queries());
+			expect(actual.queries()).toHaveLength(1);
+			expect(prepared?.context).toBe(expected?.context);
+			expect(prepared?.context).toContain(MEMORY);
+			expect(fallbacksSince(fallbacks)).toEqual({
+				[firstTurnRecallPastBound(RECALL_BACKEND[engine], memoryTranscriptReducer).message]: 1,
 			});
-			expect(partial.readReducer(memoryTranscriptReducer, {}).userTurns).toBe(6);
+			expect(partial.isHistoryLoaded()).toBe(true);
+			expect(actual.position()).toBe(2);
+			// The recall is written only when its turn commits it.
+			expect(await store.storage.readText(store.target)).toBe(before);
 		});
 	}
 
@@ -1357,6 +1423,174 @@ describe("memory refusal and later delivery", () => {
 			expect(memoryReadReasons(info.mock.calls, refusal.message)).toEqual([refusal.reason]);
 			expect(memoryReadReasons(warn.mock.calls)).toEqual([]);
 			expect(fallbacksSince(before)).toEqual({ [refusal.reason]: 1 });
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+});
+
+describe("first-turn recall over a recall state that fences on a partial open", () => {
+	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
+		it(`${engine} loads the history and recalls as the full open does, counted once`, async () => {
+			const data = await recallFenceFixture(engine);
+			expect(data.compaction.resume).toBeDefined();
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const reference = await remembering(engine, full, data);
+			const expected = await reference.recall(PROMPT);
+			const actual = await remembering(engine, partial, data);
+			expect(() => partial.readReducer(recallReducer, { scope: "a scope no recall names" })).toThrow(
+				SessionHistoryNotLoadedError,
+			);
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const prepared = await actual.recall(PROMPT);
+			expect(prepared?.context).toBe(expected?.context);
+			expect(prepared?.context).toContain(MEMORY);
+			expect(prepared?.reused).toBeUndefined();
+			expect(actual.queries()).toEqual(reference.queries());
+			expect(actual.queries()).toHaveLength(1);
+			expect(fallbacksSince(fallbacks)).toEqual({
+				[firstTurnRecallPastBound(RECALL_BACKEND[engine], recallReducer).message]: 1,
+			});
+			expect(partial.isHistoryLoaded()).toBe(true);
+		});
+	}
+
+	it("hindsight-last-turn loads the history and reuses the recall the full open reuses, counted once", async () => {
+		const scope = hindsightRecallScope(makeConfig(), { bankId: "bank" });
+		const data = await recallFenceFixture("hindsight-last-turn", scope);
+		expect(data.compaction.resume).toBeDefined();
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const reference = hindsightReader("hindsight-last-turn", full, data);
+		expect(hindsightRecallScope(reference.state.config, reference.state)).toBe(scope);
+		expect(await reference.recall(PROMPT)).toMatchObject({ context: OWN_RECALL, reused: true });
+		const actual = hindsightReader("hindsight-last-turn", partial, data);
+		expect(() => partial.readReducer(recallReducer, { scope })).toThrow(SessionHistoryNotLoadedError);
+		const fallbacks = { ...SessionManager.historyFallbacks };
+		expect(await actual.recall(PROMPT)).toMatchObject({ context: OWN_RECALL, reused: true });
+		expect(actual.queries()).toEqual([]);
+		expect(fallbacksSince(fallbacks)).toEqual({ [firstTurnRecallPastBound("Hindsight", recallReducer).message]: 1 });
+		expect(partial.isHistoryLoaded()).toBe(true);
+	});
+
+	it("mnemopi loads the history and reuses the recall the full open reuses, counted once", async () => {
+		const memoryDir = directory();
+		const scope = getMnemopiRecallScope(loadMnemopiConfig(mnemopiSettings(memoryDir), memoryDir.path()));
+		const data = await recallFenceFixture("mnemopi", scope);
+		expect(data.compaction.resume).toBeDefined();
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const reference = mnemopi(full, memoryDir).state;
+		expect(getMnemopiRecallScope(reference.config)).toBe(scope);
+		const expected = await reference.beforeAgentStartPrompt(PROMPT);
+		expect(expected).toMatchObject({ context: OWN_RECALL, reused: true });
+		const actual = mnemopi(partial, memoryDir).state;
+		const queries = vi.spyOn(actual, "collectScopedRecallResults");
+		expect(() => partial.readReducer(recallReducer, { scope })).toThrow(SessionHistoryNotLoadedError);
+		const fallbacks = { ...SessionManager.historyFallbacks };
+		const prepared = await actual.beforeAgentStartPrompt(PROMPT);
+		expect(prepared).toMatchObject({ context: OWN_RECALL, reused: true });
+		expect(prepared?.notice).toEqual(expected?.notice);
+		expect(queries).not.toHaveBeenCalled();
+		expect(fallbacksSince(fallbacks)).toEqual({ [firstTurnRecallPastBound("Mnemopi", recallReducer).message]: 1 });
+		expect(partial.isHistoryLoaded()).toBe(true);
+	});
+
+	it("Mnemopi's agent-start recall reuses from its snapshot the recall the full open reuses, counted once", async () => {
+		const memoryDir = directory();
+		const scope = getMnemopiRecallScope(loadMnemopiConfig(mnemopiSettings(memoryDir), memoryDir.path()));
+		const data = await recallFenceFixture("mnemopi", scope);
+		expect(data.compaction.resume).toBeDefined();
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const reference = mnemopi(full, memoryDir);
+		await reference.start();
+		expect(reference.state.lastRecallSnippet).toBe(OWN_RECALL);
+		const actual = mnemopi(partial, memoryDir);
+		const queries = vi.spyOn(actual.state, "collectScopedRecallResults");
+		expect(() => partial.readReducer(recallReducer, { scope })).toThrow(SessionHistoryNotLoadedError);
+		const fallbacks = { ...SessionManager.historyFallbacks };
+		await actual.start();
+		expect(actual.state.hasRecalledForFirstTurn).toBe(true);
+		expect(actual.state.lastRecallSnippet).toBe(OWN_RECALL);
+		expect(queries).not.toHaveBeenCalled();
+		expect(fallbacksSince(fallbacks)).toEqual({ [firstTurnRecallPastBound("Mnemopi", recallReducer).message]: 1 });
+		expect(partial.isHistoryLoaded()).toBe(false);
+	});
+
+	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
+		it(`${engine} reports a history load that fails, and recalls nothing`, async () => {
+			const data = await recallFenceFixture(engine);
+			const store = await newStore({ kind: "file" });
+			const { partial } = await pair(data, store);
+			const actual = await remembering(engine, partial, data);
+			const notices = vi.spyOn(actual.state.session, "emitNotice");
+			const warn = vi.spyOn(logger, "warn");
+			const load = vi.spyOn(partial, "loadHistory").mockRejectedValue(new Error("older entries unreadable"));
+			expect(await actual.recall(PROMPT)).toBeUndefined();
+			expect(load.mock.calls).toEqual([[firstTurnRecallPastBound(RECALL_BACKEND[engine], recallReducer).message]]);
+			expect(actual.queries()).toEqual([]);
+			expect(actual.state.hasRecalledForFirstTurn).toBe(false);
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const failures = warn.mock.calls.flatMap(([message, detail]) =>
+				isRecord(detail) && detail.error === "older entries unreadable" ? [message] : [],
+			);
+			if (engine === "mnemopi") {
+				expect(failures).toEqual(["Mnemopi: lifecycle hook failed"]);
+				expect(notices).not.toHaveBeenCalled();
+			} else {
+				expect(failures).toEqual(["Hindsight: recall failed to read the session's older entries"]);
+				expect(notices.mock.calls).toEqual([
+					[
+						"warning",
+						"Memory recall failed to read the session's older entries: older entries unreadable",
+						"Hindsight",
+					],
+				]);
+			}
+		});
+	}
+
+	for (const cause of ["recall state fence", "stream read failure"] as const) {
+		it(`Mnemopi's agent-start recall on a ${cause} reads the session as it was when the recall started, as the full open does`, async () => {
+			const data = cause === "recall state fence" ? await recallFenceFixture("mnemopi") : await fixture("mnemopi");
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const started = async (manager: SessionManager) => {
+				const binding = mnemopi(manager);
+				binding.state.rememberScoped(MEMORY);
+				const query = vi.spyOn(binding.state, "collectScopedRecallResults");
+				await binding.start();
+				return { state: binding.state, queries: query.mock.calls.map(([text]) => text) };
+			};
+			const reference = await started(full);
+			expect(reference.state.lastRecallSnippet).toContain(MEMORY);
+			if (cause === "stream read failure") {
+				// The turn the recall goes on beside appends its question while the recall reads.
+				aroundStreams(store.storage, () => {
+					turn(partial, 6);
+					return {
+						[Symbol.asyncIterator]: () => ({
+							next: () => Promise.reject(new Error("recall body temporarily absent")),
+						}),
+					};
+				});
+			}
+			const warn = vi.spyOn(logger, "warn");
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const actual = await started(partial);
+			expect(actual.queries).toEqual(reference.queries);
+			expect(actual.queries).toHaveLength(1);
+			expect(actual.queries.join("\n")).not.toContain("question 6:");
+			expect(actual.state.hasRecalledForFirstTurn).toBe(true);
+			expect(actual.state.lastRecallSnippet).toBe(reference.state.lastRecallSnippet);
+			const transcript = firstTurnRecallPastBound("Mnemopi", memoryTranscriptReducer).message;
+			expect(fallbacksSince(fallbacks)).toEqual(
+				cause === "recall state fence"
+					? { [firstTurnRecallPastBound("Mnemopi", recallReducer).message]: 1, [transcript]: 1 }
+					: { [transcript]: 1 },
+			);
+			expect(warn.mock.calls.filter(([message]) => message === "Mnemopi: lifecycle hook failed")).toEqual([]);
 			expect(partial.isHistoryLoaded()).toBe(false);
 		});
 	}
@@ -1614,69 +1848,88 @@ describe("Hindsight full-session retain on a real partial open: failures, a queu
 
 describe("SDK memory readers and range admission", () => {
 	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
-		it(`${engine} reports missing recall bodies while the real provider still completes the turn`, async () => {
+		it(`${engine} answers a turn's recall whose stream read fails as the full open does, and sends the full open's first request`, async () => {
 			const data = await fixture(engine);
 			const store = await newStore({ kind: "file" });
-			const { partial } = await pair(data, store);
-			const settings = Settings.isolated({
-				...settingsFor(engine),
-				"compaction.enabled": false,
-				"retry.enabled": false,
-				"hindsight.autoRetain": false,
-				"hindsight.mentalModelsEnabled": false,
-				"hindsight.mentalModelAutoSeed": false,
-				"mnemopi.autoRetain": false,
-				"mnemopi.scoping": "global",
-				"mnemopi.dbPath": directory().join("memory.db"),
-				"mnemopi.noEmbeddings": true,
-				"mnemopi.llmMode": "none",
-			});
-			const opened = await openAgentSession(store.target, data.dir.path(), store.storage, {
-				sessionManager: partial,
-				settings,
-			});
-			cleanup.push(() => opened.close());
-			expect(partial.isHistoryLoaded()).toBe(false);
-			const position = partial.readReducer(memoryTranscriptReducer, {
-				scope: data.scope,
-				metadataOnly: true,
-			}).retained;
-			const warn = vi.spyOn(logger, "warn");
+			const { partial, full } = await pair(data, store);
+			// Both opens read one Mnemopi store, one after the other: the same recall scope and the same memory.
+			const memoryDir = directory();
+			if (engine === "mnemopi") mnemopi(full, memoryDir).state.rememberScoped(MEMORY);
+			const hindsightRecall = vi
+				.spyOn(HindsightApi.prototype, "recall")
+				.mockResolvedValue({ results: [{ id: "m", text: MEMORY }] } as never);
+			const mnemopiRecall = vi.spyOn(MnemopiSessionState.prototype, "collectScopedRecallResults");
+			const queries = () => [
+				...hindsightRecall.mock.calls.map(([, query]) => query),
+				...mnemopiRecall.mock.calls.map(([query]) => query),
+			];
+			const agentStartRecalls = vi.spyOn(MnemopiSessionState.prototype, "maybeRecallOnAgentStart");
+			const firstRequest = async (manager: SessionManager) => {
+				const opened = await openAgentSession(store.target, data.dir.path(), store.storage, {
+					sessionManager: manager,
+					settings: Settings.isolated({
+						...settingsFor(engine),
+						"compaction.enabled": false,
+						"retry.enabled": false,
+						"hindsight.autoRetain": false,
+						"hindsight.mentalModelsEnabled": false,
+						"hindsight.mentalModelAutoSeed": false,
+						"mnemopi.autoRetain": false,
+						"mnemopi.scoping": "global",
+						"mnemopi.dbPath": memoryDir.join("memory.db"),
+						"mnemopi.noEmbeddings": true,
+						"mnemopi.llmMode": "none",
+					}),
+				});
+				try {
+					await opened.session.prompt(PROMPT);
+					await opened.session.waitForIdle();
+					// Mnemopi's first-turn recall here runs from its `agent_start` listener, beside the turn: it settles
+					// before the session closes.
+					await Promise.all(agentStartRecalls.mock.results.map(result => result.value));
+					expect(opened.requests).toHaveLength(1);
+					const [request] = opened.requests;
+					const state = opened.session.getHindsightSessionState() ?? opened.session.getMnemopiSessionState();
+					return {
+						// The session's disposal drops its entries, so whether it read them all is taken here.
+						historyLoaded: manager.isHistoryLoaded(),
+						answer: {
+							recall: state?.lastRecallSnippet,
+							request: {
+								system: withoutCacheControl(request!.system),
+								tools: withoutCacheControl(request!.tools),
+								messages: withoutCacheControl(request!.messages),
+							},
+						},
+					};
+				} finally {
+					await opened.close();
+				}
+			};
+			const { answer: expected } = await firstRequest(full);
+			const expectedQueries = queries();
+			expect(expectedQueries).toHaveLength(1);
+			expect(expected.recall).toContain(MEMORY);
+			// Mnemopi's `agent_start` recall lands after the first request, in a full open as in a partial one.
+			if (engine !== "mnemopi") expect(`${expected.request.system}${expected.request.messages}`).toContain(MEMORY);
+			hindsightRecall.mockClear();
+			mnemopiRecall.mockClear();
+			agentStartRecalls.mockClear();
 			aroundStreams(store.storage, () => ({
 				[Symbol.asyncIterator]: () => ({
 					next: () => Promise.reject(new Error("SDK recall body temporarily absent")),
 				}),
 			}));
-			await opened.session.prompt("Complete this new user turn despite the missing older memory.");
-			await opened.session.waitForIdle();
-			expect(opened.requests).toHaveLength(1);
-			const reply = opened.session.messages.findLast(message => message.role === "assistant");
-			expect(reply).toMatchObject({
-				role: "assistant",
-				stopReason: "stop",
-				content: [{ type: "text", text: "seen 1" }],
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const actual = await firstRequest(partial);
+			expect(actual.answer).toEqual(expected);
+			expect(queries()).toEqual(expectedQueries);
+			expect(fallbacksSince(fallbacks)).toEqual({
+				[firstTurnRecallPastBound(RECALL_BACKEND[engine], memoryTranscriptReducer).message]: 1,
 			});
-			expect(
-				partial.readReducer(memoryTranscriptReducer, { scope: data.scope, metadataOnly: true }).retained,
-			).toEqual(position);
-			expect(
-				warn.mock.calls.some(
-					([, detail]) =>
-						isRecord(detail) &&
-						typeof detail.error === "string" &&
-						detail.error.includes("SDK recall body temporarily absent"),
-				),
-			).toBe(true);
-			await partial.flush();
-			const records = (await store.storage.readText(store.target))!.split("\n").flatMap(line => {
-				try {
-					return [JSON.parse(line) as { type?: string; customType?: string }];
-				} catch {
-					return [];
-				}
-			});
-			expect(records.filter(entry => entry.type === "custom" && entry.customType === "memory_recall")).toEqual([]);
-			expect(partial.isHistoryLoaded()).toBe(false);
+			// Hindsight's recall, which the turn waits for, loads the older entries; Mnemopi's `agent_start` recall, which
+			// goes on beside the turn, reads them into its own snapshot.
+			expect(actual.historyLoaded).toBe(engine !== "mnemopi");
 		}, 120_000);
 	}
 

@@ -18,6 +18,7 @@ export function sessionReducerReader(entries: () => readonly unknown[]) {
 	}
 	return {
 		readReducer,
+		isHistoryLoaded: () => true,
 		async readReducerWindow<State, Answer, Query>(
 			reducer: SessionReducer<State, Answer, Query>,
 			query: Query,

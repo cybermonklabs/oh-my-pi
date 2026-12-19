@@ -13,6 +13,7 @@ import { isRecord, once } from "@oh-my-pi/pi-utils";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
 import { setOwnField } from "../session/cold-entries";
 import type { SessionEntry, SessionInitEntry } from "../session/session-entries";
+import type { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { pastReducerBound, type SessionReducer } from "../session/session-reducers";
 import type { MemoryBackendId } from "./types";
@@ -643,6 +644,19 @@ export const recallStateReader: SessionReducer<RecallState, RecallState, { reado
 	...recallReducer,
 	read: state => structuredClone(state),
 };
+
+/**
+ * The refusal of a first-turn recall of `backend` whose read of `reducer` a partial resume's record cannot answer, read
+ * past the record's bound instead: the older entries loaded, or read into the recall's own snapshot of the session
+ * ({@link SessionManager.readReducerBranchFallback}). Its message is what that read counts in
+ * `SessionManager.historyFallbacks`.
+ */
+export function firstTurnRecallPastBound(
+	backend: "Hindsight" | "Mnemopi",
+	reducer: { readonly id: string },
+): SessionHistoryNotLoadedError {
+	return pastReducerBound(reducer, `${backend} first-turn recall`);
+}
 
 /**
  * `entry` as the frozen recall capture of a deferred prompt restore keeps it ({@link SessionManager.captureReducerBranch}).
