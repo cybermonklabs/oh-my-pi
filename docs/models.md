@@ -494,8 +494,10 @@ this list:
   keeps the rules above this one.
 - An unlisted catalog model, or a declared model a gateway does not list, still resolves by its
   exact selector, so a person can still name it and a saved session still resumes on it; the
-  endpoint answers the request. A saved session on a model that only a gateway's list names asks
-  that gateway for its list once, when no list is cached, before it fails.
+  endpoint answers the request. Resuming a saved session at startup on a model that only a
+  gateway's list names asks that gateway for its list once, when no list is cached, before it
+  fails. Switching a running session into such a session asks nothing: it restores the model only
+  when the loaded list already names it.
 - When the provider's `api` scopes the `baseUrl` to one API, only models of that API go to the
   endpoint, and the roster covers only them. A catalog model of another API, such as the Decisions
   judge under `api: openai-completions`, keeps its vendor root and stays offered whether the

@@ -1865,21 +1865,26 @@ export function resolveSessionModelSelector(
 }
 
 /**
- * Providers that could still supply one of the saved selectors after a
- * provider-scoped refresh: a discovery-backed one (models.yml `discovery:` or
- * an extension `fetchDynamicModels`), and a built-in provider at a gateway,
- * whose list is the only account of some of its models
- * (`ModelRegistry#getSessionModelProviderId`). Disabled providers are skipped.
+ * Discovery-backed providers (models.yml `discovery:` or extension
+ * `fetchDynamicModels`) that could still supply one of the saved selectors
+ * after a provider-scoped refresh. Disabled providers are skipped. With
+ * `gatewayProviders`, which only a cold startup resume sets, a built-in
+ * provider at a gateway counts too, since its list is the only account of
+ * some of its models (`ModelRegistry#getGatewayProviderId`).
  */
 export function sessionModelDiscoveryProviders(
 	modelRegistry: ModelRegistry,
 	selectors: readonly string[],
 	disabledProviders: ReadonlySet<string>,
+	options?: { gatewayProviders?: boolean },
 ): Set<string> {
 	const providers = new Set<string>();
 	for (const selector of selectors) {
 		const parsed = parseSessionModelSelector(modelRegistry, selector);
-		const provider = parsed && modelRegistry.getSessionModelProviderId(parsed.provider);
+		const provider =
+			parsed &&
+			(modelRegistry.getDiscoveryProviderId(parsed.provider) ??
+				(options?.gatewayProviders === true ? modelRegistry.getGatewayProviderId(parsed.provider) : undefined));
 		if (provider && !disabledProviders.has(provider)) providers.add(provider);
 	}
 	return providers;

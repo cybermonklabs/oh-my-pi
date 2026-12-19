@@ -3507,16 +3507,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The saved candidates weren't in the static+cached catalog. If any
 				// belongs to a discovery-backed provider that hasn't been fetched
 				// yet (models.yml `discovery:` or extension `fetchDynamicModels`),
-				// trigger a cache-aware, provider-scoped discovery pass and retry.
-				// Only then may a candidate whose provider is gone migrate through
-				// its own `retry.fallbackChains` key; nothing else downgrades to
-				// the default role silently. The registry coalesces this with any
-				// matching request already running in the SDK's startup
-				// background refresh.
+				// or to a built-in provider whose gateway list is the only account
+				// of some of its models, trigger a cache-aware, provider-scoped
+				// discovery pass and retry. Only then may a candidate whose provider
+				// is gone migrate through its own `retry.fallbackChains` key; nothing
+				// else downgrades to the default role silently. The registry
+				// coalesces this with any matching request already running in the
+				// SDK's startup background refresh.
 				const candidateProviders = sessionModelDiscoveryProviders(
 					modelRegistry,
 					retryCandidates,
 					disabledProviderIds(settings),
+					{ gatewayProviders: true },
 				);
 				for (const selector of retryCandidates) {
 					for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {
