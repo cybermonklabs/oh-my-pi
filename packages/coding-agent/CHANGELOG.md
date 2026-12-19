@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A browser tab, JavaScript eval or computer worker that receives a close while it is still starting answers it and stops; the tab and eval workers crashed instead
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

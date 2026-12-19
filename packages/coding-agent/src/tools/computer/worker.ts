@@ -1327,7 +1327,7 @@ class Win {
 export class ComputerWorkerCore {
 	readonly #transport: ComputerWorkerTransport;
 	readonly #createSession?: NativeDesktopSessionFactory;
-	readonly #unsubscribe: () => void;
+	readonly #unsubscribe: () => void = () => {};
 	#session?: NativeDesktopSession;
 	/** In-flight lazy session creation, shared so concurrent run/capabilities requests never double-create. */
 	#sessionInit?: Promise<NativeDesktopSession>;
@@ -1350,7 +1350,11 @@ export class ComputerWorkerCore {
 	constructor(transport: ComputerWorkerTransport, createSession?: NativeDesktopSessionFactory) {
 		this.#transport = transport;
 		this.#createSession = createSession;
-		this.#unsubscribe = transport.onMessage(message => this.handle(message));
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns.
+		const unsubscribe = transport.onMessage(message => this.handle(message));
+		if (this.#closed) unsubscribe();
+		else this.#unsubscribe = unsubscribe;
 		this.#transport.send({ type: "ready" });
 	}
 
