@@ -68,7 +68,12 @@ import {
 	type ModelRefreshStrategy,
 	withoutListedModelCacheTag,
 } from "@oh-my-pi/pi-catalog/model-manager";
-import { getBundledModel, getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
+import {
+	getBundledModel,
+	getBundledModels,
+	getBundledProviders,
+	isGeneratedProvider,
+} from "@oh-my-pi/pi-catalog/models";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import {
 	getDefaultModelDiscoveryBaseUrl,
@@ -343,7 +348,8 @@ const GATEWAY_LISTING_NAMESPACES: Readonly<Record<string, readonly string[]>> = 
  * provider does not offer them there. One live Chat Completions turn through a LiteLLM gateway on
  * `medlm-large` and on `deep-research-pro-preview-12-2025` (2026-12-19) came back HTTP 200 with
  * LiteLLM's placeholder content `"None"` and no answer, where a Gemini model answered. A native
- * Gemini list that advertises `generateContent` for such a model keeps it.
+ * Gemini list that advertises `generateContent` for such a model keeps it, and so does a models
+ * config declaration of its id (`offeredGatewayRows`).
  */
 const CHAT_COMPLETIONS_NO_ANSWER_FAMILIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
 	google: ["medlm-", "deep-research-"],
@@ -431,9 +437,11 @@ const GATEWAY_LISTED_ROW_RULES: Readonly<Record<string, (model: ModelSpec<Api>) 
  * otherwise only ids of its own families. Discovery already maps a listing under the provider's own
  * prefix to its bare id (`ListingRoster`). A built-in provider at another endpoint keeps an unnamed
  * prefixed listing's listed id as its name, even where models.dev names the bare id: its
- * `unnamedListing` mark is dropped here. At a gateway a provider's own names for what it serves
- * (`GATEWAY_LISTED_ROW_RULES`) decide first, and `declared` names the ids models config declares
- * for it there, which stay whatever those names say.
+ * `unnamedListing` mark is dropped here. At a gateway a row whose id models config declares for the
+ * provider there (`declared`), under either spelling the gateway lists it by (its id, or the
+ * listed id it is sent as), is offered: the declaration says the provider serves it, as at
+ * 7cdd7604. Every other row must pass the provider's own names for what it serves
+ * (`GATEWAY_LISTED_ROW_RULES`) and be its own (`ownsGatewayListing`).
  */
 function offeredGatewayRows(
 	providerId: string,
@@ -457,12 +465,16 @@ function offeredGatewayRows(
 	}
 	const offered: ModelSpec<Api>[] = [];
 	for (const model of models) {
-		if (listedRowRule && !listedRowRule(model) && !declared.has(model.id)) continue;
+		const isDeclared =
+			gateway &&
+			(declared.has(model.id) || (model.requestModelId !== undefined && declared.has(model.requestModelId)));
 		if (
-			gateway
-				? !ownsGatewayListing(providerId, model, namespacesByName, chatCompletions)
+			!isDeclared &&
+			(gateway
+				? (listedRowRule !== undefined && !listedRowRule(model)) ||
+					!ownsGatewayListing(providerId, model, namespacesByName, chatCompletions)
 				: !providerOwnsModelId(providerId, model.id) &&
-					!(redirected && classifyModel(providerId, model.id, { lenient: true }).class === "unknown")
+					!(redirected && classifyModel(providerId, model.id, { lenient: true }).class === "unknown"))
 		) {
 			continue;
 		}
@@ -2169,8 +2181,8 @@ export class ModelRegistry {
 
 	/**
 	 * The ids models config declares for `providerId` at its configured endpoint: a declaration with
-	 * no `baseUrl` of its own, or one whose `baseUrl` is that endpoint. A listed id among them is
-	 * offered whatever the provider's names for what it serves say (`GATEWAY_LISTED_ROW_RULES`), as
+	 * no `baseUrl` of its own, or one whose `baseUrl` is that endpoint. A listed row with one of these
+	 * ids, under either spelling, is offered whatever the gateway rules say (`offeredGatewayRows`), as
 	 * at 7cdd7604; a declaration of an id the endpoint does not list adds nothing.
 	 */
 	#declaredAtEndpoint(providerId: string): ReadonlySet<string> {

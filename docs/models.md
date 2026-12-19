@@ -466,12 +466,15 @@ this list:
     one of its model families; and a bare id in no known family, unless the list also names that
     id under another vendor's namespace (`vertex_ai/medlm-large` makes `medlm-large` Google's).
     `anthropic` keeps no bare id outside its `claude-…` family. An account's namespace such as
-    `pbc/…` is never a built-in provider's: give it a models.yml entry of its own (below).
+    `pbc/…` is not a built-in provider's unless its `models` declares the id (below): give the
+    account a models.yml entry of its own (below).
   - A model declared under the provider's `models` sets that model's metadata when the gateway
     lists it, under either spelling the gateway uses for it, and is not offered when the gateway
-    does not list it: a declaration cannot add a model to the roster. A declared model whose own
-    `baseUrl` is another address is not sent to the gateway, so that list does not decide it: it
-    stays offered.
+    does not list it: a declaration cannot add a model to the roster. A declared model the gateway
+    lists is offered whatever namespace or family it is in, and whatever the two rules around this
+    one say: a declared `pbc/…`, `azure/…` or `medlm-large` id is offered. A declared model whose
+    own `baseUrl` is another address is not sent to the gateway, so that list does not decide it:
+    it stays offered.
   - A listed OpenAI id the catalog lacks is offered as a Responses chat model when it starts with
     `gpt-`, `o1`, `o3`, `o4`, `chatgpt` or `chat-latest` and is not an embedding, `whisper-`,
     `tts-`, `omni-` moderation, transcription or speech, `gpt-image-`, or realtime
@@ -480,8 +483,9 @@ this list:
     `mode` (`chat`, `responses`, `realtime`), which would be a better source than these names for
     whether a listed model can answer a chat turn. `google` reading a gateway's Chat Completions
     list (below) does not offer its MedLM (`medlm-…`) or Deep Research (`deep-research-…`)
-    models: one Chat Completions turn on each through a LiteLLM gateway came back with no answer.
-    A native Gemini list that advertises `generateContent` for them offers them.
+    models unless its `models` declares one: one Chat Completions turn on each through a LiteLLM
+    gateway came back with no answer. A native Gemini list that advertises `generateContent` for
+    them offers them.
 
   A model an extension registers for the provider is offered as the extension registers it. Every
   other provider at another endpoint, an aggregator such as `together` or `groq` whose ids name
