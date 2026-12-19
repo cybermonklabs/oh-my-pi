@@ -1968,11 +1968,15 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			{
 				const page = await fixture.browser.newPage();
 				await page.goto(`${fixture.origin}/second`);
-				const frameUrl = `chrome-extension://${await unpackedExtensionId(otherDir)}/frame.html`;
+				// A URL only this insertion has, so the wait below reads this frame's target and no other.
+				const frameUrl = `chrome-extension://${await unpackedExtensionId(otherDir)}/frame.html?insertion=${crypto.randomUUID()}`;
 				await page.evaluate(
 					`document.body.append(Object.assign(document.createElement("iframe"), { src: ${JSON.stringify(frameUrl)} }))`,
 				);
-				await page.waitForFrame(frame => frame.url() === frameUrl);
+				// Chrome refuses the attach once the browser has committed the frame: it checks each frame's last
+				// committed URL. Puppeteer's frame URL comes from the frame's own renderer (`Page.frameNavigated`) and
+				// can arrive first; the frame target's URL is the browser's, set when it has handled the commit.
+				await fixture.browser.waitForTarget(target => target.url() === frameUrl);
 				const tabId = (await secondTabId(fixture)) as number;
 				const target = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
 				const reply = await client.call("Target.attachToTarget", { targetId: target?.id, flatten: true });
