@@ -1631,7 +1631,10 @@ export class ModelRegistry {
 		this.#pendingStandardCacheProviders.clear();
 		this.#cachedAuthoritativeProviders.clear();
 		this.#replacedCacheProviders.clear();
-		this.#endpointListings.clear();
+		// `#endpointListings` stays: a cache key names one endpoint and key, and one that has a list
+		// keeps it, so no reload can make an entry wrong. It is the only record of a list fetched
+		// in this run when the cache cannot be written, and the runtime discovery a reload keeps was
+		// filtered by that list.
 		this.#runtimeDiscoveredModels = [];
 		this.#runtimeAuthoritativeProviders.clear();
 		this.#internedStaticModels.clear();

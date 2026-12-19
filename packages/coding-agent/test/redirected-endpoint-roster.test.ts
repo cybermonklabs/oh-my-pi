@@ -12,7 +12,7 @@ import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cach
 import { getBundledModel, getBundledModels, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { type ModelKind, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry, type ModelRegistryOwner } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -866,6 +866,90 @@ describe("ModelRegistry runtime discovery", () => {
 						listedWithout: HIDDEN,
 						// No list is kept anywhere, so the next failed list has none, as for the model manager.
 						failed: OFFERED,
+					});
+				} finally {
+					fs.chmodSync(tempDir, 0o755);
+				}
+			});
+
+			test("with a cache it cannot write, a list without the seed outlasts reloads and hand-offs that keep runtime discovery", async () => {
+				const { fetch } = seedGateway([OTHER_ROW]);
+				fs.chmodSync(tempDir, 0o555);
+				try {
+					const registry = newRegistry(fetch);
+					await registry.refreshProvider("openai", "online");
+					const listedWithout = seedState(registry);
+					// Registering and unregistering an unrelated provider reloads the static catalog and keeps the
+					// discovered roster; so do a registration at the same endpoint and a hand-off to another extension.
+					registry.registerProvider(
+						"seed-unrelated",
+						{ baseUrl: "https://unrelated.example/v1", ["api" + "Key"]: "k" },
+						"ext://unrelated",
+					);
+					const otherRegistered = seedState(registry);
+					registry.unregisterProvider("seed-unrelated");
+					const otherUnregistered = seedState(registry);
+					registry.registerProvider("openai", { headers: { "x-seed": "1" } }, "ext://headers-a");
+					const sameEndpoint = seedState(registry);
+					registry.registerProvider("openai", { headers: { "x-seed": "2" } }, "ext://headers-b");
+					expect({
+						cacheWritten: fs.existsSync(cacheDbPath),
+						listedWithout,
+						otherRegistered,
+						otherUnregistered,
+						sameEndpoint,
+						handedOff: seedState(registry),
+					}).toEqual({
+						cacheWritten: false,
+						listedWithout: HIDDEN,
+						otherRegistered: HIDDEN,
+						otherUnregistered: HIDDEN,
+						sameEndpoint: HIDDEN,
+						handedOff: HIDDEN,
+					});
+				} finally {
+					fs.chmodSync(tempDir, 0o755);
+				}
+			});
+
+			test("with a cache it cannot write, a mirror follows its owner's list through a move and a return", async () => {
+				const { fetch } = seedGateway([OTHER_ROW]);
+				fs.chmodSync(tempDir, 0o555);
+				try {
+					const owner = newRegistry(fetch);
+					const batches: Parameters<ModelRegistry["applyMirrorBatch"]>[0][] = [];
+					const { snapshot, unsubscribe } = owner.subscribeMirror(batch => batches.push(batch));
+					const inputs = owner.mirrorInputs();
+					// The mirror only composes here; it calls its owner for nothing.
+					const inertOwner = new Proxy({}, { get: () => () => undefined }) as ModelRegistryOwner;
+					const mirror = new ModelRegistry(owner.authStorage, inputs.modelsPath, {
+						ignoreLocalModelConfig: inputs.ignoreLocalModelConfig,
+						cacheDbPath: inputs.cacheDbPath,
+						settings: inputs.settings,
+						owner: inertOwner,
+					});
+					mirror.applyMirrorBatch(snapshot);
+					const both = async () => {
+						// The owner sends its batches from a microtask (`#scheduleMirrorFlush`).
+						await Promise.resolve();
+						for (const batch of batches.splice(0)) mirror.applyMirrorBatch(batch);
+						return { owner: seedState(owner), mirror: seedState(mirror) };
+					};
+					const cold = await both();
+					await owner.refreshProvider("openai", "online");
+					const listedWithout = await both();
+					owner.registerProvider("openai", { baseUrl: OTHER_GATEWAY }, "ext://seed-mover");
+					const moved = await both();
+					owner.clearSourceRegistrations("ext://seed-mover");
+					const returned = await both();
+					unsubscribe();
+					const offered = { owner: OFFERED, mirror: OFFERED };
+					const hidden = { owner: HIDDEN, mirror: HIDDEN };
+					expect({ cold, listedWithout, moved, returned }).toEqual({
+						cold: offered,
+						listedWithout: hidden,
+						moved: offered,
+						returned: hidden,
 					});
 				} finally {
 					fs.chmodSync(tempDir, 0o755);
