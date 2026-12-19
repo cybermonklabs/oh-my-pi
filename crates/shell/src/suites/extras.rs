@@ -1978,7 +1978,11 @@ async fn a_refused_line_is_split_through_ifne() {
 /// splits it for the program `timeout`, each piece under a `timeout` of its
 /// own, through a nested wrapper too; one argument refused alone is xargs'
 /// error. Outside a callout the refusal stays `timeout`'s: the shell's
-/// diagnostic, status 126.
+/// diagnostic, status 126. Each check is of what comes before any deadline,
+/// so no `timeout` here expires: its deadline comes only when the test
+/// creates its gate ([`crate::tools::TIMEOUT_GATE_VAR`]), which it never
+/// does. With a real limit, a line a loaded host keeps running past it was
+/// killed, and read as a line that failed (`find` exits 1, saying nothing).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_line_is_split_through_timeout() {
@@ -1988,7 +1992,9 @@ async fn a_refused_line_is_split_through_timeout() {
 	let dir = tempfile::tempdir().unwrap();
 	let words = words_past_a_full_line(dir.path());
 	let (_long, sh) = sh_at_a_long_path();
-	let mut s = session_in(dir.path(), &[]);
+	let never = dir.path().join("never");
+	let gate = (crate::tools::TIMEOUT_GATE_VAR, never.to_str().unwrap());
+	let mut s = session_in(dir.path(), &[gate]);
 	let full = assert_split_through(&mut s, &format!("{sh} {SHOW_ARGS}"), &sh, &words).await;
 	big_argument(dir.path(), full);
 	for wrapper in
@@ -2029,7 +2035,7 @@ async fn a_refused_line_is_split_through_timeout() {
 		.lines()
 		.count();
 	let pad = "x".repeat(16 * 1024);
-	let mut padded = session_in(dir.path(), &[("FIND_TEST_PAD", &pad)]);
+	let mut padded = session_in(dir.path(), &[("FIND_TEST_PAD", &pad), gate]);
 	let command = format!("find many -type f -exec timeout 5s /bin/sh {SHOW_ARGS} {{}} +");
 	let ran = run(&mut padded, &command).await;
 	assert_eq!(
