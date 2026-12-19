@@ -5,10 +5,7 @@ import {
 	importExtensionModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import {
-	MEMORY_RECALL_MESSAGE_TYPE,
-	persistRecall,
-} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { MEMORY_RECALL_MESSAGE_TYPE, persistRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";

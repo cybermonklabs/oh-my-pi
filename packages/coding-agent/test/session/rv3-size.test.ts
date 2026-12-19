@@ -628,8 +628,11 @@ describe("the record's growth with the entries before its cut and with its windo
 			);
 			// The last pair varies the window with the entries before the cut fixed. The memory transcript's state keeps
 			// no frame of a window's entries, so neither the window nor the entries before the cut change its journal,
-			// and its stored bytes stay within their stated spread.
+			// and its stored bytes stay within their stated spread. The id set and the turn-persistence filters fill
+			// with the same count of entries either way, but each session has entry ids of its own, so their
+			// compressed bytes differ by what those ids hash to, not by the window.
 			expect(wider.entriesBeforeCut).toBe(at1000.entriesBeforeCut);
+			expect(wider.idSet.count).toBe(at1000.idSet.count);
 			for (const point of [at100, at10000, wider]) {
 				expect(point.windowEntries).toBe(at1000.windowEntries);
 				expect(Math.abs(point.memory - at1000.memory)).toBeLessThanOrEqual(
@@ -643,6 +646,7 @@ describe("the record's growth with the entries before its cut and with its windo
 			expect(wider.recordBytes - at1000.recordBytes).toBeLessThanOrEqual(
 				RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES +
 					(wider.filters - at1000.filters) +
+					Math.max(0, wider.idSet.bytes - at1000.idSet.bytes) +
 					Math.max(0, wider.usage.stored - at1000.usage.stored),
 			);
 			expect(at10000.recordBytes - at1000.recordBytes).toBeLessThanOrEqual(

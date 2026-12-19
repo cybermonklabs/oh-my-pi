@@ -6,7 +6,11 @@
 #
 # Inputs, from the environment:
 #   OMP_TEST_RESUME_EXTENSIONS       the plugins' extension entries (pi-envoy, pi-legion), joined by ":" (required)
-#   OMP_TEST_REPLAY_MEMORY_SETTINGS  the pods' memory settings, a YAML file (required)
+#   OMP_TEST_REPLAY_MEMORY_SETTINGS  the pods' memory settings, a YAML file (required). The replay assumes Hindsight
+#                                    append retains at every turn's end (memory.backend hindsight, hindsight.autoRetain
+#                                    true, retainMode append, retainEveryNTurns 1), as it finds each stop's own retain
+#                                    by the append claim the turn writes: both steps refuse other settings at their
+#                                    start
 #   OMP_TEST_REPLAY_RUNS             the directory that holds each session's run directory, runs/<name> (required):
 #                                    every file derived from the session is written there
 #   OMP_TEST_REPLAY_RESULTS          where `final` saves a run of record, <results>/<label> (required by final)
@@ -27,10 +31,11 @@
 #         over the session, where if none has a card in its first request the one nearest the middle gives way to the
 #         nearest stop that has one) is resumed partial and full in a process of its own, as a full open holds the
 #         whole session; those stops are left out of the chunks. With OMP_TEST_REPLAY_ONLY, OMP_TEST_REPLAY_BOTH=1
-#         resumes each listed stop both ways. A failed process ends the run: a build made under other reducers, a
-#         build refused as not exact, a request or connection past the stand-ins, or RSS past
-#         OMP_TEST_REPLAY_RSS_LIMIT_MIB (default 6000). A full run deletes the working copy at its end
-#         (OMP_TEST_REPLAY_KEEP_WORK=1 keeps it).
+#         resumes each listed stop both ways. A failed process ends the run: one that exits non-zero or prints no
+#         passing result (a build made under other reducers, a build refused as not exact, a request or connection
+#         past the stand-ins, an error either way of a resume, a reader the two ways answered apart, RSS past
+#         OMP_TEST_REPLAY_RSS_LIMIT_MIB, default 6000). So does a run whose rows miss a stop it asked for. A full run
+#         deletes the working copy at its end (OMP_TEST_REPLAY_KEEP_WORK=1 keeps it).
 # all:    both, in that order (the default).
 # final:  a run of record: copies the export into runs/<name>/export, runs both steps on that copy, saves the logs, the
 #         rows, the build's sidecar and the summary under <results>/<label>, and deletes runs/<name> (the copy, the
@@ -64,14 +69,14 @@ mkdir -p "$scratch/work"
 # under the run directory, removed when it exits: no replay process sees a live Oh My Pi profile, its Hindsight
 # outbox, its leases or logs, nor what an earlier replay process left.
 run() {
-	test_file=$here/$1
-	log=$2
+	test=$1
+	log=$scratch/$2
 	proc=$(mktemp -d "$scratch/proc.XXXXXX")
 	mkdir -p "$proc/agent" "$proc/home" "$proc/tmp" "$proc/legion-state" "$proc/xdg" "$proc/omp"
 	if [ -n "${OMP_TEST_REPLAY_LOCK:-}" ]; then
-		set -- flock "$OMP_TEST_REPLAY_LOCK" timeout 3000 "$bun" --smol test --timeout 2900000 "$test_file"
+		set -- flock "$OMP_TEST_REPLAY_LOCK" timeout 3000 "$bun" --smol test --timeout 2900000 "$here/$test"
 	else
-		set -- timeout 3000 "$bun" --smol test --timeout 2900000 "$test_file"
+		set -- timeout 3000 "$bun" --smol test --timeout 2900000 "$here/$test"
 	fi
 	(
 		cd "$package" &&
@@ -95,24 +100,50 @@ run() {
 				HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \
 				http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \
 				"$@"
-	) 2>&1 | tee "$scratch/$log"
+		echo "$?" >"$proc/status"
+	) 2>&1 | tee "$log"
+	status=$(cat "$proc/status" 2>/dev/null)
 	rm -rf -- "$proc"
+	if [ "$status" != 0 ]; then
+		echo "stopped: $test exited with status ${status:-unknown}, see $log" >&2
+		return 1
+	fi
+	# Each file holds one test: a process that ended before bun's report, or whose test skipped, printed no " 1 pass".
+	if ! grep -Eq '^ *1 pass$' "$log" || ! grep -Eq '^ *0 fail$' "$log"; then
+		echo "stopped: $test printed no passing result, see $log" >&2
+		return 1
+	fi
 }
 
-# A failed process (changed reducers, a refused build, a request past the stand-ins, the RSS guard) ends the run.
-failed() {
+# One resume process of a chunked run, its log kept in resume.log.
+part() {
+	run resume.test.ts resume.part.log
+	part_status=$?
 	cat "$scratch/resume.part.log" >>"$scratch/resume.log"
-	if grep -q '^(fail)' "$scratch/resume.part.log"; then
-		echo "stopped: a resume process failed, see $scratch/resume.log" >&2
-		return 0
+	return $part_status
+}
+
+# The rows must hold a partial resume of each stop in $1 and a comparison of each stop in $2 (sorted, joined by ","),
+# and the last summary must count them all.
+check_rows() {
+	resumed=$(jq -r 'select(.mode == "resume" and .way == "partial") | .k' "$scratch/rows.jsonl" | sort -n | paste -sd,)
+	compared=$(jq -r 'select(.mode == "compare") | .k' "$scratch/rows.jsonl" | sort -n | paste -sd,)
+	counted=$(grep -o '{"mode":"summary".*' "$scratch/resume.log" | tail -1 | jq -r '.resumed')
+	expected=$(printf '%s\n' "$1" | tr , '\n' | grep -c .)
+	if [ "$resumed" != "$1" ] || [ "$compared" != "$2" ] || [ "$counted" != "$expected" ]; then
+		echo "stopped: rows of stops [$resumed], comparisons [$compared], a summary of ${counted:-no} resumes;" \
+			"expected [$1], [$2] and $expected" >&2
+		return 1
 	fi
-	return 1
 }
 
 resume() {
 	: >"$scratch/rows.jsonl"
+	: >"$scratch/resume.log"
 	if [ -n "${OMP_TEST_REPLAY_ONLY:-}" ]; then
-		run resume.test.ts resume.log
+		run resume.test.ts resume.log || return 1
+		asked=$(printf '%s\n' "$OMP_TEST_REPLAY_ONLY" | tr , '\n' | grep . | sort -nu | paste -sd,)
+		if [ "${OMP_TEST_REPLAY_BOTH:-}" = 1 ]; then check_rows "$asked" "$asked"; else check_rows "$asked" ""; fi
 		return
 	fi
 	total=${OMP_TEST_REPLAY_TO:-$(jq '.compactions | length' "$scratch/work/$name.jsonl.build.json")}
@@ -127,7 +158,6 @@ resume() {
 			end
 		| map(tostring) | join(",")
 	' "$scratch/work/$name.jsonl.build.json")}
-	: >"$scratch/resume.log"
 	printf '%s\n' "$stops" | tr , '\n' >"$scratch/stops"
 	first=1
 	while [ "$first" -le "$total" ]; do
@@ -135,16 +165,18 @@ resume() {
 		[ "$last" -gt "$total" ] && last=$total
 		ks=$(seq "$first" "$last" | grep -vxF -f "$scratch/stops" | paste -sd,)
 		if [ -n "$ks" ]; then
-			OMP_TEST_REPLAY_ONLY=$ks run resume.test.ts resume.part.log
-			failed && return 1
+			OMP_TEST_REPLAY_ONLY=$ks part || return 1
 		fi
 		first=$((last + 1))
 	done
+	compared_stops=
 	for k in $(printf '%s\n' "$stops" | tr , ' '); do
 		[ "$k" -le "$total" ] || continue
-		OMP_TEST_REPLAY_ONLY=$k compare_one=$k run resume.test.ts resume.part.log
-		failed && return 1
+		OMP_TEST_REPLAY_ONLY=$k compare_one=$k part || return 1
+		compared_stops="$compared_stops $k"
 	done
+	check_rows "$(seq 1 "$total" | paste -sd,)" "$(printf '%s\n' $compared_stops | grep . | sort -nu | paste -sd,)" ||
+		return 1
 	rm -f "$scratch/resume.part.log" "$scratch/stops"
 	# The working copy holds a whole session; once every stop's row is written it goes (OMP_TEST_REPLAY_KEEP_WORK=1
 	# keeps it).
@@ -191,9 +223,9 @@ save() {
 }
 
 case $step in
-build) run build.test.ts build.log ;;
-resume) resume ;;
-all) run build.test.ts build.log && resume ;;
+build) run build.test.ts build.log || exit 1 ;;
+resume) resume || exit 1 ;;
+all) { run build.test.ts build.log && resume; } || exit 1 ;;
 final)
 	label=${3:?final needs a results label}
 	: "${OMP_TEST_REPLAY_RESULTS:?names no results directory}"
@@ -208,9 +240,12 @@ final)
 	status=$?
 	source_files >"$scratch/sources.files.end"
 	sources "$scratch/sources.files.end" >"$scratch/sources.end"
-	# A source that changed during the run may make it measure two trees: exit 3 says to check what changed
-	# (sources.files.*) before the run stands.
-	cmp -s "$scratch/sources.start" "$scratch/sources.end" || { echo "sources changed during the run" >&2; status=3; }
+	# A source that changed during the run may make it measure two trees: a run that passed exits 3, so that what
+	# changed (sources.files.*) is checked before the run stands.
+	if ! cmp -s "$scratch/sources.start" "$scratch/sources.end"; then
+		echo "sources changed during the run" >&2
+		[ "$status" = 0 ] && status=3
+	fi
 	save "$label"
 	rm -rf -- "$scratch"
 	exit $status

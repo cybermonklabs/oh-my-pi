@@ -15,7 +15,9 @@ import {
 	loadExtensionFromFactory,
 	loadExtensions,
 } from "../../../src/extensibility/extensions/loader";
+import { loadHindsightConfig } from "../../../src/hindsight/config";
 import { MEMORY_ACCEPTED_UNSURE, MEMORY_REFUSED_DROPPED } from "../../../src/hindsight/memory-transcript";
+import { cfgMemoryBackend } from "../../../src/memory-backend/settings";
 import { carryRulesDigest } from "../../../src/session/cold-entry-policy";
 import { type AnySessionReducer, sessionReducersDigest } from "../../../src/session/session-reducers";
 import { EventBus } from "../../../src/utils/event-bus";
@@ -25,6 +27,9 @@ export const PLUGINS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path
 
 /** The directory that holds every plugin's package: frames under it are named from it. */
 export const PLUGIN_ROOT = packagesRoot(PLUGINS);
+
+/** This package's root: frames under it are named from it. */
+export const PACKAGE_ROOT = `${path.resolve(import.meta.dir, "..", "..", "..")}${path.sep}`;
 
 /** The deepest directory holding each plugin's package; a plugin's entry lies in `<package>/extensions/`. */
 function packagesRoot(files: readonly string[]): string {
@@ -176,6 +181,31 @@ export function podSettings(): Record<string, unknown> {
 export async function initSettings(agentDir: string): Promise<void> {
 	fs.mkdirSync(agentDir, { recursive: true });
 	await Settings.init({ agentDir, inMemory: true, overrides: podSettings() });
+	assertAppendRetains();
+}
+
+/**
+ * Refuses settings other than the ones the replay is written for: Hindsight retaining in append mode at every turn's
+ * end. resume.test.ts finds each stop's own retain by the append claim the turn writes, so under any other settings
+ * every stop would fail as a turn whose retain never reached the bank; the run fails once, at its start, instead.
+ */
+function assertAppendRetains(): void {
+	const config = loadHindsightConfig(Settings.instance);
+	const settings: [string, unknown, unknown][] = [
+		["memory.backend", cfgMemoryBackend.get(Settings.instance), "hindsight"],
+		["hindsight.autoRetain", config.autoRetain, true],
+		["hindsight.retainMode", config.retainMode, "append"],
+		["hindsight.retainEveryNTurns", config.retainEveryNTurns, 1],
+	];
+	const wrong = settings
+		.filter(([, value, wanted]) => value !== wanted)
+		.map(([id, value, wanted]) => `${id} is ${JSON.stringify(value)}, not ${JSON.stringify(wanted)}`);
+	if (wrong.length > 0) {
+		throw new Error(
+			`the replay assumes Hindsight append retains at every turn's end, and the memory settings ` +
+				`(OMP_TEST_REPLAY_MEMORY_SETTINGS) differ: ${wrong.join("; ")}`,
+		);
+	}
 }
 
 /**

@@ -5,8 +5,9 @@
 // build reads the lines where the working copy puts them, and its ranges are sealed against those positions as the
 // manager seals a record it writes. The source is read once, through a view that writes nothing back; the copy is
 // streamed. Beside the copy it writes `<work>.build.json` (offsets and record sizes, for resume.test.ts) and
-// `<work>.ids` (entry ids in file order). Prints one build row per compaction and a summary: sizes, counts, times and
-// ids only, never the session's text. With no export named, the test skips; run.sh names every input.
+// `<work>.ids` (each entry's id and the start of its line in the copy, tab-separated, in file order). Prints one build
+// row per compaction and a summary: sizes, counts, times and ids only, never the session's text. With no export
+// named, the test skips; run.sh names every input.
 import { it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -737,7 +738,7 @@ it.skipIf(!EXPORT)(
 			}
 		}
 		const sidecar = sidecarOf(work);
-		fs.writeFileSync(sidecar.ids, entries.map(entry => entry.id).join("\n"));
+		fs.writeFileSync(sidecar.ids, entries.map(entry => `${entry.id}\t${placed.get(entry.id)!.start}`).join("\n"));
 		fs.writeFileSync(
 			sidecar.build,
 			JSON.stringify({

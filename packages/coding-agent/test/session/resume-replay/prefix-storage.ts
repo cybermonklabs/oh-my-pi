@@ -66,13 +66,18 @@ export class PrefixStorage extends FileSessionStorage {
 	#tailJoined: Buffer | undefined;
 	#replaced: Buffer | undefined;
 	#fd: number;
+	/** Stored lines the view serves with other bytes of the same length, by where they start. */
+	readonly #overlays: readonly { start: number; bytes: Buffer }[];
 
-	constructor(file: string, end: number) {
+	constructor(file: string, end: number, overlays: readonly { start: number; bytes: Buffer }[] = []) {
 		super();
 		this.file = path.resolve(file);
 		this.#stat = fs.statSync(this.file);
 		if (end > this.#stat.size) throw new Error(`view end ${end} is past ${this.file}'s ${this.#stat.size} bytes`);
+		if (overlays.some(line => line.start + line.bytes.length > end))
+			throw new Error("an overlay passes the view's end");
 		this.end = end;
+		this.#overlays = overlays;
 		this.#fd = fs.openSync(this.file, "r");
 	}
 
@@ -107,6 +112,11 @@ export class PrefixStorage extends FileSessionStorage {
 			const n = fs.readSync(this.#fd, out, filled, fromFile - from - filled, from + filled);
 			if (n === 0) throw new Error(`${this.file} ended before the view's ${this.end} bytes`);
 			filled += n;
+		}
+		for (const line of this.#overlays) {
+			const at = Math.max(from, line.start);
+			const until = Math.min(fromFile, line.start + line.bytes.length);
+			if (at < until) line.bytes.copy(out, at - from, at - line.start, until - line.start);
 		}
 		if (to > this.end) {
 			const tail = this.#tailBuffer();

@@ -10,7 +10,9 @@
 // at the session (harness input), so that pi-envoy's own take read runs; there the take and card-time reads are
 // asserted (card times only where the first request holds a card). Every request is answered in-process (the model
 // gateway, Dispatch, the recorded Hindsight server); any other request, and every socket and name lookup, is refused
-// before anything is sent and fails the run.
+// before anything is sent and fails the run. The memory settings must make Hindsight retain in append mode at every
+// turn's end, as the pods' do: each stop's own retain is found by the append claim its turn writes, so the run refuses
+// other settings at its start (common.ts) rather than failing every stop.
 //
 // Per compaction it prints one row: the record (bytes, or why the build left it out), the open (partial or full),
 // every load of entries before the cut, whatever started it, by kind (the open's: a full-path open, or a fence or hook
@@ -22,11 +24,12 @@
 // of the session manager that moved; then a summary. Sizes, counts, times, ids and digests only, never the session's
 // text. Only the partial run counts; a guard's or this tool's load, or one nothing covers, fails the run.
 // OMP_TEST_REPLAY_ONLY (compaction numbers joined by ",") limits the resumes. With OMP_TEST_REPLAY_BOTH=1, or at the
-// stops OMP_TEST_REPLAY_COMPARE lists, each stop is resumed twice, partial and full (the reference, which folds every
-// entry), under one fixed clock and one id sequence, and a compare row says, reader by reader, whether the two
-// answered alike (digests and JSON paths only, never values). With no export named, the test skips.
+// stops OMP_TEST_REPLAY_COMPARE lists, each stop is resumed twice, partial and full (the reference: every resume
+// record left out, so every reducer folds every entry), under one fixed clock and one id sequence, and a compare row
+// says, reader by reader, whether the two answered alike (digests and JSON paths only, never values). An error either
+// way, a reader the two ways did not answer alike, or a stop asked for without its row fails the run. With no export
+// named, the test skips.
 import { it, setSystemTime, spyOn, vi } from "bun:test";
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -77,6 +80,7 @@ import {
 	maxRssMiB,
 	moved,
 	netViolations,
+	PACKAGE_ROOT,
 	PLUGIN_ROOT,
 	PLUGINS,
 	refusalOf,
@@ -85,6 +89,17 @@ import {
 	sidecarOf,
 	subprocesses,
 } from "./common";
+import {
+	canonical,
+	compareAnswers,
+	type GatedRow,
+	gateFailures,
+	referenceView,
+	type StoredCompactions,
+	storedCompactions,
+	withoutRecordsAtEntries,
+} from "./compare";
+import { callFrames, type EntryFence, FenceLedger, fenceCaller } from "./fences";
 import { admissionRefusal, tailRefusal } from "./open-refusal";
 import { type PreCutRead, PrefixStorage, type ViewReads } from "./prefix-storage";
 
@@ -97,8 +112,6 @@ const rowsFile = process.env.OMP_TEST_REPLAY_OUT;
 const only = new Set((process.env.OMP_TEST_REPLAY_ONLY ?? "").split(",").filter(Boolean).map(Number));
 const PROMPT = "Continue.";
 const STEP_BOUND_MS = Number(process.env.OMP_TEST_REPLAY_STEP_BOUND_MS ?? 300_000);
-/** This package's root: frames under it are named from it. */
-const PACKAGE_ROOT = `${path.resolve(import.meta.dir, "..", "..", "..")}${path.sep}`;
 
 interface BuildSidecar {
 	sessionId: string;
@@ -131,6 +144,9 @@ interface HistoryLoad {
 	newPeakMiB?: number;
 	error?: string;
 }
+
+/** What getEntry's fence names: a load asked for under it is no other cause's. */
+const ENTRY_FENCE = "read an entry before the newest compaction's cut";
 
 /** The reasons `SessionManager.admitHistory` loads for: after a partial open, either fails the run. */
 const GUARD_LOADS: Record<string, true> = {
@@ -191,9 +207,16 @@ const tracker = {
 	storage: undefined as PrefixStorage | undefined,
 	loads: [] as HistoryLoad[],
 	windows: [] as WindowRead[],
-	entryFences: {} as Record<string, number>,
+	/** The getEntry fences of this stop and what each led to, and the window reads under way, innermost last. */
+	fenceLedger: new FenceLedger(),
+	openWindows: [] as object[],
 	logs: {} as Record<string, number>,
-	older: (_id: string) => false,
+	/** Where the export holds the entry an id names, against this stop's open (set per stop). */
+	placeOf: (_id: string): Pick<EntryFence, "place" | "entry"> => ({ place: "absent", entry: null }),
+	cutStart: 0,
+	/** Each "retain failed" line Hindsight logged in this stop, and what each one settles (set per stop). */
+	retainFailures: [] as { phase: string; message: string; error: string }[],
+	retainFailed: () => {},
 	fenceMark: {} as Record<string, number>,
 	/** Closes the current phase's time and counters and opens `next` (set per resume). */
 	enter: (_next: string) => {},
@@ -214,6 +237,8 @@ const tracker = {
 	loadDepth: 0,
 	windowDepth: 0,
 	preCut: emptyPreCut(),
+	/** The session's compaction entries, which a reader's answer holding one at an entry position compares without. */
+	compactions: new Map() as StoredCompactions,
 };
 
 /**
@@ -299,6 +324,33 @@ function lineAt(file: string, line: { start: number; bytes: number }): Record<st
 	}
 }
 
+/**
+ * The operations of the Hindsight append claims among `appended` (the lines a stop wrote) whose window ends at an entry
+ * written before the claim in the same stop: the claims of the replayed turn. A claim names its window's last entry
+ * and its operation as UTF-16 code units.
+ */
+function turnOperations(appended: readonly string[]): Set<string> {
+	const text = (codes: unknown) =>
+		Array.isArray(codes) && codes.every(code => typeof code === "number") ? String.fromCharCode(...codes) : undefined;
+	const written = new Set<string>();
+	const operations = new Set<string>();
+	for (const line of appended) {
+		const entry: unknown = JSON.parse(line);
+		const data: unknown = Reflect.get(Object(entry), "data");
+		if (
+			Reflect.get(Object(entry), "type") === "custom" &&
+			Reflect.get(Object(entry), "customType") === "hindsight_append_pending"
+		) {
+			const last = text(Reflect.get(Object(data), "lastEntryCodes"));
+			const operation = text(Reflect.get(Object(data), "operationCodes"));
+			if (last !== undefined && operation !== undefined && written.has(last)) operations.add(operation);
+		}
+		const id: unknown = Reflect.get(Object(entry), "id");
+		if (typeof id === "string") written.add(id);
+	}
+	return operations;
+}
+
 const plain = (reads: ViewReads | undefined): ViewReads =>
 	reads ? { ...reads } : { ranges: 0, rangeBytes: 0, streams: 0, streamBytes: 0, texts: 0, textBytes: 0 };
 
@@ -335,7 +387,7 @@ function shapeOf(query: unknown): string {
 		.join(",");
 }
 
-/** The two frames that called the wrapped getEntry, with this package's and the plugins' roots cut from their paths. */
+/** The two frames that called the wrapped method, with this package's and the plugins' roots cut from their paths. */
 function callerOf(stack: string | undefined): string {
 	const frames = (stack ?? "")
 		.split("\n")
@@ -354,14 +406,25 @@ function callerOf(stack: string | undefined): string {
 	return frames.join(" < ");
 }
 
-/** Counts each log line the product writes, by level and message, with the reducer and reason it names. */
+/**
+ * Counts each log line the product writes, by level and message, with the reducer and reason it names, and keeps each
+ * "retain failed" line of Hindsight's with its error: Hindsight logs and swallows a retain's untyped failure.
+ */
 function countLogs(level: string) {
-	return ((message: unknown, details?: { reducer?: unknown; reason?: unknown }) => {
+	return ((message: unknown, details?: { reducer?: unknown; reason?: unknown; error?: unknown }) => {
 		if (!tracker.active) return;
 		const named =
 			typeof details?.reducer === "string" ? ` [${details.reducer}: ${String(details.reason ?? "")}]` : "";
 		const key = `${level} ${tracker.phase}: ${String(message).slice(0, 140)}${named.slice(0, 220)}`;
 		tracker.logs[key] = (tracker.logs[key] ?? 0) + 1;
+		if (/^Hindsight: (auto-retain|forced retain) failed$/.test(String(message))) {
+			tracker.retainFailures.push({
+				phase: tracker.phase,
+				message: String(message),
+				error: String(details?.error ?? "").slice(0, 300),
+			});
+			tracker.retainFailed();
+		}
 	}) as typeof logger.warn;
 }
 
@@ -406,7 +469,12 @@ function instrument(): void {
 	const load = manager.loadHistory!;
 	const loading = new WeakSet<object>();
 	manager.loadHistory = function (this: SessionManager, ...args: unknown[]) {
-		if (!tracker.active || this.isHistoryLoaded() || loading.has(this)) return load.apply(this, args);
+		if (!tracker.active) return load.apply(this, args);
+		const frames = callFrames();
+		if (this.isHistoryLoaded() || loading.has(this)) {
+			tracker.fenceLedger.loadCalled(frames, this.isHistoryLoaded() ? "loaded" : "join", false, true);
+			return load.apply(this, args);
+		}
 		loading.add(this);
 		const record: HistoryLoad = {
 			phase: tracker.phase,
@@ -416,6 +484,11 @@ function instrument(): void {
 		};
 		tracker.fenceMark = { ...SessionManager.historyFenceHits.byOperation };
 		tracker.loads.push(record);
+		// Something other than a getEntry fence asked for the load: a reducer's fence since the last load, or a reason.
+		const explained =
+			Object.keys(record.after).some(fenced => !fenced.includes(ENTRY_FENCE)) ||
+			(record.reason !== null && !record.reason.includes(ENTRY_FENCE));
+		tracker.fenceLedger.loadCalled(frames, "start", Object.hasOwn(OPEN_PHASES, record.phase), explained);
 		const peak = maxRssMiB();
 		const started = performance.now();
 		tracker.loadDepth++;
@@ -455,6 +528,8 @@ function instrument(): void {
 				reducer: String(Reflect.get(Object(args[0]), "id") ?? "?"),
 				query: shapeOf(args[1]),
 			};
+			tracker.fenceLedger.windowStarted(record, callFrames());
+			tracker.openWindows.push(record);
 			try {
 				const answer = await read.apply(this, args);
 				if (tracker.phase === "append") record.appendRead = appendReadOf(args[1], answer);
@@ -464,6 +539,7 @@ function instrument(): void {
 				throw error;
 			} finally {
 				tracker.windowDepth--;
+				tracker.openWindows.splice(tracker.openWindows.lastIndexOf(record), 1);
 				record.ms = Math.round(performance.now() - started);
 				record.reads = readsSince(reads, plain(tracker.storage?.reads));
 				record.fallbacks = moved(fallbacks, SessionManager.historyFallbacks);
@@ -475,6 +551,11 @@ function instrument(): void {
 				record.rssMiB = rssMiB();
 				record.newPeakMiB = maxRssMiB() - peak;
 				tracker.windows.push(record as WindowRead);
+				tracker.fenceLedger.windowEnded(
+					record,
+					Object.keys(record.fallbacks).length > 0 || record.wholeBytes > 0,
+					record.reducer ?? "?",
+				);
 			}
 		};
 	}
@@ -484,8 +565,14 @@ function instrument(): void {
 			return getEntry.apply(this, args);
 		} catch (error) {
 			if (tracker.active && error instanceof SessionHistoryNotLoadedError) {
-				const key = `${tracker.older(String(args[0])) ? "older" : "absent"} ${callerOf(new Error().stack)}`;
-				tracker.entryFences[key] = (tracker.entryFences[key] ?? 0) + 1;
+				const id = String(args[0]);
+				const frames = callFrames();
+				tracker.fenceLedger.met(
+					error,
+					{ phase: tracker.phase, ...fenceCaller(frames), id, ...tracker.placeOf(id), cutStart: tracker.cutStart },
+					frames,
+					tracker.loadDepth > 0,
+				);
 			}
 			throw error;
 		}
@@ -573,15 +660,20 @@ function pluginRequestReads(reducers: Map<string, AnySessionReducer>, current: (
 				const reducer = reducers.get(id);
 				if (!reducer) continue;
 				tracker.enter(`plugin:${name}`);
+				const key = `turn:plugin:${name}`;
+				const read = () => manager.readReducer(reducer as never, query as never);
 				try {
-					keep(`turn:plugin:${name}`, manager.readReducer(reducer as never, query as never));
-				} catch (error) {
-					if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded()) {
-						tracker.logs[`error plugin:${name}: ${String(error).slice(0, 160)}`] = 1;
-						continue;
+					try {
+						keep(key, read());
+					} catch (error) {
+						if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded()) throw error;
+						await manager.loadHistory(`replay stand-in: ${id}`);
+						keep(key, read());
 					}
-					await manager.loadHistory(`replay stand-in: ${id}`);
-					keep(`turn:plugin:${name}`, manager.readReducer(reducer as never, query as never));
+				} catch (error) {
+					// Kept as the answer, so that a read that throws both ways fails the comparison rather than leaving it out.
+					keep(key, { threw: String(error).slice(0, 160) });
+					tracker.logs[`error plugin:${name}: ${String(error).slice(0, 160)}`] = 1;
 				}
 			}
 			tracker.enter(resumed);
@@ -632,7 +724,37 @@ function missingReaders(runs: Record<string, Record<string, number>>): string[] 
 	);
 }
 
-/** The answers of the readers a resumed role makes, at `stage`; a read past a bound is kept as its reason. */
+/**
+ * The readers whose read takes a query the product builds where it reads them (a scope, a cut, keys, card events,
+ * messages): {@link captureReads} has none to give them, and with none each throws alike both ways, so they are left
+ * out of its verdicts and every compare row and summary lists them as not compared. A comparison stop compares them
+ * only where their real reads reach the compared output (the first request, the recall, the retains, the markers, the
+ * written entries, and pi-legion.controller-records through the stand-in's read with the request's messages), and
+ * some may not run at a stop at all: core.subagent-irc-rosters reads on a subagent's warm revive, and
+ * core.prompt-hold-writes only while a prompt rebuild is held.
+ */
+const QUERY_READERS: Record<string, true> = {
+	"core.date-cwd-placements": true,
+	"core.memory-recall": true,
+	"core.memory-transcript": true,
+	"core.prompt-hold-writes": true,
+	"core.subagent-irc-rosters": true,
+	"core.turn-persistence": true,
+	"core.vibe-lifecycle": true,
+	"pi-envoy.answers": true,
+	"pi-envoy.answers-takes": true,
+	"pi-envoy.card-reads": true,
+	"pi-envoy.card-times": true,
+	"pi-envoy.command-receipts": true,
+	"pi-envoy.handled-attempts": true,
+	"pi-envoy.user-turn-origins": true,
+	"pi-legion.controller-records": true,
+};
+
+/**
+ * The answers of the readers a resumed role makes, at `stage`; a read past a bound is kept as its reason, and any other
+ * error as what it threw, which never compares equal.
+ */
 function captureReads(
 	manager: SessionManager,
 	session: AgentSession,
@@ -654,61 +776,16 @@ function captureReads(
 	take("context", () => manager.buildSessionContext());
 	take("usage", () => manager.getUsageStatistics());
 	take("todo", () => session.getTodoPhases());
-	for (const reducer of reducers) take(reducer.id, () => manager.readReducer(reducer as never, undefined as never));
-}
-
-/**
- * An entry id the resume itself wrote under the comparison's counted ids (`crypto.randomUUID().slice(-8)` in
- * `generateId`, the counter starting at 0x100000): the two ways write the same entries in the same order, but can draw
- * a different number of ids before them, so such ids compare by their order of first appearance.
- */
-const RESUME_ID = /^001[0-9a-f]{5}$/;
-
-/** `value` as JSON with sorted keys, maps and sets as arrays: two answers alike give one text. */
-function canonical(value: unknown): string {
-	const written = new Map<string, string>();
-	const named = (id: string) => {
-		if (!RESUME_ID.test(id)) return id;
-		if (!written.has(id)) written.set(id, `written#${written.size}`);
-		return written.get(id)!;
-	};
-	return (
-		JSON.stringify(value, (key, item: unknown) => {
-			// A reply's timing fields are measured, not read: no two runs give them alike.
-			if (key === "duration" || key === "ttft") return undefined;
-			if (item instanceof Map) return [...item.entries()];
-			if (item instanceof Set) return [...item.values()];
-			if (typeof item === "string") return named(item);
-			// An id as its UTF-16 code units, as Hindsight's records keep it.
-			if (Array.isArray(item) && item.length === 8 && item.every(code => typeof code === "number")) {
-				const id = String.fromCharCode(...item);
-				if (RESUME_ID.test(id)) return named(id);
-			}
-			if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-				return Object.fromEntries(
-					Object.entries(item)
-						.map(([name, field]) => [named(name), field] as const)
-						.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-				);
-			}
-			return item;
-		}) ?? "null"
-	);
-}
-
-/** Where two canonical answers part, as JSON paths whose long keys are hashed: no value of the session is named. */
-function diffPaths(a: unknown, b: unknown, at: string, out: string[]): void {
-	if (out.length >= 6 || JSON.stringify(a) === JSON.stringify(b)) return;
-	if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
-		if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length)
-			out.push(`${at}: length ${a.length} vs ${b.length}`);
-		for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
-			const shown = key.length > 24 ? `#${createHash("sha256").update(key).digest("hex").slice(0, 8)}` : key;
-			diffPaths(Reflect.get(a, key), Reflect.get(b, key), `${at}.${shown}`, out);
-		}
-		return;
+	for (const reducer of reducers) {
+		if (Object.hasOwn(QUERY_READERS, reducer.id)) continue;
+		take(reducer.id, () =>
+			withoutRecordsAtEntries(
+				reducer.id,
+				manager.readReducer(reducer as never, undefined as never),
+				tracker.compactions,
+			),
+		);
 	}
-	out.push(`${at}: ${a === null ? "null" : typeof a} vs ${b === null ? "null" : typeof b}`);
 }
 
 /**
@@ -719,47 +796,20 @@ function keep(key: string, answer: unknown): void {
 	tracker.answers[key] = canonical(answer);
 }
 
-const pastBound = (answer: string | undefined) => answer?.startsWith('{"pastBound":') === true;
-
-/** Reader by reader: equal, where they differ, or which way read past a bound or did not answer. */
-function compareAnswers(partial: Record<string, string>, full: Record<string, string>) {
-	const readers: Record<string, string> = {};
-	const paths: Record<string, string[]> = {};
-	const digests: Record<string, { partial: string; full: string }> = {};
-	const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
-	for (const key of [...new Set([...Object.keys(partial), ...Object.keys(full)])].sort()) {
-		if (!Object.hasOwn(partial, key) || !Object.hasOwn(full, key)) {
-			readers[key] = Object.hasOwn(partial, key) ? "partial only" : "full only";
-			continue;
-		}
-		if (pastBound(partial[key]) || pastBound(full[key])) {
-			readers[key] = `past bound (${pastBound(partial[key]) ? "partial" : "full"})`;
-			continue;
-		}
-		const a = partial[key]!;
-		const b = full[key]!;
-		if (a === b) {
-			readers[key] = "equal";
-			continue;
-		}
-		readers[key] = "differ";
-		const out: string[] = [];
-		diffPaths(JSON.parse(a), JSON.parse(b), key, out);
-		paths[key] = out;
-		digests[key] = { partial: digest(a), full: digest(b) };
-	}
-	const counts: Record<string, number> = {};
-	for (const verdict of Object.values(readers)) counts[verdict] = (counts[verdict] ?? 0) + 1;
-	return { counts, differ: Object.keys(paths), readers, paths, digests };
-}
-
 it.skipIf(!EXPORT)(
 	"resumes at every compaction",
 	async () => {
 		const sidecar = sidecarOf(work);
 		const build = JSON.parse(fs.readFileSync(sidecar.build, "utf8")) as BuildSidecar;
-		const ids = fs.readFileSync(sidecar.ids, "utf8").split("\n");
-		const order = new Map(ids.map((id, at) => [id, at]));
+		// Each entry of the export by id: its index in file order and the start of its line in the working copy.
+		const exported = new Map<string, { index: number; start: number }>();
+		for (const [index, line] of fs.readFileSync(sidecar.ids, "utf8").split("\n").entries()) {
+			const [id, start] = line.split("\t");
+			if (!id || start === undefined)
+				throw new Error(`${sidecar.ids} holds no line starts: run the build step again`);
+			exported.set(id, { index, start: Number(start) });
+		}
+		tracker.compactions = storedCompactions(work, build.compactions);
 		guardNetwork();
 		assertUnderRunDir({ work, agentDir, cwd: cwdRoot });
 		await initSettings(agentDir);
@@ -880,7 +930,13 @@ it.skipIf(!EXPORT)(
 					const byPhase = (tracker.readerRuns[reducer.id] ??= {});
 					byPhase[tracker.phase] = (byPhase[tracker.phase] ?? 0) + 1;
 				}
-				return read(...args);
+				try {
+					return read(...args);
+				} catch (error) {
+					// A getEntry fence's error leaving a reader inside a window is what the window's fallback answers.
+					if (tracker.active) tracker.fenceLedger.escaped(error, tracker.openWindows.at(-1));
+					throw error;
+				}
 			}) as typeof reducer.read;
 		}
 		// The time of the memory-transcript steps that read a cold message body back (`memoryTranscriptTextReads`): what
@@ -913,9 +969,8 @@ it.skipIf(!EXPORT)(
 			const prefixEntries = compaction.index + 1;
 			const answersByWay: Record<string, Record<string, string>> = {};
 			for (const way of ways) {
-				const storage = new PrefixStorage(work, end);
-				// A view that cannot read from an offset: the open reads every entry, as it does on memory storage.
-				if (way === "full") Object.defineProperty(storage, "readChunks", { value: undefined });
+				// The partial way reads the stored bytes; the full way is the reference the partial answers must equal.
+				const storage = way === "full" ? referenceView(work, end, build.compactions) : new PrefixStorage(work, end);
 				tracker.storage = storage;
 				storage.cut = compaction.cutStart ?? 0;
 				storage.onPreCut = filePreCut;
@@ -924,7 +979,9 @@ it.skipIf(!EXPORT)(
 				tracker.windowDepth = 0;
 				tracker.loads = [];
 				tracker.windows = [];
-				tracker.entryFences = {};
+				tracker.fenceLedger = new FenceLedger();
+				tracker.openWindows = [];
+				tracker.retainFailures = [];
 				tracker.logs = {};
 				tracker.timeline = [];
 				tracker.answers = {};
@@ -942,7 +999,19 @@ it.skipIf(!EXPORT)(
 				tracker.inventTarget = ways.length > 1;
 				// Each way's first model reply is the stub's first: its id and text then match between the ways.
 				modelRequests = 0;
-				tracker.older = id => (order.get(id) ?? Number.POSITIVE_INFINITY) < prefixEntries;
+				tracker.cutStart = compaction.cutStart ?? 0;
+				tracker.placeOf = id => {
+					const entry = exported.get(id) ?? null;
+					const place =
+						entry === null
+							? "absent"
+							: entry.start < tracker.cutStart
+								? "before the cut"
+								: entry.start < end
+									? "from the cut on"
+									: "after the stop";
+					return { place, entry };
+				};
 				tracker.fenceMark = { ...SessionManager.historyFenceHits.byOperation };
 				tracker.started = performance.now();
 				// The two ways of a stop run under one fixed clock and one id sequence, so that their answers compare. A single
@@ -1006,6 +1075,60 @@ it.skipIf(!EXPORT)(
 				let manager: SessionManager | undefined;
 				let session: AgentSession | undefined;
 				const bank = new FakeBank();
+				// The turn's retain: a request for a claim this stop wrote for a window ending at an entry this stop wrote.
+				// Hindsight finishes an older unfinished claim before it builds the turn's window, and such a resend, like
+				// any other document's write, is kept apart and never stands for the turn's retain.
+				const turnRetain = {
+					requests: 0,
+					settled: "none" as "none" | "resolved" | "rejected",
+					error: undefined as string | undefined,
+				};
+				const otherRetains: {
+					operationId: string | undefined;
+					documentId: string | undefined;
+					updateMode: string | undefined;
+					settled: string;
+				}[] = [];
+				// Settles once the turn's retain settles at the stand-in bank, or Hindsight logs a retain failure.
+				const turnRetainSettled = Promise.withResolvers<void>();
+				tracker.retainFailed = () => turnRetainSettled.resolve();
+				const sendRetain = bank.retain.bind(bank);
+				bank.retain = (bankId, transcript, options) => {
+					const operation: unknown = Reflect.get(Object(options), "operationId");
+					const operationId = typeof operation === "string" ? operation : undefined;
+					const sent = sendRetain(bankId, transcript, options);
+					if (operationId !== undefined && turnOperations(storage.appended).has(operationId)) {
+						turnRetain.requests++;
+						sent.then(
+							() => {
+								turnRetain.settled = "resolved";
+								turnRetainSettled.resolve();
+							},
+							(error: unknown) => {
+								turnRetain.settled = "rejected";
+								turnRetain.error = String(error).slice(0, 300);
+								turnRetainSettled.resolve();
+							},
+						);
+					} else {
+						const other = {
+							operationId,
+							documentId: options?.documentId,
+							updateMode: options?.updateMode,
+							settled: "none",
+						};
+						otherRetains.push(other);
+						sent.then(
+							() => {
+								other.settled = "resolved";
+							},
+							() => {
+								other.settled = "rejected";
+							},
+						);
+					}
+					return sent;
+				};
 				// The bank keeps the document text, and every operation a write sent before this process (the writes the
 				// session's records name) reads as completed, as the real bank answers them once they ran: a resumed writer that
 				// asks about the one it left open learns that it landed.
@@ -1198,7 +1321,22 @@ it.skipIf(!EXPORT)(
 						rssPeak = Math.max(rssPeak, rssMiB());
 					}, 50);
 					try {
-						if (state) await bounded("append", state.maybeRetainOnAgentEnd());
+						if (state) {
+							await bounded("append", state.maybeRetainOnAgentEnd());
+							// A retain held back can still be on its way once the call returns: the window ends when the
+							// turn's retain settled at the stand-in bank, resolved or rejected, or Hindsight logged its
+							// failure; a bound that passes first is an error of the stop, never its end.
+							await bounded("append: the turn's retain settling", turnRetainSettled.promise).catch(
+								(error: unknown) => {
+									errors.push(String(error).slice(0, 300));
+								},
+							);
+							// A rejection reaches Hindsight's catch, which logs it, in the microtasks that follow it: they all
+							// run before the next macrotask, so the failure is counted while the stop is still active.
+							const macrotask = Promise.withResolvers<void>();
+							setImmediate(macrotask.resolve);
+							await macrotask.promise;
+						}
 					} finally {
 						clearInterval(sampler);
 						rssPeak = Math.max(rssPeak, rssMiB());
@@ -1215,6 +1353,8 @@ it.skipIf(!EXPORT)(
 								]) === newestScope
 							: null,
 						retains: bank.requests.length,
+						turnRetain: { ...turnRetain },
+						otherRetains,
 						updateModes: bank.requests.map(request => request.updateMode ?? "none"),
 						recalls: bank.recallRequests.length,
 						operationReads: bank.operationReads.map(read => read.status),
@@ -1531,7 +1671,8 @@ it.skipIf(!EXPORT)(
 					capabilityProbes: capabilityProbes.slice(probesBefore),
 					loads: tracker.loads,
 					windows: tracker.windows,
-					getEntryFences: tracker.entryFences,
+					getEntryFences: tracker.fenceLedger.finish(),
+					retainFailures: tracker.retainFailures,
 					readerRuns: tracker.readerRuns,
 					readersMissing: missingReaders(tracker.readerRuns),
 					// What the Dispatch stand-in listed: the recorded items, and the invented targeted message (harness input).
@@ -1602,7 +1743,10 @@ it.skipIf(!EXPORT)(
 					mode: "compare",
 					k: compaction.k,
 					...compareAnswers(answersByWay.partial!, answersByWay.full!),
+					// Left out of the verdicts above: the open and turn readers that need a query (QUERY_READERS).
+					notCompared: Object.keys(QUERY_READERS),
 				};
+				rows.push(row);
 				console.log(JSON.stringify(row));
 				if (rowsFile) fs.appendFileSync(rowsFile, `${JSON.stringify(row)}\n`);
 			}
@@ -1624,7 +1768,6 @@ it.skipIf(!EXPORT)(
 		const cooldownWaits: Record<string, number> = {};
 		const fenceTotals: Record<string, number> = {};
 		const pastBoundProbe: Record<string, number> = {};
-		const entryFences: Record<string, number> = {};
 		const outcomes: Record<string, number> = {};
 		const opens: Record<string, number> = {};
 		type PastBoundTotal = { count: number; bytes: number; totalMs: number; maxMs: number; maxNewPeakMiB: number };
@@ -1657,39 +1800,47 @@ it.skipIf(!EXPORT)(
 			maxNewPeakMiB: 0,
 		};
 		// run.sh resumes the compactions in chunks, one process each: the summary covers every row written so far.
-		const summarized: unknown[] = rowsFile
-			? fs
-					.readFileSync(rowsFile, "utf8")
-					.split("\n")
-					.filter(Boolean)
-					.map(line => JSON.parse(line) as { mode?: string; way?: string; differ?: string[] })
-					.filter(row => row.mode === "resume" && row.way !== "full")
-			: rows;
-		const appendTotals = { replaces: 0, newMarkerTotalBytes: 0, maxRssRiseMiB: 0, maxRssPeakMiB: 0 };
-		const compared = rowsFile
-			? fs
-					.readFileSync(rowsFile, "utf8")
-					.split("\n")
-					.filter(Boolean)
-					.map(line => JSON.parse(line) as { mode?: string; k?: number; differ?: string[] })
-					.filter(row => row.mode === "compare")
-			: [];
-		const differing: Record<string, number[]> = {};
-		for (const row of compared) for (const reader of row.differ ?? []) (differing[reader] ??= []).push(row.k ?? 0);
-		// The conditional readers, both ways, wherever their condition held: one that did not run fails the run.
-		const readerAssertions: Record<string, unknown> = {};
-		const assertionFailures: string[] = [];
-		if (rowsFile) {
-			for (const line of fs.readFileSync(rowsFile, "utf8").split("\n").filter(Boolean)) {
-				const row = JSON.parse(line) as { mode?: string; k?: number; way?: string; readerAssertions?: unknown };
-				if (row.mode !== "resume" || typeof row.readerAssertions !== "object" || row.readerAssertions === null)
-					continue;
-				readerAssertions[`${row.k} ${row.way}`] = row.readerAssertions;
-				for (const [reader, verdict] of Object.entries(row.readerAssertions)) {
-					if (verdict === "did not run") assertionFailures.push(`k=${row.k} ${row.way}: ${reader} did not run`);
-				}
+		const written = (
+			rowsFile
+				? fs
+						.readFileSync(rowsFile, "utf8")
+						.split("\n")
+						.filter(Boolean)
+						.map(line => JSON.parse(line) as unknown)
+				: rows
+		) as (GatedRow & { differ?: string[]; getEntryFences?: EntryFence[] })[];
+		const summarized: unknown[] = written.filter(row => row.mode === "resume" && row.way !== "full");
+		// Every getEntry fence of every stop, both ways, with counts by caller and place and by what each led to.
+		const entryFences = {
+			fences: [] as (EntryFence & { k: number | undefined; way: string | undefined })[],
+			byCallerAndPlace: {} as Record<string, number>,
+			byLed: {} as Record<string, number>,
+		};
+		for (const row of written) {
+			if (row.mode !== "resume") continue;
+			for (const fence of row.getEntryFences ?? []) {
+				entryFences.fences.push({ k: row.k, way: row.way, ...fence });
+				const key = `${fence.caller} | ${fence.place}`;
+				entryFences.byCallerAndPlace[key] = (entryFences.byCallerAndPlace[key] ?? 0) + 1;
+				entryFences.byLed[fence.led] = (entryFences.byLed[fence.led] ?? 0) + 1;
 			}
 		}
+		const appendTotals = { replaces: 0, newMarkerTotalBytes: 0, maxRssRiseMiB: 0, maxRssPeakMiB: 0 };
+		const compared = written.filter(row => row.mode === "compare");
+		const differing: Record<string, number[]> = {};
+		for (const row of compared) for (const reader of row.differ ?? []) (differing[reader] ??= []).push(row.k ?? 0);
+		// The conditional readers, both ways, wherever their condition held.
+		const readerAssertions: Record<string, unknown> = {};
+		for (const row of written) {
+			if (row.mode === "resume" && typeof row.readerAssertions === "object") {
+				readerAssertions[`${row.k} ${row.way}`] = row.readerAssertions;
+			}
+		}
+		const stops = only.size > 0 ? [...only] : build.compactions.map(row => row.k);
+		const gate = gateFailures(written, {
+			stops,
+			compared: stops.filter(k => process.env.OMP_TEST_REPLAY_BOTH === "1" || compareAt.has(k)),
+		});
 		const missing: Record<string, number> = {};
 		// The append writes to the session's newest recorded scope, or it measures another scope's first write.
 		const scopeMismatches: number[] = [];
@@ -1701,16 +1852,14 @@ it.skipIf(!EXPORT)(
 			for (const reader of row.readersMissing ?? []) missing[reader] = (missing[reader] ?? 0) + 1;
 			if (row.hindsight?.scopeMatches === false) scopeMismatches.push(row.k ?? 0);
 		}
-		// The answers the comparison stops must give byte for byte: the recall requests, the retains, the first request,
-		// and the append markers written. A marker that differs fails the run.
+		// The answers the comparison stops must give byte for byte, reported by stop: the recall requests, the retains,
+		// the first request, and the append markers written.
 		const exactAtStops = Object.fromEntries(
 			["turn:recall", "turn:retains", "turn:request", "turn:markers"].map(reader => [
 				reader,
 				differing[reader] ?? [],
 			]),
 		);
-		for (const k of differing["turn:markers"] ?? [])
-			assertionFailures.push(`k=${k}: the append markers the two ways wrote differ`);
 		for (const row of summarized as Array<{
 			record: { outcome: string; bytes: number | null };
 			open: string;
@@ -1729,7 +1878,6 @@ it.skipIf(!EXPORT)(
 			capabilityProbes: string[];
 			fences: Record<string, Record<string, number>>;
 			probe: { pastBound: Record<string, string> };
-			getEntryFences: Record<string, number>;
 			phasesMs: Record<string, number>;
 			hindsight: Record<string, number>;
 			errors: string[];
@@ -1833,8 +1981,6 @@ it.skipIf(!EXPORT)(
 			}
 			for (const reducer of Object.keys(row.probe.pastBound))
 				pastBoundProbe[reducer] = (pastBoundProbe[reducer] ?? 0) + 1;
-			for (const [key, count] of Object.entries(row.getEntryFences))
-				entryFences[key] = (entryFences[key] ?? 0) + count;
 			const past: unknown = Reflect.get(row, "pastBound");
 			const reads = Array.isArray(past)
 				? (past as Array<{
@@ -1949,7 +2095,8 @@ it.skipIf(!EXPORT)(
 				cooldownWaits,
 				failures,
 				readerAssertions,
-				assertionFailures,
+				gateFailures: gate,
+				notCompared: Object.keys(QUERY_READERS),
 				errors,
 				maxRssMiB: maxRssMiB(),
 			}),
@@ -1958,7 +2105,7 @@ it.skipIf(!EXPORT)(
 		if (violations.length > 0)
 			throw new Error(`requests or connections outside the stand-ins: ${violations.join(", ")}`);
 		if (failures.length > 0) throw new Error(`the resumes read what this run cannot count: ${failures.join("; ")}`);
-		if (assertionFailures.length > 0) throw new Error(`readers that did not run: ${assertionFailures.join("; ")}`);
+		if (gate.length > 0) throw new Error(`the resumes failed their gates: ${gate.join("; ")}`);
 	},
 	2_900_000,
 );
