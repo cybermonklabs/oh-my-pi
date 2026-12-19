@@ -502,6 +502,125 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 		});
 
+		describe("a listed-only seed comes back with the catalog until a list has succeeded for its endpoint", () => {
+			const SEED = "gpt-5.6-cyber";
+			/** The gateway's row for the seed (`GET /v1/models` with a bearer key, 2026-12-19T08:30:07Z). */
+			const SEED_ROW: Json = {
+				id: SEED,
+				object: "model",
+				created: 1677610602,
+				owned_by: "openai",
+				mode: "chat",
+				max_input_tokens: 272000,
+				max_output_tokens: 128000,
+				context_length: 272000,
+				max_completion_tokens: 128000,
+			};
+			const OTHER_ROW: Json = { id: "gpt-5.6", object: "model", owned_by: "openai" };
+			/** A gateway that lists `rows` while `state.up`, and answers 500 otherwise. */
+			const seedGateway = (rows: Json[]) => {
+				const state = { up: true };
+				const fetch = routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: () => (state.up ? { data: rows } : new Response("internal error", { status: 500 })),
+				});
+				return { fetch, state };
+			};
+			/** The seed as openai offers it: its wire id and context window. */
+			const offeredSeed = (registry: ModelRegistry) =>
+				registry
+					.getAvailableForProviders(new Set(["openai"]), "all")
+					.filter(model => model.id === SEED)
+					.map(model => ({ wire: model.requestModelId ?? model.id, contextWindow: model.contextWindow }));
+
+			beforeEach(() => {
+				expect(compatProviders.seedModels("openai").some(seed => seed.id === SEED)).toBe(true);
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+			});
+
+			test("a cold cache whose first list fails offers the seed, at start and after the failure", async () => {
+				const { fetch, state } = seedGateway([OTHER_ROW, SEED_ROW]);
+				state.up = false;
+				const registry = newRegistry(fetch);
+				const atStart = offeredSeed(registry).length;
+				await registry.refreshProvider("openai", "online");
+				expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: offeredSeed(registry).length }).toEqual({
+					asked: 1,
+					atStart: 1,
+					afterFailure: 1,
+				});
+			});
+
+			test("the snapshot a failed first list leaves is no list: a restart still offers the seed", async () => {
+				const { fetch, state } = seedGateway([OTHER_ROW, SEED_ROW]);
+				state.up = false;
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				const restarted = newRegistry(fetch);
+				const atStart = offeredSeed(restarted).length;
+				await restarted.refreshProvider("openai", "online");
+				expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: offeredSeed(restarted).length }).toEqual({
+					asked: 2,
+					atStart: 1,
+					afterFailure: 1,
+				});
+			});
+
+			// Hidden from the catalog too, so an exact selector never sends the endpoint a seed it did
+			// not list: the endpoint roster alone keeps an unlisted catalog row resolvable.
+			test("a list that leaves the seed out hides it", async () => {
+				const { fetch } = seedGateway([OTHER_ROW]);
+				const registry = newRegistry(fetch);
+				await registry.refreshProvider("openai", "online");
+				expect({
+					asked: fetch.to(GATEWAY).length,
+					offered: offeredSeed(registry),
+					known: registry.find("openai", SEED) !== undefined,
+				}).toEqual({ asked: 1, offered: [], known: false });
+			});
+
+			test("a list that holds the seed offers it at the context window the list gives", async () => {
+				const { fetch } = seedGateway([OTHER_ROW, SEED_ROW]);
+				const registry = newRegistry(fetch);
+				await registry.refreshProvider("openai", "online");
+				expect(fetch.to(GATEWAY).length).toBe(1);
+				expect(offeredSeed(registry)).toEqual([{ wire: SEED, contextWindow: 272000 }]);
+			});
+
+			test("a cached list that left the seed out still hides it after a failed refresh", async () => {
+				const { fetch, state } = seedGateway([OTHER_ROW]);
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				state.up = false;
+				const restarted = newRegistry(fetch);
+				const atStart = { offered: offeredSeed(restarted), known: restarted.find("openai", SEED) !== undefined };
+				await restarted.refreshProvider("openai", "online");
+				const afterFailure = {
+					offered: offeredSeed(restarted),
+					known: restarted.find("openai", SEED) !== undefined,
+				};
+				const hidden = { offered: [], known: false };
+				expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure }).toEqual({
+					asked: 2,
+					atStart: hidden,
+					afterFailure: hidden,
+				});
+			});
+
+			test("a cached list that held the seed still offers it after a failed refresh, at the list's context window", async () => {
+				const { fetch, state } = seedGateway([OTHER_ROW, SEED_ROW]);
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				state.up = false;
+				const restarted = newRegistry(fetch);
+				const atStart = offeredSeed(restarted);
+				await restarted.refreshProvider("openai", "online");
+				const listed = [{ wire: SEED, contextWindow: 272000 }];
+				expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: offeredSeed(restarted) }).toEqual({
+					asked: 2,
+					atStart: listed,
+					afterFailure: listed,
+				});
+			});
+		});
+
 		test("an extension moving to another address immediately drops the old address's models", async () => {
 			const extension = (baseUrl: string, id: string) => ({
 				baseUrl,

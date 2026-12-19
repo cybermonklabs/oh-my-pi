@@ -126,7 +126,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * the redirected endpoint (`listedOnlySeedIds`). After the static, cache and
 	 * dynamic merge such a row stays only when this cycle's listing holds it or, with no
 	 * successful fetch, a cached row written while its requests went to that endpoint does
-	 * (`incompatibleSeedIds`); the static catalog alone never keeps it.
+	 * (`incompatibleSeedIds`). Until a list has succeeded for the endpoint (no successful
+	 * fetch this cycle and no cached snapshot under its cache identity), the catalog keeps it.
 	 */
 	listedOnlyModelIds?: ReadonlySet<string>;
 	/**
@@ -539,10 +540,10 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				true,
 			);
 	// A listed-only row (a seed at a redirected endpoint) stays only when this cycle's listing,
-	// or with no successful fetch the cache, holds it; a static or shared-catalog row does not.
+	// or with no successful fetch the cache, holds it; with neither, it stays with the catalog.
 	const offeredModels = withoutUnlistedModels(
 		mergedModels,
-		dynamicFetchSucceeded ? dynamicModels : preparedCacheModels,
+		dynamicFetchSucceeded ? dynamicModels : cache ? preparedCacheModels : undefined,
 		options.listedOnlyModelIds,
 	);
 	const models = await runInSlices(
@@ -632,7 +633,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			);
 			const offeredFallbackModels = withoutUnlistedModels(
 				mergedFallbackModels,
-				preparedLatestCacheModels,
+				(latestCache ?? cache) ? preparedLatestCacheModels : undefined,
 				options.listedOnlyModelIds,
 			);
 			const fallbackSnapshotModels = await runInSlices(
@@ -936,14 +937,15 @@ function retainModelIds<TApi extends Api>(
 
 /**
  * `models` without each row `listedOnlyIds` names that `listedModels`, the endpoint's
- * listing or the cached snapshot of one, does not hold.
+ * listing or the cached snapshot of one, does not hold. Undefined `listedModels` means no
+ * list has succeeded for the endpoint, so the catalog's rows stay.
  */
 function withoutUnlistedModels<TApi extends Api>(
 	models: readonly Model<TApi>[],
-	listedModels: readonly Model<TApi>[],
+	listedModels: readonly Model<TApi>[] | undefined,
 	listedOnlyIds: ReadonlySet<string> | undefined,
 ): readonly Model<TApi>[] {
-	if (!listedOnlyIds?.size || models.length === 0) return models;
+	if (!listedModels || !listedOnlyIds?.size || models.length === 0) return models;
 	const listedIds = new Set(listedModels.map(model => model.id));
 	return models.filter(model => !listedOnlyIds.has(model.id) || listedIds.has(model.id));
 }

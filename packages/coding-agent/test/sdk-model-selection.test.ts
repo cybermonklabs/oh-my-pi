@@ -23,7 +23,7 @@ import {
 	rebuildScopedModels,
 	resolveScopedModels,
 } from "@oh-my-pi/pi-coding-agent/main";
-import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createAgentSession, type ExtensionFactory, SessionModelRestoreError } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { compactionThresholdSettings, createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
@@ -2649,6 +2649,77 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		} finally {
 			await session.dispose();
 		}
+	});
+
+	describe("a cold resume of built-in openai at a gateway", () => {
+		const GATEWAY = "https://gateway.example/v1";
+		/** The gateway's row for the seed gpt-5.6-cyber (`GET /v1/models` with a bearer key, 2026-12-19T08:30:07Z). */
+		const SEED_ROW = {
+			id: "gpt-5.6-cyber",
+			object: "model",
+			created: 1677610602,
+			owned_by: "openai",
+			mode: "chat",
+			max_input_tokens: 272000,
+			max_output_tokens: 128000,
+			context_length: 272000,
+			max_completion_tokens: 128000,
+		};
+		/**
+		 * Resumes, headless and with a cold model cache, a session saved on `selector`, with built-in
+		 * openai configured at a gateway that lists gpt-5.6 and gpt-5.6-cyber. Reports the restored
+		 * model or the error, and how many model lists the gateway served before the resume settled.
+		 */
+		async function resumeAtGateway(selector: string) {
+			const options = buildResumeOptions();
+			const modelsPath = path.join(tempDir, "models.yml");
+			fs.writeFileSync(
+				modelsPath,
+				JSON.stringify({ providers: { openai: { baseUrl: GATEWAY, ["api" + "Key"]: "gateway-key" } } }),
+			);
+			const lists: string[] = [];
+			const fetch: FetchImpl = async input => {
+				const url = String(input);
+				if (!url.startsWith(`${GATEWAY}/models`)) return new Response("", { status: 404 });
+				lists.push(url);
+				return Response.json({ object: "list", data: [{ id: "gpt-5.6", object: "model" }, SEED_ROW] });
+			};
+			options.modelRegistry = new ModelRegistry(options.authStorage, modelsPath, { fetch });
+			options.sessionManager = SessionManager.inMemory();
+			options.sessionManager.appendModelChange(selector);
+			return createAgentSession(options).then(
+				async ({ session }) => {
+					const listsBeforeRestore = lists.length;
+					const restored = session.model && `${session.model.provider}/${session.model.id}`;
+					const baseUrl = session.model?.baseUrl;
+					await session.dispose();
+					return { restored, baseUrl, error: undefined, listsBeforeRestore };
+				},
+				(error: unknown) => ({
+					restored: undefined,
+					baseUrl: undefined,
+					error: error instanceof SessionModelRestoreError ? `${error.name}: ${error.message}` : String(error),
+					listsBeforeRestore: lists.length,
+				}),
+			);
+		}
+
+		test("restores a session saved on the listed-only seed gpt-5.6-cyber", async () => {
+			expect(await resumeAtGateway("openai/gpt-5.6-cyber")).toEqual({
+				restored: "openai/gpt-5.6-cyber",
+				baseUrl: GATEWAY,
+				error: undefined,
+				listsBeforeRestore: 0,
+			});
+		});
+
+		test("still refuses a session saved on a model neither the gateway lists nor the catalog holds", async () => {
+			const outcome = await resumeAtGateway("openai/gpt-not-in-any-catalog-4172");
+			expect(outcome).toMatchObject({ restored: undefined, listsBeforeRestore: 0 });
+			expect(outcome.error).toStartWith(
+				"SessionModelRestoreError: Could not restore model openai/gpt-not-in-any-catalog-4172",
+			);
+		});
 	});
 
 	test("migrates a retired saved selector to the same model under its new provider", async () => {

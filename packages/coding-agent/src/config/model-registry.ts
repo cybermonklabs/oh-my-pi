@@ -1873,7 +1873,18 @@ export class ModelRegistry {
 				this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? providerOverride?.baseUrl,
 				this.#endpointApis(provider, providerOverride),
 			);
-			if (listedOnly) models = models.filter(model => !listedOnly.has(model.id));
+			// The catalog keeps a listed-only seed until a list has succeeded for its endpoint: a
+			// snapshot cached under the endpoint's cache identity and read at startup, a list its
+			// discovery fetched this run, or a roster that discovery holds as authoritative. After that
+			// the list decides: a listed seed comes back through the cached or discovered rows.
+			if (
+				listedOnly &&
+				(this.#cachedStandardModelsByProvider.has(provider) ||
+					this.#replacedCacheProviders.has(provider) ||
+					this.#runtimeAuthoritativeProviders.has(provider))
+			) {
+				models = models.filter(model => !listedOnly.has(model.id));
+			}
 			if (!providerOverride) {
 				out.push(...models);
 				continue;
