@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Fixed an aborted or timed-out `xargs`, `find -exec`, `env` or `ifne` in the bash tool leaving a task and a thread behind for the life of the process when the abort caught a command it had just asked to run: that command now never starts, and the utility ends
 - `Process.terminate()` now kills the tree at once when its abort signal fires during the grace period, then fails with the abort without waiting for the processes to exit
 - Fixed missing shell diagnostics when file descriptors run out before the first write, including on macOS
 - On Linux, external shell commands and the programs that shell utilities start (`rsync`'s remote shell and `RSYNC_CONNECT_PROG`, `sort --compress-program`, `rg -z`'s decompressors, `sed`'s `s///e`, the locale query of locale-aware utilities) are preferred over the host when the kernel selects individual processes to kill for lack of memory.
