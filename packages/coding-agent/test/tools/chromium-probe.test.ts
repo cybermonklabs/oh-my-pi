@@ -150,12 +150,12 @@ function manualClock() {
 }
 
 /**
- * A `late` marker that settles in the first event-loop callback queued after this call (a `setImmediate`). Queue it
- * before the event the test waits on, then race the work against it: immediates run in the order they were queued, so
- * the marker runs before any callback the work queues after it, and every promise job runs before the marker. A
- * result that needs only promise jobs wins; one held by any timer (the clock seam's, a global one, a sleep) or by an
- * extra event-loop callback loses, and the test fails at its assertion, by name, at once. A finished I/O operation can
- * be handled before the marker, so an I/O wait can land before the check.
+ * A `late` marker that settles in its own `setImmediate`, queued by this call. Queue it before the event the test
+ * waits on, then race the work against it: the race shows whether the work settled before that already-queued
+ * immediate ran. Every promise job runs before it, and immediates queued after it run after it, so a result held by
+ * such an immediate, a timer or a sleep loses (a timer, as measured under bun's test runner). Some callbacks can still
+ * be handled before the marker: a `process.nextTick` callback, a `MessageChannel` message and a finished I/O
+ * operation, so a wait on one of those can land before the check.
  */
 function nextMacrotaskMarker(late: string): Promise<string> {
 	return new Promise<string>(resolve => setImmediate(() => resolve(late)));
@@ -236,9 +236,10 @@ describe("launchWithExtensionReady", () => {
 		expect(started).toBe("preparing");
 		// The preparation runs and the deadline is the one timer set: fire it, and nothing else.
 		expect(time.pendingAt()).toEqual([100]);
-		// The marker is queued before the deadline fires, so any callback the call queues from the deadline on runs
-		// after it. From the deadline the named error needs promise jobs only. One held by any other wait (a timer on
-		// the clock seam, a global timer, a sleep, an extra event-loop callback) loses to the marker, by name.
+		// The marker is queued before the deadline fires. The test asserts that the named error settles before that
+		// already-queued immediate, and (below) that the manual clock recorded exactly one timer on the clock seam, with
+		// none pending. An immediate queued from the deadline on, a global timer or a sleep loses to the marker; a
+		// process.nextTick callback, a MessageChannel message or a finished I/O operation can still land first.
 		const marker = nextMacrotaskMarker("no error by the next macrotask after the deadline fired");
 		time.fireNext();
 		const outcome = await Promise.race([call, marker]);
