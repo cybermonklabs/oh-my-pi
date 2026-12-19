@@ -1921,6 +1921,17 @@ describe("processResponsesStream: the max-output cut decision", () => {
 				maxOutputIncomplete(),
 			],
 		},
+		{
+			name: "a delta at the output index of a call its own statusless item closed, whose deltas it would complete",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, cutSecond),
+				argsDone({ index: 0, id: "fc_a" }, ""),
+				itemDone(a, 0, { arguments: cutSecond }),
+				delta({ index: 0 }, first),
+				maxOutputIncomplete(),
+			],
+		},
 	])("ends a max-output turn at length when an event names a key another call owns: $name", async ({ events }) => {
 		const output = await decode(events);
 
@@ -2196,6 +2207,320 @@ describe("processResponsesStream: the max-output cut decision", () => {
 			args: [first, second],
 		},
 	])("ends a max-output turn at toolUse: $name", async ({ events, args }) => {
+		const output = await decode(events);
+
+		expect(output.stopReason).toBe("toolUse");
+		expect(output.content.flatMap(block => (block.type === "toolCall" ? [block.arguments] : []))).toEqual(
+			args.map(text => JSON.parse(text)),
+		);
+	});
+
+	// On any turn, an output item or an argument event binds only to the call its own ids name (an item's
+	// `id` and `call_id`, an event's `item_id`), ids that name a closed call bind to none, and a call's own
+	// completed item wins over a .done that named no item while two calls were open. On hotfix 3 the
+	// reverse-order row ran each call with the other call's arguments in a completed response; it also does on
+	// upstream main.
+	const responseCompleted = { type: "response.completed", response: { id: "resp_done", status: "completed" } };
+	// Keys that disagree leave the call they belong to unknown, so no call of the turn runs, whatever its
+	// status: ids that name two calls, ids that name one call at another open call's output index, or ids that
+	// name no call at the index of a call that owns an id (the call's own event under ids the host changed, or
+	// a call the host never added). The four drift rows (L2 to L5) ran a call with `{}` or ran it twice on
+	// 547ff980; the cross-call rows ran a call with another call's arguments on hotfix 3.
+	test.each([
+		{
+			name: "L2: a call added with an item id and no call id, closed by an item with another item id and a call id",
+			events: [
+				added(call("", "fc_a"), 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				itemDone(call("call_a", "fc_DRIFT"), 0, { arguments: first, status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "L3: the only arguments come in a .done whose item id differs from the added one",
+			events: [
+				added(a, 0),
+				argsDone({ index: 0, id: "fc_DRIFT" }, first),
+				itemDone(a, 0, { arguments: "", status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "L4: the only arguments come in deltas whose item id differs from the added one",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_DRIFT" }, first),
+				itemDone(a, 0, { arguments: "", status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "L5: both ids of a call's item differ from the added ones",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				itemDone(call("call_DRIFT", "fc_DRIFT"), 0, { arguments: first, status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "D4: a .done with the other call's item id at one call's output index, then each call's own item",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				added(b, 1),
+				argsDone({ index: 0, id: "fc_b" }, other),
+				itemDone(a, 0, { arguments: first, status: "completed" }),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "an item at one call's output index with the other call's ids, then the other call's own item",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				added(b, 1),
+				delta({ index: 1, id: "fc_b" }, second),
+				itemDone(b, 0, { arguments: second, status: "completed" }),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "an item at a call's output index with an item id and call id no call has",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				itemDone(call("call_z", "fc_z"), 0, { arguments: wrong, status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "a .done with the other call's item id at one call's output index",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				added(b, 1),
+				argsDone({ index: 0, id: "fc_b" }, second),
+				responseCompleted,
+			],
+		},
+		{
+			name: "an item with the call id of one call and the item id of the other",
+			events: [
+				added(call("call_a"), 0),
+				delta({ index: 0, id: "call_a" }, first),
+				added(b, 1),
+				delta({ index: 1, id: "fc_b" }, second),
+				itemDone(call("call_a", "fc_b"), 0, { arguments: wrong, status: "completed" }),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "a .done at a call's output index with an item id no call has",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				argsDone({ index: 0, id: "fc_zzz" }, second),
+				responseCompleted,
+			],
+		},
+		{
+			name: "an item at one call's output index with the other call's ids, then the first call's delta by output index",
+			events: [
+				added(a, 0),
+				added(b, 1),
+				delta({ index: 1, id: "fc_b" }, second),
+				itemDone(b, 0, { arguments: second, status: "completed" }),
+				delta({ index: 0 }, first),
+				responseCompleted,
+			],
+		},
+		{
+			name: "an item with the call id of one call and the item id of the other, with no output index",
+			events: [
+				added(call("call_a"), 0),
+				delta({ index: 0, id: "call_a" }, first),
+				added(b, 1),
+				delta({ index: 1, id: "fc_b" }, second),
+				{
+					type: "response.output_item.done",
+					item: { ...call("call_a", "fc_b"), arguments: wrong, status: "completed" },
+				},
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+		},
+		{
+			name: "R-D4-CLOSED: a .done with the other call's item id at the closed first call's output index, then the other call's own item",
+			events: [
+				added(a, 0),
+				argsDone({ index: 0, id: "fc_a" }, first),
+				itemDone(a, 0, { arguments: first, status: "completed" }),
+				added(b, 1),
+				argsDone({ index: 0, id: "fc_b" }, wrong),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+		},
+	])("ends a completed turn at length when its keys disagree: $name", async ({ events }) => {
+		const output = await decode(events);
+
+		expect(output.stopReason).toBe("length");
+	});
+
+	test("binds an event or item whose ids name no call at a call's output index to no call", async () => {
+		// L3: the drifted `.done` leaves the call with its own item's (empty) arguments.
+		const drifted = await decode([
+			added(a, 0),
+			argsDone({ index: 0, id: "fc_DRIFT" }, first),
+			itemDone(a, 0, { arguments: "", status: "completed" }),
+			responseCompleted,
+		]);
+		expect(drifted.stopReason).toBe("length");
+		expect(drifted.content.flatMap(block => (block.type === "toolCall" ? [block.arguments] : []))).toEqual([{}]);
+		// L5: the item with both ids drifted starts no second call.
+		const stray = await decode([
+			added(a, 0),
+			delta({ index: 0, id: "fc_a" }, first),
+			itemDone(call("call_DRIFT", "fc_DRIFT"), 0, { arguments: first, status: "completed" }),
+			responseCompleted,
+		]);
+		expect(stray.stopReason).toBe("length");
+		expect(stray.content.filter(block => block.type === "toolCall")).toHaveLength(1);
+	});
+
+	test.each([
+		{
+			name: "control: the drift rows' call with ids that match from added to item",
+			events: [...finishedAt(a, 0), itemDone(a, 0, { arguments: first, status: "completed" }), responseCompleted],
+			args: [first],
+		},
+		{
+			name: "control: a call's own keyed .done wins over its own completed item (rule 3)",
+			events: [...finishedAt(a, 0), itemDone(a, 0, { arguments: second, status: "completed" }), responseCompleted],
+			args: [first],
+		},
+		{
+			name: "two .done events that name no item, in reverse order, then each call's own item",
+			events: [
+				added(a, 0),
+				added(b, 1),
+				argsDone({}, second),
+				argsDone({}, first),
+				itemDone(a, 0, { arguments: first, status: "completed" }),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+			args: [first, second],
+		},
+		{
+			name: "L1: a call's item with another item id and its own call id (the gateway's signed call)",
+			events: [
+				added(a, 0),
+				delta({ index: 0, id: "fc_a" }, first),
+				itemDone(call("call_a", "fc_signed"), 0, { arguments: first, status: "completed" }),
+				responseCompleted,
+			],
+			args: [first],
+		},
+		{
+			name: "a closed computer call's item comes again: the call runs once",
+			events: [
+				{ type: "response.output_item.added", output_index: 0, item: computerCall({ status: "in_progress" }) },
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: computerCall({ actions: [{ type: "screenshot" }], status: "completed" }),
+				},
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: computerCall({ actions: [{ type: "wait" }], status: "completed" }),
+				},
+				responseCompleted,
+			],
+			args: ["{}"],
+		},
+		{
+			name: "a call added with neither id and closed by its own item, then an item with a new call id at its output index",
+			events: [
+				added(call(""), 0),
+				delta({ index: 0 }, first),
+				itemDone(call(""), 0, { arguments: first, status: "completed" }),
+				itemDone(call("call_new"), 0, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+			args: [first, second],
+		},
+		{
+			name: "a delta at a closed call's output index reaches no call",
+			events: [
+				added(b, 1),
+				delta({ index: 1, id: "fc_b" }, second),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				delta({ index: 1 }, wrong),
+				responseCompleted,
+			],
+			args: [second],
+		},
+		{
+			name: "control: two calls whose events and items each name their own call",
+			events: [
+				...finishedAt(a, 0),
+				...finishedAt(b, 1, second),
+				itemDone(a, 0, { arguments: first, status: "completed" }),
+				itemDone(b, 1, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+			args: [first, second],
+		},
+		{
+			name: "control: one call's .done that names no item still wins over its own item",
+			events: [
+				added(a, 0),
+				argsDone({}, first),
+				itemDone(a, 0, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+			args: [first],
+		},
+		{
+			name: "control: one call added with no item id, then its own item with an item id no other call has",
+			events: [
+				added(call("call_a"), 0),
+				delta({ index: 0, id: "call_a" }, cutSecond),
+				itemDone(call("call_a", "fc_new"), 0, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+			args: [second],
+		},
+		{
+			name: "control: a call added with neither id, then its own item at its output index with ids",
+			events: [
+				added(call(""), 0),
+				delta({ index: 0 }, cutSecond),
+				itemDone(call("call_new", "fc_new"), 0, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+			args: [second],
+		},
+		{
+			name: "control (rule 1): two calls that each open at output index 0 in turn, each with its own .done",
+			events: [
+				added(a, 0),
+				argsDone({ index: 0, id: "fc_a" }, first),
+				itemDone(a, 0, { arguments: first, status: "completed" }),
+				added(b, 0),
+				argsDone({ index: 0, id: "fc_b" }, second),
+				itemDone(b, 0, { arguments: second, status: "completed" }),
+				responseCompleted,
+			],
+			args: [first, second],
+		},
+	])("runs each call with its own arguments in a completed response: $name", async ({ events, args }) => {
 		const output = await decode(events);
 
 		expect(output.stopReason).toBe("toolUse");
