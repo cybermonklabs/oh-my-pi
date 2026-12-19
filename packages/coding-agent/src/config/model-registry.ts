@@ -43,6 +43,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { isLikelyOpenAIResponsesId } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { collapseBuiltVariantsSteps } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import {
@@ -401,6 +402,27 @@ function ownsGatewayListing(
 }
 
 /**
+ * Whether a built-in provider offers a row of a gateway's list by its own names for what it serves,
+ * where the provider's list reader does not apply them there. OpenAI's reader keeps the ids the
+ * Responses API serves, by the names in the shared rule file; at a gateway its list comes back
+ * whole (`openaiModelManagerOptions`, `redirected`), so those names are applied here, with the two
+ * the gateway's own account corrects: `chat-latest`, OpenAI's id that the gateway lists as
+ * `openai/chat-latest` and serves over Responses (one live POST /v1/responses answered HTTP 200 on
+ * 2026-12-19), which the shared prefixes miss; and `gpt-live-`, OpenAI's realtime family beside
+ * `gpt-realtime`, which the gateway's /v1/model/info gives the mode `realtime` (2026-12-19) and
+ * which answers no chat turn. A listed id that models config declares for the provider at that
+ * endpoint is offered whatever these names say, as it is at 7cdd7604.
+ */
+const GATEWAY_LISTED_ROW_RULES: Readonly<Record<string, (model: ModelSpec<Api>) => boolean>> = Object.freeze({
+	openai: model => {
+		const id = model.id.trim();
+		if (id.length === 0 || id.startsWith("gpt-live-")) return false;
+		if (id.startsWith("chat-latest") || model.kind !== undefined) return true;
+		return getBundledModel("openai", id) !== undefined || isLikelyOpenAIResponsesId(id);
+	},
+});
+
+/**
  * The rows of an endpoint's list that a built-in provider there offers. `gateway`: the provider is
  * one of `GATEWAY_PROVIDER_IDS` at an address that is not its vendor's, so only its own rows are
  * its (`ownsGatewayListing`). Any other provider, and any of the three at its own endpoint, keeps
@@ -409,7 +431,9 @@ function ownsGatewayListing(
  * otherwise only ids of its own families. Discovery already maps a listing under the provider's own
  * prefix to its bare id (`ListingRoster`). A built-in provider at another endpoint keeps an unnamed
  * prefixed listing's listed id as its name, even where models.dev names the bare id: its
- * `unnamedListing` mark is dropped here.
+ * `unnamedListing` mark is dropped here. At a gateway a provider's own names for what it serves
+ * (`GATEWAY_LISTED_ROW_RULES`) decide first, and `declared` names the ids models config declares
+ * for it there, which stay whatever those names say.
  */
 function offeredGatewayRows(
 	providerId: string,
@@ -417,7 +441,9 @@ function offeredGatewayRows(
 	redirected: boolean,
 	gateway: boolean,
 	chatCompletions: boolean,
+	declared: ReadonlySet<string> = new Set(),
 ): ModelSpec<Api>[] {
+	const listedRowRule = gateway ? GATEWAY_LISTED_ROW_RULES[providerId] : undefined;
 	const namespacesByName = new Map<string, string[]>();
 	if (gateway) {
 		for (const model of models) {
@@ -431,6 +457,7 @@ function offeredGatewayRows(
 	}
 	const offered: ModelSpec<Api>[] = [];
 	for (const model of models) {
+		if (listedRowRule && !listedRowRule(model) && !declared.has(model.id)) continue;
 		if (
 			gateway
 				? !ownsGatewayListing(providerId, model, namespacesByName, chatCompletions)
@@ -2132,6 +2159,27 @@ export class ModelRegistry {
 	 */
 	#atGateway(providerId: string): boolean {
 		return GATEWAY_PROVIDER_IDS[providerId] === true && this.#takesRosterFromEndpoint(providerId);
+	}
+
+	/**
+	 * The ids models config declares for `providerId` at its configured endpoint: a declaration with
+	 * no `baseUrl` of its own, or one whose `baseUrl` is that endpoint. A listed id among them is
+	 * offered whatever the provider's names for what it serves say (`GATEWAY_LISTED_ROW_RULES`), as
+	 * at 7cdd7604; a declaration of an id the endpoint does not list adds nothing.
+	 */
+	#declaredAtEndpoint(providerId: string): ReadonlySet<string> {
+		const endpoint = this.#providerOverrides.get(providerId)?.baseUrl;
+		const declared = new Set<string>();
+		for (const overlay of this.#customModelOverlays) {
+			if (overlay.provider !== providerId) continue;
+			if (
+				!overlay.baseUrl ||
+				(endpoint !== undefined && endpointAddress(overlay.baseUrl) === endpointAddress(endpoint))
+			) {
+				declared.add(overlay.id);
+			}
+		}
+		return declared;
 	}
 
 	/**
@@ -3914,7 +3962,17 @@ export class ModelRegistry {
 						...(fetchVendorModels && {
 							fetchDynamicModels: async () => {
 								const models = await fetchVendorModels();
-								return models && offeredGatewayRows(descriptor.providerId, models, redirected, gateway, chatCompletionsList);
+								return (
+									models &&
+									offeredGatewayRows(
+										descriptor.providerId,
+										models,
+										redirected,
+										gateway,
+										chatCompletionsList,
+										gateway ? this.#declaredAtEndpoint(descriptor.providerId) : undefined,
+									)
+								);
 							},
 						}),
 					};

@@ -1169,7 +1169,14 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 		defaultBaseUrl: OPENAI_API_BASE_URL,
 		config: { ...config, baseUrl: discoveryBaseUrl },
 		requireApiKey: true,
-		filterModel: (_entry, model, references) => isLikelyOpenAIResponsesModelId(model.id, references),
+		// At an address that is not OpenAI's (`redirected`) the list comes back whole, and its reader
+		// applies these names itself (`GATEWAY_LISTED_ROW_RULES` in the registry), so a listed id that
+		// models config declares there is kept, as it is at 7cdd7604. At OpenAI's own endpoint the
+		// names decide here, unchanged.
+		filterModel:
+			config?.redirected === true
+				? undefined
+				: (_entry, model, references) => isLikelyOpenAIResponsesModelId(model.id, references),
 		mapModel:
 			discoveryBaseUrl === baseUrl
 				? mapWithBundledReference
