@@ -32,13 +32,14 @@ fn session_with(vars: HashMap<String, String>, cwd: &std::path::Path) -> ShellSe
 }
 
 /// The shell starts in, and a run's requested working directory moves it
-/// to, the long form of a directory handed over in its 8.3 short spelling.
+/// to, the long form of a directory handed over in its 8.3 short spelling:
+/// every component, ancestors as well as the leaf.
 /// (A `cd` written in a command keeps the spelling it names, as bash's does;
 /// the long form is pi's for the directories it hands the shell.)
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn working_dir_stores_long_form() {
-	let Some((_root, _long, short)) = short_alias_fixture() else {
+	let Some((_root, long, short)) = short_alias_fixture("working_dir_stores_long_form") else {
 		return;
 	};
 
@@ -67,12 +68,7 @@ async fn working_dir_stores_long_form() {
 		.await
 		.expect("run");
 	let working_dir = std::path::PathBuf::from(result.working_dir.expect("working dir"));
-	assert_eq!(
-		working_dir.file_name(),
-		Some(std::ffi::OsStr::new(LONG_DIR_NAME)),
-		"cd {}",
-		short.display()
-	);
+	assert_eq!(working_dir, long, "cd {}", short.display());
 }
 
 /// Host TEMP/TMP paths must not export the short profile spelling after
@@ -80,7 +76,9 @@ async fn working_dir_stores_long_form() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn inherited_short_temp_matches_pwd_after_cd() {
-	let Some((short, expected, _guard)) = short_temp_fixture() else {
+	let Some((short, expected, _guard)) =
+		short_temp_fixture("inherited_short_temp_matches_pwd_after_cd")
+	else {
 		return;
 	};
 	let mut vars = HashMap::new();
@@ -101,7 +99,9 @@ async fn inherited_short_temp_matches_pwd_after_cd() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn session_env_short_temp_matches_pwd_after_cd() {
-	let Some((short, expected, _guard)) = short_temp_fixture() else {
+	let Some((short, expected, _guard)) =
+		short_temp_fixture("session_env_short_temp_matches_pwd_after_cd")
+	else {
 		return;
 	};
 	let short_str = short.to_str().expect("utf8 short temp").to_string();
@@ -147,7 +147,9 @@ fn inherited_temp_keys_fold_to_uppercase() {
 #[cfg(windows)]
 #[test]
 fn short_spelled_cwd_matches_stored_long_form() {
-	let Some((_root, long, short)) = short_alias_fixture() else {
+	let Some((_root, long, short)) =
+		short_alias_fixture("short_spelled_cwd_matches_stored_long_form")
+	else {
 		return;
 	};
 
@@ -157,6 +159,24 @@ fn short_spelled_cwd_matches_stored_long_form() {
 		short.display(),
 		long.display()
 	);
+}
+
+/// The fixtures' long spelling ([`long_spelling`]) reads names as Windows
+/// does: a component that is its directory's name in another case, beyond
+/// ASCII too (`équipe` for `Équipe`), stays as written, and the 8.3 alias of
+/// one becomes its long name.
+#[cfg(windows)]
+#[test]
+fn long_spelling_reads_names_as_windows_does() {
+	const NAME: &str = "Équipe-longue-name";
+	let root = tempfile::tempdir().expect("tempdir");
+	let dir = root.path().join(NAME);
+	std::fs::create_dir(&dir).expect("create the directory");
+	let base = long_spelling(root.path());
+	let other_case = base.join("équipe-longue-name");
+	assert_eq!(long_spelling(&other_case), other_case);
+	let short = short_name_of(&dir);
+	assert_eq!(long_spelling(&short), base.join(NAME), "{}", short.display());
 }
 
 /// Shell initialization must recover when a long-running host's inherited

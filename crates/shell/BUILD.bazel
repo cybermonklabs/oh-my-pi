@@ -27,7 +27,8 @@ _SHELL_LIBRARY = dict(
         "src/minimizer/filters/fixtures/**",
         # The zsh help texts `bash/invocation.rs` `include_bytes!`s.
         "src/bash/*.txt",
-        # The Windows console's terminfo entry (`terminfo_db.rs` `include_bytes!`).
+        # The terminfo entries the shell carries where the host has no
+        # database (`terminfo_db.rs` `include_bytes!`).
         "src/bash/vm/zsh/terminfo/*",
     ]),
     crate_name = "omp_shell",

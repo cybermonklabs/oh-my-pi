@@ -1137,4 +1137,40 @@ mod tests {
 		assert_eq!(file, dir.path().join("python3.11.exe"));
 		assert!(executable(dir.path().join("missing"), dir.path()).is_none());
 	}
+
+	/// The lookup reports the file that runs, not the name it was asked
+	/// for: off Unix `tool` is `tool.exe`, and the shell runs a path with a
+	/// separator as written, so `<dir>/tool` would run nothing. Nothing is
+	/// missing; a directory is missing off Unix and refused on Unix, as
+	/// `execve` refuses it (`a_command_lookup_fails_as_execve_fails`); on
+	/// Unix a file without an execute bit is refused (off Unix there is no
+	/// execute bit to read).
+	#[test]
+	fn a_lookup_reports_the_file_that_runs() {
+		let root = tempfile::tempdir().expect("tempdir");
+		let dir = root.path();
+		let tool = dir.join(if cfg!(windows) { "tool.exe" } else { "tool" });
+		std::fs::write(&tool, b"#!/bin/sh\n").expect("tool");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+			std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+				.expect("executable");
+		}
+		let found = executable(dir.join("tool"), dir);
+		assert!(matches!(&found, Some(Candidate::Runs(path)) if *path == tool), "{}", tool.display());
+		assert!(executable(dir.join("missing"), dir).is_none());
+		#[cfg(unix)]
+		assert!(
+			matches!(executable(dir.to_path_buf(), dir), Some(Candidate::Denied)),
+			"a directory runs nothing"
+		);
+		#[cfg(not(unix))]
+		assert!(executable(dir.to_path_buf(), dir).is_none(), "a directory runs nothing");
+		#[cfg(unix)]
+		{
+			std::fs::write(dir.join("notes.txt"), b"plain\n").expect("notes.txt");
+			assert!(matches!(executable(dir.join("notes.txt"), dir), Some(Candidate::Denied)));
+		}
+	}
 }

@@ -1515,15 +1515,24 @@ async fn uutils_find_display_and_actions_split_paths() {
 
 	// -exec substitutes the operand-relative path and runs in the shell cwd,
 	// so the relative `{}` resolves and the child's redirect lands in the
-	// cwd.
-	session
-		.run_test("find . -name keep.log -exec sh -c 'printf %s \"$1\" > ex.txt' sh {} ';'", &params)
+	// cwd. `find`'s own diagnostics go into the failure: a command it could
+	// not run (a lookup that found nothing, a refused `exec`) is the first
+	// thing to read here.
+	let errors = tempfile::tempfile().expect("exec diagnostics");
+	let exec = session
+		.run_test(
+			"find . -name keep.log -exec sh -c 'printf %s \"$1\" > ex.txt' sh {} ';'",
+			&TestStdio::null().stderr(&errors),
+		)
 		.await
 		.expect("exec");
+	let said = read_capture(&errors);
 	assert_eq!(
 		read("ex.txt"),
 		"./keep.log",
-		"-exec {{}} should be operand-relative and run in the shell cwd"
+		"-exec {{}} should be operand-relative and run in the shell cwd (find left {}, said \
+		 {said:?})",
+		exit_code(&exec)
 	);
 
 	// -exec children must write through the scope streams — an inherited
