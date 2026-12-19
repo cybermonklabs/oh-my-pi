@@ -2139,6 +2139,8 @@ export async function compact(
 			if (
 				signal?.aborted ||
 				!canCompactBeforeTail ||
+				// OpenAI's `cyber_policy` refusal ends the request it answers, whatever else its text reads as.
+				AIError.isCyberPolicyRefusal(err) ||
 				!AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)
 			) {
 				throw err;
@@ -2347,6 +2349,10 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
+			// OpenAI's `cyber_policy` refusal ends the request it answers: the same history goes over no other
+			// protocol, to no configured summary endpoint and to no local summary. The caller's own walk reads
+			// the refusal as this failure's cause.
+			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err, true);
 			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,
@@ -2436,6 +2442,8 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
+			// As for V2: a refusal ends the request, before any other send.
+			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err);
 			// V1 `/responses/compact` is a single fetch with no retry of its own.
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,

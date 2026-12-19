@@ -566,13 +566,30 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
+/**
+ * `context` as an api receives it: each earlier reply that carries the held field (`heldByModelCallGuard`, omp's own
+ * record of a call a guard held) is a copy without it, so no request an api builds can carry it. The caller's
+ * messages are left as they are; `context` itself is returned when no reply carries the field.
+ */
+function withoutHeldReplies(context: Context): Context {
+	let messages: Context["messages"] | undefined;
+	for (let index = 0; index < context.messages.length; index++) {
+		const message = context.messages[index];
+		if (message.role !== "assistant" || message.heldByModelCallGuard === undefined) continue;
+		messages ??= context.messages.slice();
+		messages[index] = AIError.withoutHeldModelCallMark(message);
+	}
+	return messages ? { ...context, messages } : context;
+}
+
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	const sent = withoutHeldReplies(context);
 	return guardModelCall(model, () =>
-		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts)),
+		withThinkingLoopGuard(model, sent, options, (ctx, opts) => streamUnguarded(model, ctx, opts)),
 	);
 }
 
@@ -931,8 +948,9 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	const sent = withoutHeldReplies(context);
 	return guardModelCall(model, () =>
-		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
+		withThinkingLoopGuard(model, sent, withInferenceSessionId(options), (ctx, opts) =>
 			streamSimpleAttempt(model, ctx, opts),
 		),
 	);

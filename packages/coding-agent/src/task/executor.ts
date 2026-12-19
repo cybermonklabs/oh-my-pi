@@ -110,7 +110,6 @@ import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
 import { promptSourcesForBlocks } from "../session/context-usage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
-import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
 import {
 	INTERRUPTED_TURN_ERROR,
 	ownedJobsAbortReason,
@@ -468,8 +467,6 @@ export interface ExecutorOptions {
 	cwd: string;
 	/** Cost gate of the parent session tree; the subagent's requests count toward it. */
 	costGate?: CostGateApi;
-	/** Cyber-policy closure of the parent session tree: a refusal anywhere in the tree closes OpenAI's routes to all of it. */
-	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** Session-lineage cold reviver, not the parent's agent identity; retained across warm revival. */
 	agentActionsScope?: InitializeExtensionsOptions["agentActionsScope"];
 	/** Additional workspace directories to seed on the subagent session (multi-root). */

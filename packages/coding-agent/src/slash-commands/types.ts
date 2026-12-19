@@ -73,8 +73,7 @@ export interface SlashCommandRuntime {
 	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to
 	 * a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the TUI's
 	 * `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when
-	 * the session or an extension runs a command of its own. It changes no behaviour: no command ends the
-	 * session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * the session or an extension runs a command of its own.
 	 */
 	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */

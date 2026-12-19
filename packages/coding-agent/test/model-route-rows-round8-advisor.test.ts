@@ -14,7 +14,6 @@ import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	advisorBatch,
-	CYBER_POLICY,
 	clockAt,
 	NATIVE_STATE,
 	OK,
@@ -138,12 +137,6 @@ function expectFittingClaudeRequest(requests: readonly RouteRequest[], summarize
 describe("model-route rows: review round 8, advisor", () => {
 	it("round 8, Kimi finding 4 (bring the advisor's history to a form the next route reads and fits): with automatic compaction off, an ordinary outage of the advisor's OpenAI route moves its batch to a small-window Claude model, and the request Claude gets is compacted and fits its window", async () => {
 		const { requests, summarizers } = await advisorMovesToSmallClaude(OVERLOADED);
-
-		expectFittingClaudeRequest(requests, summarizers);
-	}, 20_000);
-
-	it("round 8, Kimi finding 4 (bring the advisor's history to a form the next route reads and fits): with automatic compaction off, an OpenAI cyber_policy refusal of the advisor's batch moves it to a small-window Claude model, and the request Claude gets is compacted and fits its window", async () => {
-		const { requests, summarizers } = await advisorMovesToSmallClaude(CYBER_POLICY);
 
 		expectFittingClaudeRequest(requests, summarizers);
 	}, 20_000);

@@ -352,7 +352,8 @@ export function parseInteractionsErrorBody(bodyText: string): InteractionError |
 		if (!isRecord(status) || !isRecord(status.error)) continue;
 		const { error } = status;
 		const message = typeof error.message === "string" ? error.message : undefined;
-		const code = typeof error.code === "string" || typeof error.code === "number" ? error.code : undefined;
+		// A numeric code is google.rpc's HTTP status; any other code is read through the shared body reader.
+		const code = typeof error.code === "number" ? error.code : AIError.responseErrorCode(status);
 		const details = Array.isArray(error.details) ? error.details.filter(isRecord) : [];
 		const typed = (suffix: string) => details.find(item => String(item["@type"]).endsWith(suffix));
 		const info = typed("google.rpc.ErrorInfo") ?? details.find(item => typeof item.reason === "string");

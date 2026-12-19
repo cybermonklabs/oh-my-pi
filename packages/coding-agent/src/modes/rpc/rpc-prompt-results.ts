@@ -331,6 +331,8 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		errorMessage: message.errorMessage,
 		errorStatus: message.errorStatus,
 		errorRetryAfterMs: message.errorRetryAfterMs,
+		// A held call's reply is no provider refusal: no blocked-content flag from its reason's text.
+		heldByModelCallGuard: message.heldByModelCallGuard,
 	});
 	// `errorMessage` is the provider's own text: omp's dump path and other
 	// local display text live only in `errorDisplayMessage`, never sent here.
@@ -340,8 +342,8 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		model: message.model,
 		retryable: AIError.is(errorId, AIError.Flag.Transient),
 	};
-	// A cyber-policy refusal (a gateway's 5xx or transient wording included) or a request held for one:
-	// resubmitting the same content is refused again and adds to the organization's record.
+	// A cyber-policy refusal (a gateway's 5xx or transient wording included): resubmitting the same content is
+	// refused again and adds to the organization's record.
 	if (AIError.isCyberPolicyRefusal(message)) {
 		error.retryable = false;
 		error.code = "cyber_policy";

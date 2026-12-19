@@ -108,6 +108,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import { findCompactMode } from "./compact-modes";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	type CompactionMethod,
 	canUseRemoteCompaction,
@@ -608,22 +609,29 @@ export interface SessionMaintenanceHost {
 	sideStreamFn: StreamFn;
 	/**
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
-	 * model of `models` and its chain, in order, passing over the routes of `tried`. It waits for the soonest
-	 * cooldown only while every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that
-	 * names the soonest. With none that can serve and none cooling, the first model the router passed over for its
-	 * key alone; undefined when there is none (a model the turn's own tests pass over is no permission to send).
+	 * model of `models` and its chain, in order, passing over the routes of `tried` and the routes the summary's own
+	 * walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`). It waits for the soonest cooldown only while
+	 * every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that names the soonest.
+	 * With none that can serve and none cooling, the first model the router passed over for its key alone;
+	 * undefined when there is none (a model the turn's own tests pass over is no permission to send).
 	 */
 	chooseSideRoute(
 		models: readonly Model[],
 		signal: AbortSignal,
 		tried: ReadonlySet<string>,
+		walk: RefusalWalk,
 	): Promise<Model | undefined>;
 	/**
-	 * Whether a route of `models` and their chains, passing over the routes of `tried`, can take a summary request
-	 * now (not cooling, admitted by the turn's own tests, with a key), the choice {@link chooseSideRoute} makes
-	 * without waiting for a cooldown.
+	 * Whether a route of `models` and their chains, passing over the routes of `tried` and those `walk` skips, can
+	 * take a summary request now (not cooling, admitted by the turn's own tests, with a key), the choice
+	 * {@link chooseSideRoute} makes without waiting for a cooldown.
 	 */
-	sideRouteServes(models: readonly Model[], signal: AbortSignal, tried: ReadonlySet<string>): Promise<boolean>;
+	sideRouteServes(
+		models: readonly Model[],
+		signal: AbortSignal,
+		tried: ReadonlySet<string>,
+		walk: RefusalWalk,
+	): Promise<boolean>;
 	/**
 	 * Every model a run of the session may be served by: the route candidates of its requested model
 	 * (`TurnRecovery.routeCandidates`). Compaction uses a method each of them reads and a window each of them
@@ -2902,6 +2910,9 @@ export class SessionMaintenance {
 				method === "remote" &&
 				model &&
 				!controller.signal.aborted &&
+				// A cyber_policy refusal ends only the request it answers: a later compaction tries its remote method
+				// again.
+				!AIError.isCyberPolicyRefusal(error) &&
 				!AIError.retriable(
 					AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
 				)
@@ -3777,6 +3788,12 @@ export class SessionMaintenance {
 	): Promise<CompactionCheckResult> {
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
+		// OpenAI's `cyber_policy` refusal judges the content, whatever else its text matches (an overflow, a length
+		// stop): it ends the request it answers, so no promotion or compaction here sends it again. Its turn's own
+		// walk (`refusal-walk.ts`) goes on to a model of another family, or the refusal reaches the user.
+		if (assistantMessage.stopReason === "error" && AIError.isCyberPolicyRefusal(assistantMessage)) {
+			return COMPACTION_CHECK_NONE;
+		}
 		// A signed-content 400 fails the same way however short the request gets (#15377).
 		if (AIError.isSignedContentRejection(this.#model?.api, assistantMessage)) return COMPACTION_CHECK_NONE;
 		const contextWindow = this.#model?.contextWindow ?? 0;
@@ -4551,13 +4568,18 @@ export class SessionMaintenance {
 					};
 
 		const triedRoutes = new Set<string>();
+		// After OpenAI refuses the summary with `cyber_policy`, this walk skips its other OpenAI and unknown-family
+		// routes and goes on to a model of another family; it ends with the refusal only when none is left
+		// (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
+		let refusal: unknown;
 		let cooling: unknown;
 		for (;;) {
 			// One choice over every candidate and its chain, before the request is built: a candidate that cools while
 			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
 			let candidate: Model | undefined;
 			try {
-				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes);
+				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk);
 			} catch (error) {
 				if (signal.aborted) throw error;
 				cooling = error;
@@ -4604,10 +4626,17 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				// OpenAI's refusal (also one wrapped in a native failure, or one at a 401/403) skips this walk's other
+				// OpenAI and unknown-family routes, so the refused history is not sent again.
+				const refused = walk.note(candidate, error);
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
-				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+				if (AIError.is(id, AIError.Flag.AuthFailed) && !refused) continue;
 				if (error instanceof NativeCompactionError) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
+					continue;
+				}
+				if (refused) {
+					refusal ??= error;
 					continue;
 				}
 				throw error;
@@ -4615,6 +4644,7 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+		if (refusal) throw refusal;
 		// Every route not yet tried cools past the wait bound: the stop that names the soonest and its deadline.
 		if (cooling) throw cooling;
 		throw this.#buildCompactionAuthError();
@@ -7163,13 +7193,16 @@ export class SessionMaintenance {
 				});
 
 				const triedRoutes = new Set<string>();
+				// After OpenAI refuses the summary with `cyber_policy`, this walk skips its other OpenAI and
+				// unknown-family routes (`refusal-walk.ts`); a refusal is never retried on its route.
+				const walk = new RefusalWalk();
 				for (;;) {
 					// One choice over every candidate and its chain, as on the manual path (#compactWithFallbackModel):
 					// a candidate that cools while another can serve is passed over at once, and a wait or a stop is for
 					// the soonest cooldown of them all.
 					let candidate: Model | undefined;
 					try {
-						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes);
+						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes, walk);
 					} catch (error) {
 						if (autoCompactionSignal.aborted) throw error;
 						lastError ??= error;
@@ -7182,6 +7215,7 @@ export class SessionMaintenance {
 						candidates,
 						autoCompactionSignal,
 						triedRoutes,
+						walk,
 					);
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
@@ -7245,6 +7279,13 @@ export class SessionMaintenance {
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
 								throw error;
+							}
+							// OpenAI's refusal ends this request on this route, whatever else its text says (a gateway
+							// can relay it as a 5xx): the walk goes on to a model of another family, or the compaction
+							// ends with the refusal.
+							if (walk.note(candidate, error)) {
+								lastError = error;
+								break;
 							}
 
 							const message = error instanceof Error ? error.message : String(error);
@@ -7338,6 +7379,7 @@ export class SessionMaintenance {
 								candidates,
 								autoCompactionSignal,
 								triedRoutes,
+								walk,
 							);
 							const waitForUsageReset =
 								!anotherRouteServes &&

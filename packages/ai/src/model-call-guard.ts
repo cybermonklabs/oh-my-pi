@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { markHeldModelCall, runModelCall } from "./error/flags";
 import type { Api, AssistantMessage, Model, Usage } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 
@@ -23,16 +24,22 @@ export interface ModelCallGuard {
 	settled?(model: Model<Api>, outcome: unknown): void;
 }
 
-/** A model call a {@link ModelCallGuard} held: no request was sent. Its message is the guard's reason. */
+/**
+ * A model call a {@link ModelCallGuard} held: no request was sent. Its message is the guard's reason; it is never a
+ * provider's refusal, whatever that reason says (`isHeldModelCall`).
+ */
 export class ModelCallRefusedError extends Error {
 	readonly provider: string;
 	readonly model: string;
+	/** Set by `markHeldModelCall`: this failure is a held call's, so no provider judged it. */
+	declare readonly heldByModelCallGuard: true;
 
 	constructor(model: Model<Api>, reason: string) {
 		super(reason);
 		this.name = "ModelCallRefusedError";
 		this.provider = model.provider;
 		this.model = model.id;
+		markHeldModelCall(this);
 	}
 }
 
@@ -90,7 +97,7 @@ function emptyUsage(): Usage {
 	};
 }
 
-/** A call a guard held: no request, one error naming the guard's reason. */
+/** A call a guard held: no request, one error naming the guard's reason, marked held (`isHeldModelCall`). */
 function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventStream {
 	const events = new AssistantMessageEventStream();
 	const failure: AssistantMessage = {
@@ -105,28 +112,34 @@ function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventSt
 		timestamp: Date.now(),
 	};
 	events.push({ type: "start", partial: failure });
+	markHeldModelCall(failure);
 	events.push({ type: "error", reason: "error", error: failure });
 	return events;
 }
 
 /**
  * Runs the streaming `call` unless a guard that sees it holds `model`, and reports the call's final
- * message to those guards before the caller's consumer sees the final event.
+ * message to those guards before the caller's consumer sees the final event. The whole call, its first
+ * guard read included, runs in its own model-call scope (`runModelCall`): a guard that holds `model` at
+ * any read marks the failed reply the call ends with as held, whichever transport builds that reply, and
+ * marks no other call (a caller this call is nested in, say).
  */
 export function guardModelCall(
 	model: Model<Api>,
 	call: () => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	if (guards.size === 0) return call();
-	const entries = applicable();
-	const reason = refusal(entries, model);
-	if (reason !== undefined) return refusedCall(model, reason);
-	const events = call();
-	events.result().then(
-		message => report(entries, model, message),
-		error => report(entries, model, error),
-	);
-	return events;
+	return runModelCall(model, () => {
+		if (guards.size === 0) return call();
+		const entries = applicable();
+		const reason = refusal(entries, model);
+		if (reason !== undefined) return refusedCall(model, reason);
+		const events = call();
+		events.result().then(
+			message => report(entries, model, message),
+			error => report(entries, model, error),
+		);
+		return events;
+	});
 }
 
 /**
@@ -143,16 +156,15 @@ export function guardModelCall(
  * GitLab Duo workflow socket run (and again on open, in the same step as its goal) and each tool result it
  * returns on a live socket, each pass of the Anthropic provider's retry loop, and pi-agent's remote
  * compaction. A transport not named here reads them once, when its call starts. A send this read holds
- * still ends the call with an error that carries the hold's reason (for the session's hold, it names
- * `cyber_policy`; GitLab Duo's goal-overflow rewrite leaves it as it is). The held call keeps the output
+ * still ends the call with an error that carries the guard's reason (GitLab Duo's goal-overflow rewrite leaves
+ * it as it is). The held call keeps the output
  * streamed before it, with its open text and thinking blocks closed (a held Cursor retry closes the ones the
  * first request left open; GitLab Duo closes them on every error). A held empty-response resend keeps the
  * answer before the resend: Google and Vertex reset the output only once the resend's response is accepted,
  * so a resend held at the regional URL or at the global URL after a regional 404 keeps that answer's thinking
  * and usage; Gemini CLI resets only after the resend's read, and resends only after an answer with no content
  * and no thinking, so it keeps that answer's usage.
- * {@link guardModelCall} reports that final message to its guards like any other; the guards tell it apart
- * from OpenAI's own refusal and do not record it.
+ * {@link guardModelCall} reports that final message to its guards like any other.
  */
 export function modelCallHoldReason(model: Model<Api>): string | undefined {
 	return guards.size === 0 ? undefined : refusal(applicable(), model);
@@ -174,8 +186,8 @@ export function assertModelCallAllowed(model: Model<Api>): void {
  * The URL of a `fetchWithRetry` request for `model`, read through the guards before every attempt: the
  * first and each retry after a backoff. `fetchWithRetry` resolves the URL outside its retry, so a held
  * attempt throws {@link ModelCallRefusedError} out of it unretried, and it leaves the caller's
- * `networkFailureError` as it is (that wraps only transport failures), so the held call keeps its
- * `cyber_policy` name.
+ * `networkFailureError` as it is (that wraps only transport failures), so the held call keeps the guard's
+ * reason.
  */
 export function guardedRequestUrl<U extends string | URL>(model: Model<Api>, url: U): (attempt: number) => U {
 	return () => {
@@ -187,17 +199,19 @@ export function guardedRequestUrl<U extends string | URL>(model: Model<Api>, url
 /**
  * Runs `request` unless a guard that sees it holds `model` (then rejects with
  * {@link ModelCallRefusedError}), and reports an error it throws to those guards before the caller
- * sees it.
+ * sees it. It runs in its own model-call scope, so its hold marks no call it is nested in.
  */
-export async function guardModelRequest<T>(model: Model<Api>, request: () => Promise<T>): Promise<T> {
-	if (guards.size === 0) return request();
-	const entries = applicable();
-	const reason = refusal(entries, model);
-	if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
-	try {
-		return await request();
-	} catch (error) {
-		report(entries, model, error);
-		throw error;
-	}
+export function guardModelRequest<T>(model: Model<Api>, request: () => Promise<T>): Promise<T> {
+	return runModelCall(model, async () => {
+		if (guards.size === 0) return request();
+		const entries = applicable();
+		const reason = refusal(entries, model);
+		if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
+		try {
+			return await request();
+		} catch (error) {
+			report(entries, model, error);
+			throw error;
+		}
+	});
 }

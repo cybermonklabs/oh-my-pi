@@ -74,4 +74,32 @@ describe("auth-gateway classifyGatewayError", () => {
 			expect({ msg, status: classifyGatewayError(new Error(msg)).status }).not.toEqual({ msg, status: 429 });
 		}
 	});
+
+	// OpenAI's `cyber_policy` refusal judges the content: no credential, route or retry cures it. It is the
+	// request's own error (400), whatever status OpenAI sent it with, never an auth failure or a 5xx a client
+	// would send again.
+	it("classifies a cyber_policy refusal as the request's own error, at any status", () => {
+		const body = '{"error":{"type":"invalid_request_error","code":"cyber_policy","message":"Request rejected."}}';
+		for (const err of [
+			new Error(`403 ${body}`),
+			Object.assign(new Error("Request rejected."), { status: 403, code: "cyber_policy" }),
+			new Error(`OpenAI API error (500): ${body}`),
+		]) {
+			const c = classifyGatewayError(err);
+			expect({ message: c.message, status: c.status, type: c.type }).toEqual({
+				message: c.message,
+				status: 400,
+				type: "invalid_request_error",
+			});
+		}
+	});
+
+	// Every gateway route returns the classified message, so it names the refusal's code when the provider's own
+	// text leaves it out, and keeps a text that already names it as it is.
+	it("names the cyber_policy code in the message only when the provider's text does not", () => {
+		const coded = Object.assign(new Error("Request rejected."), { status: 403, code: "cyber_policy" });
+		expect(classifyGatewayError(coded).message).toBe("Request rejected. (code=cyber_policy)");
+		const named = new Error("400 This content was flagged for possible cybersecurity risk.");
+		expect(classifyGatewayError(named).message).toBe(named.message);
+	});
 });

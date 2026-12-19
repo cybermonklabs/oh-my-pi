@@ -216,4 +216,45 @@ describe("an advisor resends a refused batch to the same model before its refusa
 		expect(inputs).toHaveLength(1);
 		expect(failures).toHaveLength(1);
 	});
+
+	// A `cyber_policy` refusal ends only the batch it answers: it changes nothing about later batches, which still
+	// carry the primary's reasoning. (An Anthropic classifier refusal strips reasoning from then on; that is its
+	// own rule.)
+	it("keeps the primary's reasoning in a later batch after a cyber_policy denial", async () => {
+		let sends = 0;
+		const { agent, inputs } = scriptedAgent(() => (++sends === 1 ? "cyber" : "answer"));
+		const failures: unknown[] = [];
+		const first = primaryTurn(true);
+		let current = first;
+		const runtime = new AdvisorRuntime(
+			agent,
+			{
+				snapshotMessages: () => current,
+				notifyFailure: error => failures.push(error),
+				onTurnError: async () => false,
+			},
+			0,
+		);
+
+		runtime.onTurnEnd(first);
+		await settleUntil(() => failures.length === 1 && runtime.backlog === 0);
+		expect(inputs[0]).toContain(REASONING);
+
+		const second: AgentMessage[] = [
+			{
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "distinct second reasoning" },
+					{ type: "text", text: "second answer" },
+				],
+				timestamp: 2,
+			} as AgentMessage,
+		];
+		current = [...first, ...second];
+		runtime.onTurnEnd(current);
+		await settleUntil(() => inputs.length === 2 && runtime.backlog === 0);
+
+		expect(inputs[1]).toContain("second answer");
+		expect(inputs[1]).toContain("distinct second reasoning");
+	});
 });

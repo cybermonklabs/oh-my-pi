@@ -409,7 +409,8 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				if (message.stopReason === "aborted") {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
-				const classified = classifyGatewayError(errorMessage);
+				// The reply itself, not only its text: a call a guard held is no provider's refusal.
+				const classified = classifyGatewayError(message.errorMessage === undefined ? errorMessage : message);
 				return wire.errorResponse(classified.status, classified.type, errorMessage);
 			}
 			return json(
