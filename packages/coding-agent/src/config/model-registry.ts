@@ -358,8 +358,10 @@ const CHAT_COMPLETIONS_NO_ANSWER_FAMILIES: Readonly<Record<string, readonly stri
 /**
  * The one family a provider's bare rows at a gateway must be in, where it has one: anthropic
  * serves the `claude-…` family and nothing else, so a bare id of no known family at a gateway is
- * another vendor's, not a new Claude. A provider with no entry here keeps a bare id of no known
- * family, which is how a new model of its own first appears.
+ * another vendor's, not a new Claude. The limit is for ids the gateway lists bare: one it lists
+ * under the provider's own name (`anthropic/…`), which discovery offers under the bare name and
+ * sends under the listed one, is the provider's whatever its name. A provider with no entry here
+ * keeps a bare id of no known family, which is how a new model of its own first appears.
  */
 const GATEWAY_BARE_FAMILY: Readonly<Record<string, string>> = Object.freeze({
 	anthropic: "claude-",
@@ -370,7 +372,8 @@ const GATEWAY_BARE_FAMILY: Readonly<Record<string, string>> = Object.freeze({
  * namespaced row is the provider's under one of its namespaces (its id,
  * `GATEWAY_LISTING_NAMESPACES`) or when its catalog bundles that id; an account's namespace
  * (`pbc/`) never is. A bare row is the provider's when it is in one of its families or bundled
- * ids; where `GATEWAY_BARE_FAMILY` names one family, in that family alone. Otherwise a bare id in
+ * ids; where `GATEWAY_BARE_FAMILY` names one family, in that family alone, unless the gateway
+ * listed it under the provider's own name. Otherwise a bare id in
  * no known family (an embedding model, a new id) is the provider's too, unless the list also names
  * it under another vendor's namespace: `vertex_ai/medlm-large` makes bare `medlm-large` Google's.
  * `namespacesByName` maps the name after each listed `<namespace>/` to its namespaces.
@@ -396,7 +399,9 @@ function ownsGatewayListing(
 		);
 	}
 	const bareFamily = GATEWAY_BARE_FAMILY[providerId];
-	if (bareFamily !== undefined) return model.id.startsWith(bareFamily);
+	if (bareFamily !== undefined) {
+		return model.id.startsWith(bareFamily) || (model.requestModelId ?? model.id).startsWith(`${providerId}/`);
+	}
 	if (providerOwnsModelId(providerId, model.id)) return true;
 	if (classifyModel(providerId, model.id, { lenient: true }).class !== "unknown") return false;
 	return !(namespacesByName.get(model.id) ?? []).some(

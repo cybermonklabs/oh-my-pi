@@ -465,9 +465,10 @@ this list:
     (`anthropic/…`, `google/…`), or, for Google, under Vertex AI's `vertex_ai/…`; a bare id in
     one of its model families; and a bare id in no known family, unless the list also names that
     id under another vendor's namespace (`vertex_ai/medlm-large` makes `medlm-large` Google's).
-    `anthropic` keeps no bare id outside its `claude-…` family. An account's namespace such as
-    `pbc/…` is not a built-in provider's unless its `models` declares the id (below): give the
-    account a models.yml entry of its own (below).
+    `anthropic` keeps no bare id outside its `claude-…` family, but an id the gateway lists under
+    `anthropic/…` is its own whatever its name. An account's namespace such as `pbc/…` is not a
+    built-in provider's unless its `models` declares the id (below): give the account a models.yml
+    entry of its own (below).
   - A model declared under the provider's `models` sets that model's metadata when the gateway
     lists it, under either spelling the gateway uses for it, and is not offered when the gateway
     does not list it: a declaration cannot add a model to the roster. A declared model the gateway
