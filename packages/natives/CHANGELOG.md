@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- A PTY program that cannot be started (a `#!` interpreter that is missing, a loader that fails) now fails its `PtySession` start with the error of its exec, such as `Failed to spawn PTY command: /path/zsh: No such file or directory (os error 2)`. Before, the spawn closed every descriptor above stdio before exec, also the one that reports a failed exec, so the forked copy of the host aborted: it printed the host's crash report, reported exit 1, and where core dumps are on it wrote a core of the host's memory and waited for that dump to end, past the session's timeout on a slow core handler. Descriptors above stdio are now marked close-on-exec instead, so the program still inherits none of them.
 - `Process.terminate()` now kills the tree at once when its abort signal fires during the grace period, then fails with the abort without waiting for the processes to exit
 - Fixed missing shell diagnostics when file descriptors run out before the first write, including on macOS
 - On Linux, external shell commands and the programs that shell utilities start (`rsync`'s remote shell and `RSYNC_CONNECT_PROG`, `sort --compress-program`, `rg -z`'s decompressors, `sed`'s `s///e`, the locale query of locale-aware utilities) are preferred over the host when the kernel selects individual processes to kill for lack of memory.
