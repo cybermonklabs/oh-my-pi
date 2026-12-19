@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
-import { factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { FACT_SESSION_READ_CAP, factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { hashUnhashedContent, initBeam, workingContentHash } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import {
 	exportToDict,
@@ -804,6 +804,54 @@ describe("reads by a short token or an id with no entry", () => {
 
 		expect(get(beam, "ep-empty")?.superseded_by).toBe("replacement");
 		expect(plans.filter(detail => /^SCAN episodic_memory\b/.test(detail))).toEqual([]);
+	});
+});
+
+describe("fact recall's substring fallback on a bank where other sessions hold the token", () => {
+	/** The facts `factRecall`'s fallback should keep: a scan of the session's facts with the `LIKE` test, in rowid order. */
+	function scanned(beam: BeamMemoryState, token: string, limit: number): string[] {
+		const pattern = `%${token}%`;
+		return beam.db
+			.query<{ fact_id: string }, [string, string, string, string, number]>(
+				"SELECT fact_id FROM facts WHERE (subject LIKE ? OR predicate LIKE ? OR object LIKE ?) AND session_id = ? ORDER BY rowid LIMIT ?",
+			)
+			.all(pattern, pattern, pattern, beam.sessionId, limit)
+			.map(row => row.fact_id);
+	}
+
+	// If this regresses, a small session's substring recall walks every posting of the token in the
+	// whole bank, slower than the full scan it replaced, or a large session's reads all its facts.
+	it("reads a small session through the session index and a session over the cap through the trigram index", () => {
+		const small = makeState("session-a");
+		const insert = small.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES (?, ?, 'team', 'runs', ?)",
+		);
+		small.db.transaction(() => {
+			for (let i = 0; i < FACT_SESSION_READ_CAP + 10; i++)
+				insert.run(`fact-b-${i}`, "session-b", `weekly rollouts ${i}`);
+			insert.run("fact-a-match", "session-a", "nightly rollouts");
+			for (let i = 0; i < 20; i++) insert.run(`fact-a-${i}`, "session-a", `canary builds ${i}`);
+		})();
+		const large: BeamMemoryState = { ...small, sessionId: "session-b" };
+		const trigramRead = (detail: string) => /\bfts_facts_trigram VIRTUAL TABLE\b/.test(detail);
+
+		let smallFacts: string[] = [];
+		const smallPlans = plansNaming(small, "facts", () => {
+			smallFacts = factRecall(small, "rollout", 5).map(fact => fact.id);
+		});
+		let largeFacts: string[] = [];
+		const largePlans = plansNaming(large, "facts", () => {
+			largeFacts = factRecall(large, "rollout", 5).map(fact => fact.id);
+		});
+
+		expect(
+			smallPlans.some(detail => /^SEARCH facts USING (COVERING )?INDEX idx_facts_session_id\b/.test(detail)),
+		).toBe(true);
+		expect(smallPlans.filter(trigramRead)).toEqual([]);
+		expect(smallFacts).toEqual(scanned(small, "rollout", 5));
+		expect(largePlans.some(trigramRead)).toBe(true);
+		expect(largePlans.filter(detail => /^SCAN facts\b/.test(detail))).toEqual([]);
+		expect(largeFacts).toEqual(scanned(large, "rollout", 5));
 	});
 });
 
