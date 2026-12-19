@@ -12,11 +12,10 @@
 set -euo pipefail
 case "${1:-install}" in
 install)
+	# The fork's own copy first, then the release (.github/sami/fetch-verified.sh).
 	zip=$RUNNER_TEMP/bun-linux-x64.zip
-	url=https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
-	curl -fsSL --retry 3 --retry-delay 5 -o "$zip" "$url"
-	echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $zip" | sha256sum -c - ||
-		{ echo "::error title=bun::$url does not have the pinned sha256"; exit 1; }
+	bash "$(dirname "$0")/../sami/fetch-verified.sh" "bun 1.4.5" "$zip" 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb \
+		https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
 	unzip -q -o -d "$RUNNER_TEMP/bun" "$zip"
 	mkdir -p "$HOME/.bun/bin"
 	install -m 0755 "$RUNNER_TEMP/bun/bun-linux-x64/bun" "$HOME/.bun/bin/bun"

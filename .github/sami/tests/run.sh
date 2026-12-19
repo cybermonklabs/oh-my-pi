@@ -8,7 +8,9 @@
 #     them out, with a test binary beside each log that lists its tests. A
 #     doctest target's log is its run: the script rules_rust writes, run under
 #     the tree's rust-test-tmpdir.sh, with a stub of rustdoc (doc_run).
-#   - fetch-verified.sh, with a stub in place of curl.
+#   - fetch-verified.sh, with a stub in place of curl (cases F1 to F9: the
+#     fork's copy first, the upstream URLs after it), and ci-sources.sh list,
+#     the pins the release ci-sources must hold (cases CS*).
 #   - rust-test-parity.sh, against stubs of cargo and bazelisk query.
 #   - rust-test-early-listings.sh, against stubs of cargo metadata and
 #     bazelisk query, build and info, and test binaries that list their tests
@@ -1445,26 +1447,42 @@ $T2" ""
 
 # --- fetch-verified.sh -----------------------------------------------------------
 # fetch <name> <want exit> <message regex> <url=answer>...: answer is ok (the
-# pinned bytes), bad (other bytes) or fail (curl fails).
+# pinned bytes), bad (other bytes), timeout (curl's connect timeout) or fail
+# (curl fails); a URL with no answer fails. The URL `fork` is the fork's copy,
+# which fetch-verified.sh asks for on its own before the URLs it is given:
+# the asset named by the sha256 on the release ci-sources of
+# cybermonklabs/oh-my-pi. The output ends with the line `asked: <url>...`,
+# each URL the stub was asked for, in order.
 fetch() {
-	local name="$1" want="$2" msg="$3" w out rc ok=1
+	local name="$1" want="$2" msg="$3" w out rc ok=1 url
 	shift 3
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
 	w="$(mktemp -d "$scratch/fetch.XXXXXX")"
 	printf 'pinned bytes\n' >"$w/pinned"
+	local sha
+	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
 	: >"$w/answers"
+	: >"$w/asked"
 	local urls=()
-	for pair in "$@"; do urls+=("${pair%%=*}"); printf '%s\t%s\n' "${pair%%=*}" "${pair#*=}" >>"$w/answers"; done
+	for pair in "$@"; do
+		url="${pair%%=*}"
+		if [ "$url" = fork ]; then url="https://github.com/cybermonklabs/oh-my-pi/releases/download/ci-sources/$sha"; else urls+=("$url"); fi
+		printf '%s\t%s\n' "$url" "${pair#*=}" >>"$w/answers"
+	done
 	cat >"$w/curl" <<EOF
 #!/usr/bin/env bash
 dest="" url=""
-while [ "\$#" -gt 0 ]; do case "\$1" in -o) dest="\$2"; shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac; done
+while [ "\$#" -gt 0 ]; do case "\$1" in -o) dest="\$2"; shift 2 ;; --connect-timeout|--max-time|--retry|--retry-delay) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac; done
+echo "\$url" >>"$w/asked"
 answer="\$(awk -F'\t' -v u="\$url" '\$1 == u { print \$2 }' "$w/answers")"
-case "\$answer" in ok) cp "$w/pinned" "\$dest" ;; bad) echo other >"\$dest" ;; *) exit 22 ;; esac
+case "\$answer" in
+ok) cp "$w/pinned" "\$dest" ;;
+bad) echo other >"\$dest" ;;
+timeout) echo "curl: (28) Failed to connect to \${url#https://} port 443 after 10202 ms: Connection timed out" >&2; exit 28 ;;
+*) exit 22 ;;
+esac
 EOF
 	chmod +x "$w/curl"
-	local sha
-	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
 	[ "${BAD_SHA:-}" = 1 ] && sha=not-a-sha
 	out="$(FETCH_VERIFIED_CURL="$w/curl" bash "$repo/.github/sami/fetch-verified.sh" "Tarball" "$w/out.tar.gz" "$sha" "${urls[@]}" 2>&1)"
 	rc=$?
@@ -1472,13 +1490,387 @@ EOF
 (the destination does not hold the pinned bytes)"; rc=99; fi
 	if [ "$rc" != 0 ] && [ -e "$w/out.tar.gz" ]; then out="$out
 (a failed fetch left a file at the destination)"; rc=98; fi
+	out="$out
+asked: $(tr '\n' ' ' <"$w/asked" | sed 's/ $//')"
 	verdict "$name" "$want" "$rc" "$msg" "$out"
 }
+fork_url='https://github[.]com/cybermonklabs/oh-my-pi/releases/download/ci-sources/[0-9a-f]{64}'
 fetch F1-first-mirror 0 'out.tar.gz from https://a/t' https://a/t=ok https://b/t=ok
 fetch F2-fallback-after-a-failed-download 0 'out.tar.gz from https://b/t' https://a/t=fail https://b/t=ok
 fetch F3-checksum-mismatch-then-good 0 '::warning title=Tarball::https://a/t gave no file with sha256' https://a/t=bad https://b/t=ok
 fetch F4-exhausted 1 '::error title=Tarball::no source gave out.tar.gz with sha256' https://a/t=bad https://b/t=fail
+# F6: every upstream host times out (ftpmirror.gnu.org and ftp.gnu.org, run
+# 50081658008) and the fork's copy answers. F7: the fork's copy comes first,
+# and no upstream host is asked when it answers. F8: a fork copy with other
+# bytes is refused, and the next URL's pinned bytes are taken. F9: every
+# source fails, the fork's copy among them, and the error names the file.
+fetch F6-fork-copy-when-every-upstream-times-out 0 "out.tar.gz from $fork_url\$" fork=ok https://a/t=timeout https://b/t=timeout
+fetch F7-fork-copy-first 0 "^asked: $fork_url\$" fork=ok https://a/t=ok
+fetch F8-fork-copy-with-other-bytes-falls-through 0 "^asked: $fork_url https://a/t\$" fork=bad https://a/t=ok https://b/t=ok
+fetch F9-every-source-fails 1 '::error title=Tarball::no source gave out.tar.gz with sha256' fork=fail https://a/t=timeout https://b/t=bad
 BAD_SHA=1 fetch F5-not-a-sha256 1 'is not a sha256' https://a/t=ok
+
+# fetch_net <name> <want exit> <message regex> <most seconds> <fork mode> <upstream mode>...:
+# fetch-verified.sh with the real curl against a local HTTP server (python3), each source given
+# a 3 s budget (FETCH_VERIFIED_FORK_BUDGET, FETCH_VERIFIED_BUDGET; FETCH_NET_BUDGET sets both).
+# A mode is ok (the pinned bytes), busy (503 with Retry-After: 600) or stall (headers and 4
+# bytes, then nothing for 600 s; the server marks the file `mark` once the 4 bytes are sent). The
+# fork's URL and each https://up.test/<mode>/<n> are sent to that server by a curl wrapper that
+# keeps every other argument and records its process id in `curl.pids` before it becomes curl.
+# Every curl started must be gone once the fetch ends. The case fails when the run takes more
+# than <most seconds>; the harness stops it at 45 s in any case, so a source that holds the
+# fetch past its budget cannot hold the harness.
+#   FETCH_NET_TERM_AT_MARK=1: once the stalled transfer is under way (the server's mark), the
+#     fetch's shell gets SIGTERM, as a cancelled step's does; its children and theirs are noted
+#     first and must be gone after it ends, within 5 s of the signal.
+#   FETCH_NET_WANT_RC=<n>: the exit must be exactly <n>, not merely nonzero.
+#   FETCH_NET_ENV=<name=value>: one more variable for fetch-verified.sh.
+fetch_net() {
+	local name="$1" want="$2" msg="$3" most="$4" fork="$5" w rc port i url urls=() pid t0 took
+	shift 5
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	if ! command -v python3 >/dev/null || ! command -v curl >/dev/null; then
+		verdict "$name" "$want" 96 "$msg" "fetch_net: this host has no python3 or curl"
+		return 0
+	fi
+	w="$(mktemp -d "$scratch/fetchnet.XXXXXX")"
+	printf 'pinned bytes for the server\n' >"$w/pinned"
+	: >"$w/curl.pids"
+	local sha
+	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
+	cat >"$w/server.py" <<'EOF'
+import http.server, socketserver, sys, time
+pinned = open(sys.argv[1], "rb").read()
+mark = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        mode = self.path.split("/")[1]
+        if mode == "ok":
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers(); self.wfile.write(pinned)
+        elif mode == "busy":
+            self.send_response(503); self.send_header("Retry-After", "600"); self.send_header("Content-Length", "0"); self.end_headers()
+        else:
+            self.send_response(200); self.send_header("Content-Length", str(len(pinned))); self.end_headers(); self.wfile.write(pinned[:4]); self.wfile.flush()
+            open(mark, "a").write(self.path + "\n")
+            time.sleep(600)
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+s = S(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()
+EOF
+	python3 "$w/server.py" "$w/pinned" "$w/mark" >"$w/port" 2>"$w/server.err" &
+	local server=$!
+	for i in $(seq 1 50); do port="$(cat "$w/port" 2>/dev/null)"; [ -n "$port" ] && break; sleep 0.1; done
+	if [ -z "$port" ]; then
+		kill "$server" 2>/dev/null
+		verdict "$name" "$want" 96 "$msg" "fetch_net: the server gave no port: $(cat "$w/server.err")"
+		return 0
+	fi
+	cat >"$w/curl" <<EOF
+#!/usr/bin/env bash
+echo "\$\$" >>"$w/curl.pids"
+args=()
+for a in "\$@"; do
+	case "\$a" in
+	https://github.com/cybermonklabs/oh-my-pi/releases/download/ci-sources/*) a="http://127.0.0.1:$port/$fork/fork" ;;
+	https://up.test/*) a="http://127.0.0.1:$port/\${a#https://up.test/}" ;;
+	esac
+	args+=("\$a")
+done
+exec curl "\${args[@]}"
+EOF
+	chmod +x "$w/curl"
+	i=0
+	for url in "$@"; do i=$((i + 1)); urls+=("https://up.test/$url/$i"); done
+	t0=$SECONDS
+	env ${FETCH_NET_ENV:+"$FETCH_NET_ENV"} FETCH_VERIFIED_FORK_BUDGET="${FETCH_NET_BUDGET:-3}" FETCH_VERIFIED_BUDGET="${FETCH_NET_BUDGET:-3}" FETCH_VERIFIED_CURL="$w/curl" \
+		bash "$repo/.github/sami/fetch-verified.sh" "Tarball" "$w/out.tar.gz" "$sha" "${urls[@]}" >"$w/out" 2>&1 &
+	pid=$!
+	local kids="" k t_term="" after="" bad=0
+	if [ -n "${FETCH_NET_TERM_AT_MARK:-}" ]; then
+		while kill -0 "$pid" 2>/dev/null && [ ! -s "$w/mark" ] && [ $((SECONDS - t0)) -lt 20 ]; do sleep 0.1; done
+		if [ ! -s "$w/mark" ]; then echo "::notice::the stalled transfer never started, so no signal was sent" >>"$w/out"; bad=1; fi
+		# /proc's children lists on Linux (pgrep reads every process, which takes minutes on a host
+		# with hundreds of thousands); pgrep elsewhere.
+		children_of() { if [ -r "/proc/$1/task/$1/children" ]; then cat /proc/"$1"/task/*/children 2>/dev/null; else pgrep -P "$1"; fi; }
+		kids="$(children_of "$pid" | tr '\n' ' ')"
+		for k in $kids; do kids="$kids $(children_of "$k" | tr '\n' ' ')"; done
+		kill -TERM "$pid" 2>/dev/null
+		t_term=$SECONDS
+		while kill -0 "$pid" 2>/dev/null && [ $((SECONDS - t_term)) -lt 10 ]; do sleep 0.2; done
+		after=$((SECONDS - t_term))
+	fi
+	while kill -0 "$pid" 2>/dev/null && [ $((SECONDS - t0)) -lt 45 ]; do sleep 0.2; done
+	if kill -0 "$pid" 2>/dev/null; then
+		pkill -TERM -P "$pid" 2>/dev/null
+		kill -TERM "$pid" 2>/dev/null
+		echo "::notice::still running after 45 s: stopped by the harness" >>"$w/out"
+	fi
+	rc=0
+	wait "$pid" || rc=$?
+	# A failure the exit status cannot show (a process left running, a file left, a run too long, a
+	# wrong nonzero exit) fails the case whatever it wants: `bad` turns rc into the opposite of the
+	# wanted exit at the end.
+	for k in $kids $(cat "$w/curl.pids"); do
+		if kill -0 "$k" 2>/dev/null; then echo "::notice::process $k of the fetch is still running after it ended: $(ps -o args= -p "$k")" >>"$w/out"; bad=1; kill "$k" 2>/dev/null; fi
+	done
+	took=$((SECONDS - t0))
+	kill "$server" 2>/dev/null
+	wait "$server" 2>/dev/null
+	if [ "$rc" = 0 ] && ! cmp -s "$w/pinned" "$w/out.tar.gz"; then echo "::notice::the destination does not hold the pinned bytes" >>"$w/out"; rc=99; fi
+	if [ "$rc" != 0 ] && [ -e "$w/out.tar.gz" ]; then echo "::notice::a failed fetch left a file at the destination ($(wc -c <"$w/out.tar.gz" | tr -d ' ') bytes)" >>"$w/out"; bad=1; fi
+	if [ -n "${FETCH_NET_WANT_RC:-}" ] && [ "$rc" != "$FETCH_NET_WANT_RC" ]; then echo "::notice::exit $rc, not $FETCH_NET_WANT_RC" >>"$w/out"; bad=1; fi
+	if [ "$took" -gt "$most" ]; then echo "::notice::took ${took} s, more than ${most} s" >>"$w/out"; bad=1; fi
+	if [ -n "$after" ] && [ "$after" -gt 5 ]; then echo "::notice::ended ${after} s after SIGTERM, more than 5 s" >>"$w/out"; bad=1; fi
+	if [ "$bad" = 1 ]; then if [ "$want" = 0 ]; then rc=93; else rc=0; fi; fi
+	verdict "$name" "$want" "$rc" "$msg" "$(cat "$w/out")
+took: ${took} s${after:+, ${after} s after SIGTERM}"
+}
+# F10: the fork's copy answers 503 with Retry-After: 600, which curl honours; its budget moves the
+# fetch on to the next source. F11: a source that stalls mid-body is abandoned at its budget (the
+# fork's copy and the first upstream URL both stall; the second gives the bytes). F12: every
+# source stalls, and the fetch still ends, with the named error, inside the sum of the budgets.
+# A case that takes longer than its most seconds fails, whatever its exit.
+fetch_net F10-fork-busy-with-a-long-retry-after-moves-on 0 'out[.]tar[.]gz from https://up[.]test/ok/1$' 15 busy ok
+fetch_net F11-a-stalled-source-is-abandoned-at-its-budget 0 'gave up on https://up[.]test/stall/1 after 3 s' 20 stall stall ok
+fetch_net F12-every-source-stalls-and-the-fetch-still-ends 1 '::error title=Tarball::no source gave out[.]tar[.]gz with sha256' 20 stall stall
+# F13: SIGTERM reaches the fetch's shell once the stalled download is under way (the server's
+# mark; budgets of 20 s, so neither budget nor curl's own bound ends it first): the shell stops
+# curl and the watchdog, deletes the partial download (4 bytes of the stalled body), and exits
+# 143 at once. F14: the review's injection. SIGTERM arrives after curl has started and before
+# its process id is recorded (FETCH_VERIFIED_SIGNAL_SELF_AT_START, a seam for this case alone):
+# the signal waits until the id is recorded, so curl is still stopped and nothing is left.
+FETCH_NET_BUDGET=20 FETCH_NET_TERM_AT_MARK=1 FETCH_NET_WANT_RC=143 fetch_net F13-a-terminated-fetch-leaves-no-curl-and-no-partial 1 '::error title=Tarball::stopped by SIGTERM' 30 stall ok
+FETCH_NET_BUDGET=20 FETCH_NET_WANT_RC=143 FETCH_NET_ENV=FETCH_VERIFIED_SIGNAL_SELF_AT_START=1 fetch_net F14-a-signal-before-the-pid-is-recorded-still-stops-curl 1 '::error title=Tarball::stopped by SIGTERM' 30 stall ok
+
+# --- ci-sources.sh list, upload ------------------------------------------------------
+# What the release ci-sources must hold: one line per pinned sha256 of the
+# fetch-verified.sh calls under .github (all of it but fetch-verified.sh, ci-sources.sh and these
+# tests), `<sha256> TAB <first URL's file name> TAB <each URL of every call, in order>`. Every
+# line there that names fetch-verified.sh, other than a comment, must be one call of the form
+# `bash <path>/fetch-verified.sh "<title>" <destination> <sha256> <https URL>...`, each URL a
+# literal; any other line is UNKNOWN with its file and line, and list fails.
+# slist <name> <want> <message regex> <workflow body> [<script body>]: list on a
+# root holding .github/workflows/a.yml and .github/sami-checks/x.sh, and SLIST_EXTRA (a path
+# under the root) holding SLIST_EXTRA_BODY. The expected output, when SLIST_WANT names it, must be
+# the output exactly.
+slist() {
+	local name="$1" want="$2" msg="$3" yml="$4" sh="${5:-}" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/slist.XXXXXX")"
+	mkdir -p "$w/.github/workflows" "$w/.github/sami-checks"
+	printf '%s\n' "$yml" >"$w/.github/workflows/a.yml"
+	printf '%s\n' "$sh" >"$w/.github/sami-checks/x.sh"
+	if [ -n "${SLIST_EXTRA:-}" ]; then
+		mkdir -p "$(dirname "$w/$SLIST_EXTRA")"
+		printf '%s\n' "${SLIST_EXTRA_BODY:-}" >"$w/$SLIST_EXTRA"
+	fi
+	out="$(bash "$repo/.github/sami/ci-sources.sh" list "$w" 2>&1)"
+	rc=$?
+	if [ -n "${SLIST_WANT:-}" ] && [ "$out" != "$SLIST_WANT" ]; then out="$out
+(want exactly:)
+$SLIST_WANT"; rc=97; fi
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+cs_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cs_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+cs_c=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+cs_yml="    steps:
+      # bash .github/sami/fetch-verified.sh \"commented\" \"\$D/c\" $cs_c https://c/c
+      - run: |
+          bash .github/sami/fetch-verified.sh \"one\" \"\$RUNNER_TEMP/one.tar.gz\" \\
+            $cs_a \\
+            https://up1/one.tar.gz \\
+            https://up2/one.tar.gz
+          bash .github/sami/fetch-verified.sh \"two\" \"\$RUNNER_TEMP/two.zip\" $cs_b https://up/two.zip
+          echo done"
+cs_sh="# fetch-verified.sh names the first URL that gives the bytes
+bash \"\$here/../sami/fetch-verified.sh\" \"one again\" \"\$d/one.tgz\" $cs_a \\
+	https://up3/one.tar.gz \\
+	https://up1/one.tar.gz"
+# CS1: continued lines are one call, a comment is none, and a sha256 pinned
+# twice is one line with the URLs of both calls, files read in name order
+# (.github/sami-checks/x.sh before .github/workflows/a.yml).
+SLIST_WANT="$cs_a	one.tar.gz	https://up3/one.tar.gz https://up1/one.tar.gz https://up2/one.tar.gz
+$cs_b	two.zip	https://up/two.zip" slist CS1-calls-across-files 0 '' "$cs_yml" "$cs_sh"
+# CS2 to CS4, CS6 to CS8: a line this list cannot read, or no call at all, is UNKNOWN: a list
+# that names nothing, or misses a call, would upload and check less than the jobs fetch. CS6 and
+# CS7 are the review's fixtures: a direct invocation beside a call the list reads, and a literal
+# URL followed by "$MIRROR_URL". CS8: a call outside workflows/ and sami-checks/.
+slist CS2-sha256-not-literal 1 'UNKNOWN: [.]github/workflows/a[.]yml:1: ' \
+	'bash .github/sami/fetch-verified.sh "v" "$D/v" "$SHA" https://up/v'
+slist CS3-url-with-a-variable 1 'UNKNOWN: [.]github/sami-checks/x[.]sh:2: argument "https://up/\$V/v" is no literal https URL' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v" \
+	"# a comment
+bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_b \"https://up/\$V/v\""
+slist CS4-no-call 1 'UNKNOWN: no fetch-verified[.]sh call in ' 'steps: []'
+slist CS6-direct-invocation 1 'UNKNOWN: [.]github/workflows/a[.]yml:3: names fetch-verified[.]sh but is no call ' \
+	"steps:
+  bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v
+  .github/sami/fetch-verified.sh \"w\" \"\$D/w\" $cs_b https://up/w"
+slist CS7-a-url-argument-that-is-a-variable 1 'UNKNOWN: [.]github/workflows/a[.]yml:1: argument "\$MIRROR_URL" is no literal https URL' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v \"\$MIRROR_URL\""
+SLIST_EXTRA=.github/actions/x/action.yml SLIST_EXTRA_BODY="    - run: bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_b https://up/v" \
+	slist CS8-a-call-outside-workflows-and-sami-checks 1 'UNKNOWN: [.]github/actions/x/action[.]yml:1: names fetch-verified[.]sh but is no call ' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v"
+# CS9: the review's fixture. A comment that ends in a backslash continues nothing (bash runs the
+# next line as a command of its own), so the call after it is a call, and both are listed.
+SLIST_WANT="$cs_a	v	https://up/v
+$cs_b	w	https://up/w" slist CS9-a-comment-ending-in-a-backslash-continues-nothing 0 '' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v
+# the next call fetches w \\
+bash .github/sami/fetch-verified.sh \"w\" \"\$D/w\" $cs_b https://up/w"
+# CS10: the review's fixture. bash removes a backslash and its newline and inserts nothing, so
+# `fetch-\` and `verified.sh` on the next line are one word, and the call in the middle is a call:
+# all three are listed. CS11: a code line that ends in `# note \` ends there (the backslash is in
+# the comment), so the call on the next line is a command of its own, and it is listed.
+SLIST_WANT="$cs_a	v	https://up/v
+$cs_b	w	https://up/w
+$cs_c	x	https://up/x" slist CS10-a-backslash-newline-inside-a-word-joins-it 0 '' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v
+bash .github/sami/fetch-\\
+verified.sh \"w\" \"\$D/w\" $cs_b https://up/w
+bash .github/sami/fetch-verified.sh \"x\" \"\$D/x\" $cs_c https://up/x"
+SLIST_WANT="$cs_a	v	https://up/v
+$cs_b	w	https://up/w" slist CS11-a-trailing-comment-ending-in-a-backslash-continues-nothing 0 '' \
+	"bash .github/sami/fetch-verified.sh \"v\" \"\$D/v\" $cs_a https://up/v
+echo next # the call after this fetches w \\
+bash .github/sami/fetch-verified.sh \"w\" \"\$D/w\" $cs_b https://up/w"
+# CS5: the repository's own calls, every one readable; rust_test's bash 5.2.21
+# among them, the file run 50081658008 could not get.
+if [ -z "$only" ] || [[ CS5-the-repository =~ $only ]]; then
+	out="$(bash "$repo/.github/sami/ci-sources.sh" list "$repo" 2>&1)"
+	rc=$?
+	NOT_MSG='UNKNOWN' verdict CS5-the-repository 0 "$rc" '^c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8	bash-5[.]2[.]21[.]tar[.]gz	https://' "$out"
+fi
+
+# sup <name> <want> <message regex> <assets>: ci-sources.sh upload on a root with one call that
+# pins the bytes "pinned upload bytes" from https://a/t (the fork's copy fails), with a stub of gh
+# whose release holds <assets>: `<id>|<sha256 or name>|<digest>|<state>|<age in seconds>` lines,
+# SHA standing for the pin's sha256, and "none" for no release. The stub answers each read of the
+# release with those lines, as `gh api … --jq` gives them (the age is now - updated_at).
+#   STUB_RACE=right or wrong: another run uploads the same asset, with that digest, just before
+#     this run's upload, which then fails as GitHub's does.
+#   STUB_SETTLE=<id>:<n>: from the n-th read of the release on, asset <id> is complete, with its
+#     right digest (another run's upload finished while this one ran).
+#   SUP_UPSTREAM=down: https://a/t fails too, so no source gives the bytes.
+#   SUP_LEFT=1: the case leaves the asset as it was, so the check below does not apply.
+#   STUB_UPLOAD_FAIL=502: the first upload fails with HTTP 502 and leaves no asset.
+#   STUB_DELETE_404=1: another run deletes the asset just before this run's delete, which then
+#     fails with HTTP 404.
+#   SUP_RUNS=2: upload runs twice on the same release; the exit is the second run's.
+# A case that wants exit 0 also needs the release to hold the asset with the right digest after.
+# The output ends with the step outputs upload wrote (GITHUB_OUTPUT), each gh call, and the assets.
+sup() {
+	local name="$1" want="$2" msg="$3" assets="$4" w out rc sha
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/sup.XXXXXX")"
+	mkdir -p "$w/root/.github/workflows" "$w/bin" "$w/st"
+	printf 'pinned upload bytes\n' >"$w/pinned"
+	if command -v sha256sum >/dev/null; then sha="$(sha256sum "$w/pinned" | cut -d' ' -f1)"; else sha="$(shasum -a 256 "$w/pinned" | cut -d' ' -f1)"; fi
+	printf '      - run: |\n          bash .github/sami/fetch-verified.sh "t" "$D/t" %s https://a/t\n' "$sha" >"$w/root/.github/workflows/a.yml"
+	: >"$w/st/calls"
+	: >"$w/output"
+	if [ "$assets" = none ]; then : >"$w/st/assets"; else touch "$w/st/release"; printf '%s\n' "$assets" | sed "s/SHA/$sha/g" | tr '|' '\t' | awk 'NF' >"$w/st/assets"; fi
+	cat >"$w/curl" <<EOF
+#!/usr/bin/env bash
+dest="" url=""
+while [ "\$#" -gt 0 ]; do case "\$1" in -o) dest="\$2"; shift 2 ;; --connect-timeout|--max-time|--retry|--retry-delay) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac; done
+case "\$url" in https://a/t) [ "${SUP_UPSTREAM:-}" = down ] && exit 7; cp "$w/pinned" "\$dest" ;; *) exit 22 ;; esac
+EOF
+	cat >"$w/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+st="$STUB_DIR"
+echo "gh $*" >>"$st/calls"
+sum() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+has() { awk -F'\t' -v n="$1" '$2 == n { f = 1 } END { exit !f }' "$st/assets"; }
+case "$1 $2" in
+"api repos/o/r/releases/tags/ci-sources")
+	[ -e "$st/release" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+	reads=$(($(cat "$st/reads" 2>/dev/null || echo 0) + 1)); echo "$reads" >"$st/reads"
+	if [ -n "${STUB_SETTLE:-}" ] && [ "$reads" -ge "${STUB_SETTLE#*:}" ]; then
+		awk -F'\t' -v OFS='\t' -v i="${STUB_SETTLE%%:*}" '$1 == i { $3 = "sha256:" $2; $4 = "uploaded" } { print }' "$st/assets" >"$st/assets.new" && mv "$st/assets.new" "$st/assets"
+	fi
+	cat "$st/assets" ;;
+"release create") touch "$st/release" ;;
+"release upload")
+	f="${4%%#*}" n="$(basename "${4%%#*}")"
+	uploads=$(($(cat "$st/uploads" 2>/dev/null || echo 0) + 1)); echo "$uploads" >"$st/uploads"
+	if [ "${STUB_UPLOAD_FAIL:-}" = 502 ] && [ "$uploads" = 1 ]; then echo "HTTP 502: Bad Gateway (https://uploads.github.com/...)" >&2; exit 1; fi
+	case "${STUB_RACE:-}" in
+	right) printf '9\t%s\tsha256:%s\tuploaded\t1\n' "$n" "$(sum "$f")" >>"$st/assets" ;;
+	wrong) printf '9\t%s\tsha256:%064d\tuploaded\t1\n' "$n" 0 >>"$st/assets" ;;
+	starter) printf '9\t%s\t\tstarter\t1\n' "$n" >>"$st/assets" ;;
+	esac
+	if has "$n"; then echo "HTTP 422: Validation Failed: ReleaseAsset.name already_exists" >&2; exit 1; fi
+	printf '7\t%s\tsha256:%s\tuploaded\t0\n' "$n" "$(sum "$f")" >>"$st/assets" ;;
+"api -X")
+	id="${4##*/}"
+	awk -F'\t' -v i="$id" '$1 != i' "$st/assets" >"$st/assets.new" && mv "$st/assets.new" "$st/assets"
+	if [ -n "${STUB_DELETE_404:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
+*) echo "stub gh: unexpected: $*" >&2; exit 2 ;;
+esac
+EOF
+	chmod +x "$w/curl" "$w/bin/gh"
+	local run runs="${SUP_RUNS:-1}" one
+	out=""
+	for run in $(seq 1 "$runs"); do
+		one="$(PATH="$w/bin:$PATH" STUB_DIR="$w/st" GH_REPO=o/r GH_TOKEN=stub GITHUB_OUTPUT="$w/output" FETCH_VERIFIED_CURL="$w/curl" bash "$repo/.github/sami/ci-sources.sh" upload "$w/root" 2>&1)"
+		rc=$?
+		if [ "$runs" = 1 ]; then out="$one"; else out="$out
+run $run (exit $rc):
+$one"; fi
+	done
+	if [ "$want" = 0 ] && [ "$rc" = 0 ] && [ "${SUP_LEFT:-}" != 1 ] && ! awk -F'\t' -v n="$sha" -v d="sha256:$sha" '$2 == n && $3 == d { f = 1 } END { exit !f }' "$w/st/assets"; then
+		out="$out
+(the release does not hold $sha with its own digest after the upload)"; rc=94
+	fi
+	verdict "$name" "$want" "$rc" "$msg" "$out
+$(sed 's/^/output: /' "$w/output")
+calls: $(tr '\n' ';' <"$w/st/calls")
+assets after: $(tr '\n' ';' <"$w/st/assets")"
+}
+zeros="$(printf '%064d' 0)"
+# U1: a missing copy is uploaded, the release made first, and the step says it changed the
+# release. U2: a copy whose GitHub digest is its name stays, and nothing changed. U3, U3b: an old
+# copy (2 h) with another digest, or none (an upload cut off midway), is replaced once the new
+# bytes are fetched and checked. U4: another run's upload of the same asset wins the race; its
+# digest is right, so this run succeeds. U5: the racing copy is complete but its digest is wrong;
+# it is young, so it is left (with a warning, and the copy check runs and names it), and a run
+# after 30 minutes replaces it, as U3.
+sup U1-a-missing-copy-is-uploaded 0 '^output: changed=true$' none
+NOT_MSG='gh release upload|changed=true' sup U2-a-copy-with-its-own-digest-stays 0 '^HAVE [0-9a-f]{64} t$' "5|SHA|sha256:SHA|uploaded|7200"
+sup U3-an-old-copy-with-another-digest-is-replaced 0 '^REPLACED [0-9a-f]{64} t: the release held it as asset 5 with digest sha256:0{64}' "5|SHA|sha256:$zeros|uploaded|7200"
+sup U3b-an-old-copy-with-no-digest-is-replaced 0 '^REPLACED [0-9a-f]{64} t: the release held it as asset 5 with digest none' "5|SHA||uploaded|7200"
+STUB_RACE=right sup U4-a-racing-upload-with-the-right-digest-is-accepted 0 '^HAVE [0-9a-f]{64} t: another run uploaded it first, with the right digest$' "1|other|sha256:x|uploaded|7200"
+SUP_LEFT=1 STUB_RACE=wrong sup U5-a-racing-upload-with-another-digest-is-left-and-warned 0 '^::warning title=ci-sources::LEFT [0-9a-f]{64} t: another run uploaded it first \(asset 9, state uploaded, digest sha256:0{64}, changed 1 s ago\)' "1|other|sha256:x|uploaded|7200"
+# U6, U6b: the review's stub. Asset 42 has no digest at the first read and gains it (another
+# run's upload completed) by the second read (U6, the read just before this pin is judged) or the
+# third (U6b, the read just before a delete, after the replacement was fetched); it is kept, never
+# deleted. U7, U7b: an asset changed within the last 30 minutes (the upload job's own time limit)
+# can still be in flight and is left alone, with a warning; U7c: a run that leaves one says it
+# changed the release, so the copy check runs. U8: a broken old copy stays when no source gives
+# the replacement bytes: they are fetched and checked before any delete. U9: the reviews' case.
+# A starter asset 2 h old is an upload that failed (GitHub leaves one), not one in flight, and
+# it is replaced.
+STUB_SETTLE=42:2 NOT_MSG='DELETE' sup U6-a-copy-that-completes-before-it-is-judged-is-kept 0 '^HAVE [0-9a-f]{64} t$' "42|SHA||uploaded|7200"
+STUB_SETTLE=42:3 NOT_MSG='DELETE' sup U6b-a-copy-that-completes-before-the-delete-is-kept 0 '^HAVE [0-9a-f]{64} t: asset 42 gained its digest while this run fetched the bytes$' "42|SHA||uploaded|7200"
+SUP_LEFT=1 NOT_MSG='DELETE|gh release upload' sup U7-a-young-starter-is-left-and-warned 0 '^::warning title=ci-sources::LEFT [0-9a-f]{64} t: asset 5 can still be in flight \(state starter, changed 20 s ago\)' "5|SHA||starter|20"
+SUP_LEFT=1 NOT_MSG='DELETE|gh release upload' sup U7b-a-copy-changed-minutes-ago-is-left-and-warned 0 '^::warning title=ci-sources::LEFT [0-9a-f]{64} t: asset 5 can still be in flight \(state uploaded, changed 600 s ago\)' "5|SHA|sha256:$zeros|uploaded|600"
+SUP_LEFT=1 sup U7c-a-run-that-leaves-a-copy-makes-the-check-run 0 '^output: changed=true$' "5|SHA||starter|20"
+SUP_UPSTREAM=down NOT_MSG='DELETE' sup U8-a-broken-copy-stays-when-no-source-gives-the-bytes 1 '::error title=ci-sources::t \([0-9a-f]{64}\): no source gave the pinned bytes' "5|SHA|sha256:$zeros|uploaded|7200"
+sup U9-an-old-starter-is-a-failed-upload-and-is-replaced 0 '^REPLACED [0-9a-f]{64} t: the release held it as asset 5 with digest none' "5|SHA||starter|7200"
+# U10: the delete succeeds and the upload fails with HTTP 502, so the release holds no copy: this
+# run fails naming the pin, and the next run (the second here) finds it missing and uploads it.
+# U11: two runs replace the same broken copy; the other run's delete came first, so this run's
+# gets HTTP 404: it reads the release again, finds the asset gone, and uploads. U12: this run's
+# upload loses the race to another run's upload that is still in flight (a young starter): left,
+# with a warning, not an error.
+SUP_RUNS=2 STUB_UPLOAD_FAIL=502 sup U10-an-upload-that-fails-after-the-delete-fails-by-name-and-the-next-run-uploads 0 '::error title=ci-sources::t \([0-9a-f]{64}\): the upload failed, and the release does not hold it' "5|SHA|sha256:$zeros|uploaded|7200"
+STUB_DELETE_404=1 sup U11-a-delete-another-run-made-first-goes-on-to-the-upload 0 '^REPLACED [0-9a-f]{64} t: asset 5 was already deleted by another run' "5|SHA|sha256:$zeros|uploaded|7200"
+SUP_LEFT=1 STUB_RACE=starter sup U12-a-racing-upload-still-in-flight-is-left-and-warned 0 '^::warning title=ci-sources::LEFT [0-9a-f]{64} t: another run uploaded it first \(asset 9, state starter, digest none, changed 1 s ago\)' "1|other|sha256:x|uploaded|7200"
 
 # --- rust-test-tmpdir.sh ---------------------------------------------------------
 if [ -z "$only" ] || [[ T1-each-action-its-own-tmpdir =~ $only ]]; then
