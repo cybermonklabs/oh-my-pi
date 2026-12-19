@@ -51,7 +51,7 @@ import {
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { listedOnlySeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
+import { bareListingId, listedOnlySeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { applyCatalogMetricsSteps, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import {
 	getModelCacheWriteStats,
@@ -67,7 +67,7 @@ import {
 	type ModelRefreshStrategy,
 	withoutListedModelCacheTag,
 } from "@oh-my-pi/pi-catalog/model-manager";
-import { getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import {
 	getDefaultModelDiscoveryBaseUrl,
@@ -132,6 +132,7 @@ import {
 	discoverLlamaCppModelRuntimeMetadata,
 	discoverLmStudioModelRuntimeMetadata,
 	discoverModelsByProviderType,
+	discoverOpenAIModelsList,
 	ensureLlamaCppV1BaseUrl,
 	getImplicitOllamaBaseUrl,
 	getOllamaContextLengthOverride,
@@ -304,6 +305,136 @@ function declaresOwnAuthority(providerId: string): boolean {
  * the period at which a running registry asks the endpoint again.
  */
 const ENDPOINT_ROSTER_CACHE_TTL_MS = 30 * 60 * 1000;
+
+/** A configured address as one endpoint: spellings that differ only in surrounding space or trailing slashes are one. */
+function endpointAddress(baseUrl: string): string {
+	return baseUrl.trim().replace(/\/+$/, "");
+}
+
+/**
+ * The built-in providers the fleet points at a gateway. At an address that is not their vendor's
+ * (`ModelRegistry#atGateway`), these three read that gateway's list by the rules below; every other
+ * provider, at any address, keeps the rules it has at its own endpoint. A gateway lists every
+ * vendor's and every account's models in one list, which is why these three need a rule at all:
+ * an aggregator built-in (together, groq, …) lists each model under its maker's namespace
+ * (`meta-llama/…`), not its own, so the same rule would take its whole catalog away.
+ */
+const GATEWAY_PROVIDER_IDS: Readonly<Record<string, true>> = Object.freeze({
+	anthropic: true,
+	google: true,
+	openai: true,
+});
+
+/**
+ * Namespaces, besides its own id (`google/…`), under which a gateway lists a built-in provider's
+ * own models. A LiteLLM gateway lists a model it serves through Google's Vertex AI as
+ * `vertex_ai/…`: its `/v1/model/info` names `vertex_ai` the provider of every such row and of no
+ * other (captured 2026-12-19). Any other namespace, an account's such as `pbc/`, is not a
+ * provider's: a models.yml entry of its own lists it.
+ */
+const GATEWAY_LISTING_NAMESPACES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+	google: ["vertex_ai"],
+});
+
+/**
+ * Families of a built-in provider's own rows that a gateway lists for its Chat Completions list
+ * (`ModelRegistry#listsAsChatCompletions`) but that answer no Chat Completions turn there, so the
+ * provider does not offer them there. One live Chat Completions turn through a LiteLLM gateway on
+ * `medlm-large` and on `deep-research-pro-preview-12-2025` (2026-12-19) came back HTTP 200 with
+ * LiteLLM's placeholder content `"None"` and no answer, where a Gemini model answered. A native
+ * Gemini list that advertises `generateContent` for such a model keeps it.
+ */
+const CHAT_COMPLETIONS_NO_ANSWER_FAMILIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+	google: ["medlm-", "deep-research-"],
+});
+
+/**
+ * Whether a row from a gateway's list is `providerId`'s own, so the provider offers it. A
+ * namespaced row is the provider's under one of its namespaces (its id,
+ * `GATEWAY_LISTING_NAMESPACES`) or when its catalog bundles that id; an account's namespace
+ * (`pbc/`) never is. A bare row is the provider's when it is in one of its families or bundled
+ * ids; a bare id in no known family (an embedding model, a new id) is the provider's too, unless
+ * the list also names it under another vendor's namespace: `vertex_ai/medlm-large` makes bare
+ * `medlm-large` Google's. `namespacesByName` maps the name after each listed `<namespace>/` to its
+ * namespaces. `chatCompletions`: the row comes from the provider's Chat Completions list, which
+ * leaves out `CHAT_COMPLETIONS_NO_ANSWER_FAMILIES`.
+ */
+function ownsGatewayListing(
+	providerId: string,
+	model: ModelSpec<Api>,
+	namespacesByName: ReadonlyMap<string, readonly string[]>,
+	chatCompletions: boolean,
+): boolean {
+	const own = [providerId, ...(GATEWAY_LISTING_NAMESPACES[providerId] ?? [])];
+	const slash = model.id.indexOf("/");
+	const name = model.id.slice(slash + 1);
+	if (chatCompletions && CHAT_COMPLETIONS_NO_ANSWER_FAMILIES[providerId]?.some(family => name.startsWith(family))) {
+		return false;
+	}
+	if (slash > 0) {
+		return (
+			own.includes(model.id.slice(0, slash)) ||
+			(isGeneratedProvider(providerId) && getBundledModel(providerId, model.id) !== undefined)
+		);
+	}
+	if (providerOwnsModelId(providerId, model.id)) return true;
+	if (classifyModel(providerId, model.id, { lenient: true }).class !== "unknown") return false;
+	return !(namespacesByName.get(model.id) ?? []).some(
+		namespace =>
+			!own.includes(namespace) &&
+			(isGeneratedProvider(namespace) ||
+				Object.values(GATEWAY_LISTING_NAMESPACES).some(namespaces => namespaces.includes(namespace))),
+	);
+}
+
+/**
+ * The rows of an endpoint's list that a built-in provider there offers. `gateway`: the provider is
+ * one of `GATEWAY_PROVIDER_IDS` at an address that is not its vendor's, so only its own rows are
+ * its (`ownsGatewayListing`). Any other provider, and any of the three at its own endpoint, keeps
+ * the rule it has at 7cdd7604: every id the endpoint lists when it takes its roster from the
+ * endpoint (`redirected`), also one in no known family, but never one of another vendor's family;
+ * otherwise only ids of its own families. Discovery already maps a listing under the provider's own
+ * prefix to its bare id (`ListingRoster`). A built-in provider at another endpoint keeps an unnamed
+ * prefixed listing's listed id as its name, even where models.dev names the bare id: its
+ * `unnamedListing` mark is dropped here.
+ */
+function offeredGatewayRows(
+	providerId: string,
+	models: readonly ModelSpec<Api>[],
+	redirected: boolean,
+	gateway: boolean,
+	chatCompletions: boolean,
+): ModelSpec<Api>[] {
+	const namespacesByName = new Map<string, string[]>();
+	if (gateway) {
+		for (const model of models) {
+			for (const id of new Set([model.id, model.requestModelId ?? model.id])) {
+				const slash = id.indexOf("/");
+				if (slash <= 0) continue;
+				const name = id.slice(slash + 1);
+				namespacesByName.set(name, [...(namespacesByName.get(name) ?? []), id.slice(0, slash)]);
+			}
+		}
+	}
+	const offered: ModelSpec<Api>[] = [];
+	for (const model of models) {
+		if (
+			gateway
+				? !ownsGatewayListing(providerId, model, namespacesByName, chatCompletions)
+				: !providerOwnsModelId(providerId, model.id) &&
+					!(redirected && classifyModel(providerId, model.id, { lenient: true }).class === "unknown")
+		) {
+			continue;
+		}
+		if (model.unnamedListing !== true) {
+			offered.push(model);
+			continue;
+		}
+		const { unnamedListing: _named, ...listed } = model;
+		offered.push(listed);
+	}
+	return offered;
+}
 
 /**
  * Bedrock provider-scoped fields to spread onto a model spec, dropping keys
@@ -1981,6 +2112,84 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Whether `providerId` is one of the three built-ins the gateway rules cover
+	 * (`GATEWAY_PROVIDER_IDS`), configured at an address that is not its vendor's, and taking its
+	 * roster from that address's list. This is the whole scope of those rules: every other provider,
+	 * and these three at their own endpoints, keep 7cdd7604's behaviour on every path.
+	 */
+	#atGateway(providerId: string): boolean {
+		return GATEWAY_PROVIDER_IDS[providerId] === true && this.#takesRosterFromEndpoint(providerId);
+	}
+
+	/**
+	 * Whether built-in Google lists its configured endpoint as a Chat Completions surface: that URL
+	 * serves Chat Completions alone, as models config declares it: `openai-completions` for every
+	 * model it sends there (one with no `baseUrl` of its own, or whose own `baseUrl` is that URL, as
+	 * the fleet writes it), or for the provider when no model is sent there. Its discovery then reads
+	 * the endpoint's OpenAI-shaped list (`#chatCompletionsList`), and that list is its whole roster.
+	 * Google at Google's own endpoint, or with no such declaration, keeps its native list.
+	 */
+	#listsAsChatCompletions(providerId: string): boolean {
+		if (providerId !== "google") return false;
+		const override = this.#providerOverrides.get(providerId);
+		if (
+			override?.baseUrl === undefined ||
+			override.transport === "pi-native" ||
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl !== undefined
+		) {
+			return false;
+		}
+		const endpoint = endpointAddress(override.baseUrl);
+		let declared = false;
+		for (const model of this.#customModelOverlays) {
+			if (model.provider !== providerId || endpointAddress(model.baseUrl) !== endpoint) continue;
+			if (model.api !== "openai-completions") return false;
+			declared = true;
+		}
+		// With no model sent there, the provider's own `api` scopes the URL (`baseUrlApis`).
+		const apis = override.baseUrlApis;
+		return declared || (apis?.length === 1 && apis[0] === "openai-completions");
+	}
+
+	/**
+	 * Google's list at an endpoint that serves Chat Completions alone: the endpoint's OpenAI-shaped
+	 * `{baseUrl}/models`, read as a models config entry of that protocol reads it
+	 * (`discoverOpenAIModelsList`, with `baseUrl` taken as the complete root that Chat Completions
+	 * requests use, `injectV1: false`), each row a Chat Completions row at `baseUrl`. A row the list
+	 * gives another API (an embedding model, from its advertised output) is left out: models config
+	 * declares that URL for Chat Completions alone, so nothing says it serves that API, and as a chat
+	 * model the row would fail every turn. A listing under the provider's own prefix (`google/gemma-…`)
+	 * is offered under its bare id and sent under the listed one; when the endpoint lists a model both
+	 * ways, the bare listing stands. The gateway rules (`ownsGatewayListing`) then keep Google's own
+	 * rows of it.
+	 */
+	async #chatCompletionsList(providerId: string, baseUrl: string, apiKey: string): Promise<ModelSpec<Api>[]> {
+		const listed = (
+			await discoverOpenAIModelsList(
+				{
+					provider: providerId,
+					api: "openai-completions",
+					baseUrl,
+					discovery: { type: "openai-models-list", injectV1: false },
+				},
+				{ fetch: this.#fetch, getBearerApiKeyResolver: async () => apiKey },
+			)
+		).filter(model => model.api === "openai-completions");
+		const bareListed = new Set(listed.map(model => model.id));
+		const rows: ModelSpec<Api>[] = [];
+		for (const model of listed) {
+			const bareId = bareListingId(providerId, model.id);
+			if (bareId === undefined) {
+				rows.push(toModelSpec(model));
+				continue;
+			}
+			if (bareListed.has(bareId)) continue;
+			rows.push({ ...toModelSpec(model), id: bareId, requestModelId: model.id });
+		}
+		return rows;
+	}
+
+	/**
 	 * Credential-less cache namespace. Wrong for credential-scoped providers
 	 * (`isCredentialScopedModelCacheProvider`), whose discovery writes hash the
 	 * credential in; those load only through their model manager.
@@ -2028,14 +2237,15 @@ export class ModelRegistry {
 	 * Cache namespace of a provider that takes its roster from its endpoint. Its
 	 * discovery is authoritative, so a fresh roster answers for the whole cache
 	 * lifetime without a new request; the namespace therefore follows the
-	 * endpoint and its configured key and never answers for the vendor or for
-	 * another endpoint. `v2`: a stored list holds only what the endpoint listed,
-	 * of every kind.
+	 * endpoint, its configured key and the list it reads (Google's native list or
+	 * the endpoint's Chat Completions list, `#listsAsChatCompletions`), and never
+	 * answers for the vendor, for another endpoint or for the other list. `v2`: a
+	 * stored list holds only what the endpoint listed, of every kind.
 	 */
 	#endpointRosterCacheProviderId(providerId: string, namespace: string): string {
 		return this.#endpointScopedCacheProviderId(
 			namespace,
-			"endpoint-v2",
+			this.#listsAsChatCompletions(providerId) ? "endpoint-v2-chat-completions" : "endpoint-v2",
 			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 				this.#providerOverrides.get(providerId)?.baseUrl ??
 				"",
@@ -2099,8 +2309,10 @@ export class ModelRegistry {
 	 * an endpoint roster does not hold: the endpoint's list is the authority for
 	 * every kind it serves. A row of an API that an override scoped to other APIs
 	 * (`baseUrlApis`) leaves at its own root is not sent there, so that list does
-	 * not decide it. Undefined when it would keep every row. Build it after the
-	 * composition it filters, which loads the cached rosters it reads.
+	 * not decide it, except for Google listing as Chat Completions, whose list is
+	 * its whole roster (`#listsAsChatCompletions`). Undefined when it would keep
+	 * every row. Build it after the composition it filters, which loads the
+	 * cached rosters it reads.
 	 */
 	#createAvailabilityFilter(kind: ModelKind | "all"): ((model: Model<Api>) => boolean) | undefined {
 		let found: Map<string, { roster: ReadonlySet<string>; apis: readonly Api[] | undefined }> | undefined;
@@ -2108,7 +2320,9 @@ export class ModelRegistry {
 			for (const providerId of overrides.keys()) {
 				const roster = this.#endpointRoster(providerId);
 				if (!roster) continue;
-				const apis = this.#endpointApis(providerId, this.#providerOverrides.get(providerId));
+				const apis = this.#listsAsChatCompletions(providerId)
+					? undefined
+					: this.#endpointApis(providerId, this.#providerOverrides.get(providerId));
 				(found ??= new Map()).set(providerId, { roster, apis });
 			}
 		}
@@ -3648,16 +3862,33 @@ export class ModelRegistry {
 					getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ??
 					discoveryConfig;
 				let managerOptions = descriptor.createModelManagerOptions(preparedConfig);
+				// Google at a gateway that serves Chat Completions alone reads that gateway's
+				// OpenAI-shaped list instead of Gemini's native one (`#listsAsChatCompletions`).
+				const gateway = this.#atGateway(descriptor.providerId);
+				const chatCompletionsList =
+					gateway && providerBaseUrl !== undefined && this.#listsAsChatCompletions(descriptor.providerId);
+				if (chatCompletionsList) {
+					const key = discoveryConfig.apiKey;
+					const { fetchDynamicModels: _native, ...listless } = managerOptions;
+					managerOptions =
+						key === undefined
+							? listless
+							: {
+									...listless,
+									fetchDynamicModels: () =>
+										this.#chatCompletionsList(descriptor.providerId, providerBaseUrl, key),
+								};
+				}
 				const fetchVendorModels = managerOptions.fetchDynamicModels;
 				// A built-in generated provider redirected away from its own catalog
 				// endpoint (a vendor pointed at a proxy) caches under the endpoint-scoped
 				// id the startup read names (`#resolveStartupModelCacheProviderId`),
 				// whether its rows come from a dynamic fetch or only from the shared
 				// catalog, and filters its discovered roster to the families it owns, so
-				// a proxy's aggregate list cannot pollute the vendor namespace. Only a
-				// manager that sets no cacheProviderId of its own is rescoped here: a
-				// provider that pins its own namespace (an aggregator, a local server)
-				// keeps its full roster and its own cache id.
+				// a proxy's aggregate list cannot pollute the vendor namespace
+				// (`offeredGatewayRows`). Only a manager that sets no cacheProviderId of
+				// its own is rescoped here: a provider that pins its own namespace (an
+				// aggregator, a local server) keeps its full roster and its own cache id.
 				const isRedirectedBuiltIn =
 					providerBaseUrl !== undefined &&
 					managerOptions.cacheProviderId === undefined &&
@@ -3670,33 +3901,7 @@ export class ModelRegistry {
 						...(fetchVendorModels && {
 							fetchDynamicModels: async () => {
 								const models = await fetchVendorModels();
-								if (!models) return models;
-								// Discovery already maps a listing under the provider's own prefix to its
-								// bare id (`ListingRoster`). A provider that takes its roster from its
-								// endpoint (`redirected`) offers every id the endpoint lists, also one in no
-								// known family (an embedding model, a new id), but never one of another
-								// vendor's family. A built-in provider at another endpoint keeps an unnamed
-								// prefixed listing's listed id as its name, even where models.dev names the
-								// bare id: its `unnamedListing` mark is dropped here.
-								const offered: ModelSpec<Api>[] = [];
-								for (const model of models) {
-									if (
-										!providerOwnsModelId(descriptor.providerId, model.id) &&
-										!(
-											redirected &&
-											classifyModel(descriptor.providerId, model.id, { lenient: true }).class === "unknown"
-										)
-									) {
-										continue;
-									}
-									if (model.unnamedListing !== true) {
-										offered.push(model);
-										continue;
-									}
-									const { unnamedListing: _named, ...listed } = model;
-									offered.push(listed);
-								}
-								return offered;
+								return models && offeredGatewayRows(descriptor.providerId, models, redirected, gateway, chatCompletionsList);
 							},
 						}),
 					};
