@@ -25,10 +25,11 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { minFrameIntervalMs, setMaxFps } from "@oh-my-pi/pi-tui/frame-rate";
+import { minFrameIntervalMs } from "@oh-my-pi/pi-tui/frame-rate";
 import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { RenderScheduler, RenderTimer } from "@oh-my-pi/pi-tui/tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
@@ -36,6 +37,88 @@ import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/i
 
 function plainRows(rows: readonly string[]): string[] {
 	return rows.map(row => Bun.stripANSI(row).trimEnd());
+}
+
+interface HeldTimer {
+	at: number;
+	run: () => void;
+	timer?: NodeJS.Timeout;
+}
+
+/**
+ * The TUI's render scheduler on the real clock and timers, except while {@link freeze}: its clock
+ * stands still, so no frame and no queued replay comes due however long the test takes between
+ * event-loop turns, and only {@link advance} moves it on.
+ */
+class FreezableRenderScheduler implements RenderScheduler {
+	#offset = 0;
+	#frozenAt: number | undefined;
+	readonly #timers = new Set<HeldTimer>();
+
+	now(): number {
+		return this.#frozenAt ?? performance.now() - this.#offset;
+	}
+
+	scheduleImmediate(callback: () => void): void {
+		setImmediate(callback);
+	}
+
+	scheduleRender(callback: () => void, delayMs: number): RenderTimer {
+		const held: HeldTimer = { at: this.now() + Math.max(0, delayMs), run: callback };
+		this.#timers.add(held);
+		if (this.#frozenAt === undefined) this.#arm(held);
+		return {
+			cancel: () => {
+				clearTimeout(held.timer);
+				this.#timers.delete(held);
+			},
+		};
+	}
+
+	freeze(): void {
+		this.#frozenAt = this.now();
+		for (const held of this.#timers) clearTimeout(held.timer);
+	}
+
+	/**
+	 * Move the stopped clock `ms` on, running each timer that comes due on the way at its own instant,
+	 * earliest first, and those they arm inside the window. Each pick reads the live set, so a timer an
+	 * earlier one cancelled does not run, as with a real clearTimeout.
+	 */
+	advance(ms: number): void {
+		const from = this.#frozenAt;
+		if (from === undefined) throw new Error("advance() moves a frozen clock");
+		const to = from + ms;
+		for (;;) {
+			let next: HeldTimer | undefined;
+			for (const held of this.#timers) {
+				if (held.at <= to && (next === undefined || held.at < next.at)) next = held;
+			}
+			if (next === undefined || !this.#timers.delete(next)) break;
+			this.#frozenAt = Math.max(this.#frozenAt ?? from, next.at);
+			next.run();
+		}
+		this.#frozenAt = to;
+	}
+
+	/** The clock goes on from the instant it stopped at. */
+	thaw(): void {
+		const at = this.#frozenAt;
+		if (at === undefined) return;
+		this.#offset = performance.now() - at;
+		this.#frozenAt = undefined;
+		for (const held of this.#timers) this.#arm(held);
+	}
+
+	#arm(held: HeldTimer): void {
+		held.timer = setTimeout(
+			() => {
+				this.#timers.delete(held);
+				held.run();
+			},
+			Math.max(0, held.at - this.now()),
+		);
+	}
 }
 
 const USAGE = {
@@ -55,6 +138,7 @@ describe("extension transcript presenters", () => {
 	let term: VirtualTerminal;
 	let eventBus: EventBus;
 	let modelRegistry: ModelRegistry;
+	let renderScheduler: FreezableRenderScheduler;
 
 	beforeAll(() => {
 		initTheme();
@@ -77,6 +161,7 @@ describe("extension transcript presenters", () => {
 			modelRegistry,
 		});
 		term = new VirtualTerminal(120, 32);
+		renderScheduler = new FreezableRenderScheduler();
 		eventBus = new EventBus();
 		mode = new InteractiveMode(
 			session,
@@ -85,7 +170,7 @@ describe("extension transcript presenters", () => {
 			undefined,
 			undefined,
 			eventBus,
-			new Composer({ terminal: term }),
+			new Composer({ terminal: term, tuiOptions: { renderScheduler } }),
 		);
 		// Presenters are opt-in; every test but the opt-in one runs with them on.
 		cfgExtensionTranscriptPresenters.set(mode.settings, true);
@@ -572,22 +657,37 @@ describe("extension transcript presenters", () => {
 		expect(tools).toHaveLength(3);
 
 		const resets = vi.spyOn(mode.ui, "resetDisplay");
-		// A 200 ms frame, so a loaded runner still lands all three results inside it.
-		const fps = 1000 / minFrameIntervalMs();
-		setMaxFps(5);
+		// Render time moves only as the test says, however slow the runner: the results land a quarter
+		// frame apart (at 0, 1/4 and 1/2 of a frame), each in a later event-loop turn, as background
+		// results do. A result that came a whole frame after the first would rightly replay again.
+		const frame = minFrameIntervalMs();
+		renderScheduler.freeze();
+		let beforeDeadline: number;
+		let atDeadline: number;
 		try {
-			for (const tool of tools) {
+			for (const [index, tool] of tools.entries()) {
+				if (index > 0) renderScheduler.advance(frame / 4);
 				tool.updateResult({ content: [{ type: "text", text: "LATE" }], isError: false });
-				// The next result lands in a later event-loop turn, as background results do.
 				const tick = Promise.withResolvers<void>();
 				setImmediate(tick.resolve);
 				await tick.promise;
+				renderScheduler.advance(0);
 			}
-			await term.waitForRender(() => !buffer().includes("ROW-call"));
+			// The replay comes a full frame after the first result, once, and none follows it.
+			renderScheduler.advance(frame / 2 - 1);
+			beforeDeadline = resets.mock.calls.length;
+			renderScheduler.advance(1);
+			atDeadline = resets.mock.calls.length;
+			renderScheduler.advance(frame);
 		} finally {
-			setMaxFps(fps);
+			renderScheduler.thaw();
 		}
-		expect(resets).toHaveBeenCalledTimes(1);
+		await term.waitForRender(() => !buffer().includes("ROW-call"));
+		expect({ beforeDeadline, atDeadline, total: resets.mock.calls.length }).toEqual({
+			beforeDeadline: 0,
+			atDeadline: 1,
+			total: 1,
+		});
 		expect(buffer()).toContain("First reply.");
 	});
 
