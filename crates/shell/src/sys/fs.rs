@@ -3353,19 +3353,54 @@ mod tests {
 		/// then has the new room: a capacity measured before would see the
 		/// old capacity queued, find no room, and wake itself while the pipe
 		/// polls writable.
+		///
+		/// Linux refuses to grow a pipe (`EPERM`) past `fs.pipe-max-size` for
+		/// a process without `CAP_SYS_RESOURCE`, and, for a process with
+		/// neither `CAP_SYS_RESOURCE` nor `CAP_SYS_ADMIN` (root in a container
+		/// can lack both), when the growth would take the pipes of the pipe's
+		/// user past `fs.pipe-user-pages-soft` or `fs.pipe-user-pages-hard`
+		/// pages, counted over every process of that user on the machine
+		/// (another test binary, another container of the same uid). So the
+		/// test asks for as few pages as it can: it
+		/// wraps the pipe at one page (shrinking is never refused, and gives
+		/// back the pipe's other pages) and grows it by one. Where Linux still
+		/// refuses, the test fails with the request, the pipe's first size and
+		/// those limits.
 		#[cfg(target_os = "linux")]
 		#[test]
 		fn a_pipe_grown_after_wrapping_takes_a_write_into_its_new_room() {
 			use std::os::fd::AsRawFd;
 
+			// SAFETY: `sysconf` only reads a value.
+			let page = libc::c_int::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
 			let (reader, w) = io::pipe().unwrap();
+			// SAFETY: `F_GETPIPE_SZ` takes no argument; `w` owns the fd.
+			let made = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_GETPIPE_SZ) };
+			// SAFETY: `F_SETPIPE_SZ` takes an int; `w` owns the fd.
+			let old = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETPIPE_SZ, page) };
+			assert_eq!(old, page, "F_SETPIPE_SZ to one page: {}", io::Error::last_os_error());
 			let mut writer = StdFile::new(fs::File::from(std::os::fd::OwnedFd::from(w)));
 			let fd = writer.file.as_raw_fd();
-			// SAFETY: `F_GETPIPE_SZ` takes no argument; `writer` owns the fd.
-			let old = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
 			// SAFETY: `F_SETPIPE_SZ` takes an int; `writer` owns the fd.
 			let grown = unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 2 * old) };
-			assert!(grown >= 2 * old, "F_SETPIPE_SZ: {grown}: {}", io::Error::last_os_error());
+			if grown < 0 {
+				let error = io::Error::last_os_error();
+				let sysctl = |name: &str| {
+					fs::read_to_string(format!("/proc/sys/fs/{name}"))
+						.map_or_else(|e| format!("unreadable ({e})"), |v| v.trim().to_owned())
+				};
+				panic!(
+					"F_SETPIPE_SZ from {old} to {} bytes refused: {error}; the pipe was made with \
+					 {made} bytes; fs.pipe-user-pages-soft {}, fs.pipe-user-pages-hard {}, \
+					 fs.pipe-max-size {}; for EPERM, Linux counts the pages of every pipe of the \
+					 pipe's user on this machine against the two page limits",
+					2 * old,
+					sysctl("pipe-user-pages-soft"),
+					sysctl("pipe-user-pages-hard"),
+					sysctl("pipe-max-size"),
+				);
+			}
+			assert!(grown >= 2 * old, "F_SETPIPE_SZ: {grown}");
 			let queued = vec![b'q'; usize::try_from(old).unwrap()];
 			writer.file.try_clone().unwrap().write_all(&queued).unwrap();
 			let finished = deadline("poll_write into a grown pipe", Duration::from_secs(2));
