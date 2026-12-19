@@ -527,9 +527,9 @@ export function startBackgroundSqliteSteps(options: {
 }
 
 /**
- * Runs `fn` in a write transaction that takes the lock without waiting, for work that only speeds reads and that a
- * later open can do instead, such as making an index. While another connection holds a lock, or when the store cannot
- * be written at all (a read-only file), it returns false and has done nothing; any other error is thrown.
+ * Runs `fn` in a write transaction that takes the lock without waiting, for work that a later open can do instead,
+ * such as making an index. While another connection holds a lock, or when the store cannot be written at all (a
+ * read-only file), it returns false and has done nothing; any other error is thrown.
  */
 export function writeIfUnlocked(db: Database, fn: () => void): boolean {
 	try {

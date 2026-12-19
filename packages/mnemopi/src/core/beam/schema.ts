@@ -118,6 +118,43 @@ function summaryEntries(summaryOf: string): string {
 	return `json_each('[' || replace(json_quote(CAST(${summaryOf} AS TEXT)), ',', '","') || ']')`;
 }
 
+/**
+ * Makes `fts_facts` follow an update of a fact's text, where the store lacks that trigger. FTS5's
+ * 'delete' must be given the text that was indexed, and a store made before this trigger can hold
+ * an index that updates already left stale, so the trigger comes with a rebuild of the index, in one
+ * write transaction. The trigram index of facts is rebuilt there too: a store that facts were stored
+ * into again with `INSERT OR REPLACE`, which runs no delete trigger, holds postings of the replaced
+ * rows. It is made without waiting for the write lock: under another process's lock, or when the
+ * step fails (a rebuild that hits a full disk, or a trigram index this SQLite cannot tokenize), the
+ * store goes on as before, an update leaving `fts_facts` stale, and a later open tries again.
+ *
+ * @internal Exported for tests.
+ */
+export function makeFactsUpdateTrigger(db: Database): void {
+	if (schemaObjectsExist(db, ["facts_au"])) return;
+	try {
+		writeIfUnlocked(db, () => {
+			if (schemaObjectsExist(db, ["facts_au"])) return;
+			runAll(db, [
+				`CREATE TRIGGER facts_au AFTER UPDATE OF subject, predicate, object ON facts BEGIN
+					INSERT INTO fts_facts(fts_facts, rowid, subject, predicate, object)
+					VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
+					INSERT INTO fts_facts(rowid, subject, predicate, object)
+					VALUES (new.rowid, new.subject, new.predicate, new.object);
+				END`,
+				"INSERT INTO fts_facts(fts_facts) VALUES ('rebuild')",
+			]);
+			if (tableExists(db, "fts_facts_trigram")) {
+				db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
+			}
+		});
+	} catch (error) {
+		logger.warn("mnemopi: fact full-text update trigger not made; fts_facts does not follow fact updates yet", {
+			error: String(error),
+		});
+	}
+}
+
 export function initBeam(db: Database): void {
 	db.run(`
 		CREATE TABLE IF NOT EXISTS working_memory (
@@ -579,6 +616,7 @@ export function initBeam(db: Database): void {
 			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
 		END`,
 	]);
+	makeFactsUpdateTrigger(db);
 	// Substring search over facts: a trigram index finds the rows whose subject, predicate or object
 	// contains a string of three or more characters. It folds case, as the `LIKE` it serves does for
 	// ASCII. The triggers keep it in step with `facts`; a store made before it existed gets the
