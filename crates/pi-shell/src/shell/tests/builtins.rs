@@ -1630,24 +1630,16 @@ async fn xargs_parallel_signal_death_stops_scheduling() {
 /// `first` is published within `PROGRESS`, or the run does not end within
 /// `PROGRESS` after it. The test then aborts the run through its cancel
 /// token and waits for the executor to stop it (its grace, then abort),
-/// frees and joins the gate's writer, and fails naming the step. It runs
-/// on a runtime of its own, which on a failure it shuts down without
-/// waiting for its blocking threads: an aborted run can leave xargs blocked
-/// there for a command it started after the abort, and that must not keep
-/// the failure from being reported.
+/// frees and joins the gate's writer, and fails naming the step.
 #[cfg(unix)]
-#[test]
-fn xargs_unlimited_parallel_takes_in_a_signal_death_before_the_next_start() {
+#[tokio::test(flavor = "multi_thread")]
+async fn xargs_unlimited_parallel_takes_in_a_signal_death_before_the_next_start() {
 	use std::{
 		io::Write as _,
 		os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
 	};
 
 	const PROGRESS: Duration = Duration::from_secs(120);
-	let runtime = tokio::runtime::Builder::new_multi_thread()
-		.enable_all()
-		.build()
-		.expect("the test's runtime");
 	let watch = crate::tools::finished_watch::watch();
 	let first = watch.word().to_owned();
 	let dir = tempfile::tempdir().expect("scratch directory");
@@ -1678,43 +1670,37 @@ fn xargs_unlimited_parallel_takes_in_a_signal_death_before_the_next_start() {
 		 | xargs -n1 -P0 sh -c 'case $1 in first-*) kill -9 $$;; *) echo unexpected;; esac' _",
 		quote_arg(&gate.to_string_lossy())
 	);
-	let (failure, result) = runtime.block_on(async {
-		let run =
-			execute_shell(ShellExecuteOptions { command, ..Default::default() }, Some(chunks), ct);
-		tokio::pin!(run);
-		let mut ran = None;
-		let failure = tokio::select! {
-			biased;
-			end = ended.recv_async() => match end {
-				Ok(true) => match time::timeout(PROGRESS, &mut run).await {
-					Ok(result) => {
-						ran = Some(result);
-						None
-					},
-					Err(_) => Some(format!(
-						"the run did not end within {PROGRESS:?} after the end of `{first}` was \
-						 published"
-					)),
+	let run = execute_shell(ShellExecuteOptions { command, ..Default::default() }, Some(chunks), ct);
+	tokio::pin!(run);
+	let mut ran = None;
+	let failure = tokio::select! {
+		biased;
+		end = ended.recv_async() => match end {
+			Ok(true) => match time::timeout(PROGRESS, &mut run).await {
+				Ok(result) => {
+					ran = Some(result);
+					None
 				},
-				_ => Some(format!(
-					"the adapter published no end of `{first}` within {PROGRESS:?}: xargs read \
-					 past `second` before it started `first`, or the end of `first` was lost"
+				Err(_) => Some(format!(
+					"the run did not end within {PROGRESS:?} after the end of `{first}` was published"
 				)),
 			},
-			result = &mut run => {
-				ran = Some(result);
-				Some(format!("the run ended before the adapter published the end of `{first}`"))
-			},
-		};
-		let result = match ran {
-			Some(result) => result,
-			None => {
-				abort.abort(AbortReason::User);
-				(&mut run).await
-			},
-		};
-		(failure, result)
-	});
+			_ => Some(format!(
+				"the adapter published no end of `{first}` within {PROGRESS:?}: xargs read past \
+				 `second` before it started `first`, or the end of `first` was lost"
+			)),
+		},
+		result = &mut run => {
+			ran = Some(result);
+			Some(format!("the run ended before the adapter published the end of `{first}`"))
+		},
+	};
+	let result = if let Some(result) = ran {
+		result
+	} else {
+		abort.abort(AbortReason::User);
+		(&mut run).await
+	};
 	// No writer is left waiting for a reader, and none outlives the test.
 	drop(watch);
 	let reader = std::fs::OpenOptions::new()
@@ -1727,10 +1713,8 @@ fn xargs_unlimited_parallel_takes_in_a_signal_death_before_the_next_start() {
 	let result = result.expect("shell execution");
 	let output: String = received.try_iter().collect();
 	if let Some(failure) = failure {
-		runtime.shutdown_background();
 		panic!("{failure} (status {:?})\n{output}", result.exit_code);
 	}
-	drop(runtime);
 	assert_eq!(result.exit_code, Some(125), "{output}");
 	assert!(output.contains("xargs: sh: terminated by signal 9"), "{output}");
 	assert!(!output.contains("unexpected"), "{output}");
