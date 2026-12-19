@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { handleReddit } from "@oh-my-pi/pi-coding-agent/web/scrapers/reddit";
+import * as scrapers from "@oh-my-pi/pi-coding-agent/web/scrapers/types";
+import { logger } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "../../helpers/fetch-mock.js";
 
 const THREAD_URL = "https://www.reddit.com/r/rust/comments/abc123/borrow_checker_tips/";
@@ -91,15 +94,38 @@ function html(body: string): Response {
 	return new Response(body, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
-/** Route mocked requests by host; unrouted hosts fail like an unreachable mirror. */
-function routeFetch(routes: Record<string, (url: URL) => Response>): void {
+function challenge(): Response {
+	return html("<html><title>Making sure you're not a bot!</title></html>");
+}
+
+/** A request that never answers: it rejects only when its signal aborts, as a stalled fetch does. */
+function stall(init: RequestInit | undefined, onAbort?: () => void): Promise<Response> {
+	const { promise, reject } = Promise.withResolvers<Response>();
+	const signal = init?.signal;
+	const abort = () => {
+		onAbort?.();
+		reject(signal?.reason);
+	};
+	if (signal?.aborted) abort();
+	else signal?.addEventListener("abort", abort, { once: true });
+	return promise;
+}
+
+/**
+ * Route mocked requests by host; unrouted hosts fail like an unreachable mirror. Returns the host of
+ * every request, in order.
+ */
+function routeFetch(routes: Record<string, (url: URL, init?: RequestInit) => Response | Promise<Response>>): string[] {
+	const hosts: string[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
-		asGlobalFetch(async input => {
+		asGlobalFetch(async (input, init) => {
 			const url = new URL(input instanceof Request ? input.url : String(input));
+			hosts.push(url.hostname);
 			const route = routes[url.hostname];
-			return route ? route(url) : new Response("unreachable", { status: 502 });
+			return route ? route(url, init) : new Response("unreachable", { status: 502 });
 		}),
 	);
+	return hosts;
 }
 
 afterEach(() => {
@@ -147,7 +173,7 @@ describe("handleReddit", () => {
 		const archived: string[] = [];
 		routeFetch({
 			"www.reddit.com": networkBlock,
-			"safereddit.com": () => html("<html><title>Making sure you're not a bot!</title></html>"),
+			"safereddit.com": challenge,
 			"arctic-shift.photon-reddit.com": url => {
 				archived.push(`${url.pathname}${url.search}`);
 				if (url.pathname === "/api/posts/ids") return json({ data: [POST] });
@@ -171,5 +197,138 @@ describe("handleReddit", () => {
 		routeFetch({ "www.reddit.com": networkBlock });
 
 		expect(await handleReddit(THREAD_URL, 20)).toBeNull();
+	});
+
+	it("ends the whole read at its timeout when every source stalls, asking the stalled source once", async () => {
+		// A loopback stand-in for a stalled source: it accepts each request and never answers. Every
+		// source host is routed to it, so Reddit's API, the Redlib mirror and the archive all stall.
+		const server = Bun.serve({ port: 0, fetch: () => Promise.withResolvers<Response>().promise });
+		const realFetch = globalThis.fetch;
+		const hosts: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(((input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			hosts.push(url.hostname);
+			return realFetch(`http://127.0.0.1:${server.port}${url.pathname}${url.search}`, init);
+		}) as typeof fetch);
+		const debug = vi.spyOn(logger, "debug");
+
+		try {
+			// A 1 s timeout: each source used to get it per user agent (up to 3 s each, about 9 s in
+			// all, past bun's 5 s test limit); the read now ends at the 1 s.
+			expect(await handleReddit("https://www.reddit.com/r/programming/", 1)).toBeNull();
+
+			// The deadline's abort also ends loadPage's user-agent retries: the stalled API gets one
+			// request. Without that abort, loadPage's own per-request timer ends the stall as a
+			// transport error and the next two user agents each ask again.
+			expect(hosts).toEqual(["www.reddit.com"]);
+			const timedOut = debug.mock.calls.find(([message]) => message === "Reddit read timed out");
+			expect(timedOut?.[1]).toEqual({
+				url: "https://www.reddit.com/r/programming/",
+				timeout: 1,
+				source: "Fetched via Reddit JSON API",
+				elapsedMs: expect.any(Number),
+			});
+			expect(timedOut?.[1]?.elapsedMs).toBeGreaterThanOrEqual(900);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	it("gives a later source only the time the earlier ones left", async () => {
+		// The handler reads its deadline from the monotonic clock, driven here by hand.
+		let now = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		const load = vi.spyOn(scrapers, "loadPage");
+		const debug = vi.spyOn(logger, "debug");
+		const hosts = routeFetch({
+			// Reddit's API answers a server error after 400 ms of the 1 s budget...
+			"www.reddit.com": () => {
+				now = 400;
+				return new Response("bad gateway", { status: 502 });
+			},
+			// ...and the Redlib mirror stalls until its signal ends it, at the deadline.
+			"safereddit.com": (_url, init) =>
+				stall(init, () => {
+					now = 1000;
+				}),
+		});
+
+		expect(await handleReddit("https://www.reddit.com/r/programming/", 1)).toBeNull();
+
+		expect(load.mock.calls.map(([url, options]) => [new URL(url).hostname, options?.timeout])).toEqual([
+			["www.reddit.com", 1],
+			["safereddit.com", 0.6],
+		]);
+		// One request to the mirror, and none to the archive once the time is spent.
+		expect(hosts).toEqual(["www.reddit.com", "safereddit.com"]);
+		expect(debug).toHaveBeenCalledWith("Reddit read timed out", {
+			url: "https://www.reddit.com/r/programming/",
+			timeout: 1,
+			source: "Fetched via Redlib mirror safereddit.com (Reddit API unavailable)",
+			elapsedMs: 600,
+		});
+	});
+
+	it("keeps an archived post whose comments the deadline cut off, and says so", async () => {
+		routeFetch({
+			"www.reddit.com": networkBlock,
+			"safereddit.com": challenge,
+			"arctic-shift.photon-reddit.com": (url, init) =>
+				url.pathname === "/api/posts/ids" ? json({ data: [POST] }) : stall(init),
+		});
+
+		const result = await handleReddit(THREAD_URL, 1);
+
+		expect(result?.notes[0]).toContain("Arctic Shift");
+		expect(result?.notes[1]).toBe("Comments not read: the read's timeout ended before the archive sent them");
+		expect(result?.content).toContain("# Borrow checker tips\n");
+		expect(result?.content).toContain("Share your tricks.");
+		expect(result?.content).not.toContain("## Comments");
+	});
+
+	it("keeps an archived user's posts when the deadline cut off their comments, and says so", async () => {
+		routeFetch({
+			"www.reddit.com": networkBlock,
+			"safereddit.com": challenge,
+			"arctic-shift.photon-reddit.com": (url, init) =>
+				url.pathname === "/api/posts/search" ? json({ data: [POST] }) : stall(init),
+		});
+
+		const result = await handleReddit("https://www.reddit.com/user/ferris/", 1);
+
+		expect(result?.notes[0]).toContain("Arctic Shift");
+		expect(result?.notes[1]).toBe("Comments not read: the read's timeout ended before the archive sent them");
+		expect(result?.content).toContain("# u/ferris\n");
+		expect(result?.content).toContain("**Borrow checker tips**");
+	});
+
+	it("throws ToolAbortError when the caller aborts while the archive's comments are pending", async () => {
+		const controller = new AbortController();
+		routeFetch({
+			"www.reddit.com": networkBlock,
+			"safereddit.com": challenge,
+			"arctic-shift.photon-reddit.com": async (url, init) => {
+				if (url.pathname === "/api/posts/ids") return json({ data: [POST] });
+				// The post has arrived by the time the caller gives up on the comments.
+				await Bun.sleep(50);
+				controller.abort();
+				return stall(init);
+			},
+		});
+
+		await expect(handleReddit(THREAD_URL, 20, controller.signal)).rejects.toBeInstanceOf(ToolAbortError);
+	});
+
+	it("throws ToolAbortError, not the source's own error, when the caller aborts while a source fails", async () => {
+		const controller = new AbortController();
+		routeFetch({
+			// The caller aborts; the API's reply then fails to parse into a thread (a TypeError).
+			"www.reddit.com": () => {
+				controller.abort();
+				return json([{}]);
+			},
+		});
+
+		await expect(handleReddit(THREAD_URL, 20, controller.signal)).rejects.toBeInstanceOf(ToolAbortError);
 	});
 });

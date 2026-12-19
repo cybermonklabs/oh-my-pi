@@ -10,12 +10,12 @@ const SKIP = !Bun.env.WEB_FETCH_INTEGRATION;
 
 describe.skipIf(SKIP)("handleGitHub", () => {
 	it("returns null for non-GitHub URLs", async () => {
-		const result = await handleGitHub("https://example.com", 10000);
+		const result = await handleGitHub("https://example.com", 10);
 		expect(result).toBeNull();
 	});
 
 	it("fetches repository root", async () => {
-		const result = await handleGitHub("https://github.com/facebook/react", 20000);
+		const result = await handleGitHub("https://github.com/facebook/react", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-repo");
 		expect(result?.contentType).toBe("text/markdown");
@@ -25,7 +25,7 @@ describe.skipIf(SKIP)("handleGitHub", () => {
 	});
 
 	it("fetches file blob", async () => {
-		const result = await handleGitHub("https://github.com/facebook/react/blob/main/README.md", 20000);
+		const result = await handleGitHub("https://github.com/facebook/react/blob/main/README.md", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-raw");
 		expect(result?.contentType).toBe("text/plain");
@@ -33,7 +33,7 @@ describe.skipIf(SKIP)("handleGitHub", () => {
 	});
 
 	it("fetches directory tree", async () => {
-		const result = await handleGitHub("https://github.com/facebook/react/tree/main/packages", 20000);
+		const result = await handleGitHub("https://github.com/facebook/react/tree/main/packages", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-tree");
 		expect(result?.contentType).toBe("text/markdown");
@@ -44,14 +44,14 @@ describe.skipIf(SKIP)("handleGitHub", () => {
 	});
 
 	it("fetches directory tree from root", async () => {
-		const result = await handleGitHub("https://github.com/facebook/react/tree/main", 20000);
+		const result = await handleGitHub("https://github.com/facebook/react/tree/main", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-tree");
 		expect(result?.content).toContain("facebook/react");
 	});
 
 	it("fetches issue", async () => {
-		const result = await handleGitHub("https://github.com/facebook/react/issues/1", 20000);
+		const result = await handleGitHub("https://github.com/facebook/react/issues/1", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-issue");
 		expect(result?.contentType).toBe("text/markdown");
@@ -59,7 +59,7 @@ describe.skipIf(SKIP)("handleGitHub", () => {
 	});
 
 	it("fetches issues list", async () => {
-		const result = await handleGitHub("https://github.com/facebook/react/issues", 20000);
+		const result = await handleGitHub("https://github.com/facebook/react/issues", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-issues");
 		expect(result?.contentType).toBe("text/markdown");
@@ -73,18 +73,18 @@ describe.skipIf(SKIP)("handleGitHub", () => {
 
 describe.skipIf(SKIP)("handleGitHubGist", () => {
 	it("returns null for non-gist URLs", async () => {
-		const result = await handleGitHubGist("https://example.com", 10000);
+		const result = await handleGitHubGist("https://example.com", 10);
 		expect(result).toBeNull();
 	});
 
 	it("returns null for gist.github.com root", async () => {
-		const result = await handleGitHubGist("https://gist.github.com/", 10000);
+		const result = await handleGitHubGist("https://gist.github.com/", 10);
 		expect(result).toBeNull();
 	});
 
 	it("fetches a public gist with username", async () => {
 		// Using a valid public gist ID (may change but structure should be consistent)
-		const result = await handleGitHubGist("https://gist.github.com/gaearon/edf814aeee85062bc9b9830aeaf27b88", 20000);
+		const result = await handleGitHubGist("https://gist.github.com/gaearon/edf814aeee85062bc9b9830aeaf27b88", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-gist");
 		expect(result?.contentType).toBe("text/markdown");
@@ -98,19 +98,19 @@ describe.skipIf(SKIP)("handleGitHubGist", () => {
 
 	it("fetches a public gist without username in URL", async () => {
 		// Same gist, accessed via short URL (without username)
-		const result = await handleGitHubGist("https://gist.github.com/edf814aeee85062bc9b9830aeaf27b88", 20000);
+		const result = await handleGitHubGist("https://gist.github.com/edf814aeee85062bc9b9830aeaf27b88", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("github-gist");
 		expect(result?.content).toContain("Gist by");
 	});
 
 	it("returns null for invalid gist ID format", async () => {
-		const result = await handleGitHubGist("https://gist.github.com/invalid-gist-id!", 10000);
+		const result = await handleGitHubGist("https://gist.github.com/invalid-gist-id!", 10);
 		expect(result).toBeNull();
 	});
 
 	it("returns null for nonexistent gist", async () => {
-		const result = await handleGitHubGist("https://gist.github.com/0000000000000000000000000000000000000000", 20000);
+		const result = await handleGitHubGist("https://gist.github.com/0000000000000000000000000000000000000000", 20);
 		expect(result).toBeNull();
 	});
 });

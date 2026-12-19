@@ -141,7 +141,7 @@ describe.skipIf(SKIP)("handlePubMed", () => {
 describe.skipIf(SKIP)("handleArxiv", () => {
 	it("fetches a known paper", async () => {
 		// "Attention Is All You Need" paper
-		const result = await handleArxiv("https://arxiv.org/abs/1706.03762", 30000);
+		const result = await handleArxiv("https://arxiv.org/abs/1706.03762", 30);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("arxiv");
 		expect(result?.contentType).toBe("text/markdown");
@@ -155,7 +155,7 @@ describe.skipIf(SKIP)("handleArxiv", () => {
 	});
 
 	it("handles /pdf/ URLs", async () => {
-		const result = await handleArxiv("https://arxiv.org/pdf/1706.03762", 30000);
+		const result = await handleArxiv("https://arxiv.org/pdf/1706.03762", 30);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("arxiv");
 		if (!result?.content.includes("Too Many Requests") && !result?.content.includes("Failed to fetch")) {
@@ -165,7 +165,7 @@ describe.skipIf(SKIP)("handleArxiv", () => {
 	});
 
 	it("includes paper metadata", async () => {
-		const result = await handleArxiv("https://arxiv.org/abs/1706.03762", 30000);
+		const result = await handleArxiv("https://arxiv.org/abs/1706.03762", 30);
 		expect(result).not.toBeNull();
 		if (!result?.content.includes("Too Many Requests") && !result?.content.includes("Failed to fetch")) {
 			expect(result?.content).toMatch(/Authors:/);
@@ -179,7 +179,7 @@ describe.skipIf(SKIP)("handleArxiv", () => {
 describe.skipIf(SKIP)("handleIacr", () => {
 	it("fetches a known ePrint", async () => {
 		// Using a well-known paper
-		const result = await handleIacr("https://eprint.iacr.org/2023/123", 30000);
+		const result = await handleIacr("https://eprint.iacr.org/2023/123", 30);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("iacr");
 		expect(result?.contentType).toBe("text/markdown");
@@ -191,7 +191,7 @@ describe.skipIf(SKIP)("handleIacr", () => {
 	});
 
 	it("includes paper metadata", async () => {
-		const result = await handleIacr("https://eprint.iacr.org/2023/123", 30000);
+		const result = await handleIacr("https://eprint.iacr.org/2023/123", 30);
 		expect(result).not.toBeNull();
 		if (!result?.content.includes("Too Many Requests") && !result?.content.includes("Failed to fetch")) {
 			expect(result?.content).toContain("ePrint:");
@@ -200,7 +200,7 @@ describe.skipIf(SKIP)("handleIacr", () => {
 	});
 
 	it("handles PDF URLs", async () => {
-		const result = await handleIacr("https://eprint.iacr.org/2023/123.pdf", 30000);
+		const result = await handleIacr("https://eprint.iacr.org/2023/123.pdf", 30);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("iacr");
 		if (!result?.content.includes("Too Many Requests") && !result?.content.includes("Failed to fetch")) {

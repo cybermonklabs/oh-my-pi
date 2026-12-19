@@ -124,6 +124,7 @@
 
 ### Fixed
 
+- The three sources of a Reddit link (Reddit's API, the Redlib mirror and the Arctic Shift archive) now share one deadline, the fetch timeout, instead of each taking the full timeout under each of three user agents (up to about nine times it in all); a read the deadline ends falls back to the generic fetch as before, and an archived post or user page shows what arrived in time, with a note naming what was not read.
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.

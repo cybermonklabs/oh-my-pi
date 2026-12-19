@@ -7,7 +7,7 @@
  * 2. A Redlib mirror: live HTML of the same path, scraped.
  * 3. The Arctic Shift archive: Reddit-shaped JSON; scores and the newest comments may lag.
  */
-import { logger, tryParseJson } from "@oh-my-pi/pi-utils";
+import { logger, ptree, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type Element, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { buildResult, formatIsoDate, htmlToBasicMarkdown, loadPage, type SpecialHandler } from "./types";
@@ -69,7 +69,13 @@ interface Comment {
 
 type Entry = { post: Post } | { comment: Comment };
 
-type Page = { kind: "thread"; post: Post; comments: Comment[]; hidden: number } | { kind: "listing"; entries: Entry[] };
+type Page = (
+	| { kind: "thread"; post: Post; comments: Comment[]; hidden: number }
+	| { kind: "listing"; entries: Entry[] }
+) & {
+	/** What the read's deadline cut off while the rest arrived in time; shown as a result note. */
+	unread?: string;
+};
 
 interface Source {
 	note: string;
@@ -241,6 +247,26 @@ const redditApi: Source = {
 	},
 };
 
+/** An archive request the read's deadline ended, as told apart from one that answered nothing. */
+const CUT_OFF = Symbol("cut off by the deadline");
+
+/**
+ * Settle one of several archive requests made in parallel: an abort (the read's deadline) reads as
+ * {@link CUT_OFF}, so what the other requests got in time is kept; any other error still rejects.
+ * The caller's own abort is told apart by handleReddit, which ends the read either way.
+ */
+async function inTime<T>(request: Promise<T>): Promise<T | typeof CUT_OFF> {
+	try {
+		return await request;
+	} catch (error) {
+		if (error instanceof ToolAbortError) return CUT_OFF;
+		throw error;
+	}
+}
+
+const COMMENTS_UNREAD = "Comments not read: the read's timeout ended before the archive sent them";
+const POSTS_UNREAD = "Posts not read: the read's timeout ended before the archive sent them";
+
 async function archive<T>(query: string, timeout: number, signal?: AbortSignal): Promise<T | null> {
 	const result = await loadPage(`${ARCTIC_SHIFT_API}/${query}`, {
 		timeout,
@@ -263,10 +289,14 @@ const arcticShift: Source = {
 			const tree = new URLSearchParams({ link_id: target.postId, limit: String(ARCHIVE_COMMENT_LIMIT) });
 			if (target.commentId) tree.set("parent_id", `t1_${target.commentId}`);
 			const [posts, comments] = await Promise.all([
-				archive<ThingData[]>(`posts/ids?ids=${target.postId}`, timeout, signal),
-				archive<Thing[]>(`comments/tree?${tree}`, timeout, signal),
+				inTime(archive<ThingData[]>(`posts/ids?ids=${target.postId}`, timeout, signal)),
+				inTime(archive<Thing[]>(`comments/tree?${tree}`, timeout, signal)),
 			]);
-			return threadFromThings(posts?.[0], comments ?? []);
+			// Without the post there is no thread to show, so the deadline ends the read.
+			if (posts === CUT_OFF) throw new ToolAbortError();
+			const page = threadFromThings(posts?.[0], comments === CUT_OFF ? [] : (comments ?? []));
+			if (page && comments === CUT_OFF) page.unread = COMMENTS_UNREAD;
+			return page;
 		}
 		if (target.subreddit) {
 			const posts = await archive<ThingData[]>(
@@ -279,17 +309,24 @@ const arcticShift: Source = {
 		if (target.user) {
 			const author = { author: target.user };
 			const [posts, comments] = await Promise.all([
-				target.userTab === "comments" ? [] : archive<ThingData[]>(archiveSearch("posts", author), timeout, signal),
+				target.userTab === "comments"
+					? []
+					: inTime(archive<ThingData[]>(archiveSearch("posts", author), timeout, signal)),
 				target.userTab === "submitted"
 					? []
-					: archive<ThingData[]>(archiveSearch("comments", author), timeout, signal),
+					: inTime(archive<ThingData[]>(archiveSearch("comments", author), timeout, signal)),
 			]);
 			const things: Thing[] = [
-				...(posts ?? []).map(data => ({ kind: "t3", data })),
-				...(comments ?? []).map(data => ({ kind: "t1", data })),
+				...(posts === CUT_OFF ? [] : (posts ?? [])).map(data => ({ kind: "t3", data })),
+				...(comments === CUT_OFF ? [] : (comments ?? [])).map(data => ({ kind: "t1", data })),
 			];
 			things.sort((a, b) => (b.data.created_utc ?? 0) - (a.data.created_utc ?? 0));
-			return listingFromThings(things.slice(0, ARCHIVE_LISTING_LIMIT));
+			const page = listingFromThings(things.slice(0, ARCHIVE_LISTING_LIMIT));
+			const unread = [posts === CUT_OFF && POSTS_UNREAD, comments === CUT_OFF && COMMENTS_UNREAD].filter(Boolean);
+			// Nothing arrived in time: the deadline ends the read.
+			if (!page && unread.length > 0) throw new ToolAbortError();
+			if (page && unread.length > 0) page.unread = unread.join("; ");
+			return page;
 		}
 		return null;
 	},
@@ -495,6 +532,18 @@ function renderPage(page: Page, target: Target): string {
 /**
  * Render Reddit posts, threads, subreddits and user pages, falling back from Reddit's JSON API
  * to a Redlib mirror and then the Arctic Shift archive when a source is blocked or down.
+ *
+ * The caller's timeout bounds the whole read, not each request: the sources share one deadline on
+ * the monotonic clock, each gets the time left, and an abort at the deadline also ends loadPage's
+ * per-user-agent retries. Before, each source's request got the full timeout under each of three
+ * user agents, so a read whose sources stalled took up to about nine times the timeout.
+ *
+ * What the caller sees:
+ * - the caller's own abort: ToolAbortError, whatever a source threw or returned meanwhile;
+ * - the deadline: null, with "Reddit read timed out" in the debug log naming the source it cut off
+ *   and how long that source had (archive data that arrived in time is rendered instead, with a
+ *   note saying what was not read);
+ * - any other error from a source: logged, and the next source is asked.
  */
 export const handleReddit: SpecialHandler = async (url, timeout, signal) => {
 	let parsed: URL;
@@ -507,18 +556,43 @@ export const handleReddit: SpecialHandler = async (url, timeout, signal) => {
 	if (!target) return null;
 
 	const fetchedAt = new Date().toISOString();
+	const deadline = performance.now() + timeout * 1000;
+	let asked: { source: Source; startedAt: number } | undefined;
+	let timedOut = false;
 	for (const source of SOURCES) {
+		const startedAt = performance.now();
+		const remainingMs = deadline - startedAt;
+		if (remainingMs <= 0) {
+			timedOut = true;
+			break;
+		}
+		asked = { source, startedAt };
 		let page: Page | null;
 		try {
-			page = await source.read(target, timeout, signal);
+			page = await source.read(target, remainingMs / 1000, ptree.combineSignals(signal, remainingMs));
 		} catch (error) {
-			if (error instanceof ToolAbortError) throw error;
+			if (signal?.aborted) throw error instanceof ToolAbortError ? error : new ToolAbortError();
+			if (error instanceof ToolAbortError) {
+				timedOut = true;
+				break;
+			}
 			logger.debug("Reddit source failed", { url, source: source.note, error: String(error) });
 			continue;
 		}
+		// A source can return what arrived before an abort; the caller's abort still ends the read.
+		if (signal?.aborted) throw new ToolAbortError();
 		if (page) {
-			return buildResult(renderPage(page, target), { url, method: "reddit", fetchedAt, notes: [source.note] });
+			const notes = page.unread ? [source.note, page.unread] : [source.note];
+			return buildResult(renderPage(page, target), { url, method: "reddit", fetchedAt, notes });
 		}
+	}
+	if (timedOut && asked) {
+		logger.debug("Reddit read timed out", {
+			url,
+			timeout,
+			source: asked.source.note,
+			elapsedMs: Math.round(performance.now() - asked.startedAt),
+		});
 	}
 	return null;
 };

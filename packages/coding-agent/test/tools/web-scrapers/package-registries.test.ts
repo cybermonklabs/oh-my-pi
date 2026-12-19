@@ -163,7 +163,7 @@ describe.skipIf(SKIP)("handleNpm", () => {
 	});
 
 	it("fetches lodash package", async () => {
-		const result = await handleNpm("https://www.npmjs.com/package/lodash", 20000);
+		const result = await handleNpm("https://www.npmjs.com/package/lodash", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("npm");
 		expect(result?.contentType).toBe("text/markdown");
@@ -173,19 +173,19 @@ describe.skipIf(SKIP)("handleNpm", () => {
 	});
 
 	it("includes version info", async () => {
-		const result = await handleNpm("https://www.npmjs.com/package/express", 20000);
+		const result = await handleNpm("https://www.npmjs.com/package/express", 20);
 		expect(result).not.toBeNull();
 		expect(result?.content).toMatch(/Latest:\*\*\s*\d+\.\d+\.\d+/);
 	});
 
 	it("includes download stats", async () => {
-		const result = await handleNpm("https://www.npmjs.com/package/express", 20000);
+		const result = await handleNpm("https://www.npmjs.com/package/express", 20);
 		expect(result).not.toBeNull();
 		expect(result?.content).toMatch(/Weekly Downloads/);
 	});
 
 	it("handles npmjs.com without www", async () => {
-		const result = await handleNpm("https://npmjs.com/package/lodash", 20000);
+		const result = await handleNpm("https://npmjs.com/package/lodash", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("npm");
 	});
@@ -203,7 +203,7 @@ describe.skipIf(SKIP)("handleCratesIo", () => {
 	});
 
 	it("fetches serde package", async () => {
-		const result = await handleCratesIo("https://crates.io/crates/serde", 20000);
+		const result = await handleCratesIo("https://crates.io/crates/serde", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("crates.io");
 		expect(result?.contentType).toBe("text/markdown");
@@ -213,20 +213,20 @@ describe.skipIf(SKIP)("handleCratesIo", () => {
 	});
 
 	it("includes version info", async () => {
-		const result = await handleCratesIo("https://crates.io/crates/tokio", 20000);
+		const result = await handleCratesIo("https://crates.io/crates/tokio", 20);
 		expect(result).not.toBeNull();
 		expect(result?.content).toMatch(/Latest:\*\*\s*\d+\.\d+\.\d+/);
 	});
 
 	it("includes download stats", async () => {
-		const result = await handleCratesIo("https://crates.io/crates/tokio", 20000);
+		const result = await handleCratesIo("https://crates.io/crates/tokio", 20);
 		expect(result).not.toBeNull();
 		expect(result?.content).toMatch(/Downloads:\*\*/);
 		expect(result?.content).toMatch(/total.*recent/);
 	});
 
 	it("handles www subdomain", async () => {
-		const result = await handleCratesIo("https://www.crates.io/crates/serde", 20000);
+		const result = await handleCratesIo("https://www.crates.io/crates/serde", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("crates.io");
 	});
@@ -234,7 +234,7 @@ describe.skipIf(SKIP)("handleCratesIo", () => {
 
 describe.skipIf(SKIP)("handleOllama", () => {
 	it("fetches llama3 model", async () => {
-		const result = await handleOllama("https://ollama.com/library/llama3", 20000);
+		const result = await handleOllama("https://ollama.com/library/llama3", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("ollama");
 		expect(result?.contentType).toBe("text/markdown");
@@ -243,14 +243,14 @@ describe.skipIf(SKIP)("handleOllama", () => {
 	});
 
 	it("fetches model via root URL", async () => {
-		const result = await handleOllama("https://ollama.com/llama3", 20000);
+		const result = await handleOllama("https://ollama.com/llama3", 20);
 		expect(result).not.toBeNull();
 		expect(result?.method).toBe("ollama");
 		expect(result?.content).toContain("llama3");
 	});
 
 	it("handles model with tag", async () => {
-		const result = await handleOllama("https://ollama.com/library/llama3:8b", 20000);
+		const result = await handleOllama("https://ollama.com/library/llama3:8b", 20);
 		expect(result).not.toBeNull();
 		expect(result?.content).toMatch(/Tag:\*\*\s*llama3:8b/);
 	});
