@@ -2733,8 +2733,11 @@ mod tests {
 		/// child (as `in_blocking_writer_process` does), the child shares
 		/// every descriptor of the process until its `exec` closes them. A
 		/// test that needs the end closed waits for the effect itself, here
-		/// the end of file: the verdict is the event; the 10 s bound only
-		/// ends a test that never sees it.
+		/// the end of file, in `poll(2)` for bytes or the last writer's close
+		/// (`POLLHUP`): the verdict is the event; the 10 s bound only ends a
+		/// test that never sees it. macOS's `poll` reports a FIFO's bytes but
+		/// not its end of file, so there each wait ends after 50 ms at most and
+		/// the read asks again.
 		fn read_to_end_of_file(reader: &mut fs::File) -> Vec<u8> {
 			let deadline = Instant::now() + Duration::from_secs(10);
 			let mut got = Vec::new();
@@ -2745,8 +2748,24 @@ mod tests {
 					Ok(n) => got.extend_from_slice(&buf[..n]),
 					// A write end is still open somewhere.
 					Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-						assert!(Instant::now() < deadline, "DEADLINE: no end of file within 10 s");
-						thread::sleep(Duration::from_millis(5));
+						let left = deadline.saturating_duration_since(Instant::now());
+						assert!(!left.is_zero(), "DEADLINE: no end of file within 10 s");
+						let wait = if cfg!(target_os = "macos") {
+							left.min(Duration::from_millis(50))
+						} else {
+							left
+						};
+						let mut ready = libc::pollfd {
+							fd:      std::os::fd::AsRawFd::as_raw_fd(reader),
+							events:  libc::POLLIN,
+							revents: 0,
+						};
+						let ms =
+							libc::c_int::try_from(wait.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+						// SAFETY: one pollfd, valid for the call, of `reader`'s open
+						// descriptor. An error (`EINTR`) only makes the read ask
+						// again.
+						unsafe { libc::poll(&raw mut ready, 1, ms) };
 					},
 					Err(e) => panic!("reading the FIFO: {e}"),
 				}
@@ -2854,28 +2873,40 @@ mod tests {
 			fs::remove_file(host_path(&path).unwrap()).unwrap();
 		}
 
+		/// A write-only open of a FIFO pends while no reader has it open, and
+		/// completes once one opens. The test's reader opens without waiting
+		/// (`O_NONBLOCK`), so its open never sleeps: under gVisor (runsc
+		/// release-20261116.0, google/gvisor@d6786915 included) a reader in a
+		/// blocking `open(2)` checks for a writer and then registers to wait, and
+		/// a writer that opens, writes and closes between the two (the helper's
+		/// writer here can) wakes no one: that reader sleeps until the FIFO is
+		/// opened again, which here it never is.
 		#[test]
 		fn writing_a_fifo_is_pending_until_a_reader_opens() {
 			let path = fifo();
 			let mut p =
 				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			if let Poll::Ready(r) = p.poll(&mut Context::from_waker(Waker::noop())) {
+				let outcome = match r {
+					Ok(f) => format!("completed, opening a {:?}", f.kind()),
+					Err(e) => format!("failed with {e}"),
+				};
+				panic!("with no reader yet the write open must pend: it {outcome}");
+			}
 			let host = host_path(&path).unwrap().to_path_buf();
-			let reader = thread::spawn(move || {
-				let mut s = String::new();
-				fs::File::open(host)
-					.unwrap()
-					.read_to_string(&mut s)
-					.unwrap();
-				s
-			});
+			let mut reader = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&host)
+				.unwrap();
 			let mut f = finish(&mut p);
 			assert!(matches!(
 				f.poll_write(&mut Context::from_waker(Waker::noop()), b"hi"),
 				Poll::Ready(Ok(2))
 			));
 			drop(f);
-			assert_eq!(reader.join().unwrap(), "hi");
-			fs::remove_file(host_path(&path).unwrap()).unwrap();
+			assert_eq!(read_to_end_of_file(&mut reader), b"hi");
+			fs::remove_file(&host).unwrap();
 		}
 
 		/// A read-only open of a FIFO goes through `FifoOpen::start_reading`:

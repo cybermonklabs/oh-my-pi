@@ -1563,9 +1563,27 @@ mod unix {
 		ends(
 			"a later reader and writer of the FIFO",
 			move || {
+				use std::io::{Read as _, Write as _};
 				let reader_fifo = exchange_fifo.clone();
-				let reader = std::thread::spawn(move || std::fs::read(reader_fifo).unwrap());
-				std::fs::write(&exchange_fifo, b"data").unwrap();
+				let (opened_tx, opened) = std::sync::mpsc::channel();
+				let reader = std::thread::spawn(move || {
+					let mut file = std::fs::File::open(reader_fifo).unwrap();
+					let _ = opened_tx.send(());
+					let mut got = Vec::new();
+					file.read_to_end(&mut got).unwrap();
+					got
+				});
+				let mut writer = std::fs::OpenOptions::new()
+					.write(true)
+					.open(&exchange_fifo)
+					.unwrap();
+				writer.write_all(b"data").unwrap();
+				// The writer closes only once the reader's open has returned:
+				// under gVisor (runsc release-20261116.0) a reader in a blocking
+				// `open(2)` misses a writer that opens and closes before it starts
+				// to wait, and sleeps until the FIFO is next opened.
+				let _ = opened.recv();
+				drop(writer);
 				assert_eq!(reader.join().unwrap(), b"data", "the reader's connection was taken");
 			},
 			|| {

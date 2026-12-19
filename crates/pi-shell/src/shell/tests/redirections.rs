@@ -120,10 +120,16 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 			status: 0,
 			files:  &[("f", Some(""))],
 		},
-		// A background command whose FIFO open its own process makes.
+		// A background command whose FIFO open its own process makes. The
+		// reader is the shell's own `read`, not `/bin/cat f`: under gVisor
+		// (runsc release-20261116.0) a reader in a blocking `open(2)`, as
+		// `cat`'s is, misses a writer that opens, writes and closes before it
+		// starts to wait, and sleeps until the FIFO is next opened, as bash's
+		// `/bin/cat f` does there too; the shell's own read open does not rest
+		// on that wake-up there (`pi_vfs::FifoOpen::start_reading`).
 		Row {
 			script: "/bin/sh -c 'echo LEAKED >&2; if [ $? -ne 0 ]; then echo closed; fi' 2>&- >f & \
-			         /bin/cat f; wait $!; echo s=$?",
+			         read -r x < f; echo \"$x\"; wait $!; echo s=$?",
 			fifos:  &["f"],
 			output: "closed\ns=0\n",
 			status: 0,

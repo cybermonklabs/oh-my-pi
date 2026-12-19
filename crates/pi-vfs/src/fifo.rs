@@ -146,14 +146,16 @@ use crate::file::POLL_SLICE;
 ///
 /// A read-only open started with [`FifoOpen::start_reading`] (or
 /// [`FifoOpen::start_pinned_reading`]) under gVisor ([`on_gvisor`]) does
-/// not depend on its `open(2)` being woken. gVisor before
-/// google/gvisor@d6786915 can leave a reader in `open(2)` after a writer
-/// opened, wrote and closed. While the helper is still in `open(2)` after
-/// [`FIRST_PROBE`] (then twice as long each time, up to [`LAST_PROBE`]), the
-/// open looks at the pinned FIFO, the way the drop reaches it, through a read
-/// end that does not wait. The first look opens that end, and it stays open
-/// until the open is over, so a writer it lets out of `open(2)` always has a
-/// reader to write to. Bytes in the FIFO make that end, made blocking, the
+/// not depend on its `open(2)` being woken. gVisor (runsc release-20261116.0,
+/// google/gvisor@d6786915 included) can leave a reader in `open(2)` after a
+/// writer opened, wrote and closed, until the FIFO is next opened: the reader
+/// checks for a writer and then registers to wait, and a writer that comes and
+/// goes between the two wakes no one. While the helper is still in `open(2)`
+/// after [`FIRST_PROBE`] (then twice as long each time, up to [`LAST_PROBE`]),
+/// the open looks at the pinned FIFO, the way the drop reaches it, through a
+/// read end that does not wait. The first look opens that end, and it stays
+/// open until the open is over, so a writer it lets out of `open(2)` always has
+/// a reader to write to. Bytes in the FIFO make that end, made blocking, the
 /// open's result, and write opens that do not wait (the sleeping helper is a
 /// reader, so they succeed) wake the helper, whose end is closed. One thread
 /// for the process makes the looks of every such open ([`Watch`]); an open
@@ -173,8 +175,12 @@ use crate::file::POLL_SLICE;
 ///   frees them (bytes written through an end opened for reading and writing,
 ///   or left unread by a reader that closed): the first look takes those too,
 ///   where Linux waits for a writer;
-/// - a writer that closes without writing leaves no bytes to see: the helper
-///   can wait as before;
+/// - a writer that closes without writing leaves no bytes to see, but the first
+///   look's open of its read end wakes the helper (release-20261116.0 wakes a
+///   reader asleep in `open(2)` at every open of the FIFO), which then returns
+///   and reads end of file; a helper that starts to wait only after that first
+///   open (held up for longer than [`FIRST_PROBE`] in `open(2)`) can wait as
+///   before;
 /// - once the look took the open, its write opens (up to [`WAKES`],
 ///   [`WAKE_GAP`] apart, until the helper's `open(2)` returns) are each a
 ///   writer that comes and goes for another reader waiting in `open(2)` on the

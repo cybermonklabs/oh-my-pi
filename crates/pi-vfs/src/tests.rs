@@ -1316,6 +1316,7 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 
 		let reader_path = fifo.clone();
 		let (open, mark) = FifoOpenWait::new();
+		let (opened_tx, opened) = std::sync::mpsc::channel();
 		let reader = std::thread::spawn(move || {
 			// The reader comes once the write open waits for it.
 			open.wait();
@@ -1324,6 +1325,7 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 			};
 			set(0o600);
 			let mut file = std::fs::File::open(&reader_path).unwrap();
+			let _ = opened_tx.send(());
 			set(mode);
 			let mut text = String::new();
 			file.read_to_string(&mut text).unwrap();
@@ -1331,6 +1333,13 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 		});
 		let mut writer = mark.run(|| scoped.open_with(&fifo, &redirect)).unwrap();
 		writer.write_all(b"hi").unwrap();
+		// The writer closes only once the reader's open has returned: under
+		// gVisor (runsc release-20261116.0) a reader in a blocking `open(2)`
+		// misses a writer that opens and closes before it starts to wait, and
+		// sleeps until the FIFO is next opened. The reader comes once the write
+		// open waits, so it finds the writer, unless `FifoOpenWait` gave up
+		// looking for the helper's wait.
+		let _ = opened.recv();
 		drop(writer);
 		assert_eq!(reader.join().unwrap(), "hi", "mode {mode:o}");
 

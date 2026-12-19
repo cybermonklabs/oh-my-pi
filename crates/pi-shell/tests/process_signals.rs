@@ -4241,8 +4241,13 @@ fn released_after_notice(
 		}
 	};
 	writer.write_all(word).expect("write to the FIFO");
-	drop(writer);
+	// The writer stays open until the shell has ended (job `b` reads one
+	// line, which needs no end of file): under gVisor (runsc
+	// release-20261116.0) a reader in a blocking `open(2)`, as bash's job is,
+	// misses a writer that opens, writes and closes before it starts to wait,
+	// and sleeps until the FIFO is next opened.
 	let ended = shell.end_within(EVENT_LIMIT, script);
+	drop(writer);
 	assert!(
 		ended.stdout.is_empty() && ended.stderr.is_empty(),
 		"{script}: output outside its files: {ended:?}"

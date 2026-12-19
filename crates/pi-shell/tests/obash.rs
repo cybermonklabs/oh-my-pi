@@ -238,8 +238,17 @@ fn external_commands_run_through_path() {
 
 /// A background external opens its FIFO redirect itself; the shell must not
 /// also start the open and drop it. The dropped open's helper connected the
-/// writer (`echo two > g`) and then left, so the write hit a FIFO without a
-/// reader and SIGPIPE ended the shell. Repeated: the window is a race.
+/// writer (`echo two > g` then, `exec 3> g` here) and then left, so the write
+/// hit a FIFO without a reader and SIGPIPE ended the shell. Repeated: the
+/// window is a race.
+///
+/// The background reader is `head -n 1`, which ends at its line, so the
+/// shell's writer stays open until the reader has ended: under gVisor
+/// (runsc release-20261116.0) a reader in a blocking `open(2)`, as the
+/// child's is, misses a writer that opens, writes and closes before it starts
+/// to wait, and sleeps until the FIFO is next opened. bash's `cat < g & echo
+/// two > g` meets the same gVisor defect. The foreground `cat < f` is the
+/// shell's own open, which does not rest on that wake-up there.
 #[cfg(unix)]
 #[test]
 fn background_fifo_reader_is_the_writers_only_peer() {
@@ -253,8 +262,8 @@ fn background_fifo_reader_is_the_writers_only_peer() {
 	}
 	let out = output(obash().current_dir(dir.path()).args([
 		"-c",
-		"for i in 1 2 3 4 5 6 7 8 9 10; do echo one > f & cat < f; cat < g & echo two > g; wait; \
-		 done; echo end",
+		"for i in 1 2 3 4 5 6 7 8 9 10; do echo one > f & cat < f; head -n 1 < g & exec 3> g; echo \
+		 two >&3; wait; exec 3>&-; done; echo end",
 	]));
 	assert_eq!(
 		out.stdout,

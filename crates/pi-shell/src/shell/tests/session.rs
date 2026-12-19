@@ -291,6 +291,14 @@ async fn a_terminal_named_by_a_descriptor_path_resolves_on_a_current_thread_runt
 /// never returned. Job control must still see the command's real pid:
 /// `$!` is the pid the command itself reports, and `wait`, `jobs`, `kill
 /// %N` and `kill $!` reach a command still waiting for its FIFO.
+///
+/// The reader that is waited for is `head -n 1`, which ends at its line, and
+/// the shell's writer (`exec 3> f`) closes only after the `wait`: under
+/// gVisor (runsc release-20261116.0) a reader in a blocking `open(2)`, as
+/// the child's is, misses a writer that opens, writes and closes before it
+/// starts to wait, and sleeps until the FIFO is next opened, as bash's
+/// `cat < f & echo one > f` does there too. `read -r self < f` is the
+/// shell's own open, which does not rest on that wake-up there.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn background_external_command_opens_its_fifo_redirect_itself() {
@@ -303,7 +311,8 @@ async fn background_external_command_opens_its_fifo_redirect_itself() {
 			// First, so the job is `%1`.
 			"/bin/sleep 30 < f & jobs; kill %1; wait $!; echo \"kill-job=$?\"\n",
 			"/bin/sleep 30 < f & kill $!; wait $!; echo \"kill-pid=$?\"\n",
-			"/bin/cat < f & pid=$!; echo one > f; wait $pid; echo \"wait=$?\"\n",
+			"/usr/bin/head -n 1 < f & pid=$!; exec 3> f; echo one >&3; wait $pid; w=$?; exec 3>&-\n",
+			"echo \"wait=$w\"\n",
 			"/bin/sh -c 'echo $$' > f & bg=$!; read -r self < f; wait $bg\n",
 			"[ \"$self\" = \"$bg\" ] && echo same-pid",
 		),
@@ -357,6 +366,13 @@ async fn killed_job_leaves_no_reader_on_its_fifo() {
 /// returns: a release that came later woke the next command's open of the
 /// same FIFO too, so that reader read EOF, its writer's data was lost, and
 /// the writer then blocked with no reader.
+///
+/// The next command is `head -n 1`, which ends at its line, and the shell's
+/// writer (`exec 3> f`) closes only after the `wait`: under gVisor (runsc
+/// release-20261116.0) a reader in a blocking `open(2)`, as the child's is,
+/// misses a writer that opens, writes and closes before it starts to wait,
+/// and sleeps until the FIFO is next opened, as bash's `/bin/cat < f > got &
+/// echo hi > f` does there too.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_job_releases_its_fifo_before_the_next_command() {
@@ -368,7 +384,8 @@ async fn killed_job_releases_its_fifo_before_the_next_command() {
 		concat!(
 			"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n",
 			"  cat < f & sleep 0.05; kill %%\n",
-			"  /bin/cat < f > got & sleep 0.1; echo \"hi$i\" > f; wait\n",
+			"  /usr/bin/head -n 1 < f > got & sleep 0.1; exec 3> f; echo \"hi$i\" >&3; wait; exec \
+			 3>&-\n",
 			"  read -r x < got; [ \"$x\" = \"hi$i\" ] || echo \"lost $i\"\n",
 			"done; echo done",
 		),
@@ -473,10 +490,10 @@ async fn deferred_duplications_read_the_descriptors_the_parent_holds() {
 /// The writers are the test's own ([`HeldFifoWriter`]), each opened before
 /// the shell opens its FIFO to read, so that open (the shell's blocking open
 /// on its helper thread) finds a writer and never waits for one: under
-/// gVisor before google/gvisor@d6786915 a reader waiting in `open(2)` can miss
-/// a writer that opens and closes meanwhile, and wait for ever. A writer
-/// closes 0.2 s after its reader has taken its bytes, as the shell's
-/// `{ echo a; sleep 0.2; } > f &` did.
+/// gVisor (runsc release-20261116.0, google/gvisor@d6786915 included) a reader
+/// waiting in `open(2)` can miss a writer that opens and closes meanwhile, and
+/// wait until the FIFO is next opened. A writer closes 0.2 s after its reader
+/// has taken its bytes, as the shell's `{ echo a; sleep 0.2; } > f &` did.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn builtins_waiting_on_a_fifo_see_its_writer_close() {

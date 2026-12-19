@@ -187,10 +187,15 @@ read -r v <&4
 echo "v=$v""#,
 		"v=x",
 	),
+	// The holder keeps `took` open until it is killed (`exec 5>`): under gVisor
+	// (runsc release-20261116.0) a reader in a blocking `open(2)`, as bash's
+	// `read -r t < "$D/took"` is, misses a writer that opens, writes and closes
+	// before it starts to wait (as `dd > "$D/took"` did), and sleeps until the
+	// FIFO is next opened.
 	(
 		"reads that interleave with a live holder's",
 		r#"exec 4< <(printf 'a\nb\n'; read -r _ < "$D/gate")
-/bin/sh -c 'dd bs=1 count=2 2>/dev/null > "$D/took"; sleep 30' <&4 &
+/bin/sh -c 'exec 5> "$D/took"; dd bs=1 count=2 2>/dev/null >&5; sleep 30' <&4 &
 h=$!
 read -r t < "$D/took"
 sleep 1

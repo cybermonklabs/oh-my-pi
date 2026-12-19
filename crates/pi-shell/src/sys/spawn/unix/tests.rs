@@ -1518,9 +1518,27 @@ fn redirections_left_to_the_process_do_not_hold_the_spawn() {
 	});
 	// Returns although nothing reads the FIFO yet.
 	let mut p = s.spawn(sp).expect("spawn");
-	let said = std::fs::read_to_string(&fifo).expect("read the FIFO");
+	// The test's end is opened for reading and writing, which never waits,
+	// and the line is read to its newline, not to an end of file: under
+	// gVisor (runsc release-20261116.0) a reader in a blocking `open(2)`
+	// misses a writer that opens, writes and closes before it starts to wait,
+	// and sleeps until the FIFO is next opened.
+	let mut end = std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(&fifo)
+		.unwrap();
+	let mut said = Vec::new();
+	let mut byte = [0u8; 1];
+	while said.last() != Some(&b'\n') {
+		use std::io::Read as _;
+		assert_eq!(end.read(&mut byte).expect("read the FIFO"), 1, "the FIFO's line: {said:?}");
+		said.push(byte[0]);
+	}
+	let said = String::from_utf8(said).expect("UTF-8");
 	assert_eq!(said.trim(), p.pid().to_string(), "the program's own pid");
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	drop(end);
 	std::fs::remove_file(&fifo).unwrap();
 }
 
@@ -1607,9 +1625,13 @@ fn waiting_open_holds_no_host_descriptor(sweep: Sweep) {
 	});
 	// Another test's child holds a copy of the write end only until its exec.
 	let got = eof.recv_timeout(HANG);
-	// Let the open go in any case.
-	drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+	// Let the open go in any case. The writer stays open until the child has
+	// ended: under gVisor (runsc release-20261116.0) a reader in a blocking
+	// `open(2)`, as the child's is, misses a writer that opens and closes
+	// before it starts to wait, and sleeps until the FIFO is next opened.
+	let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	drop(writer);
 	std::fs::remove_file(&fifo).unwrap();
 	assert!(
 		matches!(&got, Ok(Ok(rest)) if rest.is_empty()),
@@ -1695,9 +1717,11 @@ fn a_number_reused_between_the_list_and_the_fork_is_not_kept() {
 	});
 	// Another test's child holds a copy of the write end only until its exec.
 	let got = eof.recv_timeout(HANG);
-	// Let the open go in any case.
-	drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+	// Let the open go in any case; the writer stays open until the child has
+	// ended (see `waiting_open_holds_no_host_descriptor`).
+	let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	drop(writer);
 	std::fs::remove_file(&fifo).unwrap();
 	assert!(
 		matches!(&got, Ok(Ok(rest)) if rest.is_empty()),
