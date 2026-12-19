@@ -374,6 +374,59 @@ describe("ModelRegistry runtime source cleanup", () => {
 				expect({ whileLoaded, afterUnload }).toEqual({ whileLoaded: true, afterUnload: true });
 			});
 		}
+
+		for (const { name, source, baseUrl, lands } of [
+			{
+				name: "a handoff to another extension at the same endpoint",
+				source: "ext://b",
+				baseUrl: gateway,
+				lands: true,
+			},
+			{
+				name: "the same extension registering again at that endpoint",
+				source: "ext://a",
+				baseUrl: gateway,
+				lands: true,
+			},
+			{
+				name: "a handoff to another extension at another endpoint",
+				source: "ext://b",
+				baseUrl: "https://other-go-gateway.example/v1",
+				lands: false,
+			},
+		]) {
+			test(`a list fetch still running at ${name} ${lands ? "lands its list" : "lands nothing"}`, async () => {
+				using tempDir = TempDir.createSync("@omp-model-registry-handoff-fetch-");
+				const modelsPath = tempDir.join("models.json");
+				await fs.writeFile(modelsPath, JSON.stringify({ providers: { [provider]: { ["api" + "Key"]: apiKey } } }));
+				const reached = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<void>();
+				const fetch: FetchImpl = async input => {
+					if (new URL(String(input)).host === "catalog.stencil.so") return Response.json({});
+					reached.resolve();
+					await answer.promise;
+					return Response.json({ data: [{ id: "gateway-listed-model" }] });
+				};
+				try {
+					const registry = new ModelRegistry(authStorage, modelsPath, { fetch });
+					await registry.hydrateCredentialScopedModelCaches();
+					registry.registerProvider(provider, { baseUrl: gateway }, "ext://a");
+					const pass = registry.refreshProvider(provider, "online");
+					await Promise.race([
+						reached.promise,
+						pass.then(() => {
+							throw new Error("the list fetch did not start");
+						}),
+					]);
+					registry.registerProvider(provider, { baseUrl, headers: { "x-team": "b" } }, source);
+					answer.resolve();
+					await pass;
+					expect(registry.find(provider, "gateway-listed-model") !== undefined).toBe(lands);
+				} finally {
+					answer.resolve();
+				}
+			});
+		}
 	});
 
 	test("extension rebinding discards discoveries removed from the model config", async () => {

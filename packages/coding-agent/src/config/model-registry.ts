@@ -4928,8 +4928,14 @@ export class ModelRegistry {
 		return this.authStorage.credentials.hasSubscription(model.provider);
 	}
 
-	/** Returns whether the registration had moved a credential-scoped provider's account roster. */
-	#clearRuntimeProviderState(providerName: string): boolean {
+	/**
+	 * Removes a provider's runtime registration, and returns whether that moved a credential-scoped provider's
+	 * account roster. A `handoff` removes it for another extension's registration of the same provider, which
+	 * compares what answers for the roster before and after the whole hand-off (`#registerProvider`): the
+	 * provider's static endpoint, exposed only in between, neither supersedes a pass nor drops its account rows.
+	 */
+	#clearRuntimeProviderState(providerName: string, options?: { handoff: true }): boolean {
+		const handoff = options?.handoff === true;
 		const accountEndpoint = this.#accountRosterIdentity(providerName);
 		const owner = this.#discoveryOwner(providerName);
 		this.#runtimeProviderApiKeys.delete(providerName);
@@ -4940,7 +4946,7 @@ export class ModelRegistry {
 		this.#runtimeModelModifiers.delete(providerName);
 		this.#lastModelModifierWarnings.delete(providerName);
 		// A pass still running for the removed endpoint or extension fetcher lands nothing.
-		this.#supersedeMovedDiscovery(providerName, owner);
+		if (!handoff) this.#supersedeMovedDiscovery(providerName, owner);
 		// A credential-scoped built-in provider (e.g. opencode-go) populates its
 		// slice of #runtimeDiscoveredModels from startup cache hydration, not from
 		// this extension. #reloadStaticModels excludes credential-scoped providers
@@ -4952,7 +4958,7 @@ export class ModelRegistry {
 		// non-credential-scoped built-in slice that baked this provider's now-removed
 		// override and must be recomposed). A moved provider's slice holds what another
 		// endpoint listed; the unload reads the account's list again (`#rereadAccountRoster`).
-		const moved = this.#accountRosterIdentity(providerName) !== accountEndpoint;
+		const moved = !handoff && this.#accountRosterIdentity(providerName) !== accountEndpoint;
 		if (moved || !isCredentialScopedModelCacheProvider(providerName)) {
 			this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 			this.#runtimeAuthoritativeProviders.delete(providerName);
@@ -5263,7 +5269,7 @@ export class ModelRegistry {
 				if (previousProviders && previousProviders.size === 0) {
 					this.#runtimeProvidersBySource.delete(previousSourceId);
 				}
-				this.#clearRuntimeProviderState(providerName);
+				this.#clearRuntimeProviderState(providerName, { handoff: true });
 				sourceHandoff = true;
 			}
 			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
