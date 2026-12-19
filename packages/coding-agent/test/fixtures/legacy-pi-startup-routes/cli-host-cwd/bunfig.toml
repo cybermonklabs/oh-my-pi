@@ -1,0 +1,3 @@
+# The working directory of the CLI-host startup routes: a startup configuration reader that runs in their
+# realms finds a bunfig.toml and a tsconfig.json here, as in a project directory. No key changes Bun's transform.
+telemetry = false

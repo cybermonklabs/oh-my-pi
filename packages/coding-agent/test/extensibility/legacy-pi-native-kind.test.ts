@@ -42,6 +42,24 @@ import * as path from "node:path";
 import * as url from "node:url";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import {
+	ADMISSIONS,
+	type Admission,
+	type CaseFixture,
+	fixtureOf,
+	JSX_COMMENTS_CORRUPTIONS,
+	JSX_COMMENTS_FAMILY,
+	type LoadObservation,
+	type MemoryObservation,
+	type ProbeCase,
+	type ProbePlan,
+	plantFor,
+	SPAN_CORRUPTIONS,
+	SPAN_FAMILIES,
+	type SpanCorruption,
+	type SpanPlant,
+	serializeStored,
+} from "../fixtures/legacy-pi-native-kind/cache-span";
+import {
 	childGroupKey,
 	inventoryDigest,
 	type NativeCell,
@@ -1930,4 +1948,685 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 		expect(keys.filter(key => key.endsWith(`:.js:${hash}`)).length).toBe(1);
 		expect(keys.filter(key => key.endsWith(`:.jsx:${hash}`)).length).toBe(1);
 	}, 240_000);
+});
+
+describe("CACHE-SPAN stored analysis spans at SQLite and memory admission", () => {
+	// Each case is an extension of its own whose subject has its own bytes and cache key, so one child
+	// loads every case of an admission in turn. The SQLite cases share one cache: a cold child writes
+	// each subject's row, the test plants into those rows, and an admission child loads every entry
+	// again. The memory cases run in one child whose SQLite cache cannot open, so an analysis that the
+	// loader drops from memory can only come back from the parser.
+	const INVENTORY = "cached analysis inventories every stored edit-span family";
+	/** The stored span families that the plan names, in its order. */
+	const FROZEN_SPAN_FAMILIES = [
+		"references[].start/end",
+		"references[].runtimeImport.call/options",
+		"createRequireCallees[]",
+		"factoryValues[]",
+		"builtinGetterCalls[]",
+		"importMetaRequires[]",
+		"computedImports[].call/source/options",
+		"importedCalls[].start/end",
+		"commonJsMetaSpans[]",
+		"kindFacts.commonJsWrapper",
+		"parserDiagnostics[].at",
+	] as const;
+	/** The corruptible spans of each family's subject, by the labels that the row names use. */
+	const FROZEN_TARGETS: Readonly<Record<string, string[]>> = {
+		"references[].start/end": ["span"],
+		"references[].runtimeImport.call/options": ["call", "options"],
+		"createRequireCallees[]": ["span"],
+		"factoryValues[]": ["span"],
+		"builtinGetterCalls[]": ["span"],
+		"importMetaRequires[]": ["span"],
+		"computedImports[].call/source/options": ["call", "source", "options"],
+		"importedCalls[].start/end": ["span"],
+		"commonJsMetaSpans[]": ["span"],
+		"kindFacts.commonJsWrapper": ["span"],
+		"parserDiagnostics[].at": ["at"],
+	};
+	const FROZEN_SPAN_CORRUPTIONS = [
+		"negative",
+		"reversed",
+		"fractional",
+		"non-finite",
+		"outside the source",
+		"inconsistent nesting",
+	] as const;
+	const FROZEN_JSX_COMMENTS_CORRUPTIONS = [
+		"not an array",
+		"a member that is not a string",
+		"an entry without @jsx",
+		"an entry absent from the source",
+	] as const;
+	/** Each family's stored numbers, as JSON paths in which `[]` stands for any array index. */
+	const STORED_OFFSET_PATHS: Readonly<Record<string, readonly string[]>> = {
+		"references[].start/end": ["references[].start", "references[].end"],
+		"references[].runtimeImport.call/options": [
+			"references[].runtimeImport.call.start",
+			"references[].runtimeImport.call.end",
+			"references[].runtimeImport.options.start",
+			"references[].runtimeImport.options.end",
+		],
+		"createRequireCallees[]": ["createRequireCallees[].start", "createRequireCallees[].end"],
+		"factoryValues[]": ["factoryValues[].start", "factoryValues[].end"],
+		"builtinGetterCalls[]": ["builtinGetterCalls[].start", "builtinGetterCalls[].end"],
+		"importMetaRequires[]": ["importMetaRequires[].start", "importMetaRequires[].end"],
+		"computedImports[].call/source/options": [
+			"computedImports[].call.start",
+			"computedImports[].call.end",
+			"computedImports[].source.start",
+			"computedImports[].source.end",
+			"computedImports[].options.start",
+			"computedImports[].options.end",
+		],
+		"importedCalls[].start/end": ["importedCalls[].start", "importedCalls[].end"],
+		"commonJsMetaSpans[]": ["commonJsMetaSpans[].start", "commonJsMetaSpans[].end"],
+		"kindFacts.commonJsWrapper": ["kindFacts.commonJsWrapper.start", "kindFacts.commonJsWrapper.end"],
+		"parserDiagnostics[].at": ["parserDiagnostics[].at"],
+	};
+	/** Corruptions that cannot apply to a family, with the reason; no row is run for them. */
+	const DISPOSITIONS: Readonly<Record<string, Partial<Record<SpanCorruption, string>>>> = {
+		"parserDiagnostics[].at": {
+			reversed: "a diagnostic stores one offset, which has no end to swap with",
+			"inconsistent nesting": "a diagnostic stores one offset, which neither holds nor crosses another span",
+		},
+	};
+	const REVISION_ROWS = {
+		oldProducer:
+			"the revision-12 key ignores a revision-11 row that the revision-11 producer wrote for the same source, and keeps that row",
+		currentKey: "a cold load stores its analysis under the revision-12 key, which a warm load reuses without a parse",
+		corruptCurrent: "a corrupt current revision-12 row is evicted and its source parsed again",
+	} as const;
+	const REVISION_DEP = "export const value = 42;\n";
+	const REVISION_FILES: Readonly<Record<string, string>> = {
+		"package.json": '{"name":"cache-span"}\n',
+		"entry.mjs": 'import { value } from "./dep.js";\nexport const result = value;\n',
+		"dep.js": REVISION_DEP,
+	};
+	/**
+	 * What the revision-11 producer stores for REVISION_DEP in `.js`: every field of its analysis but
+	 * `sourceType`, in the producer's order, with the facts that the source gives each.
+	 */
+	const REVISION_ELEVEN_ANALYSIS = JSON.stringify({
+		references: [],
+		createRequireCallees: [],
+		factoryValues: [],
+		importMetaRequires: [],
+		exportedRequires: [],
+		computedImports: [],
+		builtinGetterCalls: [],
+		reexports: [],
+		starReexports: [],
+		localExports: [],
+		importedCalls: [],
+		hostRequires: [],
+		declaresRequire: false,
+		usesGlobalRequire: false,
+		escapesRequire: false,
+		hasImportMeta: false,
+		commonJsMetaSpans: [],
+		strictDirective: false,
+		hasJsx: false,
+		kindFacts: {
+			esExport: true,
+			commonJsExport: false,
+			commonJsImport: false,
+			importDeclaration: false,
+			imports: [],
+			dynamicImport: false,
+			importMeta: false,
+			topLevelAwait: false,
+			topLevelThis: false,
+			withStatement: false,
+			topLevelReturn: false,
+			strictDirective: false,
+			hasJsx: false,
+			nativeEmpty: false,
+			moduleShadows: [],
+			ambientUses: [],
+			deadMarker: false,
+			namedCommonJsExports: false,
+			deoptimizedCommonJsExports: false,
+			shebang: false,
+			pragma: "none",
+			commonJsWrapper: null,
+		},
+		parserDiagnostics: [],
+	});
+	const CACHE_SPAN_CHILD_TIMEOUT_MS = 900_000;
+	const ADMISSION_LABEL: Readonly<Record<Admission, string>> = { sqlite: "SQLite", memory: "memory" };
+
+	type SpanRow = { name: string; admission: Admission; plant: SpanPlant; evicted: boolean };
+	type CaseRun = { id: string; row: SpanRow; fixture: CaseFixture; entry: string; subject: string; source: string };
+	type Row = { cache_key: string; source_type: string; references: string; commonjs_syntax: number };
+	type ProbeEnvironment = { dir: string; database: string; env: Record<string, string> };
+
+	const corruptedName = (subject: string, corruption: string, admission: Admission) =>
+		`${subject} corrupted ${corruption} at ${ADMISSION_LABEL[admission]} admission: evicted, parsed again, equal to a cold parse`;
+	const validName = (family: string, admission: Admission) =>
+		`${family} valid row at ${ADMISSION_LABEL[admission]} admission: admitted without a parse, equal to a cold parse`;
+	const zeroLengthName = (admission: Admission) =>
+		`a valid zero-length span at ${ADMISSION_LABEL[admission]} admission: admitted without a parse, equal to a cold parse`;
+	const spanSubject = (family: string, target: string | null) =>
+		target === null || (FROZEN_TARGETS[family]?.length ?? 0) < 2 ? family : `${family} ${target}`;
+
+	const ROWS: SpanRow[] = [];
+	for (const admission of ADMISSIONS) {
+		for (const family of SPAN_FAMILIES) {
+			const plant: SpanPlant = { kind: "none", family: family.name };
+			ROWS.push({ name: validName(family.name, admission), admission, plant, evicted: false });
+			for (const corruption of SPAN_CORRUPTIONS) {
+				if (DISPOSITIONS[family.name]?.[corruption] !== undefined) continue;
+				const nesting = corruption === "inconsistent nesting";
+				for (const target of nesting ? [null] : Object.keys(family.targets)) {
+					ROWS.push({
+						name: corruptedName(spanSubject(family.name, target), corruption, admission),
+						admission,
+						plant: { kind: "span", family: family.name, target, corruption },
+						evicted: true,
+					});
+				}
+			}
+		}
+		ROWS.push({
+			name: validName(JSX_COMMENTS_FAMILY.name, admission),
+			admission,
+			plant: { kind: "none", family: JSX_COMMENTS_FAMILY.name },
+			evicted: false,
+		});
+		for (const corruption of JSX_COMMENTS_CORRUPTIONS) {
+			ROWS.push({
+				name: corruptedName(JSX_COMMENTS_FAMILY.name, corruption, admission),
+				admission,
+				plant: { kind: "jsx", corruption },
+				evicted: true,
+			});
+		}
+		ROWS.push({ name: zeroLengthName(admission), admission, plant: { kind: "zero-length" }, evicted: false });
+	}
+
+	/** The row names that the frozen tables call for, whatever the fixture module holds. */
+	function expectedRowNames(): Set<string> {
+		const names = new Set<string>([INVENTORY, ...Object.values(REVISION_ROWS)]);
+		for (const admission of ["sqlite", "memory"] as const) {
+			for (const family of FROZEN_SPAN_FAMILIES) {
+				names.add(validName(family, admission));
+				for (const corruption of FROZEN_SPAN_CORRUPTIONS) {
+					if (DISPOSITIONS[family]?.[corruption] !== undefined) continue;
+					const targets = corruption === "inconsistent nesting" ? [null] : (FROZEN_TARGETS[family] ?? []);
+					for (const target of targets) {
+						names.add(corruptedName(spanSubject(family, target), corruption, admission));
+					}
+				}
+			}
+			names.add(validName("kindFacts.jsxComments", admission));
+			for (const corruption of FROZEN_JSX_COMMENTS_CORRUPTIONS) {
+				names.add(corruptedName("kindFacts.jsxComments", corruption, admission));
+			}
+			names.add(zeroLengthName(admission));
+		}
+		return names;
+	}
+
+	const declared = new Set<string>();
+	function row(name: string, test: () => Promise<void>): void {
+		declared.add(name);
+		it(name, test, RUN_TIMEOUT_MS);
+	}
+
+	let rootPromise: Promise<string> | undefined;
+	function cacheSpanRoot(): Promise<string> {
+		rootPromise ??= fs.mkdtemp(path.join(os.tmpdir(), "omp-cache-span-")).then(async dir => {
+			const root = await fs.realpath(dir);
+			roots.push(root);
+			return root;
+		});
+		return rootPromise;
+	}
+
+	async function writeFiles(dir: string, files: Readonly<Record<string, string>>): Promise<void> {
+		for (const [name, text] of Object.entries(files)) await Bun.write(path.join(dir, name), text);
+	}
+
+	let layoutPromise: Promise<Map<string, CaseRun>> | undefined;
+	function layout(): Promise<Map<string, CaseRun>> {
+		layoutPromise ??= writeLayout();
+		return layoutPromise;
+	}
+	async function writeLayout(): Promise<Map<string, CaseRun>> {
+		const root = await cacheSpanRoot();
+		const cases = new Map<string, CaseRun>();
+		for (const [index, spanRow] of ROWS.entries()) {
+			const fixture = fixtureOf(spanRow.plant);
+			const dir = path.join(root, "cases", spanRow.admission, String(index));
+			const source = `${fixture.files[fixture.subject]}// cache-span case ${spanRow.admission} ${index}\n`;
+			await writeFiles(dir, { ...fixture.files, [fixture.subject]: source });
+			cases.set(spanRow.name, {
+				id: `${spanRow.admission}-${index}`,
+				row: spanRow,
+				fixture,
+				entry: path.join(dir, "entry.mjs"),
+				subject: path.join(dir, fixture.subject),
+				source,
+			});
+		}
+		return cases;
+	}
+
+	function casesOf(cases: Map<string, CaseRun>, admission: Admission): CaseRun[] {
+		return [...cases.values()].filter(item => item.row.admission === admission);
+	}
+
+	function caseOf(cases: Map<string, CaseRun>, name: string): CaseRun {
+		const item = cases.get(name);
+		if (!item) throw new Error(`failed setup: no CACHE-SPAN case for ${name}`);
+		return item;
+	}
+
+	function probeCase(item: CaseRun, withPlant: boolean): ProbeCase {
+		return { id: item.id, entry: item.entry, subject: item.subject, ...(withPlant ? { plant: item.row.plant } : {}) };
+	}
+
+	/** The cache key's tail for a subject: its extension and the hash of its bytes, under any revision. */
+	function keySuffix(subject: string, source: string): string {
+		return `:${path.extname(subject).toLowerCase()}:${Bun.hash(source).toString(16)}`;
+	}
+
+	function rowOf(rows: readonly Row[], suffix: string): Row | undefined {
+		const matching = rows.filter(stored => stored.cache_key.endsWith(suffix));
+		return matching.length === 1 ? matching[0] : undefined;
+	}
+
+	/**
+	 * A child's directories, with the parse cache under `XDG_CACHE_HOME` as NC-REVISION lays it out.
+	 * Without `sqlite`, a directory stands where the database file belongs, so the loader cannot open
+	 * its SQLite cache and keeps analyses in memory only.
+	 */
+	async function probeEnvironment(name: string, sqlite: boolean): Promise<ProbeEnvironment> {
+		const dir = path.join(await cacheSpanRoot(), name);
+		const cache = path.join(dir, "cache", "omp", "cache");
+		for (const directory of [path.join(dir, "home"), path.join(dir, "tmp"), cache]) {
+			await fs.mkdir(directory, { recursive: true });
+		}
+		const database = path.join(cache, "legacy-pi-extension-cache.db");
+		if (!sqlite) await fs.mkdir(database);
+		return {
+			dir,
+			database,
+			env: {
+				PATH: "/usr/bin:/bin",
+				HOME: path.join(dir, "home"),
+				TMPDIR: path.join(dir, "tmp"),
+				XDG_CACHE_HOME: path.join(dir, "cache"),
+				NO_COLOR: "1",
+				TZ: "UTC",
+				LC_ALL: "C.UTF-8",
+			},
+		};
+	}
+
+	let planCount = 0;
+	async function runProbe(environment: ProbeEnvironment, plan: ProbePlan): Promise<JsonObject> {
+		planCount += 1;
+		const planPath = path.join(environment.dir, `plan-${planCount}.json`);
+		await Bun.write(planPath, JSON.stringify(plan));
+		const child = Bun.spawn(
+			[process.execPath, "--no-env-file", "--no-install", PROBE_PATH, "--cache-span", planPath],
+			{
+				cwd: environment.dir,
+				env: environment.env,
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: CACHE_SPAN_CHILD_TIMEOUT_MS,
+				killSignal: "SIGKILL",
+			},
+		);
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		const line = stdout.split("\n").findLast(text => text.startsWith('{"observations":'));
+		if (exitCode !== 0 || line === undefined) {
+			throw new Error(
+				`failed setup: the CACHE-SPAN probe exited ${exitCode} without observations: ${stderr.slice(-2000)}`,
+			);
+		}
+		const printed: Json = JSON.parse(line);
+		if (!isJsonObject(printed) || !isJsonObject(printed.observations)) {
+			throw new Error(`failed setup: the CACHE-SPAN probe printed ${line.slice(0, 500)}`);
+		}
+		return printed.observations;
+	}
+
+	async function readRows(database: string): Promise<Row[]> {
+		try {
+			await fs.access(database);
+		} catch {
+			throw new Error(`failed setup: the probe wrote no parse cache at ${database}`);
+		}
+		const db = new Database(database, { readonly: true });
+		try {
+			return db
+				.query<Row, []>("SELECT cache_key, source_type, [references], commonjs_syntax FROM extension_parse_cache")
+				.all();
+		} finally {
+			db.close();
+		}
+	}
+
+	function loadObservation(value: Json | undefined): LoadObservation | undefined {
+		if (!isJsonObject(value) || typeof value.parsedSubject !== "boolean") return undefined;
+		return {
+			result: value.result,
+			error: typeof value.error === "string" ? value.error : undefined,
+			parsedSubject: value.parsedSubject,
+		};
+	}
+
+	function memoryObservation(value: Json | undefined): MemoryObservation | undefined {
+		if (!isJsonObject(value)) return undefined;
+		const first = loadObservation(value.first);
+		const second = loadObservation(value.second);
+		const { captured, populated, replaced } = value;
+		if (!first || !second || typeof captured !== "boolean" || typeof populated !== "boolean") return undefined;
+		if (typeof replaced !== "boolean") return undefined;
+		return { first, captured, populated, second, replaced };
+	}
+
+	type SqliteCold = { environment: ProbeEnvironment; loads: JsonObject; rows: Row[] };
+	let sqliteColdPromise: Promise<SqliteCold> | undefined;
+	function sqliteCold(): Promise<SqliteCold> {
+		sqliteColdPromise ??= runSqliteCold();
+		return sqliteColdPromise;
+	}
+	async function runSqliteCold(): Promise<SqliteCold> {
+		const items = casesOf(await layout(), "sqlite");
+		const environment = await probeEnvironment("sqlite", true);
+		const loads = await runProbe(environment, { mode: "loads", cases: items.map(item => probeCase(item, false)) });
+		return { environment, loads, rows: await readRows(environment.database) };
+	}
+
+	type SqliteAdmission = { loads: JsonObject; rows: Row[]; written: Map<string, string> };
+	let sqliteAdmissionPromise: Promise<SqliteAdmission> | undefined;
+	function sqliteAdmission(): Promise<SqliteAdmission> {
+		sqliteAdmissionPromise ??= runSqliteAdmission();
+		return sqliteAdmissionPromise;
+	}
+	async function runSqliteAdmission(): Promise<SqliteAdmission> {
+		const cold = await sqliteCold();
+		const items = casesOf(await layout(), "sqlite");
+		const written = new Map<string, string>();
+		const db = new Database(cold.environment.database);
+		try {
+			for (const item of items) {
+				if (item.row.plant.kind === "none") continue;
+				const stored = rowOf(cold.rows, keySuffix(item.subject, item.source));
+				if (!stored) continue;
+				const analysis: Record<string, unknown> = JSON.parse(stored.references);
+				const plant = plantFor(analysis, item.row.plant, item.source);
+				if (!plant) continue;
+				plant();
+				const text = serializeStored(analysis);
+				db.run("UPDATE extension_parse_cache SET [references] = ? WHERE cache_key = ?", [text, stored.cache_key]);
+				written.set(item.id, text);
+			}
+		} finally {
+			db.close();
+		}
+		const loads = await runProbe(cold.environment, {
+			mode: "loads",
+			cases: items.map(item => probeCase(item, false)),
+		});
+		return { loads, rows: await readRows(cold.environment.database), written };
+	}
+
+	let memoryPromise: Promise<JsonObject> | undefined;
+	function memoryRun(): Promise<JsonObject> {
+		memoryPromise ??= layout().then(async cases => {
+			const environment = await probeEnvironment("memory", false);
+			return runProbe(environment, {
+				mode: "memory",
+				cases: casesOf(cases, "memory").map(item => probeCase(item, true)),
+			});
+		});
+		return memoryPromise;
+	}
+
+	function failedSetup(spanRow: SpanRow, problem: string): Error {
+		return new Error(`failed setup: ${spanRow.name}: ${problem}`);
+	}
+
+	/** The cold load of a case, which every comparison starts from: a failed or warm cold load is a failed setup. */
+	function coldLoad(item: CaseRun, load: LoadObservation | undefined): LoadObservation {
+		if (!load || load.error !== undefined || load.result !== item.fixture.result || !load.parsedSubject) {
+			throw failedSetup(item.row, `the cold load of ${item.subject} gave ${JSON.stringify(load)}`);
+		}
+		return load;
+	}
+
+	/**
+	 * The subject's analysis must hold what the row plants into. For `kindFacts.jsxComments` that is
+	 * the producer's fact under test; for every other family it is the fixture's to provide.
+	 */
+	function requirePopulated(spanRow: SpanRow, populated: boolean): void {
+		const plant = spanRow.plant;
+		if (plant.kind === "jsx" || (plant.kind === "none" && plant.family === JSX_COMMENTS_FAMILY.name)) {
+			expect(
+				populated,
+				`${spanRow.name}: the stored kindFacts.jsxComments holds the subject's @jsx comments in source order`,
+			).toBe(true);
+		} else if (!populated) {
+			throw failedSetup(spanRow, "the subject's analysis does not populate what the row plants into");
+		}
+	}
+
+	async function sqliteRow(spanRow: SpanRow): Promise<void> {
+		const item = caseOf(await layout(), spanRow.name);
+		const suffix = keySuffix(item.subject, item.source);
+		const cold = await sqliteCold();
+		const first = coldLoad(item, loadObservation(cold.loads[item.id]));
+		const coldRow = rowOf(cold.rows, suffix);
+		if (!coldRow) throw failedSetup(spanRow, `the cold load wrote no single row for ${item.subject}`);
+		requirePopulated(spanRow, plantFor(JSON.parse(coldRow.references), spanRow.plant, item.source) !== undefined);
+		const admitted = await sqliteAdmission();
+		const stored = spanRow.plant.kind === "none" ? coldRow.references : admitted.written.get(item.id);
+		if (stored === undefined) throw failedSetup(spanRow, `nothing was planted into ${coldRow.cache_key}`);
+		const load = loadObservation(admitted.loads[item.id]);
+		if (!load) throw failedSetup(spanRow, `the admission child observed no load of ${item.entry}`);
+		const after = rowOf(admitted.rows, suffix)?.references;
+		if (spanRow.evicted) {
+			expect(load.parsedSubject, `${spanRow.name}: the subject is parsed again`).toBe(true);
+			expect(after, `${spanRow.name}: the cold parse's analysis replaces the planted row`).toBe(coldRow.references);
+		} else {
+			expect(load.parsedSubject, `${spanRow.name}: the stored row answers without a parse`).toBe(false);
+			expect(after, `${spanRow.name}: the admitted row stays as stored`).toBe(stored);
+		}
+		const result = { result: load.result, error: load.error };
+		expect(result, `${spanRow.name}: the load's result`).toEqual({ result: first.result, error: undefined });
+	}
+
+	async function memoryRow(spanRow: SpanRow): Promise<void> {
+		const item = caseOf(await layout(), spanRow.name);
+		const seen = memoryObservation((await memoryRun())[item.id]);
+		if (!seen) throw failedSetup(spanRow, `the memory child observed no case ${item.id}`);
+		const first = coldLoad(item, seen.first);
+		if (!seen.captured) throw failedSetup(spanRow, `the loader held no analysis under the key of ${item.subject}`);
+		requirePopulated(spanRow, seen.populated);
+		if (spanRow.evicted) {
+			expect(seen.second.parsedSubject, `${spanRow.name}: the subject is parsed again`).toBe(true);
+			expect(seen.replaced, `${spanRow.name}: a new analysis replaces the planted one`).toBe(true);
+		} else {
+			expect(seen.second.parsedSubject, `${spanRow.name}: the held analysis answers without a parse`).toBe(false);
+			expect(seen.replaced, `${spanRow.name}: the held analysis keeps its key`).toBe(false);
+		}
+		const result = { result: seen.second.result, error: seen.second.error };
+		expect(result, `${spanRow.name}: the second load's result`).toEqual({ result: first.result, error: undefined });
+	}
+
+	/** One case of a revision row in a child environment of its own, with a fresh SQLite cache. */
+	async function revisionCase(
+		name: string,
+		files: Readonly<Record<string, string>>,
+		subject: string,
+	): Promise<{ environment: ProbeEnvironment; item: ProbeCase; source: string }> {
+		const environment = await probeEnvironment(name, true);
+		const dir = path.join(environment.dir, "extension");
+		await writeFiles(dir, files);
+		const item = { id: name, entry: path.join(dir, "entry.mjs"), subject: path.join(dir, subject) };
+		return { environment, item, source: files[subject] ?? "" };
+	}
+
+	async function loadOnce(environment: ProbeEnvironment, item: ProbeCase): Promise<LoadObservation> {
+		const load = loadObservation((await runProbe(environment, { mode: "loads", cases: [item] }))[item.id]);
+		if (!load) throw new Error(`failed setup: the probe observed no load of ${item.entry}`);
+		return load;
+	}
+
+	row(INVENTORY, async () => {
+		expect(SPAN_FAMILIES.map(family => family.name)).toEqual([...FROZEN_SPAN_FAMILIES]);
+		const targets = Object.fromEntries(SPAN_FAMILIES.map(family => [family.name, Object.keys(family.targets)]));
+		expect(targets).toEqual(FROZEN_TARGETS);
+		expect(Object.keys(STORED_OFFSET_PATHS)).toEqual([...FROZEN_SPAN_FAMILIES]);
+		expect([...SPAN_CORRUPTIONS]).toEqual([...FROZEN_SPAN_CORRUPTIONS]);
+		expect(JSX_COMMENTS_FAMILY.name).toBe("kindFacts.jsxComments");
+		expect([...JSX_COMMENTS_CORRUPTIONS]).toEqual([...FROZEN_JSX_COMMENTS_CORRUPTIONS]);
+		expect([...ADMISSIONS]).toEqual(["sqlite", "memory"]);
+		const misplaced: string[] = [];
+		const listedFamilies: readonly string[] = FROZEN_SPAN_FAMILIES;
+		const listedCorruptions: readonly string[] = FROZEN_SPAN_CORRUPTIONS;
+		for (const [family, entries] of Object.entries(DISPOSITIONS)) {
+			if (!listedFamilies.includes(family)) misplaced.push(`a disposition names no family: ${family}`);
+			for (const corruption of Object.keys(entries)) {
+				if (!listedCorruptions.includes(corruption)) misplaced.push(`${family}: no corruption ${corruption}`);
+			}
+		}
+		for (const family of SPAN_FAMILIES) {
+			const nests = DISPOSITIONS[family.name]?.["inconsistent nesting"] === undefined;
+			if ((family.nesting !== undefined) !== nests) misplaced.push(`${family.name}: nesting and disposition differ`);
+		}
+		expect(misplaced).toEqual([]);
+		expect([...declared].sort(), "declared CACHE-SPAN rows").toEqual([...expectedRowNames()].sort());
+		// Every case of both admissions ran in its child.
+		const cases = await layout();
+		const cold = await sqliteCold();
+		const memory = await memoryRun();
+		const unexecuted: string[] = [];
+		for (const item of casesOf(cases, "sqlite")) {
+			if (!loadObservation(cold.loads[item.id])) unexecuted.push(`SQLite cold: ${item.row.name}`);
+		}
+		for (const item of casesOf(cases, "memory")) {
+			if (!memoryObservation(memory[item.id])) unexecuted.push(`memory: ${item.row.name}`);
+		}
+		expect(unexecuted, "cases without an observation").toEqual([]);
+		// Every number that the producer stores for any file of the fixtures is a span of a listed family.
+		const listedPaths = new Set(Object.values(STORED_OFFSET_PATHS).flat());
+		const unlisted = new Set<string>();
+		const visit = (value: Json, at: string): void => {
+			if (typeof value === "number") {
+				if (!listedPaths.has(at)) unlisted.add(at);
+			} else if (Array.isArray(value)) {
+				for (const item of value) visit(item, `${at}[]`);
+			} else if (isJsonObject(value)) {
+				for (const [key, item] of Object.entries(value)) visit(item, at ? `${at}.${key}` : key);
+			}
+		};
+		for (const stored of cold.rows) visit(JSON.parse(stored.references), "");
+		expect(cold.rows.length, "the cold child stored the fixtures' analyses").toBeGreaterThan(0);
+		expect([...unlisted], "stored numbers that no listed family names").toEqual([]);
+	});
+
+	for (const spanRow of ROWS) {
+		row(spanRow.name, () => (spanRow.admission === "sqlite" ? sqliteRow(spanRow) : memoryRow(spanRow)));
+	}
+
+	row(REVISION_ROWS.oldProducer, async () => {
+		const { environment, item } = await revisionCase("revision-11", REVISION_FILES, "dep.js");
+		const seeded: Row = {
+			cache_key: `3:11:.js:${Bun.hash(REVISION_DEP).toString(16)}`,
+			source_type: "module",
+			references: REVISION_ELEVEN_ANALYSIS,
+			commonjs_syntax: 0,
+		};
+		const seed = new Database(environment.database, { create: true });
+		try {
+			seed.run(
+				"CREATE TABLE extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)",
+			);
+			seed.run("PRAGMA user_version = 3");
+			seed.run("INSERT INTO extension_parse_cache VALUES (?, ?, ?, ?)", [
+				seeded.cache_key,
+				seeded.source_type,
+				seeded.references,
+				seeded.commonjs_syntax,
+			]);
+		} finally {
+			seed.close();
+		}
+		const load = await loadOnce(environment, item);
+		expect(load.parsedSubject, "the revision-12 key misses the revision-11 row, so dep.js is parsed").toBe(true);
+		expect({ result: load.result, error: load.error }).toEqual({ result: 42, error: undefined });
+		expect(
+			(await readRows(environment.database)).find(stored => stored.cache_key === seeded.cache_key),
+			"the revision-11 row stays for the releases that read it",
+		).toEqual(seeded);
+	});
+
+	row(REVISION_ROWS.currentKey, async () => {
+		const { environment, item } = await revisionCase("revision-12-key", REVISION_FILES, "dep.js");
+		const hash = Bun.hash(REVISION_DEP).toString(16);
+		const cold = await loadOnce(environment, item);
+		expect(cold.parsedSubject, "the first load parses dep.js").toBe(true);
+		const keys = (await readRows(environment.database)).map(stored => stored.cache_key);
+		expect(
+			keys.filter(key => key.endsWith(`:.js:${hash}`)),
+			"the key of dep.js's row",
+		).toEqual([`3:12:.js:${hash}`]);
+		const warm = await loadOnce(environment, item);
+		expect(warm.parsedSubject, "the revision-12 row answers the next process without a parse").toBe(false);
+		expect({ result: warm.result, error: warm.error }).toEqual({ result: 42, error: undefined });
+	});
+
+	row(REVISION_ROWS.corruptCurrent, async () => {
+		const plant: SpanPlant = {
+			kind: "span",
+			family: "references[].start/end",
+			target: "span",
+			corruption: "negative",
+		};
+		const fixture = fixtureOf(plant);
+		const { environment, item, source } = await revisionCase("revision-12-corrupt", fixture.files, fixture.subject);
+		const cold = await loadOnce(environment, item);
+		if (cold.error !== undefined || cold.result !== fixture.result || !cold.parsedSubject) {
+			throw new Error(`failed setup: the cold load of ${item.subject} gave ${JSON.stringify(cold)}`);
+		}
+		const suffix = keySuffix(item.subject, source);
+		const current = (await readRows(environment.database)).filter(stored => stored.cache_key.endsWith(suffix));
+		expect(
+			current.map(stored => stored.cache_key),
+			"the key of the subject's current row",
+		).toEqual([`3:12${suffix}`]);
+		const [stored] = current;
+		const analysis: Record<string, unknown> = JSON.parse(stored.references);
+		const corrupt = plantFor(analysis, plant, source);
+		if (!corrupt) throw new Error(`failed setup: the current row of ${item.subject} holds no reference span`);
+		corrupt();
+		const db = new Database(environment.database);
+		try {
+			db.run("UPDATE extension_parse_cache SET [references] = ? WHERE cache_key = ?", [
+				serializeStored(analysis),
+				stored.cache_key,
+			]);
+		} finally {
+			db.close();
+		}
+		const again = await loadOnce(environment, item);
+		expect(again.parsedSubject, "the corrupt current row is refused and the subject parsed again").toBe(true);
+		expect(
+			(await readRows(environment.database)).find(entry => entry.cache_key === stored.cache_key)?.references,
+			"the cold parse's analysis replaces the corrupt row",
+		).toBe(stored.references);
+		expect({ result: again.result, error: again.error }).toEqual({ result: fixture.result, error: undefined });
+	});
 });

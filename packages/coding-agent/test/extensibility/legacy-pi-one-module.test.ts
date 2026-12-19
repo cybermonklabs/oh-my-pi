@@ -7707,11 +7707,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// the plain path: a load writes it only for an ES module that its walk
 		// counts as a package dependency and that the load leaves untagged.
 		// esm-own-user.ts's load reaches the file under the
-		// ES untagged marker, by its imports and by its own require, as its walk
-		// counts the file as its own; cjs-reach-user.ts's load reaches it under
-		// the CommonJS untagged marker by its imports, and in the untagged
-		// CommonJS context by its requires, as its walk holds the file as
-		// CommonJS. Both loads are reload: false, and tagger.ts's tagged load
+		// `?omp-context=<rank>` key of its own rank, as an ES module, by its imports
+		// and by its own require, as its walk counts the file as its own;
+		// cjs-reach-user.ts's load reaches it under the key of its own rank by its
+		// imports, and in its own CommonJS context by its requires, as its walk
+		// holds the file as CommonJS. Both loads are reload: false, and tagger.ts's tagged load
 		// does not tag the file, so no load that tags it is ever in flight: the
 		// hook serves the plain path, and a tagged key whose load's graph does
 		// not hold the file, as the kind that the walk which last prepared the
@@ -8925,12 +8925,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// the one load that tags its target, or of the load that started first.
 		// It makes no third record."
 		// In each fixture (ownEsmTargetFiles), index.ts's reload: false load
-		// evaluates lib/e.ts once, under the untagged marker, as its walk counts
-		// the file as the extension's own. An edit then gives lib/e.ts a default
-		// export, in I116, or takes away the one it had, in I116-removed, and
-		// host code imports the file's plain path, of which no reach has made a
-		// record, while no load that tags the file is in flight. The hook serves
-		// that path as a re-export of the record under the untagged marker
+		// evaluates lib/e.ts once, under that load's `?omp-context=<rank>` key, as
+		// its walk counts the file as the extension's own. An edit then gives
+		// lib/e.ts a default export, in I116, or takes away the one it had, in
+		// I116-removed, and host code imports the file's plain path, of which no
+		// reach has made a record, while no load that tags the file is in flight.
+		// The hook serves that path as a re-export of that `?omp-context=<rank>` record
 		// and writes its `export { default }`
 		// line from that record's own exports, not from the file as it is on
 		// disk now. Both fixtures run before the one check, which compares what
@@ -8957,7 +8957,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 					}),
 				);
 				const target = path.join(dir, "lib/e.ts");
-				// index.ts's reload: false load evaluates lib/e.ts under the untagged marker, as the extension's own.
+				// index.ts's reload: false load evaluates lib/e.ts under its own `?omp-context=<rank>` key, as the extension's own.
 				const { result: first, added: byLoad } = await counting(fixtureId, () =>
 					loadUntaggedRecord(path.join(dir, "index.ts")),
 				);

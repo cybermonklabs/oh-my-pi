@@ -14,6 +14,39 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 import {
+	ASSET_IMPORTS,
+	ASSET_LAYOUT,
+	ASSET_MEMBERS,
+	ASSET_PLAN,
+	ASSET_READING_NAMES,
+	ASSET_TARGET_NAMES,
+	type AssetMember,
+	COLLIDING_DECLARATION,
+	DECOY_VALUES,
+	ERASED_CONTROLS,
+	ERASED_FORMS,
+	ERASED_PLAN,
+	ERASED_POSITIONS,
+	type ErasedForm,
+	EXCLUSION_KINDS,
+	HYGIENE_CASES,
+	HYGIENE_CLASS_KEYS,
+	HYGIENE_CLASSES,
+	HYGIENE_MEMBERSHIP,
+	HYGIENE_PLAN,
+	literalAssetDriver,
+	literalAssetEntry,
+	literalAssetModule,
+	logOf,
+	MANIFEST_KEYS,
+	MANIFEST_MEMBERS,
+	type MembershipSignal,
+	type RepairStep,
+	RETRY_MEMBERS,
+	RETRY_STAGES,
+	type RetryMember,
+} from "../fixtures/legacy-pi-load-context/family-tables";
+import {
 	DENIED_CODES,
 	type Outcome,
 	RECORD_MARKER,
@@ -5835,4 +5868,764 @@ describe("string-named require exports", () => {
 					rank(String(mod.key)),
 				);
 			});
+});
+
+// Families with a frozen member table. Every row of such a family registers under its member while this file is
+// collected, before any test runs, so that the family's inventory test sees each row the file defines and fails
+// for a member, control or row that its table lacks.
+const familyRows = new Map<string, Map<string, string[]>>();
+
+function familyRow(family: string, member: string, title: string, run: () => Promise<void>, timeout?: number): void {
+	let members = familyRows.get(family);
+	if (!members) {
+		members = new Map();
+		familyRows.set(family, members);
+	}
+	members.set(member, [...(members.get(member) ?? []), title]);
+	it(title, run, timeout);
+}
+
+/** Each member whose count of registered rows is not the one `expected` gives it, and each row of an unlisted member. */
+function rowGaps(family: string, expected: Readonly<Record<string, number>>): string[] {
+	const registered = familyRows.get(family) ?? new Map<string, string[]>();
+	const gaps: string[] = [];
+	for (const [member, count] of Object.entries(expected)) {
+		const rows = registered.get(member)?.length ?? 0;
+		if (rows !== count) gaps.push(`${member}: ${rows} rows, expected ${count}`);
+	}
+	for (const member of registered.keys())
+		if (!Object.hasOwn(expected, member)) gaps.push(`${member}: rows of a member that no table lists`);
+	return gaps;
+}
+
+/** Each case of `plan` that no member covers, and each case that a member names but `plan` does not list. */
+function coverageGaps(
+	plan: readonly string[],
+	members: Readonly<Record<string, { readonly covers: readonly string[] }>>,
+): string[] {
+	const gaps: string[] = [];
+	for (const item of plan)
+		if (!Object.values(members).some(member => member.covers.includes(item))) gaps.push(`no member covers ${item}`);
+	for (const [name, member] of Object.entries(members))
+		for (const item of member.covers)
+			if (!plan.includes(item)) gaps.push(`${name} covers ${item}, which no case lists`);
+	return gaps;
+}
+
+const LOAD_FAMILIES = ["mtime", "omp-context"] as const;
+type LoadFamily = (typeof LOAD_FAMILIES)[number];
+
+/** A fixture whose text names its own root: the root is made first, then each file that `build` gives for it. */
+async function writeRooted(build: (root: string) => Record<string, string>): Promise<string> {
+	const root = await writePackage({});
+	for (const [name, content] of Object.entries(build(root))) await Bun.write(path.join(root, name), content);
+	return root;
+}
+
+/** Runs `body`, then puts back the global `name`, which a fixture's sloppy assignment may have replaced. */
+async function restoringGlobal<T>(name: string | undefined, body: () => Promise<T>): Promise<T> {
+	if (name === undefined) return body();
+	const saved = Reflect.getOwnPropertyDescriptor(globalThis, name);
+	try {
+		return await body();
+	} finally {
+		if (saved) Reflect.defineProperty(globalThis, name, saved);
+		else Reflect.deleteProperty(globalThis, name);
+	}
+}
+
+/** The prefix of the record line that a staged-loader child prints. */
+const STAGED_RECORD = "SL_RECORD ";
+const STAGED_CHILD_TIMEOUT_MS = 120_000;
+
+/** The loader module of the staged host copy ({@link stagedHost}). */
+async function stagedLoaderPath(): Promise<string> {
+	return path.join(await stagedHost(), "packages/coding-agent/src/extensibility/plugins/legacy-pi-compat.ts");
+}
+
+/**
+ * The loader side of a decoy row: a child that imports the loader from the staged host copy, beside which the
+ * row writes a decoy without touching this tree's sources, and loads `entry` through the public loader. The
+ * child's fixture log joins the state of `id`. A missing or malformed record, or an unexpected exit, fails the
+ * row's setup.
+ */
+async function stagedLoaderImport(entry: string, id: string, mode: Mode): Promise<Outcome> {
+	const stage = await stagedHost();
+	const work = await fs.promises.mkdtemp(path.join(stage, "case-"));
+	const runner = path.join(work, "runner.mjs");
+	await Bun.write(
+		runner,
+		[
+			`import { loadLegacyPiModule } from ${JSON.stringify(await stagedLoaderPath())};`,
+			"const log = { events: [], gates: {}, observations: [] };",
+			`globalThis[Symbol.for(${JSON.stringify(`${LOG}.${id}`)})] = log;`,
+			'const field = (target, key) => (typeof target === "object" && target !== null ? Reflect.get(target, key) : undefined);',
+			"let entry;",
+			"try {",
+			`\tawait loadLegacyPiModule(${JSON.stringify(entry)}, ${mode === "memo" ? "{ reload: false }" : "{}"});`,
+			"\tentry = { ok: true };",
+			"} catch (error) {",
+			'\tconst code = field(error, "code") ?? null;',
+			"\tentry = {",
+			"\t\tok: false,",
+			"\t\terror: {",
+			'\t\t\tname: String(field(error, "name") ?? typeof error),',
+			'\t\t\tcode: code === null || typeof code === "string" || typeof code === "number" ? code : String(code),',
+			'\t\t\tcause: { name: String(field(field(error, "cause"), "name") ?? "") },',
+			"\t\t},",
+			"\t};",
+			"}",
+			`console.log(${JSON.stringify(STAGED_RECORD)} + JSON.stringify({ entry, events: log.events }));`,
+			"",
+		].join("\n"),
+	);
+	const child = Bun.spawn([process.execPath, runner], {
+		cwd: stage,
+		env: {
+			...process.env,
+			HOME: path.join(work, "home"),
+			TMPDIR: work,
+			PI_CODING_AGENT_DIR: path.join(work, "agent"),
+			BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(work, "cache"),
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: STAGED_CHILD_TIMEOUT_MS,
+		killSignal: "SIGKILL",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const line = stdout.split("\n").find(text => text.startsWith(STAGED_RECORD));
+	assert(
+		exitCode === 0 && line !== undefined,
+		`${id}: setup: the staged loader child printed no record (exit ${exitCode}, signal ${child.signalCode}): ${stderr.trim().slice(-1500)}`,
+	);
+	let received: unknown;
+	try {
+		received = JSON.parse(line.slice(STAGED_RECORD.length));
+	} catch (error) {
+		throw new Error(`${id}: setup: the staged loader child printed a malformed record`, { cause: error });
+	}
+	assert(isRecord(received), `${id}: setup: the staged loader record is not a record`);
+	const { entry: loaded, events: logged } = received;
+	assert(isOutcome(loaded), `${id}: setup: the staged loader record holds no outcome`);
+	assert(
+		Array.isArray(logged) && logged.every(item => isRecord(item) && typeof item.file === "string"),
+		`${id}: setup: the staged loader record holds no fixture log`,
+	);
+	state(id).events.push(...logged);
+	return loaded;
+}
+
+/** Whether a producer wrote generated text into a membership fixture's probe ({@link MembershipSignal}). */
+function producesGenerated(mod: Mod, signal: MembershipSignal): boolean {
+	const printed = (name: string): string => {
+		const value = mod[name];
+		assert(typeof value === "function", `setup: the membership fixture exports the function ${name}`);
+		return Function.prototype.toString.call(value);
+	};
+	if (signal.kind === "generated") return !printed(signal.probe).includes("[native code]");
+	return printed(signal.probe) !== printed(signal.control).replaceAll(signal.swap, signal.trigger);
+}
+
+// GEN-HYGIENE. A load writes generated bindings and intrinsic reads into each source it serves. A user binding
+// of the same name, spelled with escapes, nested, imported or bound as a parameter, must not capture them, and
+// native wrapper behaviour must stay. Each row loads one fixture through the public loader and compares its
+// outcome and logged facts with those of its native twin: the same files imported in an isolated child with no
+// Bun plugin. The inventory checks membership only: that each class's producer writes generated text into its
+// own probe function and not into a control one spelling apart.
+describe("generated loader bindings", () => {
+	it("inventories every generated binding and intrinsic-read family", async () => {
+		expect(Object.keys(HYGIENE_PLAN), "the cases of every generated binding class").toEqual([...HYGIENE_CLASSES]);
+		expect(Object.keys(HYGIENE_CASES), "the rows of every generated binding class").toEqual([...HYGIENE_CLASSES]);
+		expect(Object.keys(HYGIENE_MEMBERSHIP), "the probe of every generated binding class").toEqual([
+			...HYGIENE_CLASSES,
+		]);
+		const gaps: string[] = [];
+		const expected: Record<string, number> = {};
+		for (const className of HYGIENE_CLASSES) {
+			const cases = HYGIENE_CASES[className];
+			gaps.push(...coverageGaps(HYGIENE_PLAN[className], cases).map(gap => `${className}: ${gap}`));
+			const kinds = Object.values(cases);
+			if (!kinds.some(item => item.kind === "collision" && item.covers.includes(COLLIDING_DECLARATION)))
+				gaps.push(`${className}: no colliding declaration`);
+			if (!kinds.some(item => item.kind === "guard")) gaps.push(`${className}: no native guard`);
+			for (const name of Object.keys(cases)) expected[`${HYGIENE_CLASS_KEYS[className]}.${name}`] = 1;
+		}
+		gaps.push(...rowGaps("GEN-HYGIENE", expected));
+		expect(gaps, "every class's cases, colliding declaration, native guard and row").toEqual([]);
+		const produced: Record<string, boolean[]> = {};
+		for (const className of HYGIENE_CLASSES) {
+			const membership = HYGIENE_MEMBERSHIP[className];
+			const root = await writePackage({
+				"package.json": pkg(`GEN-HYGIENE.inventory.${HYGIENE_CLASS_KEYS[className]}`),
+				...membership.files,
+			});
+			const mod = await load(path.join(root, "e.mjs"));
+			produced[className] = membership.signals.map(signal => producesGenerated(mod, signal));
+		}
+		console.info(JSON.stringify({ case: "GEN-HYGIENE inventory", bun: Bun.version, produced }));
+		expect(produced, "each class's producer writes generated text into its own probe").toEqual(
+			Object.fromEntries(
+				HYGIENE_CLASSES.map(className => [className, HYGIENE_MEMBERSHIP[className].signals.map(() => true)]),
+			),
+		);
+	});
+
+	for (const className of HYGIENE_CLASSES)
+		for (const [caseName, hygieneCase] of Object.entries(HYGIENE_CASES[className])) {
+			const member = `${HYGIENE_CLASS_KEYS[className]}.${caseName}`;
+			familyRow("GEN-HYGIENE", member, `GEN-HYGIENE.${member} ${hygieneCase.title}`, async () => {
+				const id = `GEN-HYGIENE.${member}`;
+				const nativeId = `${id}.native`;
+				const files = (name: string) => ({ "package.json": pkg(name), ...hygieneCase.files(`${LOG}.${name}`) });
+				state(id);
+				const nativeRoot = await writePackage(files(nativeId));
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				if (hygieneCase.kind === "collision")
+					expect(native.ok, `${id}: setup: native loads the colliding declaration`).toBe(true);
+				if (hygieneCase.ownsB)
+					expect(events(nativeId, "B"), `${id}: setup: native evaluates b.cjs once`).toHaveLength(1);
+				const root = await writePackage(files(id));
+				const loaded = await restoringGlobal(hygieneCase.overwrites, () =>
+					outcome(() => load(path.join(root, "e.mjs"))),
+				);
+				const nativeSide = { outcome: failureCategory(native), facts: loggedFacts(nativeId, "facts") };
+				const loaderSide = { outcome: failureCategory(loaded), facts: loggedFacts(id, "facts") };
+				console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeSide, loader: loaderSide }));
+				expect(loaderSide, `${id}: the load's outcome and facts are native's`).toEqual(nativeSide);
+				if (hygieneCase.ownsB) {
+					const mod = record(loaded.value);
+					expect(
+						events(id, "B").map(entry => rank(entry.key)),
+						`${id}: the module's own reach evaluates b.cjs once, as the load's record`,
+					).toEqual([rank(String(mod.key))]);
+				}
+			});
+		}
+});
+
+/** The facts of a literal asset reach that a row compares with native's; a path enters only as `namesImporter`. */
+function literalFacts(facts: Mod): Mod {
+	return {
+		outcome: facts.outcome,
+		code: facts.code,
+		value: facts.value,
+		namesImporter: facts.namesImporter,
+		steps: facts.steps,
+		sameThrown: facts.sameThrown,
+	};
+}
+
+/** The native facts that make a literal asset row meaningful, by kind; a miss is a failed setup. */
+function literalNativeSetup(id: string, member: AssetMember, facts: Mod): void {
+	switch (member.kind) {
+		case "reach":
+		case "lazy":
+		case "decoy":
+			expect(facts.outcome, `${id}: setup: native loads the asset`).toBe("loaded");
+			break;
+		case "identity":
+			expect(facts, `${id}: setup: native's reaches share one module`).toMatchObject({
+				sameCjs: true,
+				sameEs: true,
+			});
+			break;
+		case "edit":
+			expect(record(facts.cjs).outcome, `${id}: setup: native's CommonJS reach loads the asset`).toBe("loaded");
+			expect(facts.es, `${id}: setup: native's entry reach reads what its CommonJS reach reads`).toEqual(facts.cjs);
+			break;
+		case "missing":
+			expect(String(facts.outcome), `${id}: setup: native refuses the import`).toMatch(/^throws /);
+			break;
+		case "order":
+			if (member.order === "sentinel")
+				expect(facts.sameThrown, `${id}: setup: native rejects with its getter's own value`).toBe(true);
+			else expect(facts.outcome, `${id}: setup: native loads the asset`).toBe("loaded");
+			break;
+		case "root":
+			expect(facts.value, `${id}: setup: native loads the package's main target`).toEqual(member.nativeValue);
+			break;
+		case "exclusion":
+			if (member.exclusion === "control")
+				expect(facts.value, `${id}: setup: native loads the wildcard target`).toEqual(member.nativeValue);
+			else expect(String(facts.outcome), `${id}: setup: native refuses the excluded subpath`).toMatch(/^throws /);
+			break;
+	}
+}
+
+async function literalAssetCase(memberName: string, member: AssetMember, family: LoadFamily): Promise<void> {
+	const id = `CJS-LITERAL-ASSET.${memberName}.${family}`;
+	const nativeId = `${id}.native`;
+	const mode: Mode = family === "mtime" ? "default" : "memo";
+	const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+	const decoy = `cjs-literal-decoy-${memberName.replaceAll(".", "-")}-${family}`;
+	const decoyFile = path.basename(member.specifier("", decoy));
+	const decoyValues = decoyFile.endsWith(".json") ? DECOY_VALUES.json : DECOY_VALUES.text;
+	const asText = (value: unknown) => (typeof value === "string" ? value : `${JSON.stringify(value)}\n`);
+	const driven = member.kind === "edit" || member.kind === "lazy";
+	const files =
+		(name: string) =>
+		(root: string): Record<string, string> => ({
+			"package.json": pkg(name, { imports: ASSET_IMPORTS }),
+			...ASSET_LAYOUT,
+			...(member.kind === "decoy" ? { [`sub/${decoyFile}`]: asText(decoyValues.beside) } : {}),
+			"sub/c.cjs": literalAssetModule(member, root, decoy),
+			"e.mjs": literalAssetEntry(member, root, `${LOG}.${name}`),
+			...(driven ? { "drive.mjs": literalAssetDriver(member) } : {}),
+		});
+	state(id);
+	const nativeRoot = await writeRooted(files(nativeId));
+	const native = await nativeChildImport(nativeRoot, driven ? "drive.mjs" : "e.mjs", nativeId);
+	expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+	const [nativeFacts] = loggedFacts(nativeId, "reaches");
+	assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+	literalNativeSetup(id, member, nativeFacts);
+	if (member.kind === "decoy")
+		expect(nativeFacts.value, `${id}: setup: native loads the file beside sub/c.cjs`).toEqual(decoyValues.beside);
+	const root = await writeRooted(files(id));
+	const entry = path.join(root, "e.mjs");
+	const report = (loader: unknown) =>
+		console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader }));
+
+	if (member.kind === "edit") {
+		const edit = member.edit;
+		assert(edit, `${id}: setup: an edit member names its edit`);
+		const first = await load(entry, mode);
+		expect(String(first.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+		const one = record(await call(first, "reach"));
+		await editFile(path.join(root, edit.file), edit.text);
+		const two = record(await call(await load(entry, mode), "reach"));
+		report({ first: one, second: two });
+		expect(
+			record(two.es).value,
+			`${id}: setup: the entry's own reach in the second load reads ${mode === "default" ? "the edit" : "the memo's first read"}`,
+		).toEqual(mode === "default" ? edit.value : record(nativeFacts.cjs).value);
+		expect(one.cjs, `${id}: the first load's CommonJS reach is native's`).toEqual(nativeFacts.cjs);
+		expect(two.cjs, `${id}: the second load's CommonJS reach reads what its entry's own reach reads`).toEqual(two.es);
+		return;
+	}
+
+	if (member.kind === "decoy") {
+		const loaderDirectory = path.dirname(await stagedLoaderPath());
+		const decoyPath = path.join(loaderDirectory, decoyFile);
+		await Bun.write(decoyPath, asText(decoyValues.loader));
+		const staged = await (async () => {
+			try {
+				expect(
+					Bun.resolveSync(`./${decoyFile}`, loaderDirectory),
+					`${id}: setup: the decoy resolves from the staged loader's directory`,
+				).toBe(decoyPath);
+				return await stagedLoaderImport(entry, id, mode);
+			} finally {
+				await fs.promises.rm(decoyPath, { force: true });
+			}
+		})();
+		const [loaderFacts] = loggedFacts(id, "reaches");
+		report(loaderFacts ?? staged);
+		expect(staged.ok, `${id}: the staged load imports the entry`).toBe(true);
+		assert(isRecord(loaderFacts), `${id}: the staged load logs its reaches`);
+		expect(literalFacts(loaderFacts), `${id}: the load reads the file beside sub/c.cjs, as native`).toEqual(
+			literalFacts(nativeFacts),
+		);
+		return;
+	}
+
+	if (member.kind === "lazy") {
+		const mod = await load(entry, mode);
+		expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+		expect(loggedFacts(id, "reaches"), `${id}: setup: the load has not reached sub/c.cjs`).toEqual([]);
+		await call(mod, "later");
+		const [loaderFacts] = loggedFacts(id, "reaches");
+		report(loaderFacts);
+		assert(isRecord(loaderFacts), `${id}: the later reach logs its facts`);
+		expect(literalFacts(loaderFacts), `${id}: the rebuilt CommonJS file's reach gives native's outcome`).toEqual(
+			literalFacts(nativeFacts),
+		);
+		return;
+	}
+
+	const loaded = await outcome(() => load(entry, mode));
+	const [loaderFacts] = loggedFacts(id, "reaches");
+	report(loaded.ok ? loaderFacts : failureCategory(loaded));
+	expect(loaded.ok, `${id}: the load imports the entry`).toBe(true);
+	expect(String(record(loaded.value).key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+	assert(isRecord(loaderFacts), `${id}: the load logs its reaches`);
+	if (member.kind === "identity") {
+		expect(loaderFacts, `${id}: the reaches share native's one module and value`).toEqual(nativeFacts);
+		return;
+	}
+	expect(
+		literalFacts(loaderFacts),
+		`${id}: ${member.retainedValue === undefined ? "the reach gives native's outcome" : "the reach keeps the loader's module selection"}`,
+	).toEqual(
+		member.retainedValue === undefined
+			? literalFacts(nativeFacts)
+			: { ...literalFacts(nativeFacts), value: member.retainedValue },
+	);
+	if (member.kind === "missing" && nativeFacts.namesImporter === true)
+		expect(String(loaderFacts.message), `${id}: the message names sub/c.cjs with the load's key`).toMatch(
+			new RegExp(`${RegExp.escape(path.join(root, "sub/c.cjs"))}\\?${family}=\\d+`),
+		);
+}
+
+// CJS-LITERAL-ASSET. A nested CommonJS file `sub/c.cjs` imports a non-source file by a literal specifier, which
+// Bun resolves from that file. The loader runs the body in a function that it compiles itself, whose own
+// `import()` must not resolve from the loader's module. Every fixture has one physical layout and differs from
+// its native twin, imported in an isolated child with no Bun plugin, only in its root. A decoy row loads in a
+// child of the staged host copy, beside whose loader module it writes a file of the target's name.
+describe("CommonJS literal assets", () => {
+	it("CJS-LITERAL-ASSET inventories every literal target, interpretation and control", () => {
+		const gaps = coverageGaps(ASSET_PLAN, ASSET_MEMBERS);
+		for (const target of ASSET_TARGET_NAMES)
+			for (const reading of ASSET_READING_NAMES)
+				if (ASSET_MEMBERS[`${target}.${reading}`]?.kind !== "reach")
+					gaps.push(`no reach of ${target} as ${reading}`);
+		const exclusions = Object.values(ASSET_MEMBERS).flatMap(member => (member.exclusion ? [member.exclusion] : []));
+		for (const kind of EXCLUSION_KINDS) if (!exclusions.includes(kind)) gaps.push(`no ${kind} exclusion`);
+		if (!exclusions.includes("control")) gaps.push("no exported wildcard control beside the exclusions");
+		if (!Object.values(ASSET_MEMBERS).some(member => member.kind === "order" && member.order === "sentinel"))
+			gaps.push("no getter control whose thrown value the import keeps");
+		const expected = Object.fromEntries(Object.keys(ASSET_MEMBERS).map(member => [member, LOAD_FAMILIES.length]));
+		gaps.push(...rowGaps("CJS-LITERAL-ASSET", expected));
+		expect(gaps, "every target, interpretation, control and row, under default reload and reload: false").toEqual([]);
+	});
+
+	for (const [memberName, member] of Object.entries(ASSET_MEMBERS))
+		for (const family of LOAD_FAMILIES)
+			familyRow(
+				"CJS-LITERAL-ASSET",
+				memberName,
+				`CJS-LITERAL-ASSET.${memberName}/${family} ${member.title}`,
+				() => literalAssetCase(memberName, member, family),
+				member.kind === "decoy" ? 2 * STAGED_CHILD_TIMEOUT_MS : undefined,
+			);
+});
+
+const ERASED_BASES = ["own", "foreign"] as const;
+const ERASED_MODES = ["default", "memo"] as const;
+const ERASED_ORDERS = ["T-first", "entry-first"] as const;
+
+/** A control whose acquisition must stay native beside a second load that holds another record of b.ts. */
+async function erasedControlCase(
+	member: string,
+	form: ErasedForm,
+	acquisition: (form: ErasedForm, opaque: string) => string,
+): Promise<void> {
+	const id = `TS-ERASED-PROVENANCE.${member}`;
+	const root = await writePackage({
+		"package.json": pkg(id),
+		"b.ts": source(id, "B"),
+		"t.ts": heldCode(id, "T", 'import * as b from "./b.ts";export {b};', "b"),
+	});
+	// The host's own require, which no graph rewrite binds, gives a replacement value an opaque node:module.
+	state(id).observations.push(hostRequire);
+	await Bun.write(
+		path.join(root, "e.ts"),
+		`import * as b from "./b.ts";export {b};${acquisition(form, `${ref(id)}.observations[0]`)}export function read(){return r(["./b","ts"].join("."));}`,
+	);
+	const e = await load(path.join(root, "e.ts"));
+	const t = await held(id, "T", path.join(root, "t.ts"));
+	try {
+		const before = events(id, "B").length;
+		const native = record(hostRequire(path.join(root, "b.ts")));
+		const read = record(call(e, "read"));
+		expect(read.obj, `${id}: the acquisition stays native, as the host's own reach of b.ts`).toBe(native.obj);
+		expect(read.obj, `${id}: the acquisition does not take the load's record`).not.toBe(record(e.b).obj);
+		expect(events(id, "B"), `${id}: no reach evaluates b.ts again`).toHaveLength(before);
+	} finally {
+		t.release();
+		await t.settled;
+	}
+}
+
+// TS-ERASED-PROVENANCE. Each erased TypeScript form wraps process, globalThis, the getBuiltinModule getter or
+// the require that acquires node:module, directly, twice or in a once-assigned alias. Each row is an
+// owned-acquisition case: a second load holds another record of b.ts, so that a createRequire that loses its
+// load's provenance reaches that record, not this load's; an outside file stays native from an own and a
+// foreign base; and `unrelated`, node:path through the same wrapped source, stays the host's builtin.
+describe("erased TypeScript provenance", () => {
+	it("TS-ERASED-PROVENANCE inventories every erased form, position and control", () => {
+		const covered = new Set<string>(ERASED_FORMS);
+		for (const position of Object.values(ERASED_POSITIONS)) for (const item of position.covers) covered.add(item);
+		for (const control of Object.values(ERASED_CONTROLS)) for (const item of control.covers) covered.add(item);
+		const structural: Record<string, boolean> = {
+			"two load contexts with different known targets":
+				ERASED_ORDERS.includes("T-first") && ERASED_ORDERS.includes("entry-first"),
+			"foreign native target control": ERASED_BASES.includes("own") && ERASED_BASES.includes("foreign"),
+			"unrelated builtin control": Object.values(ERASED_POSITIONS).every(position =>
+				ERASED_FORMS.every(form => position.acquisition(form).includes("export const unrelated=")),
+			),
+		};
+		for (const [item, holds] of Object.entries(structural)) if (holds) covered.add(item);
+		const gaps = ERASED_PLAN.filter(item => !covered.has(item)).map(item => `no row covers ${item}`);
+		const expected: Record<string, number> = {};
+		for (const form of ERASED_FORMS) {
+			for (const position of Object.keys(ERASED_POSITIONS))
+				expected[`${form}.${position}`] = ERASED_BASES.length * ERASED_MODES.length * ERASED_ORDERS.length;
+			for (const control of Object.keys(ERASED_CONTROLS)) expected[`${control}.${form}`] = 1;
+		}
+		gaps.push(...rowGaps("TS-ERASED-PROVENANCE", expected));
+		expect(gaps, "every form, position, control and row").toEqual([]);
+	});
+
+	for (const form of ERASED_FORMS)
+		for (const [positionName, position] of Object.entries(ERASED_POSITIONS))
+			for (const base of ERASED_BASES)
+				for (const mode of ERASED_MODES)
+					for (const order of ERASED_ORDERS) {
+						const member = `${form}.${positionName}`;
+						familyRow(
+							"TS-ERASED-PROVENANCE",
+							member,
+							`TS-ERASED-PROVENANCE.${member}/${base}/${mode}/${order} an erased ${form} wrapper ${position.title} keeps the load's provenance beside a second load that knows another target`,
+							async () => {
+								// The AC14 acquisition shape: the acquisition exports `unrelated`, which the case
+								// requires to be the host's node:path.
+								await acquisitionCase(
+									`TS-ERASED-PROVENANCE.${member}.${base}.${mode}.${order}`,
+									position.acquisition(form),
+									{ id: "AC14", moduleName: "node:module", base, mode, order, resultForm: "stored" },
+								);
+							},
+						);
+					}
+	for (const form of ERASED_FORMS)
+		for (const [controlName, control] of Object.entries(ERASED_CONTROLS)) {
+			const member = `${controlName}.${form}`;
+			familyRow(
+				"TS-ERASED-PROVENANCE",
+				member,
+				`TS-ERASED-PROVENANCE.${member} ${control.title} with an erased ${form} wrapper`,
+				() => erasedControlCase(member, form, control.acquisition),
+			);
+		}
+});
+
+// MANIFEST-DUPKEY. A manifest that spells one key twice in an object, read by the loader for its own resolution
+// and kind decisions, and by Bun when it loads the same files. Each row is a witness: the load's outcome and
+// facts against the native twin's, the same files imported in an isolated child with no Bun plugin.
+describe("repeated manifest keys", () => {
+	it("MANIFEST-DUPKEY inventories every repeated manifest key", () => {
+		const gaps: string[] = [];
+		for (const key of MANIFEST_KEYS)
+			if (!Object.values(MANIFEST_MEMBERS).some(member => member.key === key)) gaps.push(`no member repeats ${key}`);
+		for (const [name, member] of Object.entries(MANIFEST_MEMBERS)) {
+			const text = member.files(name, `${LOG}.MANIFEST-DUPKEY.inventory`)[member.manifestPath];
+			const spelled = text.split(`${JSON.stringify(member.repeated)}:`).length - 1;
+			if (spelled !== 2) gaps.push(`${name}: ${member.manifestPath} spells ${member.repeated} ${spelled} times`);
+			const parsed = record(JSON.parse(text));
+			const holder = member.key === "imports" ? record(parsed.imports) : parsed;
+			if (!Bun.deepEquals(holder[member.repeated], member.lastValue))
+				gaps.push(`${name}: the last spelling of ${member.repeated} is not the member's last value`);
+		}
+		gaps.push(
+			...rowGaps(
+				"MANIFEST-DUPKEY",
+				Object.fromEntries(Object.keys(MANIFEST_MEMBERS).map(member => [member, LOAD_FAMILIES.length])),
+			),
+		);
+		expect(gaps, "every repeated key, its raw manifest and its rows").toEqual([]);
+	});
+
+	for (const [memberName, member] of Object.entries(MANIFEST_MEMBERS))
+		for (const family of LOAD_FAMILIES)
+			familyRow(
+				"MANIFEST-DUPKEY",
+				memberName,
+				`MANIFEST-DUPKEY.${memberName}/${family} ${member.title}`,
+				async () => {
+					const id = `MANIFEST-DUPKEY.${memberName}.${family}`;
+					const nativeId = `${id}.native`;
+					state(id);
+					const nativeRoot = await writePackage(member.files(nativeId, `${LOG}.${nativeId}`));
+					const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+					const root = await writePackage(member.files(id, `${LOG}.${id}`));
+					const loaded = await outcome(() =>
+						load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo"),
+					);
+					const nativeSide = { outcome: failureCategory(native), facts: loggedFacts(nativeId, "facts") };
+					const loaderSide = { outcome: failureCategory(loaded), facts: loggedFacts(id, "facts") };
+					console.info(
+						JSON.stringify({
+							case: id,
+							bun: Bun.version,
+							witness: member.key,
+							native: nativeSide,
+							loader: loaderSide,
+						}),
+					);
+					expect(nativeSide.facts, `${id}: setup: the native fixture logs its facts once`).toHaveLength(1);
+					expect(loaderSide, `${id}: the load reads the repeated key as native does`).toEqual(nativeSide);
+				},
+			);
+});
+
+/** One call's outcome in the shape both sides of a retry row record it. */
+interface RetryAttempt {
+	readonly ok: boolean;
+	readonly name?: string;
+	readonly code?: unknown;
+	readonly causeName?: string;
+}
+
+function retryAttempt(result: { ok: boolean; error?: unknown }): RetryAttempt {
+	if (result.ok) return { ok: true };
+	const read = (target: unknown, key: string): unknown =>
+		typeof target === "object" && target !== null ? Reflect.get(target, key) : undefined;
+	return {
+		ok: false,
+		name: String(read(result.error, "name") ?? typeof result.error),
+		code: read(result.error, "code") ?? null,
+		causeName: String(read(read(result.error, "cause"), "name") ?? ""),
+	};
+}
+
+/**
+ * What a retry row compares: each call's outcome, the first call's failure category where the failure is Bun's
+ * own, whether the repeat gives the first call's error object again, and the entry's evaluations.
+ */
+function retryComparable(facts: Mod, firstCategory: boolean): Mod {
+	const category = (attempt: unknown): Mod => {
+		const value = record(attempt);
+		return value.ok === true
+			? { ok: true }
+			: failureCategory({
+					ok: false,
+					error: { name: value.name, code: value.code, cause: { name: value.causeName } },
+				});
+	};
+	return {
+		first: firstCategory ? category(facts.first) : { ok: record(facts.first).ok },
+		second: category(facts.second),
+		sameError: facts.sameError,
+		evaluations: facts.evaluations,
+	};
+}
+
+async function applyRepair(root: string, step: RepairStep): Promise<void> {
+	if (step.op === "write") {
+		await Bun.write(path.join(root, step.file), step.text);
+		return;
+	}
+	await fs.promises.unlink(path.join(root, step.link));
+	await fs.promises.symlink(path.join(root, step.target), path.join(root, step.link), "dir");
+}
+
+/** The native driver of a retry member: the first call, the repair, the repeat, and their facts under `retry`. */
+function retryDriver(member: RetryMember, logKey: string): string {
+	const repairs = member
+		.repair(logKey)
+		.map(step =>
+			step.op === "write"
+				? `fs.writeFileSync(path.join(root, ${JSON.stringify(step.file)}), ${JSON.stringify(step.text)});`
+				: `fs.unlinkSync(path.join(root, ${JSON.stringify(step.link)}));\nfs.symlinkSync(path.join(root, ${JSON.stringify(step.target)}), path.join(root, ${JSON.stringify(step.link)}), "dir");`,
+		);
+	return [
+		'import * as fs from "node:fs";',
+		'import * as path from "node:path";',
+		'import * as url from "node:url";',
+		"const root = import.meta.dir;",
+		`const log = ${logOf(logKey)};`,
+		`const target = url.pathToFileURL(path.join(root, ${JSON.stringify(member.entry)})).href;`,
+		'const field = (value, key) => (typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined);',
+		"// The entry's URL is built at run time: the native reach under test.",
+		"const attempt = async () => {",
+		"\ttry {",
+		"\t\tawait import(target);",
+		"\t\treturn { ok: true };",
+		"\t} catch (error) {",
+		'\t\treturn { ok: false, error, name: String(field(error, "name") ?? typeof error), code: field(error, "code") ?? null, causeName: String(field(field(error, "cause"), "name") ?? "") };',
+		"\t}",
+		"};",
+		"const first = await attempt();",
+		...repairs,
+		"const second = await attempt();",
+		"const shown = ({ ok, name, code, causeName }) => ({ ok, name, code, causeName });",
+		'log.events.push({ file: "retry", phase: "complete", facts: { first: shown(first), second: shown(second), sameError: !first.ok && !second.ok && first.error === second.error, evaluations: log.events.filter(item => item.file === "E").length } });',
+		"",
+	].join("\n");
+}
+
+async function entryRetryCase(memberName: string, member: RetryMember): Promise<void> {
+	const id = `ENTRY-RETRY.${memberName}`;
+	const nativeId = `${id}.native`;
+	const fixture = async (name: string, extra: Record<string, string>): Promise<string> => {
+		const root = await writePackage({ "package.json": pkg(name), ...member.files(`${LOG}.${name}`), ...extra });
+		for (const [link, target] of Object.entries(member.links ?? {}))
+			await fs.promises.symlink(path.join(root, target), path.join(root, link), "dir");
+		return root;
+	};
+	state(id);
+	const nativeRoot = await fixture(nativeId, { "drive.mjs": retryDriver(member, `${LOG}.${nativeId}`) });
+	const native = await nativeChildImport(nativeRoot, "drive.mjs", nativeId);
+	expect(native.ok, `${id}: setup: the native driver completes both calls`).toBe(true);
+	const [nativeFacts] = loggedFacts(nativeId, "retry");
+	assert(isRecord(nativeFacts), `${id}: setup: the native driver logs both calls`);
+	expect(record(nativeFacts.first).ok, `${id}: setup: native's first call fails`).toBe(false);
+	const keyOnly = "export const key = import.meta.url;\n";
+	const root = await fixture(id, { "rank-before.mjs": keyOnly, "rank-after.mjs": keyOnly });
+	const entry = path.join(root, member.entry);
+	const { facts: loaderFacts, firstCallRanks } = await (async () => {
+		// Frozen time makes each new rank the last plus one, so the loads around the first call show whether it took one.
+		const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+		try {
+			const before = await load(path.join(root, "rank-before.mjs"), "memo");
+			const first = await outcome(() => load(entry, "memo"));
+			const after = await load(path.join(root, "rank-after.mjs"), "memo");
+			for (const step of member.repair(`${LOG}.${id}`)) await applyRepair(root, step);
+			const second = await outcome(() => load(entry, "memo"));
+			return {
+				facts: {
+					first: retryAttempt(first),
+					second: retryAttempt(second),
+					sameError: !first.ok && !second.ok && first.error === second.error,
+					evaluations: events(id, "E").length,
+				},
+				firstCallRanks: Number(rank(String(after.key))) - Number(rank(String(before.key))) - 1,
+			};
+		} finally {
+			clock.mockRestore();
+		}
+	})();
+	console.info(
+		JSON.stringify({
+			case: id,
+			bun: Bun.version,
+			witness: member.stage,
+			native: nativeFacts,
+			loader: loaderFacts,
+			firstCallRanks,
+		}),
+	);
+	expect(
+		retryComparable(loaderFacts, member.nativeFirstFailure),
+		`${id}: both calls, the repeat's error identity and the entry's evaluations are native's`,
+	).toEqual(retryComparable(nativeFacts, member.nativeFirstFailure));
+}
+
+// ENTRY-RETRY. A `reload: false` call of an entry that fails, then a repair of its files and a repeat of the
+// call, separately for a failure before the call's rank, in its preparation, at its import and in its body.
+// Each row is a witness: the two calls against the same two native imports with the same repair between them,
+// in an isolated child with no Bun plugin. The ranks that the first call takes are logged beside them.
+describe("reload: false entry retry", () => {
+	it("ENTRY-RETRY inventories every failure stage", () => {
+		const gaps: string[] = [];
+		for (const stage of RETRY_STAGES)
+			if (!Object.values(RETRY_MEMBERS).some(member => member.stage === stage))
+				gaps.push(`no member fails at ${stage}`);
+		for (const [name, member] of Object.entries(RETRY_MEMBERS))
+			if (member.repair(`${LOG}.ENTRY-RETRY.inventory`).length === 0)
+				gaps.push(`${name}: no repair between its calls`);
+		gaps.push(...rowGaps("ENTRY-RETRY", Object.fromEntries(Object.keys(RETRY_MEMBERS).map(member => [member, 1]))));
+		expect(gaps, "every failure stage, its repair and its row").toEqual([]);
+	});
+
+	for (const [memberName, member] of Object.entries(RETRY_MEMBERS))
+		familyRow("ENTRY-RETRY", memberName, `ENTRY-RETRY.${memberName} ${member.title}`, () =>
+			entryRetryCase(memberName, member),
+		);
 });

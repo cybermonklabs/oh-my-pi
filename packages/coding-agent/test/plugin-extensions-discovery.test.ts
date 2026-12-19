@@ -9,6 +9,163 @@ import { getAgentDir, getPluginsDir, removeSyncWithRetries, setAgentDir, TempDir
 const currentPiCodingAgentPath = Bun.resolveSync("@oh-my-pi/pi-coding-agent", import.meta.dir);
 const currentPiExtensionsPath = Bun.resolveSync("@oh-my-pi/pi-coding-agent/extensibility/extensions", import.meta.dir);
 
+/** The `Symbol.for` key on `globalThis` of the log that each excluded file of the NULL-EXACT fixtures writes. */
+const NULL_EXACT_SENSOR = "omp.test.plugin-extensions-discovery.null-exact";
+/**
+ * The first line of each excluded file: it logs the file's evaluation outside the module, so that an
+ * evaluation stays observable after the load.
+ */
+const SENSOR_LINE = `(globalThis[Symbol.for(${JSON.stringify(NULL_EXACT_SENSOR)})] ??= []).push(import.meta.url);`;
+const NATIVE_IMPORT_PATH = path.join(import.meta.dir, "fixtures/plugin-extensions-discovery/native-import.ts");
+/** The prefix of the line on which the native child prints its record. */
+const NATIVE_RECORD = "NULL_EXACT_NATIVE ";
+
+/** An installed plugin whose entry imports one `#imports` specifier, and the file the excluded alias names. */
+interface NullImportPlugin {
+	extensionPath: string;
+	excludedPath: string;
+}
+
+/** How native Bun settled an import of one extension file, and what the excluded file logged in that process. */
+interface NativeImportRecord {
+	settled: "loaded" | "threw";
+	class?: string | null;
+	name?: unknown;
+	code?: unknown;
+	message?: unknown;
+	text?: string;
+	isError?: boolean;
+	evaluations: unknown[];
+}
+
+function writePluginRoot(pluginsDir: string, name: string): string {
+	const pluginDir = path.join(pluginsDir, "node_modules", name);
+	removeSyncWithRetries(path.join(pluginsDir, "node_modules"));
+	fs.mkdirSync(path.join(pluginDir, "src"), { recursive: true });
+	fs.writeFileSync(
+		path.join(pluginsDir, "package.json"),
+		JSON.stringify({
+			name: "omp-plugins",
+			private: true,
+			dependencies: {
+				[name]: "1.0.0",
+			},
+		}),
+	);
+	return pluginDir;
+}
+
+function writeNullImportEntry(extensionPath: string, specifier: string): void {
+	fs.writeFileSync(
+		extensionPath,
+		[
+			`import { commandName } from ${JSON.stringify(specifier)};`,
+			"",
+			"export default function(pi) {",
+			"\tpi.registerCommand(commandName, { handler: async () => {} });",
+			"}",
+		].join("\n"),
+	);
+}
+
+/**
+ * The N5 plugin: an exact null `#src/internal` ahead of the `#src/*` wildcard, whose target for that
+ * name is the excluded file itself. The entry imports `specifier`: `#src/internal` in the row, and
+ * `#src/internal.ts`, which only the wildcard matches, in its sensor control.
+ */
+function writeNullExactPlugin(pluginsDir: string, specifier: string): NullImportPlugin {
+	const pluginDir = writePluginRoot(pluginsDir, "null-exact-import-plugin");
+	fs.writeFileSync(
+		path.join(pluginDir, "package.json"),
+		JSON.stringify({
+			name: "null-exact-import-plugin",
+			version: "1.0.0",
+			imports: {
+				"#src/internal": null,
+				"#src/*": "./src/*",
+			},
+			pi: {
+				extensions: ["./src/index.ts"],
+			},
+		}),
+	);
+	const excludedPath = path.join(pluginDir, "src", "internal.ts");
+	fs.writeFileSync(excludedPath, `${SENSOR_LINE}\nexport const commandName = "null-exact-ext";`);
+	const extensionPath = path.join(pluginDir, "src", "index.ts");
+	writeNullImportEntry(extensionPath, specifier);
+	return { extensionPath, excludedPath };
+}
+
+/**
+ * The `#blocked` plugin: `#blocked` is null under the active `node` condition and names the excluded
+ * file only under `default`. Its sensor control adds the `#src/*` wildcard and imports the same file
+ * as `#src/blocked.ts`.
+ */
+function writeNullConditionalPlugin(pluginsDir: string, specifier: string, wildcard: boolean): NullImportPlugin {
+	const pluginDir = writePluginRoot(pluginsDir, "null-conditional-import-plugin");
+	fs.writeFileSync(
+		path.join(pluginDir, "package.json"),
+		JSON.stringify({
+			name: "null-conditional-import-plugin",
+			version: "1.0.0",
+			imports: {
+				"#blocked": {
+					node: null,
+					default: "./src/blocked.ts",
+				},
+				...(wildcard ? { "#src/*": "./src/*" } : {}),
+			},
+			pi: {
+				extensions: ["./src/index.ts"],
+			},
+		}),
+	);
+	const excludedPath = path.join(pluginDir, "src", "blocked.ts");
+	fs.writeFileSync(excludedPath, `${SENSOR_LINE}\nexport const commandName = "null-conditional-ext";`);
+	const extensionPath = path.join(pluginDir, "src", "index.ts");
+	writeNullImportEntry(extensionPath, specifier);
+	return { extensionPath, excludedPath };
+}
+
+/** Run `load` with a fresh NULL-EXACT log on `globalThis`, removed afterwards; return what was logged meanwhile. */
+async function withNullExactSensor<T>(load: () => Promise<T>): Promise<{ result: T; evaluations: unknown[] }> {
+	const key = Symbol.for(NULL_EXACT_SENSOR);
+	const evaluations: unknown[] = [];
+	Reflect.set(globalThis, key, evaluations);
+	try {
+		return { result: await load(), evaluations };
+	} finally {
+		Reflect.deleteProperty(globalThis, key);
+	}
+}
+
+/** Import `file` with native Bun, without the loader, in a fresh child with a fixed environment. */
+async function nativeImport(file: string, root: string): Promise<NativeImportRecord> {
+	const tmp = path.join(root, "native-tmp");
+	fs.mkdirSync(tmp, { recursive: true });
+	const child = Bun.spawn(
+		[process.execPath, "--no-env-file", "--no-install", NATIVE_IMPORT_PATH, file, NULL_EXACT_SENSOR],
+		{
+			cwd: root,
+			env: { PATH: "/usr/bin:/bin", HOME: root, TMPDIR: tmp, NO_COLOR: "1", TZ: "UTC", LC_ALL: "C.UTF-8" },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 60_000,
+			killSignal: "SIGKILL",
+		},
+	);
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const line = stdout.split("\n").find(text => text.startsWith(NATIVE_RECORD));
+	if (exitCode !== 0 || line === undefined) {
+		throw new Error(`failed setup: the native child printed no record (exit ${exitCode}): ${stderr.slice(-1500)}`);
+	}
+	return JSON.parse(line.slice(NATIVE_RECORD.length));
+}
+
 describe("plugin extension discovery", () => {
 	let projectDir: TempDir;
 	let tempHome = "";
@@ -372,105 +529,88 @@ describe("plugin extension discovery", () => {
 	});
 
 	it("preserves exact null package import exclusions ahead of wildcard fallbacks", async () => {
-		const pluginsDir = getPluginsDir();
-		const pluginDir = path.join(pluginsDir, "node_modules", "null-exact-import-plugin");
-		const extensionPath = path.join(pluginDir, "src", "index.ts");
-		removeSyncWithRetries(path.join(pluginsDir, "node_modules"));
-		fs.mkdirSync(path.join(pluginDir, "src"), { recursive: true });
-		fs.writeFileSync(
-			path.join(pluginsDir, "package.json"),
-			JSON.stringify({
-				name: "omp-plugins",
-				private: true,
-				dependencies: {
-					"null-exact-import-plugin": "1.0.0",
-				},
-			}),
-		);
-		fs.writeFileSync(
-			path.join(pluginDir, "package.json"),
-			JSON.stringify({
-				name: "null-exact-import-plugin",
-				version: "1.0.0",
-				imports: {
-					"#src/internal": null,
-					"#src/*": "./src/*",
-				},
-				pi: {
-					extensions: ["./src/index.ts"],
-				},
-			}),
-		);
-		fs.writeFileSync(path.join(pluginDir, "src", "internal.ts"), 'export const commandName = "null-exact-ext";');
-		fs.writeFileSync(
-			extensionPath,
-			[
-				'import { commandName } from "#src/internal";',
-				"",
-				"export default function(pi) {",
-				"\tpi.registerCommand(commandName, { handler: async () => {} });",
-				"}",
-			].join("\n"),
-		);
+		const { extensionPath } = writeNullExactPlugin(getPluginsDir(), "#src/internal");
 
-		const result = await discoverAndLoadExtensions([], projectDir.path());
+		const { result, evaluations } = await withNullExactSensor(() => discoverAndLoadExtensions([], projectDir.path()));
 		const extension = result.extensions.find(ext => ext.path === extensionPath);
 		const pluginError = result.errors.find(err => err.path === extensionPath);
 
-		expect(pluginError?.error).toContain("#src/internal");
+		// Native Bun's refusal of this fixture, as the NULL-EXACT witness observes it, under this run's root.
+		expect(pluginError?.error).toBe(
+			`Failed to load extension: Cannot find package '#src' imported from ${extensionPath}`,
+		);
 		expect(extension).toBeUndefined();
+		expect(evaluations, "the excluded file, the wildcard's target too, is never evaluated").toEqual([]);
 	});
 
 	it("preserves active null conditional package import exclusions", async () => {
-		const pluginsDir = getPluginsDir();
-		const pluginDir = path.join(pluginsDir, "node_modules", "null-conditional-import-plugin");
-		const extensionPath = path.join(pluginDir, "src", "index.ts");
-		removeSyncWithRetries(path.join(pluginsDir, "node_modules"));
-		fs.mkdirSync(path.join(pluginDir, "src"), { recursive: true });
-		fs.writeFileSync(
-			path.join(pluginsDir, "package.json"),
-			JSON.stringify({
-				name: "omp-plugins",
-				private: true,
-				dependencies: {
-					"null-conditional-import-plugin": "1.0.0",
-				},
-			}),
-		);
-		fs.writeFileSync(
-			path.join(pluginDir, "package.json"),
-			JSON.stringify({
-				name: "null-conditional-import-plugin",
-				version: "1.0.0",
-				imports: {
-					"#blocked": {
-						node: null,
-						default: "./src/blocked.ts",
-					},
-				},
-				pi: {
-					extensions: ["./src/index.ts"],
-				},
-			}),
-		);
-		fs.writeFileSync(path.join(pluginDir, "src", "blocked.ts"), 'export const commandName = "null-conditional-ext";');
-		fs.writeFileSync(
-			extensionPath,
-			[
-				'import { commandName } from "#blocked";',
-				"",
-				"export default function(pi) {",
-				"\tpi.registerCommand(commandName, { handler: async () => {} });",
-				"}",
-			].join("\n"),
-		);
+		const { extensionPath } = writeNullConditionalPlugin(getPluginsDir(), "#blocked", false);
 
-		const result = await discoverAndLoadExtensions([], projectDir.path());
+		const { result, evaluations } = await withNullExactSensor(() => discoverAndLoadExtensions([], projectDir.path()));
 		const extension = result.extensions.find(ext => ext.path === extensionPath);
 		const pluginError = result.errors.find(err => err.path === extensionPath);
 
-		expect(pluginError?.error).toContain("#blocked");
+		// Native Bun's refusal of this fixture, as the NULL-EXACT witness observes it, under this run's root.
+		expect(pluginError?.error).toBe(
+			`Failed to load extension: Cannot find package '#blocked' imported from ${extensionPath}`,
+		);
 		expect(extension).toBeUndefined();
+		expect(evaluations, "the file that only `default` names is never evaluated").toEqual([]);
+	});
+
+	// The two controls below give the excluded file of each fixture, sensor line included, a valid
+	// wildcard spelling: a load that evaluates it must log it, so an empty log above is an observation.
+	it("NULL-EXACT sensor control: the N5 fixture's wildcard target, imported by a spelling only the wildcard matches, logs its evaluation", async () => {
+		const { extensionPath } = writeNullExactPlugin(getPluginsDir(), "#src/internal.ts");
+
+		const { result, evaluations } = await withNullExactSensor(() => discoverAndLoadExtensions([], projectDir.path()));
+		const extension = result.extensions.find(ext => ext.path === extensionPath);
+
+		expect(result.errors.filter(err => err.path === extensionPath)).toEqual([]);
+		expect(extension?.commands.has("null-exact-ext")).toBe(true);
+		expect(evaluations.length, "the sensor logs the wildcard target's evaluation").toBeGreaterThan(0);
+	});
+
+	it("NULL-EXACT sensor control: the #blocked fixture's excluded file, imported through an added wildcard, logs its evaluation", async () => {
+		const { extensionPath } = writeNullConditionalPlugin(getPluginsDir(), "#src/blocked.ts", true);
+
+		const { result, evaluations } = await withNullExactSensor(() => discoverAndLoadExtensions([], projectDir.path()));
+		const extension = result.extensions.find(ext => ext.path === extensionPath);
+
+		expect(result.errors.filter(err => err.path === extensionPath)).toEqual([]);
+		expect(extension?.commands.has("null-conditional-ext")).toBe(true);
+		expect(evaluations.length, "the sensor logs the wildcard target's evaluation").toBeGreaterThan(0);
+	});
+
+	// Native witnesses: the exact fixtures of the two rows above under native Bun, with no loader, each
+	// beside its sensor control. Each prints the raw class, code and message of Bun's refusal with the
+	// fixture root, so that the rows' discovery strings can be compared with the observed diagnostic.
+	it("NULL-EXACT native witness: Bun refuses the N5 fixture's exact null import and never evaluates the excluded file", async () => {
+		const pluginsDir = getPluginsDir();
+		const exact = writeNullExactPlugin(pluginsDir, "#src/internal");
+		const refused = await nativeImport(exact.extensionPath, tempHome);
+		const control = writeNullExactPlugin(pluginsDir, "#src/internal.ts");
+		const controlled = await nativeImport(control.extensionPath, tempHome);
+		console.log(`NULL-EXACT native N5 ${JSON.stringify({ root: tempHome, refused, control: controlled })}`);
+
+		expect(refused.settled, "native Bun refuses the exact null import").toBe("threw");
+		expect(refused.evaluations, "native Bun never evaluates the excluded file").toEqual([]);
+		expect(controlled.settled, "native Bun loads the wildcard spelling of the same file").toBe("loaded");
+		expect(controlled.evaluations.length, "the sensor logs that evaluation under native Bun").toBeGreaterThan(0);
+	});
+
+	it("NULL-EXACT native witness: Bun refuses the #blocked fixture's active null condition and never evaluates the excluded file", async () => {
+		const pluginsDir = getPluginsDir();
+		const exact = writeNullConditionalPlugin(pluginsDir, "#blocked", false);
+		const refused = await nativeImport(exact.extensionPath, tempHome);
+		const control = writeNullConditionalPlugin(pluginsDir, "#src/blocked.ts", true);
+		const controlled = await nativeImport(control.extensionPath, tempHome);
+		console.log(`NULL-EXACT native #blocked ${JSON.stringify({ root: tempHome, refused, control: controlled })}`);
+
+		expect(refused.settled, "native Bun refuses the import that the active node condition makes null").toBe("threw");
+		expect(refused.evaluations, "native Bun never evaluates the excluded file").toEqual([]);
+		expect(controlled.settled, "native Bun loads the wildcard spelling of the same file").toBe("loaded");
+		expect(controlled.evaluations.length, "the sensor logs that evaluation under native Bun").toBeGreaterThan(0);
 	});
 
 	it("rewrites side-effect imports of package-import aliases and legacy Pi scopes", async () => {
