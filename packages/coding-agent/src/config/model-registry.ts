@@ -52,6 +52,7 @@ import {
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { resolveAnthropicVendorBaseUrl, resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { bareListingId, listedOnlySeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { applyCatalogMetricsSteps, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import {
@@ -2175,15 +2176,22 @@ export class ModelRegistry {
 	/**
 	 * Whether `providerId` is one of the three built-ins the gateway rules cover
 	 * (`GATEWAY_PROVIDER_IDS`), configured at an address that is not its vendor's, and taking its
-	 * roster from that address's list. For google, the list must also be the gateway's Chat
+	 * roster from that address's list. The list request must also go to that configured address:
+	 * anthropic's Foundry mode sends it to `FOUNDRY_BASE_URL` instead, and that answer is not the
+	 * gateway's list (`resolveAnthropicVendorBaseUrl`, `resolveOpenAIVendorBaseUrl`, which give the
+	 * address a vendor's request goes to). For google, the list must also be the gateway's Chat
 	 * Completions list (`#listsAsChatCompletions`): an address that serves Gemini's native list is a
 	 * relay, not the gateway these rules are for. This is the whole scope of those rules: every
 	 * other provider, and these three anywhere else, keep 7cdd7604's behaviour on every path.
 	 */
 	#atGateway(providerId: string): boolean {
+		if (GATEWAY_PROVIDER_IDS[providerId] !== true || !this.#takesRosterFromEndpoint(providerId)) return false;
+		const configured =
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl;
+		if (configured === undefined) return false;
+		const requested = resolveAnthropicVendorBaseUrl(providerId, resolveOpenAIVendorBaseUrl(providerId, configured));
 		return (
-			GATEWAY_PROVIDER_IDS[providerId] === true &&
-			this.#takesRosterFromEndpoint(providerId) &&
+			endpointAddress(requested) === endpointAddress(configured) &&
 			(providerId !== "google" || this.#listsAsChatCompletions(providerId))
 		);
 	}

@@ -458,9 +458,10 @@ this list:
   `embedContent` embedding) needs a catalog row or a runner before it is offered.
 - Built-in `anthropic`, `google` and `openai` at a gateway follow three further rules, because a
   gateway lists every vendor's and every account's models in one list. The rules are those three
-  providers' alone, at an address that is not the vendor's, and for `google` only where it reads
-  that address's Chat Completions list (below); `google` at a relay that serves Gemini's native
-  list keeps the rules above this one:
+  providers' alone, at an address that is not the vendor's and that their list request goes to,
+  and for `google` only where it reads that address's Chat Completions list (below). `google` at a
+  relay that serves Gemini's native list, and `anthropic` in Foundry mode, whose list request goes
+  to `FOUNDRY_BASE_URL`, keep the rules above this one:
   - Each offers only its own rows of the list: an id under the provider's own name
     (`anthropic/…`, `google/…`), or, for Google, under Vertex AI's `vertex_ai/…`; a bare id in
     one of its model families; and a bare id in no known family, unless the list also names that
