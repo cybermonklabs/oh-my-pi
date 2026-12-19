@@ -41,8 +41,8 @@ import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
 	type Browser,
 	type ConnectionTransport,
-	type HTTPRequest,
 	type Page,
+	type Protocol,
 	type Target,
 	TimeoutError,
 } from "puppeteer-core";
@@ -984,29 +984,29 @@ describe("pickElectronTarget", () => {
 	test.skipIf(!CHROMIUM_AVAILABLE)(
 		"does not retry an attached navigation failure as worker startup",
 		async () => {
-			// An earlier form raced a real navigation timeout against a hanging
-			// local server, but Puppeteer installs its timeout watcher before
-			// Page.navigate: under load the timeout could win before Chrome
-			// dispatched any HTTP request, and the request-count assertion read 0.
-			// Abort the navigation via request interception on the exact page
-			// attach adopts instead — the navigation fails deterministically on
-			// its first request, and a wrongly retried worker startup would
-			// navigate again and read 2.
+			// The navigation fails inside Chromium on its first request, with nothing in this process taking part: the
+			// port is closed, so the kernel refuses the connection. An earlier form aborted the request from this test's
+			// own request interception, so the failure needed this thread to answer Chromium's paused request inside the
+			// open's navigation budget; a stall of this process failed the open with a goto timeout instead. That form
+			// also counted Chromium's own reload of the network error page, which Chromium starts about a second after
+			// the failure, as a second navigation.
 			const launched = sharedHeadless;
 			if (!launched || !("browser" in launched)) throw new Error("Expected a shared Puppeteer browser");
 			const endpoint = new URL(launched.wsEndpoint);
 			const targetPage = (await launched.browser.pages())[0];
 			if (!targetPage) throw new Error("Expected the launched browser to expose a page target");
 
-			// Count navigations only: after the abort Chrome renders its error page,
-			// whose inline data: icons also surface as intercepted requests.
-			let requestCount = 0;
-			const onRequest = (request: HTTPRequest) => {
-				if (request.isNavigationRequest()) requestCount++;
-				void request.abort("failed");
+			// Count the main-frame navigations to a new document: each `goto` omp sends is one, so a wrongly retried
+			// worker startup would read 2. Chromium's reload of an error page is a navigation of type "reload".
+			const observer = await targetPage.createCDPSession();
+			await observer.send("Page.enable");
+			const mainFrameId = (await observer.send("Page.getFrameTree")).frameTree.frame.id;
+			let navigations = 0;
+			const onNavigating = (event: Protocol.Page.FrameStartedNavigatingEvent) => {
+				if (event.frameId === mainFrameId && event.navigationType === "differentDocument") navigations++;
 			};
-			await targetPage.setRequestInterception(true);
-			targetPage.on("request", onRequest);
+			observer.on("Page.frameStartedNavigating", onNavigating);
+			const closedPort = await findFreeCdpPort();
 			let attached: BrowserHandle | undefined;
 
 			let attempted = false;
@@ -1017,29 +1017,25 @@ describe("pickElectronTarget", () => {
 					{ cwd: process.cwd() },
 				);
 				attempted = true;
-				// Plain await, not `.rejects`: on Windows, once an earlier test has
-				// spawned a piped child, Bun's `.rejects` loop spin stops servicing
-				// this thread's CDP socket, so the paused request never reaches
-				// `onRequest` and worker init times out instead.
 				const error = await rejectionOf(
 					acquireTab(tabName, attached, {
-						// Loopback keeps a hypothetical interception miss local and
-						// loud (instant connection refusal, count 0) instead of
-						// wandering into DNS or a proxy.
-						url: "http://127.0.0.1:9/aborted-by-interception",
+						url: `http://127.0.0.1:${closedPort}/refused`,
 						waitUntil: "domcontentloaded",
 						timeoutMs: 15_000,
 					}),
 				);
 				expect(error).toBeInstanceOf(Error);
-				expect(error).toMatchObject({ message: expect.stringMatching(/net::ERR_FAILED/) });
-				expect(requestCount).toBe(1);
+				expect(error).toMatchObject({ message: expect.stringMatching(/net::ERR_CONNECTION_REFUSED/) });
+				// Chromium sent this session the navigation's start before it failed the navigation; a reply on the same
+				// session comes after every event sent before it.
+				await observer.send("Page.getFrameTree");
+				expect(navigations).toBe(1);
 				// The failed open rolls back its tab, and with it the tab's hold on the attached browser.
 				expect(getTab(tabName)).toBeUndefined();
 				expect(attached.refCount).toBe(0);
 			} finally {
-				targetPage.off("request", onRequest);
-				await targetPage.setRequestInterception(false);
+				observer.off("Page.frameStartedNavigating", onNavigating);
+				await observer.detach();
 				if (attached && !attempted) await releaseBrowser(attached, { kill: false });
 			}
 		},
