@@ -3690,6 +3690,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? candidates.map(candidate => ({ ...candidate, refusedOrigin: { selector, model: refused, chainKey } }))
 					: candidates;
 			};
+			/** The refusal of a selector every model of which is on a disabled provider, as `resolveCliModel` words it. */
+			let disabledRefusal: string | undefined;
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
@@ -3700,6 +3702,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						settings,
 						preferences: matchPreferences,
 					});
+					// Every model the selector names is on a disabled provider, one an extension registered after main.ts
+					// deferred, so it could not refuse there. `resolveCliModel` has tried every enabled match, so the
+					// selector itself names nothing to try: read as a model pattern, a role's bare name would match
+					// another provider's id (`review`, `…-preview`). A spawn's own chain still serves (`absentModelChain`).
+					if (resolved.disabledProvider !== undefined) {
+						disabledRefusal ??= resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
+						return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(absentModelChain);
+					}
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
 						const primaryPatterns: DeferredPattern[] = resolved.configuredPatterns.map(pattern => ({
 							pattern,
@@ -3915,7 +3925,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			if (!model) {
 				// A refused swap is named in the message, with the part of a chain that asked for it (`refusedSwapNote`).
-				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels, refusedSwap);
+				// A selector whose models are all on disabled providers names the provider, as main.ts does at launch.
+				modelFallbackMessage =
+					disabledRefusal ?? modelNotFoundMessage(deferredModelPatterns, allEnabledModels, refusedSwap);
 			}
 		}
 

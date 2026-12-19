@@ -3664,7 +3664,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 		try {
 			expect(session.model).toBeUndefined();
-			expect(modelFallbackMessage).toBe('Model "runtime-provider/runtime-model" not found');
+			// The notice names the disabled provider, as the launch does for the same selector (`resolveCliModel`).
+			expect(modelFallbackMessage).toBe(
+				'Provider "runtime-provider" is disabled. Remove "runtime-provider" from disabledProviders to use "runtime-provider/runtime-model".',
+			);
 		} finally {
 			await session.dispose();
 		}
