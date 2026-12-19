@@ -471,6 +471,16 @@ interface HindsightCases {
 	heldAssistantBeforeUser: number;
 	/** Documents refused more than the 16 operations a state keeps of each. */
 	refusalsPast16: number;
+	/** Claims of a refused operation past the 16 a state keeps, which the filter of dropped refusals holds: unsure. */
+	doubtfulClaims: number;
+	/** Records holding such a claim pending, unsure in every fold. */
+	pendingDoubtAtCut: number;
+	/** Records holding a marker's acceptance of such a claim (`refusedUnsure`). */
+	acceptedDoubtAtCut: number;
+	/** Records without an accepted doubt the record before held: a later union marker covering a later claim ended it. */
+	doubtsCleared: number;
+	/** Sessions whose newest record holds an accepted doubt that no later union ended. */
+	doubtsAtSessionEnd: number;
 }
 
 /**
@@ -781,7 +791,9 @@ function boundsPassed(
  * the next retain sends it again, or, as a process that lost track of it leaves it, open under a later claim's union
  * until a late answer refuses or accepts it, or none comes. Some sessions begin with markers of an older build, which
  * hold no union, or with retains of the `last-turn` mode, and in some the bank moves; in one in seven the bank refuses
- * most writes and the person writes every few dozen entries. A run at times ends at a reply the person stopped before
+ * most writes and the person writes every few dozen entries; there a claim refused past the 16 refusals a memory
+ * state keeps is at times written again with its operation, which every fold marks unsure, left open across a cut,
+ * refused or accepted, and the session ends on one accepted. A run at times ends at a reply the person stopped before
  * it wrote anything, so a `last-turn` marker names an older message with text, and a person's next prompt at times
  * comes while a retain is in flight, before its marker. Between runs the agent also writes the core readers' own kinds
  * (to-do edits, side calls and copies of them, cooldowns, prompts, rosters, Vibe lifecycles, date and cwd reminders).
@@ -895,6 +907,13 @@ async function hindsightSession(
 		let longestRun = 0;
 		let previousLeftOut = false;
 		let unsureSession = false;
+		// Each document's refused operations by last touch: past the newest 16 are those a memory state's filter holds.
+		const refusedTouches = new Map<string, string[]>();
+		const claimOfOperation = new Map<string, HindsightAppendPendingEntryData>();
+		// The next compaction keeps from the newest entry, so its record holds what was just written.
+		let cutAtHead = false;
+		// The documents whose accepted doubt the newest record holds.
+		let doubtedBefore = new Set<string>();
 
 		const step = () => {
 			setSystemTime(new Date(Date.now() + 1000 + int(15_000)));
@@ -1545,8 +1564,49 @@ async function hindsightSession(
 				const refusals = (refusalsByDocument.get(documentId) ?? 0) + 1;
 				refusalsByDocument.set(documentId, refusals);
 				if (refusals === 17) cases.refusalsPast16++;
+				const touches = refusedTouches.get(documentId) ?? [];
+				const operation = fromCodes(data.operationCodes);
+				if (touches.includes(operation)) touches.splice(touches.indexOf(operation), 1);
+				touches.push(operation);
+				refusedTouches.set(documentId, touches);
 			}
 			if (outcome === "conflict") cases.conflicts++;
+		};
+		/**
+		 * A claim of `documentId` the bank refused, written again with its operation, now past the 16 refused operations a
+		 * memory state keeps: the product's writer chains each operation id on the newest claim's, so only a repeated
+		 * claim reaches this, and every fold marks it unsure,
+		 * from the filter of dropped refusals that holds its operation. The claim stays unfinished until the next retain,
+		 * or `outcome`, else a random one, answers it at once; the next compaction keeps from the newest entry. False where
+		 * the document has no such refusal, the scope no position, or a claim is unfinished.
+		 */
+		const resendRefused = (documentId: string, outcome?: "sent") => {
+			const touches = refusedTouches.get(documentId) ?? [];
+			const entries = session.getEntries();
+			const position = retainedPosition(entries, scope);
+			if (touches.length <= 16 || position.index === -1 || findUnfinishedRecord(entries, scope)) {
+				return false;
+			}
+			const operation = touches[int(touches.length - 16)]!;
+			const { firstEntryCodes: _window, ...refused } = claimOfOperation.get(operation)!;
+			const lastEntryId = entries[position.index]!.id;
+			const data: HindsightAppendPendingEntryData = {
+				...refused,
+				lastEntryCodes: toCodes(lastEntryId),
+				sourceTime: Date.now(),
+			};
+			step();
+			const claimId = persistAppendClaim(session, data);
+			cases.appendClaims++;
+			cases.doubtfulClaims++;
+			cutAtHead = true;
+			compactEvery = Math.min(compactEvery, sinceCompaction);
+			const roll = outcome ? 1 : next();
+			if (roll < 0.3) cases.unfinished++;
+			else answerClaim(data, claimId, lastEntryId, roll < 0.5 ? "refused" : "sent", false);
+			// The agent writes on, so a compaction keeping from the newest entry has the claim and its answer before it.
+			event();
+			return true;
 		};
 		/**
 		 * A late answer to the open claim a later claim's union covers, its marker at the scope's position `position`:
@@ -1643,6 +1703,10 @@ async function hindsightSession(
 					return;
 				}
 			}
+			if (refusingBank && next() < 0.15 && resendRefused(documentId)) {
+				retainDue = promptArrived;
+				return;
+			}
 			const position = retainedPosition(entries, scope);
 			const window = nextAppendWindow(entries, scope, 1, APPEND_OPTIONS);
 			if (window.length === 0 && !(state.written && state.replaceNext)) {
@@ -1691,6 +1755,7 @@ async function hindsightSession(
 			};
 			step();
 			const claimId = persistAppendClaim(session, data);
+			claimOfOperation.set(operationId, data);
 			cases.appendClaims++;
 			if (replace && state.written) cases.replaces++;
 			if (data.entities.some(entity => changedFiles.has(entity.text))) cases.changedFileEntities++;
@@ -1815,6 +1880,10 @@ async function hindsightSession(
 							read: () => readMemoryTranscript(opened, { scope: bank, documentId, metadataOnly: true }),
 						},
 						{
+							reducer: "core.memory-transcript",
+							read: () => readMemoryTranscript(opened, { scope: bank, documentId, documentEntities: true }),
+						},
+						{
 							reducer: "core.memory-recall",
 							read: () => opened.readReducer(recallReducer, { scope: bank, texts: recalls }),
 						},
@@ -1848,9 +1917,10 @@ async function hindsightSession(
 		};
 		/**
 		 * Opens a copy of the session file as the pods' next process does and, where the product reads it from its newest
-		 * compaction on, makes the open's reads on it, one at a time. The fence may meet only a bounded reducer's typed
-		 * error (`pastReducerBound`), counted by that reducer and its operation; any other fence, a load at admission, or
-		 * another error fails. An open the product reads whole by design is counted apart.
+		 * compaction on, makes the open's reads on it, one at a time. The fence, or the whole read a memory window falls
+		 * back to, may meet only a bounded reducer's typed error (`pastReducerBound`), counted by that reducer and its
+		 * operation; any other fence or fallback, a load at admission, or another error fails. An open the product reads
+		 * whole by design is counted apart.
 		 */
 		const resumedOpen = async (at: string, cutBytes: number) => {
 			const started = performance.now();
@@ -1865,6 +1935,7 @@ async function hindsightSession(
 			});
 			const bounded = new Set(bounds.reducers.map(reducer => reducer.id));
 			const hits = SessionManager.historyFenceHits.byOperation;
+			const fallbacks = SessionManager.historyFallbacks;
 			try {
 				if (opened.isHistoryLoaded()) {
 					bounds.wholeOpens++;
@@ -1875,6 +1946,7 @@ async function hindsightSession(
 				}
 				for (const { reducer, read } of opened.isHistoryLoaded() ? [] : openReads(opened)) {
 					const before = { ...hits };
+					const fallbacksBefore = { ...fallbacks };
 					const readStarted = performance.now();
 					try {
 						await read();
@@ -1885,22 +1957,30 @@ async function hindsightSession(
 							);
 						}
 					}
+					const met = new Map<string, number>();
 					for (const [message, count] of Object.entries(hits)) {
-						const met = count - (before[message] ?? 0);
-						if (met === 0) continue;
+						if (count !== (before[message] ?? 0)) met.set(message, count - (before[message] ?? 0));
+					}
+					// A read that loads history after its fence names the same reason in both: counted once.
+					for (const [message, count] of Object.entries(fallbacks)) {
+						if (count !== (fallbacksBefore[message] ?? 0) && !met.has(message)) {
+							met.set(message, count - (fallbacksBefore[message] ?? 0));
+						}
+					}
+					for (const [message, times] of met) {
 						const operation = message.replace(/^Cannot (.*?): the stored state[\s\S]*$/, "$1");
 						const named = /^read (\S+) \(/.exec(operation)?.[1];
 						if (named === undefined || !bounded.has(named)) {
 							failures.push(
-								`${at}: the ${reducer} read of the resumed open met the fence for "${operation}", which no ` +
-									"bounded reducer's typed error starts",
+								`${at}: the ${reducer} read of the resumed open met the fence or fallback for "${operation}", ` +
+									"which no bounded reducer's typed error starts",
 							);
 							continue;
 						}
 						const byOperation = (bounds.loads[named] ??= {});
 						const load = (byOperation[operation] ??= { count: 0, bytes: 0, milliseconds: 0 });
-						load.count += met;
-						load.bytes += met * cutBytes;
+						load.count += times;
+						load.bytes += times * cutBytes;
 						load.milliseconds += performance.now() - readStarted;
 					}
 				}
@@ -1915,7 +1995,8 @@ async function hindsightSession(
 			await session.flush();
 			const path = session.getBranch();
 			const after = path.findLastIndex(entry => entry.type === "compaction") + 1;
-			const kept = path[Math.max(after, path.length - 1 - int(48))]!;
+			const kept = cutAtHead ? path.at(-1)! : path[Math.max(after, path.length - 1 - int(48))]!;
+			cutAtHead = false;
 			const entries = session.getEntries();
 			const indexOf = new Map(entries.map((entry, index) => [entry.id, index]));
 			const cut = indexOf.get(kept.id)!;
@@ -2130,7 +2211,12 @@ async function hindsightSession(
 				}
 				records.push({ states: compaction.resume.reducers.states, cut });
 				const memory = decodeReducerState(compaction.resume.reducers, memoryTranscriptReducer.id) as {
-					documents: { refusedUnsure?: number; acceptedUnsure: boolean; pending: { unsure?: true }[] }[];
+					documents: {
+						documentId: string;
+						refusedUnsure?: number;
+						acceptedUnsure: boolean;
+						pending: { unsure?: true }[];
+					}[];
 				};
 				const refusedUnsure = memory.documents.some(document => document.refusedUnsure !== undefined);
 				const acceptedUnsure = memory.documents.some(document => document.acceptedUnsure);
@@ -2142,6 +2228,15 @@ async function hindsightSession(
 					bounds.unsure.records++;
 					unsureSession = true;
 				}
+				if (pendingUnsure) cases.pendingDoubtAtCut++;
+				if (refusedUnsure) cases.acceptedDoubtAtCut++;
+				const doubted = new Set(
+					memory.documents
+						.filter(document => document.refusedUnsure !== undefined)
+						.map(document => document.documentId),
+				);
+				if ([...doubtedBefore].some(documentId => !doubted.has(documentId))) cases.doubtsCleared++;
+				doubtedBefore = doubted;
 				const cardTimes = compaction.resume.reducers.states["pi-envoy.card-times"];
 				if (cardTimes !== undefined) {
 					const { rows } = decodeReducerState(compaction.resume.reducers, "pi-envoy.card-times") as {
@@ -2219,12 +2314,21 @@ async function hindsightSession(
 			if (next() < 0.2) sideEntry();
 			if (sinceCompaction >= compactEvery) await compact(false);
 		}
+		// A session that ends on an accepted doubt no later union ends.
+		if (
+			refusingBank &&
+			finishUnfinished() &&
+			resendRefused(appendDocumentId(session.getSessionId(), scope), "sent")
+		) {
+			await compact(false);
+		}
 		if (plugins && newest) await compareLedgerRestore(newest, `seed ${seed} at the head`);
 		if (newest) {
 			const kept = session.getEntry(newest.firstKeptEntryId);
 			await resumedOpen(`seed ${seed} at the head`, (kept && storedSessionLine(kept)?.start) ?? 0);
 		}
 		if (unsureSession) bounds.unsure.sessions++;
+		if (doubtedBefore.size > 0) cases.doubtsAtSessionEnd++;
 		if (rebuilds.length > 0) {
 			console.log(
 				`REBUILDS seed ${seed}`,
@@ -2423,6 +2527,11 @@ describe("a record built on the previous record", () => {
 			heldAssistantText: 0,
 			heldAssistantBeforeUser: 0,
 			refusalsPast16: 0,
+			doubtfulClaims: 0,
+			pendingDoubtAtCut: 0,
+			acceptedDoubtAtCut: 0,
+			doubtsCleared: 0,
+			doubtsAtSessionEnd: 0,
 		};
 		const failures: string[] = [];
 		try {
