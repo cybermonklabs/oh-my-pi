@@ -530,18 +530,6 @@ export class ModelRegistry {
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
-	// The hydrated roster of a credential-scoped provider that a runtime registration moved to another
-	// endpoint. Unloading the registration puts it back: reading that cache again needs the resolved
-	// credential, which a synchronous unload cannot wait for.
-	#displacedCredentialRosters = new Map<
-		string,
-		{
-			models: Model<Api>[];
-			authoritative: boolean;
-			state: ProviderDiscoveryState | undefined;
-			configMtime: number | null;
-		}
-	>();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
 	#catalogMetrics = new CatalogMetricsIndex();
@@ -618,6 +606,8 @@ export class ModelRegistry {
 	/** Each cooling route's cooldown ({@link SelectorCooldown}); the model router writes them (`model-router.ts`). */
 	#suppressedSelectors: Map<string, SelectorCooldown> = new Map();
 	#backgroundRefresh?: Promise<void>;
+	/** Account rosters that unloads read again from the cache (`#rereadAccountRoster`). */
+	#accountRosterReads?: Promise<void>;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
 	/** Waiter armed before the initial background refresh starts (CLI kicks it off after the session is built, #10048). */
@@ -1223,9 +1213,11 @@ export class ModelRegistry {
 	 * immediately after session creation can otherwise observe a partial
 	 * catalog before discovery-backed providers have populated `#models`.
 	 * Awaiting the tracked promise ensures the response reflects every
-	 * configured provider once the initial background refresh resolves.
+	 * configured provider once the initial background refresh resolves. It
+	 * also waits for the account roster that an unload reads again from the
+	 * cache (`#rereadAccountRoster`).
 	 *
-	 * No-op when no refresh is in flight (`#backgroundRefresh` cleared in the
+	 * No-op when nothing is in flight (`#backgroundRefresh` cleared in the
 	 * `finally` of `refreshInBackground` on completion). Resolves immediately
 	 * in that case so already-warm sessions are unaffected. Discovery errors
 	 * remain swallowed by `refreshInBackground`'s existing `.catch`.
@@ -1234,6 +1226,9 @@ export class ModelRegistry {
 		if (this.#owner) return this.#owner.awaitBackgroundRefresh();
 		if (this.#backgroundRefresh) {
 			await this.#backgroundRefresh;
+		}
+		if (this.#accountRosterReads) {
+			await this.#accountRosterReads;
 		}
 	}
 
@@ -4933,7 +4928,9 @@ export class ModelRegistry {
 		return this.authStorage.credentials.hasSubscription(model.provider);
 	}
 
-	#clearRuntimeProviderState(providerName: string): void {
+	/** Returns whether the registration had moved a credential-scoped provider's account roster. */
+	#clearRuntimeProviderState(providerName: string): boolean {
+		const accountEndpoint = this.#accountRosterIdentity(providerName);
 		const owner = this.#discoveryOwner(providerName);
 		this.#runtimeProviderApiKeys.delete(providerName);
 		this.#runtimeProviderOverrides.delete(providerName);
@@ -4953,28 +4950,21 @@ export class ModelRegistry {
 		// credential-scoped provider that the registration did not move; discard it
 		// for everyone else, where the slice is the extension's own discovery (or a
 		// non-credential-scoped built-in slice that baked this provider's now-removed
-		// override and must be recomposed). A moved provider's slice holds what the
-		// new endpoint listed: it gives way to the roster the move set aside, unless
-		// the models config changed since that roster was read.
-		const displaced = this.#displacedCredentialRosters.get(providerName);
-		if (displaced || !isCredentialScopedModelCacheProvider(providerName)) {
+		// override and must be recomposed). A moved provider's slice holds what another
+		// endpoint listed; the unload reads the account's list again (`#rereadAccountRoster`).
+		const moved = this.#accountRosterIdentity(providerName) !== accountEndpoint;
+		if (moved || !isCredentialScopedModelCacheProvider(providerName)) {
 			this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 			this.#runtimeAuthoritativeProviders.delete(providerName);
 			this.#providerDiscoveryStates.delete(providerName);
 		}
-		if (displaced) {
-			this.#displacedCredentialRosters.delete(providerName);
-			if (displaced.configMtime === this.#modelsConfigFile.getMtimeMs()) {
-				this.#runtimeDiscoveredModels = [...this.#runtimeDiscoveredModels, ...displaced.models];
-				if (displaced.authoritative) this.#runtimeAuthoritativeProviders.add(providerName);
-				if (displaced.state) this.#providerDiscoveryStates.set(providerName, displaced.state);
-			}
-		}
 		this.#invalidateProviderModelCache(providerName);
 		this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
-		if (this.#owner) return;
-		this.authStorage.keys.removeConfig(providerName);
-		this.authStorage.usage.removeProvider(providerName);
+		if (!this.#owner) {
+			this.authStorage.keys.removeConfig(providerName);
+			this.authStorage.usage.removeProvider(providerName);
+		}
+		return moved;
 	}
 
 	/**
@@ -4989,6 +4979,7 @@ export class ModelRegistry {
 
 	#clearSourceRegistrations(sourceIds: readonly string[]): void {
 		let cleared = false;
+		const moved: string[] = [];
 		for (const sourceId of sourceIds) {
 			unregisterCustomApis(sourceId);
 			unregisterOAuthProviders(sourceId);
@@ -5003,13 +4994,14 @@ export class ModelRegistry {
 					continue;
 				}
 				this.#runtimeProviderSourceByName.delete(providerName);
-				this.#clearRuntimeProviderState(providerName);
+				if (this.#clearRuntimeProviderState(providerName)) moved.push(providerName);
 			}
 			cleared = true;
 		}
 		if (cleared) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 			this.#resumeEndpointRosterRefresh();
+			for (const providerName of moved) this.#rereadAccountRoster(providerName);
 		}
 	}
 
@@ -5033,9 +5025,31 @@ export class ModelRegistry {
 		}
 		unregisterOAuthProvider(providerName);
 		this.#ensureFullSnapshot();
-		this.#clearRuntimeProviderState(providerName);
+		const moved = this.#clearRuntimeProviderState(providerName);
 		this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		this.#resumeEndpointRosterRefresh();
+		if (moved) this.#rereadAccountRoster(providerName);
+	}
+
+	/**
+	 * Reads a credential-scoped provider's account roster from the cache again, in the background, under
+	 * the credential and endpoint it has now: after an unload that moves it back, its roster is that
+	 * account's list at that endpoint, whatever the credential or the models config became meanwhile.
+	 * {@link awaitBackgroundRefresh} waits for it. A mirror gets the roster from its owner.
+	 */
+	#rereadAccountRoster(providerName: string): void {
+		if (this.#owner) return;
+		const read = this.#refreshRuntimeDiscoveries("offline", new Set([providerName])).catch(error => {
+			logger.warn("reading an account's model list again failed", {
+				provider: providerName,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+		const reads = Promise.all([this.#accountRosterReads, read]).then(() => undefined);
+		this.#accountRosterReads = reads;
+		void reads.finally(() => {
+			if (this.#accountRosterReads === reads) this.#accountRosterReads = undefined;
+		});
 	}
 
 	/**
@@ -5106,14 +5120,6 @@ export class ModelRegistry {
 			!this.#discoverableProviders.some(p => p.provider === providerName && !p.vendorProtocol);
 		const accountMoved = this.#accountRosterIdentity(providerName) !== accountEndpoint;
 		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced && !accountMoved) return;
-		if (accountMoved && !this.#displacedCredentialRosters.has(providerName)) {
-			this.#displacedCredentialRosters.set(providerName, {
-				models: this.#runtimeDiscoveredModels.filter(model => model.provider === providerName),
-				authoritative: this.#runtimeAuthoritativeProviders.has(providerName),
-				state: this.#providerDiscoveryStates.get(providerName),
-				configMtime: this.#lastStaticLoadMtime,
-			});
-		}
 		this.#dropDiscoveredRoster(providerName);
 		if (this.#hasFullSnapshot) {
 			const providers = new Set([providerName]);

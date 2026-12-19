@@ -177,6 +177,8 @@ describe("ModelRegistry runtime source cleanup", () => {
 		registry.registerProvider(provider, { baseUrl: "https://gateway.example.com/v1" }, sourceId);
 		expect(registry.find(provider, cachedModel.id)).toBeUndefined();
 		registry.clearSourceRegistrations(sourceId);
+		// The unload reads the account's list from the cache again, in the background.
+		await registry.awaitBackgroundRefresh();
 
 		expect(registry.getAvailable().some(model => model.provider === provider && model.id === cachedModel.id)).toBe(
 			true,
@@ -277,6 +279,70 @@ describe("ModelRegistry runtime source cleanup", () => {
 			} finally {
 				release.resolve();
 			}
+		});
+
+		const offline: FetchImpl = async input => {
+			throw new Error(`Unexpected request: ${String(input)}`);
+		};
+
+		/** A registry that loaded the account roster cached for `apiKey`, holding `cachedModel`. */
+		async function hydratedAccount(tempDir: TempDir, modelsPath = tempDir.join("models.yml")) {
+			const cachedModel = accountModel("cached-credential-model");
+			writeModelCache(
+				resolveModelCacheProviderId(provider, { apiKey }),
+				Date.now(),
+				[cachedModel],
+				true,
+				"",
+				tempDir.join("models.db"),
+			);
+			authStorage.keys.setRuntime(provider, apiKey);
+			const registry = new ModelRegistry(authStorage, modelsPath, { fetch: offline });
+			await registry.hydrateCredentialScopedModelCaches();
+			expect(registry.find(provider, cachedModel.id)).toBeDefined();
+			return { registry, cachedModel };
+		}
+
+		for (const change of ["a login to another account", "a logout", "no credential change"] as const) {
+			test(`unloading reads the account roster of the credential in use, after ${change}`, async () => {
+				using tempDir = TempDir.createSync("@omp-model-registry-move-account-");
+				const { registry, cachedModel } = await hydratedAccount(tempDir);
+				registry.registerProvider(provider, { baseUrl: gateway }, sourceId);
+				if (change !== "no credential change") {
+					authStorage.keys.setRuntime(provider, change === "a logout" ? "" : "opencode-go-other-key");
+					// A login or a logout refreshes the provider.
+					await registry.refreshProvider(provider, "offline");
+				}
+				registry.clearSourceRegistrations(sourceId);
+				await registry.awaitBackgroundRefresh();
+				expect(registry.find(provider, cachedModel.id) !== undefined).toBe(change === "no credential change");
+			});
+		}
+
+		test("unloading after an unrelated models config edit gives the account roster back", async () => {
+			using tempDir = TempDir.createSync("@omp-model-registry-move-edit-");
+			const modelsPath = tempDir.join("models.json");
+			const { registry, cachedModel } = await hydratedAccount(tempDir, modelsPath);
+			registry.registerProvider(provider, { baseUrl: gateway }, sourceId);
+			await fs.writeFile(modelsPath, JSON.stringify({ providers: { zai: { headers: { "x-team": "a" } } } }));
+			registry.clearSourceRegistrations(sourceId);
+			await registry.awaitBackgroundRefresh();
+			expect(registry.find(provider, cachedModel.id)).toBeDefined();
+		});
+
+		test("a handoff to another extension at the same endpoint keeps the account roster hidden", async () => {
+			using tempDir = TempDir.createSync("@omp-model-registry-move-handoff-");
+			const { registry, cachedModel } = await hydratedAccount(tempDir);
+			registry.registerProvider(provider, { baseUrl: gateway }, "ext://a");
+			expect(registry.find(provider, cachedModel.id)).toBeUndefined();
+			registry.registerProvider(provider, { baseUrl: gateway }, "ext://b");
+			expect(registry.find(provider, cachedModel.id)).toBeUndefined();
+			registry.clearSourceRegistrations("ext://a");
+			await registry.awaitBackgroundRefresh();
+			expect(registry.find(provider, cachedModel.id)).toBeUndefined();
+			registry.clearSourceRegistrations("ext://b");
+			await registry.awaitBackgroundRefresh();
+			expect(registry.find(provider, cachedModel.id)).toBeDefined();
 		});
 	});
 
