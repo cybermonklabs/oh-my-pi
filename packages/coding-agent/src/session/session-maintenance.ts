@@ -2745,26 +2745,26 @@ export class SessionMaintenance {
 		this.cancelSpeculation();
 		const model = this.#model;
 		if (!model) throw new Error("No model selected for handoff");
-		const manager = this.#host.sessionManager;
-		const settings = resolveMethodSettings(this.#compactionSettings, "handoff");
-		let entries = this.#heldCompactionBranch(settings, model) ?? (await this.#compactionBranch(settings, model));
-		let messageCount = entries.filter(e => e.type === "message").length;
-		// Under two messages from the cut on, the messages before it decide.
-		if (messageCount < 2 && !manager.isHistoryLoaded()) {
-			await manager.loadHistory(HANDOFF_MESSAGE_COUNT);
-			entries = manager.getBranch();
-			messageCount = entries.filter(e => e.type === "message").length;
-		}
-		// Another compaction can start while the branch above is read.
-		if (this.isCompacting) throw new Error("Compaction already in progress");
-		if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
-		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
-		if (!preparation) throw new Error("Nothing to hand off (already compacted)");
+		// The claim comes before any await: a prompt sent in the same tick waits for the commit (`isCompacting`).
 		const cleanup = Promise.withResolvers<void>();
 		this.#handoffCleanup = cleanup.promise;
 		const handoffAbortController = new AbortController();
 		this.#handoffAbortController = handoffAbortController;
 		try {
+			const manager = this.#host.sessionManager;
+			const settings = resolveMethodSettings(this.#compactionSettings, "handoff");
+			let entries = this.#heldCompactionBranch(settings, model) ?? (await this.#compactionBranch(settings, model));
+			let messageCount = entries.filter(e => e.type === "message").length;
+			// Under two messages from the cut on, the messages before it decide.
+			if (messageCount < 2 && !manager.isHistoryLoaded()) {
+				await manager.loadHistory(HANDOFF_MESSAGE_COUNT);
+				entries = manager.getBranch();
+				messageCount = entries.filter(e => e.type === "message").length;
+			}
+			if (handoffAbortController.signal.aborted) return undefined;
+			if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
+			const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
+			if (!preparation) throw new Error("Nothing to hand off (already compacted)");
 			const result = await this.#host.generateHandoffDocument(customInstructions, options);
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);

@@ -369,6 +369,8 @@ export interface ToolSession {
 				SessionManager,
 				| "getSessionId"
 				| "getLeafId"
+				| "isHistoryLoaded"
+				| "getLoadedBranch"
 				| "appendModelUsage"
 				| "getArtifactContent"
 				| "getStorage"

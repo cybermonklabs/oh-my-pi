@@ -63,7 +63,11 @@ export interface StreamGuardsHost {
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
 	/** Continues the agent loop as a run of the session's own, which ends what that run prepared with it. */
 	continueAgent(): Promise<void>;
-	discardAssistantTurn(message: AssistantMessage): void;
+	/**
+	 * Drops `message`'s turn from the live context and the stored branch (`TurnRecovery.discardAssistantTurn`); false,
+	 * with nothing dropped, where the session changed or `current()` turned false while it read older entries.
+	 */
+	discardAssistantTurn(message: AssistantMessage, current: () => boolean): Promise<boolean>;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -297,17 +301,18 @@ export class LoopGuards {
 		this.#host.agent.abort(GEMINI_HEADER_INTERRUPT_REASON);
 		const generation = this.#host.promptGeneration();
 		this.#host.schedulePostPromptTask(async signal => {
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
+			const current = () =>
+				!signal.aborted && !this.#host.isDisposed() && this.#host.promptGeneration() === generation;
+			if (!current()) return;
 			await this.#host.agent.waitForIdle();
-			// The discard finds the turn's entry on the whole stored branch: the entries before the newest compaction's
-			// cut are read first.
-			if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
+			if (!current()) return;
 			const aborted = this.#host.agent.state.messages.findLast(
 				(message): message is AssistantMessage =>
 					message.role === "assistant" && message.timestamp === targetTimestamp,
 			);
-			if (aborted) this.#host.discardAssistantTurn(aborted);
+			if (aborted && !(await this.#host.discardAssistantTurn(aborted, current))) return;
+			// The drop may have read the entries before the cut: the prompt can have moved on during that await.
+			if (!current()) return;
 			const content = prompt.render(geminiToolReminderTemplate, { count: headerCount });
 			const details = { headers: headerCount };
 			const reminder: CustomMessage = {

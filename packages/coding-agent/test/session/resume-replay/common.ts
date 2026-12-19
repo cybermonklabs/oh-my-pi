@@ -119,7 +119,8 @@ export function guardNetwork(): void {
 	spyOn(tls, "connect").mockImplementation(refuseSocket("tls.connect"));
 	spyOn(Bun, "connect").mockImplementation(refuseSocket("Bun.connect"));
 	spyOn(dgram, "createSocket").mockImplementation(refuseSocket("dgram.createSocket"));
-	spyOn(dns, "lookup").mockImplementation(refuseSocket("dns.lookup"));
+	// The refusal throws before any caller could read `dns.lookup`'s promisified form.
+	spyOn(dns, "lookup").mockImplementation(refuseSocket("dns.lookup") as unknown as typeof dns.lookup);
 	spyOn(dns.promises, "lookup").mockImplementation(refuseSocket("dns.promises.lookup"));
 	spyOn(Bun.dns, "lookup").mockImplementation(refuseSocket("Bun.dns.lookup"));
 	globalThis.WebSocket = class {

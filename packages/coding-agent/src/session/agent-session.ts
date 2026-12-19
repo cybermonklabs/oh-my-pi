@@ -793,6 +793,11 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+/**
+ * The {@link SessionManager.historyFallbacks} reason of a keyed side conversation's read of the entries before the cut,
+ * where the entries held hold no conversation entry: its base, the branch's newest, lies before the cut.
+ */
+const SIDE_CONVERSATION_BASE_BEFORE_CUT = "find a side conversation's base before the cut";
 
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -4278,7 +4283,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#endInFlight(epoch);
 				}
 			},
-			discardAssistantTurn: message => this.#recovery.discardAssistantTurn(message),
+			discardAssistantTurn: (message, current) => this.#recovery.discardAssistantTurn(message, current),
 		};
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
@@ -11494,7 +11499,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt compact");
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt compact");
 			return this.#maintenance.compact(customInstructions, options);
 		});
 	}
@@ -12519,12 +12524,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * continuation. Both then wait for the continuation's end and report its route stop.
 	 */
 	async #resumeIdle(onAdmitted?: () => void, onScheduled?: () => void): Promise<void> {
-		// The resume marks each cut-off turn it drops by its entry, found on the whole stored branch: the entries before
-		// the newest compaction's cut are read first.
-		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
+		const prompt = await this.#recovery.prepareResume();
 		// The resume's runs start after this point.
 		const firstRun = this.#runCount + 1;
-		const prompt = this.#recovery.prepareResume();
 		if (!prompt) {
 			// A handoff or full compaction can leave only the summary: it carries the
 			// summarized requests, so it is a conversation the directive can resume.
@@ -18618,7 +18620,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt handoff");
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt handoff");
 			// A handoff is an operation of its own (`refusal-scope.ts`); its side request reads this scope.
 			return runInRefusalScope(() => this.#maintenance.handoff(customInstructions, options));
 		});
@@ -19578,15 +19580,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? `${cacheSessionId}:side:${args.topicId === undefined ? `conversation:${args.conversationKey}` : `topic:${args.topicId}`}`
 			: undefined;
 		// A keyed conversation's base is the newest conversation entry of the branch ({@link #buildEphemeralSnapshot}). A
-		// session read from its newest compaction on holds the branch from the cut on, the branch's newest part: when
-		// that part holds a conversation entry, the newest of them is the branch's, and only when it holds none are the
-		// entries before the cut read first.
+		// session read from its newest compaction on holds the branch's newest part (`SessionManager.getLoadedBranch`):
+		// when that part holds a conversation entry, the newest of them is the branch's, and only when it holds none are
+		// the entries before the cut read first.
 		if (
 			noticesKey !== undefined &&
 			this.sessionManager.isHistoryLoaded?.() === false &&
-			!this.sessionManager.getBranchFromCut().some(movesConversation)
+			!this.sessionManager.getLoadedBranch().some(movesConversation)
 		) {
-			await this.sessionManager.loadHistory();
+			await this.sessionManager.loadHistory(SIDE_CONVERSATION_BASE_BEFORE_CUT);
 			assertChosenTurnReady();
 		}
 		const snapshot = this.#buildEphemeralSnapshot(
@@ -19863,11 +19865,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const baseLastMessage = messages.at(-1);
 		// A reopened session tells the base by its newest conversation entry (entries that hold no message, such as the
 		// exit marker a closing process appends, do not move it); a reply still streaming is no entry yet. Before the
-		// history is read, the branch from the cut on holds it (`#runEphemeralTurn` reads the history otherwise).
+		// history is read, the entries held hold it (`#runEphemeralTurn` reads the history otherwise).
 		const baseEntryId =
 			keyed && !streamingBase
 				? ((this.sessionManager.isHistoryLoaded?.() === false
-						? this.sessionManager.getBranchFromCut()
+						? this.sessionManager.getLoadedBranch()
 						: this.sessionManager.getBranchView()
 					).findLast(movesConversation)?.id ?? null)
 				: undefined;

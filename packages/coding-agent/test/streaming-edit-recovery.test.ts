@@ -71,7 +71,7 @@ function createHarness(opts: RecoveryHarnessOptions = {}): RecoveryHarness {
 		continueAgent: async () => {
 			continueCount++;
 		},
-		discardAssistantTurn() {},
+		discardAssistantTurn: async () => true,
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
 }

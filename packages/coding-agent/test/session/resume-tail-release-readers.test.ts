@@ -284,9 +284,11 @@ const TIMINGS: Record<string, true> = { duration: true, ttft: true };
 
 /**
  * What a recovery left of the stored session: the shape of every entry, the newest entries whole but for their
- * {@link TIMINGS}, and the leaf.
+ * {@link TIMINGS}, and the leaf. It lists every entry, so it reads the entries before the cut first: a recovery reads
+ * them only where it needs them.
  */
-function storedOutcome(manager: SessionManager): unknown {
+async function storedOutcome(manager: SessionManager): Promise<unknown> {
+	await manager.loadHistory();
 	const entries = manager.getEntries();
 	const newest = JSON.parse(
 		JSON.stringify(entries.slice(-6), (key, value) => (Object.hasOwn(TIMINGS, key) ? undefined : value)),
@@ -368,8 +370,8 @@ function proofsUnlikeStoredLines(entries: readonly SessionEntry[], bytes: Uint8A
 }
 
 /** {@link storedOutcome} and the model requests of a run on an `AgentSession`, as JSON. */
-function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): string {
-	return JSON.stringify({ stored: storedOutcome(manager), requests });
+async function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): Promise<string> {
+	return JSON.stringify({ stored: await storedOutcome(manager), requests });
 }
 
 /**
@@ -898,8 +900,9 @@ describe("release readers after a partial resume", () => {
 		});
 	}, 120_000);
 
-	// The recoveries find a turn's entry, and the marks that name it, on the whole stored branch, and copy the rows
-	// after a dropped turn, a compaction among them. Each read the history first: a whole-branch walk met the fence.
+	// The recoveries find a turn's entry, and the marks that name it, among the entries held, and copy the rows after a
+	// dropped turn, a compaction among them: the copy of a compaction reads the whole branch, so a drop reads the history
+	// first; the drop's mark (`recordDroppedTurn`) copies nothing and reads none.
 	it.each(Object.keys(DROPS))(
 		"%s changes the stored session as after a full resume",
 		async drop => {
@@ -920,15 +923,15 @@ describe("release readers after a partial resume", () => {
 			const [partial, full] = await onBothManagers(f, async manager => {
 				const turn = storedMessage(manager, failed) as AssistantMessage;
 				await DROPS[drop]!(manager, storedMessage(manager, prompt), turn);
-				return JSON.stringify(storedOutcome(manager));
+				return JSON.stringify(await storedOutcome(manager));
 			});
 			expect(partial).toBe(full);
 		},
 		120_000,
 	);
 
-	// Retry finds the failed turn's entry, its marks, or the reply whose calls it runs again, on the whole stored
-	// branch; it reads the history first, as a whole-branch walk met the fence.
+	// Retry finds the failed turn's entry, its marks, or the reply whose calls it runs again, among the entries held,
+	// where a full resume finds them on the whole stored branch.
 	it.each(Object.keys(RETRY_TAILS))(
 		"retries %s as after a full resume",
 		async tail => {
@@ -937,7 +940,7 @@ describe("release readers after a partial resume", () => {
 			const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
 				const retried = await session.retry();
 				await session.waitForIdle();
-				return { retried, requests: requests.length, outcome: sessionOutcome(manager, requests) };
+				return { retried, requests: requests.length, outcome: await sessionOutcome(manager, requests) };
 			});
 			expect(partial.result.outcome).toBe(full.result.outcome);
 			expect(partial.result).toMatchObject({ retried: true, requests: 1 });
@@ -945,8 +948,8 @@ describe("release readers after a partial resume", () => {
 		120_000,
 	);
 
-	// A resume of a turn cut off before any output marks the cut-off turn it drops by its entry, found on the whole
-	// stored branch; it reads the history first, as a whole-branch walk met the fence.
+	// A resume of a turn cut off before any output marks the cut-off turn it drops by its entry, found among the entries
+	// held, where a full resume finds it on the whole stored branch.
 	it("resumes a cut-off turn as after a full resume", async () => {
 		using dir = TempDir.createSync("@omp-resume-release-cut-off-");
 		const f = await generateCompactedSession(dir.path(), {
@@ -958,7 +961,7 @@ describe("release readers after a partial resume", () => {
 		const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
 			await session.resume();
 			await session.waitForIdle();
-			return { requests: requests.length, outcome: sessionOutcome(manager, requests) };
+			return { requests: requests.length, outcome: await sessionOutcome(manager, requests) };
 		});
 		expect(partial.result.outcome).toBe(full.result.outcome);
 		expect(partial.result.requests).toBe(1);
@@ -978,7 +981,7 @@ describe("release readers after a partial resume", () => {
 					await session.prompt("rewind with the findings");
 					await session.waitForIdle();
 					expect(session.getLastCompletedRewind()?.report).toBe("the findings");
-					return { requests: requests.length, outcome: sessionOutcome(manager, requests) };
+					return { requests: requests.length, outcome: await sessionOutcome(manager, requests) };
 				},
 				{
 					options: {
@@ -999,8 +1002,8 @@ describe("release readers after a partial resume", () => {
 	);
 
 	// A keyed `/btw` turn names the branch's newest conversation entry as its base; a reopened session's saved notices
-	// replay only on the same base. The branch from the cut on gives that entry when it holds one, with no history read;
-	// when it holds none, the history is read first. A whole-branch walk met the fence.
+	// replay only on the same base. The entries held give that entry when they hold one, with no history read; when
+	// they hold none, the history is read first. A whole-branch walk met the fence.
 	it.each(Object.keys(BTW_BASES))(
 		"bases a /btw topic on the newest conversation entry %s as a full resume does",
 		async base => {
@@ -1081,8 +1084,7 @@ describe("release readers after a partial resume", () => {
 	}, 120_000);
 
 	// The Gemini loop guard aborts a planning runaway and discards the aborted turn, finding its entry and the rows after
-	// it on the whole stored branch, then sends a reminder; it reads the history first, as a whole-branch walk met the
-	// fence and the reminder never went.
+	// it among the entries held, where a full resume finds them on the whole stored branch, then sends a reminder.
 	it("discards a Gemini planning runaway as after a full resume", async () => {
 		using dir = TempDir.createSync("@omp-resume-release-gemini-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
@@ -1117,7 +1119,7 @@ describe("release readers after a partial resume", () => {
 					await session.waitForIdle();
 					// The runaway was interrupted, and the reminder's continuation answered.
 					expect(calls).toBe(2);
-					return sessionOutcome(manager, []);
+					return await sessionOutcome(manager, []);
 				} finally {
 					await session.dispose();
 				}
@@ -1158,9 +1160,9 @@ describe("release readers after a partial resume", () => {
 	);
 
 	// A compaction an embedder appends through the public `SessionManager` while a retried turn runs can move the newest
-	// cut past an entry a recovery searches for: the failed turn's, its pending error's, a kept turn's. The recovery
-	// then reads the history and finds the entry on the whole branch, as a full open does, and writes the same mark.
-	// Without such a compaction it reads no history.
+	// cut past an entry a recovery searches for: the failed turn's, its pending error's, a kept turn's. The session still
+	// holds that entry, as it holds every entry this process appended: the recovery finds it there, as a full open finds
+	// it on the whole branch, writes the same mark, and reads no history.
 	it.each(Object.keys(RETRY_COMPACTIONS))(
 		"marks the stored turns past a public compaction %s as after a full resume, retry on",
 		async kind => {
@@ -1193,7 +1195,7 @@ describe("release readers after a partial resume", () => {
 			);
 			expect(partial.stored).toBe(full.stored);
 			expect(partial.result).toBe(full.result);
-			expect(partial).toMatchObject({ fences: 0, loaded: compact });
+			expect(partial).toMatchObject({ fences: 0, loaded: false });
 			expect(full.stored).toContain(mark);
 		},
 		120_000,
@@ -1223,8 +1225,8 @@ describe("release readers after a partial resume", () => {
 	}, 120_000);
 
 	// A compaction appended at the empty reply's turn end, kept from an entry after it, puts the cut past the reply and
-	// its prompt: the discard reads the history and moves the branch back past them on the whole branch, as a full
-	// open does.
+	// its prompt. The session still holds both, as it holds every entry this process appended: the discard finds them
+	// there and moves the branch back past them, as a full open does on the whole branch, with no history read.
 	it("discards an accepted empty stop past a public compaction as after a full resume, retry on", async () => {
 		using dir = TempDir.createSync("@omp-resume-release-empty-stop-compaction-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
@@ -1253,14 +1255,14 @@ describe("release readers after a partial resume", () => {
 		);
 		expect(partial.stored).toBe(full.stored);
 		expect(partial.result).toBe(full.result);
-		expect(partial).toMatchObject({ fences: 0, loaded: compact });
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
 		expect(full.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
 
 	// A public compaction whose cut is the accepted empty reply itself. The reply is then the first entry of the newest
-	// part and its parent, the prompt, lies before the cut: the case above cuts at a custom entry after the reply, so the
-	// reply is not in the newest part at all and the `replyIndex(newest) > 0` guard of
-	// `#discardAcceptedTerminalEmptyStop` is never what decides.
+	// part and its parent, the prompt, lies before that cut, where the case above cuts at a custom entry after the reply.
+	// The prompt is still held, so the discard's check of the reply's parent (`#discardAcceptedTerminalEmptyStop`) finds
+	// it and reads no history.
 	it("discards an accepted empty stop that a public compaction keeps from, as after a full resume, retry on", async () => {
 		using dir = TempDir.createSync("@omp-resume-release-empty-reply-cut-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
@@ -1294,13 +1296,13 @@ describe("release readers after a partial resume", () => {
 		expect(cutKinds).toEqual(["assistant", "assistant"]);
 		expect(partial.stored).toBe(full.stored);
 		expect(partial.result).toBe(full.result);
-		expect(partial).toMatchObject({ fences: 0, loaded: true });
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
 		expect(full.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
 
 	// Two failed turns the live context keeps, a public compaction between them. The first lies before the cut, the
-	// second after it: the newest part holds one of the two kept turns, so the `held.every(...)` guard of
-	// `#continuedStamps` is what decides. The cases above keep one failed turn.
+	// second after it: the newest part holds one of the two kept turns, and the entries held hold both, so
+	// `#continuedStamps` stamps both with no history read. The cases above keep one failed turn.
 	it("stamps two kept turns that a public compaction splits as after a full resume, retry on", async () => {
 		using dir = TempDir.createSync("@omp-resume-release-split-kept-turns-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
@@ -1336,7 +1338,7 @@ describe("release readers after a partial resume", () => {
 		);
 		expect(partial.stored).toBe(full.stored);
 		expect(partial.result).toBe(full.result);
-		expect(partial).toMatchObject({ fences: 0, loaded: true });
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
 		// Both failed turns were stamped continued and recovered in the full run (a stamp shows twice: in the entry the
 		// reopen patched and in the `entry_patch` record that names it).
 		expect((full.stored!.match(/"continued":true/g) ?? []).length).toBe(4);
@@ -1412,7 +1414,7 @@ describe("release readers after a partial resume", () => {
 		});
 
 		// A failed request walks the turn to a route of another family and drops the failed turn, finding its entry and
-		// the rows after it on the whole stored branch; it reads the history first, as a whole-branch walk met the fence.
+		// the rows after it among the entries held, where a full resume finds them on the whole stored branch.
 		it("drops the failed turn and walks to the next route as after a full resume", async () => {
 			using dir = TempDir.createSync("@omp-resume-release-refusal-");
 			await Bun.write(path.join(dir.path(), "models.yml"), REFUSAL_MODELS_YML);
@@ -1468,7 +1470,7 @@ describe("release readers after a partial resume", () => {
 						await session.prompt("Review this change");
 						await session.waitForIdle();
 						expect(requested).toEqual([gatewayRoute, sonnetRoute]);
-						return sessionOutcome(manager, requested);
+						return await sessionOutcome(manager, requested);
 					} finally {
 						await session.dispose();
 					}

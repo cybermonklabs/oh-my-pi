@@ -1134,15 +1134,16 @@ it.skipIf(!EXPORT)(
 					// settle, then the available-commands report. Then the `get_state` the Legion stream sends at startup
 					// (`readRpcPromptState`): the stored prompt applied, and each session reader its answer holds.
 					enter("rpc-startup");
-					const goals = new RpcGoalController(session, () => {});
+					const rpcSession = session;
+					const goals = new RpcGoalController(rpcSession, () => {});
 					await bounded(
 						"rpc-startup",
 						goals.reconcile().then(() => goals.settled()),
 					);
-					await bounded("rpc-startup", buildAvailableSlashCommands(session));
+					await bounded("rpc-startup", buildAvailableSlashCommands(rpcSession));
 					await bounded(
 						"rpc-startup",
-						goals.settled().then(() => readRpcPromptState(session)),
+						goals.settled().then(() => readRpcPromptState(rpcSession)),
 					);
 					void [
 						session.getQueuedMessages(),

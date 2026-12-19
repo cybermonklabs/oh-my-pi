@@ -212,6 +212,64 @@ describe("AgentSession handoff", () => {
 		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Continue from handoff");
 	});
 
+	// If this regresses, a prompt sent in the same tick as a handoff reaches the model before the handoff claims its
+	// place, and never sees the handoff document.
+	it("holds a prompt sent in the same tick as a manual handoff until the handoff commits", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<string>();
+		const mock = createMockModel({ responses: [{ content: ["post-handoff answer"] }] });
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => {
+			started.resolve();
+			return finish.promise;
+		});
+
+		const handoff = session.handoff();
+		const prompt = session.prompt("next task");
+		await started.promise;
+		for (let tick = 0; tick < 50; tick++) await Promise.resolve();
+		expect(mock.calls).toHaveLength(0);
+
+		finish.resolve("## Goal\nContinue from handoff");
+		await handoff;
+		await prompt;
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Continue from handoff");
+	});
+
+	// If this regresses, a prompt sent in the same tick as a manual compaction reaches the model before the compaction
+	// claims its place, and never sees the summary.
+	it("holds a prompt sent in the same tick as a manual compaction until the compaction commits", async () => {
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const mock = createMockModel({ responses: [{ content: ["post-compaction answer"] }] });
+		session.agent.streamFn = mock.stream;
+		session.agent.getApiKey = () => "test-key";
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			started.resolve();
+			await finish.promise;
+			return {
+				summary: "Summary from the manual compaction",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			};
+		});
+
+		const compaction = session.compact();
+		const prompt = session.prompt("next task");
+		await started.promise;
+		for (let tick = 0; tick < 50; tick++) await Promise.resolve();
+		expect(mock.calls).toHaveLength(0);
+
+		finish.resolve();
+		await compaction;
+		await prompt;
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Summary from the manual compaction");
+	});
+
 	it("releases a waiting prompt when manual handoff fails", async () => {
 		const started = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<string>();

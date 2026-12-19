@@ -340,7 +340,7 @@ it.skipIf(!EXPORT)(
 			for (let index = path.length - 1; index >= 0; index--) {
 				const candidate = path[index]!;
 				if (candidate.type !== "compaction") continue;
-				const record = readResumeRecord(candidate, sessionId, { sessionId, rules: plugins.rules });
+				const record = readResumeRecord(candidate, sessionId, { rules: plugins.rules });
 				if (!record || !(now >= record.builtAt)) continue;
 				const start = held.findIndex(entry => entry.id === record.cutEntryId);
 				if (start === -1) continue;

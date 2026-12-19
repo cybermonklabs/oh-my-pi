@@ -14,6 +14,8 @@ import newContextDescription from "../prompts/tools/new-context.md" with { type:
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	type ContextNotesEntry,
+	type ContextNotesRevision,
+	contextNotesEntriesRead,
 	getContextNotes,
 	MAX_CONTEXT_NOTES_BYTES,
 } from "../session/context-notes";
@@ -41,6 +43,34 @@ export interface NewContextToolDetails {
 }
 
 type ExperimentalContextSessionManager = NonNullable<ToolSession["sessionManager"]>;
+
+/** The `SessionManager.historyFallbacks` reason of a notebook read whose revision may lie before the cut. */
+const CONTEXT_NOTES_BEFORE_CUT = "read the context notes before the cut";
+
+/**
+ * The current branch's notebook revision ({@link getContextNotes}). Of a session read from its newest compaction on,
+ * the entries the manager holds give it where the walk back stops among them (at a valid revision or a reset
+ * boundary); else the entries before the cut are read first.
+ */
+async function branchContextNotes(
+	manager: ExperimentalContextSessionManager,
+): Promise<ContextNotesRevision | undefined> {
+	if (manager.isHistoryLoaded?.() === false && manager.getLoadedBranch) {
+		const held = manager.getLoadedBranch();
+		const oldestRead = contextNotesEntriesRead(held).at(-1);
+		const stopped =
+			(oldestRead !== undefined && getContextNotes([oldestRead]) !== undefined) ||
+			held.some(entry => entry.type === "reset_boundary");
+		if (stopped) return getContextNotes(held);
+		await manager.loadHistory(CONTEXT_NOTES_BEFORE_CUT);
+	}
+	return getContextNotes(manager.getBranch());
+}
+
+/** The leaf of `manager`'s branch, read without walking the branch where the manager can tell it. */
+function branchLeafId(manager: ExperimentalContextSessionManager): string | null | undefined {
+	return manager.getLeafId ? manager.getLeafId() : manager.getBranch().at(-1)?.id;
+}
 
 function resolveExperimentalContextSession(session: ToolSession): ExperimentalContextSessionManager | undefined {
 	if (cfgCompactionExperimentalContextManagement.get(session.settings) !== true || session.isDisposed?.()) {
@@ -110,7 +140,8 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 			throw new ToolError("context_notes text must be a string.");
 		}
 		if (params.text === undefined) {
-			const notes = getContextNotes(manager.getBranch());
+			const notes = await branchContextNotes(manager);
+			throwIfAborted(signal);
 			return {
 				content: [{ type: "text", text: notes?.text ?? "No context notes are stored for this session branch." }],
 				details: notes ? { entryId: notes.entryId, text: notes.text } : { entryId: undefined, text: "" },
@@ -125,7 +156,7 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 		}
 
 		const ownerId = this.session.getSessionId?.();
-		const branchLeafId = manager.getBranch().at(-1)?.id;
+		const leafId = branchLeafId(manager);
 		await manager.ensureOnDisk();
 		throwIfAborted(signal);
 		const currentManager = getExperimentalContextSession(this.session);
@@ -135,7 +166,7 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 			!ownerId ||
 			this.session.getSessionId?.() !== ownerId ||
 			manager.getSessionId?.() !== ownerId ||
-			manager.getBranch().at(-1)?.id !== branchLeafId
+			branchLeafId(manager) !== leafId
 		) {
 			throw new ToolError("Experimental context notes were not saved because the session branch changed.");
 		}
