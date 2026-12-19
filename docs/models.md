@@ -556,9 +556,11 @@ caches still reapply static rows, and returned models pass through variant colla
 At an endpoint redirected away from the provider's own, the fingerprint ends with a listing tag
 that records which seed models the endpoint's listing gated. The static match ignores that tag. A
 seed whose recorded endpoint differs from its current one loses its cached row, and the full merge
-runs. Each row also records whether a successful listing stands behind it (`listed`): a snapshot
-written after a failed fetch keeps the mark of the row before it, and with none it is no list. A
-row from a build without the mark counts as a list when its payload is authoritative.
+runs. Beside each row, the `model_cache_listed` table records whether a successful listing stands
+behind it: a snapshot written after a failed fetch keeps the mark of the row before it, and with
+none it is no list. An older build rewrites only the row, so it cannot erase the mark. A row without
+a mark, or whose "no list" mark names a payload another build has since replaced, counts as a list
+when its payload is authoritative.
 The model-manager default cache TTL is two hours (individual providers can override it);
 non-authoritative snapshots use a five-minute retry interval.
 

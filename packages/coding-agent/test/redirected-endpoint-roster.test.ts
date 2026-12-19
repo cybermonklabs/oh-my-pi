@@ -647,11 +647,52 @@ describe("ModelRegistry runtime discovery", () => {
 					);
 					expect(changes).toBeGreaterThan(0);
 				});
-			/** Makes each cached row look written by a build without the list marker, which leaves that column unset. */
+			/** Makes each cached row look written by a build without the list mark: no mark is left for it. */
 			const clearListMarkers = () =>
 				withCacheDb(db => {
 					const columns = db.query("PRAGMA table_info(model_cache)").all() as { name: string }[];
 					if (columns.some(column => column.name === "listed")) db.run("UPDATE model_cache SET listed = NULL");
+					const tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as {
+						name: string;
+					}[];
+					if (tables.some(table => table.name === "model_cache_listed")) db.run("DELETE FROM model_cache_listed");
+				});
+			/**
+			 * Rewrites each cached listing row as a build without the list mark (7cdd7604) writes it: an
+			 * `INSERT OR REPLACE` that names only its own columns, a later `updated_at`, and the given authority,
+			 * with the seed's row dropped when `dropSeed` (a list without it).
+			 */
+			const rewriteAsOlderBuild = (authoritative: 0 | 1, dropSeed: boolean) =>
+				withCacheDb(db => {
+					const rows = db
+						.query("SELECT * FROM model_cache WHERE instr(static_fingerprint, ':listed:') > 0")
+						.all() as Record<string, string | number>[];
+					expect(rows.length).toBeGreaterThan(0);
+					for (const row of rows) {
+						const models = dropSeed
+							? JSON.stringify(
+									(JSON.parse(String(row.models)) as { id: string }[]).filter(model => model.id !== SEED),
+								)
+							: row.models;
+						db.run(
+							`INSERT OR REPLACE INTO model_cache (
+								provider_id, version, materialization_policy, updated_at, authoritative, static_fingerprint,
+								header_omitted_model_ids, unrestorable_header_model_ids, header_restore_version, models_hash, models
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)`,
+							[
+								row.provider_id,
+								row.version,
+								row.materialization_policy,
+								Number(row.updated_at) + 1,
+								authoritative,
+								row.static_fingerprint,
+								row.header_omitted_model_ids,
+								row.unrestorable_header_model_ids,
+								row.header_restore_version,
+								models,
+							],
+						);
+					}
 				});
 			/** Drops the seed's row from each cached listing snapshot, as builds before 6f6752d8 wrote it after a failed first list. */
 			const dropCachedSeedRows = () =>
@@ -745,6 +786,43 @@ describe("ModelRegistry runtime discovery", () => {
 					});
 				},
 			);
+
+			test.each([
+				["a list without the seed", [OTHER_ROW]],
+				["an empty list", []],
+			] as const)(
+				"after %s, a failed-fetch write by a build without the list mark keeps the seed hidden",
+				async (_, rows) => {
+					const { fetch, state } = seedGateway([...rows]);
+					await newRegistry(fetch).refreshProvider("openai", "online");
+					state.up = false;
+					// The older build's fallback snapshot keeps the list's rows but is not authoritative.
+					rewriteAsOlderBuild(0, false);
+					const restarted = newRegistry(fetch);
+					const atStart = seedState(restarted);
+					await restarted.refreshProvider("openai", "online");
+					expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: seedState(restarted) }).toEqual({
+						asked: 2,
+						atStart: HIDDEN,
+						afterFailure: HIDDEN,
+					});
+				},
+			);
+
+			test("after a failed first list, a list without the seed by a build without the list mark hides it", async () => {
+				const { fetch, state } = seedGateway([OTHER_ROW, SEED_ROW]);
+				state.up = false;
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				rewriteAsOlderBuild(1, true);
+				const restarted = newRegistry(fetch);
+				const atStart = seedState(restarted);
+				await restarted.refreshProvider("openai", "online");
+				expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: seedState(restarted) }).toEqual({
+					asked: 2,
+					atStart: HIDDEN,
+					afterFailure: HIDDEN,
+				});
+			});
 
 			test("a runtime move to an endpoint whose cached list leaves the seed out hides it there before any request", async () => {
 				const fetch = listing({ [OTHER_GATEWAY]: ["gpt-5.6"] });

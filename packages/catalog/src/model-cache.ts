@@ -83,12 +83,9 @@ interface CacheRowMeta {
 	header_omitted_model_ids: string;
 	unrestorable_header_model_ids: string;
 	header_restore_version: number;
-	/**
-	 * 1 when a successful listing wrote `models`, or a later write of the same endpoint carried
-	 * that forward; 0 when no listing has succeeded. Null in rows from builds without the
-	 * column, which count as listed when their payload is authoritative (`rowListed`).
-	 */
-	listed: number | null;
+	/** `model_cache_listed` columns joined onto the payload row (`rowListed`); null when absent. */
+	listed_mark: number | null;
+	listed_payload_updated_at: number | null;
 	/** `model_cache_refresh` columns joined onto the payload row; null when absent. */
 	refresh_payload_updated_at: number | null;
 	refresh_updated_at: number | null;
@@ -106,22 +103,31 @@ interface CacheRow extends CacheRowMeta {
  * keyed by provider. It applies only while `payload_updated_at` still matches
  * the payload row's `updated_at`, so a payload rewritten by another binary
  * silently invalidates it.
+ *
+ * Whether a successful listing stands behind a row lives in `model_cache_listed`, another
+ * side row keyed by provider (`rowListed`). A binary that predates it rewrites the payload row
+ * with `INSERT OR REPLACE` and never touches this table, so its writes cannot erase the mark.
  */
 const CACHE_ROW_FROM = `
 	FROM model_cache m
 	LEFT JOIN model_cache_refresh r ON r.provider_id = m.provider_id
+	LEFT JOIN model_cache_listed l ON l.provider_id = m.provider_id
 	WHERE m.provider_id = ?
 `;
 const CACHE_ROW_REFRESH_COLUMNS = `
 		r.payload_updated_at AS refresh_payload_updated_at,
 		r.updated_at AS refresh_updated_at,
 		r.authoritative AS refresh_authoritative`;
-const SELECT_CACHE_ROW = `SELECT m.*, ${CACHE_ROW_REFRESH_COLUMNS} ${CACHE_ROW_FROM}`;
+const CACHE_ROW_LISTED_COLUMNS = `
+		l.listed AS listed_mark,
+		l.payload_updated_at AS listed_payload_updated_at`;
+const SELECT_CACHE_ROW = `SELECT m.*, ${CACHE_ROW_REFRESH_COLUMNS}, ${CACHE_ROW_LISTED_COLUMNS} ${CACHE_ROW_FROM}`;
 /** Scalar columns plus `models_hash`: validates a memoized parse without reading the multi-MB payload. */
 const SELECT_CACHE_ROW_META = `
 	SELECT m.provider_id, m.version, m.materialization_policy, m.updated_at, m.authoritative,
 		m.static_fingerprint, m.models_hash, m.header_omitted_model_ids,
-		m.unrestorable_header_model_ids, m.header_restore_version, m.listed, ${CACHE_ROW_REFRESH_COLUMNS}
+		m.unrestorable_header_model_ids, m.header_restore_version, ${CACHE_ROW_REFRESH_COLUMNS},
+		${CACHE_ROW_LISTED_COLUMNS}
 	${CACHE_ROW_FROM}
 `;
 
@@ -171,9 +177,9 @@ export interface CacheEntry<TApi extends Api = Api> {
 	 */
 	payloadAuthoritative: boolean;
 	/**
-	 * Whether a successful listing of the endpoint wrote `models` (`CacheRowMeta.listed`): a
-	 * snapshot written after a failed first list is not one. Rows from builds without the
-	 * marker count as listed when their payload is authoritative.
+	 * Whether a successful listing of the endpoint stands behind `models` (`rowListed`): a
+	 * snapshot written after a failed first list is not one. Rows without a mark count as
+	 * listed when their payload is authoritative.
 	 */
 	listed: boolean;
 	updatedAt: number;
@@ -289,7 +295,6 @@ function initializeDb(db: Database): void {
 			unrestorable_header_model_ids TEXT NOT NULL DEFAULT '[]',
 			header_restore_version INTEGER NOT NULL DEFAULT 0,
 			models_hash TEXT NOT NULL DEFAULT '',
-			listed INTEGER,
 			models TEXT NOT NULL
 		)
 	`);
@@ -299,6 +304,15 @@ function initializeDb(db: Database): void {
 			payload_updated_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL,
 			authoritative INTEGER NOT NULL
+		)
+	`);
+	// The list mark (`rowListed`). `payload_updated_at` is the payload row's `updated_at` when the
+	// mark was written; a 0 holds only while it still names that payload.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS model_cache_listed (
+			provider_id TEXT PRIMARY KEY,
+			payload_updated_at INTEGER NOT NULL,
+			listed INTEGER NOT NULL
 		)
 	`);
 	migrateCacheSchema(db);
@@ -484,11 +498,6 @@ function migrateCacheSchema(db: Database): void {
 			// Older binaries rewriting a row via INSERT OR REPLACE reset it to ''.
 			db.run("ALTER TABLE model_cache ADD COLUMN models_hash TEXT NOT NULL DEFAULT ''");
 		}
-		if (!columns.some(column => column.name === "listed")) {
-			// Rows from older binaries keep NULL, as do rows those binaries write later
-			// (their INSERT names its columns), and `rowListed` reads NULL by authority.
-			db.run("ALTER TABLE model_cache ADD COLUMN listed INTEGER");
-		}
 	} finally {
 		stmt.finalize();
 	}
@@ -560,11 +569,7 @@ export function readModelCacheListed(providerId: string, dbPath?: string): boole
 	try {
 		const { resolvedPath, shared } = resolveCacheDb(dbPath);
 		const row = runModelCacheDb(resolvedPath, shared, db =>
-			queryRow<Pick<CacheRowMeta, "version" | "materialization_policy" | "authoritative" | "listed">>(
-				db,
-				"SELECT version, materialization_policy, authoritative, listed FROM model_cache WHERE provider_id = ?",
-				providerId,
-			),
+			queryRow<CacheRowMeta>(db, SELECT_CACHE_ROW_META, providerId),
 		);
 		return (
 			row !== null &&
@@ -682,7 +687,7 @@ function queryRow<T>(db: Database, sql: string, providerId: string): T | null {
 }
 
 /**
- * Whether two rows carry the same payload record (refresh side-row columns
+ * Whether two rows carry the same payload record and list mark (refresh side-row columns
  * excluded). Payloads compare by `models_hash`; rows without one never match.
  */
 function cacheRowsEqual(left: CacheRowMeta, right: CacheRowMeta): boolean {
@@ -695,19 +700,28 @@ function cacheRowsEqual(left: CacheRowMeta, right: CacheRowMeta): boolean {
 		left.header_omitted_model_ids === right.header_omitted_model_ids &&
 		left.unrestorable_header_model_ids === right.unrestorable_header_model_ids &&
 		left.header_restore_version === right.header_restore_version &&
-		left.listed === right.listed &&
+		left.listed_mark === right.listed_mark &&
+		left.listed_payload_updated_at === right.listed_payload_updated_at &&
 		left.models_hash !== "" &&
 		left.models_hash === right.models_hash
 	);
 }
 
 /**
- * Whether a successful listing wrote the row's payload. A row from a build without the marker
- * counts as listed when its payload is authoritative: a fallback snapshot such a build wrote
- * after a failed fetch is not authoritative.
+ * Whether a successful listing stands behind the row, by its `model_cache_listed` mark, which
+ * only this binary's writes set (`writeModelCacheSteps`).
+ * - A 1 holds through every write by a binary without the mark, which rewrites only the payload
+ *   row: the key had a list, and such a write cannot erase it.
+ * - A 0 holds only while it names the row's payload. Once another binary rewrote the payload,
+ *   as with no mark at all, the row counts as listed when its payload is authoritative: only
+ *   a successful listing writes an authoritative payload, and a fallback snapshot is not one.
  */
-function rowListed(row: Pick<CacheRowMeta, "listed" | "authoritative">): boolean {
-	return row.listed === null || row.listed === undefined ? row.authoritative === 1 : row.listed === 1;
+function rowListed(
+	row: Pick<CacheRowMeta, "listed_mark" | "listed_payload_updated_at" | "updated_at" | "authoritative">,
+): boolean {
+	if (row.listed_mark === 1) return true;
+	if (row.listed_mark === 0 && row.listed_payload_updated_at === row.updated_at) return false;
+	return row.authoritative === 1;
 }
 
 /** Effective freshness/authority: the side row wins while it refers to this payload. */
@@ -761,14 +775,14 @@ function parseCacheRow<TApi extends Api>(
 /**
  * Persist a provider snapshot.
  *
- * When the stored payload (models, header provenance, fingerprint, list marker, schema and
+ * When the stored payload (models, header provenance, fingerprint, schema and
  * materialization policy) is byte-identical, the multi-MB row is left alone and
  * only `model_cache_refresh` records the new freshness and authority; a write
  * that changes nothing at all is skipped. Every model persisted here is
  * validated with the reader's own predicate, so a row this writes is never
- * rejected (and deleted) by `readModelCache`. `listed` records whether a successful
- * listing stands behind the snapshot (`CacheEntry.listed`); undefined leaves the marker
- * unset, as a build without it does.
+ * rejected (and deleted) by `readModelCache`. `listed` records in `model_cache_listed`
+ * whether a successful listing stands behind the snapshot (`CacheEntry.listed`); undefined
+ * leaves the mark as it is.
  */
 export function writeModelCache<TApi extends Api>(
 	providerId: string,
@@ -897,7 +911,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 	yield;
 	const policy = materializationPolicy();
 	const authoritativeFlag = authoritative ? 1 : 0;
-	const listedFlag = listed === undefined ? null : listed ? 1 : 0;
+	const listedFlag = listed === undefined ? undefined : listed ? 1 : 0;
 	const serializedHeaderOmitted = JSON.stringify(headerOmittedModelIds);
 	const serializedUnrestorable = JSON.stringify(unrestorableHeaderModelIds);
 	const serializedModels = JSON.stringify(cachedModels);
@@ -917,7 +931,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 			.transaction((): "skipped" | "refreshed" | "written" => {
 				const matchStmt = db.prepare<
 					StoredRowState,
-					[string, number, string, string, string, string, number, string, number | null]
+					[string, number, string, string, string, string, number, string]
 				>(
 					`SELECT m.updated_at, m.authoritative,
 						r.payload_updated_at AS refresh_payload_updated_at,
@@ -927,8 +941,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 					LEFT JOIN model_cache_refresh r ON r.provider_id = m.provider_id
 					WHERE m.provider_id = ? AND m.version = ? AND m.materialization_policy = ?
 						AND m.static_fingerprint = ? AND m.header_omitted_model_ids = ?
-						AND m.unrestorable_header_model_ids = ? AND m.header_restore_version = ? AND m.models_hash = ?
-						AND m.listed IS ?`,
+						AND m.unrestorable_header_model_ids = ? AND m.header_restore_version = ? AND m.models_hash = ?`,
 				);
 				let stored: StoredRowState | null;
 				try {
@@ -941,48 +954,64 @@ function* writeModelCacheSteps<TApi extends Api>(
 						serializedUnrestorable,
 						HEADER_RESTORE_VERSION,
 						modelsHash,
-						listedFlag,
 					);
 				} finally {
 					matchStmt.finalize();
 				}
+				let outcome: "skipped" | "refreshed" | "written";
 				if (stored) {
 					const state = rowState(stored);
-					if (state.updatedAt === updatedAt && state.authoritative === authoritative) return "skipped";
+					if (state.updatedAt === updatedAt && state.authoritative === authoritative) {
+						outcome = "skipped";
+					} else {
+						db.run(
+							`INSERT INTO model_cache_refresh (provider_id, payload_updated_at, updated_at, authoritative)
+							VALUES (?, ?, ?, ?)
+							ON CONFLICT(provider_id) DO UPDATE SET
+								payload_updated_at = excluded.payload_updated_at,
+								updated_at = excluded.updated_at,
+								authoritative = excluded.authoritative`,
+							[providerId, stored.updated_at, updatedAt, authoritativeFlag],
+						);
+						outcome = "refreshed";
+					}
+				} else {
 					db.run(
-						`INSERT INTO model_cache_refresh (provider_id, payload_updated_at, updated_at, authoritative)
-						VALUES (?, ?, ?, ?)
+						`INSERT OR REPLACE INTO model_cache (
+							provider_id, version, materialization_policy, updated_at, authoritative, static_fingerprint,
+							header_omitted_model_ids, unrestorable_header_model_ids,
+							header_restore_version, models_hash, models
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						[
+							providerId,
+							CACHE_SCHEMA_VERSION,
+							policy,
+							updatedAt,
+							authoritativeFlag,
+							staticFingerprint,
+							serializedHeaderOmitted,
+							serializedUnrestorable,
+							HEADER_RESTORE_VERSION,
+							modelsHash,
+							serializedModels,
+						],
+					);
+					db.run("DELETE FROM model_cache_refresh WHERE provider_id = ?", [providerId]);
+					outcome = "written";
+				}
+				// The mark names the payload row it describes (`rowListed`); an unchanged mark is left alone.
+				if (listedFlag !== undefined) {
+					db.run(
+						`INSERT INTO model_cache_listed (provider_id, payload_updated_at, listed)
+						VALUES (?, ?, ?)
 						ON CONFLICT(provider_id) DO UPDATE SET
 							payload_updated_at = excluded.payload_updated_at,
-							updated_at = excluded.updated_at,
-							authoritative = excluded.authoritative`,
-						[providerId, stored.updated_at, updatedAt, authoritativeFlag],
+							listed = excluded.listed
+						WHERE payload_updated_at IS NOT excluded.payload_updated_at OR listed IS NOT excluded.listed`,
+						[providerId, stored ? stored.updated_at : updatedAt, listedFlag],
 					);
-					return "refreshed";
 				}
-				db.run(
-					`INSERT OR REPLACE INTO model_cache (
-						provider_id, version, materialization_policy, updated_at, authoritative, static_fingerprint,
-						header_omitted_model_ids, unrestorable_header_model_ids,
-						header_restore_version, models_hash, listed, models
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					[
-						providerId,
-						CACHE_SCHEMA_VERSION,
-						policy,
-						updatedAt,
-						authoritativeFlag,
-						staticFingerprint,
-						serializedHeaderOmitted,
-						serializedUnrestorable,
-						HEADER_RESTORE_VERSION,
-						modelsHash,
-						listedFlag,
-						serializedModels,
-					],
-				);
-				db.run("DELETE FROM model_cache_refresh WHERE provider_id = ?", [providerId]);
-				return "written";
+				return outcome;
 			})
 			.immediate();
 		if (outcome === "skipped") {
