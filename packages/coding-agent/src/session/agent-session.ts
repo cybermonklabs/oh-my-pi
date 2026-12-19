@@ -2136,7 +2136,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	readonly #explicitReleases = new WeakMap<AgentMessage, boolean>();
 	/**
-	 * A person's interrupt-and-send resume while a refusal is in force ({@link resume}): `interrupting` while its abort
+	 * A person's interrupt-and-send resume while a refusal's hold stands ({@link resume}): `interrupting` while its abort
 	 * runs; `drain` once that abort started the queued drain, whose run is the resume's own and releases what the
 	 * refusal held back at its claim ({@link #runAgentContinue}). That drain's end spends it.
 	 */
@@ -11170,7 +11170,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const stopState = this.#agentRunStopState;
 		const authorized: AgentMessage[] = [];
 		let carried: CustomMessage[] = [];
-		if (taken || this.#refusalInForce()) {
+		if (this.#holdsBackInput()) {
 			this.#heldNextTurnMessages = new WeakSet();
 			// Taken input's run is live: it moves next-turn messages only when the refusal held some back.
 			if (carryNextTurn && (!taken || heldNextTurn.length > 0)) {
@@ -11231,14 +11231,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The release explicit queued input (`input`: a steer, follow-up, aside, custom message or the input an interrupt
-	 * sends) asks for. With no refusal in force a live run carries the request, or its own run starts now: it releases at
-	 * once. While a refusal is in force each input keeps its own release for the run that takes it
-	 * ({@link #carryExplicitRelease}): a run that takes no explicit input releases nothing, and input withdrawn first
-	 * leaves what the refusal held back held.
+	 * The release explicit queued input (`input`: a steer, follow-up, aside or custom message) asks for. With nothing held
+	 * back a live run carries the request, or its own run starts now: it releases at once. While a refusal's hold stands
+	 * ({@link #holdsBackInput}), also during and after the runs with their own input that started since, each input keeps
+	 * its own release for the run that takes it ({@link #carryExplicitRelease}): a run that takes no explicit input
+	 * releases nothing, and input withdrawn first leaves what the refusal held back held.
 	 */
 	#requestExplicitRelease(carryNextTurn: boolean, input: readonly AgentMessage[]): void {
-		if (!this.#refusalInForce()) {
+		if (!this.#holdsBackInput()) {
 			this.#releaseForExplicitRequest(carryNextTurn);
 			return;
 		}
@@ -13401,10 +13401,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const queued = this.hasInterruptibleInput;
 			// A resume is an explicit host request unless an inside caller asks for it: its own run carries what a refusal
-			// held back, released as that run claims the agent; while a refusal is in force, that run is the one the
+			// held back, released as that run claims the agent; while a refusal's hold stands, that run is the one the
 			// interrupt starts ({@link #resumeRelease}).
 			if (queued && options?.origin !== "inside") {
-				if (this.#refusalInForce()) this.#resumeRelease = "interrupting";
+				if (this.#holdsBackInput()) this.#resumeRelease = "interrupting";
 				else this.#releaseForExplicitRequest(true);
 			}
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued });
@@ -17015,6 +17015,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether input a refusal held back still waits for an explicit request's release: the refusal is in force, or its
+	 * hold stands past the runs with their own input that started since ({@link YieldQueue.holdingInside}, set as the
+	 * refusal is accepted and ended only by that release).
+	 */
+	#holdsBackInput(): boolean {
+		return this.#refusalInForce() || this.yieldQueue.holdingInside;
+	}
+
+	/**
 	 * The authority input carries from where it enters the session ({@link InputAuthority}); separate from who wrote it
 	 * and whether it starts an accounted user turn. Outside input through a prompt-family entry (`prompt`, `steer`,
 	 * `followUp`, `promptCustomMessage`) is a person's request, which carries the input a refusal held back once; through
@@ -19199,7 +19208,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortInProgress = false;
 			// A person's interrupt-and-send resume ({@link #resumeRelease}): the queued drain this abort starts is the
 			// resume's run; with none to start (only held input queued), the resume starts a continuation of its own.
-			const resumes = this.#resumeRelease === "interrupting" && this.#refusalInForce();
+			const resumes = this.#resumeRelease === "interrupting" && this.#holdsBackInput();
 			if (this.#resumeRelease === "interrupting") this.#resumeRelease = resumes ? "drain" : undefined;
 			this.#drainStrandedQueuedMessages();
 			if (resumes && this.#resumeRelease === "drain" && !this.#activeAgentContinue) {

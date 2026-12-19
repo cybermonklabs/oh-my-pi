@@ -160,6 +160,11 @@ export class YieldQueue {
 		}
 	}
 
+	/** Whether a refusal's hold ({@link holdInside}) stands until an explicit request's {@link releaseHeld}. */
+	get holdingInside(): boolean {
+		return this.#holdingInside;
+	}
+
 	/**
 	 * Ends {@link holdInside}: the next delivery (an explicit request's run) takes the held entries, once. Returns the
 	 * restore of that hold, for an explicit run that fails to start: the entries it released and still queued are held

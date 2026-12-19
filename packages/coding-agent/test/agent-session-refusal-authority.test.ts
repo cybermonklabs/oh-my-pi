@@ -1749,4 +1749,76 @@ describe("the release an explicit follow-up asks for while a refusal is in force
 			counts: [1, 1],
 		});
 	});
+
+	const PEER = "Peer message whose run takes the follow-up";
+
+	/**
+	 * Delivers a peer's IRC message, whose run waits before its first model call until `open`; resolves once it waits,
+	 * so input sent then queues behind that run.
+	 */
+	async function peerRunHeldAtItsFirstCall(h: Harness): Promise<{ open: () => void; delivered: Promise<unknown> }> {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let armed = true;
+		h.s.agent.addBeforeModelCallHook(async () => {
+			if (!armed) return;
+			armed = false;
+			reached.resolve();
+			await gate.promise;
+		});
+		const delivered = h.s.deliverIrcMessage({ id: "peer-run", from: "peer", to: "main", body: PEER, ts: Date.now() });
+		await reached.promise;
+		return { open: () => gate.resolve(), delivered };
+	}
+
+	// Failure mode: the peer's run, which takes the explicit follow-up only at its end-of-run poll, released what the
+	// refusal held back when it started, so its first request carried the held input before the follow-up.
+	it("lets a peer's run that takes the follow-up at its end carry the held input once, after it", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		const runsBefore = h.runs();
+		const peer = await peerRunHeldAtItsFirstCall(h);
+		await h.s.followUp(ENTRY, undefined, { origin: "outside" });
+		peer.open();
+		await peer.delivered;
+		await h.settle();
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			runs: h.runs() - runsBefore,
+			peerFirst: (sent[0] ?? "").includes(PEER) && !(sent[0] ?? "").includes(ENTRY),
+			heldOnlyFromTheTake: heldOnlyFromTheTake(sent, [ENTRY]),
+			carried: lastRequestCounts(sent, [PEER, ENTRY, HELD_TEXT, HELD_TURN, NOTE]),
+		}).toEqual({ runs: 1, peerFirst: true, heldOnlyFromTheTake: true, carried: [1, 1, 1, 1, 1] });
+	});
+
+	// Failure mode: a run that ends after its first batch, before it takes the explicit follow-up (here the peer's run,
+	// refused at its first request), released what the refusal held back as it started; the follow-up's own run then
+	// finds nothing held to carry after it, or the held input went out without it.
+	it("releases nothing in a run that ends before it takes the follow-up; the held input goes out after the follow-up", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		const peer = await peerRunHeldAtItsFirstCall(h);
+		await h.s.followUp(ENTRY, undefined, { origin: "outside" });
+		h.provider.refuseNext = true;
+		peer.open();
+		await peer.delivered;
+		await h.settle();
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		const peerRun = sent.slice(0, 1);
+		expect({
+			peerRun: {
+				peer: mentions(peerRun, PEER),
+				entry: mentions(peerRun, ENTRY),
+				held: [HELD_TEXT, HELD_TURN, NOTE].some(text => mentions(peerRun, text)),
+			},
+			heldOnlyFromTheTake: heldOnlyFromTheTake(sent, [ENTRY]),
+			carried: lastRequestCounts(sent, [ENTRY, HELD_TEXT, HELD_TURN, NOTE]),
+		}).toEqual({
+			peerRun: { peer: true, entry: false, held: false },
+			heldOnlyFromTheTake: true,
+			carried: [1, 1, 1, 1],
+		});
+	});
 });
