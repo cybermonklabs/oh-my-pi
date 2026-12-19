@@ -830,13 +830,12 @@ describe("openai-responses encodeStream", () => {
 			status: "completed",
 			content: [{ type: "output_text", text: "Hi!", annotations: [] }],
 		});
-		// Argument deltas stream under a minted fc_* wire id, neither the call id nor the signature.
+		// Argument frames stream under the call's one item id (its thoughtSignature here), never its call id.
 		expect(first("response.function_call_arguments.delta")).toMatchObject({
-			item_id: expect.stringMatching(/^fc_/),
+			item_id: "fc_x",
 			output_index: 2,
 			delta: '{"a":1}',
 		});
-		expect(first("response.function_call_arguments.delta").item_id).not.toBe("fc_x");
 		expect(first("response.function_call_arguments.done")).toMatchObject({
 			item_id: "fc_x",
 			arguments: '{"a":1}',
@@ -969,8 +968,9 @@ describe("openai-responses encodeStream", () => {
 		]);
 	});
 
-	it("streams a signed tool call's argument deltas without repeating its signature", async () => {
-		// Gemini thought signatures run to tens of KB; one per delta multiplied a streamed call's size.
+	it("keeps a signed tool call's signature as its one item id, from the added item to the replay", async () => {
+		// A client checks that every event of an item names the id its added item carried (the OpenAI Node SDK
+		// throws otherwise), so the signature rides each delta: tens of KB for Gemini.
 		const signature = `sig_${"A".repeat(20_000)}`;
 		const call: ToolCall = {
 			type: "toolCall",
@@ -993,13 +993,13 @@ describe("openai-responses encodeStream", () => {
 			{ type: "done", reason: "toolUse", message },
 		]);
 		const [added] = framesOf(frames, "response.output_item.added").map(data => data.item as ResponsesItem);
-		expect(added.id).toEqual(expect.stringMatching(/^fc_/));
+		expect(added.id).toBe(signature);
 		expect(framesOf(frames, "response.function_call_arguments.delta").map(data => data.item_id)).toEqual([
-			added.id,
-			added.id,
-			added.id,
+			signature,
+			signature,
+			signature,
 		]);
-		// The finished item still carries the signature, so a client's replay restores it.
+		// The finished item carries it too, so a client's replay restores it.
 		const [done] = framesOf(frames, "response.output_item.done").map(data => data.item as ResponsesItem);
 		expect(done.id).toBe(signature);
 		const replayed = parseRequest({ model: "m", input: [done] });
@@ -1009,17 +1009,18 @@ describe("openai-responses encodeStream", () => {
 		expect(replayedCall?.thoughtSignature).toBe(signature);
 	});
 
-	it("carries a tool-call signature that arrives at toolcall_end into the item ID", async () => {
+	it("holds a call from an API that signs it at toolcall_end, then streams it under the signature", async () => {
 		const early: ToolCall = { type: "toolCall", id: "call_a", name: "edit", arguments: {} };
 		const late: ToolCall = { ...early, thoughtSignature: "sig_late" };
-		const partial = responsesAssistant([early], { stopReason: "toolUse" });
-		const final = responsesAssistant([late], { stopReason: "toolUse" });
+		const partial = responsesAssistant([early], { api: "openai-completions", stopReason: "toolUse" });
+		const final = responsesAssistant([late], { api: "openai-completions", stopReason: "toolUse" });
 		const frames = await encodeFrames(final, [
 			{ type: "start", partial },
 			{ type: "toolcall_start", contentIndex: 0, partial },
 			{ type: "toolcall_end", contentIndex: 0, toolCall: late, partial },
 			{ type: "done", reason: "toolUse", message: final },
 		]);
+		expect(framesOf(frames, "response.output_item.added")).toMatchObject([{ item: { id: "sig_late" } }]);
 		expect(framesOf(frames, "response.output_item.done")).toMatchObject([{ item: { id: "sig_late" } }]);
 		expect(framesOf(frames, "response.completed")).toMatchObject([{ response: { output: [{ id: "sig_late" }] } }]);
 	});
@@ -1115,5 +1116,57 @@ describe("auth-gateway OpenAI Responses route", () => {
 			{ name: "computer", description: "", parameters: {}, native: { type: "computer" } },
 		]);
 		expect(gw.mock.calls[0]!.options).toMatchObject({ toolChoice: { type: "computer" }, include });
+	});
+});
+
+describe("auth-gateway OpenAI Responses signed tool-call replay", () => {
+	const cases = [
+		{
+			name: "a signature that lands only at toolcall_end (openai-completions)",
+			early: false,
+			api: "openai-completions",
+		},
+		{ name: "a signature known at toolcall_start (google-generative-ai)", early: true, api: "google-generative-ai" },
+	];
+	const call: ToolCall = { type: "toolCall", id: "call_sig", name: "edit", arguments: { path: "a.ts" } };
+	/** The provider events of one signed call: unsigned at `toolcall_start` unless `early`. */
+	const signedCallEvents = (signature: string, early: boolean, api: string): AssistantMessageEvent[] => {
+		const signed: ToolCall = { ...call, thoughtSignature: signature };
+		const partial = assistant([early ? signed : call], { api, provider: "openai", stopReason: "toolUse" });
+		const final = assistant([signed], { api, provider: "openai", stopReason: "toolUse" });
+		return [
+			{ type: "start", partial },
+			{ type: "toolcall_start", contentIndex: 0, partial },
+			{ type: "toolcall_delta", contentIndex: 0, delta: '{"path":', partial },
+			{ type: "toolcall_delta", contentIndex: 0, delta: '"a.ts"}', partial },
+			{ type: "toolcall_end", contentIndex: 0, toolCall: signed, partial },
+			{ type: "done", reason: "toolUse", message: final },
+		];
+	};
+
+	// A client may check that every event of an item names the id its `output_item.added` carried: the OpenAI
+	// Node SDK (openai 7.79.0) throws "expected item_id '<added id>', got '<other id>'" on any other, and so
+	// rejected this encoder's signed calls, whose `.done`, finished item and response named the signature.
+	it.each(cases)("keeps one id for a signed call across all its events: $name", async ({ early, api }) => {
+		const events = signedCallEvents(`sig_${"B".repeat(512)}`, early, api);
+		const final = assistant([{ ...call, thoughtSignature: `sig_${"B".repeat(512)}` }], {
+			api,
+			stopReason: "toolUse",
+		});
+		const frames = await encodeFrames(final, events);
+		const ids = [
+			...framesOf(frames, "response.output_item.added").map(data => (data.item as ResponsesItem).id),
+			...framesOf(frames, "response.function_call_arguments.delta").map(data => data.item_id),
+			...framesOf(frames, "response.function_call_arguments.done").map(data => data.item_id),
+			...framesOf(frames, "response.output_item.done").map(data => (data.item as ResponsesItem).id),
+			...framesOf(frames, "response.completed").flatMap(data =>
+				((data.response as { output: ResponsesItem[] }).output ?? []).map(item => item.id),
+			),
+		];
+		// The added item, the deltas (a held call sends its argument text in one), the `.done`, the finished item
+		// and the response's output.
+		expect(ids).toHaveLength(early ? 6 : 5);
+		expect(ids.every(id => id === ids[0])).toBe(true);
+		expect(ids[0]).toBe(`sig_${"B".repeat(512)}`);
 	});
 });
