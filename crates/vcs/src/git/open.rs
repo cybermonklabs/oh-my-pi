@@ -391,6 +391,10 @@ mod tests {
 		assert!(scopes(None, Some("0")).system);
 		let refused = ConfigScopes::from_env(None, Some("maybe".into())).unwrap_err();
 		assert!(matches!(refused, crate::Error::Backend { .. }), "{refused:?}");
+		assert_eq!(
+			refused.to_string(),
+			"git open: bad boolean environment value 'maybe' for 'GIT_CONFIG_NOSYSTEM'"
+		);
 	}
 
 	const NOSYSTEM_CASES: &[(&str, Option<bool>)] = &[
@@ -437,30 +441,42 @@ mod tests {
 		let int_min = INT_MIN_CASES.iter().map(|&value| (value, Some(true)));
 		for (value, expected) in NOSYSTEM_CASES.iter().copied().chain(int_min) {
 			let parsed = git_env_bool("GIT_CONFIG_NOSYSTEM", value.as_ref());
-			match expected {
-				Some(expected) => {
-					assert_eq!(parsed.ok(), Some(expected), "GIT_CONFIG_NOSYSTEM={value:?}")
-				},
-				None => assert!(
+			if let Some(expected) = expected {
+				assert_eq!(parsed.ok(), Some(expected), "GIT_CONFIG_NOSYSTEM={value:?}")
+			} else {
+				assert!(
 					matches!(parsed, Err(crate::Error::Backend { .. })),
 					"GIT_CONFIG_NOSYSTEM={value:?}: {parsed:?}"
-				),
+				);
+				assert_eq!(
+					parsed.map_err(|error| error.to_string()),
+					Err(format!(
+						"git open: bad boolean environment value '{value}' for 'GIT_CONFIG_NOSYSTEM'"
+					)),
+					"GIT_CONFIG_NOSYSTEM={value:?}"
+				);
 			}
 		}
 	}
 
+	/// The same values given to the git binary: a refused value fails with
+	/// git's message, and a system file is read exactly when the value is false.
+	/// [`INT_MIN_CASES`] are compared with the answer of this binary's version,
+	/// as `git --version` names it: true from git 2.50.0, refused before.
+	///
+	/// The message's wording is the binary's own (git 2.43 says "bad boolean
+	/// environment value", git 2.39 "bad boolean config value"), so it is read
+	/// from the git this test runs: its refusal of `PROBE`, a value both sides
+	/// refuse, gives the text around the value, and every other refused value
+	/// must give that text with itself in its place.
 	#[test]
 	fn git_env_bool_matches_the_git_binary() {
+		const PROBE: &str = "maybe";
 		let temp = tempfile::tempdir().unwrap();
 		let system = temp.path().join("system-gitconfig");
 		fs::write(&system, "[probe]\n\tsystem = read\n").unwrap();
-		let version = Command::new("git").arg("--version").output().unwrap();
-		assert!(version.status.success(), "git --version: {version:?}");
-		let version = git_version(&String::from_utf8_lossy(&version.stdout));
-		let int_min = (version >= INT_MIN_SINCE).then_some(true);
-		let int_min = INT_MIN_CASES.iter().map(|&value| (value, int_min));
-		for (value, expected) in NOSYSTEM_CASES.iter().copied().chain(int_min) {
-			let output = Command::new("git")
+		let run = |value: &str| {
+			Command::new("git")
 				.args(["config", "--list"])
 				.current_dir(temp.path())
 				.env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -469,11 +485,38 @@ mod tests {
 				.env_remove("GIT_CONFIG_COUNT")
 				.env_remove("GIT_CONFIG_PARAMETERS")
 				.output()
-				.unwrap();
+				.unwrap()
+		};
+
+		assert!(NOSYSTEM_CASES.contains(&(PROBE, None)), "the probe is a value git_env_bool refuses");
+		let probe = run(PROBE);
+		assert!(!probe.status.success(), "git accepted GIT_CONFIG_NOSYSTEM={PROBE:?}");
+		let probe_stderr = String::from_utf8_lossy(&probe.stderr).into_owned();
+		let quoted_probe = format!("'{PROBE}'");
+		let (before, after) = probe_stderr
+			.split_once(&quoted_probe)
+			.unwrap_or_else(|| panic!("git's refusal does not name the value: {probe_stderr}"));
+		assert!(
+			after.contains("GIT_CONFIG_NOSYSTEM"),
+			"git's refusal does not name the variable: {probe_stderr}"
+		);
+
+		let version = Command::new("git").arg("--version").output().unwrap();
+		assert!(version.status.success(), "git --version: {version:?}");
+		let version = git_version(&String::from_utf8_lossy(&version.stdout));
+		let int_min = (version >= INT_MIN_SINCE).then_some(true);
+		let int_min = INT_MIN_CASES.iter().map(|&value| (value, int_min));
+		for (value, expected) in NOSYSTEM_CASES.iter().copied().chain(int_min) {
+			let output = run(value);
 			let stdout = String::from_utf8_lossy(&output.stdout);
 			let git = if output.status.success() {
 				Some(!stdout.contains("probe.system=read"))
 			} else {
+				assert_eq!(
+					String::from_utf8_lossy(&output.stderr),
+					format!("{before}'{value}'{after}"),
+					"GIT_CONFIG_NOSYSTEM={value:?}"
+				);
 				None
 			};
 			assert_eq!(git, expected, "GIT_CONFIG_NOSYSTEM={value:?} with git {version:?}");
