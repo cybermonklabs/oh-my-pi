@@ -6874,6 +6874,34 @@ describe("ModelRegistry runtime discovery", () => {
 			}
 		});
 
+		test("a full pass that began with no credential keeps the list of an account that logged in during it", async () => {
+			const { auth, registry } = await accountAListed(["a", "b"], offline);
+			try {
+				await auth.credentials.remove(provider);
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				// Hold the full pass at its first list fetch, after it decided the provider has no credential.
+				vi.spyOn(providerDiscovery, "withModelDiscoveryTimeout").mockImplementationOnce(async (_ms, run) => {
+					reached.resolve();
+					await release.promise;
+					return run();
+				});
+				const full = registry.refresh("online");
+				await reached.promise;
+				await logIn(auth, "b");
+				await registry.refreshProvider(provider, "online");
+				const afterLogin = accountIds(registry);
+				release.resolve();
+				await full;
+				expect({ afterLogin, afterFull: accountIds(registry) }).toEqual({
+					afterLogin: ["s11-account-b"],
+					afterFull: ["s11-account-b"],
+				});
+			} finally {
+				auth.close();
+			}
+		});
+
 		test("a provider that is not credential-scoped still merges a pass into its rows by id", async () => {
 			const listing =
 				(id: string): FetchImpl =>
