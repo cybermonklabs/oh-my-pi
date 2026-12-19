@@ -13,8 +13,8 @@
 #     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-ca,
 #     checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root, gv-lib4-uid1000,
 #     gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000, gv-orphan-root, docs,
-#     changelog, rustfmt, membench, builtins-lint, bazel-lock, rust_test, rust_test_macos. A name that
-#     is no row fails the plan, which lists them.
+#     changelog, rustfmt, membench, builtins-lint, bazel-lock, subagent-memory, rust_test,
+#     rust_test_macos. A name that is no row fails the plan, which lists them.
 #     The plan runs the jobs whose results the selected rows read and the jobs those need by their
 #     `needs:` (the reference tools, the test archive, the host addon), and no other job: a proof of
 #     the docs row builds nothing else. A row reads the same alone as in a run of every row, so rows
@@ -110,6 +110,31 @@
 #     and .bazelrc imports an optional .bazelrc.user), or did not answer. A stale lock builds the same
 #     outputs, only slower: every fresh Bazel server evaluates the crate extension again. A cut whose
 #     row reads FAIL is one sami-build.yml's bazel_lock did not regenerate.
+#   - subagent-memory: Oh My Pi's memory test of 100 task subagents at once, all on the main thread,
+#     each holding the Python kernel its first eval started and the output of 20 bash calls of 40 KiB
+#     (packages/coding-agent/test/subagent-memory.integration.test.ts), run once by `bun test` with
+#     PI_TEST_SUBAGENT_MEMORY_HELPERS=100 against the natives job's addon (.github/sami-checks/
+#     subagent-memory.sh). Once every helper waits with its whole bash output, the test reads the
+#     Pss of every process whose environment holds the run's TMPDIR (the parent, its 100 kernels and
+#     any other, such as a daemon the CLI started) over the same sum with the parent ready and idle,
+#     so a page the kernels share counts once, and prints one result record, which lists each
+#     process counted at the deciding sample and at the baseline, after its teardown saw every
+#     process of the run exit. One unit, judged by the reader from that record (metric Pss, 100
+#     helpers and kernels, at least 20 bash calls of 40 KiB and 3 samples at the barrier,
+#     smaps_rollup read, its growth recomputed from the processes it lists against 4 GiB) with bun's
+#     exit and finished summary of one test: FAIL when the growth passed 4 GiB and the bound's
+#     assertion is the test's only error; UNKNOWN when the test skipped itself (its gate did not
+#     reach it, which the note names), when there is no such record (no complete measurement at the
+#     barrier, or a failed teardown), another metric, a record that disagrees with its lists, a
+#     record, exit, summary or error that disagree, or the time bound or a signal ended it. Before
+#     the result is written, the script sweeps the run's processes (each whose environment holds
+#     the run's TMPDIR as one entry, ended through a pidfd); a sweep that fails reads UNKNOWN and
+#     fails the job. The summary lists the lines the test printed after its run.
+#     Its four controls are no `plant`: with SC_SUBAGENT_MEMORY_PLANT set, the script first puts one
+#     in the tree (sc.py subagent-memory-plant): 45 MiB more in the parent for each helper's session,
+#     45 MiB more in each kernel, or a process with the run's marker that is no kernel and holds
+#     4.5 GiB, each of which must read FAIL, or the growth read as a sum of resident sizes, which the
+#     reader rejects by its metric (UNKNOWN), its note giving that growth beside the Pss growth.
 #   - under gVisor (sami-checks-gvisor.yml): the omp-shell set (and so the one-process lib) and
 #     omp-builtins again, from the same archive, in a runsc container, as uid 1000 and as root.
 # The tests run against zsh 5.9, rsync 3.5.1 and jj 0.47.1 built or fetched from pinned sources
@@ -1154,8 +1179,8 @@ jobs:
     # rust-test, rust-test-macos and rust-test-drift are here so that the summary runs last and
     # reads their results (SC_RUST_TESTS).
     needs: [plan, tools, build, natives, set, builtins, workspace, ts-small, ts-ca, checkts, skip-forms,
-            platforms, clippy, gvisor, docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, seed-linux, seed-macos,
-            rust-test, rust-test-macos, rust-test-drift, rust-test-cold, rust-test-compare]
+            platforms, clippy, gvisor, docs, changelog, rustfmt, membench, builtins-lint, bazel-lock, subagent-memory,
+            seed-linux, seed-macos, rust-test, rust-test-macos, rust-test-drift, rust-test-cold, rust-test-compare]
     if: ${{ always() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1580,5 +1605,44 @@ jobs:
         if: ${{ always() && needs.plan.outputs.silent != 'bazel-lock' }}
         with:
           name: sc-res-bazel-lock
+          path: ${{ github.workspace }}/sc/res/
+          retention-days: 14
+
+  subagent-memory:
+    # Oh My Pi's memory test of 100 subagents (subagent-memory.sh) on the natives job's addon, which
+    # the TypeScript rows load too; the kernels run on the runner image's python3.
+    name: subagent memory
+    needs: [plan, natives]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'subagent-memory') && needs.natives.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+          sparse-checkout: .github/sami-checks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: bun 1.4.5
+        run: bash tool/.github/sami-checks/bun.sh
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: The only addon a workspace load reads
+        run: bash tool/.github/sami-checks/bun.sh addon
+      - name: The memory test, 100 subagents with their kernels
+        run: bash tool/.github/sami-checks/subagent-memory.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && needs.plan.outputs.silent != 'subagent-memory' }}
+        with:
+          name: sc-res-subagent-memory
           path: ${{ github.workspace }}/sc/res/
           retention-days: 14
