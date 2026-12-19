@@ -83,6 +83,12 @@ interface CacheRowMeta {
 	header_omitted_model_ids: string;
 	unrestorable_header_model_ids: string;
 	header_restore_version: number;
+	/**
+	 * 1 when a successful listing wrote `models`, or a later write of the same endpoint carried
+	 * that forward; 0 when no listing has succeeded. Null in rows from builds without the
+	 * column, which count as listed when their payload is authoritative (`rowListed`).
+	 */
+	listed: number | null;
 	/** `model_cache_refresh` columns joined onto the payload row; null when absent. */
 	refresh_payload_updated_at: number | null;
 	refresh_updated_at: number | null;
@@ -115,7 +121,7 @@ const SELECT_CACHE_ROW = `SELECT m.*, ${CACHE_ROW_REFRESH_COLUMNS} ${CACHE_ROW_F
 const SELECT_CACHE_ROW_META = `
 	SELECT m.provider_id, m.version, m.materialization_policy, m.updated_at, m.authoritative,
 		m.static_fingerprint, m.models_hash, m.header_omitted_model_ids,
-		m.unrestorable_header_model_ids, m.header_restore_version, ${CACHE_ROW_REFRESH_COLUMNS}
+		m.unrestorable_header_model_ids, m.header_restore_version, m.listed, ${CACHE_ROW_REFRESH_COLUMNS}
 	${CACHE_ROW_FROM}
 `;
 
@@ -164,6 +170,12 @@ export interface CacheEntry<TApi extends Api = Api> {
 	 * written by an authoritative discovery result?" after such a write.
 	 */
 	payloadAuthoritative: boolean;
+	/**
+	 * Whether a successful listing of the endpoint wrote `models` (`CacheRowMeta.listed`): a
+	 * snapshot written after a failed first list is not one. Rows from builds without the
+	 * marker count as listed when their payload is authoritative.
+	 */
+	listed: boolean;
 	updatedAt: number;
 	/** Model ids whose live headers were intentionally omitted from disk. */
 	headerOmittedModelIds: readonly string[];
@@ -277,6 +289,7 @@ function initializeDb(db: Database): void {
 			unrestorable_header_model_ids TEXT NOT NULL DEFAULT '[]',
 			header_restore_version INTEGER NOT NULL DEFAULT 0,
 			models_hash TEXT NOT NULL DEFAULT '',
+			listed INTEGER,
 			models TEXT NOT NULL
 		)
 	`);
@@ -471,6 +484,11 @@ function migrateCacheSchema(db: Database): void {
 			// Older binaries rewriting a row via INSERT OR REPLACE reset it to ''.
 			db.run("ALTER TABLE model_cache ADD COLUMN models_hash TEXT NOT NULL DEFAULT ''");
 		}
+		if (!columns.some(column => column.name === "listed")) {
+			// Rows from older binaries keep NULL, as do rows those binaries write later
+			// (their INSERT names its columns), and `rowListed` reads NULL by authority.
+			db.run("ALTER TABLE model_cache ADD COLUMN listed INTEGER");
+		}
 	} finally {
 		stmt.finalize();
 	}
@@ -530,6 +548,32 @@ export function* readModelCacheSteps<TApi extends Api>(
 		return parseReadRow<TApi>(providerId, read, ttlMs, now);
 	} catch {
 		return null;
+	}
+}
+
+/**
+ * Whether `providerId`'s row holds a list (`CacheEntry.listed`), read from its scalar columns
+ * alone. False when it has no row that {@link readModelCache} would read (none, or another schema
+ * or materialization policy), or when the cache cannot be read.
+ */
+export function readModelCacheListed(providerId: string, dbPath?: string): boolean {
+	try {
+		const { resolvedPath, shared } = resolveCacheDb(dbPath);
+		const row = runModelCacheDb(resolvedPath, shared, db =>
+			queryRow<Pick<CacheRowMeta, "version" | "materialization_policy" | "authoritative" | "listed">>(
+				db,
+				"SELECT version, materialization_policy, authoritative, listed FROM model_cache WHERE provider_id = ?",
+				providerId,
+			),
+		);
+		return (
+			row !== null &&
+			row.version === CACHE_SCHEMA_VERSION &&
+			row.materialization_policy === materializationPolicy() &&
+			rowListed(row)
+		);
+	} catch {
+		return false;
 	}
 }
 
@@ -651,9 +695,19 @@ function cacheRowsEqual(left: CacheRowMeta, right: CacheRowMeta): boolean {
 		left.header_omitted_model_ids === right.header_omitted_model_ids &&
 		left.unrestorable_header_model_ids === right.unrestorable_header_model_ids &&
 		left.header_restore_version === right.header_restore_version &&
+		left.listed === right.listed &&
 		left.models_hash !== "" &&
 		left.models_hash === right.models_hash
 	);
+}
+
+/**
+ * Whether a successful listing wrote the row's payload. A row from a build without the marker
+ * counts as listed when its payload is authoritative: a fallback snapshot such a build wrote
+ * after a failed fetch is not authoritative.
+ */
+function rowListed(row: Pick<CacheRowMeta, "listed" | "authoritative">): boolean {
+	return row.listed === null || row.listed === undefined ? row.authoritative === 1 : row.listed === 1;
 }
 
 /** Effective freshness/authority: the side row wins while it refers to this payload. */
@@ -695,6 +749,7 @@ function parseCacheRow<TApi extends Api>(
 		fresh,
 		authoritative,
 		payloadAuthoritative: row.authoritative === 1,
+		listed: rowListed(row),
 		updatedAt,
 		headerOmittedModelIds,
 		unrestorableHeaderModelIds,
@@ -706,12 +761,14 @@ function parseCacheRow<TApi extends Api>(
 /**
  * Persist a provider snapshot.
  *
- * When the stored payload (models, header provenance, fingerprint, schema and
+ * When the stored payload (models, header provenance, fingerprint, list marker, schema and
  * materialization policy) is byte-identical, the multi-MB row is left alone and
  * only `model_cache_refresh` records the new freshness and authority; a write
  * that changes nothing at all is skipped. Every model persisted here is
  * validated with the reader's own predicate, so a row this writes is never
- * rejected (and deleted) by `readModelCache`.
+ * rejected (and deleted) by `readModelCache`. `listed` records whether a successful
+ * listing stands behind the snapshot (`CacheEntry.listed`); undefined leaves the marker
+ * unset, as a build without it does.
  */
 export function writeModelCache<TApi extends Api>(
 	providerId: string,
@@ -722,6 +779,7 @@ export function writeModelCache<TApi extends Api>(
 	dbPath?: string,
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
+	listed?: boolean,
 ): void {
 	try {
 		runToCompletion(
@@ -734,6 +792,8 @@ export function writeModelCache<TApi extends Api>(
 				dbPath,
 				staticHeaderSources,
 				restorableHeaderFallback,
+				undefined,
+				listed,
 			),
 		);
 	} catch {
@@ -756,6 +816,7 @@ export async function writeModelCacheInSlices<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
 	shouldWrite?: () => boolean,
+	listed?: boolean,
 ): Promise<void> {
 	try {
 		await runInSlices(
@@ -769,6 +830,7 @@ export async function writeModelCacheInSlices<TApi extends Api>(
 				staticHeaderSources,
 				restorableHeaderFallback,
 				shouldWrite,
+				listed,
 			),
 		);
 	} catch {
@@ -787,6 +849,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[],
 	restorableHeaderFallback: Record<string, string> | undefined,
 	shouldWrite?: () => boolean,
+	listed?: boolean,
 ): Generator<void, void, undefined> {
 	const headerOmittedModelIds: string[] = [];
 	const unrestorableHeaderModelIds: string[] = [];
@@ -834,6 +897,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 	yield;
 	const policy = materializationPolicy();
 	const authoritativeFlag = authoritative ? 1 : 0;
+	const listedFlag = listed === undefined ? null : listed ? 1 : 0;
 	const serializedHeaderOmitted = JSON.stringify(headerOmittedModelIds);
 	const serializedUnrestorable = JSON.stringify(unrestorableHeaderModelIds);
 	const serializedModels = JSON.stringify(cachedModels);
@@ -853,7 +917,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 			.transaction((): "skipped" | "refreshed" | "written" => {
 				const matchStmt = db.prepare<
 					StoredRowState,
-					[string, number, string, string, string, string, number, string]
+					[string, number, string, string, string, string, number, string, number | null]
 				>(
 					`SELECT m.updated_at, m.authoritative,
 						r.payload_updated_at AS refresh_payload_updated_at,
@@ -863,7 +927,8 @@ function* writeModelCacheSteps<TApi extends Api>(
 					LEFT JOIN model_cache_refresh r ON r.provider_id = m.provider_id
 					WHERE m.provider_id = ? AND m.version = ? AND m.materialization_policy = ?
 						AND m.static_fingerprint = ? AND m.header_omitted_model_ids = ?
-						AND m.unrestorable_header_model_ids = ? AND m.header_restore_version = ? AND m.models_hash = ?`,
+						AND m.unrestorable_header_model_ids = ? AND m.header_restore_version = ? AND m.models_hash = ?
+						AND m.listed IS ?`,
 				);
 				let stored: StoredRowState | null;
 				try {
@@ -876,6 +941,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 						serializedUnrestorable,
 						HEADER_RESTORE_VERSION,
 						modelsHash,
+						listedFlag,
 					);
 				} finally {
 					matchStmt.finalize();
@@ -898,8 +964,8 @@ function* writeModelCacheSteps<TApi extends Api>(
 					`INSERT OR REPLACE INTO model_cache (
 						provider_id, version, materialization_policy, updated_at, authoritative, static_fingerprint,
 						header_omitted_model_ids, unrestorable_header_model_ids,
-						header_restore_version, models_hash, models
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						header_restore_version, models_hash, listed, models
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					[
 						providerId,
 						CACHE_SCHEMA_VERSION,
@@ -911,6 +977,7 @@ function* writeModelCacheSteps<TApi extends Api>(
 						serializedUnrestorable,
 						HEADER_RESTORE_VERSION,
 						modelsHash,
+						listedFlag,
 						serializedModels,
 					],
 				);

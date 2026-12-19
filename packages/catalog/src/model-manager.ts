@@ -123,11 +123,11 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
 	 * Ids offered only when the endpoint lists them: authored seeds whose API is routed to
-	 * the redirected endpoint (`listedOnlySeedIds`). After the static, cache and
-	 * dynamic merge such a row stays only when this cycle's listing holds it or, with no
-	 * successful fetch, a cached row written while its requests went to that endpoint does
-	 * (`incompatibleSeedIds`). Until a list has succeeded for the endpoint (no successful
-	 * fetch this cycle and no cached snapshot under its cache identity), the catalog keeps it.
+	 * the redirected endpoint (`listedOnlySeedIds`). After the static, cache and dynamic merge
+	 * such a row stays when this cycle's listing holds it or, with no successful fetch, a
+	 * cached list (`CacheEntry.listed`) written while its requests went to that endpoint does
+	 * (`incompatibleSeedIds`). Until a list has succeeded for the endpoint (none this cycle and
+	 * none cached), the catalog keeps it.
 	 */
 	listedOnlyModelIds?: ReadonlySet<string>;
 	/**
@@ -540,11 +540,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				true,
 			);
 	// A listed-only row (a seed at a redirected endpoint) stays only when this cycle's listing,
-	// or with no successful fetch the cache, holds it; with neither, it stays with the catalog.
+	// or with no successful fetch a cached list (`CacheEntry.listed`), holds it; with neither, it
+	// stays with the catalog. A snapshot written after a failed first list is no list.
 	const offeredModels = withoutUnlistedModels(
 		mergedModels,
-		dynamicFetchSucceeded ? dynamicModels : cache ? preparedCacheModels : undefined,
-		options.listedOnlyModelIds,
+		dynamicFetchSucceeded ? dynamicModels : preparedCacheModels,
+		dynamicFetchSucceeded || cache?.listed ? options.listedOnlyModelIds : undefined,
 	);
 	const models = await runInSlices(
 		collapseBuiltVariantsSteps(
@@ -558,7 +559,10 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork && (options.shouldWriteCache?.() ?? true)) {
-		const persist = (updatedAt: number, snapshot: Model<TApi>[], authoritative: boolean) =>
+		// The list marker says whether a successful listing stands behind the snapshot: this
+		// cycle's, or the cached row's, which a write after a failed fetch carries forward.
+		const cacheListed = cache?.listed ?? false;
+		const persist = (updatedAt: number, snapshot: Model<TApi>[], authoritative: boolean, listed: boolean) =>
 			writeModelCacheInSlices(
 				cacheProviderId,
 				updatedAt,
@@ -569,18 +573,19 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				staticModels,
 				restorableHeaderFallback,
 				options.shouldWriteCache,
+				listed,
 			);
 		// A retained roster is still the endpoint's last authoritative answer, also
 		// where re-merging it with today's static catalog changed its payload: the
 		// payload keeps that authority (`CacheEntry.payloadAuthoritative`) and only
 		// the freshness side row records the failed refresh.
-		const persistRetained = async (snapshot: Model<TApi>[], storedAt: number, failedAt: number) => {
-			await persist(storedAt, snapshot, true);
-			await persist(failedAt, snapshot, false);
+		const persistRetained = async (snapshot: Model<TApi>[], storedAt: number, failedAt: number, listed: boolean) => {
+			await persist(storedAt, snapshot, true, listed);
+			await persist(failedAt, snapshot, false, listed);
 		};
 		if (anyRemoteFetchSucceeded) {
-			if (retainedRoster) await persistRetained(models, cache!.updatedAt, remoteUpdatedAt!);
-			else await persist(remoteUpdatedAt!, models, cacheAuthoritative);
+			if (retainedRoster) await persistRetained(models, cache!.updatedAt, remoteUpdatedAt!, cacheListed);
+			else await persist(remoteUpdatedAt!, models, cacheAuthoritative, dynamicFetchSucceeded || cacheListed);
 		} else {
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
@@ -631,10 +636,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				modelsDevModels,
 				mergeAuthority,
 			);
+			const latestListing = latestCache ?? cache;
 			const offeredFallbackModels = withoutUnlistedModels(
 				mergedFallbackModels,
-				(latestCache ?? cache) ? preparedLatestCacheModels : undefined,
-				options.listedOnlyModelIds,
+				preparedLatestCacheModels,
+				latestListing?.listed ? options.listedOnlyModelIds : undefined,
 			);
 			const fallbackSnapshotModels = await runInSlices(
 				collapseBuiltVariantsSteps(
@@ -647,10 +653,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
 			) {
+				const latestListed = latestListing?.listed ?? false;
 				if (retainsLatestRoster) {
-					await persistRetained(fallbackSnapshotModels, (latestCache ?? cache)!.updatedAt, now());
+					await persistRetained(fallbackSnapshotModels, latestListing!.updatedAt, now(), latestListed);
 				} else {
-					await persist(now(), fallbackSnapshotModels, false);
+					await persist(now(), fallbackSnapshotModels, false, latestListed);
 				}
 			}
 		}
@@ -937,15 +944,14 @@ function retainModelIds<TApi extends Api>(
 
 /**
  * `models` without each row `listedOnlyIds` names that `listedModels`, the endpoint's
- * listing or the cached snapshot of one, does not hold. Undefined `listedModels` means no
- * list has succeeded for the endpoint, so the catalog's rows stay.
+ * listing or the cached snapshot of one, does not hold.
  */
 function withoutUnlistedModels<TApi extends Api>(
 	models: readonly Model<TApi>[],
-	listedModels: readonly Model<TApi>[] | undefined,
+	listedModels: readonly Model<TApi>[],
 	listedOnlyIds: ReadonlySet<string> | undefined,
 ): readonly Model<TApi>[] {
-	if (!listedModels || !listedOnlyIds?.size || models.length === 0) return models;
+	if (!listedOnlyIds?.size || models.length === 0) return models;
 	const listedIds = new Set(listedModels.map(model => model.id));
 	return models.filter(model => !listedOnlyIds.has(model.id) || listedIds.has(model.id));
 }

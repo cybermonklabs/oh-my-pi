@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -617,6 +618,278 @@ describe("ModelRegistry runtime discovery", () => {
 					asked: 2,
 					atStart: listed,
 					afterFailure: listed,
+				});
+			});
+
+			/** Whether openai offers the seed, and whether its exact selector resolves. */
+			const seedState = (registry: ModelRegistry) => ({
+				offered: offeredSeed(registry).length > 0,
+				known: registry.find("openai", SEED) !== undefined,
+			});
+			const HIDDEN = { offered: false, known: false };
+			const OFFERED = { offered: true, known: true };
+			/** Each model list request to either gateway. */
+			const gatewayLists = (fetch: RoutedFetch) => fetch.to(GATEWAY).length + fetch.to(OTHER_GATEWAY).length;
+			/** Opens the cache database the registry writes, beside models.json, for one change. */
+			const withCacheDb = (change: (db: Database) => void) => {
+				const db = new Database(cacheDbPath);
+				try {
+					change(db);
+				} finally {
+					db.close();
+				}
+			};
+			/** Rewrites each cached listing tag to name another seed list, as a release that changes the seeds finds it. */
+			const rewriteListingTags = () =>
+				withCacheDb(db => {
+					const { changes } = db.run(
+						"UPDATE model_cache SET static_fingerprint = substr(static_fingerprint, 1, instr(static_fingerprint, ':listed:') - 1) || ':listed:another-seed-list' WHERE instr(static_fingerprint, ':listed:') > 0",
+					);
+					expect(changes).toBeGreaterThan(0);
+				});
+			/** Makes each cached row look written by a build without the list marker, which leaves that column unset. */
+			const clearListMarkers = () =>
+				withCacheDb(db => {
+					const columns = db.query("PRAGMA table_info(model_cache)").all() as { name: string }[];
+					if (columns.some(column => column.name === "listed")) db.run("UPDATE model_cache SET listed = NULL");
+				});
+			/** Drops the seed's row from each cached listing snapshot, as builds before 6f6752d8 wrote it after a failed first list. */
+			const dropCachedSeedRows = () =>
+				withCacheDb(db => {
+					const rows = db
+						.query("SELECT provider_id, models FROM model_cache WHERE instr(static_fingerprint, ':listed:') > 0")
+						.all() as { provider_id: string; models: string }[];
+					expect(rows.length).toBeGreaterThan(0);
+					for (const row of rows) {
+						const models = (JSON.parse(row.models) as { id: string }[]).filter(model => model.id !== SEED);
+						db.run("UPDATE model_cache SET models = ?, models_hash = '' WHERE provider_id = ?", [
+							JSON.stringify(models),
+							row.provider_id,
+						]);
+					}
+				});
+
+			test.each([
+				["no change (control)", undefined],
+				["a models.yml api scope change", "scope"],
+				["a seed-list change", "seed-list"],
+			] as const)(
+				"after a failed first list and %s, the seed is offered at start, after a failure and at the next start",
+				async (_, change) => {
+					const { fetch, state } = seedGateway([OTHER_ROW, SEED_ROW]);
+					state.up = false;
+					// Scoped to completions, the seed (an openai-responses model) is sent to the vendor.
+					if (change === "scope") {
+						rewriteModelsJson({ openai: { baseUrl: GATEWAY, api: "openai-completions", ...credentials } });
+					}
+					await newRegistry(fetch).refreshProvider("openai", "online");
+					if (change === "scope") rewriteModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+					if (change === "seed-list") rewriteListingTags();
+					const restarted = newRegistry(fetch);
+					const atStart = seedState(restarted);
+					await restarted.refreshProvider("openai", "online");
+					const afterFailure = seedState(restarted);
+					const nextStart = seedState(newRegistry(fetch));
+					expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure, nextStart }).toEqual({
+						asked: 2,
+						atStart: OFFERED,
+						afterFailure: OFFERED,
+						nextStart: OFFERED,
+					});
+				},
+			);
+
+			// A list that succeeded stays a list when the seeds' tag moves: a seed moved to the endpoint
+			// waits for its next list (docs/models.md), unlike after a failed first list, above.
+			test.each([
+				["no change (control)", false],
+				["a seed-list change", true],
+			] as const)(
+				"at a pi-native gateway that listed without the seed, after %s, the seed stays hidden",
+				async (_, seedListChanged) => {
+					rewriteModelsJson({ openai: { baseUrl: GATEWAY, transport: "pi-native", ...credentials } });
+					const { fetch, state } = seedGateway([OTHER_ROW]);
+					await newRegistry(fetch).refreshProvider("openai", "online");
+					state.up = false;
+					if (seedListChanged) rewriteListingTags();
+					const restarted = newRegistry(fetch);
+					const atStart = seedState(restarted);
+					await restarted.refreshProvider("openai", "online");
+					expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: seedState(restarted) }).toEqual({
+						asked: 2,
+						atStart: HIDDEN,
+						afterFailure: HIDDEN,
+					});
+				},
+			);
+
+			test.each([
+				["an authoritative list without the seed", true, HIDDEN],
+				["a fallback snapshot without the seed", false, OFFERED],
+			] as const)(
+				"a row a build without the list marker wrote as %s counts as a list only when authoritative",
+				async (_, listed, expected) => {
+					const { fetch, state } = seedGateway([OTHER_ROW]);
+					state.up = listed;
+					await newRegistry(fetch).refreshProvider("openai", "online");
+					state.up = false;
+					if (!listed) dropCachedSeedRows();
+					clearListMarkers();
+					const restarted = newRegistry(fetch);
+					const atStart = seedState(restarted);
+					await restarted.refreshProvider("openai", "online");
+					expect({ asked: fetch.to(GATEWAY).length, atStart, afterFailure: seedState(restarted) }).toEqual({
+						asked: 2,
+						atStart: expected,
+						afterFailure: expected,
+					});
+				},
+			);
+
+			test("a runtime move to an endpoint whose cached list leaves the seed out hides it there before any request", async () => {
+				const fetch = listing({ [OTHER_GATEWAY]: ["gpt-5.6"] });
+				rewriteModelsJson({ openai: { baseUrl: OTHER_GATEWAY, ...credentials } });
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				rewriteModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(fetch);
+				const coldEndpoint = seedState(registry);
+				registry.registerProvider("openai", { baseUrl: OTHER_GATEWAY });
+				expect({ coldEndpoint, afterMove: seedState(registry), asked: gatewayLists(fetch) }).toEqual({
+					coldEndpoint: OFFERED,
+					afterMove: HIDDEN,
+					asked: 1,
+				});
+			});
+
+			test.each([
+				["another endpoint", { baseUrl: OTHER_GATEWAY }],
+				["another key", { ["api" + "Key"]: "rotated-key" }],
+			] as const)(
+				"a runtime move to %s after a list without the seed offers it there before any request",
+				async (_, move) => {
+					const fetch = listing({ [GATEWAY]: ["gpt-5.6"] });
+					const registry = newRegistry(fetch);
+					await registry.refreshProvider("openai", "online");
+					const listedWithout = seedState(registry);
+					registry.registerProvider("openai", move);
+					expect({ listedWithout, afterMove: seedState(registry), asked: gatewayLists(fetch) }).toEqual({
+						listedWithout: HIDDEN,
+						afterMove: OFFERED,
+						asked: 1,
+					});
+				},
+			);
+
+			test("an unregister from a cold endpoint back to one that listed without the seed hides it again", async () => {
+				const fetch = listing({ [GATEWAY]: ["gpt-5.6"] });
+				const registry = newRegistry(fetch);
+				await registry.refreshProvider("openai", "online");
+				const listedWithout = seedState(registry);
+				registry.registerProvider("openai", { baseUrl: OTHER_GATEWAY }, "ext://seed-mover");
+				const moved = seedState(registry);
+				const askedAfterMove = gatewayLists(fetch);
+				registry.unregisterProvider("openai");
+				expect({ listedWithout, moved, askedAfterMove, back: seedState(registry) }).toEqual({
+					listedWithout: HIDDEN,
+					moved: OFFERED,
+					askedAfterMove: 1,
+					back: HIDDEN,
+				});
+			});
+
+			test("an unregister from an endpoint whose cached list leaves the seed out back to a cold one offers it again", async () => {
+				const fetch = listing({ [OTHER_GATEWAY]: ["gpt-5.6"] });
+				rewriteModelsJson({ openai: { baseUrl: OTHER_GATEWAY, ...credentials } });
+				await newRegistry(fetch).refreshProvider("openai", "online");
+				rewriteModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(fetch);
+				const coldEndpoint = seedState(registry);
+				registry.registerProvider("openai", { baseUrl: OTHER_GATEWAY }, "ext://seed-mover");
+				const moved = seedState(registry);
+				const askedAfterMove = gatewayLists(fetch);
+				registry.unregisterProvider("openai");
+				expect({ coldEndpoint, moved, askedAfterMove, back: seedState(registry) }).toEqual({
+					coldEndpoint: OFFERED,
+					moved: HIDDEN,
+					askedAfterMove: 1,
+					back: OFFERED,
+				});
+			});
+
+			test("a session that offered the seed on a cold cache hides it once the endpoint lists without it", async () => {
+				const { fetch } = seedGateway([OTHER_ROW]);
+				const registry = newRegistry(fetch);
+				const coldStart = seedState(registry);
+				await registry.refreshProvider("openai", "online");
+				expect({ coldStart, listedWithout: seedState(registry) }).toEqual({
+					coldStart: OFFERED,
+					listedWithout: HIDDEN,
+				});
+			});
+
+			test("with a cache it cannot write, a list without the seed hides it, and the next failed list offers it again", async () => {
+				const { fetch, state } = seedGateway([OTHER_ROW]);
+				fs.chmodSync(tempDir, 0o555);
+				try {
+					const registry = newRegistry(fetch);
+					const coldStart = seedState(registry);
+					await registry.refreshProvider("openai", "online");
+					const listedWithout = seedState(registry);
+					state.up = false;
+					await registry.refreshProvider("openai", "online");
+					expect({
+						cacheWritten: fs.existsSync(cacheDbPath),
+						coldStart,
+						listedWithout,
+						failed: seedState(registry),
+					}).toEqual({
+						cacheWritten: false,
+						coldStart: OFFERED,
+						listedWithout: HIDDEN,
+						// No list is kept anywhere, so the next failed list has none, as for the model manager.
+						failed: OFFERED,
+					});
+				} finally {
+					fs.chmodSync(tempDir, 0o755);
+				}
+			});
+
+			test("opencode-zen keeps hiding the Jev seeds its gateway listed without, through a restart, hydration (also of a 3-day-old list) and failed refreshes", async () => {
+				const JEV = ["jev-1.13", "jev-1.13-free"];
+				expect(JEV.every(id => compatProviders.seedModels("opencode-zen").some(seed => seed.id === id))).toBe(true);
+				rewriteModelsJson({ "opencode-zen": { baseUrl: GATEWAY, ...credentials } });
+				const { fetch, state } = seedGateway([{ id: "glm-5", object: "model" }]);
+				const jev = (registry: ModelRegistry) => ({
+					offered: registry
+						.getAvailableForProviders(new Set(["opencode-zen"]), "all")
+						.filter(model => JEV.includes(model.id))
+						.map(model => model.id),
+					known: JEV.filter(id => registry.find("opencode-zen", id) !== undefined),
+				});
+				/** A restart with the list down: at start, after hydration (no request), after a failed refresh. */
+				const restartWithListDown = async () => {
+					const registry = newRegistry(fetch);
+					const atStart = jev(registry);
+					const askedBefore = fetch.to(GATEWAY).length;
+					await registry.hydrateCredentialScopedModelCaches();
+					const hydrated = { ...jev(registry), asked: fetch.to(GATEWAY).length - askedBefore };
+					await registry.refreshProvider("opencode-zen", "online");
+					return { atStart, hydrated, afterFailure: jev(registry) };
+				};
+				const lister = newRegistry(fetch);
+				await lister.refreshProvider("opencode-zen", "online");
+				const listedWithout = jev(lister);
+				state.up = false;
+				const restarted = await restartWithListDown();
+				// Three days later the cached list is past every cache lifetime, and still the endpoint's list.
+				setSystemTime(new Date(Date.now() + 3 * 24 * 60 * 60 * 1000));
+				const threeDaysLater = await restartWithListDown().finally(() => setSystemTime());
+				const hidden = { offered: [], known: [] };
+				const restartHidden = { atStart: hidden, hydrated: { ...hidden, asked: 0 }, afterFailure: hidden };
+				expect({ listedWithout, restarted, threeDaysLater }).toEqual({
+					listedWithout: hidden,
+					restarted: restartHidden,
+					threeDaysLater: restartHidden,
 				});
 			});
 		});

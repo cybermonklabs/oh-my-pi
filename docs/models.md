@@ -504,7 +504,8 @@ this list:
 - A running session asks the endpoint again 30 minutes after each online refresh, and updates the
   active model in place when its description changed. The cached list is fresh for 30 minutes.
 - Changing the provider's `baseUrl` or key at runtime drops the old endpoint's list at once; the
-  catalog is offered until the new endpoint answers.
+  catalog is offered until the new endpoint answers. An authored seed that the new endpoint's
+  cached list leaves out is not offered meanwhile.
 
 A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
 not that of its vendor's default discovery address or bundled models. Nothing changes at the
@@ -555,7 +556,9 @@ caches still reapply static rows, and returned models pass through variant colla
 At an endpoint redirected away from the provider's own, the fingerprint ends with a listing tag
 that records which seed models the endpoint's listing gated. The static match ignores that tag. A
 seed whose recorded endpoint differs from its current one loses its cached row, and the full merge
-runs.
+runs. Each row also records whether a successful listing stands behind it (`listed`): a snapshot
+written after a failed fetch keeps the mark of the row before it, and with none it is no list. A
+row from a build without the mark counts as a list when its payload is authoritative.
 The model-manager default cache TTL is two hours (individual providers can override it);
 non-authoritative snapshots use a five-minute retry interval.
 
@@ -605,6 +608,8 @@ endpoint's own model: it is offered and sent under the id it was listed by (`gpt
 never under the unlisted target.
 A proxy can serve an authored seed such as the Decisions judge by listing its request target
 (`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
+Until a list from the proxy has succeeded (in this refresh, or a cached one), a seed sent there is
+offered from its catalog row; after that, only a list that holds it offers it.
 If the URL override applies only to a particular API, only seeds using that API need a proxy
 listing. A judge that still calls the vendor keeps its vendor URL and target, regardless of
 the proxy's listing. A provider-wide `pi-native` override still redirects all APIs. When the
