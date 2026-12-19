@@ -33,6 +33,7 @@ import {
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { ModelRegistry } from "../config/model-registry";
+import { formatModelRoleAlias } from "../config/model-roles";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
 	previewLine,
@@ -50,6 +51,7 @@ import {
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
+	resolveCliModel,
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	type ModelOverrideAuthResolution,
@@ -4724,6 +4726,17 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				void preflight.catch(() => {}).finally(() => preflightPoolScope.release());
 			}
 			const resolution: ModelOverrideAuthResolution = await awaitAbortable(preflight);
+			// The task route has already expanded a role to literal model patterns. If that role is disabled,
+			// preserve its identity for the SDK's shared role-chain decision rather than treating the literal as
+			// an absent model and accidentally taking the default chain. Exact per-call model grants stay pinned.
+			const roleName = modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings);
+			const roleSelector = roleName && !options.perCallModelGrants ? formatModelRoleAlias(roleName) : undefined;
+			const disabledRoleSelector =
+				roleSelector &&
+				resolveCliModel({ cliModel: roleSelector, modelRegistry, settings: subagentSettings }).disabledProvider !==
+					undefined
+					? roleSelector
+					: undefined;
 			if (resolution.unauthenticatedModels && resolution.unauthenticatedModels.length > 0) {
 				throw new Error(formatUnauthenticatedNamedModelsError(resolution.unauthenticatedModels));
 			}
@@ -4757,7 +4770,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				resolution.model !== undefined &&
 				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
 			const deferToList = primaryAuthFailed || servedByLaterEntry;
-			const model = deferToList ? undefined : resolution.model;
+			const model = deferToList || disabledRoleSelector ? undefined : resolution.model;
 			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
 			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
 			// Session creation resolves every model the spawn asked for that dispatch found none for, whether the
@@ -5022,7 +5035,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const buildModel: SubagentBuildModel = deferModelPatterns
 				? {
 						kind: "deferred",
-						modelPattern: modelPatterns,
+						modelPattern: disabledRoleSelector ?? modelPatterns,
 						// A model held to its own list is never replaced by the parent's.
 						modelPatternAuthFallback: namedModelsOnly ? undefined : options.parentActiveModelPattern,
 						modelPatternFallbackRole: subagentRetryFallbackRole(id),
