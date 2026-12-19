@@ -1384,16 +1384,15 @@ fn nonblocking(pipe: &std::io::PipeReader) {
 	}
 }
 
-/// Whether `pipe` reaches end of file with nothing read from it. A read
-/// that would wait yields the runtime's thread to its other tasks (the
-/// run) and tries again: a child that holds the write end delays the end
-/// of file without stopping the run.
+/// What `pipe` gives once something arrives. A read that would wait yields
+/// the runtime's thread to its other tasks (the run) and tries again.
 #[cfg(target_os = "linux")]
-async fn reaches_end_of_file(pipe: &std::io::PipeReader) -> bool {
+async fn first_arrival(pipe: &std::io::PipeReader) -> Vec<u8> {
 	nonblocking(pipe);
+	let mut buf = [0u8; 16];
 	loop {
-		match std::io::Read::read(&mut &*pipe, &mut [0u8; 1]) {
-			Ok(read) => return read == 0,
+		match std::io::Read::read(&mut &*pipe, &mut buf) {
+			Ok(read) => return buf[..read].to_vec(),
 			Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
 			Err(e) => panic!("read the pipe: {e}"),
 		}
@@ -1418,14 +1417,18 @@ fn drain(pipe: &mut std::io::PipeReader) -> Vec<u8> {
 
 /// While a session's spawn waits for a busy program, the one thread that
 /// drives the session runs other tasks: a timer of another task fires, a
-/// pipe the host closed reaches end of file, and that task then lets the
+/// byte the host writes into a pipe arrives, and that task then lets the
 /// program go, which the spawn's next try runs. The spawn's first busy try
 /// kills the sentinel (`KILL_AT_BUSY_WAIT`), so the other task starts only
 /// once the spawn waits; one that waited on the session's thread would have
 /// failed with ETXTBSY (126) before the other task ran. Every wait is the
 /// host's own: each one reports its process's pid (`BUSY_WAIT_REPORT`),
 /// and a child that waited for its exec (holding every descriptor of the
-/// host meanwhile) would report its own.
+/// host meanwhile) would report its own. The pipe's event is a byte, not
+/// the end of file a close would give: a child another test forks holds a
+/// copy of the write end for as long as it lives, and an end of file held
+/// back past the spawn's last try (`BUSY_WAITS_MS`) would let the program
+/// go too late.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_busy_spawn_leaves_its_thread_to_other_tasks() {
@@ -1438,12 +1441,12 @@ fn a_busy_spawn_leaves_its_thread_to_other_tasks() {
 		write_program(&dir.path().join(kind), "#!/bin/sh\nexit 7\n");
 		let holder = Holder::new(&dir.path().join(kind));
 		let mut sentinel = Sentinel::new();
-		let (host_reads, host_writes) = std::io::pipe().expect("a pipe of the host's");
+		let (host_reads, mut host_writes) = std::io::pipe().expect("a pipe of the host's");
 		let (mut reports, report_to) = std::io::pipe().expect("the wait reports' pipe");
 		super::KILL_AT_BUSY_WAIT.set(sentinel.pid());
 		super::BUSY_WAIT_REPORT.set(std::os::fd::AsRawFd::as_raw_fd(&report_to));
 		let shell = crate::shell::Shell::new(None);
-		let (ran, end_of_file) = one_thread().block_on(async {
+		let (ran, arrived) = one_thread().block_on(async {
 			let run = shell.run(
 				run_in(dir.path(), run_by(kind, kind, "exit $?")),
 				None,
@@ -1454,10 +1457,10 @@ fn a_busy_spawn_leaves_its_thread_to_other_tasks() {
 					tokio::task::yield_now().await;
 				}
 				tokio::time::sleep(Duration::from_millis(1)).await;
-				drop(host_writes);
-				let end_of_file = reaches_end_of_file(&host_reads).await;
+				std::io::Write::write_all(&mut host_writes, b"x").expect("write the pipe");
+				let arrived = first_arrival(&host_reads).await;
 				drop(holder);
-				end_of_file
+				arrived
 			};
 			tokio::join!(run, other)
 		});
@@ -1480,7 +1483,7 @@ fn a_busy_spawn_leaves_its_thread_to_other_tasks() {
 			"{kind}: a process other than the host ({}) waited: {waiters:?}",
 			std::process::id()
 		);
-		assert!(end_of_file, "{kind}: nothing wrote to the pipe");
+		assert_eq!(arrived, b"x", "{kind}: the host's byte arrived");
 		let ran = ran.expect("the run");
 		assert_eq!(
 			ran.exit_code,
