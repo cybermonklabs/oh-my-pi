@@ -432,6 +432,53 @@ export async function dispatchScroll(
 	}
 }
 
+/** What {@link closeOwnedPage} uses of a page. Every pending `close()` settles once the page is gone, as puppeteer's do. */
+export interface ClosablePage {
+	close(): Promise<void>;
+}
+
+/** How long {@link closeOwnedPage} waits for a close before it sends the close again, and for how long it sends it. */
+const CLOSE_RESEND = { everyMs: 100, forMs: 2_000 };
+
+/**
+ * Close a page omp owns. Chrome drops a close that lands while the page commits a navigation, or just after the
+ * commit, and the close then never completes. A cancelled open's response can land as its tab is rolled back, also
+ * while the worker's teardown runs before the close. So send the close again each `everyMs` until the page is gone,
+ * for at most `forMs`, and stop when `signal` (the worker's termination) aborts.
+ *
+ * @returns "closed"; "failed" when Chrome refused the first close; "terminated"; "unconfirmed" after `forMs`.
+ */
+export async function closeOwnedPage(
+	page: ClosablePage,
+	resend = CLOSE_RESEND,
+	signal?: AbortSignal,
+): Promise<"closed" | "failed" | "terminated" | "unconfirmed"> {
+	// The worker can be terminated while its close awaits the teardown before this call: send nothing then.
+	if (signal?.aborted) return "terminated";
+	const closed = page.close().then(
+		() => "closed" as const,
+		() => "failed" as const,
+	);
+	for (const until = performance.now() + resend.forMs; ;) {
+		const wait = Promise.withResolvers<"terminated" | undefined>();
+		const timer = setTimeout(() => wait.resolve(undefined), resend.everyMs);
+		const onAbort = () => wait.resolve("terminated");
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			const outcome = await Promise.race([closed, wait.promise]);
+			if (outcome) return outcome;
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		}
+		if (performance.now() >= until) return "unconfirmed";
+		// A termination can land after the timer fired and before this resumes.
+		if (signal?.aborted) return "terminated";
+		// A close that lands settles `closed` as well.
+		void page.close().catch(() => undefined);
+	}
+}
+
 interface TabApi {
 	readonly name: string;
 	readonly page: Page;
@@ -2049,6 +2096,8 @@ export class WorkerCore {
 	readonly #recording = new RecordingController();
 	/** Set once the core stops for good: by {@link terminate}, or by a close. */
 	#stopped = false;
+	/** Aborted by {@link terminate}: stops the page close {@link closeOwnedPage} still resends after an inline core ends. */
+	readonly #terminated = new AbortController();
 	/**
 	 * The page asked to navigate its main frame (a link, a submit button, a script setting `location`) and the new
 	 * document has neither committed nor been abandoned. Chromium reports the request before the click that caused it
@@ -4610,6 +4659,7 @@ export class WorkerCore {
 	 */
 	terminate(): void {
 		this.#stop();
+		this.#terminated.abort();
 		this.#active?.ac.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Tab worker terminated")));
 		if (this.#browser?.connected) void this.#browser.disconnect();
 	}
@@ -4646,7 +4696,10 @@ export class WorkerCore {
 		await this.#certificateOverride?.detach().catch(() => undefined);
 		this.#certificateOverride = undefined;
 		this.#emulation?.dispose();
-		if (this.#ownsPage && !keepPage && page && !page.isClosed()) await page.close().catch(() => undefined);
+		if (this.#ownsPage && !keepPage && page && !page.isClosed()) {
+			const outcome = await closeOwnedPage(page, undefined, this.#terminated.signal);
+			if (outcome !== "closed") this.#log("debug", "The tab's page did not confirm its close", { outcome });
+		}
 		if (this.#browser?.connected) this.#browser.disconnect();
 		this.#transport.send({ type: "closed" });
 		this.#transport.close();
