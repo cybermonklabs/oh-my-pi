@@ -1101,6 +1101,13 @@ export interface KeysApi {
 	 */
 	describe(provider: string, sessionId?: string): string | undefined;
 	/**
+	 * A value that changes whenever an input that picks the provider's key changes: a stored credential set
+	 * (a login, a logout, a token refresh, a change adopted from the shared store), a runtime or config key,
+	 * or the provider's environment variable. A stored-credential change and its undo still differ. Synchronous:
+	 * it resolves no credential, so a caller can compare two readings with nothing in between.
+	 */
+	version(provider: string): string;
+	/**
 	 * Set a runtime API key override (not persisted to disk).
 	 * Used for CLI --api-key flag.
 	 */

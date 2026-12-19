@@ -324,6 +324,9 @@ class RemoteKeys implements KeysApi {
 	describe(provider: string, sessionId?: string): string | undefined {
 		return this.#remote.callSync("keys.describe", provider, sessionId);
 	}
+	version(provider: string): string {
+		return this.#remote.callSync("keys.version", provider);
+	}
 	setRuntime(provider: string, apiKey: string): void {
 		this.invalidate();
 		this.#remote.notify("keys.setRuntime", provider, apiKey);

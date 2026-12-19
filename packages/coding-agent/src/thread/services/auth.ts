@@ -230,6 +230,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"keys.availability": (storage, providers) => authAvailability(storage, providers),
 		"keys.availabilityOf": (storage, provider) => providerAvailability(storage, provider),
 		"keys.describe": (storage, provider, sessionId) => storage.keys.describe(provider, sessionId),
+		"keys.version": (storage, provider) => storage.keys.version(provider),
 		"keys.setRuntime": (storage, provider, apiKey) => storage.keys.setRuntime(provider, apiKey),
 		"keys.removeRuntime": (storage, provider) => storage.keys.removeRuntime(provider),
 		"keys.setConfig": (storage, provider, config, options) => storage.keys.setConfig(provider, config, options),

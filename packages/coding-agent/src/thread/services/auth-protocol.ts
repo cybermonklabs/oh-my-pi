@@ -184,6 +184,7 @@ export type AuthStorageProtocol = {
 	/** {@link ProviderAuthAvailability} of one provider the cached table lacks. */
 	"keys.availabilityOf": RpcMethod<[provider: string], ProviderAuthAvailability>;
 	"keys.describe": RpcMethod<[provider: string, sessionId?: string], string | undefined>;
+	"keys.version": RpcMethod<[provider: string], string>;
 	"keys.setRuntime": RpcMethod<[provider: string, apiKey: string], void>;
 	"keys.removeRuntime": RpcMethod<[provider: string], void>;
 	"keys.setConfig": RpcMethod<[provider: string, apiKeyConfig: string, options?: { fallback?: boolean }], void>;

@@ -634,6 +634,23 @@ export class KeyCascade implements KeysApi {
 		return undefined;
 	}
 
+	/**
+	 * A value that changes when an input that picks `provider`'s key changes. Its stored-credential part is the
+	 * pool's write number for the provider, which only moves forward, so a change and its undo still differ;
+	 * its runtime, config and environment part is a hash, so setting a key to the value it had changes nothing.
+	 * Synchronous: it resolves no credential and reads no store.
+	 */
+	version(provider: string): string {
+		const overrides = this.#deps.overrides;
+		const keys = JSON.stringify([
+			overrides.runtimeKey(provider),
+			overrides.configKey(provider),
+			overrides.fallbackKey(provider),
+			getEnvApiKey(provider),
+		]);
+		return `${this.#deps.pool.writeSequence(provider) ?? 0}:${Bun.hash(keys).toString(36)}`;
+	}
+
 	setRuntime(provider: string, apiKey: string): void {
 		this.#deps.overrides.setRuntime(provider, apiKey);
 	}

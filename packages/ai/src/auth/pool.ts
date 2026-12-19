@@ -94,6 +94,9 @@ export interface CredentialPoolOptions {
 	onReset: (provider: string) => void;
 }
 
+/** Counts credential set changes across every pool in the process, so a provider's write number never repeats. */
+let credentialWriteSequence = 0;
+
 /** In-memory credential snapshot over an AuthCredentialStore: CRUD, change detection, events. */
 export class CredentialPool implements CredentialsApi {
 	/** Provider -> credentials cache, populated from store on reload(). */
@@ -111,6 +114,8 @@ export class CredentialPool implements CredentialsApi {
 	 */
 	#pendingDisabledEvents: CredentialDisabledEvent[] = [];
 	#generation = 1;
+	/** Per provider, the process-wide number of the last change to its credential set (`writeSequence`). */
+	#writeSequences: Map<string, number> = new Map();
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#closed = false;
 
@@ -128,6 +133,15 @@ export class CredentialPool implements CredentialsApi {
 
 	get generation(): number {
 		return this.#generation;
+	}
+
+	/**
+	 * The number of the last change to `provider`'s credential set in this pool, from a process-wide counter: a
+	 * login, a logout, a token refresh or a change adopted from the shared store moves it, and it never moves
+	 * back, so a change and its undo still read as a change. `undefined` before the first change.
+	 */
+	writeSequence(provider: string): number | undefined {
+		return this.#writeSequences.get(provider);
 	}
 
 	providers(): IterableIterator<string> {
@@ -362,6 +376,7 @@ export class CredentialPool implements CredentialsApi {
 		} else {
 			this.#data.set(provider, credentials);
 		}
+		this.#writeSequences.set(provider, ++credentialWriteSequence);
 		this.bump("credentials");
 	}
 
