@@ -1,0 +1,35 @@
+{
+	"offered": {
+		"atStart": {
+			"openai": [
+				"gpt-review-native-cache-only"
+			],
+			"team-proxy": [
+				"review-config-cache-only"
+			]
+		},
+		"afterFailure": {
+			"openai": [
+				"gpt-review-native-cache-only"
+			],
+			"team-proxy": [
+				"review-config-cache-only"
+			]
+		}
+	},
+	"rows": [
+		{
+			"provider_id": "team-proxy:proxy-v2-context-v6",
+			"version": 15,
+			"materialization_policy": "app-18.18.6:builder-2:rules-1-2gb2u46fge7vq",
+			"updated_at": 1797680821803,
+			"authoritative": 1,
+			"static_fingerprint": "merge-v5:18.18.6:empty",
+			"header_omitted_model_ids": "[]",
+			"unrestorable_header_model_ids": "[]",
+			"header_restore_version": 1,
+			"models_hash": "1se:1zdjt0708v61f",
+			"models": "[{\"id\":\"review-config-cache-only\",\"name\":\"review-config-cache-only\",\"api\":\"openai-completions\",\"provider\":\"team-proxy\",\"baseUrl\":\"https://proxy.example/v1\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":128000,\"maxTokens\":32768,\"identity\":{\"class\":\"unknown\"},\"requiresGlyphTokenization\":false,\"compat\":{\"supportsStore\":false,\"supportsDeveloperRole\":false,\"supportsMultipleSystemMessages\":false,\"supportsReasoningEffort\":false,\"supportsReasoningParams\":true,\"supportsSamplingParams\":true,\"supportsPenaltyAndStopParams\":true,\"reasoningEffortMap\":{},\"supportsUsageInStreaming\":true,\"alwaysSendMaxTokens\":false,\"disableReasoningOnForcedToolChoice\":false,\"disableReasoningOnToolChoice\":false,\"disableReasoningWithTools\":false,\"supportsToolChoice\":true,\"supportsForcedToolChoice\":true,\"supportsNamedToolChoice\":true,\"maxTokensField\":\"max_completion_tokens\",\"requiresToolResultName\":false,\"requiresAssistantAfterToolResult\":false,\"requiresThinkingAsText\":false,\"requiresMistralToolIds\":false,\"thinkingFormat\":\"openai\",\"reasoningDisableMode\":\"lowest-effort\",\"omitReasoningEffort\":true,\"includeEncryptedReasoning\":true,\"filterReasoningHistory\":false,\"reasoningContentField\":\"reasoning_content\",\"requiresReasoningContentForToolCalls\":false,\"requiresReasoningContentForAllAssistantTurns\":false,\"allowsSyntheticReasoningContentForToolCalls\":true,\"replayReasoningContent\":false,\"qwenPreserveThinking\":false,\"qwenTemplateReasoningEffort\":false,\"requiresAssistantContentForToolCalls\":false,\"supportsPromptCacheBreakpoints\":false,\"isOpenRouterHost\":false,\"wireModelIdMode\":\"raw\",\"isVercelGatewayHost\":false,\"supportsStrictMode\":false,\"toolStrictMode\":\"mixed\",\"stripDeepseekSpecialTokens\":false,\"streamMarkupHealingPattern\":\"thinking\",\"reasoningDeltasMayBeCumulative\":false,\"emptyLengthFinishIsContextError\":false,\"usesOpenAIToolCallIdLimit\":false,\"dropThinkingWhenReasoningEffort\":false,\"nativeKimiK3Reasoning\":false,\"zaiReasoningEffortDialect\":false,\"clampOutputToModelMax\":false,\"stripImageInput\":false,\"rejectRootObjectUnion\":false,\"retryWithoutStrictOnGrammarError\":false,\"supportsPromptCacheKey\":false},\"supportsComputerUse\":false,\"supportsComputerUseConfig\":null,\"compatConfig\":{\"supportsStore\":false,\"supportsDeveloperRole\":false,\"supportsReasoningEffort\":false}}]"
+		}
+	]
+}
