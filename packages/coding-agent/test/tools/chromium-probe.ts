@@ -199,6 +199,20 @@ export async function processGroupAlive(pid: number): Promise<boolean> {
 	return rows.some(row => tree.has(row.ProcessId));
 }
 
+/** The clock and timers {@link launchWithExtensionReady} runs on: its deadlines are times on it. */
+export interface DeadlineClock {
+	now(): number;
+	setTimeout(callback: () => void, ms: number): unknown;
+	clearTimeout(handle: unknown): void;
+}
+
+/** `performance.now()` and the global timers. */
+const REAL_CLOCK: DeadlineClock = {
+	now: () => performance.now(),
+	setTimeout: (callback, ms) => setTimeout(callback, ms),
+	clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 /** Test seams of {@link launchWithExtensionReady}. */
 export interface LaunchWithExtensionReadySeams {
 	/** Starts the browser; Puppeteer's launch. Aborting `options.signal` kills the browser's process group. */
@@ -207,9 +221,14 @@ export interface LaunchWithExtensionReadySeams {
 	graceMs?: number;
 	/** Lists processes still using the profile, for the message of an unconfirmed shutdown; {@link browsersUsing}. */
 	scan?: (userDataDir: string) => Promise<number[]>;
+	/** The clock its deadlines are times on, and its timers; `performance.now()` and the global timers. */
+	clock?: DeadlineClock;
 }
 
-/** When a {@link launchWithExtensionReady} call must end, as `performance.now()` times (monotonic, absolute). */
+/**
+ * When a {@link launchWithExtensionReady} call must end, as times on its clock: `performance.now()` times (monotonic,
+ * absolute) unless a test passes its own clock.
+ */
 export interface ExtensionReadyDeadlines {
 	/** The extension must be ready by then. */
 	readyBy: number;
@@ -245,11 +264,12 @@ export async function launchWithExtensionReady<T>(
 		launch = launchOptions => puppeteer.launch(launchOptions),
 		graceMs = CANCEL_GRACE_MS,
 		scan = browsersUsing,
+		clock = REAL_CLOCK,
 	}: LaunchWithExtensionReadySeams = {},
 ): Promise<{ browser: Browser; ready: T }> {
-	const startedAt = performance.now();
-	const remainingMs = () => Math.max(1, readyBy - performance.now());
-	const since = () => Math.round(performance.now() - startedAt);
+	const startedAt = clock.now();
+	const remainingMs = () => Math.max(1, readyBy - clock.now());
+	const since = () => Math.round(clock.now() - startedAt);
 	let step = "the launch's preparation: its profile, preferences and executable";
 	// Aborting this signal kills the browser's process group (@puppeteer/browsers' launch).
 	const kill = new AbortController();
@@ -274,7 +294,7 @@ export async function launchWithExtensionReady<T>(
 			`extension not ready: its deadline passed ${Math.round(startedAt - readyBy)} ms before ${step} could start`,
 		);
 	}
-	const timer = setTimeout(expire, readyBy - startedAt);
+	const timer = clock.setTimeout(expire, readyBy - startedAt);
 	cancel?.addEventListener("abort", onCancel, { once: true });
 	const { promise: expired, reject: rejectExpired } = Promise.withResolvers<never>();
 	kill.signal.addEventListener("abort", () => rejectExpired(kill.signal.reason), { once: true });
@@ -288,7 +308,7 @@ export async function launchWithExtensionReady<T>(
 		// The deadline or a close can land in the same turn the preparation ends: still no browser then.
 		if (kill.signal.aborted) throw kill.signal.reason;
 	} catch (error) {
-		clearTimeout(timer);
+		clock.clearTimeout(timer);
 		cancel?.removeEventListener("abort", onCancel);
 		throw error;
 	}
@@ -303,7 +323,7 @@ export async function launchWithExtensionReady<T>(
 	} catch (error) {
 		// The fixture's own wait ran out of the time left: the deadline, reached before the timer.
 		if (error instanceof TimeoutError) expire();
-		clearTimeout(timer);
+		clock.clearTimeout(timer);
 		const message = (value: unknown) => (value instanceof Error ? value.message : String(value));
 		// Undefined once the browser has closed; else why its shutdown is not confirmed.
 		const shutdown = (async (): Promise<string | undefined> => {
@@ -323,23 +343,23 @@ export async function launchWithExtensionReady<T>(
 				return `closing it failed (${message(closeError)})`;
 			}
 		})();
-		const graceStart = performance.now();
+		const graceStart = clock.now();
 		const graceEnd = Math.min(graceStart + graceMs, shutdownBy);
 		const graceWhy =
 			graceEnd < graceStart + graceMs
 				? "it did not finish by its shutdown deadline"
 				: `it did not finish within ${graceMs} ms`;
 		const { promise: graceOver, resolve: endGrace } = Promise.withResolvers<string>();
-		const graceTimer = setTimeout(() => endGrace(graceWhy), Math.max(0, graceEnd - graceStart));
+		const graceTimer = clock.setTimeout(() => endGrace(graceWhy), Math.max(0, graceEnd - graceStart));
 		const unconfirmed = await Promise.race([shutdown, graceOver]);
-		clearTimeout(graceTimer);
+		clock.clearTimeout(graceTimer);
 		let note = "";
 		if (unconfirmed !== undefined) {
 			const killedNow = !kill.signal.aborted;
 			kill.abort(new Error(`the browser's shutdown is not confirmed: ${unconfirmed}`));
 			note = `; the browser's shutdown is not confirmed: ${unconfirmed}, ${killedNow ? "so a kill of its process group was requested" : `after a kill of its process group was requested ${stopped}`}`;
 			if (options.userDataDir && process.platform === "linux")
-				note += await scanNote(options.userDataDir, scan, shutdownBy);
+				note += await scanNote(options.userDataDir, scan, shutdownBy, clock);
 		}
 		if (!notReady) {
 			if (note && error instanceof Error) error.message += note;
@@ -349,7 +369,7 @@ export async function launchWithExtensionReady<T>(
 			cause: error === notReady ? undefined : error,
 		});
 	} finally {
-		clearTimeout(timer);
+		clock.clearTimeout(timer);
 		cancel?.removeEventListener("abort", onCancel);
 	}
 }
@@ -394,18 +414,19 @@ export function releaseOnce(release: () => Promise<unknown>): () => Promise<void
 
 /**
  * The message part naming processes still using `userDataDir`, from `scan`, bounded by {@link SCAN_LIMIT_MS} and by
- * `endBy` (a `performance.now()` time). A diagnostic only: a scan that throws, rejects or hangs never takes the place
- * of the error it is added to.
+ * `endBy` (a time on `clock`). A diagnostic only: a scan that throws, rejects or hangs never takes the place of the
+ * error it is added to.
  */
 async function scanNote(
 	userDataDir: string,
 	scan: (userDataDir: string) => Promise<number[]>,
 	endBy: number,
+	clock: DeadlineClock,
 ): Promise<string> {
-	const limitMs = Math.min(SCAN_LIMIT_MS, endBy - performance.now());
+	const limitMs = Math.min(SCAN_LIMIT_MS, endBy - clock.now());
 	if (limitMs <= 0) return "; no time was left to scan for processes using its profile";
 	const { promise: scanOver, resolve: endScan } = Promise.withResolvers<string>();
-	const scanTimer = setTimeout(
+	const scanTimer = clock.setTimeout(
 		() => endScan(`; the profile scan did not finish within ${Math.round(limitMs)} ms`),
 		limitMs,
 	);
@@ -422,7 +443,7 @@ async function scanNote(
 			scanOver,
 		]);
 	} finally {
-		clearTimeout(scanTimer);
+		clock.clearTimeout(scanTimer);
 	}
 }
 

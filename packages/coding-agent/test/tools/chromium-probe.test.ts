@@ -10,6 +10,7 @@ import {
 	chromiumCdpAvailable,
 	chromiumDevToolsListening,
 	cleanUpAll,
+	type DeadlineClock,
 	ExtensionNotReadyError,
 	launchWithExtensionReady,
 	processGroupAlive,
@@ -115,6 +116,50 @@ function launchWithClose(signals: AbortSignal[], close: () => Promise<void>) {
 /** `ms` from now, as the `performance.now()` time the deadlines take. */
 const inMs = (ms: number) => performance.now() + ms;
 
+/**
+ * A clock whose time moves only when the test fires a timer, from 0. On it, a wait that needs some time to pass
+ * never ends by itself: only the timers the test fires run.
+ */
+function manualClock() {
+	let time = 0;
+	let set = 0;
+	const pending = new Map<number, { at: number; callback: () => void }>();
+	const clock: DeadlineClock = {
+		now: () => time,
+		setTimeout: (callback, ms) => {
+			set++;
+			pending.set(set, { at: time + ms, callback });
+			return set;
+		},
+		clearTimeout: handle => void pending.delete(handle as number),
+	};
+	return {
+		clock,
+		/** How many timers the code has set, fired or not. */
+		set: () => set,
+		/** When each timer still pending would fire. */
+		pendingAt: () => [...pending.values()].map(timer => timer.at),
+		/** Moves time to the earliest pending timer and runs it. */
+		fireNext() {
+			const [id, timer] = [...pending.entries()].sort((a, b) => a[1].at - b[1].at)[0]!;
+			pending.delete(id);
+			time = timer.at;
+			timer.callback();
+		},
+	};
+}
+
+/** `work`'s outcome, or `late` if a real `ms` pass first: a stuck wait fails the test at its assertion, by name. */
+async function within<T>(work: Promise<T>, ms: number, late: string): Promise<T | string> {
+	const watchdog = Promise.withResolvers<string>();
+	const timer = setTimeout(() => watchdog.resolve(late), ms);
+	try {
+		return await Promise.race([work, watchdog.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 describe("launchWithExtensionReady", () => {
 	it("fails named within the deadline plus the shutdown grace when the launch never settles", async () => {
 		const signals: AbortSignal[] = [];
@@ -162,30 +207,38 @@ describe("launchWithExtensionReady", () => {
 		expect([prepared, launches]).toEqual([0, 0]);
 	});
 
-	it("fails named at the deadline while the preparation still runs, and starts no browser after it", async () => {
+	it("fails named at the deadline while the preparation still runs, through the deadline alone, and starts no browser after it", async () => {
+		const time = manualClock();
 		let launches = 0;
 		const preparation = Promise.withResolvers<LaunchOptions>();
+		const preparing = Promise.withResolvers<void>();
 		const call = launchWithExtensionReady(
-			() => preparation.promise,
-			{ readyBy: inMs(100) },
+			() => {
+				preparing.resolve();
+				return preparation.promise;
+			},
+			{ readyBy: 100 },
 			async () => "ready",
 			{
+				clock: time.clock,
 				launch: async () => {
 					launches++;
 					return { close: async () => undefined } as unknown as Browser;
 				},
 			},
 		).catch((error: unknown) => error);
-		// The 100 ms deadline ends the call while the preparation still runs; the bound only stops a wait that never
-		// ends from reaching the test's own timeout.
-		const bound = Promise.withResolvers<string>();
-		const boundTimer = setTimeout(() => bound.resolve("still waiting 10 s after the deadline"), 10_000);
-		const outcome = await Promise.race([call, bound.promise]);
-		clearTimeout(boundTimer);
+		await preparing.promise;
+		// The preparation runs and the deadline is the one timer set: fire it, and nothing else.
+		expect(time.pendingAt()).toEqual([100]);
+		time.fireNext();
+		// The named error needs no more time to pass than the deadline. One that waited on any other timer (a
+		// grace, a later deadline) never arrives on this clock, and the real watchdog fails the test here.
+		const outcome = await within(call, 10_000, "no error 10 s after the deadline fired");
 		expect(outcome).toBeInstanceOf(ExtensionNotReadyError);
 		expect((outcome as Error).message).toMatch(
-			/^extension not ready \d+ ms after launch \(deadline \d+ ms\), still waiting for the launch's preparation/,
+			/^extension not ready 100 ms after launch \(deadline 100 ms\), still waiting for the launch's preparation/,
 		);
+		expect([time.set(), time.pendingAt()]).toEqual([1, []]);
 		// A preparation that ends after the deadline still starts nothing: a launch would start in the promise jobs
 		// that resolving it queues, which have all run once the next macrotask runs.
 		preparation.resolve({});
@@ -505,7 +558,9 @@ describe("closeWithTest", () => {
 			expect(log).toMatch(/CLEANUP-A[\s\S]*\(fail\) times out, then its cleanup fails/);
 			expect(log).not.toMatch(/\(fail\) times out[\s\S]*CLEANUP-A/);
 			// A launch the cleanup cancelled rejects into an abandoned body: that row has its timeout, its cleanup
-			// released once what the row handed it, the next row passes, and nothing is charged between them.
+			// released what the row handed it (the next row checks the count), the next row passes, and nothing is
+			// charged between them. That row never reaches its finally, so this cannot show a release that both
+			// callers run happens once.
 			expect(cases.get("times out while it awaits a launch its cleanup cancels")).toContain("<failure");
 			expect(cases.get("passes after a test whose cancelled launch rejected")).not.toContain("<failure");
 			expect(log).not.toContain("CANCELLED-LAUNCH");

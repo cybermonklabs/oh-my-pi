@@ -72,7 +72,8 @@ test("times out while it awaits a launch its cleanup cancels", async () => {
 }, 200);
 
 test("passes after a test whose cancelled launch rejected", () => {
-	// The row above ended at its timeout; its cleanup ran before this row and released once.
+	// The row above ended at its timeout; its cleanup ran before this row and released what the row handed it. The
+	// row's finally never ran, so this shows the cleanup's release, not that a release both callers run happens once.
 	expect(cancelledRow).toEqual({ released: 1, cleanedUp: true });
 });
 
