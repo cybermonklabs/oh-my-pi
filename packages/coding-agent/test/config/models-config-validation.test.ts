@@ -82,6 +82,42 @@ describe("ModelsConfigSchema tokenizer", () => {
 	});
 });
 
+describe("ModelsConfigSchema blank baseUrl", () => {
+	test("parses an empty or whitespace baseUrl as unset, on the provider and on its models", () => {
+		const parsed = getModelsConfigSchema()({
+			providers: {
+				p: {
+					baseUrl: "   ",
+					apiKey: "K",
+					models: [
+						{ id: "empty-url", api: "openai-completions", baseUrl: "" },
+						{ id: "whitespace-url", api: "openai-completions", baseUrl: " \t" },
+						{ id: "own-url", api: "openai-completions", baseUrl },
+					],
+				},
+				q: { baseUrl: "", apiKey: "K" },
+			},
+		});
+		if (parsed instanceof OmpErrors) {
+			throw new Error(`expected a blank baseUrl to parse: ${parsed.map(error => error.problem).join("; ")}`);
+		}
+		const config = parsed as ModelsConfig;
+		expect({
+			p: config.providers?.p?.baseUrl,
+			q: config.providers?.q?.baseUrl,
+			models: config.providers?.p?.models?.map(model => [model.id, model.baseUrl]),
+		}).toEqual({
+			p: undefined,
+			q: undefined,
+			models: [
+				["empty-url", undefined],
+				["whitespace-url", undefined],
+				["own-url", baseUrl],
+			],
+		});
+	});
+});
+
 describe("ModelsConfigSchema Responses compat overrides", () => {
 	/** A custom Responses-compatible proxy serving gpt-6-astra, as a user writes it in models.yml. */
 	function astraProxyConfig(compat: Record<string, unknown>): unknown {

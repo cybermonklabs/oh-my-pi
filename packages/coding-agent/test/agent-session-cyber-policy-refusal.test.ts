@@ -13,7 +13,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
-import { newRefusalScope, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as imageVision from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
@@ -451,50 +450,6 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		expect(other.requested).toEqual([selector(openai)]);
 	});
 
-	// A side turn (a `/btw` turn, the handoff summary) runs as its own operation: its image-source retries, which
-	// re-send the same request to the same OpenAI model with another image source, are skipped after a refusal.
-	it("sends a refused side turn to no second OpenAI image source", async () => {
-		const { openai } = models();
-		const sent: string[] = [];
-		const mock = createMockModel({
-			provider: openai.provider,
-			id: openai.id,
-			handler: () => {
-				sent.push(selector(openai));
-				return CYBER_POLICY;
-			},
-		});
-		const agent = new Agent({
-			getApiKey: () => "openai-test-key",
-			initialState: { model: openai, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (model, context, streamOptions) => streamSimple(mock, context, streamOptions),
-		});
-		// The session's side stream retries a refused image request with the next image source, as the SDK's
-		// blob-broker wrapper does: both attempts go to the same OpenAI model.
-		const live = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.maxRetries": 0 }),
-			modelRegistry,
-			sideStreamFn: (model, context, streamOptions) => {
-				const first = streamSimple(mock, context, streamOptions);
-				void first.result().then(result => {
-					if (result.stopReason === "error") void streamSimple(mock, context, streamOptions).result();
-				});
-				return first;
-			},
-		});
-		others.push(live);
-
-		// The refused side turn throws; the detached image-source retry runs after it.
-		await live.runEphemeralTurn({ promptText: "Describe this image", tools: false }).catch(() => {});
-		await live.waitForIdle();
-		await Bun.sleep(50);
-
-		// One send: the image-source retry beneath the side turn was skipped on the OpenAI model.
-		expect(sent).toEqual([selector(openai)]);
-	});
-
 	// The session's other own model calls that hosts reach directly: `navigateTree`'s branch summary (ACP, RPC, an
 	// extension's context), `generateTitle` (the TUI's first-message title) and the description of an image sent to
 	// a text-only model. Another tree's refusal leaves each as it was.
@@ -649,70 +604,42 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		expect(lastAssistant(sibling.live).stopReason).toBe("stop");
 	});
 
-	// One turn is one operation: its model sends AND its tool execution run in the turn's refusal scope. A tool that
-	// calls a model (the read tool's image question, the edit tool's auto-repair) is part of the turn.
-	describe("a turn's refusal scope covers its tools", () => {
-		/** A tool that asks an OpenAI model through the real model-call checkpoint, recording each call it reaches. */
-		function openAiAskingTool() {
-			const asked = createMockModel({ provider: "openai", id: "gpt-5.5", handler: { content: ["tool answer"] } });
-			expect(asked.identity.class).toBe("openai");
-			const tool: AgentTool = {
-				name: "probe",
-				label: "Probe",
-				description: "Asks a model a question",
-				parameters: type({}),
-				execute: async () => {
-					const reply = await streamSimple(asked, {
-						messages: [{ role: "user", content: "a question", timestamp: 0 }],
-					}).result();
-					return { content: [{ type: "text", text: reply.stopReason }] };
-				},
-			};
-			return { asked, tool };
-		}
-		const toolCallThenDone = (attempt: number): MockResponse =>
-			attempt === 1
-				? { content: [{ type: "toolCall", id: "call_probe", name: "probe", arguments: {} }] }
-				: { content: ["done"] };
-
-		it("a tool's OpenAI call in the same turn as the turn's refused send is skipped", async () => {
-			const { codex, sonnet } = models();
-			const { asked, tool } = openAiAskingTool();
-			const { live, requested } = startSession({
-				primary: codex,
-				chains: { [selector(codex)]: [selector(sonnet)] },
-				tools: [tool],
-				answer: (model, attempt) => (model.provider === codex.provider ? CYBER_POLICY : toolCallThenDone(attempt)),
-			});
-
-			await live.prompt("Refused request");
-			await live.waitForIdle();
-
-			// The turn walked to Claude, whose tool call ran: the tool's OpenAI call is the same operation and is skipped.
-			// (The next turn is an operation of its own and goes to the requested model again.)
-			expect(requested.slice(0, 2)).toEqual([selector(codex), selector(sonnet)]);
-			expect(asked.calls).toHaveLength(0);
+	// A refusal ends only the request it answers: a model call a tool makes in the turn that walked past the refusal
+	// (the read tool's image question, the edit tool's auto-repair) is a request of its own, and goes to the model
+	// it asks for, OpenAI included.
+	it("a tool's OpenAI call in the turn that walked past a refusal reaches OpenAI", async () => {
+		const { codex, sonnet } = models();
+		const asked = createMockModel({ provider: "openai", id: "gpt-5.5", handler: { content: ["tool answer"] } });
+		expect(asked.identity.class).toBe("openai");
+		const tool: AgentTool = {
+			name: "probe",
+			label: "Probe",
+			description: "Asks a model a question",
+			parameters: type({}),
+			execute: async () => {
+				const reply = await streamSimple(asked, {
+					messages: [{ role: "user", content: "a question", timestamp: 0 }],
+				}).result();
+				return { content: [{ type: "text", text: reply.stopReason }] };
+			},
+		};
+		const { live, requested } = startSession({
+			primary: codex,
+			chains: { [selector(codex)]: [selector(sonnet)] },
+			tools: [tool],
+			answer: (model, attempt) =>
+				model.provider === codex.provider
+					? CYBER_POLICY
+					: attempt === 1
+						? { content: [{ type: "toolCall", id: "call_probe", name: "probe", arguments: {} }] }
+						: { content: ["done"] },
 		});
 
-		it("a turn started inside another operation's refused scope runs its tools in a fresh scope", async () => {
-			const { openai } = models();
-			const { asked, tool } = openAiAskingTool();
-			const { live, requested } = startSession({
-				primary: openai,
-				chains: {},
-				tools: [tool],
-				answer: (_model, attempt) => toolCallThenDone(attempt),
-			});
-			const outer = newRefusalScope();
-			outer.openAiFamilyRefused = true;
+		await live.prompt("Refused request");
+		await live.waitForIdle();
 
-			await runInRefusalScope(async () => {
-				await live.prompt("A request made from inside another operation");
-				await live.waitForIdle();
-			}, outer);
-
-			expect(requested).toEqual([selector(openai), selector(openai)]);
-			expect(asked.calls).toHaveLength(1);
-		});
+		// The turn walked to Claude, whose tool call ran; the tool's own OpenAI call went out and was answered.
+		expect(requested.slice(0, 2)).toEqual([selector(codex), selector(sonnet)]);
+		expect(asked.calls).toHaveLength(1);
 	});
 });

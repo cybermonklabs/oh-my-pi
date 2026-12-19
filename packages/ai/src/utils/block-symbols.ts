@@ -42,6 +42,26 @@ export const kStreamingEnvelopeId = Symbol("provider.block.envelopeId");
 /** Marks streamed tool-call arguments that already received an authoritative done payload. */
 export const kStreamingArgumentsDone = Symbol("provider.block.argumentsDone");
 
+/**
+ * Marks a `toolCall` block that the output bound cut: its provider item ended `incomplete`, or
+ * its arguments were unfinished when a `max_output_tokens` response ended. The call must not run.
+ * The Responses gateway encoder reads it to keep the item's `incomplete` status on the wire.
+ */
+export const kToolCallIncomplete = Symbol("provider.block.toolCallIncomplete");
+
+/** Carries the cut-call marker without exposing a string-keyed property. */
+export type ToolCallIncompleteCarrier = object & { [kToolCallIncomplete]?: true };
+
+/** True when the output bound cut this tool call. */
+export function isToolCallIncomplete(block: ToolCallIncompleteCarrier | null | undefined): boolean {
+	return block?.[kToolCallIncomplete] === true;
+}
+
+/** Marks a tool call as cut by the output bound. */
+export function markToolCallIncomplete(block: ToolCallIncompleteCarrier): void {
+	block[kToolCallIncomplete] = true;
+}
+
 /** Classifies Cursor's in-flight tool-call kind without leaking provider-private state. */
 export const kStreamingBlockKind = Symbol("provider.block.kind");
 

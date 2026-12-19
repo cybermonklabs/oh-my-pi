@@ -1,5 +1,6 @@
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { AbortError } from "./abort";
+import { responseErrorCode } from "./http-body";
 import { networkFailureMessage } from "./network-cause";
 
 /** Prefix on errors raised when an Anthropic SSE stream envelope is malformed. */
@@ -43,30 +44,33 @@ export class OpenAIHttpError extends ProviderHttpError {
 	 * Pull a human-readable message and machine code out of an OpenAI-style error
 	 * envelope (`{ error: { message, code, type } }`), tolerating the flat shapes
 	 * compat hosts return (`{ error: "..." }`, `{ message: "..." }`) and falling
-	 * back to the raw body text.
+	 * back to the raw body text. The code is the shared body reader's
+	 * (`responseErrorCode`: an error under a wrapper too, a flat body's own code,
+	 * OpenAI's refusal by its sentence), else the error's `type`.
 	 */
 	static parseEnvelope(
 		bodyJson: unknown,
 		bodyText: string | undefined,
 	): { detail: string | undefined; code: string | undefined } {
+		const code = responseErrorCode(bodyJson);
 		if (typeof bodyJson === "object" && bodyJson !== null) {
 			const envelope = bodyJson as { error?: unknown; message?: unknown };
 			const error = envelope.error;
 			if (typeof error === "object" && error !== null) {
-				const { message, code, type } = error as { message?: unknown; code?: unknown; type?: unknown };
+				const { message, type } = error as { message?: unknown; type?: unknown };
 				return {
 					detail: typeof message === "string" && message.length > 0 ? message : bodyText,
-					code: typeof code === "string" ? code : typeof type === "string" ? type : undefined,
+					code: code ?? (typeof type === "string" ? type : undefined),
 				};
 			}
 			if (typeof error === "string" && error.length > 0) {
-				return { detail: error, code: undefined };
+				return { detail: error, code };
 			}
 			if (typeof envelope.message === "string" && envelope.message.length > 0) {
-				return { detail: envelope.message, code: undefined };
+				return { detail: envelope.message, code };
 			}
 		}
-		return { detail: bodyText, code: undefined };
+		return { detail: bodyText, code };
 	}
 }
 

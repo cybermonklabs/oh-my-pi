@@ -2269,8 +2269,8 @@ export interface ExtensionAPI {
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
 	 * the in-flight tool batch; when the session is idle it starts a turn (plan mode, or a user
 	 * interrupt's auto-resume suppression, folds it into context instead). With `triggerTurn: true`,
-	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression;
-	 * only a user interrupt after the send folds it.
+	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression,
+	 * also when the user interrupts after the send.
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session.
@@ -2443,7 +2443,7 @@ export interface ExtensionAPI {
 
 /** Configuration for registering a provider via pi.registerProvider(). */
 export interface ProviderConfig {
-	/** Base URL for the API endpoint. Required when defining models. */
+	/** Base URL for the API endpoint. Required when defining models. Surrounding whitespace is trimmed, and a blank value counts as unset. */
 	baseUrl?: string;
 	/**
 	 * API key or environment variable name. Required when defining models unless oauth is provided.
@@ -2483,7 +2483,13 @@ export interface ProviderConfig {
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
 	 * provider name, default 24 h TTL). Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
-	 * alongside the live catalog.
+	 * alongside the live catalog. A returned row keeps its own `baseUrl`, unless this
+	 * registration's `baseUrl` or a models.yml `baseUrl` covers its API; a row without one takes
+	 * the provider's effective URL where its scope covers the row's API (this registration's, else
+	 * a models.yml `baseUrl`). A cache this release writes keeps only the row's own root, so the
+	 * URL in force at each read applies; a cache written by an earlier build keeps the root it
+	 * stored until it is refreshed. A row with neither is offered with no root: its transport then
+	 * resolves its own endpoint, or refuses the request.
 	 */
 	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
 }
@@ -2574,7 +2580,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn (plan mode or
-	 * interrupt suppression folds into context unless `triggerTurn` is set and no user interrupt came after the send).
+	 * interrupt suppression folds into context unless `triggerTurn` is set).
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
 ) => Promise<void> | void;

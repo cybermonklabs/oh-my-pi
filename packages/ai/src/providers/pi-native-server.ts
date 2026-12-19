@@ -183,7 +183,9 @@ const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
  * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
  *
  * No per-event re-shaping: the pi-native client is pi-ai itself, so the
- * canonical event type IS the wire type. Including the rolling
+ * canonical event type IS the wire type. A reply of a call a guard held here
+ * keeps its held field (`heldByModelCallGuard`), so the client's reply is the
+ * held call's too, never a provider refusal. Including the rolling
  * `partial: AssistantMessage` on every delta is quadratic in turn length
  * on the wire, but for the loopback / sidecar topology this transport
  * targets (containerized omp → host gateway, robomp slot → omp-auth-gateway

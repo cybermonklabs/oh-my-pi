@@ -119,17 +119,22 @@ const LARGE_HISTORY_RECOVERY_BYTES = 512 * 1024;
 const MAX_DEVIN_ERROR_DETAIL_CHARS = 4096;
 const HTML_ERROR_BODY_PATTERN = /^\s*(?:<!doctype\s+html\b|<html\b)/i;
 
-/** Extract a bounded human error without leaking proxy HTML or binary protobuf. */
-function devinErrorDetail(response: Response, payload: Uint8Array): string | undefined {
+/**
+ * Extract a bounded human error without leaking proxy HTML or binary protobuf, and the body's code through the shared
+ * body reader, which the error carries as its `code` where the shared classifiers read it.
+ */
+function devinErrorDetail(response: Response, payload: Uint8Array): { detail?: string; code?: string } {
 	let text: string;
 	try {
 		text = new TextDecoder("utf-8", { fatal: true }).decode(payload).trim();
 	} catch {
-		return undefined;
+		return {};
 	}
-	if (response.headers.get("content-type")?.toLowerCase().includes("text/html")) return undefined;
+	if (response.headers.get("content-type")?.toLowerCase().includes("text/html")) return {};
+	let code: string | undefined;
 	try {
 		const decoded: unknown = JSON.parse(text);
+		code = AIError.responseErrorCode(decoded);
 		if (isRecord(decoded)) {
 			const error = decoded.error;
 			if (isRecord(error) && typeof error.message === "string") text = error.message.trim();
@@ -144,9 +149,9 @@ function devinErrorDetail(response: Response, payload: Uint8Array): string | und
 	// Unicode) is untrustworthy diagnostics and suppresses to status-only.
 	const normalized = text.replace(/\s+/g, " ").trim();
 	if (normalized.length === 0 || HTML_ERROR_BODY_PATTERN.test(normalized) || sanitizeText(normalized) !== normalized) {
-		return undefined;
+		return { code };
 	}
-	if (normalized.length <= MAX_DEVIN_ERROR_DETAIL_CHARS) return normalized;
+	if (normalized.length <= MAX_DEVIN_ERROR_DETAIL_CHARS) return { detail: normalized, code };
 	// Truncate on a code-point boundary: slicing through a surrogate pair would
 	// re-introduce the malformed text the sanitizeText gate just ruled out.
 	const boundaryUnit = normalized.charCodeAt(MAX_DEVIN_ERROR_DETAIL_CHARS - 1);
@@ -154,17 +159,18 @@ function devinErrorDetail(response: Response, payload: Uint8Array): string | und
 		boundaryUnit >= 0xd800 && boundaryUnit <= 0xdbff
 			? MAX_DEVIN_ERROR_DETAIL_CHARS - 1
 			: MAX_DEVIN_ERROR_DETAIL_CHARS;
-	return normalized.slice(0, cut);
+	return { detail: normalized.slice(0, cut), code };
 }
 
 function createDevinHttpError(operation: string, response: Response, payload: Uint8Array): AIError.DevinApiError {
 	const status = `${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
-	const detail = devinErrorDetail(response, payload);
+	const { detail, code } = devinErrorDetail(response, payload);
 	return new AIError.DevinApiError(
 		`Devin ${operation} error ${status}${detail ? `: ${detail}` : ""}`,
 		response.status,
 		{
 			headers: response.headers,
+			code,
 		},
 	);
 }

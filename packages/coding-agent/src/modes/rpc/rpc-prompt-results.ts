@@ -330,6 +330,8 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		errorMessage: message.errorMessage,
 		errorStatus: message.errorStatus,
 		errorRetryAfterMs: message.errorRetryAfterMs,
+		// A held call's reply is no provider refusal: no blocked-content flag from its reason's text.
+		heldByModelCallGuard: message.heldByModelCallGuard,
 	});
 	// `errorMessage` is the provider's own text: omp's dump path and other
 	// local display text live only in `errorDisplayMessage`, never sent here.

@@ -5,6 +5,7 @@ import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url"
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
 export interface EmbeddingOptions {
@@ -76,21 +77,7 @@ function decodeEmbeddings(data: object[], model: Model<Api>): EmbeddingResult["e
 }
 
 async function responseError(response: Response, model: Model<Api>): Promise<EmbeddingApiError> {
-	const text = await response.text();
-	let detail = text;
-	let code: string | undefined;
-	try {
-		const parsed: unknown = JSON.parse(text);
-		if (parsed && typeof parsed === "object" && "error" in parsed) {
-			const error = parsed.error;
-			if (error && typeof error === "object") {
-				const envelope = error as { message?: unknown; code?: unknown; type?: unknown };
-				if (typeof envelope.message === "string") detail = envelope.message;
-				if (typeof envelope.code === "string") code = envelope.code;
-				else if (typeof envelope.type === "string") code = envelope.type;
-			}
-		}
-	} catch {}
+	const { detail, code } = AIError.responseErrorDetail(await response.text());
 	return new EmbeddingApiError(
 		`${model.provider}/${model.id} embeddings API error (${response.status}): ${detail || response.statusText}`,
 		response.status,
@@ -106,8 +93,9 @@ export async function embedOpenAI(
 ): Promise<EmbeddingResult> {
 	model = withOpenAIVendorBaseUrl(model);
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
+	const url = `${requestBaseUrl(model)}/embeddings`;
 	const body = {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		input: request.input,
 		encoding_format: request.encodingFormat,
 		...(request.dimensions !== undefined && { dimensions: request.dimensions }),
@@ -116,7 +104,7 @@ export async function embedOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/embeddings`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "Content-Type": "application/json" },
 				body: JSON.stringify(body),

@@ -236,13 +236,27 @@ describe("Command Code provider support", () => {
 			"deepseek/deepseek-v4-flash",
 		]);
 
+		// A proxy serves the seed only when it lists it, rebased onto the configured base.
+		const proxyListing: FetchImpl = async () =>
+			Response.json({ data: [{ id: "deepseek/deepseek-v4-flash" }, { id: "typesafe/jev" }] });
 		const proxied = commandCodeModelManagerOptions({
+			apiKey: "user_test",
+			baseUrl: "https://proxy.example/provider/v1",
+			fetch: proxyListing,
+		});
+		const proxiedModels = ((await proxied.fetchDynamicModels?.()) ?? []).map(spec => buildModel(spec));
+		expect(proxiedModels.find(model => model.id === "typesafe/jev")).toMatchObject({
+			baseUrl: "https://proxy.example/provider",
+			kind: "judge",
+		});
+		const unlisted = commandCodeModelManagerOptions({
 			apiKey: "user_test",
 			baseUrl: "https://proxy.example/provider/v1",
 			fetch: fetchMock,
 		});
-		const proxiedModels = ((await proxied.fetchDynamicModels?.()) ?? []).map(spec => buildModel(spec));
-		expect(proxiedModels.find(model => model.id === "typesafe/jev")?.baseUrl).toBe("https://proxy.example/provider");
+		expect(((await unlisted.fetchDynamicModels?.()) ?? []).map(spec => spec.id)).toEqual([
+			"deepseek/deepseek-v4-flash",
+		]);
 	});
 
 	test("keeps one System One jev row when the models route also lists it", async () => {

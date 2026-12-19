@@ -18,7 +18,7 @@ import type { CustomTool, CustomToolContext } from "../../extensibility/custom-t
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
 import { resolveConfiguredModelTarget } from "../../session/role-models";
-import { refusalFilteredCandidates, runInRefusalScope } from "../../session/refusal-scope";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { discoverAuthStorage } from "../../sdk";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
@@ -240,10 +240,11 @@ async function executeSearch(
 	let availableProviderCount = 0;
 	let lastProvider: { id: string; label: string } | undefined;
 	let failedResponseProvider: SearchResponse["provider"] = "none";
-	// One web search is one operation: after an OpenAI-grounded search refuses it with `cyber_policy`, no other
-	// OpenAI candidate gets it (`refusal-scope.ts`).
-	return runInRefusalScope(async () => {
-		for (const candidate of refusalFilteredCandidates(expanded, entry => entry.model)) {
+	// After an OpenAI-grounded search refuses the query with `cyber_policy`, this request's walk skips its other
+	// OpenAI and unknown-family candidates (`refusal-walk.ts`); search engines are kept.
+	const walk = new RefusalWalk();
+	{
+		for (const candidate of walk.candidates(expanded, entry => entry.model)) {
 			let provider: SearchProvider | undefined;
 			const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
 			lastProvider = candidateMeta;
@@ -342,6 +343,7 @@ async function executeSearch(
 				// failure and the loop falls through to the next provider (or to the
 				// summary error), masking the cancellation.
 				throwIfAborted(signal);
+				walk.note(candidate.model, error);
 				failedResponseProvider = provider?.id ?? "none";
 				failures.push({ provider: provider ?? candidateMeta, error });
 			}
@@ -374,7 +376,7 @@ async function executeSearch(
 				failures: failureDetails(failures),
 			},
 		};
-	});
+	}
 }
 
 /**

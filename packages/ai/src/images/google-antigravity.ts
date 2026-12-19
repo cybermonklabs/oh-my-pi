@@ -8,7 +8,7 @@ import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers"
 import { readSseJson } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { errorMessage, ImageApiError, usageFromWire, validateImageInput } from "./shared";
+import { imageResponseError, type ImageApiError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 const IMAGE_SYSTEM_INSTRUCTION =
@@ -46,8 +46,10 @@ export function parseAntigravityCredentials(raw: string): AntigravityCredentials
 }
 
 function antigravityEndpoints(model: Model): string[] {
-	const configured = model.baseUrl.replace(/\/+$/, "");
-	return [...new Set([configured, ANTIGRAVITY_PRIMARY_ENDPOINT, ANTIGRAVITY_SANDBOX_ENDPOINT])];
+	// A blank configured endpoint is no endpoint: the vendor's are tried instead of a relative URL.
+	const configured = model.baseUrl.trim().replace(/\/+$/, "");
+	const endpoints = configured ? [configured] : [];
+	return [...new Set([...endpoints, ANTIGRAVITY_PRIMARY_ENDPOINT, ANTIGRAVITY_SANDBOX_ENDPOINT])];
 }
 
 async function resolveTarget(
@@ -162,11 +164,10 @@ export async function generateAntigravityImage(
 					signal: options.signal,
 				});
 				if (result.ok) return result;
-				const text = await result.text();
-				lastError = new ImageApiError(
-					`${model.provider}/${model.id} image request failed (${result.status}): ${errorMessage(text)}`,
-					result.status,
-					{ headers: result.headers },
+				lastError = imageResponseError(
+					`${model.provider}/${model.id} image request failed`,
+					result,
+					await result.text(),
 				);
 				const retryable = result.status === 429 || result.status >= 500;
 				if (!retryable || index === target.endpoints.length - 1) throw lastError;

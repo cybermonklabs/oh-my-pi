@@ -7,6 +7,12 @@ import type { AccountScope } from "../wire/factory-droid";
 export type ModelManagerConfig = AccountScope & {
 	apiKey?: string;
 	baseUrl?: string;
+	/**
+	 * The APIs whose requests go to `baseUrl`, for an endpoint override scoped to them (a
+	 * models.yml provider `api`); undefined sends every API there. A row of another API keeps its
+	 * own request root.
+	 */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;

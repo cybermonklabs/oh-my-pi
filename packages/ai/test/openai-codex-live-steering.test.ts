@@ -439,6 +439,45 @@ describe("codex live steering", () => {
 		]);
 	});
 
+	it("ends a steered response with a whole call at toolUse", async () => {
+		const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "status", arguments: "{}" };
+		installSocket((frame, socket) => {
+			if (frame.type === "response.create") {
+				socket.emit(
+					{ type: "response.created", response: { id: "resp_1" } },
+					{ type: "response.output_item.added", output_index: 0, item: { ...call, arguments: "" } },
+				);
+				return;
+			}
+			if (frame.type !== "response.steer") return;
+			socket.emit(
+				{ type: "response.steer.accepted", steer: { id: "steer_1", previous_response_id: "resp_1" } },
+				{ type: "response.output_item.done", output_index: 0, item: { ...call, status: "completed" } },
+				{
+					type: "response.incomplete",
+					response: {
+						id: "resp_1",
+						status: "incomplete",
+						incomplete_details: { reason: "steered" },
+						usage: USAGE,
+					},
+				},
+			);
+		});
+		const steering = oneShotSteering("keep it small");
+		const user: UserMessage = { role: "user", content: "Plan the project", timestamp: Date.now() };
+
+		const message = await streamOpenAICodexResponses(
+			createGpt6Model(),
+			{ systemPrompt: SYSTEM, messages: [user] },
+			options(new Map(), steering.source),
+		).result();
+
+		// Steering stops a response at an output boundary, so its calls are whole and the turn runs them.
+		expect(steering.settled()).toBe("accepted");
+		expect(message.stopReason).toBe("toolUse");
+	});
+
 	it("leaves accepted steering to the request that wins the socket when an overlapping one falls back to SSE", async () => {
 		const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "status", arguments: "{}" };
 		const winnerSent = Promise.withResolvers<void>();

@@ -51,6 +51,7 @@ import {
 	clearMemoryData as clearMemoryDataInDb,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	findThreadIdentitiesByRolloutPath,
 	heartbeatGlobalJob,
 	listStage1OutputsForGlobal,
 	type MemoryThread,
@@ -64,6 +65,7 @@ import {
 	openMemoryDb,
 	type Stage1Claim,
 	type Stage1OutputRow,
+	type ThreadIdentity,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "./storage";
@@ -395,7 +397,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 	const currentThreadId = session.sessionManager.getSessionId();
 
 	try {
-		const threads = await collectThreads(session, currentThreadId);
+		const threads = await collectThreads(session, currentThreadId, db);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
 
@@ -695,62 +697,37 @@ function markPhase2FailureWithFallback(
  * {@link readStoredText}), never from the title slot SQL and Redis storage lay
  * over the first 256 of them for display.
  *
+ * A session's header changes only with its file (a move rewrites it in place),
+ * so with the memory store `db` a session whose thread row records the file's
+ * current modification time, at full precision, and size takes its id and cwd
+ * from that row (its cwd in normalized scope form); any other session has its
+ * header read.
+ *
  * @internal Exported for unit-testing.
  */
-export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
+export async function collectThreads(
+	session: AgentSession,
+	currentThreadId?: string,
+	db?: Database,
+): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
 	const storage = session.sessionManager.getStorage();
 	await storage.refresh?.({ dirs: [sessionDir] });
+	const rolloutPaths = storage.listFilesSync(sessionDir, "*.jsonl");
+	const known = db ? findThreadIdentitiesByRolloutPath(db, rolloutPaths) : undefined;
 	const threads: MemoryThread[] = [];
-	for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {
+	for (const fullPath of rolloutPaths) {
 		let stat: SessionStorageStat;
 		try {
 			stat = storage.statSync(fullPath);
 		} catch {
 			continue;
 		}
-		let cwd = "";
-		let id = path.basename(fullPath, ".jsonl");
-		try {
-			// Bounded head read: session files can grow to hundreds of MBs, but the
-			// session header line always lives at line 1 (or line 2 after a title
-			// slot). Reading a small head slice avoids full-file read and line-split
-			// allocations on startup for every past session. If the candidate line
-			// falls on the slice boundary, fall back to a full read. Both read the
-			// stored bytes: the title slot a store lays over their head for display
-			// can cover the stored header and show a later line's header instead.
-			const HEAD_CAP = 64 * 1024;
-			let isLarge = stat.size > HEAD_CAP;
-			let fileText = isLarge
-				? (await readStoredSlices(storage, fullPath, HEAD_CAP, 0))[0]
-				: (await readStoredText(storage, fullPath)).text;
-			let lines = fileText.split(/\r?\n/);
-			let sawTitleSlot = false;
-			for (let i = 0; i < lines.length; i++) {
-				// If the slice was cut before this line terminated, fall back to full read
-				if (isLarge && i === lines.length - 1) {
-					fileText = (await readStoredText(storage, fullPath)).text;
-					lines = fileText.split(/\r?\n/);
-					isLarge = false;
-				}
-				const line = lines[i].trim();
-				if (!line) continue;
-				const parsed = parseJsonlLenient<Record<string, unknown>>(line);
-				const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
-				if (!sawTitleSlot && header?.type === "title") {
-					sawTitleSlot = true;
-					continue;
-				}
-				if (header?.type === "session") {
-					if (typeof header.cwd === "string") cwd = header.cwd;
-					if (typeof header.id === "string") id = header.id;
-				}
-				break;
-			}
-		} catch {
-			// ignore malformed session files
-		}
-
+		const stored = known?.get(fullPath);
+		const { id, cwd } =
+			stored?.rolloutMtimeMs === stat.mtimeMs && stored.rolloutSize === stat.size
+				? stored
+				: await readSessionIdentity(storage, fullPath, stat);
 		if (currentThreadId && id === currentThreadId) continue;
 		threads.push({
 			id,
@@ -758,9 +735,60 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			rolloutPath: fullPath,
 			cwd,
 			sourceKind: "cli",
+			rolloutMtimeMs: stat.mtimeMs,
+			rolloutSize: stat.size,
 		});
 	}
 	return threads;
+}
+
+async function readSessionIdentity(
+	storage: SessionStorage,
+	fullPath: string,
+	stat: SessionStorageStat,
+): Promise<ThreadIdentity> {
+	let cwd = "";
+	let id = path.basename(fullPath, ".jsonl");
+	try {
+		// Bounded head read: session files can grow to hundreds of MBs, but the
+		// session header line always lives at line 1 (or line 2 after a title
+		// slot). Reading a small head slice avoids full-file read and line-split
+		// allocations on startup for every past session. If the candidate line
+		// falls on the slice boundary, fall back to a full read. Both read the
+		// stored bytes: the title slot a store lays over their head for display
+		// can cover the stored header and show a later line's header instead.
+		const HEAD_CAP = 64 * 1024;
+		let isLarge = stat.size > HEAD_CAP;
+		let fileText = isLarge
+			? (await readStoredSlices(storage, fullPath, HEAD_CAP, 0))[0]
+			: (await readStoredText(storage, fullPath)).text;
+		let lines = fileText.split(/\r?\n/);
+		let sawTitleSlot = false;
+		for (let i = 0; i < lines.length; i++) {
+			// If the slice was cut before this line terminated, fall back to full read
+			if (isLarge && i === lines.length - 1) {
+				fileText = (await readStoredText(storage, fullPath)).text;
+				lines = fileText.split(/\r?\n/);
+				isLarge = false;
+			}
+			const line = lines[i].trim();
+			if (!line) continue;
+			const parsed = parseJsonlLenient<Record<string, unknown>>(line);
+			const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
+			if (!sawTitleSlot && header?.type === "title") {
+				sawTitleSlot = true;
+				continue;
+			}
+			if (header?.type === "session") {
+				if (typeof header.cwd === "string") cwd = header.cwd;
+				if (typeof header.id === "string") id = header.id;
+			}
+			break;
+		}
+	} catch {
+		// ignore malformed session files
+	}
+	return { id, cwd };
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {

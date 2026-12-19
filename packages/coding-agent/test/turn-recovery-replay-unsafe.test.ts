@@ -1,7 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { AgentBusyError, type AgentMessage, type SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
+import { type AssistantMessage, streamSimple, type ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
@@ -93,7 +96,6 @@ function createHost(
 		model: () => model,
 		requestedModel: () => model,
 		modelRouter: () => router,
-		turnRefusalScope: () => ({ openAiFamilyRefused: false }),
 		contextFitsModel: () => true,
 		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
@@ -1474,5 +1476,99 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			]);
 			expect(new TurnRecovery(createHost(model, modelRegistry)).isRetryableReasonlessAbort(withOutput)).toBe(false);
 		});
+	});
+
+	it("claims an admitted prompt's turn after it waits out a busy agent, also when the session is disposed meanwhile", async () => {
+		let disposed = false;
+		let claims = 0;
+		const host: TurnRecoveryHost = {
+			...createHost(model, modelRegistry),
+			agent: {
+				state: { messages: [] },
+				prompt: () => {
+					claims++;
+					return claims === 1 ? Promise.reject(new AgentBusyError()) : Promise.resolve();
+				},
+				// The run it waits behind ends, and a listener of that end disposes the session.
+				waitForIdle: async () => {
+					disposed = true;
+				},
+			} as never,
+			isDisposed: () => disposed,
+		};
+		const recovery = new TurnRecovery(host);
+		let claimedLive = 0;
+
+		// A prompt admitted before the dispose still runs to a settled turn; only queued turns never start.
+		await recovery.promptAgentWithIdleRetry([], undefined, () => claimedLive++);
+		expect(disposed).toBe(true);
+		expect({ claims, claimedLive }).toEqual({ claims: 2, claimedLive: 1 });
+	});
+});
+
+// A call a guard held sent nothing, so its reply is no provider refusal, whatever the guard's reason carries. Turn
+// recovery classifies a reply against the active model's API, and when that API differs it classifies a copy of the
+// reply's fields and writes the id back: the held reply must not come back as blocked content. Controls: the same
+// held reply under an active model of its own API, and a provider's own refusal under a different API.
+describe("TurnRecovery classification of a held call's reply", () => {
+	const MOCK_API_SOURCE = "test/turn-recovery-held-reply";
+	const REASON = "held after an earlier failure (code=cyber_policy)";
+	const anthropic = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!anthropic) throw new Error("Expected bundled model claude-sonnet-4-5");
+
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	const removals: Array<() => void> = [];
+
+	beforeAll(async () => {
+		registerMockApi(MOCK_API_SOURCE);
+		tempDir = TempDir.createSync("@pi-turn-recovery-held-");
+		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() });
+	});
+
+	afterAll(() => {
+		for (const remove of removals.splice(0)) remove();
+		unregisterCustomApis(MOCK_API_SOURCE);
+		authStorage.close();
+		tempDir.removeSync();
+	});
+
+	/** The reply a call to a mock model ends with: held by a guard, or the provider's own failure with `REASON`. */
+	async function replyOf(held: boolean): Promise<{ reply: AssistantMessage; mock: Model }> {
+		const mock = createMockModel({
+			id: `gpt-5.5-${held ? "held" : "refused"}`,
+			handler: held ? { content: ["hi"] } : { stopReason: "error", errorMessage: REASON },
+		});
+		const remove = addModelCallGuard({
+			refuse: candidate => (held && candidate.id === mock.id ? REASON : undefined),
+		});
+		try {
+			const reply = await streamSimple(mock, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }).result();
+			return { reply, mock: mock as unknown as Model };
+		} finally {
+			remove();
+		}
+	}
+
+	it.each([
+		{ name: "a held reply under an active model of another API", held: true, sameApi: false, blocked: false },
+		{
+			name: "a held reply under an active model of its own API (control)",
+			held: true,
+			sameApi: true,
+			blocked: false,
+		},
+		{ name: "a provider's refusal under another API (control)", held: false, sameApi: false, blocked: true },
+	])("$name", async ({ held, sameApi, blocked }) => {
+		const { reply, mock } = await replyOf(held);
+		expect(reply.errorMessage).toBe(REASON);
+		const recovery = new TurnRecovery(createHost(sameApi ? mock : anthropic, modelRegistry));
+
+		expect(recovery.handleMalformedFunctionCallStop(reply)).toBe(false);
+
+		expect({ blocked: AIError.is(reply.errorId, AIError.Flag.ContentBlocked) }).toEqual({ blocked });
 	});
 });

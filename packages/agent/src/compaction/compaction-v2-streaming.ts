@@ -708,15 +708,13 @@ function handleCompactionV2Event(
 	}
 
 	if (type === "response.failed" || type === "response.incomplete") {
-		throw new Error(formatCompactionV2Failure(event, type));
+		throw compactionV2Failure(event, type);
 	}
 
 	// A standalone `error` event terminates the stream. Keep its status so a
 	// deterministic 4xx (e.g. context_too_large) is not retried as a dropped stream.
 	if (type === "error") {
-		const message = formatCompactionV2Failure(event, type);
-		const status = numberField(event, "status");
-		throw status === undefined ? new Error(message) : new AIError.ProviderHttpError(message, status);
+		throw compactionV2Failure(event, type, numberField(event, "status"));
 	}
 }
 
@@ -743,7 +741,12 @@ function parseCompactionV2Usage(event: Record<string, unknown>): CompactionV2Usa
 	};
 }
 
-function formatCompactionV2Failure(event: Record<string, unknown>, type: string): string {
+/**
+ * The error a failed V2 stream event ends the compaction with. Its code, read through the shared body reader, rides
+ * as the error's `code`, where the shared classifiers read it (a `cyber_policy` refusal is never sent again); the
+ * text names the code for display only.
+ */
+function compactionV2Failure(event: Record<string, unknown>, type: string, status?: number): Error {
 	const response = isRecord(event.response) ? event.response : undefined;
 	const error = isRecord(event.error)
 		? event.error
@@ -752,8 +755,11 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 			: undefined;
 	// Responses `error` events carry code/message at the top level.
 	const message = stringField(error ?? event, "message");
-	const code = error ? (stringField(error, "code") ?? stringField(error, "type")) : stringField(event, "code");
-	return `V2 compaction stream ${type}${code ? ` (${code})` : ""}${message ? `: ${message}` : ""}`;
+	const shown = error ? (stringField(error, "code") ?? stringField(error, "type")) : stringField(event, "code");
+	const text = `V2 compaction stream ${type}${shown ? ` (${shown})` : ""}${message ? `: ${message}` : ""}`;
+	const code = AIError.responseErrorCode(event);
+	if (status !== undefined) return new AIError.ProviderHttpError(text, status, { code });
+	return code === undefined ? new Error(text) : Object.assign(new Error(text), { code });
 }
 
 function isRetryableCompactionError(error: Error): boolean {

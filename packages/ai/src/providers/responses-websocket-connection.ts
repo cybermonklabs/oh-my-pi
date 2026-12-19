@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http";
+import * as AIError from "../error";
 import { assertModelCallAllowed } from "../model-call-guard";
 import type { Api, DispatchHold, Model, RawSseEvent } from "../types";
 import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
@@ -378,7 +379,9 @@ export class ResponsesWebSocketConnection {
 			parsed = JSON.parse(text) as Record<string, unknown>;
 			if (parsed.type === "error" && typeof parsed.error === "object" && parsed.error) {
 				const inner = parsed.error as Record<string, unknown>;
-				if (typeof parsed.code !== "string" && typeof inner.code === "string") parsed.code = inner.code;
+				// The code through the shared body reader, so a wrapped error's code is the frame's.
+				const code = AIError.responseErrorCode(parsed);
+				if (typeof parsed.code !== "string" && code !== undefined) parsed.code = code;
 				if (typeof parsed.message !== "string" && typeof inner.message === "string") parsed.message = inner.message;
 			}
 		} catch (error) {

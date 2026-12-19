@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -347,6 +348,27 @@ describe("auth gateway images", () => {
 				},
 			});
 			expect(upstreamCalls).toBe(0);
+		});
+	});
+
+	// OpenAI's `cyber_policy` refusal keeps its code through the gateway, also when OpenAI's message does not name
+	// it: an omp client behind the gateway reads the error body with the shared reader and recognizes the refusal,
+	// so it sends the prompt to no other OpenAI image route.
+	it("relays an upstream cyber_policy refusal so the client's shared reader recognizes it", async () => {
+		const model = imageModel("openai", "gpt-image-test", "openai-images");
+		const fetchStub: FetchImpl = async () =>
+			Response.json(
+				{ error: { type: "invalid_request_error", code: "cyber_policy", message: "Request rejected." } },
+				{ status: 400 },
+			);
+		await withGateway([model], fetchStub, async url => {
+			const response = await gatewayRequest(url, "/v1/images/generations", {
+				model: "openai/gpt-image-test",
+				prompt: "paint a lighthouse",
+				response_format: "b64_json",
+			});
+			expect(response.status).toBe(400);
+			expect(AIError.responseErrorCode(await response.text())).toBe("cyber_policy");
 		});
 	});
 

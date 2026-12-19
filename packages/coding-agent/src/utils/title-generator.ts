@@ -3,7 +3,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
-import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -364,9 +364,9 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
-	// The candidate loop is one operation: after OpenAI refuses the title input with `cyber_policy`, no other OpenAI
-	// candidate gets it (`refusal-scope.ts`).
-	const refusalScope = newRefusalScope();
+	// After OpenAI refuses the title input with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family candidates (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
 	// Walk the models in order. A model with a usable later model fast-fails its
 	// rate limit and the walk moves on; the last usable model keeps its provider
@@ -397,20 +397,16 @@ async function generateTitleOnlineWithModels(
 		}
 	};
 	// Each attempt judges its later models as they are now: an answer from an
-	// earlier attempt's look-ahead may have changed since. A model the
-	// operation's refusal scope drops is no successor.
+	// earlier attempt's look-ahead may have changed since. A model this
+	// request's walk skips after a refusal is no successor.
 	const laterModelUsable = async (from: number): Promise<boolean> => {
-		for (const later of refusalFilteredCandidates(models.slice(from), candidate => candidate, refusalScope)) {
+		for (const later of walk.candidates(models.slice(from), candidate => candidate)) {
 			if (await resolveKey(later)) return true;
 		}
 		return false;
 	};
 
-	for (const [step, model] of refusalFilteredCandidates(
-		models.entries(),
-		([, candidate]) => candidate,
-		refusalScope,
-	)) {
+	for (const [step, model] of walk.candidates(models.entries(), ([, candidate]) => candidate)) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -462,57 +458,53 @@ async function generateTitleOnlineWithModels(
 			const messages: Message[] = [{ role: "user", content: userMessage, timestamp: Date.now() }];
 			if (model.supportsAssistantPrefill) messages.push(titlePrefill(model));
 
-			const response = await runInRefusalScope(
-				() =>
-					retryTransientCompletion(
-						async () => {
-							// The provider boundary, re-tested per attempt: the credential
-							// resolution above and this wrapper's backoff both await, so a
-							// `/pause` entered after the check at the top of this loop would
-							// otherwise let the request — or its retry — start under the hold.
-							if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
-							const message = await completeSimple(
-								model,
-								{
-									systemPrompt,
-									messages,
-								},
-								{
-									apiKey: registry.resolver(model, sessionId),
-									sessionId,
-									maxTokens,
-									disableReasoning: true,
-									// Greedy decode: titling is extraction, not generation. Backends that
-									// default temperature high (e.g. Ollama's 0.8) otherwise garble names
-									// from the message ("hashline" → "HasHroshi"). Providers whose models
-									// reject sampling params drop this via `supportsSamplingParams`.
-									temperature: 0,
-									metadata,
-									// Every request the completion layer puts on the wire —
-									// this one, a thinking-loop re-sample, an attempt with a
-									// rotated credential — holds here, immediately before the
-									// transport, where no credential or header await follows.
-									beforeDispatch: agentPauseGate.dispatchHold(signal),
-									signal,
-									retryRateLimits: nextModelUsable ? false : undefined,
-								},
-							);
-							// Every attempt that reached the provider was billed, failures included,
-							// so a transient retry must not discard the attempt it replaced. Reporting
-							// is best-effort: accounting can never fail the title.
-							try {
-								onUsage?.(message);
-							} catch (err) {
-								logger.debug("title-generator: usage report failed", {
-									...modelContext,
-									error: err instanceof Error ? err.message : String(err),
-								});
-							}
-							return message;
+			const response = await retryTransientCompletion(
+				async () => {
+					// The provider boundary, re-tested per attempt: the credential
+					// resolution above and this wrapper's backoff both await, so a
+					// `/pause` entered after the check at the top of this loop would
+					// otherwise let the request — or its retry — start under the hold.
+					if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
+					const message = await completeSimple(
+						model,
+						{
+							systemPrompt,
+							messages,
 						},
-						{ signal, provider: model.provider, retryRateLimits: nextModelUsable ? false : undefined },
-					),
-				refusalScope,
+						{
+							apiKey: registry.resolver(model, sessionId),
+							sessionId,
+							maxTokens,
+							disableReasoning: true,
+							// Greedy decode: titling is extraction, not generation. Backends that
+							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
+							// from the message ("hashline" → "HasHroshi"). Providers whose models
+							// reject sampling params drop this via `supportsSamplingParams`.
+							temperature: 0,
+							metadata,
+							// Every request the completion layer puts on the wire —
+							// this one, a thinking-loop re-sample, an attempt with a
+							// rotated credential — holds here, immediately before the
+							// transport, where no credential or header await follows.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
+							signal,
+							retryRateLimits: nextModelUsable ? false : undefined,
+						},
+					);
+					// Every attempt that reached the provider was billed, failures included,
+					// so a transient retry must not discard the attempt it replaced. Reporting
+					// is best-effort: accounting can never fail the title.
+					try {
+						onUsage?.(message);
+					} catch (err) {
+						logger.debug("title-generator: usage report failed", {
+							...modelContext,
+							error: err instanceof Error ? err.message : String(err),
+						});
+					}
+					return message;
+				},
+				{ signal, provider: model.provider, retryRateLimits: nextModelUsable ? false : undefined },
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {
@@ -525,6 +517,7 @@ async function generateTitleOnlineWithModels(
 			}
 
 			if (response.stopReason === "error") {
+				walk.note(model, response);
 				logger.warn("title-generator: response error", {
 					...modelContext,
 					reason: "provider-response-error",
@@ -563,6 +556,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			walk.note(model, err);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",

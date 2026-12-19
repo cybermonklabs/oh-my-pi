@@ -74,7 +74,7 @@ import {
 	type RouteFailure,
 	type RouteRequest,
 } from "./model-router";
-import { type RefusalScope, skipsForRefusal } from "./refusal-scope";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	getLeftOutTurns,
 	kReplyLeftOut,
@@ -537,8 +537,6 @@ export interface TurnRecoveryHost {
 	requestedModel(): Model | undefined;
 	/** The session's model router (`model-router.ts`), which the agent's route hook asks once per run. */
 	modelRouter(): ModelRouter;
-	/** The refusal state of the agent turn's current operation (`refusal-scope.ts`). */
-	turnRefusalScope(): RefusalScope;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -854,6 +852,13 @@ export class TurnRecovery {
 	 * `#refusalWalkTried`.
 	 */
 	readonly #refusedIdentities = new Set<string>();
+	/**
+	 * The saga's walk after OpenAI's `cyber_policy` refusal (`refusal-walk.ts`): the failed request's retries skip
+	 * the OpenAI and unknown-family routes and go on to a model of another family, or the turn ends with the
+	 * refusal when none is left. Replaced when the saga ends (`resolveRetry()`), so the next turn's request goes to
+	 * the model it asks for.
+	 */
+	#refusalWalk = new RefusalWalk();
 	/**
 	 * The provider of a long usage limit when the walk after it switched with that provider passed
 	 * over. It binds only the check before the call that switch leads to
@@ -1646,6 +1651,7 @@ export class TurnRecovery {
 		this.#refusedModels.clear();
 		this.#refusedIdentities.clear();
 		this.#walkExcludedProvider = undefined;
+		this.#refusalWalk = new RefusalWalk();
 		this.#accountPolicyRotationsRemaining.clear();
 		this.#continuingCommittedText = false;
 		if (this.#retryResolve) {
@@ -2373,6 +2379,8 @@ export class TurnRecovery {
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
 			errorRetryAfterMs: message.errorRetryAfterMs,
+			// A held call's reply is no provider refusal, against whichever API it is classified.
+			heldByModelCallGuard: message.heldByModelCallGuard,
 		});
 		message.errorId = id;
 		return id;
@@ -3014,9 +3022,9 @@ export class TurnRecovery {
 	routeRequest(
 		requested: Model,
 		failed?: AssistantMessage,
-		// The operation whose refusal the choice reads: the turn's own for the turn's walk, the operation running
-		// where a side request chooses (a compaction command's) for a side route.
-		refusal: RefusalScope | undefined = this.#host.turnRefusalScope(),
+		// The request walk whose refusal the choice reads: the saga's own for the turn's walk; a side request (a
+		// compaction summary's walk, a handoff) passes its own.
+		refusal: RefusalWalk = this.#refusalWalk,
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const candidates = this.routeCandidates(requested);
@@ -3027,8 +3035,8 @@ export class TurnRecovery {
 			this.#refusedInTurn(model) ||
 			this.#walkExcludedProvider === model.provider ||
 			this.#heldRoutes.has(formatModelStringWithRouting(model)) ||
-			// OpenAI refused the operation's content with `cyber_policy`: its OpenAI and unknown-family routes are skipped.
-			skipsForRefusal(model, refusal);
+			// OpenAI refused this request with `cyber_policy`: its OpenAI and unknown-family routes are skipped.
+			refusal.skips(model);
 		const fitting = new Map<string, boolean>();
 		const fits = (model: Model): boolean => {
 			const route = formatModelStringWithRouting(model);
@@ -3825,7 +3833,7 @@ export class TurnRecovery {
 							: "end";
 		// sami's same-model retry comes first: a route it retries next takes no cooldown, which the guard would hold it
 		// by. Every other walk cools the failed route, also one that found no route to go to, except after a
-		// `cyber_policy` refusal: its operation skips the OpenAI routes (`refusal-scope.ts`), and nothing outlives it.
+		// `cyber_policy` refusal: its own walk skips the OpenAI routes (`refusal-walk.ts`), and nothing outlives it.
 		if (outcome === "same") return outcome;
 		if (!AIError.isCyberPolicyRefusal(failed)) this.#host.modelRouter().recordFailure(serving, options.failure);
 		if (outcome === "end") return outcome;
@@ -4037,6 +4045,10 @@ export class TurnRecovery {
 		// the model once and lets the base turn proceed.
 		if (!retrySettings.enabled && !options?.fireworksFastFallback) return false;
 		const classifierRefusal = this.isClassifierRefusal(message);
+		// OpenAI's `cyber_policy` refusal ends the request it answers; the rest of this saga's walk skips the OpenAI
+		// and unknown-family routes (`refusal-walk.ts`). The saga ends with the turn, and the walk with it.
+		const serving = this.#host.model();
+		if (serving) this.#refusalWalk.note(serving, message);
 
 		const generation = this.#host.promptGeneration();
 		if (this.#retryAttempt === 0) this.#retryWalkKeyless.clear();

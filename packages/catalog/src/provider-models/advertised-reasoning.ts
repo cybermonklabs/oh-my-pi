@@ -1,5 +1,6 @@
 import { resolveModelPolicy } from "../compat/resolve";
 import { Effort, THINKING_EFFORTS } from "../effort";
+import type { ModelManagerOptions } from "../model-manager";
 import type { Api, EndpointDescription, ModelSpec, OpenAICompat, ThinkingConfig } from "../types";
 import { isRecord, toInputCapabilities, toPositiveNumber } from "../utils";
 
@@ -68,19 +69,33 @@ export type AdvertisedReasoning =
  * reference) from "the endpoint is silent" (which leaves the reference in
  * charge). A stray ladder beside `reasoning: false` is ignored.
  */
-export function extractAdvertisedReasoning(item: {
+export function extractAdvertisedReasoning(item: AdvertisedReasoningFields): AdvertisedReasoning | undefined {
+	return rowDeniesReasoning(item) ? { kind: "none" } : extractAdvertisedLadder(item);
+}
+
+/** The row fields {@link extractAdvertisedReasoning} reads. */
+type AdvertisedReasoningFields = {
 	metadata?: unknown;
 	supported_reasoning_levels?: unknown;
 	default_reasoning_level?: unknown;
 	reasoning?: unknown;
 	reasoning_effort_map?: unknown;
 	reasoning_required?: unknown;
-}): AdvertisedReasoning | undefined {
+};
+
+/**
+ * Whether the row states `reasoning: false`. codex-lb nests every reasoning
+ * field under `metadata`; the denial is read from the same place the ladder
+ * comes from, or a nested `reasoning: false` would keep the reference dial alive.
+ */
+function rowDeniesReasoning(item: AdvertisedReasoningFields): boolean {
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	// codex-lb nests every reasoning field under `metadata`; read the denial from
-	// the same place the ladder below comes from, or a nested `reasoning: false`
-	// would keep the reference dial alive.
-	if ((metadata?.reasoning ?? item.reasoning) === false) return { kind: "none" };
+	return (metadata?.reasoning ?? item.reasoning) === false;
+}
+
+/** The effort ladder a row advertises, whatever it says of reasoning itself. */
+function extractAdvertisedLadder(item: AdvertisedReasoningFields): AdvertisedReasoning | undefined {
+	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 	const raw = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
 	const efforts = extractReasoningLevels(raw);
 	if (efforts === undefined) return undefined;
@@ -162,19 +177,23 @@ export function mapOpenRouterThinking(entry: Record<string, unknown>): ThinkingC
  * host's wire (a reference that omits `reasoning_effort` would otherwise
  * suppress the advertised tier). An advertised `none` sets `none-effort` so a
  * thinking-off request sends the off-switch the endpoint listed rather than
- * the lowest tier.
+ * the lowest tier, and, unless the row states its lock, records the model as
+ * unlocked, whatever lock the catalog keeps.
  *
- * Anthropic- and Gemini-shaped rows (`keepsWireMode`) keep their
- * identity-derived mode — adaptive vs budget is a wire choice of their API —
- * and replace only the tiers.
+ * Rows served over the Anthropic Messages API, a Gemini API or Bedrock Converse
+ * ({@link keepsThinkingWireMode}) keep their identity-derived mode — adaptive,
+ * budget, level or effort is a wire choice of their API — and ignore a listed `none`;
+ * they take the rest of the ladder (tiers, default, alias map and a stated
+ * lock). The API decides this, so every caller gives the same answer for the
+ * same row.
  */
 export function withAdvertisedEfforts(
 	spec: ModelSpec<Api>,
 	advertised: AdvertisedReasoning | undefined,
-	keepsWireMode: boolean,
 ): ModelSpec<Api> {
 	if (advertised === undefined) return spec;
-	if (advertised.kind === "none") return withoutReasoning(spec, keepsWireMode);
+	const keepsWireMode = keepsThinkingWireMode(spec.api);
+	if (advertised.kind === "none") return withoutReasoning(spec);
 	// `defaultLevel` is not decoration: `pickInitialThinkingLevel` (sdk.ts) and
 	// the model switcher read it ahead of the user's `defaultThinkingLevel`
 	// setting, so pinning it to the ladder's first tier would start every gateway
@@ -191,13 +210,16 @@ export function withAdvertisedEfforts(
 		preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)
 			? preferredDefault
 			: advertised.efforts[0];
-	// The alias map and the thinking-off lock are wire facts of this row too.
+	// The alias map and the thinking-off lock are wire facts of this row too. A
+	// listed `none` the row sends as its off-switch is its word that thinking
+	// may stop; a lock the row states still outranks it.
+	const requiresEffort = advertised.requiresEffort ?? (!keepsWireMode && advertised.acceptsNone ? false : undefined);
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
 		defaultLevel,
 		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
-		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
+		...(requiresEffort !== undefined ? { requiresEffort } : {}),
 	};
 	if (keepsWireMode) {
 		const mode = resolveModelPolicy({ ...spec, reasoning: true }).thinking?.mode ?? "budget";
@@ -213,6 +235,22 @@ export function withAdvertisedEfforts(
 			...(advertised.acceptsNone ? { reasoningDisableMode: "none-effort" as const } : {}),
 		},
 	} as ModelSpec<Api>;
+}
+
+/**
+ * Whether a model served over `api` keeps its catalog thinking mode at another
+ * endpoint: the Anthropic Messages API, the three Gemini APIs and Bedrock
+ * Converse choose adaptive, budget, level or (for the GPT models Bedrock
+ * serves) effort thinking on the wire, and send no `none` effort.
+ */
+export function keepsThinkingWireMode(api: Api): boolean {
+	return (
+		api === "anthropic-messages" ||
+		api === "google-generative-ai" ||
+		api === "google-vertex" ||
+		api === "google-gemini-cli" ||
+		api === "bedrock-converse-stream"
+	);
 }
 
 /**
@@ -233,8 +271,8 @@ function stripBorrowedEffortCompat(spec: ModelSpec<Api>): OpenAICompat {
  * a model the deployment cannot reason with must not receive
  * `reasoning_effort`.
  */
-export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): ModelSpec<Api> {
-	if (keepsWireMode) return { ...spec, reasoning: false, thinking: undefined };
+export function withoutReasoning(spec: ModelSpec<Api>): ModelSpec<Api> {
+	if (keepsThinkingWireMode(spec.api)) return { ...spec, reasoning: false, thinking: undefined };
 	return {
 		...spec,
 		reasoning: false,
@@ -246,10 +284,15 @@ export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): 
 /**
  * The effort ladder a row's OpenRouter-shaped `reasoning` object advertises
  * ({@link mapOpenRouterThinking}), as an advertised ladder, with the row's own
- * alias map and lock beside it. The object may sit under `metadata`, as the
- * flat fields may. `mandatory` is a ladder's own flag, so it locks only when
- * true: an explicit `reasoning_required` is the endpoint's word on the lock and
- * outranks it, and neither one absent leaves the catalog's lock alone.
+ * alias map and lock beside it. The object is taken whole: `metadata.reasoning`
+ * when that is an object, else the top-level `reasoning`. `mandatory` is a
+ * ladder's own flag, so it locks only when true: an explicit
+ * `reasoning_required` is the endpoint's word on the lock and outranks it. With
+ * neither, the ladder states no lock; {@link withAdvertisedEfforts} then reads
+ * a listed `none` on a row outside the Anthropic Messages API, the Gemini APIs
+ * and Bedrock Converse ({@link keepsThinkingWireMode}) as an unlocked model,
+ * and otherwise the model manager's `"described"` merge keeps the catalog's
+ * lock.
  */
 function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReasoning | undefined {
 	const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
@@ -279,6 +322,19 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
 }
 
 /**
+ * What a list states of one row under field names of its own rather than the
+ * table's {@link withEndpointDescription} reads (vLLM's `max_model_len`,
+ * Vercel's `tags`, Ollama's `/api/show`). A field given here outranks the
+ * table's reading of that row; a field left out leaves it.
+ */
+export interface OwnFields {
+	contextWindow?: number;
+	maxTokens?: number;
+	input?: ("text" | "image")[];
+	reasoning?: boolean;
+}
+
+/**
  * Lay the endpoint's own description of one listed row over the catalog row
  * `spec` starts from, field by field: a field the row omits keeps the catalog's
  * value. For a built-in provider at an endpoint that is not its vendor's (a
@@ -288,9 +344,30 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
  * - maximum output: `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens`,
  *   else Gemini's `outputTokenLimit`
  * - input types: `architecture.input_modalities`, else `input_modalities`
- * - reasoning: `supports_reasoning`, else whether `supported_parameters` lists `reasoning`
- * - effort levels: the row's ladder ({@link extractAdvertisedReasoning}, else the
- *   `reasoning.supported_efforts` object {@link mapOpenRouterThinking} reads)
+ * - reasoning: the row's `reasoning: false` (under `metadata` when the row puts
+ *   `reasoning` there, else top level), else `supports_reasoning`, else whether
+ *   `supported_parameters` lists `reasoning`
+ * - effort levels, unless the answer above is no: `supported_reasoning_levels`
+ *   (strings or `{ effort }` records) with `default_reasoning_level`
+ *   ({@link extractAdvertisedLadder}), else the `reasoning` object's
+ *   `supported_efforts` with `default_effort` and `mandatory`
+ *   ({@link reasoningObjectLadder}). The object is taken whole:
+ *   `metadata.reasoning` when that is an object, else the top-level
+ *   `reasoning`; every other field is read under `metadata` when the row puts
+ *   it there, else at the top level. Either ladder also takes
+ *   `reasoning_effort_map` (requested to served aliases) and
+ *   `reasoning_required` (the effort lock, which outranks `mandatory: true`).
+ *   With neither `reasoning_required` nor `mandatory: true`, a row outside the
+ *   Anthropic Messages API, the Gemini APIs and Bedrock Converse
+ *   ({@link keepsThinkingWireMode}) that lists `none` sends it as the
+ *   thinking-off value and is unlocked, whatever lock the catalog keeps; any
+ *   other row states no lock, and the model manager's `"described"` merge keeps
+ *   the catalog's. A default must be on the ladder: else the catalog's default
+ *   if it is on it, else the lowest tier. The ladder is read past the row's
+ *   `reasoning: false`, so a stated `own.reasoning` of true keeps it.
+ *
+ * `own` gives what the provider's list states under its own field names; it
+ * outranks the table for each field it gives.
  *
  * The limits, input types and a stated lack of reasoning are also kept as
  * `endpointDescription`, which `buildModel` lays over catalog corrections on
@@ -301,30 +378,45 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
 export function withEndpointDescription<TApi extends Api>(
 	entry: Record<string, unknown>,
 	spec: ModelSpec<TApi>,
+	own: OwnFields = {},
 ): ModelSpec<TApi> {
 	const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
 	const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 	const modalities = architecture?.input_modalities ?? entry.input_modalities;
 	const parameters = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : undefined;
+	// One answer to whether the model reasons: what the list states under its own
+	// name, else the row's `reasoning: false`, else the table's fields. The row's
+	// ladder is read unless the answer is no; it ignores the row's `reasoning:
+	// false`, so a stated `true` keeps it.
 	const reasons =
-		typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : parameters?.includes("reasoning");
+		own.reasoning ??
+		(rowDeniesReasoning(entry)
+			? false
+			: typeof entry.supports_reasoning === "boolean"
+				? entry.supports_reasoning
+				: parameters?.includes("reasoning"));
 	const advertised: AdvertisedReasoning | undefined =
-		reasons === false ? { kind: "none" } : (extractAdvertisedReasoning(entry) ?? reasoningObjectLadder(entry));
-	const listedWindow = toPositiveNumber(
-		entry.context_length,
-		toPositiveNumber(entry.max_input_tokens, toPositiveNumber(entry.inputTokenLimit, null)),
-	);
-	const listedOutput = toPositiveNumber(
-		entry.max_completion_tokens,
+		reasons === false ? { kind: "none" } : (extractAdvertisedLadder(entry) ?? reasoningObjectLadder(entry));
+	const listedWindow =
+		own.contextWindow ??
 		toPositiveNumber(
-			topProvider?.max_completion_tokens,
-			toPositiveNumber(entry.max_tokens, toPositiveNumber(entry.outputTokenLimit, null)),
-		),
-	);
+			entry.context_length,
+			toPositiveNumber(entry.max_input_tokens, toPositiveNumber(entry.inputTokenLimit, null)),
+		);
+	const listedOutput =
+		own.maxTokens ??
+		toPositiveNumber(
+			entry.max_completion_tokens,
+			toPositiveNumber(
+				topProvider?.max_completion_tokens,
+				toPositiveNumber(entry.max_tokens, toPositiveNumber(entry.outputTokenLimit, null)),
+			),
+		);
+	const listedInput = own.input ?? (Array.isArray(modalities) ? toInputCapabilities(modalities) : undefined);
 	const described: EndpointDescription = {
 		...(listedWindow !== null && { contextWindow: listedWindow }),
 		...(listedOutput !== null && { maxTokens: listedOutput }),
-		...(Array.isArray(modalities) && { input: toInputCapabilities(modalities) }),
+		...(listedInput !== undefined && { input: listedInput }),
 		...(advertised?.kind === "none" && { reasoning: false as const }),
 	};
 	const contextWindow = listedWindow ?? spec.contextWindow;
@@ -340,6 +432,32 @@ export function withEndpointDescription<TApi extends Api>(
 		...(advertised === undefined && reasons === true && { reasoning: true }),
 	};
 	if (advertised?.kind === "none") return { ...limited, reasoning: false, thinking: undefined };
-	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
-	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised, keepsWireMode) as ModelSpec<TApi>;
+	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised) as ModelSpec<TApi>;
 }
+
+/**
+ * {@link withEndpointDescription} for a row that names a task (an image,
+ * embedding or rerank runner): such a row does not reason, whatever the catalog
+ * says of its id, and its description records that, so the catalog's reasoning
+ * cannot come back in the merge.
+ */
+export function withTaskEndpointDescription<TApi extends Api>(
+	entry: Record<string, unknown>,
+	spec: ModelSpec<TApi>,
+): ModelSpec<TApi> {
+	const described = withEndpointDescription(entry, { ...spec, reasoning: false });
+	return { ...described, endpointDescription: { ...described.endpointDescription, reasoning: false } };
+}
+
+/**
+ * Merge authority for a model manager whose rows at a redirected endpoint all
+ * pass through {@link withEndpointDescription}: what a row's endpoint stated
+ * replaces the catalog's, and a field it omitted keeps the catalog's. Every
+ * built-in manager the registry can redirect declares it there when it lists
+ * models; the registry gives any other redirected manager the authoritative
+ * merge, whose rows replace the catalog's input and reasoning outright.
+ */
+export const DESCRIBED_ENDPOINT_ROWS = {
+	dynamicInputAuthoritative: "described",
+	dynamicReasoningAuthoritative: "described",
+} as const satisfies Pick<ModelManagerOptions<Api>, "dynamicInputAuthoritative" | "dynamicReasoningAuthoritative">;

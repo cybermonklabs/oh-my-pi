@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as compatProviders from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -49,6 +50,17 @@ function routes(table: Record<string, Route>): RoutedFetch {
 const offline: FetchImpl = async input => {
 	throw new Error(`Unexpected fetch: ${String(input)}`);
 };
+
+/** Deterministic PRNG (mulberry32), so a generated listing is the same on every run. */
+function mulberry32(seed: number): () => number {
+	let state = seed;
+	return () => {
+		state = (state + 0x6d2b79f5) | 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
 
 /** A provider's bundled rows. */
 const getBundledModelSlice = (providerId: string) =>
@@ -216,6 +228,76 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(registry.find("anthropic", "claude-opus-4-5")).toBeDefined();
 		});
 
+		test("a listed id the endpoint describes no further keeps the shared catalog's reasoning and input", async () => {
+			// The bundled catalog has no `gpt-6.3-astra`; the shared catalog does. The
+			// gateway's row names limits only: it neither claims nor denies reasoning.
+			expect(getBundledModel("openai", "gpt-6.3-astra" as never)).toBeUndefined();
+			writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {
+						openai: {
+							models: {
+								"gpt-6.3-astra": {
+									id: "gpt-6.3-astra",
+									name: "GPT-6.3 Astra",
+									reasoning: true,
+									tool_call: true,
+									modalities: { input: ["text", "image"], output: ["text"] },
+									limit: { context: 1_050_000, input: 922_000, output: 128_000 },
+									cost: { input: 8, output: 40, cache_read: 0.4 },
+								},
+							},
+						},
+					},
+					[`${GATEWAY}*`]: {
+						data: [
+							{ id: "gpt-6.3-astra", mode: "chat", context_length: 922_000, max_completion_tokens: 128_000 },
+						],
+					},
+				}),
+			);
+			await registry.refreshProvider("openai", "online");
+			const model = registry.find("openai", "gpt-6.3-astra") as Model<"openai-responses"> | undefined;
+			if (!model) throw new Error("Expected the listed gpt-6.3-astra row");
+			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+			expect([
+				model.reasoning,
+				model.input,
+				model.contextWindow,
+				buildParams(model, context, { reasoning: Effort.High }, undefined).params.reasoning,
+			]).toEqual([true, ["text", "image"], 922_000, { effort: "high", summary: "auto" }]);
+		});
+
+		test("what a gateway states about an OpenRouter row still replaces the catalog's", async () => {
+			// OpenRouter's mapper reads `supported_parameters` and `architecture` itself and
+			// records no endpoint description; the gateway's word must still win over the
+			// bundled row's reasoning and image input.
+			const bundled = getBundledModel("openrouter", "amazon/nova-2-lite-v1" as never);
+			expect([bundled?.reasoning, bundled?.input]).toEqual([true, ["text", "image"]]);
+			writeRawModelsJson({ openrouter: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: {
+						data: [
+							{
+								id: "amazon/nova-2-lite-v1",
+								name: "Nova 2 Lite",
+								context_length: 300_000,
+								supported_parameters: ["tools", "tool_choice"],
+								architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+							},
+						],
+					},
+				}),
+			);
+			await registry.refreshProvider("openrouter", "online");
+			const model = registry.find("openrouter", "amazon/nova-2-lite-v1");
+			if (!model) throw new Error("Expected the listed amazon/nova-2-lite-v1 row");
+			expect([model.reasoning, model.input]).toEqual([false, ["text"]]);
+		});
+
 		describe("offers only the models its endpoint lists, of every kind", () => {
 			/** The ids of `kind` the provider offers. */
 			const offeredOfKind = (registry: ModelRegistry, providerId: string, kind: ModelKind) =>
@@ -289,6 +371,31 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(offeredOfKind(registry, "openai", "embedding")).toEqual(["text-embedding-gateway-4172"]);
 				expect(offeredOfKind(registry, "openai", "image")).toEqual(["gpt-gateway-image-4172"]);
 				expect(offeredOfKind(registry, "openai", "chat")).toEqual(["gpt-5"]);
+			});
+
+			test("a listed catalog chat id that advertises a task output does not reason", async () => {
+				// The catalog's `gpt-5` reasons; a gateway row advertising image output is an image runner.
+				expect(getBundledModel("openai", "gpt-5")?.reasoning).toBe(true);
+				const imageRow = async (overrides: Record<string, unknown>) => {
+					writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials, ...overrides } });
+					const registry = newRegistry(
+						routes({
+							"https://catalog.stencil.so/models.json.zstd": {},
+							[`${GATEWAY}*`]: { data: [{ id: "gpt-5", architecture: { output_modalities: ["image"] } }] },
+						}),
+					);
+					await registry.refreshProvider("openai", "online");
+					const model = registry.getAvailable("image").find(row => row.provider === "openai");
+					return [model?.id, model?.reasoning];
+				};
+				expect([
+					await imageRow({}),
+					// A configured `reasoning` still outranks what the endpoint said.
+					await imageRow({ modelOverrides: { "gpt-5": { reasoning: true } } }),
+				]).toEqual([
+					["gpt-5", false],
+					["gpt-5", true],
+				]);
 			});
 
 			test("a listed Google catalog model that does not generate content stays offered", async () => {
@@ -581,6 +688,43 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(stored?.models.map(model => model.id)).toContain("jev-gateway-4172");
 		});
 
+		// Their catalog entries make discovery authoritative (`dynamic-models-authoritative`), which keeps
+		// them out of the redirected roster pass; their own managers must prune to what is listed.
+		for (const { providerId, vendor, listed, vendorListed } of [
+			{
+				providerId: "coreweave",
+				vendor: "https://api.inference.wandb.ai/v1",
+				listed: getBundledModelSlice("coreweave")[0]!.id,
+				vendorListed: getBundledModelSlice("coreweave")[1]!.id,
+			},
+			{
+				providerId: "gmi-cloud",
+				vendor: "https://api.gmi-serving.com/v1",
+				listed: "zai-org/GLM-5.2",
+				vendorListed: "deepseek-ai/DeepSeek-V4-Flash",
+			},
+		]) {
+			test(`${providerId}, whose catalog entry makes discovery authoritative, offers only what its endpoint lists`, async () => {
+				expect(getBundledModelSlice(providerId).some(model => model.id !== listed)).toBe(true);
+				for (const baseUrl of [GATEWAY, vendor]) {
+					writeRawModelsJson({ [providerId]: { baseUrl, ...credentials } });
+					const registry = newRegistry(listing({ [baseUrl]: [listed] }));
+					await registry.refreshProvider(providerId, "online");
+					expect([baseUrl, offered(registry, providerId)]).toEqual([baseUrl, [listed]]);
+				}
+			});
+
+			test(`${providerId}'s cached list belongs to its endpoint: a restart at the vendor's endpoint asks it`, async () => {
+				writeRawModelsJson({ [providerId]: { baseUrl: GATEWAY, ...credentials } });
+				await newRegistry(listing({ [GATEWAY]: [listed] })).refreshProvider(providerId, "online");
+				rewriteModelsJson({ [providerId]: { baseUrl: vendor, ...credentials } });
+				const fetch = listing({ [vendor]: [vendorListed] });
+				const moved = newRegistry(fetch);
+				await moved.refreshProvider(providerId, "online-if-uncached");
+				expect([fetch.to(vendor).length > 0, offered(moved, providerId)]).toEqual([true, [vendorListed]]);
+			});
+		}
+
 		test("a redirected Google provider lists its endpoint's native Gemini models", async () => {
 			const gemini = (...ids: string[]) => ({
 				models: ids.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] })),
@@ -754,6 +898,322 @@ describe("ModelRegistry runtime discovery", () => {
 				});
 			});
 
+			describe("a provider whose own mapper reads its list, one row per mapper", () => {
+				const STENCIL = "https://catalog.stencil.so/models.json.zstd";
+				/** `providerId` at the gateway, after one online refresh against `table`. */
+				const atGateway = async (providerId: string, table: Record<string, Route>) => {
+					writeRawModelsJson({ [providerId]: { baseUrl: GATEWAY, ...credentials } });
+					const registry = newRegistry(routes({ [STENCIL]: {}, ...table }));
+					await registry.refreshProvider(providerId, "online");
+					return registry;
+				};
+				/** What a "stated" row below says: smaller limits, text only, no reasoning. */
+				const stated = {
+					contextWindow: 100_000,
+					maxTokens: 5_000,
+					input: ["text"] satisfies Model["input"],
+					reasoning: false,
+					efforts: undefined,
+					mode: undefined,
+				};
+
+				test("Kilo, whose mapper reads only prices", async () => {
+					const registry = await atGateway("kilo", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "amazon/nova-2-lite-v1",
+									context_length: 100_000,
+									top_provider: { max_completion_tokens: 5_000 },
+									architecture: { input_modalities: ["text"] },
+									supported_parameters: ["tools"],
+								},
+								{ id: "anthropic/claude-3.7-sonnet" },
+							],
+						},
+					});
+					expect(described(registry, "kilo", "amazon/nova-2-lite-v1")).toEqual(stated);
+					expect(described(registry, "kilo", "anthropic/claude-3.7-sonnet")).toEqual(
+						catalog("kilo", "anthropic/claude-3.7-sonnet"),
+					);
+				});
+
+				test("OpenRouter, whose chat mapper reads supported_parameters and architecture", async () => {
+					const registry = await atGateway("openrouter", {
+						[`${GATEWAY}/models`]: {
+							data: [
+								// States reasoning through `supported_parameters`, and nothing of input.
+								{ id: "amazon/nova-2-lite-v1", supported_parameters: ["tools", "reasoning"] },
+								// States its input through the modality summary.
+								{
+									id: "anthropic/claude-3.7-sonnet",
+									context_length: 100_000,
+									top_provider: { max_completion_tokens: 5_000 },
+									supported_parameters: ["tools"],
+									architecture: { modality: "text->text" },
+								},
+							],
+						},
+						// An image runner listed under the id of a catalog chat model that reasons.
+						[`${GATEWAY}/images/models`]: {
+							data: [
+								{ id: "anthropic/claude-3.7-sonnet:thinking", architecture: { output_modalities: ["image"] } },
+							],
+						},
+					});
+					expect(described(registry, "openrouter", "amazon/nova-2-lite-v1")).toEqual(
+						catalog("openrouter", "amazon/nova-2-lite-v1"),
+					);
+					expect(described(registry, "openrouter", "anthropic/claude-3.7-sonnet")).toEqual(stated);
+					const runner = registry.find("openrouter", "anthropic/claude-3.7-sonnet:thinking");
+					expect([runner && modelKind(runner), runner?.reasoning]).toEqual(["image", false]);
+				});
+
+				test("ZenMux, whose mapper reads capabilities.reasoning and a top-level input_modalities", async () => {
+					const registry = await atGateway("zenmux", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "anthropic/claude-opus-4.5",
+									context_length: 100_000,
+									max_completion_tokens: 5_000,
+									input_modalities: ["text"],
+									capabilities: { reasoning: false },
+								},
+								{ id: "anthropic/claude-3.7-sonnet" },
+							],
+						},
+					});
+					expect(described(registry, "zenmux", "anthropic/claude-opus-4.5")).toEqual(stated);
+					expect(described(registry, "zenmux", "anthropic/claude-3.7-sonnet")).toEqual(
+						catalog("zenmux", "anthropic/claude-3.7-sonnet"),
+					);
+				});
+
+				test("vLLM, whose mapper reads max_model_len and gives Qwen 3.8 reasoning by its id", async () => {
+					// vLLM bundles no rows, so what the endpoint states is all there is to read.
+					const registry = await atGateway("vllm", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "Qwen/Qwen3.8-32B",
+									max_model_len: 100_000,
+									max_completion_tokens: 5_000,
+									architecture: { input_modalities: ["text", "image"] },
+									supports_reasoning: false,
+								},
+								// Its own `max_model_len` outranks the table's `context_length`.
+								{ id: "Qwen/Qwen3.8-27B", context_length: 32_768, max_model_len: 65_536 },
+							],
+						},
+					});
+					expect(described(registry, "vllm", "Qwen/Qwen3.8-32B")).toEqual({ ...stated, input: ["text", "image"] });
+					expect(described(registry, "vllm", "Qwen/Qwen3.8-27B")).toMatchObject({
+						contextWindow: 65_536,
+						reasoning: true,
+					});
+				});
+
+				test("Ollama, whose list its native /api/show fills in", async () => {
+					const show: Route = ({ body }) =>
+						body?.model === "qwen3-vl:8b"
+							? {
+									capabilities: ["completion", "vision", "thinking"],
+									model_info: { "qwen3vl.context_length": 262_144 },
+								}
+							: new Response("", { status: 404 });
+					const registry = await atGateway("ollama", {
+						// A gateway in front of Ollama describes one row itself and has no /api/show for it.
+						[`${GATEWAY}/models`]: {
+							data: [
+								{
+									id: "gemma4:31b",
+									context_length: 100_000,
+									max_completion_tokens: 5_000,
+									architecture: { input_modalities: ["text", "image"] },
+									supports_reasoning: false,
+								},
+								{ id: "qwen3-vl:8b" },
+							],
+						},
+						"https://gateway.example/api/show": show,
+					});
+					expect(described(registry, "ollama", "gemma4:31b")).toEqual({ ...stated, input: ["text", "image"] });
+					expect(described(registry, "ollama", "qwen3-vl:8b")).toMatchObject({
+						contextWindow: 262_144,
+						input: ["text", "image"],
+						reasoning: true,
+					});
+				});
+
+				test("Ollama's /api/show capabilities outrank the list row's reasoning: false, and keep its ladder", async () => {
+					const registry = await atGateway("ollama", {
+						[`${GATEWAY}/models`]: {
+							data: [{ id: "qwen3:8b", reasoning: false, supported_reasoning_levels: ["low", "high"] }],
+						},
+						"https://gateway.example/api/show": { capabilities: ["completion", "thinking"] },
+					});
+					const model = registry.find("ollama", "qwen3:8b");
+					expect([model?.reasoning, model?.thinking?.efforts]).toEqual([true, [Effort.Low, Effort.High]]);
+				});
+
+				test("Ollama Cloud, whose rows come from /api/tags and /api/show", async () => {
+					const show: Route = ({ body }) =>
+						body?.model === "kimi-k2.6"
+							? { capabilities: ["completion"], model_info: { "kimi.context_length": 100_000 } }
+							: new Response("", { status: 404 });
+					const registry = await atGateway("ollama-cloud", {
+						[`${GATEWAY}/api/tags`]: { models: [{ model: "gemini-3-flash-preview" }, { model: "kimi-k2.6" }] },
+						[`${GATEWAY}/api/show`]: show,
+					});
+					// /api/show says nothing of Gemini 3 Flash: the catalog's limits stay.
+					expect(described(registry, "ollama-cloud", "gemini-3-flash-preview")).toEqual(
+						catalog("ollama-cloud", "gemini-3-flash-preview"),
+					);
+					expect(described(registry, "ollama-cloud", "kimi-k2.6")).toMatchObject({
+						contextWindow: 100_000,
+						input: ["text"],
+						reasoning: false,
+					});
+				});
+
+				test("Fireworks, whose control-plane mapper reads contextLength and supportsImageInput", async () => {
+					const record = (id: string, extra: Json = {}) => ({
+						name: `accounts/fireworks/models/${id}`,
+						supportsServerless: true,
+						state: "READY",
+						...extra,
+					});
+					const registry = await atGateway("fireworks", {
+						"https://gateway.example/v1/accounts/fireworks/models*": {
+							models: [
+								record("kimi-k2.6", { contextLength: 100_000, supportsImageInput: false }),
+								record("glm-5.3-flash"),
+							],
+						},
+					});
+					expect(described(registry, "fireworks", "kimi-k2.6")).toEqual({
+						...catalog("fireworks", "kimi-k2.6"),
+						contextWindow: 100_000,
+						input: ["text"],
+					});
+					expect(described(registry, "fireworks", "glm-5.3-flash")).toEqual(catalog("fireworks", "glm-5.3-flash"));
+				});
+
+				test("Vercel AI Gateway, whose mapper reads tags, context_window and max_tokens", async () => {
+					const registry = await atGateway("vercel-ai-gateway", {
+						[`${GATEWAY}*`]: {
+							data: [
+								// The table's own names and an effort ladder, beside the tags.
+								{
+									id: "anthropic/claude-fable-5",
+									tags: ["tool-use", "reasoning", "vision"],
+									context_length: 100_000,
+									reasoning: { supported_efforts: ["low", "high"] },
+								},
+								{
+									id: "anthropic/claude-haiku-4.5",
+									tags: ["tool-use"],
+									context_window: 100_000,
+									max_tokens: 5_000,
+								},
+							],
+						},
+					});
+					expect(described(registry, "vercel-ai-gateway", "anthropic/claude-fable-5")).toEqual({
+						...catalog("vercel-ai-gateway", "anthropic/claude-fable-5"),
+						contextWindow: 100_000,
+						maxTokens: 100_000,
+						efforts: [Effort.Low, Effort.High],
+					});
+					expect(described(registry, "vercel-ai-gateway", "anthropic/claude-haiku-4.5")).toEqual(stated);
+				});
+
+				test("Cloudflare AI Gateway, on the Anthropic-shaped list mapper", async () => {
+					const registry = await atGateway("cloudflare-ai-gateway", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "alibaba/qwen3.7-plus",
+									max_input_tokens: 100_000,
+									max_tokens: 5_000,
+									architecture: { input_modalities: ["text"] },
+									supported_parameters: ["tools"],
+								},
+								{ id: "alibaba/qwen3.8-max" },
+							],
+						},
+					});
+					expect(described(registry, "cloudflare-ai-gateway", "alibaba/qwen3.7-plus")).toEqual(stated);
+					expect(described(registry, "cloudflare-ai-gateway", "alibaba/qwen3.8-max")).toEqual(
+						catalog("cloudflare-ai-gateway", "alibaba/qwen3.8-max"),
+					);
+				});
+
+				test("Xiaomi and its Token Plan regions", async () => {
+					const rows = {
+						data: [
+							{
+								id: "mimo-v2.5",
+								context_length: 100_000,
+								max_completion_tokens: 5_000,
+								architecture: { input_modalities: ["text"] },
+								supports_reasoning: false,
+							},
+							{ id: "mimo-v2.6-flash" },
+						],
+					};
+					for (const providerId of ["xiaomi", "xiaomi-token-plan-sgp"]) {
+						const registry = await atGateway(providerId, { [`${GATEWAY}*`]: rows });
+						expect(offered(registry, providerId)).toEqual(["mimo-v2.5", "mimo-v2.6-flash"]);
+						expect(described(registry, providerId, "mimo-v2.5")).toEqual(stated);
+						expect(described(registry, providerId, "mimo-v2.6-flash")).toEqual(
+							catalog(providerId, "mimo-v2.6-flash"),
+						);
+					}
+				});
+
+				test("NanoGPT, whose detailed roster names its output cap max_output_tokens", async () => {
+					const registry = await atGateway("nanogpt", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "Gemma-4-26B-A4B-MeroMero",
+									context_length: 100_000,
+									max_output_tokens: 5_000,
+									architecture: { input_modalities: ["text"] },
+									supports_reasoning: false,
+								},
+								{ id: "Gemma-4-31B-Claude-4.6-Opus-Reasoning-Distilled" },
+							],
+						},
+					});
+					expect(described(registry, "nanogpt", "Gemma-4-26B-A4B-MeroMero")).toEqual(stated);
+					expect(described(registry, "nanogpt", "Gemma-4-31B-Claude-4.6-Opus-Reasoning-Distilled")).toEqual(
+						catalog("nanogpt", "Gemma-4-31B-Claude-4.6-Opus-Reasoning-Distilled"),
+					);
+				});
+
+				test("Wafer Serverless, whose mapper reads the row's wafer envelope", async () => {
+					const registry = await atGateway("wafer-serverless", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "Kimi-K3",
+									max_completion_tokens: 5_000,
+									wafer: { capabilities: { reasoning: false, vision: false }, context_length: 100_000 },
+								},
+								{ id: "Kimi-K2.6" },
+							],
+						},
+					});
+					expect(described(registry, "wafer-serverless", "Kimi-K3")).toEqual(stated);
+					expect(described(registry, "wafer-serverless", "Kimi-K2.6")).toEqual(
+						catalog("wafer-serverless", "Kimi-K2.6"),
+					);
+				});
+			});
+
 			test("native Gemini rows", async () => {
 				const methods = ["generateContent"];
 				writeRawModelsJson({ google: { baseUrl: GATEWAY, ...credentials } });
@@ -828,6 +1288,111 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(explicit.find("google", "gemini-2.5-pro")?.thinking?.requiresEffort).toBe(false);
 			});
 
+			describe("an OpenRouter gateway's effort ladder", () => {
+				// Each test starts in a fresh directory, so its first config is a first write.
+				let written = false;
+				beforeEach(() => {
+					written = false;
+				});
+				/** The `openrouter` row `id` at a gateway whose chat list holds one row built from `row`. */
+				const listedAt = async (id: string, row: Json) => {
+					const config = { openrouter: { baseUrl: GATEWAY, ...credentials } };
+					if (written) rewriteModelsJson(config);
+					else writeRawModelsJson(config);
+					written = true;
+					const registry = newRegistry(
+						routes({
+							"https://catalog.stencil.so/models.json.zstd": {},
+							// The chat list only: a catch-all route would list the row as an embedding too.
+							[`${GATEWAY}/models`]: {
+								data: [
+									{
+										id,
+										name: id,
+										context_length: 400_000,
+										supported_parameters: ["reasoning", "tools"],
+										architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+										...row,
+									},
+								],
+							},
+						}),
+					);
+					await registry.refreshProvider("openrouter", "online");
+					return registry.find("openrouter", id);
+				};
+				const lockAt = async (row: Json, id = "openai/gpt-5") =>
+					(await listedAt(id, row))?.thinking?.requiresEffort;
+
+				test("keeps a lock the catalog row carries when the row does not speak about it", async () => {
+					// `openai/gpt-5` is locked on its catalog row itself: built without that field, it has no lock.
+					const bundled = getBundledModel("openrouter", "openai/gpt-5" as never);
+					expect(bundled?.thinking?.requiresEffort).toBe(true);
+					const { requiresEffort: _lock, ...unlocked } = bundled?.thinking ?? { mode: "effort" as const };
+					expect(buildModel({ ...bundled, thinking: unlocked } as ModelSpec<Api>).thinking?.requiresEffort).toBe(
+						undefined,
+					);
+					expect([
+						await lockAt({ supported_reasoning_levels: ["low", "high"] }),
+						await lockAt({ reasoning: { supported_efforts: ["low", "high"] } }),
+						await lockAt({ reasoning: { supported_efforts: ["low", "high"], mandatory: false } }),
+						// The endpoint's own word on the lock still wins.
+						await lockAt({ supported_reasoning_levels: ["low", "high"], reasoning_required: false }),
+					]).toEqual([true, true, true, false]);
+				});
+
+				test("a listed `none` unlocks a model wherever the catalog keeps its lock", async () => {
+					// `openai/gpt-5` is locked on its row, `google/gemini-2.5-pro` by a catalog rule (built
+					// without its row's lock it is still locked), and `acme/zeta-thinking`, absent from the
+					// catalog, by its identity.
+					const ruleLocked = getBundledModel("openrouter", "google/gemini-2.5-pro" as never);
+					const { requiresEffort: _lock, ...withoutRowLock } = ruleLocked?.thinking ?? { mode: "effort" as const };
+					expect(
+						buildModel({ ...ruleLocked, thinking: withoutRowLock } as ModelSpec<Api>).thinking?.requiresEffort,
+					).toBe(true);
+					expect(getBundledModel("openrouter", "acme/zeta-thinking" as never)).toBeUndefined();
+					const levels = { supported_reasoning_levels: ["low", "high"] };
+					const none = { supported_reasoning_levels: ["none", "low", "high"] };
+					expect([
+						await lockAt(none),
+						await lockAt(levels, "google/gemini-2.5-pro"),
+						await lockAt(none, "google/gemini-2.5-pro"),
+						await lockAt(levels, "acme/zeta-thinking"),
+						await lockAt(none, "acme/zeta-thinking"),
+						// An explicit lock outranks the listed `none`.
+						await lockAt({ ...none, reasoning_required: true }),
+					]).toEqual([false, true, false, true, false, true]);
+				});
+
+				test("reads the `reasoning` object whole and keeps the catalog's default when it names none", async () => {
+					const catalogDefault = getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.defaultLevel;
+					expect(catalogDefault).toBe(Effort.Medium);
+					const efforts = [Effort.Low, Effort.Medium, Effort.High];
+					const thinkingAt = async (row: Json): Promise<unknown[]> => {
+						const thinking = (await listedAt("openai/gpt-5", row))?.thinking;
+						return [thinking?.efforts, thinking?.defaultLevel];
+					};
+					expect([
+						// An object without a default keeps the catalog's, as a flat ladder does.
+						await thinkingAt({ reasoning: { supported_efforts: efforts } }),
+						// A metadata object, even an empty one, hides the top-level object.
+						await thinkingAt({
+							metadata: { reasoning: {} },
+							reasoning: { supported_efforts: ["low", "high"] },
+						}),
+						// The top-level object's default does not leak beside a metadata object.
+						await thinkingAt({
+							metadata: { reasoning: { supported_efforts: efforts } },
+							reasoning: { supported_efforts: efforts, default_effort: "high" },
+						}),
+					]).toEqual([
+						[efforts, Effort.Medium],
+						[getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.efforts, Effort.Medium],
+						[efforts, Effort.Medium],
+					]);
+				});
+			});
+
 			test("an effort ladder keeps its alias map, and a nested ladder is read", async () => {
 				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
 				const registry = newRegistry(
@@ -882,6 +1447,107 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(ids("image")).toEqual(["gpt-gateway-drawing-4172"]);
 				expect(ids("embedding")).toEqual(["text-embedding-gateway-summary-4172"]);
 				expect(ids("chat")).toEqual(["gpt-5"]);
+			});
+		});
+
+		describe("xai-oauth offers only the ids its endpoint lists, each described by its own row", () => {
+			const curated = new Map(
+				compatProviders
+					.seedModels("xai-oauth")
+					.filter(seed => seed.api === "openai-responses")
+					.map(seed => [seed.id, seed]),
+			);
+			/** The xai-oauth chat models on offer at `gateway` after one online refresh against `rows`. */
+			const offeredFrom = async (gateway: string, rows: Json[]) => {
+				writeRawModelsJson({ "xai-oauth": { baseUrl: gateway, ...credentials } });
+				const registry = newRegistry(
+					routes({ "https://catalog.stencil.so/models.json.zstd": {}, [`${gateway}*`]: { data: rows } }),
+				);
+				await registry.refreshProvider("xai-oauth", "online");
+				return registry.getAvailable().filter(model => model.provider === "xai-oauth");
+			};
+
+			test("a curated id its endpoint did not list is not offered", async () => {
+				const models = await offeredFrom(GATEWAY, [
+					{
+						id: "grok-gateway-only-4172",
+						context_length: 1_000,
+						architecture: { input_modalities: ["text"] },
+						supports_reasoning: false,
+					},
+				]);
+				expect(models.map(model => model.id)).toEqual(["grok-gateway-only-4172"]);
+			});
+
+			test("a stated supports_reasoning: true wins over the curated flag", async () => {
+				expect(curated.get("grok-composer-2.5-fast")?.reasoning).toBe(false);
+				const models = await offeredFrom(GATEWAY, [
+					{ id: "grok-composer-2.5-fast", context_length: 300_000, supports_reasoning: true },
+				]);
+				expect(models.map(model => [model.id, model.reasoning, model.contextWindow])).toEqual([
+					["grok-composer-2.5-fast", true, 300_000],
+				]);
+			});
+
+			test("property: every offered row is a listed id, described by its own row", async () => {
+				const random = mulberry32(0x5923);
+				const pick = <T>(choices: readonly T[]): T => choices[Math.floor(random() * choices.length)]!;
+				const pool = [...curated.keys(), "grok-gateway-a-4172", "grok-gateway-b-4172"];
+				const statements = [{ supports_reasoning: true }, { supports_reasoning: false }, {}];
+				const mismatches: string[] = [];
+				for (let round = 0; round < 8; round++) {
+					// The first three listings name every curated id bare, each stating in turn that it
+					// reasons, that it does not, and nothing. The rest list each id bare, under the
+					// provider's own prefix, or both, and leave a few curated ids out.
+					const ids =
+						round < 3
+							? [...curated.keys()]
+							: pool.flatMap(id =>
+									random() < 0.4 ? [] : pick([[id], [id], [`xai-oauth/${id}`], [id, `xai-oauth/${id}`]]),
+								);
+					if (ids.length === 0) ids.push(pick(pool));
+					const rows: Json[] = ids.map((id, index) => ({
+						id,
+						context_length: 10_000 + round * 100 + index,
+						...(round < 3 ? statements[(round + index) % 3] : pick(statements)),
+						...pick([
+							{},
+							{ architecture: { input_modalities: ["text"] } },
+							{ input_modalities: ["text", "image"] },
+						]),
+					}));
+					const listed = new Map(rows.map(row => [row.id as string, row]));
+					const models = await offeredFrom(`https://gateway-${round}.example/v1`, rows);
+					const offeredWireIds = models.map(model => model.requestModelId ?? model.id).sort();
+					// A listing under the provider's own prefix that the endpoint also lists bare names the
+					// same model, which is offered once, under the bare id.
+					const expectedWireIds = [...listed.keys()]
+						.filter(id => !(id.startsWith("xai-oauth/") && listed.has(id.slice("xai-oauth/".length))))
+						.sort();
+					const where = `round ${round}, listed ${JSON.stringify(ids)}`;
+					if (JSON.stringify(offeredWireIds) !== JSON.stringify(expectedWireIds)) {
+						mismatches.push(`${where}: offered ${JSON.stringify(offeredWireIds)}`);
+						continue;
+					}
+					for (const model of models) {
+						const row = listed.get(model.requestModelId ?? model.id)!;
+						const architecture = row.architecture as Json | undefined;
+						const expected = {
+							contextWindow: row.context_length,
+							reasoning: row.supports_reasoning ?? curated.get(model.id)?.reasoning ?? false,
+							input: architecture?.input_modalities ??
+								row.input_modalities ??
+								curated.get(model.id)?.input ?? ["text"],
+						};
+						const actual = { contextWindow: model.contextWindow, reasoning: model.reasoning, input: model.input };
+						if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+							mismatches.push(
+								`${where}: ${model.id} is ${JSON.stringify(actual)}, row says ${JSON.stringify(expected)}`,
+							);
+						}
+					}
+				}
+				expect(mismatches).toEqual([]);
 			});
 		});
 

@@ -152,17 +152,16 @@ import {
 	escapeReplayedControlTokens,
 	finalizeCustomToolCallInputDone,
 	finalizeMessageText,
-	finalizePendingResponsesToolCalls,
 	isOpenAIResponsesStalePreviousResponseError,
 	finalizeReasoningThinking,
 	finalizeToolCallArgumentsDone,
 	getOpenAIPromptCacheKey,
-	hasExecutableIncompleteResponsesToolCalls,
 	mapOpenAIResponsesStopReason,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
 	promoteResponsesToolUseStopReason,
+	ResponsesCutRecorder,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 } from "./openai-shared";
@@ -800,6 +799,10 @@ class CodexStreamRuntime {
 	canSafelyReplayWebsocketOverSse = true;
 	whitespaceToolCallArgumentsDelta?: CodexWhitespaceToolCallArgumentsDeltaState;
 	whitespaceLoopRetries = 0;
+	/** The evidence each tool call's own events give for a max-output cut. */
+	cutRecorder = new ResponsesCutRecorder();
+	/** Calls whose last non-blank arguments `.done` named no item: it reached the latest item, maybe another call. */
+	keylessDone = new Set<ToolCall>();
 
 	constructor(initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -828,6 +831,8 @@ class CodexStreamRuntime {
 		this.nativeOutputItems.length = 0;
 		this.nativeOutputEntries.length = 0;
 		this.pendingSummaryDeltas.clear();
+		this.keylessDone.clear();
+		this.cutRecorder = new ResponsesCutRecorder();
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -860,6 +865,26 @@ class CodexStreamRuntime {
 				: undefined;
 		if (outputIndex !== undefined) return this.openItemsByOutputIndex.get(outputIndex) ?? null;
 		return this.currentEntry;
+	}
+	/**
+	 * Notes a tool-call event routing bound to `block`. One that named no item reached {@link currentEntry},
+	 * which may be another call than the one the event belongs to; one that names another call's keys (its
+	 * `item_id`, an output `item`'s own `id` and `call_id`, its `output_index`) belongs to another call. An
+	 * output item with an id reaches only the open item with that id, so the id keys it.
+	 */
+	noteToolCallRoute(
+		block: ToolCall,
+		rawEvent: Record<string, unknown>,
+		item?: { id?: unknown; call_id?: unknown },
+	): void {
+		const key = typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0 ? rawEvent.item_id : undefined;
+		const outputIndex =
+			typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index)
+				? Math.trunc(rawEvent.output_index)
+				: undefined;
+		const keyedByItem = typeof item?.id === "string" && item.id.length > 0;
+		if (!keyedByItem && key === undefined && outputIndex === undefined) this.cutRecorder.routedWithoutKey();
+		this.cutRecorder.routed(block, { key, itemId: item?.id, callId: item?.call_id, outputIndex });
 	}
 	queueSummaryDelta(entry: CodexOpenItem | null | undefined, delta: string): void {
 		if (entry?.block?.type !== "thinking" || delta.length === 0) return;
@@ -956,6 +981,7 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
 		if (entry.item.type !== "function_call" || entry.block?.type !== "toolCall") return undefined;
+		this.noteToolCallRoute(entry.block, rawEvent);
 		accumulateToolCallArgumentsDelta(entry.block, delta, stream, output, entry.contentIndex);
 		return undefined;
 	}
@@ -964,7 +990,18 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
 		const args = (rawEvent as { arguments?: string }).arguments;
-		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
+		if (typeof args !== "string") return;
+		// Codex takes no arguments `.done` as proof that a call finished: its rows record none. So a `.done`
+		// carries no route note: a blank one leaves the call's deltas as they were, and a non-blank one
+		// consumes them, after which its call cannot prove itself finished at a cut.
+		finalizeToolCallArgumentsDone(entry.block, args);
+		// A `.done` wins over its call's own item only when it names the call; one that names no item reached the
+		// latest item, which can be another call.
+		const keyed =
+			(typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0) ||
+			(typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index));
+		if (keyed) this.keylessDone.delete(entry.block);
+		else this.keylessDone.add(entry.block);
 	}
 
 	handleCustomToolCallInputDelta(
@@ -979,6 +1016,7 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
 		if (entry.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return undefined;
+		// No route note: Codex records no `input.done`, so a custom call never runs at a cut.
 		accumulateCustomToolCallInputDelta(entry.block, delta, stream, output, entry.contentIndex);
 		return undefined;
 	}
@@ -987,7 +1025,8 @@ class CodexStreamRuntime {
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
-		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input);
+		if (typeof input !== "string") return;
+		finalizeCustomToolCallInputDone(entry.block, input);
 	}
 }
 
@@ -2217,6 +2256,9 @@ class CodexStreamProcessor {
 			this.runtime.currentEntry = entry;
 			if (itemId) this.runtime.openItems.set(itemId, entry);
 			if (outputIndex !== undefined) this.runtime.openItemsByOutputIndex.set(outputIndex, entry);
+			if (this.runtime.currentBlock?.type === "toolCall") {
+				this.runtime.cutRecorder.open(this.runtime.currentBlock, item, outputIndex);
+			}
 			if (!this.runtime.currentBlock) return firstTokenTime;
 			stream.push({
 				type: getOutputBlockStartEventType(this.runtime.currentBlock),
@@ -2509,8 +2551,12 @@ class CodexStreamProcessor {
 		// most-recently-added block may belong to a sibling (#2619). Some Codex
 		// function/custom tool items omit `id`; in that case `output_index` still
 		// routes `output_item.done` to the block that received `output_item.added`.
+		// An item that has an id routes only by it: one whose id names no open item
+		// (a closed call's, or one never added) reaches no sibling by output index
+		// or as the latest item.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
-		const entry = (itemId ? runtime.openItems.get(itemId) : null) ?? runtime.openItemForEvent(rawEvent);
+		const entry = itemId ? (runtime.openItems.get(itemId) ?? null) : runtime.openItemForEvent(rawEvent);
+		if (entry?.block?.type === "toolCall") runtime.noteToolCallRoute(entry.block, rawEvent, item);
 		const nativeOutputItem = item as unknown as Record<string, unknown>;
 		if (entry) entry.nativeOutputItem = nativeOutputItem;
 		else runtime.nativeOutputItems.push(nativeOutputItem);
@@ -2558,16 +2604,21 @@ class CodexStreamProcessor {
 
 		if (item.type === "function_call") {
 			const partial = block?.type === "toolCall" ? block[kStreamingPartialJson] : undefined;
+			// A non-blank `.done` consumed the delta buffer (`partial` is gone), and its arguments win over the
+			// item's, as in the Responses decoder. An empty terminal item falls back to what `.delta`/`.done`
+			// already delivered.
 			const toolCall: ToolCall = {
 				type: "toolCall",
 				id: encodeResponsesToolCallId(item.call_id, item.id),
 				name: item.name,
-				// An empty terminal item falls back to what `.delta`/`.done` already delivered.
-				arguments: item.arguments
-					? parseToolCallArguments(item.arguments)
-					: block?.type === "toolCall" && !partial
+				arguments:
+					block?.type === "toolCall" &&
+					(partial === undefined || (!item.arguments && !partial)) &&
+					!(item.arguments && runtime.keylessDone.has(block))
 						? block.arguments
-						: parseToolCallArguments(partial),
+						: item.arguments
+							? parseToolCallArguments(item.arguments)
+							: parseToolCallArguments(partial),
 				...(item.namespace ? { namespace: item.namespace } : {}),
 			};
 			item.arguments = replayableToolCallArguments(item.arguments, toolCall.arguments);
@@ -2580,6 +2631,7 @@ class CodexStreamProcessor {
 			}
 			// Detach so a late/duplicate arguments.delta cannot append to the
 			// finished block or trip the whitespace-loop guard against it.
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item, rawEvent.output_index);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
@@ -2603,6 +2655,7 @@ class CodexStreamProcessor {
 				output.content.push(toolCall);
 				resolvedContentIndex = output.content.length - 1;
 			}
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item, rawEvent.output_index);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex: resolvedContentIndex, toolCall, partial: output });
@@ -2625,6 +2678,7 @@ class CodexStreamProcessor {
 				if (item.namespace) block.namespace = item.namespace;
 				clearStreamingPartialJson(block);
 			}
+			runtime.cutRecorder.itemDone(block?.type === "toolCall" ? block : toolCall, item, rawEvent.output_index);
 			runtime.closeOpenItem(entry);
 			runtime.canSafelyReplayWebsocketOverSse = false;
 			stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
@@ -2693,11 +2747,12 @@ class CodexStreamProcessor {
 			}
 		}
 
-		const shouldPromoteIncompleteToolUse =
-			status === "incomplete" &&
-			incompleteReason === "max_output_tokens" &&
-			hasExecutableIncompleteResponsesToolCalls(output);
-		finalizePendingResponsesToolCalls(output);
+		const listing = response && "output" in response ? response.output : undefined;
+		const cutToolUse = runtime.cutRecorder.settle(
+			output,
+			listing,
+			status === "incomplete" ? incompleteReason : undefined,
+		);
 
 		calculateCost(model, output.usage, output.timestamp);
 		output.serviceTier = applyCodexServiceTierPricing(
@@ -2710,7 +2765,7 @@ class CodexStreamProcessor {
 		promoteResponsesToolUseStopReason(
 			output,
 			endTurn === true ? true : endTurn === false ? false : undefined,
-			shouldPromoteIncompleteToolUse,
+			cutToolUse,
 		);
 	}
 
@@ -3853,8 +3908,14 @@ class CodexWebSocketConnection {
 						return this.#handleSteerEvent(frame) ?? true;
 					}
 					// The native lane refuses the submission and ends the response.
-					if (frame.type === "error" && frame.code === AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE) {
-						this.#refuseSteerWaiters(frame.code, typeof frame.message === "string" ? frame.message : undefined);
+					if (
+						frame.type === "error" &&
+						AIError.responseErrorCode(frame) === AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE
+					) {
+						this.#refuseSteerWaiters(
+							AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
+							typeof frame.message === "string" ? frame.message : undefined,
+						);
 					}
 					return false;
 				},
@@ -4034,7 +4095,7 @@ class CodexWebSocketConnection {
 		}
 		if (event.type === "response.steer.failed") {
 			const error = asRecord(event.error);
-			const code = typeof error?.code === "string" ? error.code : undefined;
+			const code = AIError.responseErrorCode(event);
 			const message = typeof error?.message === "string" ? error.message : undefined;
 			if (id && this.#acceptedSteers.has(id)) {
 				this.#failedSteers.add(id);
@@ -4824,7 +4885,9 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 		return new CodexProviderStreamError("Codex response failed", false);
 	}
 	const nestedError = event.error ?? event.response?.error;
-	const code = nestedError?.code ?? nestedError?.type ?? event.code ?? "";
+	// The code through the shared body reader (`response.status_details.error` and a wrapped error too, OpenAI's
+	// refusal by its sentence), else the error's type or the event's own code.
+	const code = AIError.responseErrorCode(rawEvent) ?? nestedError?.type ?? event.code ?? "";
 	const message = event.message ?? "";
 	const formattedMessage =
 		event.type === "error"

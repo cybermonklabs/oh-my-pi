@@ -7,7 +7,15 @@ import {
 	type RawHttpRequestDump,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
-import { classify, classifyMessage, isCyberPolicyRefusal, status } from "./flags";
+import {
+	classify,
+	classifyMessage,
+	Flag,
+	isCyberPolicyRefusal,
+	isHeldModelCall,
+	markHeldModelCall,
+	status,
+} from "./flags";
 import { formatDisplayMessage } from "./format";
 
 /** Context a provider catch block hands to {@link finalize}. */
@@ -49,6 +57,8 @@ export interface FinalizeResult {
 	displayMessage?: string;
 	/** Delay the error response's headers asked for, in ms. Stored as `errorRetryAfterMs`. */
 	retryAfterMs?: number;
+	/** The failure is a model call a guard held: no request went out. Marks the output ({@link isHeldModelCall}). */
+	held?: true;
 }
 
 /**
@@ -98,7 +108,8 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		errorStatus === undefined && currentStatus !== undefined ? { status: currentStatus, cause: error } : error;
 
 	const retryAfterMs = getRetryAfterMsFromHeaders(opts.capturedErrorResponse?.headers ?? getHeadersFromError(error));
-	const id = classifyMessage({
+	const held = isHeldModelCall(error);
+	let id = classifyMessage({
 		api: opts.api,
 		provider: opts.provider,
 		model: opts.model,
@@ -107,6 +118,8 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		errorStatus: currentStatus,
 		errorRetryAfterMs: retryAfterMs,
 	});
+	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
+	if (held) id &= ~Flag.ContentBlocked;
 
 	return {
 		id,
@@ -115,6 +128,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		message,
 		...(displayMessage === undefined ? {} : { displayMessage }),
 		...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+		...(held ? { held: true as const } : {}),
 	};
 }
 
@@ -137,4 +151,5 @@ export function applyFinalizeResult(
 	else output.errorDisplayMessage = display;
 	if (result.retryAfterMs === undefined) delete output.errorRetryAfterMs;
 	else output.errorRetryAfterMs = result.retryAfterMs;
+	if (result.held) markHeldModelCall(output);
 }

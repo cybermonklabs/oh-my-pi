@@ -243,4 +243,38 @@ describe("streaming edit abort", () => {
 		guard.maybeAbort(event);
 		expect(aborts.count).toBe(2);
 	});
+
+	test("starts no recovery turn when the recovery notice's listener disposes the session", async () => {
+		let disposed = false;
+		let continues = 0;
+		const recoveries: Array<(signal: AbortSignal) => Promise<void>> = [];
+		const guard = new StreamingEditGuard({
+			agent: {
+				abort() {},
+				waitForIdle: async () => {},
+				appendMessage() {},
+			} as unknown as Agent,
+			settings: Settings.isolated({ "edit.streamingAbort": true }),
+			sessionManager: { getCwd: () => process.cwd(), appendCustomMessage() {} } as unknown as SessionManager,
+			model: () => undefined,
+			isDisposed: () => disposed,
+			promptGeneration: () => 0,
+			promptSequence: () => 0,
+			emitNotice() {
+				disposed = true;
+			},
+			schedulePostPromptTask(task) {
+				recoveries.push(task);
+			},
+			continueAgent: async () => {
+				continues++;
+			},
+			discardAssistantTurn() {},
+		});
+		guard.maybeAbort(previewEvent(false, [{ path: "a.ts", error: "bad" }]));
+		expect(recoveries).toHaveLength(1);
+
+		await recoveries[0]!(new AbortController().signal);
+		expect(continues).toBe(0);
+	});
 });

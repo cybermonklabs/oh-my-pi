@@ -36,6 +36,7 @@
  */
 import { runToCompletion } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { buildModel } from "../build";
+import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import type { AntigravityModelWireProfile, Api, Model, ModelSpec, Provider, ThinkingConfig } from "../types";
 import { resolveModelPolicy } from "./resolve";
@@ -845,6 +846,11 @@ function reconcileCursorMaxMode<TSpec extends VariantSpecLike>(spec: TSpec, memb
 	};
 }
 
+/** The id a family member is sent under: its wire id when discovery listed it under its provider's prefix. */
+function memberWireId(spec: VariantSpecLike | undefined, id: string): string {
+	return spec !== undefined && isSentUnderOwnPrefix(spec) ? (spec.requestModelId ?? id) : id;
+}
+
 /**
  * Union the members' discovered Antigravity wire profiles, keyed by each
  * member's own wire id, so the collapsed row keeps the request constants of
@@ -905,7 +911,8 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 		const existing = byId.get(family.id);
 		const existingCollapsed =
 			existing !== undefined &&
-			(existing.requestModelId !== undefined || existing.thinking?.effortRouting !== undefined);
+			((existing.requestModelId !== undefined && !isListedUnderOwnPrefix(existing)) ||
+				existing.thinking?.effortRouting !== undefined);
 		const reconciled =
 			existing !== undefined && existingCollapsed && retired !== undefined
 				? reconcileRetiredRouting(existing, family, retired)
@@ -968,7 +975,7 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			const preserveAbsentEffort =
 				target !== undefined && effort !== "off" && family.preserveAbsentEffortRoutes === true;
 			if (target !== undefined && (targetPresent || preserveAbsentEffort) && !retired?.has(target)) {
-				routing[effort] = target;
+				routing[effort] = memberWireId(byId.get(target), target);
 				hasRouting = true;
 				if (effort !== "off") hasEffortRoute = true;
 				if (!targetPresent && effort !== "off") usedAbsentEffortRoute = true;
@@ -1023,8 +1030,9 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			!retired?.has(family.defaultMember)
 				? family.defaultMember
 				: undefined;
-		const defaultWireId = preferredDefault ?? rawPresent.find(id => !retired?.has(id)) ?? rawPresent[0];
-		if (defaultWireId === undefined) continue;
+		const defaultMember = preferredDefault ?? rawPresent.find(id => !retired?.has(id)) ?? rawPresent[0];
+		if (defaultMember === undefined) continue;
+		const defaultWireId = memberWireId(byId.get(defaultMember), defaultMember);
 		if (defaultWireId === family.id) {
 			if (usedAbsentEffortRoute) {
 				collapsed.requestModelId = defaultWireId;

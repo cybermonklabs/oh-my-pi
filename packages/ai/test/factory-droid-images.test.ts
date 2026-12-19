@@ -207,6 +207,44 @@ describe("Factory Droid image generation", () => {
 		expect(google[0].headers["x-provider-routing-source"]).toBe("session_lock");
 	});
 
+	it.each([
+		{ root: "   ", id: "gpt-image-2.5-flare", url: "https://api.factory.ai/api/llm/o/v1/images/generations" },
+		{ root: "", id: "gpt-image-2.5-flare", url: "https://api.factory.ai/api/llm/o/v1/images/generations" },
+		{ root: "   ", id: "gemini-3-pro-image-preview", url: "https://api.factory.ai/api/llm/g/v1/generate" },
+		{ root: "", id: "gemini-3-pro-image-preview", url: "https://api.factory.ai/api/llm/g/v1/generate" },
+		{
+			root: "https://droid-proxy.example.invalid/v1/",
+			id: "gpt-image-2.5-flare",
+			url: "https://droid-proxy.example.invalid/v1/images/generations",
+		},
+		{
+			root: "https://droid-proxy.example.invalid/v1/",
+			id: "gemini-3-pro-image-preview",
+			url: "https://droid-proxy.example.invalid/v1/generate",
+		},
+	])("a $root root on $id sends to $url", async ({ root, id, url }) => {
+		// A blank root is no override: Factory's own host answers, as it does when the field is
+		// omitted. A root with a trailing slash does not double the separator.
+		const captured: CapturedRequest[] = [];
+		const chunk = {
+			candidates: [
+				{ content: { parts: [{ inlineData: { mimeType: "image/png", data: IMAGE } }] }, finishReason: "STOP" },
+			],
+		};
+		await generateImage(
+			{ ...factoryModel(id), baseUrl: root },
+			{ prompt: "a cat" },
+			{
+				apiKey: WORKOS_TOKEN,
+				fetch:
+					id === "gpt-image-2.5-flare"
+						? jsonFetch(captured, imagesResponse)
+						: captureFetch(captured, [JSON.stringify(chunk)]),
+			},
+		);
+		expect(captured.map(request => request.url)).toEqual([url]);
+	});
+
 	it("fails when the Images route answers 200 with no image", async () => {
 		await expect(
 			generateImage(

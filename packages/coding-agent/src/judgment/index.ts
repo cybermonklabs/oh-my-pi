@@ -64,7 +64,7 @@ import { roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import type { SessionManager } from "../session/session-manager";
-import { refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getTinyLocalModelSpec } from "../tiny/models";
 import localPromptTemplate from "../prompts/system/judgment-local.md" with { type: "text" };
 import { tinyModelClient } from "../tiny/title-client";
@@ -462,10 +462,11 @@ export class ChainJudge implements Judge {
 		// to an implicit (priority-default or session) candidate.
 		const lastExplicitIndex = candidates.findLastIndex(candidate => candidate.explicit);
 		let timedOutBefore = false;
-		// One judgment is one operation: after OpenAI refuses it with `cyber_policy`, no other OpenAI candidate gets
-		// it (`refusal-scope.ts`).
-		return runInRefusalScope(async () => {
-			for (const [index, candidate] of refusalFilteredCandidates(candidates.entries(), ([, entry]) => entry.model)) {
+		// After OpenAI refuses the judgment with `cyber_policy`, this request's walk skips its other OpenAI and
+		// unknown-family candidates (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
+		{
+			for (const [index, candidate] of walk.candidates(candidates.entries(), ([, entry]) => entry.model)) {
 				if (signal?.aborted) {
 					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 				}
@@ -515,8 +516,9 @@ export class ChainJudge implements Judge {
 						timeout !== undefined &&
 						(timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 					if (!timedOut && isAbortOrTimeout(error)) throw error;
+					walk.note(candidate.model, error);
 					// A `cyber_policy` refusal judges the content, not the account: it records no account-rejection
-					// cooldown (the refusal-scope guard already skips the OpenAI candidates for this judgment).
+					// cooldown, so a later judgment may ask the same judge.
 					const rejected = isAccountRejection(error) && !AIError.isCyberPolicyRefusal(error);
 					if (rejected) rejections.set(identity, Date.now() + CANDIDATE_REJECTION_COOLDOWN_MS);
 					if (timedOut) {
@@ -549,7 +551,7 @@ export class ChainJudge implements Judge {
 			throw new Error(
 				`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`,
 			);
-		});
+		}
 	}
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */

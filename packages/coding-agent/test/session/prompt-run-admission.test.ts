@@ -1840,6 +1840,52 @@ describe("prompt and triggered custom message run admission", () => {
 		}, 60_000);
 	}
 
+	it("sends no request for an aside sent without triggerTurn when the dispose comes during its kept-model usage check", async () => {
+		using dir = TempDir.createSync("@pi-custom-admission-dispose-during-check-aside-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const checking = Promise.withResolvers<void>();
+		const releaseCheck = Promise.withResolvers<void>();
+		let checks = 0;
+		let sent: boolean | undefined;
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				// An idle aside starts a turn of its own only because the session is idle: it asked for none, so a dispose
+				// that begins before that turn goes out leaves it without one.
+				const sending = session.sendCustomMessage(
+					{ customType: "aside-at-dispose", content: "An aside that asked for no turn.", attribution: "agent" },
+					{ deliverAs: "aside" },
+				);
+				await checking.promise;
+				session.beginDispose();
+				releaseCheck.resolve();
+				sent = await sending;
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+						if (++checks === 1) {
+							checking.resolve();
+							await releaseCheck.promise;
+						}
+						return usageHealthFor(false);
+					});
+				},
+			},
+		);
+
+		expect({ sent, requests: requests.length }).toEqual({ sent: false, requests: 0 });
+	}, 60_000);
+
 	const NEXT_PROMPT = "Prompt sent after the superseded ones.";
 	const QUEUED_NOTE = "NEXT-TURN-NOTE-QUEUED-BEFORE-THE-CLEAR";
 	const GAP_NOTE = "NEXT-TURN-NOTE-QUEUED-AFTER-THE-CLEAR";

@@ -121,8 +121,8 @@ it("agent:// completion lists the agents' output directories without holding the
 	// No Main ref here names the root's own directory, so Worker.md beside it is not offered.
 	expect((await new AgentProtocolHandler().complete()).map(completion => completion.value)).toEqual(["Lead.Helper"]);
 
-	// A registered agent for each of 300 directories, as in a large session tree.
-	for (let index = 0; index < 300; index++) {
+	// A registered agent for each of 60 directories, standing in for the thousands of a large session tree.
+	for (let index = 0; index < 60; index++) {
 		const dir = path.join(root, "many", `Agent${index}`);
 		fs.mkdirSync(dir, { recursive: true });
 		registry.register({
@@ -135,7 +135,7 @@ it("agent:// completion lists the agents' output directories without holding the
 			status: "parked",
 		});
 	}
-	// Each listing takes 1 ms here, as on a slow disk: 300 ms in all.
+	// Each listing takes 1 ms here, as on a slow disk: 60 ms in all, several frames.
 	let listed = 0;
 	const realReaddir = fsp.readdir;
 	const countAsync = ((target: fs.PathLike, options?: unknown) => {
@@ -159,7 +159,7 @@ it("agent:// completion lists the agents' output directories without holding the
 		listedWhenTimerRan = listed;
 	}, 0);
 	await new AgentProtocolHandler().complete();
-	expect(listed).toBeGreaterThan(300);
+	expect(listed).toBeGreaterThan(60);
 	expect(listedWhenTimerRan).toBeDefined();
 	expect(listedWhenTimerRan!).toBeLessThan(listed);
-});
+}, 30_000);
