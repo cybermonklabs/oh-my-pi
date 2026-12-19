@@ -148,6 +148,12 @@ Plain provider credential names come from `env` entries in `packages/catalog/src
 | `GH_TOKEN`               | GitHub API auth in web scraper          | Web scraper fallback after `GITHUB_TOKEN`                                                                                                                                                      |
 | `GITHUB_TOKEN`           | GitHub API auth in web scraper          | Web scraper checks this before `GH_TOKEN`                                                                                                                                                      |
 
+### Web scraper site tokens
+
+| Variable        | Used for                        | Notes                                                                                                                                                                                 |
+| --------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DISCOGS_TOKEN` | Discogs API auth in web scraper | A Discogs personal access token (discogs.com/settings/developers). Discogs refuses API requests without credentials since 2026-12-01; without it, Discogs URLs use the generic fetch |
+
 ### Auth broker / auth gateway (remote credential vault)
 
 When the broker is enabled, the local SQLite credential store is bypassed and all OAuth refresh / access tokens live on the broker host. See [`auth-broker-gateway.md`](./auth-broker-gateway.md) for the full protocol, CLI surface, and 5-min/15-s usage cache layering.
