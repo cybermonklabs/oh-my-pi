@@ -120,6 +120,55 @@ describe("Extension Loader Graph Read Dedup", () => {
 		}
 	});
 
+	/** A fixture extension: an entry importing a chain of `count` modules, registering one tool named `tool`. */
+	function writeChainExtension(
+		extDir: string,
+		count: number,
+		tool: string,
+	): { entryPath: string; entrySource: string } {
+		fs.mkdirSync(extDir, { recursive: true });
+		for (let i = 0; i < count; i++) {
+			let content = `export const v${i} = ${i};\n`;
+			if (i < count - 1) content += `import "./mod-${i + 1}.ts";\n`;
+			fs.writeFileSync(path.join(extDir, `mod-${i}.ts`), content, "utf-8");
+		}
+		const entryPath = path.join(extDir, "index.ts");
+		const entrySource = `import "./mod-0.ts";
+export default function(pi) {
+    const { Type } = pi.typebox;
+    pi.registerTool({
+        name: "${tool}",
+        label: "${tool}",
+        description: "Test tool",
+        parameters: Type.Object({}),
+        execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+    });
+}
+`;
+		fs.writeFileSync(entryPath, entrySource, "utf-8");
+		return { entryPath, entrySource };
+	}
+
+	it("reads each extension module from disk once when the extension is loaded again", async () => {
+		// If this regresses, every `/reload` and every later session that loads an extension reads its entry and each
+		// module it imports twice: once for the graph walk and once more when the import evaluates it.
+		const cwd = tempDir.absolute();
+		const extDir = path.join(cwd, "ext");
+		const numModules = 4;
+		const { entryPath } = writeChainExtension(extDir, numModules, "reload-tool");
+		const first = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
+		expect(first.errors).toHaveLength(0);
+
+		reads.clear();
+		const again = await loadExtensions([{ path: entryPath, scope: "explicit" }], cwd);
+		expect(again.errors).toHaveLength(0);
+		expect(again.extensions[0].tools.has("reload-tool")).toBe(true);
+		const counts = [entryPath, ...Array.from({ length: numModules }, (_, i) => path.join(extDir, `mod-${i}.ts`))].map(
+			file => [path.basename(file), reads.get(fs.realpathSync(file)) ?? 0],
+		);
+		expect(counts).toEqual(counts.map(([name]) => [name, 1]));
+	});
+
 	it("should read graph modules skipped by the initial import from disk at import time", async () => {
 		const lazy = tempDir.join("lazy.ts");
 		const entry = tempDir.join("index.ts");

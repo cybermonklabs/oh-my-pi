@@ -6080,11 +6080,13 @@ export class SessionMaintenance {
 		const cached = this.#summaryEntries.get(message);
 		if (cached) return cached;
 		if (this.#archivelessSummaries.get(message) === entries) return undefined;
+		// The timestamp first: it is in memory on every entry, while a cold compaction entry's `summary` is read
+		// back from the cold-entry store, so an older compaction is read only when its time matches.
 		const entry = entries.findLast(
 			(entry): entry is CompactionEntry =>
 				entry.type === "compaction" &&
-				entry.summary === message.summary &&
 				new Date(entry.timestamp).getTime() === message.timestamp &&
+				entry.summary === message.summary &&
 				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
 		);
 		if (entry) this.#summaryEntries.set(message, entry);

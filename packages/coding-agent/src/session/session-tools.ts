@@ -53,14 +53,12 @@ import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
-	getActiveSkills,
 	isSkillListed,
 	type LoadSkillsResult,
 	loadSkills,
 	loadSkillsFromDir,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
@@ -155,6 +153,7 @@ import {
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
+import type { ProcessSnapshotHold } from "./process-snapshots";
 import type { SessionManager } from "./session-manager";
 import {
 	type HeldSettingRecord,
@@ -215,6 +214,11 @@ export interface SessionToolsHost {
 	extensionRunner(): ExtensionRunner | undefined;
 	clientBridge(): ClientBridge | undefined;
 	agentKind(): "main" | "sub";
+	/**
+	 * The session's hold on the process-wide `skill://` snapshot, which its later skill lists go to; absent when it
+	 * publishes none (a subagent, a helper session).
+	 */
+	readonly processSnapshots?: ProcessSnapshotHold;
 	isDisposed(): boolean;
 	/** Whether `toolName` belongs to an MCP server still in its startup connect (its mount is no mid-session change). */
 	mcpStartupMount(toolName: string): boolean;
@@ -2604,9 +2608,7 @@ export class SessionTools {
 			}
 			this.#skills = [...skills];
 			this.#promptSkills = this.#skills;
-			if (this.#host.agentKind() === "main") {
-				setActiveSkills(this.#skills);
-			}
+			this.#host.processSnapshots?.setSkills(this.#skills);
 			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 		});
@@ -2639,8 +2641,8 @@ export class SessionTools {
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
 	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
 	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
-	 * The process snapshot follows only while it is this session's list, so another session's stays
-	 * published.
+	 * The new list goes to the session's process-snapshot hold, published only while that hold is the
+	 * newest, so another session's stays.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -2654,11 +2656,10 @@ export class SessionTools {
 			) {
 				return this.#skills;
 			}
-			const published = getActiveSkills() === this.#skills;
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
-			if (published) setActiveSkills(this.#skills);
+			this.#host.processSnapshots?.setSkills(this.#skills);
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
@@ -6216,9 +6217,7 @@ export class SessionTools {
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.#host.processSnapshots?.setSkills(this.#skills);
 	}
 
 	/**

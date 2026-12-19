@@ -202,13 +202,14 @@ describe("executeBash", () => {
 	}
 
 	/**
-	 * `command` as a `!` command of a PTY user shell named `zsh` whose file is `body`, killed where it outlasts
-	 * {@link PTY_DEADLINE_MS}, and ended through its abort where it stays unsettled {@link PTY_GRACE_MS} after;
-	 * that file.
+	 * `command` as a `!` command of a PTY user shell named `zsh` whose file is `body`, its terminal's output to
+	 * `onChunk`, killed where it outlasts {@link PTY_DEADLINE_MS}, and ended through its abort where it stays
+	 * unsettled {@link PTY_GRACE_MS} after; that file.
 	 */
 	async function runInPtyUserShell(
 		body: string,
 		command: string,
+		onChunk: (chunk: string) => void = () => {},
 	): Promise<{ shell: string; run: Promise<BashResult> }> {
 		const shell = path.join(tempDir, "zsh");
 		await fs.promises.writeFile(shell, body, { mode: 0o700 });
@@ -219,7 +220,7 @@ describe("executeBash", () => {
 			useUserShell: true,
 			timeout: PTY_DEADLINE_MS,
 			signal: abort.signal,
-			pty: { cols: 80, rows: 24, onChunk: () => {} },
+			pty: { cols: 80, rows: 24, onChunk },
 		});
 		return { shell, run: within(PTY_DEADLINE_MS + PTY_GRACE_MS, () => abort.abort(), run) };
 	}
@@ -248,9 +249,9 @@ describe("executeBash", () => {
 	);
 
 	// Failure mode: a user shell that cannot start (a script whose `#!` interpreter is missing) is reported as a
-	// command that ran and exited 127, the exit of the shell that tried to exec it. The PTY spawner reports a
-	// failed exec as its own child's exit (portable-pty closes the descriptor std reports the error on); the
-	// `!` command must report what that spawner reports for the shell itself.
+	// command that ran and exited 127, the exit of the shell that tried to exec it. The `!` command must report
+	// what the PTY spawner reports for the shell itself: the error of its exec (the published natives leaf
+	// PR CI loads reports its child's exit instead).
 	it.skipIf(process.platform !== "linux" || Bun.env.PI_NO_PTY === "1")(
 		"reports a PTY user shell that cannot exec as its spawn does",
 		async () => {
@@ -279,6 +280,29 @@ describe("executeBash", () => {
 			expect(failure).toBe(direct);
 		},
 		2 * (PTY_DEADLINE_MS + PTY_GRACE_MS) + 5_000,
+	);
+
+	// Failure mode: the `!` command of a PTY user shell that cannot exec is reported as a command that ran and
+	// exited 1. The spawner's forked copy of Oh My Pi, with no way left to report the failed exec, aborts: it runs
+	// Oh My Pi's crash handler, whose report ("Bun has crashed") lands in the terminal, and dumps Oh My Pi's memory
+	// where core dumps are on, the command lasting as long as the dump: past its deadline on CI's runners, where
+	// it then timed out. Needs this PR's rust; PR CI loads the published natives leaf.
+	it.skipIf(process.platform !== "linux" || Bun.env.PI_NO_PTY === "1" || Bun.env.GITHUB_EVENT_NAME === "pull_request")(
+		"fails a PTY user shell that cannot exec with the error of its exec",
+		async () => {
+			let terminal = "";
+			const { shell, run } = await runInPtyUserShell("#!/nonexistent/interpreter\n", "true", chunk => {
+				terminal += chunk;
+			});
+			const failure = await run.then(
+				result => `ran: ${result.timedOut ? "timed out" : result.exitCode}`,
+				(error: Error) => error.message,
+			);
+			expect(failure).toStartWith(`Failed to spawn PTY command: ${shell}: `);
+			expect(failure).toEndWith("(os error 2)");
+			expect(terminal).toBe("");
+		},
+		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
 	);
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
