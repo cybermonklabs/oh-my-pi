@@ -118,6 +118,63 @@ function summaryEntries(summaryOf: string): string {
 	return `json_each('[' || replace(json_quote(CAST(${summaryOf} AS TEXT)), ',', '","') || ']')`;
 }
 
+/**
+ * The trigram index of facts. It is never ranked, so it keeps no per-row sizes (`columnsize=0`). An index stored with
+ * another definition can hold postings of rows that `INSERT OR REPLACE`, which runs no delete trigger, removed, so a
+ * store holding one gets the index made again.
+ */
+const FACTS_TRIGRAM_DDL = `CREATE VIRTUAL TABLE fts_facts_trigram USING fts5(
+	subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0', columnsize=0
+)`;
+
+function storedFactsTrigramDdl(db: Database): string | undefined {
+	return db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'fts_facts_trigram'").get()?.sql;
+}
+
+/**
+ * Substring search over facts: a trigram index finds the rows whose subject, predicate or object contains a string of
+ * three or more characters. It folds case, as the `LIKE` it serves does for ASCII. The triggers keep it in step with
+ * `facts`; a store made before it, or holding it with another definition ({@link FACTS_TRIGRAM_DDL}), gets the
+ * existing facts indexed in the same transaction that makes it. The index is optional, and is made without waiting
+ * for the write lock: while another process holds it, or when the step fails (a SQLite built without the trigram
+ * tokenizer, a full disk), the store goes on as it was, `factRecall` reads facts with `LIKE`, and the next open tries
+ * again.
+ *
+ * @internal Exported for tests.
+ */
+export function makeFactsTrigramIndex(db: Database): void {
+	if (storedFactsTrigramDdl(db) === FACTS_TRIGRAM_DDL) return;
+	try {
+		writeIfUnlocked(db, () => {
+			const stored = storedFactsTrigramDdl(db);
+			if (stored === FACTS_TRIGRAM_DDL) return;
+			if (stored !== undefined) db.run("DROP TABLE fts_facts_trigram");
+			runAll(db, [
+				FACTS_TRIGRAM_DDL,
+				`CREATE TRIGGER IF NOT EXISTS facts_trigram_ai AFTER INSERT ON facts BEGIN
+					INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
+					VALUES (new.rowid, new.subject, new.predicate, new.object);
+				END`,
+				`CREATE TRIGGER IF NOT EXISTS facts_trigram_ad AFTER DELETE ON facts BEGIN
+					INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
+					VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
+				END`,
+				`CREATE TRIGGER IF NOT EXISTS facts_trigram_au AFTER UPDATE OF subject, predicate, object ON facts BEGIN
+					INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
+					VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
+					INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
+					VALUES (new.rowid, new.subject, new.predicate, new.object);
+				END`,
+				"INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')",
+			]);
+		});
+	} catch (error) {
+		logger.warn("mnemopi: fact trigram index unavailable; fact substring recall reads facts with LIKE", {
+			error: String(error),
+		});
+	}
+}
+
 export function initBeam(db: Database): void {
 	db.run(`
 		CREATE TABLE IF NOT EXISTS working_memory (
@@ -579,44 +636,7 @@ export function initBeam(db: Database): void {
 			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
 		END`,
 	]);
-	// Substring search over facts: a trigram index finds the rows whose subject, predicate or object
-	// contains a string of three or more characters. It folds case, as the `LIKE` it serves does for
-	// ASCII. The triggers keep it in step with `facts`; a store made before it existed gets the
-	// existing facts indexed in the same transaction that makes it. The index is optional, and is made
-	// without waiting for the write lock: while another process holds it, or when the step fails (a
-	// SQLite built without the trigram tokenizer), the store opens without it, `factRecall` scans
-	// `facts` with `LIKE` as before, and the next open tries again.
-	try {
-		if (!tableExists(db, "fts_facts_trigram")) {
-			writeIfUnlocked(db, () => {
-				if (tableExists(db, "fts_facts_trigram")) return;
-				runAll(db, [
-					`CREATE VIRTUAL TABLE fts_facts_trigram USING fts5(
-						subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0'
-					)`,
-					`CREATE TRIGGER IF NOT EXISTS facts_trigram_ai AFTER INSERT ON facts BEGIN
-						INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
-						VALUES (new.rowid, new.subject, new.predicate, new.object);
-					END`,
-					`CREATE TRIGGER IF NOT EXISTS facts_trigram_ad AFTER DELETE ON facts BEGIN
-						INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
-						VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
-					END`,
-					`CREATE TRIGGER IF NOT EXISTS facts_trigram_au AFTER UPDATE OF subject, predicate, object ON facts BEGIN
-						INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
-						VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
-						INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
-						VALUES (new.rowid, new.subject, new.predicate, new.object);
-					END`,
-					"INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')",
-				]);
-			});
-		}
-	} catch (error) {
-		logger.warn("mnemopi: fact trigram index unavailable; fact substring recall scans the facts table", {
-			error: String(error),
-		});
-	}
+	makeFactsTrigramIndex(db);
 
 	for (const table of ["working_memory", "episodic_memory"] as const) {
 		addColumnIfMissing(db, table, "event_date", "TEXT DEFAULT NULL");

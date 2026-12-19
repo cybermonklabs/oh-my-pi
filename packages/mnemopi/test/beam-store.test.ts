@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { FACT_SESSION_READ_CAP, factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
-import { hashUnhashedContent, initBeam, workingContentHash } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
+import {
+	hashUnhashedContent,
+	initBeam,
+	makeFactsTrigramIndex,
+	workingContentHash,
+} from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import {
 	exportToDict,
 	forgetWorking,
@@ -973,6 +978,109 @@ describe("a fact stored again", () => {
 		});
 
 		expect(graph.getFact(fact.id)?.object).toBe("amber lantern");
+	});
+});
+
+describe("a trigram index that holds postings of replaced facts", () => {
+	/** The trigram index's definition before it kept no per-row sizes. */
+	const EARLIER_TRIGRAM_DDL =
+		"CREATE VIRTUAL TABLE fts_facts_trigram USING fts5(subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0')";
+
+	function trigramIntegrityCheck(db: Database): void {
+		db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram, rank) VALUES ('integrity-check', 1)");
+	}
+
+	function trigramMatches(db: Database, word: string): number[] {
+		return db
+			.query<{ rowid: number }, [string]>("SELECT rowid FROM fts_facts_trigram WHERE fts_facts_trigram MATCH ?")
+			.all(`"${word}"`)
+			.map(row => row.rowid);
+	}
+
+	/** The index as the earlier definition and a fact stored again with a replace left it; returns the fact's rowid. */
+	function makeStale(db: Database): number {
+		db.run("DROP TABLE fts_facts_trigram");
+		db.run(EARLIER_TRIGRAM_DDL);
+		db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
+		const store = db.prepare(
+			"INSERT OR REPLACE INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-1', 'session-a', 'service', 'uses', ?)",
+		);
+		store.run("amber lantern");
+		store.run("violet kettle");
+		expect(() => trigramIntegrityCheck(db)).toThrow();
+		return db.query<{ rowid: number }, []>("SELECT rowid FROM facts WHERE fact_id = 'fact-1'").get()?.rowid ?? -1;
+	}
+
+	function expectRepaired(db: Database, rowid: number): void {
+		expect(() => trigramIntegrityCheck(db)).not.toThrow();
+		expect(trigramMatches(db, "amber")).toEqual([]);
+		expect(trigramMatches(db, "violet")).toEqual([rowid]);
+	}
+
+	// If this regresses, a store opened by the release whose `storeFact` replaced rows keeps their
+	// postings in the trigram index for good.
+	it("is made again at the next open", () => {
+		const beam = makeState("session-a");
+		const rowid = makeStale(beam.db);
+
+		initBeam(beam.db);
+
+		expectRepaired(beam.db, rowid);
+	});
+
+	// If this regresses, the open waits on another process's write for the rebuild, or never makes it.
+	it("is made again without waiting for another process's write lock, and once the lock is free", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-trigram-repair-"));
+		const db = openDatabase(join(dir, "mnemopi.db"));
+		try {
+			initBeam(db);
+			const rowid = makeStale(db);
+			const writer = new Database(join(dir, "mnemopi.db"));
+			writer.run("BEGIN IMMEDIATE");
+			try {
+				const started = performance.now();
+				makeFactsTrigramIndex(db);
+				expect(performance.now() - started).toBeLessThan(1_000);
+				// The integrity check is a write, so under the held lock only a read shows the index left as it was.
+				expect(db.query("SELECT sql FROM sqlite_master WHERE name = 'fts_facts_trigram'").get()).toEqual({
+					sql: EARLIER_TRIGRAM_DDL,
+				});
+			} finally {
+				writer.run("ROLLBACK");
+				writer.close();
+			}
+			makeFactsTrigramIndex(db);
+			expectRepaired(db, rowid);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	// If this regresses, a store whose rebuild fails (here: the disk is full) no longer opens.
+	it("leaves the store as it was when the rebuild fails, and is made again later", () => {
+		const beam = makeState("session-a");
+		const rowid = makeStale(beam.db);
+		// Rows the index lacks, so its rebuild needs pages the store does not have yet.
+		beam.db.run("DROP TRIGGER facts_trigram_ai");
+		const insert = beam.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES (?, 'session-a', 'team', 'keeps', ?)",
+		);
+		beam.db.transaction(() => {
+			for (let i = 0; i < 2_000; i++) insert.run(`unindexed-${i}`, `pewter compass ${i}`);
+		})();
+		beam.db.run(`CREATE TRIGGER facts_trigram_ai AFTER INSERT ON facts BEGIN
+			INSERT INTO fts_facts_trigram(rowid, subject, predicate, object) VALUES (new.rowid, new.subject, new.predicate, new.object);
+		END`);
+		const { page_count } = beam.db.query<{ page_count: number }, []>("PRAGMA page_count").get() ?? { page_count: 0 };
+		beam.db.run(`PRAGMA max_page_count = ${page_count}`);
+
+		expect(() => makeFactsTrigramIndex(beam.db)).not.toThrow();
+		expect(() => trigramIntegrityCheck(beam.db)).toThrow();
+
+		beam.db.run("PRAGMA max_page_count = 1073741823");
+		makeFactsTrigramIndex(beam.db);
+		expectRepaired(beam.db, rowid);
 	});
 });
 
