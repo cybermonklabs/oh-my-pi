@@ -4313,17 +4313,6 @@ mod testing {
 		super::tool_process(command, None, super::ToolEnv::Cleared).output()
 	}
 
-	/// An executable file `name` in `dir` holding `body`.
-	#[cfg(target_os = "linux")]
-	pub(crate) fn executable(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
-		use std::os::unix::fs::PermissionsExt as _;
-
-		let file = dir.join(name);
-		std::fs::write(&file, body).unwrap();
-		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-		file
-	}
-
 	/// Failure mode: a program a builtin starts, its child included, keeps
 	/// Oh My Pi's OOM adjustment, so the kernel, picking one process to kill
 	/// for lack of memory, may kill Oh My Pi in its place; or the spawn
@@ -4366,7 +4355,8 @@ mod testing {
 			("no-interpreter", "#!/nonexistent/interpreter\n", libc::ENOENT),
 			("no-shebang", "echo ran as shell code\n", libc::ENOEXEC),
 		] {
-			let script = executable(dir.path(), name, body);
+			let script = dir.path().join(name);
+			crate::testprog::write(&script, body);
 			let wrapped = errno(tool_output(&mut host.child_env().command(&script).unwrap()));
 			let unwrapped = errno(std::process::Command::new(&script).output());
 			assert_eq!((wrapped, unwrapped), (Some(expected), Some(expected)), "{name}");
@@ -4475,7 +4465,10 @@ mod testing {
 			return;
 		}
 		let dir = tempfile::tempdir().unwrap();
-		executable(dir.path(), "tool", "#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n");
+		crate::testprog::write(
+			&dir.path().join("tool"),
+			"#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n",
+		);
 		for (program, path) in [("tool", ""), ("tool", "/nonexistent::/bin"), ("./tool", "/bin")] {
 			let mut command = Command::new(program);
 			command.current_dir(dir.path()).env("PATH", path);
@@ -6839,6 +6832,3 @@ pub(crate) use testing::SwapTree;
 #[cfg(all(test, unix))]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::widowed_pipe;
-#[cfg(all(test, target_os = "linux"))]
-#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
-pub(crate) use testing::executable;

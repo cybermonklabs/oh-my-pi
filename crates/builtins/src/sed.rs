@@ -10211,7 +10211,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	fn host_with_sh(script: &str) -> (tempfile::TempDir, Host, crate::host::Capture) {
 		let dir = tempfile::tempdir().unwrap();
-		crate::host::executable(dir.path(), "sh", script);
+		crate::testprog::write(&dir.path().join("sh"), script);
 		let (mut host, capture) = Host::for_test("sed", "run true\n", "/");
 		host.set_test_var("PATH", dir.path().to_str().unwrap());
 		(dir, host, capture)
