@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, SimpleStreamOptions, ToolCall } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -36,6 +36,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -1074,8 +1075,10 @@ describe("side calls while a run that accepted its refusal unwinds", () => {
 	 * A run whose usage check denies its second request (after its tool call) and records the denial on the live run,
 	 * then holds the run open (unwinding) until `unwind` resolves. Resolves once the denial is recorded.
 	 */
-	async function startUnwindingRefusedRun() {
-		const h = await startSession({ refusal: "usage preflight" });
+	async function startUnwindingRefusedRun(
+		options: { config?: Partial<AgentSessionConfig>; beforeDenial?: () => void } = {},
+	) {
+		const h = await startSession({ refusal: "usage preflight", config: options.config });
 		const denied = Promise.withResolvers<void>();
 		const unwind = Promise.withResolvers<void>();
 		let denyNext = false;
@@ -1086,6 +1089,7 @@ describe("side calls while a run that accepted its refusal unwinds", () => {
 			async (_signal, _confirmer, onDenial) => {
 				if (!denyNext) return false;
 				denyNext = false;
+				options.beforeDenial?.();
 				onDenial?.(DENIAL);
 				denied.resolve();
 				await unwind.promise;
@@ -1147,7 +1151,10 @@ describe("side calls while a run that accepted its refusal unwinds", () => {
 
 		const [ephemeral] = await Promise.allSettled([h.s.runEphemeralTurn({ promptText: AUTOMATIC, tools: false })]);
 		await h.s.prompt(AUTOMATIC);
-		await h.s.sendCustomMessage({ customType: "held-turn", content: HELD_TURN, display: false }, { triggerTurn: true });
+		await h.s.sendCustomMessage(
+			{ customType: "held-turn", content: HELD_TURN, display: false },
+			{ triggerTurn: true },
+		);
 		await h.settle();
 		expect(h.provider.requests.length).toBe(afterAbort);
 		expect(ephemeral).toMatchObject({ status: "rejected" });
@@ -1155,5 +1162,84 @@ describe("side calls while a run that accepted its refusal unwinds", () => {
 		await personPrompt(h);
 		expect(h.provider.requests.length).toBe(afterAbort + 1);
 		expect(lastRequestCounts(h.provider.sent(), [AUTOMATIC, HELD_TURN])).toEqual([1, 1]);
+	});
+
+	// Failure mode: a cache-warming replay scheduled before the run accepted its refusal is a model call no request
+	// asked for; its timer fires while the refused run unwinds and the replay goes out.
+	it("sends no cache-warming replay scheduled before the refusal while the refused run unwinds", async () => {
+		const replays: SimpleStreamOptions[] = [];
+		const warmer = new CacheWarmer({
+			stream: (_model, _context, options) => {
+				replays.push(options ?? {});
+				throw new Error("the replay is not answered");
+			},
+			getPromptTokens: () => 100_000,
+			getMode: () => "streaming",
+		});
+		let scheduled: string | undefined;
+		const { running, unwind } = await startUnwindingRefusedRun({
+			config: { cacheWarmer: warmer },
+			beforeDenial: () => {
+				// Fake timers only from here: the replay's timer is scheduled now and fired below.
+				vi.useFakeTimers();
+				warmer.start(
+					{ model: { ...MODEL, promptCache: { short: 300 } }, context: { messages: [] }, options: {} },
+					() => undefined,
+				);
+				scheduled = warmer.status.state;
+			},
+		});
+		try {
+			vi.advanceTimersByTime(5 * 60_000);
+			for (let i = 0; i < 100; i++) await Promise.resolve();
+		} finally {
+			vi.useRealTimers();
+		}
+		unwind.resolve();
+		await running;
+
+		expect(scheduled).toBe("scheduled");
+		expect(replays).toHaveLength(0);
+	});
+});
+
+describe("an explicit prompt the usage check blocks at its setup", () => {
+	// Failure mode: the explicit release runs at the prompt's entry, so a prompt the setup's usage check blocks releases
+	// the held input although no run follows, and the next run with its own input (a peer's message) carries it.
+	it("releases nothing: a peer's run leaves the held input for the next explicit prompt that runs", async () => {
+		const h = await startSession({ refusal: "usage preflight" });
+		let blockNext = false;
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(async () => {
+			if (!blockNext) return false;
+			blockNext = false;
+			throw DENIAL;
+		});
+		const afterRefusal = await refuseRun(h);
+		expectRefused(h);
+		const afterSeed = await seedHeld(h);
+		expect(afterSeed).toBe(afterRefusal);
+
+		blockNext = true;
+		await h.s.prompt(ENTRY, { origin: "outside" }).catch(() => {});
+		await h.settle();
+		expect(h.provider.requests.length).toBe(afterSeed);
+
+		await h.s.deliverIrcMessage({
+			id: "peer-after-block",
+			from: "peer",
+			to: "main",
+			body: "Peer message",
+			ts: Date.now(),
+		});
+		await h.settle();
+		const peerRun = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			requests: peerRun.length,
+			heldText: mentions(peerRun, HELD_TEXT),
+			heldTurn: mentions(peerRun, HELD_TURN),
+		}).toEqual({ requests: 1, heldText: false, heldTurn: false });
+
+		await personPrompt(h);
+		expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN])).toEqual([1, 1]);
 	});
 });

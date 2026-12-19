@@ -2120,6 +2120,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * authority is recorded in the IRC bridge's `authorizedInput`, which records IRC messages itself.
 	 */
 	#heldNextTurnMessages = new WeakSet<CustomMessage>();
+	/**
+	 * An explicit request's release that waits for the run that carries it ({@link #requestExplicitRelease}); with
+	 * `carryNextTurn`, as {@link #releaseForExplicitRequest} takes it.
+	 */
+	#pendingExplicitRelease: { carryNextTurn: boolean } | undefined;
 	/** Setups of prompt runs that passed their run start's check with authority, until their run goes live. */
 	readonly #authorizedRunSetups = new Set<AbortController>();
 	/**
@@ -3171,6 +3176,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			custody.handOff();
 			// Input without authority queued during the setup stays out of a run that only carries its own records.
 			this.#refusalHolds("own");
+			// An explicit steer or follow-up waiting in the queue rides this run: it releases what it carries.
+			this.#releasePendingExplicitRequest();
 			const run = this.agent.prompt(records);
 			dispatched();
 			await run;
@@ -4236,6 +4243,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							: undefined;
 					// Input without authority queued during the setup stays out of a run that only carries its own input.
 					this.#refusalHolds("own");
+					// An explicit steer or follow-up waiting in the queue rides this run: it releases what it carries.
+					this.#releasePendingExplicitRequest();
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -8578,6 +8587,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
+					// The run that carries an explicit request (a resume, a retry, an explicit steer or follow-up waiting
+					// in the queue) releases what a refusal held back as it starts, past every check that could still
+					// block it.
+					if (request.options.afterRefusal === "explicit") this.#releaseForExplicitRequest(true);
+					else this.#releasePendingExplicitRequest();
 					await this.#continueAgent(signal, {
 						toolChoice: request.options.toolChoice,
 						followUpWake: taggedFollowUpWake
@@ -9681,6 +9695,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// MCP notices, late diagnostics and advisor notes queued now or until the next explicit request wait for
 				// it: no run with its own input (a peer's message, a job's result) carries them.
 				this.yieldQueue.holdInside();
+				// A cache-warming replay already scheduled is a model call of this run's: none goes out while it unwinds.
+				this.#cacheWarmer?.stop("agent run refused");
 				this.#agentRefusalOf(stopState).controller.abort(error);
 			}));
 			record.refuse(value);
@@ -11065,13 +11081,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The release of an explicit request ({@link InputAuthority} `"explicit"`: a person's prompt, steer or follow-up, a
-	 * resume, a retry). After a refused run it carries the input that refusal held back once: every queued message gets
-	 * authority, so a later run start's check leaves it deliverable, and the held next-turn messages are no longer held.
-	 * A request that starts no prompt of its own takes no pending next-turn message, so with `carryNextTurn` those join
-	 * the follow-up queue; a prompt takes them itself. Input submitted while a run that accepted its refusal unwinds
-	 * carries the queued input too: that run's end would otherwise withhold it again.
+	 * resume, a retry), made by the run that carries it as that run starts. After a refused run it carries the input
+	 * that refusal held back once: every queued message gets authority, so a later run start's check leaves it
+	 * deliverable, and the held next-turn messages are no longer held. A request that starts no prompt of its own takes
+	 * no pending next-turn message, so with `carryNextTurn` those join the follow-up queue; a prompt takes them itself.
 	 */
 	#releaseForExplicitRequest(carryNextTurn: boolean): void {
+		this.#pendingExplicitRelease = undefined;
 		if (this.#refusalInForce()) {
 			this.#heldNextTurnMessages = new WeakSet();
 			if (carryNextTurn) {
@@ -11086,6 +11102,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.yieldQueue.releaseHeld();
 		this.#releaseWithheldQueuedMessages();
+	}
+
+	/**
+	 * The release an explicit steer, follow-up, aside or interrupt asks for. With no refusal in force a live run carries
+	 * the request, or its own run starts now: it releases at once. While a refusal is in force it waits for the run that
+	 * carries the request out of the queue ({@link #releasePendingExplicitRequest}), so a request a usage check then
+	 * blocks starts no run, and what the refusal held back stays held.
+	 */
+	#requestExplicitRelease(carryNextTurn: boolean): void {
+		if (!this.#refusalInForce()) {
+			this.#releaseForExplicitRequest(carryNextTurn);
+			return;
+		}
+		this.#pendingExplicitRelease = {
+			carryNextTurn: carryNextTurn || this.#pendingExplicitRelease?.carryNextTurn === true,
+		};
+	}
+
+	/** At a run start, past its checks: the queued explicit request this run carries releases ({@link #requestExplicitRelease}). */
+	#releasePendingExplicitRequest(): void {
+		const pending = this.#pendingExplicitRelease;
+		if (pending) this.#releaseForExplicitRequest(pending.carryNextTurn);
 	}
 
 	/** Keeps `message` as a pending next-turn message a refusal held back: only an explicit request carries it. */
@@ -13222,7 +13260,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const queued = this.hasInterruptibleInput;
 			// A resume is an explicit host request unless an inside caller asks for it: it carries what a refusal held back.
-			if (queued && options?.origin !== "inside") this.#releaseForExplicitRequest(true);
+			if (queued && options?.origin !== "inside") this.#requestExplicitRelease(true);
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
@@ -13274,7 +13312,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A person's continue releases withheld input; a continue from inside the session (a loop's resubmission)
 			// is automatic, so after a refused run it starts nothing.
 			this.#allowQueuedMessageDrainRetry();
-			if (origin !== "inside") this.#releaseForExplicitRequest(true);
+			// The explicit continuation releases what a refusal held back as its run starts (`#runAgentContinue`).
 			this.#scheduleAgentContinue({
 				source: "manual-continue",
 				turnRecords: [prompt],
@@ -13696,7 +13734,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let dispatchResult: boolean | CostCapRefusal | "held";
 		try {
 			this.#pendingRunSetups.delete(outcome);
-			if (authority === "explicit") this.#releaseForExplicitRequest(false);
 			dispatchResult = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				authority,
@@ -13981,7 +14018,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A custom prompt from outside the session (a person's skill command) is an explicit request: the input a
 		// refusal withheld goes with its run. Without authority it is the session's or an extension's own, whatever its
 		// attribution, and leaves that input withheld.
-		if (authority === "explicit") this.#releaseForExplicitRequest(false);
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			authority,
@@ -14967,6 +15003,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (refusal) return refusal;
 			}
 
+			// An explicit prompt's run releases what a refusal held back here, past every usage check of its setup, so a
+			// prompt they block starts no run and releases nothing. Not later: the setup folds the queued asides into
+			// this run and takes the pending next-turn messages before the run goes live.
+			if (options.authority === "explicit") this.#releaseForExplicitRequest(false);
+			else this.#releasePendingExplicitRequest();
+
 			// Flush any pending bash messages before the new prompt
 			await this.#bash.flushPending();
 			this.#eval.flushPending();
@@ -15476,7 +15518,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#allowQueuedMessageDrainRetry();
 		// Synthetic input releases what a refusal withheld only when it comes from outside the session (a person's
 		// plan approval or kickoff); a reminder or notice without authority is automatic and withheld after a refusal.
-		if (authority === "explicit") this.#releaseForExplicitRequest(true);
+		if (authority === "explicit") this.#requestExplicitRelease(true);
 		if (imageDescriptionNotice) {
 			this.#recordAuthority([imageDescriptionNotice], authority);
 			this.agent.followUp(imageDescriptionNotice);
@@ -15778,7 +15820,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#recordAuthority(records, options.authority);
-			if (options.authority === "explicit") this.#releaseForExplicitRequest(false);
+			if (options.authority === "explicit") this.#requestExplicitRelease(false);
 			options?.inputAdmission?.finish(true);
 			this.#irc.queueAside(records);
 			options?.onPromptAdmitted?.();
@@ -15791,7 +15833,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// An explicit steer or follow-up carries what a refusal held back; a held next-run steer starts no run of its own,
 		// so it moves no pending next-turn message.
-		if (options.authority === "explicit") this.#releaseForExplicitRequest(!options.nextRun);
+		if (options.authority === "explicit") this.#requestExplicitRelease(!options.nextRun);
 		// The session-agent notice rides via prependMessages (from prompt()),
 		// so it arrives alongside the user message in the same turn (#14093).
 		const queued = this.#pushQueuedUserMessage(
@@ -15889,7 +15931,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Queue text follow-ups without yielding, as {@link followUp} queues them without images. */
 	#queueFollowUpTexts(texts: readonly string[], authority: InputAuthority | undefined): void {
 		this.#advisors.autoResumeSuppressed = false;
-		if (authority === "explicit") this.#releaseForExplicitRequest(true);
+		if (authority === "explicit") this.#requestExplicitRelease(true);
 		for (const text of texts) {
 			const expandedText = expandPromptTemplate(text, [...this.#promptTemplates]);
 			const queued = this.#pushQueuedUserMessage(
@@ -16662,7 +16704,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 				return false;
 			}
-			if (options.authority === "explicit") this.#releaseForExplicitRequest(false);
+			if (options.authority === "explicit") this.#requestExplicitRelease(false);
 			options?.inputAdmission?.finish(true);
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
@@ -16682,7 +16724,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A custom request queued from outside the session (a person's skill command) is explicit input; one without
 		// authority, whatever its attribution, is an automatic custom delivery: it releases nothing and is withheld after
 		// a refused run.
-		if (options.authority === "explicit") this.#releaseForExplicitRequest(true);
+		if (options.authority === "explicit") this.#requestExplicitRelease(true);
 		const group = [...prependMessages, ...(descriptionNotice ? [descriptionNotice] : []), normalizedAppMessage];
 		this.#recordAuthority(group, options.authority);
 		if (!this.#publishQueuedInputGroup(deliverAs, group, options?.inputAdmission)) return false;
@@ -20282,10 +20324,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A retry is an explicit host request: it carries the input a refusal held back once. A manual retry is the user
 		// resuming the run they interrupted, so it lifts the interrupt's auto-resume suppression the same way a typed
 		// prompt does.
-		if (didRetry) {
-			this.#releaseForExplicitRequest(true);
-			this.#advisors.autoResumeSuppressed = false;
-		}
+		// The retry's continuation releases what a refusal held back as its run starts (`#runAgentContinue`).
+		if (didRetry) this.#advisors.autoResumeSuppressed = false;
 		return didRetry;
 	}
 
