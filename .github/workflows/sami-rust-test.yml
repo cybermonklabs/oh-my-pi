@@ -543,10 +543,9 @@ jobs:
       # omp server (`bun packages/coding-agent/src/cli.ts --mode rpc`), so the
       # test step runs them alone with --ignored (rust-test-ignored.txt), with
       # the dependencies and the native addon in place. package.json's
-      # packageManager names only a floor (bun@>=1.4.4), with which
-      # .github/actions/bun-install runs bun.sh's installer for whatever bun
-      # is latest. Test code runs in this job, so it gets one exact bun
-      # instead: the release zip whose sha256 is pinned here (the release's
+      # packageManager pins bun@1.4.5 exactly, which .github/actions/bun-install
+      # installs by its release tag. Test code runs in this job, so it also
+      # checks that bun's bytes: the release zip whose sha256 is pinned here (the release's
       # own digest and its SHASUMS256.txt give the same), and the addon step
       # checks the version it runs. The packages, which run in this job
       # before the test step, come from the registry, not from a GitHub

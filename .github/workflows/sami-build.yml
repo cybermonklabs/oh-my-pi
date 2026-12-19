@@ -112,9 +112,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # The bun whose zip sami-rust-test.yml's rust_test pins (package.json
-      # names only a floor). The generator imports nothing, so there is no
-      # bun install.
+      # The bun whose zip sami-rust-test.yml's rust_test pins, the version
+      # package.json's packageManager pins exactly. The generator imports
+      # nothing, so there is no bun install.
       - name: bun 1.4.5
         run: |
           bash .github/sami/fetch-verified.sh "bun 1.4.5" "$RUNNER_TEMP/bun-linux-x64.zip" \
