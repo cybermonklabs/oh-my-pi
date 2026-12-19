@@ -843,25 +843,50 @@ fn expandmb_quoting_backslashes_the_history_character() {
 
 #[test]
 fn expandmb_sorting_follows_lc_collate() {
-	// The expected order is en_US.UTF-8's; hosts without that locale sort
-	// bytewise.
-	if crate::sys::langinfo::Collator::new(b"en_US.UTF-8").is_none() {
-		eprintln!("skipped: no en_US.UTF-8 collator on this host");
+	// The expected order is the C library's for en_US.UTF-8: case apart from
+	// byte order everywhere, and glibc's and macOS's put `oracle_ob.py`
+	// before `oracle.py` where the Universal C Runtime (Windows) puts `.`
+	// before `_` (its `_strcoll_l` and `_strxfrm_l` agree, platform checks
+	// run 49818971819). Whether the host has the locale is asked of the C
+	// library apart from obash: `newlocale` on a POSIX C library (no program
+	// on PATH needed), and every supported Windows' C runtime has it (the
+	// same run). Where the host has it, obash must find its collator; only
+	// where the C library has no such locale does the test say so.
+	#[cfg(unix)]
+	// SAFETY: a valid C string and no base locale; a locale object made is
+	// freed at once.
+	let host_has_it = unsafe {
+		let loc =
+			libc::newlocale(libc::LC_COLLATE_MASK, c"en_US.UTF-8".as_ptr(), core::ptr::null_mut());
+		!loc.is_null() && {
+			libc::freelocale(loc);
+			true
+		}
+	};
+	#[cfg(windows)]
+	let host_has_it = true;
+	if !host_has_it {
+		eprintln!("skipped: the C library has no en_US.UTF-8 locale on this host");
 		return;
 	}
+	assert!(
+		crate::sys::langinfo::Collator::new(b"en_US.UTF-8").is_some(),
+		"the host has en_US.UTF-8, and obash found no collator for it"
+	);
+	let (first, second) = if cfg!(windows) {
+		("oracle.py", "oracle_ob.py")
+	} else {
+		("oracle_ob.py", "oracle.py")
+	};
 	let (out, err, st) = zsh(
 		"LANG=en_US.UTF-8; a=(oracle.py oracle_ob.py drive.py B a b10 b9); print ${(o)a}; print \
 		 ${(On)a}; LC_COLLATE=C; print ${(o)a}",
 	);
-	assert_eq!(
-		(out.as_str(), err.as_str(), st),
-		(
-			"a B b10 b9 drive.py oracle_ob.py oracle.py\noracle.py oracle_ob.py drive.py b10 b9 B \
-			 a\nB a b10 b9 drive.py oracle.py oracle_ob.py\n",
-			"",
-			0
-		)
+	let want = format!(
+		"a B b10 b9 drive.py {first} {second}\n{second} {first} drive.py b10 b9 B a\nB a b10 b9 \
+		 drive.py oracle.py oracle_ob.py\n"
 	);
+	assert_eq!((out.as_str(), err.as_str(), st), (want.as_str(), "", 0));
 }
 
 #[test]

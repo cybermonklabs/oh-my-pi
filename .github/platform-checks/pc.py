@@ -17,7 +17,9 @@
                            junit.xml), then one line per test
   pc.py report RESULTS BUILDS OUT
                            the verdicts as markdown on stdout, plus OUT/summary.md,
-                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed.
+                           OUT/verdicts.tsv, OUT/tests.tsv and OUT/passes.json (each test's
+                           kept output of each passing attempt tests.tsv counts in `passed`);
+                           exit 1 unless the run passed.
                            PC_JOBS (optional) names a file of the run's jobs as the REST API
                            lists them, one per line: a leg whose job never got a runner says so
 
@@ -44,6 +46,7 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
            #[ignore] tests are counted apart, never as a pass or a failure
 """
 
+import contextlib
 import json
 import os
 import random
@@ -181,12 +184,16 @@ def plan():
 # ---------------------------------------------------------------- nextest results
 
 
-def junit_runs(path):
+def junit_runs(path, outputs=None):
     """{sub-run index: {(binary id, test name): status}} for one JUnit report.
 
     A stress run names each suite `<binary id>@stress-<N>` (N from 0); a plain run is sub-run 0.
     Status: PASS, FLAKY, FAIL, TIMEOUT, ERROR (could not start) or SKIPPED. Only nextest's
     `type` attribute decides TIMEOUT; the message (a panic line naming the test) never does.
+    With outputs (a dict), each PASS or FLAKY case's own output goes in outputs[index][key]: its
+    <system-out>, then its <system-err>, each ending in a newline ("" when the report kept none). A
+    flaky case's own output is its last attempt, the one that passed; each failed attempt's is
+    inside its <flakyFailure>, and is not read.
     """
     runs = defaultdict(dict)
     for suite in ET.parse(path).getroot().iter("testsuite"):
@@ -210,6 +217,9 @@ def junit_runs(path):
             else:
                 status = "PASS"
             runs[index][key] = status
+            if outputs is not None and status in ("PASS", "FLAKY"):
+                own = ((e.text or "") for e in case if e.tag in ("system-out", "system-err"))
+                outputs.setdefault(index, {})[key] = "".join(s if not s or s.endswith("\n") else s + "\n" for s in own)
     return dict(runs)
 
 
@@ -227,7 +237,7 @@ def list_sets(path):
     return runnable, ignored
 
 
-def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, unlisted="", gaps=()):
+def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, unlisted="", gaps=(), outputs=None):
     """One group's verdict: one tree, platform and user over every repeat.
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
@@ -236,7 +246,10 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
     unlisted: what names the partitions that left no test list, whose tests are not in runnable
     ("" when every partition left one). The group then never reads PASS.
     A failure or timeout in what was read stands beside a cut, a gap or an unlisted partition,
-    and its line names them. Returns (verdict line, {key: per-test row}).
+    and its line names them. Returns (verdict line, {key: per-test row}). With outputs ({repeat:
+    {key: output}}, from the same parse as reports: junit_runs), each row's `outputs` is the
+    output of each attempt it counts in `passed`, in repeat order, so there are exactly `passed`
+    of them.
     """
     if not listed:
         return "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=?", {}
@@ -245,6 +258,7 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
         why = unlisted or "ran nothing: the filter selects no test that runs here"
         return f"UNKNOWN ({why}) run=0 ignored={n_ign}", {}
     rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0} for key in runnable}
+    said = {key: [] for key in runnable}
     no_report, extra = [], set()
     for i in range(1, repeat + 1):
         got = reports.get(i)
@@ -259,6 +273,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
         for key in runnable:
             status = ran.get(key)
             rows[key]["MISSING" if status is None else status] += 1
+            if status in ("PASS", "FLAKY"):
+                said[key].append(((outputs or {}).get(i) or {}).get(key, ""))
     tests = {}
     for key, c in rows.items():
         if c["TIMEOUT"]:
@@ -272,6 +288,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
         else:
             v = "PASS"
         tests[key] = dict(c, verdict=v, passed=c["PASS"] + c["FLAKY"], of=repeat)
+        if outputs is not None:
+            tests[key]["outputs"] = said[key]
     counts = defaultdict(int)
     for t in tests.values():
         counts[t["verdict"]] += 1
@@ -331,38 +349,39 @@ def read_kv(path):
 
 
 def leg_results(d, offset, count, no_runner=False):
-    """(runnable, ignored, {repeat: statuses or None}, cut_short, note) for one leg's folder;
-    runnable is None when the leg left no usable test list. no_runner: the leg's job never got a
-    runner, so it left nothing."""
+    """(runnable, ignored, {repeat: statuses or None}, cut_short, note, {repeat: outputs}) for one
+    leg's folder, outputs as junit_runs keeps them; runnable is None when the leg left no usable
+    test list. no_runner: the leg's job never got a runner, so it left nothing."""
     meta = read_kv(d / "meta.env")
     reports = {offset + s + 1: None for s in range(count)}
     if meta.get("list_exit") != "0" or not (d / "list.json").is_file():
         if no_runner:
-            return None, None, reports, False, "the job never got a runner"
-        return None, None, reports, False, meta.get("note") or "no results (the leg failed early, or the scan refused its logs)"
+            return None, None, reports, False, "the job never got a runner", {}
+        return None, None, reports, False, meta.get("note") or "no results (the leg failed early, or the scan refused its logs)", {}
     try:
         runnable, ignored = list_sets(d / "list.json")
     except (OSError, ValueError) as err:
-        return None, None, reports, False, f"test list unreadable ({type(err).__name__})"
-    note = ""
+        return None, None, reports, False, f"test list unreadable ({type(err).__name__})", {}
+    note, outs = "", {}
     try:
-        runs = junit_runs(d / "junit.xml") if (d / "junit.xml").is_file() else {}
+        runs = junit_runs(d / "junit.xml", outs) if (d / "junit.xml").is_file() else {}
     except ET.ParseError:
-        runs, note = {}, "JUnit report unreadable"
+        runs, outs, note = {}, {}, "JUnit report unreadable"
     cut = meta.get("cancelled") == "deadline"
     if cut and runs:
-        # The repeat the deadline stopped is no repeat: the tests it stopped are not failures.
+        # The repeat the deadline stopped is no repeat: the tests it stopped are not failures, and
+        # its passes are no passes (classify reads an output only for a status it counts).
         runs.pop(max(runs))
     for s in range(count):
         reports[offset + s + 1] = runs.get(s)
-    return runnable, ignored, reports, cut, note or meta.get("note", "")
+    return runnable, ignored, reports, cut, note or meta.get("note", ""), {offset + s + 1: outs.get(s, {}) for s in range(count)}
 
 
 def verdict(d):
     d = Path(d)
     meta = read_kv(d / "meta.env")
     offset, count = int(meta.get("offset", "0")), int(meta.get("count", "1"))
-    runnable, ignored, reports, cut, _ = leg_results(d, offset, count)
+    runnable, ignored, reports, cut, _, _ = leg_results(d, offset, count)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
                            count, runnable is not None, cut)
     print(line)
@@ -398,13 +417,14 @@ def jobs_without_runner(path):
 
 
 def group_results(results_dir, platform, tree, who, members, repeat, images, no_runner=frozenset()):
-    """(runnable, ignored, reports, listed, cut, notes, unlisted, gaps) of one tree, platform and
-    user over its legs, for classify.
+    """(runnable, ignored, reports, listed, cut, notes, unlisted, gaps, outputs) of one tree,
+    platform and user over its legs, for classify.
 
     The legs of one partition run the same tests (their lists must agree); the partitions'
     lists must not share a test, and the group's tests are their union. A repeat's statuses are
-    the partitions' together; a repeat one partition did not report (a leg with no results, or
-    no JUnit report) is a gap, where that partition's tests read MISSING and the others' stand.
+    the partitions' together, as are its outputs ({repeat: {key: output}}, leg_results'); a
+    repeat one partition did not report (a leg with no results, or no JUnit report) is a gap,
+    where that partition's tests read MISSING and the others' stand.
     A partition none of whose legs left a test list is unlisted: its tests are unknown, and the
     others' results stand. When no partition left one, the group has no test list.
     no_runner: the leg jobs that never got a runner (jobs_without_runner).
@@ -414,6 +434,7 @@ def group_results(results_dir, platform, tree, who, members, repeat, images, no_
         parts[leg.get("partition", 1)].append(leg)
     runnable, ignored, notes, unlisted, gaps = set(), set(), [], [], set()
     reports = {i: {} for i in range(1, repeat + 1)}
+    outputs = {i: {} for i in range(1, repeat + 1)}
     listed, cut = True, False
     for part, legs in sorted(parts.items()):
         pr = pi = None
@@ -427,9 +448,11 @@ def group_results(results_dir, platform, tree, who, members, repeat, images, no_
                 listed = False
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
                 continue
-            r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"],
-                                                     f"{platform} / test {tree} {who} {leg['leg']}" in no_runner)
+            r, ig, reps, leg_cut, note, outs = leg_results(d, leg["offset"], leg["count"],
+                                                           f"{platform} / test {tree} {who} {leg['leg']}" in no_runner)
             preps.update(reps)
+            for i, o in outs.items():
+                outputs.setdefault(i, {}).update(o)
             cut = cut or leg_cut
             if note:
                 notes.append(f"leg {leg['leg']}: {note}")
@@ -461,7 +484,7 @@ def group_results(results_dir, platform, tree, who, members, repeat, images, no_
         of = members[0].get("partitions", len(parts))
         named = (f"no test list for partition {unlisted[0]} of {of}: its tests are UNKNOWN" if len(unlisted) == 1 else
                  f"no test list for partitions {', '.join(map(str, unlisted))} of {of}: their tests are UNKNOWN")
-    return runnable, ignored, reports, listed, cut, notes, named, gaps
+    return runnable, ignored, reports, listed, cut, notes, named, gaps, outputs
 
 
 def report(results_dir, builds_dir, out_dir):
@@ -532,15 +555,15 @@ def report(results_dir, builds_dir, out_dir):
     for leg in legs:
         groups[(leg["platform"], leg["tree"], leg["who"])].append(leg)
     no_runner = jobs_without_runner(env.get("PC_JOBS", ""))
-    verdict_rows, test_rows, group_tests, group_lines = [], [], {}, {}
+    verdict_rows, test_rows, group_tests, group_lines, passes = [], [], {}, {}, []
     md.append("## Verdicts")
     md.append("")
     md.append("| platform | tree | user | verdict |")
     md.append("|---|---|---|---|")
     for (platform, tree, who), members in groups.items():
-        runnable, ignored, reports, listed, cut, notes, unlisted, gaps = group_results(
+        runnable, ignored, reports, listed, cut, notes, unlisted, gaps, outputs = group_results(
             results_dir, platform, tree, who, members, repeat, images, no_runner)
-        line, tests = classify(runnable, ignored, reports, repeat, listed, cut, unlisted, gaps)
+        line, tests = classify(runnable, ignored, reports, repeat, listed, cut, unlisted, gaps, outputs)
         if notes:
             line += " (" + "; ".join(notes) + ")"
         group_tests[(platform, tree, who)] = tests
@@ -550,6 +573,8 @@ def report(results_dir, builds_dir, out_dir):
         for (binary, test), t in sorted(tests.items()):
             test_rows.append((platform, tree, who, binary, test, t["verdict"], f"{t['passed']}/{t['of']}",
                               t["FLAKY"], t["FAIL"], t["TIMEOUT"], t["ERROR"] + t["MISSING"]))
+            passes.append({"platform": platform, "tree": tree, "user": who, "binary": binary, "test": test,
+                           "outputs": t["outputs"]})
     md.append("")
 
     # The run passes when head and base pass everywhere and, with a plant, the plant is caught
@@ -623,6 +648,10 @@ def report(results_dir, builds_dir, out_dir):
         f.write("platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n")
         for r in test_rows:
             f.write("\t".join(str(x) for x in r) + "\n")
+    # Each test's kept output of each passing attempt classify counted (as many as tests.tsv's
+    # `passed`; "" where the leg kept none), for a reader that looks for what a pass printed.
+    with open(out_dir / "passes.json", "w", encoding="utf-8") as f:
+        json.dump(passes, f)
     text = "\n".join(md) + "\n"
     (out_dir / "summary.md").write_text(text, encoding="utf-8")
     sys.stdout.write(text)
@@ -855,7 +884,7 @@ def classifier_selftest():
             n: {"ignored": False, "filter-match": {"status": "matches"}} for _, n in two}}}}), encoding="utf-8")
         (leg / "junit.xml").write_bytes(_junit([[("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass")],
                                                 [("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "fail")]]))
-        rc, igc, repc, cutc, _ = leg_results(leg, 0, 2)
+        rc, igc, repc, cutc, _, _ = leg_results(leg, 0, 2)
         line, tests = classify(rc, igc, repc, 2, True, cutc)
         rows.append(("a leg its deadline stopped in repeat 2", "UNKNOWN (cut short by the leg's deadline after 1 of 2", (line, tests)))
         rows.append(("  the test it stopped is not a FAIL", "UNKNOWN 1/2",
@@ -912,7 +941,7 @@ def partition_selftest():
         tests = {}
 
         def verdict(members, no_runner=frozenset(), repeat=1):
-            r, ig, reps, listed, cut, notes, unlisted, gaps = group_results(
+            r, ig, reps, listed, cut, notes, unlisted, gaps, _ = group_results(
                 d, "macos", "head", "user", members, repeat, defaultdict(set), no_runner)
             line, got = classify(r, ig, reps, repeat, listed, cut, unlisted, gaps)
             tests.clear()
@@ -971,6 +1000,93 @@ def partition_selftest():
     return int(bad)
 
 
+def passes_selftest():
+    """passes.json: each test's kept output (stdout, then stderr) of exactly the passing attempts
+    classify counted, so its count is the test's `passed`."""
+    rows = []
+
+    def case(name, kind, out="", err="", tried=""):
+        """One nextest <testcase> of omp-shell. kind pass|fail|flaky; a flaky case's failed attempt
+        keeps its own output in its <flakyFailure> (tried), the passing attempt's is the case's own."""
+        own = (f"<system-out>{out}</system-out>" if out else "") + (f"<system-err>{err}</system-err>" if err else "")
+        inner = {"fail": '<failure type="test failure with exit code 101"/>',
+                 "flaky": f'<flakyFailure type="test failure with exit code 101"><system-out>{tried}</system-out></flakyFailure>'}
+        return f'<testcase classname="omp-shell" name="{name}">{inner.get(kind, "")}{own}</testcase>'
+
+    def junit(*runs):
+        return "<testsuites>" + "".join(
+            f'<testsuite name="omp-shell{f"@stress-{i}" if len(runs) > 1 else ""}">{"".join(r)}</testsuite>'
+            for i, r in enumerate(runs)) + "</testsuites>"
+
+    with tempfile.TemporaryDirectory() as d:
+        def leg(n, part, tests, xml, count=1, parts=1, meta=""):
+            """Leg n of the plan, partition part of parts, its repeats 1 to count; its meta.env as leg.sh
+            writes it, with meta's lines."""
+            f = Path(d) / f"pc-results-macos-head-user-{n}"
+            f.mkdir(exist_ok=True)
+            (f / "meta.env").write_text(f"platform=macos\ntree=head\nwho=user\nleg={n}\noffset=0\ncount={count}\n"
+                                        f"partition={part}/{parts}\nlist_exit=0\n{meta}", encoding="utf-8")
+            (f / "list.json").write_text(json.dumps({"rust-suites": {"omp-shell": {"testcases": {
+                t: {"ignored": False, "filter-match": {"status": "matches"}} for t in tests}}}}), encoding="utf-8")
+            (f / "junit.xml").write_text(xml, encoding="utf-8")
+            return {"platform": "macos", "tree": "head", "who": "user", "leg": n, "offset": 0, "count": count,
+                    "partition": part, "partitions": parts}
+
+        def outputs(members, repeat):
+            r, ig, reps, listed, cut, _, unlisted, gaps, outs = group_results(d, "macos", "head", "user", members, repeat,
+                                                                               defaultdict(set))
+            return {k[1]: (t["passed"], t["outputs"])
+                    for k, t in classify(r, ig, reps, repeat, listed, cut, unlisted, gaps, outs)[1].items()}
+
+        # A flaky test: the case's own output is its last attempt, the one that passed; the failed
+        # attempt's output (inside <flakyFailure>) is no passing attempt. stdout, then stderr, each
+        # on its own lines, so a line that starts stderr stays a line's start.
+        a = leg(1, 1, ["a::x"], junit([case("a::x", "flaky", "running 1 test\nprogress", "skipped: no tty\n", "FAILED TRY\n")]))
+        rows.append(("a flaky test: its last attempt, stdout then stderr; not its failed attempt",
+                     (1, ["running 1 test\nprogress\nskipped: no tty\n"]), outputs([a], 1)["a::x"]))
+        # A leg the deadline cut in its second repeat: the repeat it stopped is no repeat, so its
+        # output is not a passing attempt either.
+        a = leg(1, 1, ["a::x"], junit([case("a::x", "pass", "rep 1\n")], [case("a::x", "pass", "rep 2\n")]), 2,
+                meta="cancelled=deadline\n")
+        rows.append(("a cut repeat left out", (1, ["rep 1\n"]), outputs([a], 2)["a::x"]))
+        # Two partitions of one group: each test's output comes from the partition that ran it.
+        a = leg(1, 1, ["a::x"], junit([case("a::x", "pass", "from 1\n")]), parts=2)
+        b = leg(2, 2, ["b::z"], junit([case("b::z", "pass", "from 2\n")]), parts=2)
+        got = outputs([a, b], 1)
+        rows.append(("two partitions merged", {"a::x": (1, ["from 1\n"]), "b::z": (1, ["from 2\n"])}, got))
+        for f in Path(d).iterdir():
+            for g in f.iterdir():
+                g.unlink()
+            f.rmdir()
+        # The report end to end: a stress run of 3 whose a::y fails in repeat 2 and passes on a retry
+        # in repeat 3. passes.json holds as many outputs per test as tests.tsv's `passed`, each from
+        # the repeat it counted; a pass with no kept output is "", never left out.
+        stress = leg(1, 1, ["a::x", "a::y"], junit([case("a::x", "pass", "x1\n"), case("a::y", "pass", "y1\n")],
+                                                   [case("a::x", "pass"), case("a::y", "fail", "y2\n")],
+                                                   [case("a::x", "pass", "x3\n"), case("a::y", "flaky", "y3\n", tried="y3 failed\n")]), 3)
+        env = {"PC_REPEAT": "3", "PC_LEGS": "1", "PC_BUILDS_JSON": "[]", "PC_HEAD": "h", "PC_CRATES": "omp-shell", "PC_FILTER": "all()",
+               "PC_RETRIES": "1", "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_LEGS_JSON": json.dumps([stress])}
+        kept = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+                report(d, d, Path(d) / "out")
+        finally:
+            for k, v in kept.items():
+                os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+        tsv = [l.split("\t") for l in (Path(d) / "out" / "tests.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+        passes = json.loads((Path(d) / "out" / "passes.json").read_text(encoding="utf-8"))
+        rows.append(("a 3-repeat stress run: as many outputs as `passed`, each its repeat's",
+                     [("a::x", "3/3", ["x1\n", "", "x3\n"]), ("a::y", "2/3", ["y1\n", "y3\n"])],
+                     [(r[4], r[6], next((p["outputs"] for p in passes if (p["platform"], p["tree"], p["user"], p["binary"], p["test"])
+                                         == tuple(r[:5])), None)) for r in tsv]))
+    bad = 0
+    for name, want, got in rows:
+        print(f"{'OK      ' if got == want else 'MISMATCH'} passes: {name}: {got!r}")
+        bad |= got != want
+    return int(bad)
+
+
 def scope_selftest():
     """The plan's scope rows: a dispatch runs only from platform-checks; a call runs anywhere."""
     caller = "cybermonklabs/oh-my-pi/.github/workflows/sami-checks.yml"
@@ -995,7 +1111,7 @@ def scope_selftest():
 
 
 def selftest():
-    bad = classifier_selftest() | scope_selftest() | partition_selftest()
+    bad = classifier_selftest() | scope_selftest() | partition_selftest() | passes_selftest()
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")

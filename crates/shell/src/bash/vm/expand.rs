@@ -149,6 +149,10 @@ enum Tilde {
 	Off,
 	/// At the start of the word.
 	Start,
+	/// At the start only, the prefix ending at a `:` as in an assignment
+	/// (bash's `W_ASSIGNRHS|W_NOASSNTILDE`: the word of an unquoted
+	/// `${v:=w}`, `${v=w}`).
+	Lead,
 	/// Also after each unquoted `:` (assignment values).
 	Colon,
 	/// Also after the first `=` and each unquoted `:` (assignment-like
@@ -160,46 +164,65 @@ enum Tilde {
 #[derive(Clone, Copy)]
 struct TildeAt {
 	/// The part starts the word.
-	first: bool,
+	first:         bool,
 	/// The part ends the word.
-	last:  bool,
-	mode:  Tilde,
+	last:          bool,
+	/// A quoted part, or an expansion whose text may hold a quote, comes
+	/// after this part before any `/`: bash's scan of an ordinary word's
+	/// tilde-prefix stops at a quote and expands nothing
+	/// (`bash_tilde_find_word`).
+	quote_follows: bool,
+	mode:          Tilde,
 }
 
 /// Expansion context of one op in one vproc.
 pub struct Expander<'e, 'c> {
-	pub k:          &'e mut Kernel,
-	pub cx:         &'e mut Cx<'c>,
-	pub vp:         &'e mut Vproc,
-	pub log:        &'e mut Vec<Atom>,
-	pub cursor:     usize,
+	pub k:           &'e mut Kernel,
+	pub cx:          &'e mut Cx<'c>,
+	pub vp:          &'e mut Vproc,
+	pub log:         &'e mut Vec<Atom>,
+	pub cursor:      usize,
 	/// Record atoms (the expansion may park).
-	pub record:     bool,
+	pub record:      bool,
 	/// Script line, for `$LINENO` and diagnostics.
-	pub line:       u32,
+	pub line:        u32,
 	/// Status of the last command substitution (`$?` of `x=$(…)`).
-	pub sub_status: Option<i32>,
+	pub sub_status:  Option<i32>,
 	/// The command evaluating arithmetic here (`((` for `(( ))` and the
 	/// arith-`for` header): it prefixes non-fatal arithmetic warnings.
-	pub arith_cmd:  Option<&'static str>,
+	pub arith_cmd:   Option<&'static str>,
 	/// How many times a read of a missing element warns `name: bad array
 	/// subscript` ([`Self::var_value`]): bash's `@a` and `@A` look the
 	/// element up twice (`parameter_brace_transform`), every other
 	/// expansion once.
-	sub_looks:      u8,
+	sub_looks:       u8,
 	/// The operator of the parameter expansion being read, for the
 	/// lookups a read of a special variable makes ([`dynvars::Site`]).
-	dyn_op:         dynvars::Op,
-	ifs:            IfsCache,
+	dyn_op:          dynvars::Op,
+	ifs:             IfsCache,
 	/// `set -f` and `shopt extglob`, looked up once per expansion.
-	glob_opts:      Option<GlobOpts>,
+	glob_opts:       Option<GlobOpts>,
 	/// Spare field buffers (the previous command's words): a field takes
 	/// one, cleared, before it allocates, and an unused one goes back.
-	pub pool:       Vec<BString>,
+	pub pool:        Vec<BString>,
 	/// The word being expanded is the value of an associative array's
 	/// keyed element (bash expands it as a string of its own): a `bad
 	/// substitution` in it names only the value.
-	assoc_value:    bool,
+	assoc_value:     bool,
+	/// The `${…}` being expanded is in an assignment's value (bash's
+	/// `PF_ASSIGNRHS`): its unquoted `-`/`:-`/`+`/`:+` word is an assignment
+	/// value too, a tilde-prefix also after each `:` (`x=${v:-a:~u}` expands
+	/// `~u`, an ordinary word's `${v:-a:~u}` does not). Never in posix mode,
+	/// where that word lacks `W_TILDEEXP`.
+	assign_operand:  bool,
+	/// The word being expanded is an assignment's value beyond what its kind
+	/// says (bash's `W_ASSIGNRHS`): a here-string, the word of a `${v:-w}`
+	/// in an assignment's value, or of an unquoted `${v:=w}`.
+	rhs_word:        bool,
+	/// The word being expanded is an indexed array's compound element,
+	/// which bash does not expand as an assignment's value
+	/// (`a=([0]=${v:-a:~u})` keeps `~u`).
+	indexed_element: bool,
 }
 
 /// The cached value of `IFS` for one expansion (shared with the field
@@ -290,6 +313,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 			glob_opts: None,
 			pool: Vec::new(),
 			assoc_value: false,
+			assign_operand: false,
+			rhs_word: false,
+			indexed_element: false,
 		}
 	}
 
@@ -500,6 +526,52 @@ impl<'e, 'c> Expander<'e, 'c> {
 		match sink {
 			Sink::Scalar(b) => Ok(BString::from(b)),
 			_ => unreachable!(),
+		}
+	}
+
+	/// [`Self::scalar`] with tilde-prefixes expanded per `mode`, as text in
+	/// double quotes when `quoted`: the word of a `${v:=w}`, an indexed
+	/// array's key, a here-string.
+	fn scalar_tilde(&mut self, unit: &Arc<Unit>, w: &Word, quoted: bool, mode: Tilde) -> X<BString> {
+		if w.fixed {
+			return Ok(BString::from(fixed_text(w).into_owned()));
+		}
+		let mut sink = Sink::Scalar(Vec::with_capacity(lit_len(w)));
+		self.word_tilde(unit, w, &mut sink, quoted, false, mode)?;
+		match sink {
+			Sink::Scalar(b) => Ok(BString::from(b)),
+			_ => unreachable!(),
+		}
+	}
+
+	/// A here-string's word: bash expands it as an assignment's value
+	/// (`expand_assignment_string_to_string`), a tilde-prefix also after each
+	/// `:`, also in posix mode (5.3.20: `cat <<< a:~root` is `a:/root`,
+	/// `cat <<< ~root:"x"` is `/root:x`).
+	pub fn here_string(&mut self, unit: &Arc<Unit>, w: &Word) -> X<BString> {
+		let outer = std::mem::replace(&mut self.rhs_word, true);
+		let value = self.scalar_tilde(unit, w, false, Tilde::Colon);
+		self.rhs_word = outer;
+		value
+	}
+
+	/// The subscript of an element assignment (`a[k]=v`) to array `name`:
+	/// arithmetic text for an indexed array, with no tilde-prefix (5.3.20:
+	/// `a[~root]=1` is `a[~root]: bad array subscript`), a word for an
+	/// associative one.
+	pub fn assign_index(&mut self, unit: &Arc<Unit>, w: &Word, name: &[u8]) -> X<BString> {
+		// The array the name reaches, a reference followed as a compound
+		// assignment follows it (`declare -A m; declare -n r=m; r[~]=1` makes
+		// the key `$HOME`).
+		let assoc = match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
+			state::Deref::Plain => self.is_assoc(name)?,
+			state::Deref::To { name: target, index: None } => self.is_assoc(&target)?,
+			_ => false,
+		};
+		if assoc {
+			self.scalar(unit, w)
+		} else {
+			self.scalar_tilde(unit, w, false, Tilde::Off)
 		}
 	}
 
@@ -959,7 +1031,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 		for (i, part) in w.parts.iter().enumerate() {
 			match part {
 				Part::Lit(b) if mode != Tilde::Off => {
-					let at = TildeAt { first: i == 0, last: i + 1 == w.parts.len(), mode };
+					let at = TildeAt {
+						first: i == 0,
+						last: i + 1 == w.parts.len(),
+						quote_follows: quote_follows(&w.parts[i + 1..]),
+						mode,
+					};
 					self.lit_tilde(b, at, &mut eq_seen, sink, rhs)?;
 				},
 				// `name=(…)` as an argument of an ordinary command (`eval`):
@@ -981,7 +1058,25 @@ impl<'e, 'c> Expander<'e, 'c> {
 					sink.lit(b")", false);
 				},
 				Part::Zsh(t) => self.zsh_word(t, w.kind, sink)?,
-				_ => self.part(unit, part, sink, quoted, rhs)?,
+				_ => {
+					// bash's `PF_ASSIGNRHS`: a `${…}` in an assignment's value
+					// (`W_ASSIGNMENT`/`W_ASSIGNRHS`: an assignment statement, a
+					// declaration builtin's argument after its `=`, a here-string,
+					// or a word that is itself such a value), not an indexed
+					// array's element. In posix mode that word still has an
+					// assignment's leading prefix, but starts none after a `:`
+					// (subst.c:11452: it has no `W_TILDEEXP`).
+					let value = matches!(part, Part::Param(_))
+						&& !quoted
+						&& !self.indexed_element
+						&& (self.rhs_word
+							|| w.kind == WordKind::Assign
+							|| (w.kind == WordKind::DeclArg && eq_seen));
+					let outer = std::mem::replace(&mut self.assign_operand, value);
+					let done = self.part(unit, part, sink, quoted, rhs);
+					self.assign_operand = outer;
+					done?;
+				},
 			}
 		}
 		Ok(())
@@ -1005,11 +1100,16 @@ impl<'e, 'c> Expander<'e, 'c> {
 		})
 	}
 
-	/// An unquoted literal part with its tilde-prefixes expanded. A prefix
-	/// runs to the first `/` (or `:` in assignment contexts); one that does
-	/// not end inside this part (a quoted or expanded part follows) or names
-	/// no known directory stays literal. `eq_seen`: the word's first `=` has
-	/// passed.
+	/// An unquoted literal part with its tilde-prefixes expanded. In an
+	/// assignment context (and a `${v:=w}` word) a prefix runs to the first
+	/// `/` or `:`, and one that does not end inside this part (a quoted or
+	/// expanded part follows) stays literal. In an ordinary word it runs to
+	/// the first `/` or the word's end, a quote before that keeps it literal
+	/// (`bash_tilde_find_word`), and the user name ends at its first `:`
+	/// (`bash_tilde_suffixes`): `~root:x` is `/root:x`, `~root:"x"` stays.
+	/// Only an assignment context starts a prefix after a `:`. One that
+	/// names no known directory stays literal. `eq_seen`: the word's first
+	/// `=` has passed.
 	fn lit_tilde(
 		&mut self,
 		b: &[u8],
@@ -1018,23 +1118,39 @@ impl<'e, 'c> Expander<'e, 'c> {
 		sink: &mut Sink<'_>,
 		rhs: bool,
 	) -> X<()> {
-		if !b.contains(&b'~') || (at.mode == Tilde::Start && !(at.first && b[0] == b'~')) {
+		let leading = matches!(at.mode, Tilde::Start | Tilde::Lead);
+		if !b.contains(&b'~') || (leading && !(at.first && b[0] == b'~')) {
 			*eq_seen |= b.contains(&b'=');
 			Self::lit_text(sink, b, rhs);
 			return Ok(());
 		}
 		let assign = at.mode != Tilde::Start;
+		let after_colon = matches!(at.mode, Tilde::Colon | Tilde::EqColon);
 		let mut done = 0;
 		let mut cand = at.first;
 		let mut j = 0;
 		while j < b.len() {
 			let c = b[j];
 			if cand && c == b'~' {
-				let end = b[j + 1..]
-					.iter()
-					.position(|&d| d == b'/' || (assign && d == b':'))
-					.map(|k| j + 1 + k)
-					.or_else(|| at.last.then_some(b.len()));
+				let end = if assign {
+					b[j + 1..]
+						.iter()
+						.position(|&d| d == b'/' || d == b':')
+						.map(|k| j + 1 + k)
+						.or_else(|| at.last.then_some(b.len()))
+				} else {
+					let slash = b[j + 1..]
+						.iter()
+						.position(|&d| d == b'/')
+						.map(|k| j + 1 + k);
+					let prefix = slash.or_else(|| (at.last || !at.quote_follows).then_some(b.len()));
+					prefix.and_then(|p| match b[j + 1..p].iter().position(|&d| d == b':') {
+						Some(k) => Some(j + 1 + k),
+						// Without a `:` a prefix that runs into an expansion
+						// names no user.
+						None => (slash.is_some() || at.last).then_some(p),
+					})
+				};
 				if let Some(end) = end
 					&& let Some(dir) = self.tilde(&b[j + 1..end])?
 				{
@@ -1047,7 +1163,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				}
 			}
 			cand = match c {
-				b':' => assign,
+				b':' => after_colon,
 				b'=' if !*eq_seen => {
 					*eq_seen = true;
 					at.mode == Tilde::EqColon
@@ -1070,8 +1186,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	/// The directory of tilde-prefix `~user`: `$HOME` (the user database
-	/// when unset), `$PWD`, `$OLDPWD` or the current user's home; `None`
-	/// leaves the prefix literal.
+	/// when unset), `$PWD`, `$OLDPWD`, a directory stack entry, or the user's
+	/// home from the password database (bash's `tilde_expand_word`,
+	/// `getpwnam`; zsh's lookup, which knows only the current user on a host
+	/// without a database); `None` leaves the prefix literal.
 	fn tilde(&mut self, user: &[u8]) -> X<Option<BString>> {
 		let var: &[u8] = match user {
 			b"" => b"HOME",
@@ -1088,10 +1206,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			{
 				return Ok(super::builtins::dirstack::tilde(self.k, self.cx.store, self.vp, user)?);
 			},
-			_ => {
-				let me = self.cx.host.user();
-				return Ok((user == me.name.as_slice()).then_some(me.home));
-			},
+			_ => return super::zsh::nameddir::user_home(self, user),
 		};
 		let v = state::lookup(&self.k.root, self.cx.store, self.vp, var)?
 			.and_then(|v| v.as_scalar().map(BString::from));
@@ -1425,7 +1540,26 @@ impl<'e, 'c> Expander<'e, 'c> {
 							msg: format!("{}: bad array subscript", shown.as_bstr()).into(),
 						}));
 					}
-					let value = self.scalar(unit, &unit.words[*word as usize])?;
+					// bash expands the word as an assignment's value with no
+					// tilde-prefix after a `:` (`W_ASSIGNRHS|W_NOASSNTILDE`,
+					// subst.c:4494): `${v:=~root:"x"}` assigns `/root:x`,
+					// `x=${v:=a:~root}` keeps `a:~root`. In double quotes it is
+					// double-quoted text, a `${w:-~u}` in it too (5.3.20:
+					// `"${v:=${w:-~root}}"` assigns `~root`).
+					let w = &unit.words[*word as usize];
+					let value = if quoted {
+						self.scalar_tilde(unit, w, true, Tilde::Off)?
+					} else {
+						let outer = std::mem::replace(&mut self.rhs_word, true);
+						// The assignment's own word is no element of an indexed
+						// array (5.3.20: `a=([0]=${v:=${w:-a:~root}})` assigns
+						// `a:/root`).
+						let outer_element = std::mem::replace(&mut self.indexed_element, false);
+						let value = self.scalar_tilde(unit, w, false, Tilde::Lead);
+						self.rhs_word = outer;
+						self.indexed_element = outer_element;
+						value?
+					};
 					let name = name.clone();
 					let stored = value.clone();
 					let sub = key.as_ref().map(|k| k.as_slice());
@@ -1763,7 +1897,31 @@ impl<'e, 'c> Expander<'e, 'c> {
 		{
 			return self.rejoin(unit, w, f);
 		}
-		self.word(unit, w, sink, quoted, !quoted)
+		// In an assignment's value the word is an assignment value itself, a
+		// tilde-prefix also after each `:` (bash 5.3.20: `x=${v:-a:~root}` is
+		// `a:/root`), and so is a `${…}` in it; in posix mode it keeps the
+		// leading prefix and starts none after a `:` (`set -o posix;
+		// x=${v:-~root:"x"}` is `/root:x`, `x=${v:-a:~root}` is `a:~root`);
+		// quoted it expands none. A word of its own is no element of an
+		// indexed array, whatever holds that array's element
+		// (`a=([0]=${v:=${w:-a:~root}})` is `a:/root`).
+		let value = !quoted && self.assign_operand;
+		let mode = if quoted {
+			Tilde::Off
+		} else if !value {
+			self.tilde_mode(w.kind)?
+		} else if state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Posix)? {
+			Tilde::Lead
+		} else {
+			Tilde::Colon
+		};
+		let outer = std::mem::replace(&mut self.rhs_word, value);
+		let inner_element = self.indexed_element && !value;
+		let outer_element = std::mem::replace(&mut self.indexed_element, inner_element);
+		let done = self.word_tilde(unit, w, sink, quoted, !quoted, mode);
+		self.rhs_word = outer;
+		self.indexed_element = outer_element;
+		done
 	}
 
 	/// [`Self::op_word`]'s split-and-rejoin: the word's fields, each kept
@@ -2217,11 +2375,30 @@ impl<'e, 'c> Expander<'e, 'c> {
 	/// [`super::glob::expand_compound_globs`] on them. `assoc`: the target
 	/// is an associative array, whose keyed values bash expands as strings
 	/// of their own.
+	pub fn compound(
+		&mut self,
+		unit: &Arc<Unit>,
+		elems: &[crate::bash::ir::ElemIr],
+		out: &mut Vec<CompoundElem>,
+		globs: Option<&mut Vec<(u32, BString)>>,
+		assoc: bool,
+	) -> X<()> {
+		// An indexed array's element is not expanded as an assignment's
+		// value (5.3.20: `a=([0]=${v:-a:~root})` keeps `~root`); an
+		// associative array's keyed value is (`declare -A c=([k]=${v:-a:~root})`
+		// is `a:/root`).
+		let outer = std::mem::replace(&mut self.indexed_element, !assoc);
+		let done = self.compound_each(unit, elems, out, globs, assoc);
+		self.indexed_element = outer;
+		done
+	}
+
+	/// [`Self::compound`]'s elements, one after the other.
 	#[expect(
 		clippy::iter_with_drain,
 		reason = "the per-word buffers are drained to be reused for the next element"
 	)]
-	pub fn compound(
+	fn compound_each(
 		&mut self,
 		unit: &Arc<Unit>,
 		elems: &[crate::bash::ir::ElemIr],
@@ -2234,9 +2411,26 @@ impl<'e, 'c> Expander<'e, 'c> {
 		let mut word_globs = Vec::new();
 		for e in elems {
 			if let Some(key) = e.key {
-				let key = self.scalar(unit, &unit.words[key as usize])?;
+				// An indexed array's key is arithmetic, no tilde-prefix
+				// (bash 5.3.20: `a=([~root]=1)` is a bad subscript, `~root`
+				// being -1); an associative array's is expanded as a word.
+				let key = &unit.words[key as usize];
+				let key = if assoc {
+					self.scalar(unit, key)?
+				} else {
+					self.scalar_tilde(unit, key, false, Tilde::Off)?
+				};
 				let outer = std::mem::replace(&mut self.assoc_value, assoc);
-				let value = self.scalar(unit, &unit.words[e.value as usize]);
+				// In posix mode an indexed array's keyed value expands no
+				// tilde-prefix (5.3.20: `set -o posix; a=([0]=a:~ [1]=~)` is
+				// `a:~ ~`, where an unkeyed `(a:~ ~)` is `a:~ $HOME`).
+				let value = if !assoc
+					&& state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Posix)?
+				{
+					self.scalar_tilde(unit, &unit.words[e.value as usize], false, Tilde::Off)
+				} else {
+					self.scalar(unit, &unit.words[e.value as usize])
+				};
 				self.assoc_value = outer;
 				out.push(CompoundElem { key: Some(key), append: e.append, value: value? });
 				continue;
@@ -4425,6 +4619,23 @@ fn lone_param(w: &Word) -> Option<&ParamIr> {
 		[Part::Param(p), Part::Quoted(q)] if q.is_empty() => Some(p),
 		_ => None,
 	}
+}
+
+/// Whether a quote comes in `rest`, the parts after an ordinary word's
+/// leading literal, before any `/`: a quoted part, an expansion inside
+/// double quotes, or one whose text may hold a quote (anything but a plain
+/// unquoted `$name` or `${name}`). bash's scan of the tilde-prefix stops at
+/// a quote and expands nothing (`bash_tilde_find_word`).
+fn quote_follows(rest: &[Part]) -> bool {
+	for part in rest {
+		match part {
+			Part::Lit(b) if b.contains(&b'/') => return false,
+			Part::Lit(_) => {},
+			Part::Param(p) if !p.quoted && matches!(p.op, OpIr::None) && p.index.is_none() => {},
+			_ => return true,
+		}
+	}
+	false
 }
 
 /// An indexed array subscript's arithmetic error is a subscript error, as
