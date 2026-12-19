@@ -10,9 +10,15 @@
  * that fails before its reply starts moves on to the next candidate. Serving
  * ends when stdin does.
  */
-import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
+import {
+	createAuthGatewayRouter,
+	gatewayCanServe,
+	gatewayChatAdmission,
+	serveAuthGatewayStdio,
+} from "@oh-my-pi/pi-ai/auth-gateway";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
@@ -90,23 +96,24 @@ export function stdioModelResolver(
 	return id => routed.get(id) ?? registry.getAvailable("video").find(model => `${model.provider}/${model.id}` === id);
 }
 
-/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
-export async function runAuthGatewayStdio(): Promise<void> {
-	// Claimed before extension discovery so no in-process module can read the protocol's input.
-	const input = claimRpcInput();
-	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd });
-	const storage = await discoverAuthStorage(undefined, { settings });
-	const registry = new ModelRegistry(storage);
-	await registry.refresh();
-	await loadCliExtensionProviders(registry, settings, cwd);
-
+/**
+ * The stdio gateway's routes: a request whose body names a `model` selector
+ * tries each of its {@link selectorCandidates} in turn, moving on when an
+ * attempt answers with an error status; any other request goes to the routes
+ * as it is.
+ */
+export function createSelectorRouter(
+	storage: AuthStorage,
+	settings: Settings,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>,
+): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
+	const resolveModel = stdioModelResolver(routed, registry);
 	const router = createAuthGatewayRouter({
 		storage,
-		resolveModel: stdioModelResolver(routed, registry),
+		resolveModel,
 		listModels: () => GATEWAY_MODEL_KINDS.flatMap(kind => registry.getAvailable(kind)),
 	});
 	const route = async (req: Request): Promise<Response> => {
@@ -127,22 +134,96 @@ export async function runAuthGatewayStdio(): Promise<void> {
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
 		);
-		for (const model of candidates) {
+		// A streamed reply's status is 200 before the provider answers, so this
+		// walk can only move on from a request that is not streamed, and only
+		// those ask the provider to hand a rate limit back after one request.
+		// `/v1/pi/stream` streams unless the body says `stream: false`; the wire
+		// formats stream only when it says `stream: true`.
+		const walkable = new URL(req.url).pathname.endsWith("/v1/pi/stream")
+			? body.stream === false
+			: body.stream !== true;
+		const send = (model: Model<Api>, takeRateLimit: boolean): Promise<Response> => {
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
 			const attempt = new Request(req.url, {
 				method: req.method,
 				headers: req.headers,
 				body: JSON.stringify({ ...body, model: key }),
+				signal: req.signal,
 			});
-			response = await router.route(attempt, STDIO_PEER);
-			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
-			if (response.status <= 400 || response.status === 499) return response;
-			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
+			return router.route(attempt, STDIO_PEER, undefined, takeRateLimit ? { retryRateLimits: false } : undefined);
+		};
+		// The gateway's own chat admission of each candidate (model resolution and
+		// the non-chat refusal), as dispatch would decide it; undefined when no
+		// chat route takes the request or its body does not parse, where dispatch
+		// answers for itself.
+		const admissions = candidates.map(candidate => {
+			const key = formatModelStringWithRouting(candidate);
+			routed.set(key, candidate);
+			try {
+				return gatewayChatAdmission({ resolveModel }, req, { ...body, model: key });
+			} catch {
+				return undefined;
+			}
+		});
+		// A later candidate is a fallback only if the gateway would send this
+		// request to it: admitted, with a credential dispatch can resolve under
+		// the session it uses (the registry's auth:none sentinel alone does not
+		// establish that). Each candidate judges the later ones as they are now.
+		const laterCandidateUsable = async (from: number): Promise<boolean> => {
+			for (let next = from; next < candidates.length; next++) {
+				const admission = admissions[next];
+				if (!admission || "status" in admission) continue;
+				try {
+					if (await gatewayCanServe(storage, admission.model, admission.sessionId, req.signal)) return true;
+				} catch {
+					req.signal.throwIfAborted();
+				}
+			}
+			return false;
+		};
+		for (const [index, model] of candidates.entries()) {
+			// A fallback the gateway refuses for this request before sending
+			// anything (a non-chat model on a chat route) is no candidate here; the
+			// selected model itself is sent, so its refusal reaches the client.
+			const admission = admissions[index];
+			if (index > 0 && admission && "status" in admission) continue;
+			// A later candidate that can serve could take this request, so fast-fail
+			// its rate limit and move on; the last usable candidate keeps its retries.
+			const nextCandidateUsable =
+				walkable && supportsRateLimitRetryControl(model) && (await laterCandidateUsable(index + 1));
+			response = await send(model, nextCandidateUsable);
+			// Success and a client cancellation (499) return the reply as it is. A
+			// 400 is the request's own fault, so no other candidate would fare
+			// better: return it rather than walk on. Fast-failing a model is final
+			// here — there is no second pass, which is the point: the provider
+			// ladder is the latency this avoids, and the last candidate still
+			// keeps its full retries.
+			if (response.status < 400 || response.status === 499 || response.status === 400) return response;
+			logger.warn("auth-gateway stdio attempt failed", {
+				selector,
+				model: formatModelStringWithRouting(model),
+				status: response.status,
+			});
 		}
+		// No candidate served: return the last candidate's actual response.
 		return response;
 	};
+	return { route, close: () => router.close() };
+}
 
+/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
+export async function runAuthGatewayStdio(): Promise<void> {
+	// Claimed before extension discovery so no in-process module can read the protocol's input.
+	const input = claimRpcInput();
+	const cwd = getProjectDir();
+	const settings = await Settings.init({ cwd });
+	const storage = await discoverAuthStorage(undefined, { settings });
+	const registry = new ModelRegistry(storage);
+	await registry.refresh();
+	await loadCliExtensionProviders(registry, settings, cwd);
+
+	const router = createSelectorRouter(storage, settings, registry);
 	// Flushable, unlike `process.stdout`: quitting before a pipe drains truncates responses.
 	const stdout = Bun.stdout.writer();
 	try {
@@ -152,7 +233,7 @@ export async function runAuthGatewayStdio(): Promise<void> {
 				stdout.write(line);
 				void stdout.flush();
 			},
-			route,
+			route: router.route,
 			version: VERSION,
 		});
 	} finally {

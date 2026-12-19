@@ -3037,27 +3037,52 @@ describe("AgentSession retry fallback", () => {
 			roles: { advisor: SONNET },
 			respond: { [SONNET]: [{ throw: "service unavailable: 503 overloaded" }] },
 		});
+		// The fallback credential is resolved twice: first by the pre-request
+		// look-ahead (the retryRateLimits decision), then by recovery when the
+		// primary's turn fails. The late lookup this test is named for is
+		// recovery's, so let the look-ahead resolve at once and block only the
+		// second lookup. getApiKey honors its abort signal in production, so a
+		// session transition aborts that in-flight recovery lookup; this mock
+		// models the abort instead of ignoring it.
+		let fallbackLookups = 0;
 		const credentialStarted = Promise.withResolvers<void>();
-		const releaseCredential = Promise.withResolvers<void>();
-		const credentialReturned = Promise.withResolvers<void>();
 		let credentialSignal: AbortSignal | undefined;
+		let credentialAborted = false;
 		vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, _sessionId, options) => {
 			if (sel(model) === GPT4O) {
-				credentialSignal = options?.signal;
-				credentialStarted.resolve();
-				await releaseCredential.promise;
-				credentialReturned.resolve();
+				fallbackLookups += 1;
+				if (fallbackLookups >= 2) {
+					credentialSignal = options?.signal;
+					credentialStarted.resolve();
+					const { promise: untilAbort, reject } = Promise.withResolvers<void>();
+					const signal = options?.signal;
+					const onAbort = () => {
+						credentialAborted = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					};
+					if (signal?.aborted) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+					await untilAbort;
+				}
 			}
 			return `${model.provider}-test-key`;
 		});
 
-		await session.prompt("Trigger advisor fallback");
+		// The advisor's pre-request lookup can keep the prompt in its catch-up
+		// phase. Start the transition while the lookup is blocked, rather than
+		// waiting for the prompt that the transition itself must unblock.
+		const prompt = session.prompt("Trigger advisor fallback");
 		await credentialStarted.promise;
 		await session.newSession();
-		releaseCredential.resolve();
-		await credentialReturned.promise;
+		await prompt;
 		await Bun.sleep(0);
 
+		// The contract: the credential lookup in flight at the session transition
+		// is aborted, and the aborted fallback is never applied — the advisor is
+		// back on its configured primary. Remove the abort propagation and this
+		// fails: `credentialAborted`/`credentialSignal.aborted` stay false and the
+		// advisor lands on the fallback.
+		expect(credentialAborted).toBe(true);
 		expect(credentialSignal?.aborted).toBe(true);
 		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
 	});
