@@ -6137,13 +6137,7 @@ mod testing {
 	/// with `DEADLINE fired: {deadline}` when it sent nothing by then, and
 	/// says so when the thread ended without sending: it panicked, and its
 	/// message is above.
-	#[cfg(any(
-		all(
-			target_os = "linux",
-			any(feature = "util.cat", feature = "util.rg", feature = "util.find")
-		),
-		feature = "util.xargs"
-	))]
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
 	pub(crate) fn sent_within_5s<T>(finished: &std::sync::mpsc::Receiver<T>, deadline: &str) -> T {
 		use std::sync::mpsc::RecvTimeoutError;
 
@@ -6278,14 +6272,17 @@ mod testing {
 	/// that outlives the adapter's end of the queue keeps its reply and its
 	/// finished id from ever coming, and xargs waits in
 	/// `RunningCommand::wait_any` for good: the runtime thread never sends,
-	/// and the test fails at its 5 s bound rather than hanging.
+	/// and the test fails at its 5 s deadline rather than hanging. The same
+	/// deadline bounds the wait for xargs to ask, which fails on its own
+	/// when xargs ends, or the deadline passes, with nothing queued.
 	#[cfg(feature = "util.xargs")]
 	#[test]
 	fn a_command_still_queued_when_the_run_is_cancelled_never_starts_and_ends_its_wait() {
 		use std::sync::{
 			atomic::{AtomicUsize, Ordering},
-			mpsc::channel,
+			mpsc::{RecvTimeoutError, channel},
 		};
+		use std::time::{Duration, Instant};
 
 		use crate::xargs::Xargs;
 
@@ -6301,6 +6298,9 @@ mod testing {
 		let token = tokio_util::sync::CancellationToken::new();
 		invocation.cancel = Some(token.clone());
 		invocation.commands = Some(Box::new(Counting(Arc::clone(&started))));
+		// One deadline for the whole test: the wait for xargs to ask, then
+		// the cancelled run.
+		let deadline = Instant::now() + Duration::from_secs(5);
 		let (done, finished) = channel();
 		std::thread::spawn(move || {
 			let runtime = tokio::runtime::Builder::new_current_thread()
@@ -6320,25 +6320,37 @@ mod testing {
 				else {
 					panic!("`xargs echo` did not parse");
 				};
+				assert!(commands.is_some(), "`prepare` gave xargs no runner, so no queue to test");
 				let body = tokio::task::spawn_blocking(move || run_caught::<Xargs>(parsed, &mut host));
 				// xargs reads the end of its input at once and asks for `echo`;
 				// nothing serves the queue before `drive` runs.
-				while commands
-					.as_ref()
-					.is_some_and(|(_, requests)| requests.is_empty())
-				{
+				while commands.as_ref().is_some_and(|(_, requests)| requests.is_empty()) {
+					if body.is_finished() {
+						return Err("xargs ended without asking for a command");
+					}
+					if Instant::now() >= deadline {
+						return Err("xargs asked for no command within 5 s");
+					}
 					std::thread::yield_now();
 				}
 				token.cancel();
-				super::drive(spec, cancel, cancel_flag, commands, async { body.await.ok() }, false)
-					.await
+				Ok(super::drive(spec, cancel, cancel_flag, commands, async { body.await.ok() }, false)
+					.await)
 			});
 			let _ = done.send(status);
 		});
-		let status = sent_within_5s(
-			&finished,
-			"xargs still waited for a command the cancelled run never started",
-		);
+		// A moment past the deadline lets a wait that ended at it report.
+		let reported = deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(1);
+		let status = match finished.recv_timeout(reported) {
+			Ok(Ok(status)) => status,
+			Ok(Err(no_request)) => panic!("{no_request}"),
+			Err(RecvTimeoutError::Timeout) => {
+				panic!("DEADLINE fired: xargs still waited for a command the cancelled run never started")
+			},
+			Err(RecvTimeoutError::Disconnected) => {
+				panic!("the runtime's thread panicked before it sent its result; its message is above")
+			},
+		};
 		assert_eq!(status, super::INTERRUPTED_EXIT_CODE, "a cancelled run reports 130");
 		assert_eq!(
 			started.load(Ordering::SeqCst),
