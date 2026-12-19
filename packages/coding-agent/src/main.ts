@@ -1861,17 +1861,25 @@ export async function buildSessionOptions(
 			parsed.provider && !parsed.model.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
 				? `${parsed.provider}/${parsed.model}`
 				: parsed.model;
+		// A single role alias under `--provider` names no id a provider may still list, so neither deferral below takes
+		// it: not as another provider's copy, nor as an id the provider may add later. Unresolved, it fails here, not
+		// at the first prompt; a provider that lists it as a literal id still starts on it.
+		const providerRoleAlias =
+			parsed.provider === undefined
+				? undefined
+				: providerOperandRoleAlias(parsed.provider, parsed.model, activeSettings);
 		if (matchedAfterMissingRolePattern) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = parsed.model;
 		} else if (
-			resolved.refusedSwap ||
-			refusedSwapMatch(
-				qualifiedModel,
-				enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(activeSettings)),
-				modelMatchPreferences,
-				registrySwapCredentials(modelRegistry),
-			)
+			providerRoleAlias === undefined &&
+			(resolved.refusedSwap ||
+				refusedSwapMatch(
+					qualifiedModel,
+					enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(activeSettings)),
+					modelMatchPreferences,
+					registrySwapCredentials(modelRegistry),
+				))
 		) {
 			// The selector matched another provider's model that has no credentials yet;
 			// an extension may still supply them, and the post-extension resolution
@@ -1885,9 +1893,8 @@ export async function buildSessionOptions(
 			if (
 				parsed.provider &&
 				!parsed.model.includes(":") &&
-				// A role alias names no id the provider may still list: it fails here, not at the first prompt. A list
-				// that names one beside an id defers, as before.
-				providerOperandRoleAlias(parsed.provider, parsed.model, activeSettings) === undefined &&
+				// A list that names a role alias beside an id defers, as before.
+				providerRoleAlias === undefined &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {

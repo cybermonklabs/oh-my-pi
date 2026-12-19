@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { refusedSwapMatch, registrySwapCredentials } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
@@ -72,7 +73,7 @@ describe("--provider with a model the startup catalog lacks", () => {
 	});
 
 	/** `--provider <provider> --model <model>` with `review` set: the pattern the launch defers, or its exit. */
-	async function providerLaunch(provider: string, model: string, stderr: string[] = []) {
+	async function providerLaunch(provider: string, model: string, stderr: string[] = [], registry = modelRegistry) {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
 			throw new Error(`buildSessionOptions exited with ${code}`);
@@ -88,7 +89,7 @@ describe("--provider with a model the startup catalog lacks", () => {
 			parseArgs(["--provider", provider, "--model", model]),
 			[],
 			SessionManager.inMemory(),
-			modelRegistry,
+			registry,
 			Settings.isolated({
 				modelRoles: { review: `${provider}/${provider === "openai" ? "gpt-4o" : "claude-sonnet-4-5"}` },
 			}),
@@ -117,7 +118,8 @@ describe("--provider with a model the startup catalog lacks", () => {
 	});
 
 	// Empty comma entries make no list: `@review,` is the one selector `@review` (`normalizeModelPatternList`), so it
-	// fails at launch as `@review` does, instead of deferring to a session with no model.
+	// fails at launch as `@review` does. `@review,` and `pi/review,` deferred to a session with no model before;
+	// `,@review` and `,,@review,,` started on the role's model, ignoring `--provider`.
 	test.each(["@review,", ",@review", ",,@review,,", "pi/review,"])(
 		"does not defer a role alias written with empty comma entries: %s",
 		async model => {
@@ -136,6 +138,76 @@ describe("--provider with a model the startup catalog lacks", () => {
 			exit: "buildSessionOptions exited with 1",
 		});
 		expect(stderr.join("")).toContain('Model "openai/pi/review" not found');
+	});
+
+	// Another provider's copy of the operand without credentials (OpenRouter listing the literal id `anthropic/@review`)
+	// defers a real id as a refused copy, but a single role alias names no id a provider may still list, so it fails at
+	// launch there too. A provider that lists the literal id `@review` with credentials still starts on it.
+	describe("another provider's copy without credentials", () => {
+		const listing = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 1024,
+		});
+
+		/** A registry where unkeyed OpenRouter lists `anthropic/@review` and `anthropic/claude-new-x`, and a keyed
+		 * `literal-provider` lists `@review`. */
+		function copyRegistry() {
+			const registry = new ModelRegistry(authStorage, path.join(tempDir, `models-copy-${Snowflake.next()}.yml`));
+			registry.registerProvider("openrouter", {
+				baseUrl: "https://invalid.example/v1",
+				api: "openai-completions",
+				oauth: {
+					name: "Fixture login",
+					async login() {
+						throw new Error("this test does not log in");
+					},
+				},
+				models: [listing("anthropic/@review"), listing("anthropic/claude-new-x")],
+			});
+			registry.registerProvider("literal-provider", {
+				baseUrl: "https://invalid.example/v1",
+				apiKey: "test-key",
+				api: "openai-completions",
+				models: [listing("@review")],
+			});
+			return registry;
+		}
+
+		test("does not defer a role alias that another provider lists without credentials", async () => {
+			const registry = copyRegistry();
+			const stderr: string[] = [];
+			const launched = await providerLaunch("anthropic", "@review", stderr, registry);
+			const copy = refusedSwapMatch(
+				"anthropic/@review",
+				registry.getAll(),
+				undefined,
+				registrySwapCredentials(registry),
+			);
+			expect({ copy: copy && `${copy.provider}/${copy.id}`, launched }).toEqual({
+				copy: "openrouter/anthropic/@review",
+				launched: { exit: "buildSessionOptions exited with 1" },
+			});
+			expect(stderr.join("")).toContain('Model "anthropic/@review" not found');
+		});
+
+		test("defers a real id that another provider lists without credentials (control)", async () => {
+			expect(await providerLaunch("anthropic", "claude-new-x", [], copyRegistry())).toEqual({
+				modelPattern: "anthropic/claude-new-x",
+				model: null,
+			});
+		});
+
+		test("starts on a provider's literal id @review (control)", async () => {
+			expect(await providerLaunch("literal-provider", "@review", [], copyRegistry())).toEqual({
+				modelPattern: null,
+				model: "@review",
+			});
+		});
 	});
 
 	// `--provider p --model p/id` names the id `id`, as the provider/id resolution reads it. Under a provider named `pi`,
