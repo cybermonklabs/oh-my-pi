@@ -1996,14 +1996,7 @@ mod refused_calls {
 
 	/// The launchers of this process: its threads named `omp-spawn`.
 	fn launchers() -> usize {
-		std::fs::read_dir("/proc/self/task")
-			.unwrap()
-			.filter_map(Result::ok)
-			.filter(|task| {
-				std::fs::read_to_string(task.path().join("comm"))
-					.is_ok_and(|comm| comm.trim_end() == "omp-spawn")
-			})
-			.count()
+		threads_named("omp-spawn")
 	}
 
 	/// Whether the launchers of this process number `n` at most, within
@@ -2621,6 +2614,8 @@ mod refused_calls {
 		let pid = thread::scope(|scope| scope.spawn(|| spawn_sh(&[])).join().unwrap())
 			.unwrap_or_else(|failure| panic!("the next spawn failed: {failure:?}"));
 		assert_eq!(vfork::reap(pid), Ok(()));
+		// The reaper names itself from its own thread: wait for it to run.
+		started_mask("omp-reap", &vfork::REAPER_MASK);
 		assert_eq!(threads_named("omp-reap"), 1, "the next spawn started no reaper");
 	}
 
@@ -2644,9 +2639,147 @@ mod refused_calls {
 		});
 		assert_eq!(spawned.errno(), Some(REFUSED), "{:?}", spawned.result);
 		assert_eq!(spawned.stage(), Some(vfork::Stage::Launcher));
-		let unblockable = (1 << (libc::SIGKILL - 1)) | (1 << (libc::SIGSTOP - 1));
-		let kept = *vfork::REAPER_SIGNALS & !unblockable;
-		assert_eq!(spawned.mask & kept, kept, "the block the spawn reports it kept");
+		assert_kept_glibcs_block(spawned.mask);
+		assert_no_child();
+	}
+
+	/// The kernel never blocks these two, whatever a mask asks.
+	const UNBLOCKABLE: u64 = (1 << (libc::SIGKILL - 1)) | (1 << (libc::SIGSTOP - 1));
+
+	/// The mask a spawning thread is left with where a filter refuses every
+	/// `SIG_SETMASK` with a set on its stack: glibc's `pthread_create` blocks
+	/// every signal to start a thread and puts the mask back from such a set
+	/// without reporting a refusal (`nptl/pthread_create.c`), so every
+	/// signal the kernel lets a thread block stays blocked.
+	#[cfg(target_env = "gnu")]
+	fn assert_kept_glibcs_block(mask: u64) {
+		assert_eq!(mask, !UNBLOCKABLE, "the block the spawn reports it kept: {mask:#x}");
+	}
+
+	/// As the glibc one, as a subset check: another libc's thread start may
+	/// block less, but the guard's block of [`vfork::REAPER_SIGNALS`] stays.
+	#[cfg(not(target_env = "gnu"))]
+	fn assert_kept_glibcs_block(mask: u64) {
+		let kept = *vfork::REAPER_SIGNALS & !UNBLOCKABLE;
+		assert_eq!(mask & kept, kept, "the block the spawn reports it kept: {mask:#x}");
+	}
+
+	/// Start the process's reaper from a thread of its own, without a
+	/// filter, and wait until it runs and that spawn's launcher has ended:
+	/// a test that follows reaches a launcher's start with the reaper
+	/// recorded and no other launcher counted.
+	fn seed_reaper() {
+		let pid = thread::scope(|scope| scope.spawn(|| spawn_sh(&[])).join().unwrap())
+			.unwrap_or_else(|failure| panic!("the spawn that starts the reaper failed: {failure:?}"));
+		assert_eq!(vfork::reap(pid), Ok(()));
+		started_mask("omp-reap", &vfork::REAPER_MASK);
+		assert_eq!(threads_named("omp-reap"), 1, "no reaper runs");
+		assert!(launchers_down_to(0), "the seed spawn's launcher runs on");
+	}
+
+	/// Failure mode: a launcher starts with the spawning thread's mask, so a
+	/// signal sent to the process can reach it before [`vfork`]'s `serve`
+	/// blocks the host's signals, and run the host's handler there; or
+	/// starting it changes the spawning thread's mask. The launcher reports
+	/// the mask it read at its start ([`vfork::LAUNCHER_MASK`]), here in a
+	/// process of its own, whose first spawn, from a thread that blocks
+	/// [`THREAD_MASK`] alone, starts it.
+	#[test]
+	fn a_launcher_starts_with_the_hosts_signals_blocked() {
+		if !alone("a_launcher_starts_with_the_hosts_signals_blocked") {
+			return;
+		}
+		let spawned = spawn_under(&[], false, |_| Filter::default());
+		let pid = spawned
+			.result
+			.unwrap_or_else(|failure| panic!("the spawn failed: {failure:?}"));
+		assert_eq!(vfork::reap(pid), Ok(()));
+		assert_eq!(spawned.mask, THREAD_MASK, "the spawning thread's mask");
+		let mask = started_mask("omp-spawn", &vfork::LAUNCHER_MASK);
+		let open = *vfork::IDLE_SIGNALS & !UNBLOCKABLE & !mask;
+		assert_eq!(
+			open,
+			0,
+			"omp-spawn starts with signals {:?} open (mask {mask:#x})",
+			numbers(open)
+		);
+	}
+
+	/// Failure mode: a launcher whose block of the host's signals is refused
+	/// starts anyway, so the host's signals reach it until [`vfork`]'s
+	/// `serve` runs; or the reaper's record is lost with it. The reaper
+	/// already runs ([`seed_reaper`]), so the block refused is the
+	/// launcher's: the spawning thread's `SIG_BLOCK` of
+	/// [`vfork::IDLE_SIGNALS`] around the launcher's start.
+	#[test]
+	fn a_refused_block_around_a_launchers_start_starts_no_launcher_and_keeps_the_reaper() {
+		if !alone("a_refused_block_around_a_launchers_start_starts_no_launcher_and_keeps_the_reaper")
+		{
+			return;
+		}
+		seed_reaper();
+		let idle = ptr::from_ref::<u64>(&vfork::IDLE_SIGNALS) as u64;
+		let refused = spawn_under(&[], false, |_| {
+			let block = [Cond::Is(0, libc::SIG_BLOCK as u32), Cond::In(1, idle..idle + 8)];
+			Filter::default().refuse(libc::SYS_rt_sigprocmask, &block, REFUSED)
+		});
+		assert_eq!(refused.errno(), Some(REFUSED), "{:?}", refused.result);
+		assert_eq!(refused.stage(), Some(vfork::Stage::Launcher));
+		assert_eq!(refused.mask, THREAD_MASK, "the spawning thread's mask");
+		assert_eq!(launchers(), 0, "a launcher started");
+		assert_eq!(threads_named("omp-reap"), 1, "the reaper is gone");
+		let pid = thread::scope(|scope| scope.spawn(|| spawn_sh(&[])).join().unwrap())
+			.unwrap_or_else(|failure| panic!("the next spawn failed: {failure:?}"));
+		assert_eq!(vfork::reap(pid), Ok(()));
+		assert_eq!(threads_named("omp-reap"), 1, "the next spawn started a second reaper");
+	}
+
+	/// Failure mode: a launcher whose start blocked the spawning thread's
+	/// signals, and whose restore of that mask was refused, runs on, or the
+	/// spawn succeeds with the mask changed. The reaper already runs and the
+	/// seed spawn's launcher has ended ([`seed_reaper`]), so the launcher's
+	/// own restore is the one refused, as in
+	/// [`a_refused_restore_of_the_spawning_threads_mask_fails_the_spawn`],
+	/// and the launcher counted as ended is the one that started here.
+	#[test]
+	fn a_refused_restore_after_a_launcher_starts_ends_it_and_fails_the_spawn() {
+		if !alone("a_refused_restore_after_a_launcher_starts_ends_it_and_fails_the_spawn") {
+			return;
+		}
+		seed_reaper();
+		let spawned = spawn_under(&[], true, |stack| {
+			let restore = [Cond::Is(0, libc::SIG_SETMASK as u32), Cond::In(1, stack)];
+			Filter::default().refuse(libc::SYS_rt_sigprocmask, &restore, REFUSED)
+		});
+		assert_eq!(spawned.errno(), Some(REFUSED), "{:?}", spawned.result);
+		assert_eq!(spawned.stage(), Some(vfork::Stage::Launcher));
+		assert_kept_glibcs_block(spawned.mask);
+		assert!(spawned.launcher_ended, "the launcher whose restore was refused runs on");
+		assert_no_child();
+	}
+
+	/// Failure mode: where both the launcher's thread start and the restore
+	/// of the spawning thread's mask are refused, the spawn reports the
+	/// thread's error and hides the refused restore, so the caller cannot
+	/// tell its mask changed. The reaper already runs ([`seed_reaper`]); the
+	/// filter refuses `clone3`, which starts the thread, with `EACCES`, and
+	/// every `SIG_SETMASK` with a set on the spawning thread's stack with
+	/// [`REFUSED`].
+	#[test]
+	fn a_refused_restore_is_reported_over_a_refused_thread_start() {
+		if !alone("a_refused_restore_is_reported_over_a_refused_thread_start") {
+			return;
+		}
+		seed_reaper();
+		let spawned = spawn_under(&[], false, |stack| {
+			let restore = [Cond::Is(0, libc::SIG_SETMASK as u32), Cond::In(1, stack)];
+			Filter::default()
+				.refuse(libc::SYS_clone3, &[], libc::EACCES)
+				.refuse(libc::SYS_rt_sigprocmask, &restore, REFUSED)
+		});
+		assert_eq!(spawned.errno(), Some(REFUSED), "{:?}", spawned.result);
+		assert_eq!(spawned.stage(), Some(vfork::Stage::Launcher));
+		assert_eq!(launchers(), 0, "a launcher started");
 		assert_no_child();
 	}
 
@@ -3175,4 +3308,55 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	let a = sh("exit 7");
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(7));
+}
+
+/// Failure mode: a signal sent to the process goes to the process's reaper,
+/// which runs the shell's handler on its own time (the shell could see the
+/// exit of a child that had sent it `kill -INT $PPID` before the signal); or
+/// the reaper blocks a fault's signal its spawning thread left open, so a
+/// fault there kills the process without Rust's report. This form builds on
+/// every Linux target; the fuller ones in `refused_calls` build only where
+/// its syscall filters do. It runs alone, so this spawn starts the
+/// process's reaper, which reports the mask it started with
+/// ([`super::vfork::REAPER_MASK`]).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_reaper_blocks_the_hosts_signals_and_leaves_faults_open() {
+	if !alone("the_reaper_blocks_the_hosts_signals_and_leaves_faults_open") {
+		return;
+	}
+	let mut caller = 0u64;
+	// SAFETY: a null new set only reads the mask, into a valid set.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_BLOCK,
+			std::ptr::null::<u64>(),
+			&raw mut caller,
+			size_of::<u64>(),
+		)
+	};
+	assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+	let env = EnvView::default();
+	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
+	let a = sh("exit 0");
+	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	let deadline = std::time::Instant::now() + Duration::from_secs(10);
+	let mask = loop {
+		match super::vfork::REAPER_MASK.get() {
+			Some(Ok(mask)) => break *mask,
+			Some(Err(errno)) => panic!("the reaper could not read its mask: errno {errno}"),
+			None if std::time::Instant::now() >= deadline => {
+				panic!("the reaper reported no mask within 10 s")
+			},
+			None => std::thread::sleep(Duration::from_millis(5)),
+		}
+	};
+	// The kernel never blocks these two, whatever a mask asks.
+	let unblockable = (1 << (libc::SIGKILL - 1)) | (1 << (libc::SIGSTOP - 1));
+	let open = *super::vfork::REAPER_SIGNALS & !unblockable & !mask;
+	assert_eq!(open, 0, "the reaper starts with signals {open:#x} open (mask {mask:#x})");
+	let faults = mask & super::vfork::FAULTS & !caller;
+	assert_eq!(faults, 0, "the reaper starts with fault signals {faults:#x} blocked");
 }
