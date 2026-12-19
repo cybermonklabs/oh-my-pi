@@ -5915,6 +5915,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				images: input?.images,
 				richText: input?.richText,
 				propagateErrors: true,
+				origin: "outside",
 			});
 			return true;
 		}
