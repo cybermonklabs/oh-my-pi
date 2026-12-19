@@ -292,6 +292,8 @@ describe("a role whose every model is on a disabled provider", () => {
 			["ext", "review", "lit-router:low"],
 			["yml", "review:low", "lit-router"],
 			["ext", "review:low", "lit-router"],
+			["yml", "review:low", "lit-router:high"],
+			["ext", "review:low", "lit-router:high"],
 		] as const)("%s, %s with role %s: chain inherits low thinking", async (source, selector, review) => {
 			const outcome = await run(
 				{ source, args: ["--model", selector], roles: { review }, chains: { review: [sonnet] } },
