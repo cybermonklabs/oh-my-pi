@@ -124,6 +124,7 @@
 
 ### Fixed
 
+- The browser tool no longer runs a call on a tab whose renderer crashed just before the call reached the tab's worker. Chromium's crash report could still be unread on the worker's connection when the call arrived, so the call ran on the dead page and was reported as crashing during the call; a navigation it sent then could end the whole browser, closing every tab. The worker now reads every report Chromium sent before the call first, and refuses the call as it does for an earlier crash, with the page reloaded on a new worker for the next call.
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.
