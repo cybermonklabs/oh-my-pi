@@ -1205,8 +1205,9 @@ const fn utf8_len(b: u8) -> usize {
 	}
 }
 
-/// zsh `getbyte(do_keytmout)` in steps.
-fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool) -> Byte {
+/// zsh `getbyte(do_keytmout)` in steps. `first`: the byte starts a key (the
+/// only byte before which a caught `INT` is taken).
+fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool, first: bool) -> Byte {
 	if let Some(b) = zw.ed.unget.pop_front() {
 		zw.ed.lastchar = i32::from(b);
 		widgets::vi::record_byte(zw.zle, b);
@@ -1234,6 +1235,22 @@ fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool) -> Byte {
 	if let Some(key) = tty.flush(zw.k) {
 		super::tty::hold(&mut zw.vp.out);
 		return Byte::Pending(key);
+	}
+	// zsh's `zlecore` reads no key once an interrupt has set `errflag`. The
+	// key whose read is under way when `INT` comes is still read whole: the
+	// rest of its bytes, typed already, go into the abandoned line too (zsh
+	// reads them without a look at `errflag`); only the keys after it wait
+	// for the next line editor. The host forwards signals to the engine only
+	// between steps, and on a loaded machine the step that reads can start
+	// on the keys' arrival before the `INT` that came ahead of them is taken
+	// (a `^C` sent with keys after it, in one write): an `INT` caught by the
+	// first byte of a key is taken first, before anything is read. The
+	// engine is woken too, so the editor reads again once the safepoint has
+	// taken the `INT`: its delivery wakes the editor only when it reaches it,
+	// and no read polled for the keys there.
+	if first && int_caught(zw.cx, &zw.k.ctl) {
+		zw.k.waker.wake_by_ref();
+		return Byte::Pending(WaitKey::Read { fd: 0 });
 	}
 	match tty.read_byte(zw.k) {
 		Ok(Some(b)) => {
@@ -1329,6 +1346,14 @@ fn resize_caught(cx: &mut Cx<'_>, ctl: &crate::bash::vm::control::Ctl) -> bool {
 	ctl.signal_pending(Signal::Winch)
 }
 
+/// The OS signals the host caught, forwarded to the engine now: whether an
+/// interrupt is among the signals forwarded and not yet delivered
+/// ([`getbyte`]).
+fn int_caught(cx: &mut Cx<'_>, ctl: &crate::bash::vm::control::Ctl) -> bool {
+	cx.host.forward_signals();
+	ctl.signal_pending(Signal::Int)
+}
+
 /// zsh's lookup of `seq` in the local keymap, then the current one
 /// (`getkeymapcmd`): the binding (an `undefined-key` binding counts as
 /// none) and whether a longer sequence starts with it.
@@ -1373,11 +1398,18 @@ fn key_step(zw: &mut Zw<'_, '_>, mut t: KeyTask) -> Next {
 			// The `read -t` limit stands in for `KEYTIMEOUT`.
 			let saved = zw.ed.keytimeout;
 			zw.ed.keytimeout = limit.unwrap_or(0);
-			let got = getbyte(zw, limit.is_some());
+			let got = getbyte(zw, limit.is_some(), true);
 			zw.ed.keytimeout = saved;
 			got
 		} else {
-			getbyte(zw, t.timeout || wait_rest)
+			// A later byte of a key under way (the rest of a sequence or of
+			// a character) is read whatever came meanwhile ([`getbyte`]).
+			let first = if t.mode == KeyMode::Char {
+				t.rest == 0
+			} else {
+				t.buf.is_empty()
+			};
+			getbyte(zw, t.timeout || wait_rest, first)
 		};
 		let b = match got {
 			Byte::Got(b) if matches!(t.mode, KeyMode::Byte(_)) => {
@@ -1884,4 +1916,240 @@ pub fn refresh(zw: &mut Zw<'_, '_>) {
 /// the line, terminal back in its normal modes).
 pub fn trashzle(zw: &mut Zw<'_, '_>) {
 	super::display::trashzle(zw);
+}
+
+/// Key reads around an interrupt, on a real terminal: the line editor of a
+/// shell on a [`FakeHost`](crate::testkit::FakeHost) reads keys typed on a
+/// pty, and each test queues the `INT` at the point it is about, as the host
+/// forwards one (pending, delivered at the next safepoint, which a key read
+/// driven alone never reaches). zsh's rule: once the interrupt has set
+/// `errflag`, the editor reads no further key; a key whose read is under way
+/// still goes into the abandoned line.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+	use std::{
+		io::Write as _,
+		os::fd::AsRawFd as _,
+		time::{Duration, Instant},
+	};
+
+	use bstr::BString;
+
+	use super::*;
+	use crate::{
+		bash::{
+			ControlHandle, Engine, EngineConfig, File as _, FileKind, MemStore,
+			fd::{FdOrigin, FdRef},
+			ids::{JobId, Vpid},
+			signal::SigTarget,
+			term::{SetWhen, TermFlag},
+			vm::zle::{Context, tty::Tty},
+		},
+		sys::{StdFile, test_probe},
+		testkit::FakeHost,
+	};
+
+	/// The shell, the terminal side of its pty (to see what it holds) and
+	/// the other side (where the test types).
+	struct Rig {
+		shell:  crate::bash::Shell,
+		host:   FakeHost,
+		store:  MemStore,
+		term:   std::fs::File,
+		master: std::fs::File,
+	}
+
+	impl Rig {
+		/// A shell whose root vproc edits a line on a new pty, in the line
+		/// editor's modes (no canonical input, no echo: a byte at a time).
+		/// `prepare` gets the terminal's file before the editor does (to set
+		/// [`StdFile::set_before_read`]), the shell's control handle, its root
+		/// vproc and the terminal side.
+		fn new(prepare: impl FnOnce(&mut StdFile, ControlHandle, Vpid, &std::fs::File)) -> Self {
+			let mut host = FakeHost::new();
+			let mut store = MemStore::new();
+			let engine = Engine::new(EngineConfig::default());
+			let init = crate::testkit::fault::skeleton_init(&[]);
+			let mut shell = crate::bash::Shell::create(
+				&engine,
+				&mut Cx { host: &mut host, store: &mut store },
+				init,
+			)
+			.unwrap();
+			let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+			let slave = std::fs::File::from(slave);
+			let term = slave.try_clone().unwrap();
+			let mut modes = crate::sys::tty::attrs(term.as_raw_fd()).unwrap();
+			modes.set(TermFlag::Icanon, false);
+			modes.set(TermFlag::Echo, false);
+			modes.min = 1;
+			modes.time = 0;
+			crate::sys::tty::set_attrs(term.as_raw_fd(), &modes, SetWhen::Now).unwrap();
+			let mut file = StdFile::new(slave);
+			assert_eq!(file.kind(), FileKind::Tty);
+			prepare(&mut file, shell.control(), shell.procs[0].vpid, &term);
+			let mut zle = Zle::new(false);
+			zle.tty = Some(Tty::on(FdRef::open(Box::new(file), FdOrigin::Host)));
+			zle.ed = Some(Box::new(Editor::new(Context::LineStart, 0)));
+			shell.procs[0].zle = Some(Box::new(zle));
+			Self { shell, host, store, term, master: std::fs::File::from(master) }
+		}
+
+		/// Type `keys` and wait until the terminal holds them.
+		fn type_keys(&mut self, keys: &[u8]) {
+			let want = self.held() + keys.len();
+			self.master.write_all(keys).unwrap();
+			let deadline = Instant::now() + Duration::from_secs(10);
+			while self.held() < want {
+				assert!(Instant::now() < deadline, "DEADLINE: {keys:?} not there within 10 s");
+				std::thread::sleep(Duration::from_millis(1));
+			}
+		}
+
+		/// The bytes the terminal holds, unread.
+		fn held(&self) -> usize {
+			test_probe::queued(self.term.as_raw_fd())
+		}
+
+		/// Queue `INT` for the root vproc, as the host forwards a terminal's.
+		fn interrupt(&self) {
+			let root = self.shell.procs[0].vpid;
+			self
+				.shell
+				.control()
+				.signal(SigTarget::Group(root), Signal::Int);
+		}
+
+		/// Push a key read of `mode` as a driver at the root vproc's frame
+		/// count does: the base to step it at.
+		fn push_key(&mut self, mode: KeyMode) -> usize {
+			let vp = &mut self.shell.procs[0];
+			let owner = vp.frames.len();
+			let ed = vp
+				.zle
+				.as_deref_mut()
+				.and_then(|z| z.ed.as_deref_mut())
+				.unwrap();
+			push_root(ed, Task::Key(KeyTask::new(mode)), owner)
+		}
+
+		/// Drive the key read at `base`: its answer, `None` when it parks.
+		fn step_key(&mut self, base: usize) -> Option<Got> {
+			let mut cx = Cx { host: &mut self.host, store: &mut self.store };
+			match drive(&mut self.shell.k, &mut cx, &mut self.shell.procs[0], base) {
+				Drive::Done(got) => Some(got),
+				Drive::Park(_) => None,
+				Drive::Frame => panic!("a key read pushed a frame"),
+			}
+		}
+
+		fn editor(&self) -> &Editor {
+			self.shell.procs[0]
+				.zle
+				.as_deref()
+				.and_then(|z| z.ed.as_deref())
+				.unwrap()
+		}
+	}
+
+	fn self_insert() -> Got {
+		Got::Key(Some(BString::from("self-insert")))
+	}
+
+	/// The keys that come in the same write as `^C`, after it, belong to the
+	/// next editor: with the `INT` caught before a key read starts, the read
+	/// parks without taking a byte, and the next step delivers the `INT`.
+	#[test]
+	fn an_int_caught_before_a_key_leaves_the_keys_for_the_next_editor() {
+		let mut rig = Rig::new(|_, _, _, _| {});
+		rig.type_keys(b"\x00echo");
+		rig.interrupt();
+		let base = rig.push_key(KeyMode::Cmd);
+		assert_eq!(rig.step_key(base), None, "a key was read after the INT");
+		assert_eq!(rig.held(), 5, "the keys typed after ^C wait for the next editor");
+	}
+
+	/// An `INT` caught once the first byte of `é` is read leaves the
+	/// character whole: its second byte, already typed, is read too (zsh 5.9
+	/// puts `c3 a9` in the abandoned line), not left for the next editor,
+	/// whose first key would be a stray byte. As a key and as a character.
+	#[test]
+	fn an_int_caught_inside_a_character_leaves_the_character_whole() {
+		assert_eq!("é".as_bytes(), b"\xc3\xa9");
+		for mode in [KeyMode::Cmd, KeyMode::Char] {
+			let mut rig = Rig::new(|_, _, _, _| {});
+			rig.type_keys(b"\xc3");
+			let base = rig.push_key(mode);
+			assert_eq!(rig.step_key(base), None, "{mode:?}: the first byte of é is no character");
+			rig.type_keys(b"\xa9");
+			rig.interrupt();
+			let want = if mode == KeyMode::Cmd {
+				self_insert()
+			} else {
+				Got::Char(Some('é'))
+			};
+			assert_eq!(rig.step_key(base), Some(want), "{mode:?}: the INT split é");
+			assert_eq!(rig.held(), 0, "{mode:?}: a byte of é was left for the next editor");
+			assert_eq!(rig.editor().lastchar_wide, Some('é'), "{mode:?}");
+		}
+	}
+
+	/// The key read that parks for a caught `INT` runs again once the
+	/// safepoint has taken it, whatever the `INT`'s target: the delivery
+	/// wakes the editor only when it reaches it (one queued for a job
+	/// does not), and the keys there wake nothing, as the read never polled
+	/// for them.
+	#[test]
+	fn a_key_read_parked_for_an_int_runs_again_after_it_is_taken() {
+		let mut rig = Rig::new(|_, _, _, _| {});
+		rig.type_keys(b"x");
+		rig.shell
+			.control()
+			.signal(SigTarget::Job(JobId(99)), Signal::Int);
+		let base = rig.push_key(KeyMode::Cmd);
+		let wakes = rig.shell.k.ctl.wakes();
+		assert_eq!(rig.step_key(base), None, "a key was read with the INT pending");
+		assert_ne!(rig.shell.k.ctl.wakes(), wakes, "the parked key read waits for a wake");
+		// The safepoint takes the `INT`, to the job.
+		let _ = rig.shell.k.ctl.take_signals();
+		assert_eq!(rig.step_key(base), Some(self_insert()));
+		assert_eq!(rig.held(), 0);
+	}
+
+	/// A `^C` that comes after the key read found a key ready and before it
+	/// took it: the terminal drops the key as it sends `INT`. The read does
+	/// not wait in the kernel for the next key (a watchdog types `w` after
+	/// 5 s to end such a wait); the editor parks, and the key typed after
+	/// the `INT` waits for the next editor.
+	#[test]
+	fn an_int_that_drops_the_key_found_ready_parks_the_key_read() {
+		let mut rig = Rig::new(|file, ctl, root, term| {
+			let term = term.try_clone().unwrap();
+			let mut armed = true;
+			file.set_before_read(move || {
+				if std::mem::take(&mut armed) {
+					test_probe::flush_input(&term);
+					ctl.signal(SigTarget::Group(root), Signal::Int);
+				}
+			});
+		});
+		rig.type_keys(b"x");
+		let base = rig.push_key(KeyMode::Cmd);
+		let watchdog = test_probe::Watchdog::type_after(
+			rig.master.try_clone().unwrap(),
+			b"w",
+			Duration::from_secs(5),
+		);
+		let got = rig.step_key(base);
+		let typed = watchdog.stop();
+		assert!(
+			!typed && got.is_none(),
+			"the key read waited in the kernel once the terminal dropped the key: it gave {got:?}, \
+			 after the watchdog typed: {typed}"
+		);
+		assert_eq!(rig.held(), 0);
+		rig.type_keys(b"y");
+		assert_eq!(rig.step_key(base), None, "a key typed after the INT was read");
+		assert_eq!(rig.held(), 1, "the key typed after the INT waits for the next editor");
+	}
 }
