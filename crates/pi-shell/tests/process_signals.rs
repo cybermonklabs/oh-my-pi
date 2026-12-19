@@ -4957,7 +4957,10 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 /// a `/bin/cat` reads the FIFO the run holds open until the signal is
 /// sent (`$F.fifo`, [`Run::go_signalled`]), and it ends at that FIFO's end,
 /// which comes once the run drops its end after the send, or of the signal
-/// itself where the signal reaches it.
+/// itself where the signal reaches it. A command that reaches it only
+/// after the send opens the empty regular file the run has put in the
+/// FIFO's place by then, and goes on at once
+/// ([`a_command_that_reaches_sent_after_the_send_goes_on`]).
 ///
 /// Only for a command that traps an `INT`, or ignores it, or that the
 /// signal does not reach, as an `INT` reaches the command's own `/bin/sh`
@@ -4983,6 +4986,34 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 /// The rule is `INT`'s alone: a `TERM` or `HUP` that the command's shell
 /// does not trap ends it wherever it is.
 const SENT: &str = "/bin/cat \"$F.fifo\" >/dev/null";
+
+/// A command that reaches [`SENT`] only once the run has sent its signal
+/// goes on at once: the run has put a regular file in the FIFO's place
+/// before it dropped its end, so a late `/bin/cat` of `$F.fifo` reads its
+/// end where one of the FIFO itself would block in its open for ever, with
+/// no writer left (the INT test's busy row hung so under gVisor, Job
+/// builds/infra-psigint-r14-gvisor-root-f2zg8). The shell ignores `INT`,
+/// makes `$F`, waits for `$F.sent` and then runs `SENT` in place of a
+/// `/bin/sh` under a 5 s alarm (Perl's, which an `exec` keeps, so a blocked
+/// `cat` dies of it).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_command_that_reaches_sent_after_the_send_goes_on() {
+	let script = format!(
+		"trap '' INT; : > \"$F\"; until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done; /bin/sleep \
+		 0.05; /usr/bin/perl -e 'alarm 5; exec @ARGV' /bin/sh -c 'exec {SENT}'; echo sent=$?"
+	);
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let out = Run::script("/bin/sh", "sh", &script)
+		.env("F", &started)
+		.go_signalled(&started, libc::SIGINT, false);
+	assert_eq!(
+		(String::from_utf8_lossy(&out.stdout).into_owned(), out.end()),
+		("sent=0\n".to_owned(), Some(Exit(0))),
+		"a SENT after the send did not end with its FIFO: {out:?}"
+	);
+}
 
 /// A command that must die of the signal, which makes `mark` (a shell word,
 /// such as `"$F"`) once it is ready: it blocks `INT` (Perl's

@@ -295,9 +295,13 @@ impl Run {
 	/// itself (`process_signals`' `SENT`: a `/bin/cat` of it, which forks
 	/// nothing while the run waits for the shell to block and cannot end
 	/// before the signal; a poll forked a `/bin/sleep` each 10 ms, whose end
-	/// its shell read as the signal's answer). A command still running once
-	/// the mark is released reads the end of the FIFO and ends, so a row it
-	/// fails ends at once rather than at a timeout.
+	/// its shell read as the signal's answer). Once the signal is sent an
+	/// empty regular file takes the FIFO's place before its end is dropped,
+	/// so a command that opens `$F.fifo` only then reads an end at once,
+	/// where an open of the FIFO with no writer left would block for ever.
+	/// A command still running once the mark is released reads the end of
+	/// the FIFO and ends, so a row it fails ends at once rather than at a
+	/// timeout.
 	///
 	/// The shell starts a session of its own (`setsid`), whose processes are
 	/// the run's and no other's, and leads it (a session leader: obash takes
@@ -369,6 +373,13 @@ impl Run {
 		let sent = unsafe { libc::kill(if group { -pid } else { pid }, sig) };
 		assert_eq!(sent, 0, "signal the shell: {}", std::io::Error::last_os_error());
 		std::fs::File::create(started.with_extension("sent")).expect("mark the signal sent");
+		// A regular file in the FIFO's place, then the FIFO's end dropped: a
+		// command that opens `$F.fifo` from now on reads the file's end at
+		// once, where an open of the FIFO with no writer left would block for
+		// ever; one that opened the FIFO before reads its end now.
+		let end = started.with_extension("fifo.end");
+		std::fs::File::create(&end).expect("make the FIFO's stand-in");
+		std::fs::rename(&end, started.with_extension("fifo")).expect("put it in the FIFO's place");
 		drop(fifo);
 		// The output first: a command that outlives the shell (the shell died
 		// of a signal its foreground command caught) writes on to it.
