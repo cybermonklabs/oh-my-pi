@@ -23,11 +23,14 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	MODEL_FALLBACK_NOTICE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {

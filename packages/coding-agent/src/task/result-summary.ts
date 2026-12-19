@@ -132,6 +132,8 @@ export function formatTaskResultSummary(
 			budgetLimit: result.softRequestBudget,
 			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
 			modelFallback,
+			// The session's notice about the model it started on: why a fallback answered for the requested model.
+			modelNotice: result.modelNotice ? escapeHarnessTags(result.modelNotice) : undefined,
 			truncated,
 			meta: result.outputMeta
 				? {

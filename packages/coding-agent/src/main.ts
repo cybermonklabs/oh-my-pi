@@ -54,12 +54,15 @@ import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
+	enabledProviderModels,
 	expandRoleAlias,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
+	normalizeModelPatternList,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelRoleValue,
 	resolveModelScope,
 	type ScopedModel,
@@ -112,6 +115,12 @@ import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
+import {
+	refusedSwapMatch,
+	registrySwapCredentials,
+	resolveTypedModelSelector,
+	type TypedModelSelectorResolution,
+} from "./session/retry-fallback-chains";
 import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
@@ -1681,6 +1690,23 @@ function thinkingSuffixBlocksDeferral(selector: string): boolean {
 }
 
 /**
+ * The role alias that `--provider <provider> --model <model>` names as one selector. Empty comma entries make no list
+ * (`@review,` is `@review`); a list of two or more entries names none here and defers as before. A `<provider>/`
+ * prefix is redundant, as the provider/id resolution reads it (`resolveCliModel`): under a provider named `pi`,
+ * `pi/review` is that provider's id `review`, not the legacy role alias.
+ */
+function providerOperandRoleAlias(provider: string, model: string, settings: Settings): string | undefined {
+	const entries = normalizeModelPatternList(model);
+	if (entries.length !== 1) return undefined;
+	const [selector] = entries;
+	const prefix = `${provider.toLowerCase()}/`;
+	return resolveExplicitModelRole(
+		selector.toLowerCase().startsWith(prefix) ? selector.slice(prefix.length) : selector,
+		settings,
+	);
+}
+
+/**
  * Builds startup session options from parsed CLI flags, scoped models, and resolved session lineage.
  * Non-fatal warnings go to `warn`, which an interactive launch points at its UI's startup notices.
  */
@@ -1796,20 +1822,45 @@ export async function buildSessionOptions(
 		if (resolved.disabledProvider !== undefined) {
 			return exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
 		}
-		if ((resolved.configuredPatternIndex ?? 0) > 0) {
+		const matchedAfterMissingRolePattern = (resolved.configuredPatternIndex ?? 0) > 0;
+		// `--provider p --model id` names `p/id`; a model that already carries the `p/` prefix keeps it once. The
+		// refused-copy check and both deferrals below read this one spelling.
+		const qualifiedModel =
+			parsed.provider && !selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
+				? `${parsed.provider}/${selector}`
+				: selector;
+		if (matchedAfterMissingRolePattern) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = selector;
+		} else if (
+			resolved.refusedSwap ||
+			refusedSwapMatch(
+				qualifiedModel,
+				enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(activeSettings)),
+				modelMatchPreferences,
+				registrySwapCredentials(modelRegistry),
+			)
+		) {
+			// The selector matched another provider's model that has no credentials yet;
+			// an extension may still supply them, and the post-extension resolution
+			// refuses the swap again if it does not, or serves the selector's chain. The
+			// one refused-copy check startup and a typed selector share also sees a
+			// selector `resolveCliModel` reports as plain not-found (a provider that
+			// lists other models, a `:<level>` suffix); a valid suffix stays on the
+			// pattern for the deferred selection, and an invalid one matches nothing.
+			options.modelPattern = qualifiedModel;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
 				!thinkingSuffixBlocksDeferral(selector) &&
+				// A role alias names no id the provider may still list: it fails here, not at the first prompt. A list
+				// that names one beside an id defers, as before.
+				providerOperandRoleAlias(parsed.provider, selector, activeSettings) === undefined &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
 				// Extensions and account discovery may still add the id; an unknown `--provider` fails here.
-				options.modelPattern = selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
-					? selector
-					: `${parsed.provider}/${selector}`;
+				options.modelPattern = qualifiedModel;
 			} else if (
 				!parsed.provider &&
 				((resolved.configuredPatterns?.length ?? 0) > 0 || !thinkingSuffixBlocksDeferral(selector))
@@ -1864,17 +1915,19 @@ export async function buildSessionOptions(
 		const targetPatterns = configuredPatterns.length > 0 ? configuredPatterns : [targetSelector];
 
 		await hydrateModelCaches();
+		// The target, and every role it reaches (nested, inherited, and its chain), is read through `roleLookup`, also
+		// once deferred: the roles as the launch read them, not as the settings `--model` rewrote name them.
 		const selection = await resolvePrewalkTarget(
 			targetPatterns,
 			target,
 			modelRegistry,
 			modelMatchPreferences,
-			disabledProviders,
-			{ deferUnregistered: true },
+			activeSettings,
+			{ deferUnregistered: true, roleLookup },
 		);
 		if (selection.deferred) {
 			// Preserve role fallback order until extensions have registered their providers.
-			options.deferredPrewalk = { target, patterns: targetPatterns };
+			options.deferredPrewalk = { target, patterns: targetPatterns, roleLookup };
 		} else {
 			options.prewalk = selection.prewalk;
 			for (const warning of selection.warnings) warn(warning);
@@ -1886,11 +1939,31 @@ export async function buildSessionOptions(
 	}
 	if (parsed.planYolo) {
 		await hydrateModelCaches();
-		const rolePattern = expandRoleAlias(parsed.planYoloInto ?? "@smol", activeSettings);
-		const resolved = resolveCliModel({ cliModel: rolePattern, modelRegistry, preferences: modelMatchPreferences });
+		const requested = parsed.planYoloInto ?? "@smol";
+		const rolePattern = expandRoleAlias(requested, activeSettings);
+		let resolved: TypedModelSelectorResolution = resolveCliModel({
+			cliModel: rolePattern,
+			modelRegistry,
+			preferences: modelMatchPreferences,
+		});
+		// A target that names no model the session may start on (none, a refused copy, or one without credentials)
+		// hands off to its chain's first entry with credentials, as a typed or prewalk target does; an empty or
+		// exhausted chain keeps the refusal or the "No API key" below.
+		if (!resolved.model || !modelRegistry.hasConfiguredAuth(resolved.model)) {
+			const served = resolveTypedModelSelector({
+				selector: requested,
+				settings: activeSettings,
+				modelRegistry,
+				preferences: modelMatchPreferences,
+			});
+			if (served.fallbackOf) {
+				resolved = served;
+				warn(served.fallbackOf.notice);
+			}
+		}
 		if (resolved.warning) warn(resolved.warning);
 		if (resolved.error || !resolved.model) {
-			throw new Error(resolved.error ?? `Model "${parsed.planYoloInto ?? "@smol"}" not found`);
+			throw new Error(resolved.error ?? `Model "${requested}" not found`);
 		}
 		if (disabledProviders.has(resolved.model.provider)) {
 			throw new Error(
@@ -1900,7 +1973,11 @@ export async function buildSessionOptions(
 		if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
 			throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
 		}
-		options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
+		options.planYolo = {
+			target: resolved.model,
+			thinkingLevel: resolved.thinkingLevel,
+			...(resolved.fallbackOf ? { fallbackOf: resolved.fallbackOf } : {}),
+		};
 	}
 
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);

@@ -60,7 +60,13 @@ import type {
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
+import type {
+	ModelFallbackOf,
+	ModelUsageRecord,
+	SessionEntry,
+	SessionSpend,
+	UsageStatistics,
+} from "../session/session-entries";
 import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -413,7 +419,11 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+		[
+			model: Model,
+			thinkingLevel?: ConfiguredThinkingLevel,
+			options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
+		],
 		void
 	>;
 	cycleRoleModels: RpcMethod<
