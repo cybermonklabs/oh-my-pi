@@ -31,7 +31,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import { prepareRetentionTranscript } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import {
+	MEMORY_ACCEPTED_UNSURE,
 	MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE,
+	type MemoryTranscriptQuery,
 	memoryTranscriptReducer,
 	readMemoryTranscript,
 	sealMemoryTranscriptRanges,
@@ -481,6 +483,11 @@ interface HindsightCases {
 	doubtsCleared: number;
 	/** Sessions whose newest record holds an accepted doubt that no later union ended. */
 	doubtsAtSessionEnd: number;
+	/**
+	 * Reads at resumed opens of a document whose accepted doubt a later union marker ended, by the generator's account
+	 * of the entries: none may meet the accepted doubt's fence, and each answers as the full read.
+	 */
+	clearedDoubtReads: number;
 }
 
 /**
@@ -914,6 +921,35 @@ async function hindsightSession(
 		let cutAtHead = false;
 		// The documents whose accepted doubt the newest record holds.
 		let doubtedBefore = new Set<string>();
+		// The generator's account of each document's accepted doubt, from the entries it writes as `foldMarker` reads
+		// them: its repeated claims still pending, the newest such claim a marker accepted, the most claims a union
+		// covers, and the documents a later union ended the doubt of.
+		const doubtfulPending: { documentId: string; operation: string; claim: number }[] = [];
+		const acceptedDoubts = new Map<string, number>();
+		const unionClaims = new Map<string, number>();
+		const clearedDoubts = new Set<string>();
+		/** A marker of `operation` of `documentId`, with the claims its union covers where it carries one. */
+		const accountMarker = (documentId: string, operation: string, refused: boolean, entityClaims?: number) => {
+			if (entityClaims !== undefined && entityClaims >= (unionClaims.get(documentId) ?? 0)) {
+				unionClaims.set(documentId, entityClaims);
+				const doubt = acceptedDoubts.get(documentId);
+				if (doubt !== undefined && doubt < entityClaims) {
+					acceptedDoubts.delete(documentId);
+					clearedDoubts.add(documentId);
+				}
+			}
+			let doubtful = 0;
+			for (let index = doubtfulPending.length - 1; index >= 0; index--) {
+				const claim = doubtfulPending[index]!;
+				if (claim.documentId !== documentId || claim.operation !== operation) continue;
+				doubtful = Math.max(doubtful, claim.claim);
+				doubtfulPending.splice(index, 1);
+			}
+			if (!refused && doubtful > 0) {
+				acceptedDoubts.set(documentId, Math.max(acceptedDoubts.get(documentId) ?? 0, doubtful));
+				clearedDoubts.delete(documentId);
+			}
+		};
 
 		const step = () => {
 			setSystemTime(new Date(Date.now() + 1000 + int(15_000)));
@@ -1477,6 +1513,7 @@ async function hindsightSession(
 				replaceNext: state.replaceNext,
 				refused: false,
 			});
+			accountMarker(documentId, state.lastOperationId, false);
 			cases.stateMarkers++;
 		};
 		/**
@@ -1539,6 +1576,7 @@ async function hindsightSession(
 				markersWritten++ < olderMarkers
 					? undefined
 					: appendDocumentEntities(entries, scope, documentId, [], before);
+			const entityClaims = appendClaimCount(entries, scope, documentId, before) + 1;
 			step();
 			countHeldShape(lastEntryId);
 			persistAppendMarker(session, {
@@ -1553,9 +1591,10 @@ async function hindsightSession(
 				...(outcome === "refused" && data.firstEntryCodes && { firstEntryCodes: data.firstEntryCodes }),
 				...(union && {
 					entities: outcome === "refused" ? union : uniqueEntities([...union, ...data.entities]),
-					entityClaims: appendClaimCount(entries, scope, documentId, before) + 1,
+					entityClaims,
 				}),
 			});
+			accountMarker(documentId, fromCodes(data.operationCodes), outcome === "refused", union && entityClaims);
 			cases.appendMarkers++;
 			if (union) cases.unionMarkers++;
 			else cases.olderMarkers++;
@@ -1597,6 +1636,11 @@ async function hindsightSession(
 			};
 			step();
 			const claimId = persistAppendClaim(session, data);
+			doubtfulPending.push({
+				documentId,
+				operation,
+				claim: appendClaimCount(session.getEntries(), scope, documentId),
+			});
 			cases.appendClaims++;
 			cases.doubtfulClaims++;
 			cutAtHead = true;
@@ -1843,7 +1887,9 @@ async function hindsightSession(
 		 * reducer it reads. Hindsight's windows are read as its retains read them (`readMemoryTranscript`), streaming
 		 * stored lines.
 		 */
-		const openReads = (opened: SessionManager): { reducer: string; read: () => unknown }[] => {
+		const openReads = (
+			opened: SessionManager,
+		): { reducer: string; read: () => unknown; document?: { id: string; query: MemoryTranscriptQuery } }[] => {
 			const reads = [
 				{ reducer: "core.model-context", read: () => opened.buildSessionContext() },
 				{ reducer: "core.usage", read: () => opened.readReducer(usageReducer) },
@@ -1865,24 +1911,17 @@ async function hindsightSession(
 				})),
 				...[POD_BANK, MOVED_BANK].flatMap(bank => {
 					const documentId = appendDocumentId(opened.getSessionId(), bank);
+					const queries: MemoryTranscriptQuery[] = [
+						{ scope: bank, documentId, append: { everyNTurns: 1, options: APPEND_OPTIONS } },
+						{ scope: bank, documentId, metadataOnly: true },
+						{ scope: bank, documentId, documentEntities: true },
+					];
 					return [
-						{
+						...queries.map(query => ({
 							reducer: "core.memory-transcript",
-							read: () =>
-								readMemoryTranscript(opened, {
-									scope: bank,
-									documentId,
-									append: { everyNTurns: 1, options: APPEND_OPTIONS },
-								}),
-						},
-						{
-							reducer: "core.memory-transcript",
-							read: () => readMemoryTranscript(opened, { scope: bank, documentId, metadataOnly: true }),
-						},
-						{
-							reducer: "core.memory-transcript",
-							read: () => readMemoryTranscript(opened, { scope: bank, documentId, documentEntities: true }),
-						},
+							read: () => readMemoryTranscript(opened, query),
+							document: { id: documentId, query },
+						})),
 						{
 							reducer: "core.memory-recall",
 							read: () => opened.readReducer(recallReducer, { scope: bank, texts: recalls }),
@@ -1944,12 +1983,13 @@ async function hindsightSession(
 					await opened.admitHistory();
 					if (opened.isHistoryLoaded()) failures.push(`${at}: the resumed open's admission read every entry`);
 				}
-				for (const { reducer, read } of opened.isHistoryLoaded() ? [] : openReads(opened)) {
+				for (const { reducer, read, document } of opened.isHistoryLoaded() ? [] : openReads(opened)) {
 					const before = { ...hits };
 					const fallbacksBefore = { ...fallbacks };
 					const readStarted = performance.now();
+					let answer: unknown;
 					try {
-						await read();
+						answer = await read();
 					} catch (error) {
 						if (!(error instanceof SessionHistoryNotLoadedError)) {
 							failures.push(
@@ -1965,6 +2005,36 @@ async function hindsightSession(
 					for (const [message, count] of Object.entries(fallbacks)) {
 						if (count !== (fallbacksBefore[message] ?? 0) && !met.has(message)) {
 							met.set(message, count - (fallbacksBefore[message] ?? 0));
+						}
+					}
+					if (document && clearedDoubts.has(document.id)) {
+						cases.clearedDoubtReads++;
+						if ([...met.keys()].some(message => message.includes(MEMORY_ACCEPTED_UNSURE))) {
+							failures.push(
+								`${at}: a read of ${document.id} met the accepted doubt's fence after a union ended the doubt`,
+							);
+						}
+						// A `metadataOnly` read leaves out the body of the scope's unfinished record, which a full read holds.
+						const comparable = (value: unknown): unknown => {
+							if (!document.query.metadataOnly || !isRecord(value) || !isRecord(value.unfinished)) return value;
+							const data = value.unfinished.data;
+							if (!isRecord(data)) return value;
+							const { parts: _parts, transcriptParts: _transcript, ...metadata } = data;
+							return { ...value, unfinished: { ...value.unfinished, data: metadata } };
+						};
+						const difference =
+							answer === undefined
+								? undefined
+								: firstDifference(
+										comparable(answer),
+										comparable(await readMemoryTranscript(session, document.query)),
+										"",
+									);
+						if (difference) {
+							failures.push(
+								`${at}: a read (${Object.keys(document.query).join(", ")}) of ${document.id} after a union ended ` +
+									`its doubt differs from the full read, ${difference}`,
+							);
 						}
 					}
 					for (const [message, times] of met) {
@@ -2532,6 +2602,7 @@ describe("a record built on the previous record", () => {
 			acceptedDoubtAtCut: 0,
 			doubtsCleared: 0,
 			doubtsAtSessionEnd: 0,
+			clearedDoubtReads: 0,
 		};
 		const failures: string[] = [];
 		try {
