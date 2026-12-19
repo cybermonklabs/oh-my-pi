@@ -7,6 +7,7 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -113,6 +114,117 @@ describe("--provider with a model the startup catalog lacks", () => {
 		{ model: "@review,gpt-4o", modelPattern: "openai/@review,gpt-4o" },
 	])("defers a list that names a role alias: $model", async ({ model, modelPattern }) => {
 		expect(await providerLaunch("openai", model)).toEqual({ modelPattern, model: null });
+	});
+
+	// Empty comma entries make no list: `@review,` is the one selector `@review` (`normalizeModelPatternList`), so it
+	// fails at launch as `@review` does. `@review,` and `pi/review,` deferred to a session with no model before;
+	// `,@review` and `,,@review,,` started on the role's model, ignoring `--provider`.
+	test.each(["@review,", ",@review", ",,@review,,", "pi/review,"])(
+		"does not defer a role alias written with empty comma entries: %s",
+		async model => {
+			const stderr: string[] = [];
+			expect(await providerLaunch("anthropic", model, stderr)).toEqual({
+				exit: "buildSessionOptions exited with 1",
+			});
+			expect(stderr.join("")).toContain(`Model "anthropic/${model}" not found`);
+		},
+	);
+
+	// Without a provider named `pi`, `pi/review` is the legacy role alias, as for any other provider.
+	test("does not defer the legacy role alias pi/review under another provider", async () => {
+		const stderr: string[] = [];
+		expect(await providerLaunch("openai", "pi/review", stderr)).toEqual({
+			exit: "buildSessionOptions exited with 1",
+		});
+		expect(stderr.join("")).toContain('Model "openai/pi/review" not found');
+	});
+
+	// `--provider p --model p/id` names the id `id`, as the provider/id resolution reads it. Under a provider named `pi`,
+	// `pi/review` is that provider's id `review`, which an extension may still register, not the legacy role alias;
+	// `@review` is still the role alias there.
+	describe("a provider named pi", () => {
+		const piModel = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 1024,
+		});
+		const piProvider = {
+			baseUrl: "https://invalid.example/v1",
+			apiKey: "test-key",
+			api: "openai-completions" as const,
+		};
+
+		/** `--provider pi --model <model>` where `pi` lists only `seed`, and the session's extension registers `review`. */
+		async function piLaunch(model: string) {
+			const registry = new ModelRegistry(authStorage, path.join(tempDir, `models-pi-${Snowflake.next()}.yml`));
+			registry.registerProvider("pi", { ...piProvider, models: [piModel("seed")] });
+			const settings = Settings.isolated({ modelRoles: { review: "pi/seed" } });
+			vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+				throw new Error(`buildSessionOptions exited with ${code}`);
+			});
+			vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+				throw new Error(`buildSessionOptions exited with ${code}`);
+			});
+			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			const launched = await buildSessionOptions(
+				parseArgs(["--provider", "pi", "--model", model]),
+				[],
+				SessionManager.inMemory(),
+				registry,
+				settings,
+			).then(
+				options => ({ options }),
+				(error: unknown) => ({ exit: error instanceof Error ? error.message : String(error) }),
+			);
+			vi.restoreAllMocks();
+			if ("exit" in launched) return { exit: launched.exit };
+			const { session, modelFallbackMessage } = await createAgentSession({
+				...launched.options,
+				cwd: tempDir,
+				agentDir: tempDir,
+				settings,
+				authStorage,
+				modelRegistry: registry,
+				sessionManager: SessionManager.inMemory(tempDir),
+				disableExtensionDiscovery: true,
+				extensions: [pi => pi.registerProvider("pi", { ...piProvider, models: [piModel("review")] })],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: [],
+			});
+			try {
+				return {
+					modelPattern: launched.options.modelPattern ?? null,
+					selected: session.model ? `${session.model.provider}/${session.model.id}` : null,
+					notice: modelFallbackMessage ?? null,
+				};
+			} finally {
+				await session.dispose();
+			}
+		}
+
+		test("defers pi/review, its id review, and selects it once the extension registers it", async () => {
+			expect(await piLaunch("pi/review")).toEqual({
+				modelPattern: "pi/review",
+				selected: "pi/review",
+				notice: null,
+			});
+		});
+
+		test("does not defer @review, the role alias", async () => {
+			expect(await piLaunch("@review")).toEqual({ exit: "buildSessionOptions exited with 1" });
+		});
 	});
 });
 

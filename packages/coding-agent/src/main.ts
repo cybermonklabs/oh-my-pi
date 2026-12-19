@@ -54,6 +54,7 @@ import {
 	enabledProviderModels,
 	expandRoleAlias,
 	getModelMatchPreferences,
+	normalizeModelPatternList,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
@@ -1719,6 +1720,23 @@ export function applyResolvedSystemPromptInputs(
 }
 
 /**
+ * The role alias that `--provider <provider> --model <model>` names as one selector. Empty comma entries make no list
+ * (`@review,` is `@review`); a list of two or more entries names none here and defers as before. A `<provider>/`
+ * prefix is redundant, as the provider/id resolution reads it (`resolveCliModel`): under a provider named `pi`,
+ * `pi/review` is that provider's id `review`, not the legacy role alias.
+ */
+function providerOperandRoleAlias(provider: string, model: string, settings: Settings): string | undefined {
+	const entries = normalizeModelPatternList(model);
+	if (entries.length !== 1) return undefined;
+	const [selector] = entries;
+	const prefix = `${provider.toLowerCase()}/`;
+	return resolveExplicitModelRole(
+		selector.toLowerCase().startsWith(prefix) ? selector.slice(prefix.length) : selector,
+		settings,
+	);
+}
+
+/**
  * Builds startup session options from parsed CLI flags, scoped models, and resolved session lineage.
  * Non-fatal warnings go to `warn`, which an interactive launch points at its UI's startup notices.
  */
@@ -1869,7 +1887,7 @@ export async function buildSessionOptions(
 				!parsed.model.includes(":") &&
 				// A role alias names no id the provider may still list: it fails here, not at the first prompt. A list
 				// that names one beside an id defers, as before.
-				(parsed.model.includes(",") || resolveExplicitModelRole(parsed.model, activeSettings) === undefined) &&
+				providerOperandRoleAlias(parsed.provider, parsed.model, activeSettings) === undefined &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
