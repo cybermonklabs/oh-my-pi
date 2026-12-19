@@ -189,13 +189,13 @@ describe("ModelRegistry runtime source cleanup", () => {
 		const provider = "opencode-go";
 		const apiKey = "opencode-go-test-key";
 		const gateway = "https://go-gateway.example/v1";
-		const accountModel = (id: string) =>
+		const accountModel = (id: string, baseUrl = "https://opencode.ai/zen/go/v1") =>
 			buildModel({
 				id,
 				name: id,
 				api: "openai-responses",
 				provider,
-				baseUrl: "https://opencode.ai/zen/go/v1",
+				baseUrl,
 				reasoning: false,
 				input: ["text"],
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -427,6 +427,132 @@ describe("ModelRegistry runtime source cleanup", () => {
 				}
 			});
 		}
+
+		const otherAccountKey = "opencode-go-other-key";
+		const otherGateway = "https://other-go-gateway.example/v1";
+		/**
+		 * A registry on account one's own list, with each account's list cached at the provider's own endpoint, at
+		 * `gateway` and at `otherGateway` (`account-<account>-endpoint-<endpoint>`), and an unscoped list at each.
+		 */
+		async function accountsAtEndpoints(tempDir: TempDir) {
+			const endpoints = [ownEndpoint, gateway, otherGateway];
+			for (const [account, key] of [apiKey, otherAccountKey].entries()) {
+				for (const [index, baseUrl] of endpoints.entries()) {
+					writeModelCache(
+						resolveModelCacheProviderId(provider, { apiKey: key, baseUrl }),
+						Date.now(),
+						[accountModel(`account-${account}-endpoint-${index}`, baseUrl)],
+						true,
+						"",
+						tempDir.join("models.db"),
+					);
+				}
+			}
+			for (const baseUrl of endpoints) {
+				writeModelCache(
+					resolveModelCacheProviderId(provider, { baseUrl }),
+					Date.now(),
+					[accountModel("unscoped", baseUrl)],
+					true,
+					"",
+					tempDir.join("models.db"),
+				);
+			}
+			authStorage.keys.setRuntime(provider, apiKey);
+			const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offline });
+			await registry.hydrateCredentialScopedModelCaches();
+			const ids = () =>
+				registry
+					.getAll()
+					.filter(
+						model => model.provider === provider && (model.id.startsWith("account-") || model.id === "unscoped"),
+					)
+					.map(model => model.id)
+					.sort();
+			expect(ids()).toEqual(["account-0-endpoint-0"]);
+			return { registry, ids };
+		}
+
+		for (const change of ["a login to another account", "a logout"] as const) {
+			test(`a move to a gateway reads no list, and after ${change} there only the current account's list shows`, async () => {
+				using tempDir = TempDir.createSync("@omp-model-registry-move-credential-");
+				const { registry, ids } = await accountsAtEndpoints(tempDir);
+				const login = change === "a login to another account";
+				registry.registerProvider(provider, { baseUrl: gateway }, "ext://a");
+				await registry.awaitBackgroundRefresh();
+				const moved = ids();
+				authStorage.keys.setRuntime(provider, login ? otherAccountKey : "");
+				await registry.refreshProvider(provider, "offline");
+				const changed = ids();
+				registry.registerProvider(provider, { baseUrl: ownEndpoint }, "ext://b");
+				await registry.awaitBackgroundRefresh();
+				const returned = ids();
+				registry.clearSourceRegistrations(["ext://a", "ext://b"]);
+				await registry.awaitBackgroundRefresh();
+				expect({ moved, changed, returned, unloaded: ids() }).toEqual({
+					moved: [],
+					changed: login ? ["account-1-endpoint-1"] : [],
+					returned: login ? ["account-1-endpoint-0"] : [],
+					unloaded: login ? ["account-1-endpoint-0"] : [],
+				});
+			});
+		}
+
+		for (const [listed, destination, where] of [
+			[provider, ownEndpoint, "its own URL"],
+			[provider, otherGateway, "another gateway"],
+			["anthropic", otherGateway, "another gateway"],
+		] as const) {
+			test(`the same extension moving ${listed}, whose list its fetcher gives, to ${where} does not replay that list`, async () => {
+				using tempDir = TempDir.createSync("@omp-model-registry-move-fetcher-");
+				const { registry } = await accountsAtEndpoints(tempDir);
+				const fetchDynamicModels: NonNullable<ProviderConfigInput["fetchDynamicModels"]> = async () => [
+					{ ...baseModel, id: "extension-listed", name: "extension-listed" },
+				];
+				registry.registerProvider(
+					listed,
+					{ api: "openai-responses", baseUrl: gateway, fetchDynamicModels },
+					"ext://a",
+				);
+				await registry.awaitBackgroundRefresh();
+				await registry.refreshProvider(listed, "online");
+				expect(registry.find(listed, "extension-listed")).toBeDefined();
+				registry.registerProvider(listed, { baseUrl: destination }, "ext://a");
+				const immediate = registry.find(listed, "extension-listed") !== undefined;
+				await registry.awaitBackgroundRefresh();
+				const settled = registry.find(listed, "extension-listed") !== undefined;
+				// The extension's own refresh reads its fetcher's cache for the address it now has.
+				await registry.refreshRuntimeProviders("offline");
+				const ownRefresh = registry.find(listed, "extension-listed") !== undefined;
+				expect({ immediate, settled, ownRefresh }).toEqual({ immediate: false, settled: false, ownRefresh: false });
+			});
+		}
+
+		test("a move with an extension fetcher reads no list that the fetcher cached for another credential", async () => {
+			using tempDir = TempDir.createSync("@omp-model-registry-move-runtime-cache-");
+			const { registry } = await accountsAtEndpoints(tempDir);
+			// The extension's own cache, named by its source, its address and its configured key (none).
+			const runtimeCache = `${provider}:runtime-v3:${Bun.hash(`ext://a\0${gateway}\0`).toString(36)}`;
+			writeModelCache(
+				runtimeCache,
+				Date.now(),
+				[accountModel("extension-cached", gateway)],
+				true,
+				"",
+				tempDir.join("models.db"),
+			);
+			authStorage.keys.setRuntime(provider, otherAccountKey);
+			const fetchDynamicModels = async (): Promise<never> => {
+				throw new Error("offline");
+			};
+			registry.registerProvider(
+				provider,
+				{ api: "openai-completions", baseUrl: gateway, fetchDynamicModels },
+				"ext://a",
+			);
+			await registry.awaitBackgroundRefresh();
+			expect(registry.find(provider, "extension-cached")).toBeUndefined();
+		});
 	});
 
 	test("extension rebinding discards discoveries removed from the model config", async () => {

@@ -5007,7 +5007,9 @@ export class ModelRegistry {
 		if (cleared) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 			this.#resumeEndpointRosterRefresh();
-			for (const providerName of moved) this.#rereadAccountRoster(providerName);
+			for (const providerName of moved) {
+				if (this.#atOwnAccountEndpoint(providerName)) this.#rereadAccountRoster(providerName);
+			}
 		}
 	}
 
@@ -5034,7 +5036,7 @@ export class ModelRegistry {
 		const moved = this.#clearRuntimeProviderState(providerName);
 		this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		this.#resumeEndpointRosterRefresh();
-		if (moved) this.#rereadAccountRoster(providerName);
+		if (moved && this.#atOwnAccountEndpoint(providerName)) this.#rereadAccountRoster(providerName);
 	}
 
 	/**
@@ -5115,6 +5117,7 @@ export class ModelRegistry {
 		const previousSource = this.#runtimeModelManagers.get(providerName)?.sourceId;
 		this.#applyProviderRegistration(providerName, config, sourceId);
 		if (extensionSupplied && !this.#runtimeModelManagers.has(providerName)) this.#resumeEndpointRosterRefresh();
+		this.#renameRetainedRuntimeCache(providerName, owner.manager);
 		this.#supersedeMovedDiscovery(providerName, owner);
 		// An extension fetcher from a new source (the first extension, or another one) replaces a provider's
 		// inferred discovery (a models.yml entry with a vendor protocol and an address but no list) even at
@@ -5140,9 +5143,40 @@ export class ModelRegistry {
 			this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 		}
 		this.#invalidateProviderModelCache(providerName);
-		// A credential-scoped provider's roster at the endpoint it now has: that account's list there,
-		// its own after a registration that returns it, never the list of the endpoint it left.
-		if (accountMoved) this.#rereadAccountRoster(providerName);
+		// A registration that returns a credential-scoped provider to its own endpoint reads that account's own
+		// list; a move to another endpoint, or a provider an extension's fetcher lists, reads nothing.
+		if (accountMoved && this.#atOwnAccountEndpoint(providerName)) this.#rereadAccountRoster(providerName);
+	}
+
+	/**
+	 * A fetcher that the same extension keeps through a registration that changes its address or its configured
+	 * key caches under the name of the new ones, as a new fetcher would: the list it cached for the old address is
+	 * that address's, so it is neither read nor replayed at the new one.
+	 */
+	#renameRetainedRuntimeCache(providerName: string, before: unknown): void {
+		const retained = this.#runtimeModelManagers.get(providerName);
+		if (!retained || retained !== before) return;
+		const cacheProviderId = this.#runtimeCacheProviderId(
+			providerName,
+			retained.sourceId,
+			this.#runtimeProviderOverrides.get(providerName)?.baseUrl ?? "",
+			this.#runtimeProviderApiKeys.get(providerName)?.keyConfig ??
+				this.#providerOverrides.get(providerName)?.apiKey ??
+				"",
+		);
+		if (cacheProviderId === retained.options.cacheProviderId) return;
+		const options: ModelManagerOptions<Api> = {
+			...retained.options,
+			cacheProviderId,
+			shouldWriteCache: () => this.#runtimeModelManagers.get(providerName)?.options === options,
+		};
+		this.#runtimeManagerOptions.add(options);
+		this.#runtimeModelManagers.set(providerName, { options, sourceId: retained.sourceId });
+	}
+
+	/** The cache name of an extension's `fetchDynamicModels`: its source, its address and its configured key. */
+	#runtimeCacheProviderId(providerName: string, sourceId: string, baseUrl: string, keyConfig: string): string {
+		return `${providerName}:runtime-v3:${Bun.hash(`${sourceId}\0${baseUrl.trim().replace(/\/+$/, "")}\0${keyConfig}`).toString(36)}`;
 	}
 
 	/** Endpoint and key of a redirected provider, whether its list comes from the vendor manager or an extension. */
@@ -5162,6 +5196,18 @@ export class ModelRegistry {
 			baseUrl:
 				this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl,
 		});
+	}
+
+	/**
+	 * Whether a credential-scoped provider is at its own endpoint, the one its models config gives, and no
+	 * extension's `fetchDynamicModels` lists it: only then is its roster the account's own list in the cache.
+	 */
+	#atOwnAccountEndpoint(providerId: string): boolean {
+		return (
+			!this.#runtimeModelManagers.has(providerId) &&
+			this.#accountRosterIdentity(providerId) ===
+				resolveModelCacheProviderId(providerId, { baseUrl: this.#providerOverrides.get(providerId)?.baseUrl })
+		);
 	}
 
 	/**
@@ -5388,7 +5434,7 @@ export class ModelRegistry {
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
 				// A runtime discovery owns its cache by extension source, endpoint and configured key.
-				cacheProviderId: `${providerName}:runtime-v3:${Bun.hash(`${sourceId ?? ""}\0${providerBaseUrl.trim().replace(/\/+$/, "")}\0${keyConfig}`).toString(36)}`,
+				cacheProviderId: this.#runtimeCacheProviderId(providerName, sourceId ?? "", providerBaseUrl, keyConfig),
 				shouldWriteCache: () => this.#runtimeModelManagers.get(providerName)?.options === managerOptions,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
