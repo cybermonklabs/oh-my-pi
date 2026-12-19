@@ -6162,19 +6162,12 @@ function importComputed(
  * Register {@link evaluateGraphCommonJsByPath} as the graph-owned CommonJS require
  * bridge, {@link bindGraphCreateRequire} for rewritten `createRequire` calls
  * and values, {@link bindNodeModule} for rewritten `node:module` values,
- * {@link loadBoundRequire} for an ES module's own `require`, and
+ * {@link loadBoundRequire} for an ES module's own `require`,
  * {@link importWithRuntimeOptions} for an `import()` whose options only run
- * time reads, on `globalThis`, first-wins.
- *
- * On source-link installs the `@(scope)/pi-coding-agent` root shim is served
- * from `src/`, so an extension import can evaluate a second instance of this
- * module with empty graph state. An unconditional set would let that empty
- * instance clobber the host bundle's populated bridge and break transitive
- * CommonJS resolution (#6449); guarding preserves the first (host-owned)
- * registration. Idempotent: a subsequent call with a value already present is a
- * no-op.
+ * time reads, and {@link importComputed} for a computed `import()`, on
+ * `globalThis`, first-wins: a slot that already holds a value keeps it.
  */
-export function ensureGraphCommonJsRequireRegistered(): void {
+function registerBridgesAsOwner(): void {
 	const bridges: ReadonlyArray<readonly [string, unknown]> = [
 		[COMMONJS_REQUIRE_GLOBAL, evaluateGraphCommonJsByPath],
 		[BIND_CREATE_REQUIRE_GLOBAL, bindGraphCreateRequire],
@@ -6186,6 +6179,48 @@ export function ensureGraphCommonJsRequireRegistered(): void {
 	for (const [key, bridge] of bridges) {
 		if (!Reflect.get(globalThis, key)) Reflect.set(globalThis, key, bridge);
 	}
+}
+
+/** The public load and install operations of the first loader record in a realm ({@link claimLoaderOwner}). */
+interface LegacyPiLoaderOwner {
+	loadLegacyPiModule(resolvedPath: string, options?: { reload?: boolean }): Promise<unknown>;
+	installLegacyPiSpecifierShim(): void;
+	ensureGraphCommonJsRequireRegistered(): void;
+}
+
+const LOADER_OWNER = Symbol.for("omp.legacyPiLoader.owner");
+
+/**
+ * One realm can hold two records of this module: a source-link install
+ * evaluates its `src/` copy beside the host bundle. The first record to run
+ * this puts its operations in the slot; a later record finds them and calls
+ * them for every public load and install, before any work of its own. Ranks,
+ * the canonical memo, retained contexts, in-flight and eligible selectors,
+ * per-context CommonJS state, hook and source publication, hook and shim
+ * flags, plain and native record ledgers, builtin adapters and default-shape
+ * and cache views therefore exist once, in the first record, whose operations
+ * the six bridges also hold. Each record keeps its own advisory parse and
+ * resolution caches.
+ */
+function claimLoaderOwner(): LegacyPiLoaderOwner {
+	const holder = globalThis as { [LOADER_OWNER]?: LegacyPiLoaderOwner };
+	holder[LOADER_OWNER] ??= {
+		loadLegacyPiModule: loadAsOwner,
+		installLegacyPiSpecifierShim: installShimAsOwner,
+		ensureGraphCommonJsRequireRegistered: registerBridgesAsOwner,
+	};
+	return holder[LOADER_OWNER];
+}
+
+const loaderOwner = claimLoaderOwner();
+
+/**
+ * Fill each empty bridge slot with the first loader record's operation
+ * ({@link registerBridgesAsOwner}). A slot that already holds a value, the
+ * first record's or a host's, keeps it.
+ */
+export function ensureGraphCommonJsRequireRegistered(): void {
+	loaderOwner.ensureGraphCommonJsRequireRegistered();
 }
 
 ensureGraphCommonJsRequireRegistered();
@@ -7465,8 +7500,16 @@ async function ensureExtensionGraphHook(
  * factories acquired by generated or opaque outside code stay native.
  * Bun's plain-path typed-import hook limitation outside a context remains:
  * graph-owned assets use separate native asset keys.
+ *
+ * Every record of this module loads through the realm's first record
+ * ({@link claimLoaderOwner}).
  */
-export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
+export function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
+	return loaderOwner.loadLegacyPiModule(resolvedPath, options);
+}
+
+/** {@link loadLegacyPiModule} in the record that owns the realm's loads. */
+async function loadAsOwner(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
 	const entryRealPath = realpathOrSelf(path.resolve(resolvedPath));
 	const mode = options.reload === false ? "memo" : "default";
 	// A call joins the canonical load that exists when it starts, even when
@@ -7600,7 +7643,12 @@ function resolveTypeBoxSpecifier(): LegacyPiResolveResult | undefined {
 	return TYPEBOX_SHIM_PATH ? toLegacyPiResolveResult(TYPEBOX_SHIM_PATH) : undefined;
 }
 
+/** Install the specifier shim once in the realm, through its first loader record ({@link claimLoaderOwner}). */
 export function installLegacyPiSpecifierShim(): void {
+	loaderOwner.installLegacyPiSpecifierShim();
+}
+
+function installShimAsOwner(): void {
 	if (isLegacyPiSpecifierShimInstalled) {
 		return;
 	}

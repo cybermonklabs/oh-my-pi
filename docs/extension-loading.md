@@ -335,6 +335,7 @@ If export is not a function, that path fails with a structured error and loading
 - Within each context, imports, re-exports and owned `require()` calls share one source record per graph file. Different canonical entries and default reloads use separate source records, including shared helpers and package dependencies.
 - A default reload reads edited source without replacing the entry's `reload: false` context. Default reloads re-evaluate reached package graph files and add separate records.
 - Each context keeps an immutable graph, module kinds, own/dependency classification and start rank. A process-wide counter assigns the rank before graph preparation.
+- One copy of the loader owns every context in a JavaScript realm (the main thread, or one Worker). A source-link install can evaluate a second copy of `legacy-pi-compat.ts`, its `src/` file, beside the host bundle's copy. The first copy to evaluate claims a `globalThis` slot under `Symbol.for("omp.legacyPiLoader.owner")`, and a later copy passes each `loadLegacyPiModule()`, `installLegacyPiSpecifierShim()` and `ensureGraphCommonJsRequireRegistered()` call to it before doing any work of its own. Both copies therefore use one rank counter, one `reload: false` memo, one set of contexts and one set of `onLoad` hooks, and the six `__ompLegacyPi*` global bridges keep the first copy's functions. Each copy keeps its own parse and resolution caches.
 
 ### Keys and diagnostics
 
