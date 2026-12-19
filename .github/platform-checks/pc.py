@@ -15,9 +15,13 @@
   pc.py brief JUNIT        one console line for one leg's JUnit report
   pc.py verdict DIR        the verdict of one leg's results (DIR: meta.env, list.json,
                            junit.xml), then one line per test
-  pc.py report RESULTS BUILDS OUT
+  pc.py report RESULTS BUILDS OUT ARTIFACTS
                            the verdicts as markdown on stdout, plus OUT/summary.md,
-                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed
+                           OUT/verdicts.tsv, OUT/tests.tsv and OUT/artifacts.tsv (each leg and
+                           build record by artifact id, and whether the report read it); exit 1
+                           unless the run passed. ARTIFACTS: the status file artifacts.py fetch
+                           wrote for RESULTS and BUILDS. A leg is read only when its artifact
+                           was, and the archive it tested is the one its build record names
 
 Verdicts follow the PP109 classifier (scratch-pp109-run.sh), read from nextest's test list
 and JUnit report instead of libtest's text. Per tree, platform and user, over every repeat:
@@ -399,7 +403,65 @@ def group_results(results_dir, platform, tree, who, members, repeat, images):
     return runnable, ignored, reports, listed, cut, notes
 
 
-def report(results_dir, builds_dir, out_dir):
+def admit(results_dir, builds_dir, legs, builds, status_path):
+    """Which legs and build records the report reads: the rows of OUT/artifacts.tsv, (name, id,
+    digest, read, why), from the report job's artifact status (artifacts.py fetch). A build record
+    is read when its artifact was. A leg that listed its tests (list_exit 0) ran an archive, and is
+    read only when that archive (meta.env archive_id, from its build job's output) is the one its
+    build record names (build.env archive_id): the same run of the same build, never a leg of one
+    attempt beside the build of another. A leg that listed nothing gives no result to pair, and its
+    own record says why (the bash 5 check, no archive downloaded whole). A leg not read gets a
+    meta.env naming why (its folder, when its artifact was read, moves to .unpaired/), so the
+    report reads it as a leg that left no results; a build record not read is no build record."""
+    status = None
+    try:
+        lines = Path(status_path).read_text(encoding="utf-8").splitlines()
+        head = lines[0].split("\t")
+        status = {r.get("name"): r for r in (dict(zip(head, l.split("\t"))) for l in lines[1:] if l)}
+    except (OSError, IndexError, UnicodeDecodeError):
+        pass
+
+    def got(name):
+        if status is None:
+            return {}, f"the report job's artifact status ({status_path}) could not be read"
+        r = status.get(name)
+        if r is None:
+            return {}, "no step of this attempt uploads it"
+        if r.get("status") != "read":
+            return r, f"its artifact was not read ({r.get('status')}: {r.get('why')})"
+        return r, ""
+
+    rows, archive = [], {}
+    for b in builds:
+        name = f"pc-build-{b['platform']}-{b['tree']}"
+        r, why = got(name)
+        if not why:
+            archive[(b["platform"], b["tree"])] = read_kv(Path(builds_dir) / name / "build.env").get("archive_id", "")
+        rows.append((name, r.get("id", ""), r.get("digest", ""), "no" if why else "yes", why))
+    for leg in legs:
+        p, tree, who, n = leg["platform"], leg["tree"], leg["who"], leg["leg"]
+        name = f"pc-results-{p}-{tree}-{who}-{n}"
+        d = Path(results_dir) / name
+        r, why = got(name)
+        if not why:
+            meta = read_kv(d / "meta.env")
+            tested, built = meta.get("archive_id", ""), archive.get((p, leg["build"]))
+            if meta.get("list_exit") == "0" and built is None:
+                why = f"its build record (pc-build-{p}-{leg['build']}) was not read, so the archive it tested is paired with no build"
+            elif meta.get("list_exit") == "0" and (not tested or tested != built):
+                why = f"it tested archive {tested or '(none recorded)'}, and the build record read names archive {built or '(none)'}"
+        if why:
+            if d.exists():
+                (Path(results_dir) / ".unpaired").mkdir(exist_ok=True)
+                os.replace(d, Path(results_dir) / ".unpaired" / name)
+            d.mkdir(parents=True)
+            (d / "meta.env").write_text(f"platform={p}\ntree={tree}\nwho={who}\nleg={n}\noffset={leg['offset']}\ncount={leg['count']}\n"
+                                        f"partition={leg.get('partition', 1)}/{leg.get('partitions', 1)}\nnote={why}\n", encoding="utf-8")
+        rows.append((name, r.get("id", ""), r.get("digest", ""), "no" if why else "yes", why))
+    return rows
+
+
+def report(results_dir, builds_dir, out_dir, artifacts_status):
     env = os.environ
     repeat = int(env["PC_REPEAT"])
     legs = json.loads(env["PC_LEGS_JSON"])
@@ -410,6 +472,7 @@ def report(results_dir, builds_dir, out_dir):
     out_dir.mkdir(parents=True, exist_ok=True)
     md = []
     ok = True
+    admitted = admit(results_dir, builds_dir, legs, builds, artifacts_status)
 
     md.append("## Commits")
     md.append("")
@@ -545,6 +608,16 @@ def report(results_dir, builds_dir, out_dir):
         md.extend(head_only + plant_lines)
         md.append("")
 
+    unread = [r for r in admitted if r[3] != "yes"]
+    if unread:
+        ok = False
+    md.append("## Artifacts")
+    md.append("")
+    md.append(f"{len(admitted) - len(unread)} of {len(admitted)} legs and build records read, each by its artifact id "
+              "(artifacts.tsv)" + (":" if unread else "."))
+    md.extend(f"- {r[0]} not read: {r[4]}" for r in unread)
+    md.append("")
+
     md.append("Run conclusion: " + ("PASS: head" + (" and base" if env.get("PC_BASE") else "") + " passed everywhere"
                                     + (", and every plant was caught." if caught else ".")
                                     if ok else "not PASS (see the verdicts and comparisons above)."))
@@ -556,6 +629,10 @@ def report(results_dir, builds_dir, out_dir):
         f.write("platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n")
         for r in test_rows:
             f.write("\t".join(str(x) for x in r) + "\n")
+    with open(out_dir / "artifacts.tsv", "w", encoding="utf-8") as f:
+        f.write("name\tid\tdigest\tread\twhy\n")
+        for r in admitted:
+            f.write("\t".join(x.replace("\t", " ") for x in r) + "\n")
     text = "\n".join(md) + "\n"
     (out_dir / "summary.md").write_text(text, encoding="utf-8")
     sys.stdout.write(text)
@@ -880,8 +957,79 @@ def scope_selftest():
     return int(bad)
 
 
+def admit_selftest():
+    """The report reads a leg only with its artifact read and the archive it tested the one its
+    build record names: a leg of another build, a build record or a leg not read, or no artifact
+    status at all, reads UNKNOWN with the reason, never PASS."""
+    import contextlib
+    import io
+    head = "a" * 40
+    leg = {"platform": "macos", "tree": "head", "build": "head", "who": "user", "leg": 1, "offset": 0, "count": 1,
+           "partition": 1, "partitions": 1}
+    env = {"PC_REPEAT": "1", "PC_LEGS_JSON": json.dumps([leg]), "PC_BUILDS_JSON": json.dumps([{"platform": "macos", "tree": "head"}]),
+           "PC_HEAD": head, "PC_BASE": "", "PC_PLANT": "", "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_LEGS": "1",
+           "PC_RETRIES": "0", "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false"}
+    rl, rb = "pc-results-macos-head-user-1", "pc-build-macos-head"
+
+    def run(tested="17", built="17", status=None, meta=None):
+        status = {rl: "read", rb: "read"} if status is None else status
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            f = d / "a" / rl
+            f.mkdir(parents=True)
+            (f / "meta.env").write_text(meta or f"platform=macos\ntree=head\nwho=user\nleg=1\noffset=0\ncount=1\npartition=1/1\nlist_exit=0\n"
+                                        f"archive_id={tested}\n", encoding="utf-8")
+            (f / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                "a::x": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+            (f / "junit.xml").write_bytes(_junit([[("pi-shell", "a::x", "pass")]]))
+            (d / "a" / rb).mkdir()
+            (d / "a" / rb / "build.env").write_text(f"sha={head}\nexit=0\nseconds=1\nimage=macos15/1\narchive_id={built}\n", encoding="utf-8")
+            st = d / "status.tsv"
+            if status != "missing":
+                st.write_text("name\tid\tdigest\tstatus\twhy\n" + "".join(
+                    f"{n}\t{i}\tsha256:{i}\t{s}\t{'its zip fails its own check at run.log' if s == 'unread' else 'x'}\n"
+                    for (n, s), i in zip(status.items(), (1, 2))), encoding="utf-8")
+            kept = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = report(d / "a", d / "a", d / "out", st)
+            finally:
+                for k, v in kept.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+            verdict = (d / "out" / "verdicts.tsv").read_text(encoding="utf-8").splitlines()[1].split("\t")[3]
+            arts = [l.split("\t") for l in (d / "out" / "artifacts.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+            return code, verdict, {a[0]: (a[1], a[3]) for a in arts}
+
+    rows = [
+        ("a leg that tested its build's archive", run(), (0, "PASS", {rb: ("2", "yes"), rl: ("1", "yes")})),
+        ("a leg that tested another archive than its build record's", run(tested="16"),
+         (1, "UNKNOWN", "it tested archive 16, and the build record read names archive 17", {rb: ("2", "yes"), rl: ("1", "no")})),
+        ("a leg that recorded no archive", run(tested=""),
+         (1, "UNKNOWN", "it tested archive (none recorded)", {rb: ("2", "yes"), rl: ("1", "no")})),
+        ("a build record not read", run(status={rl: "read", rb: "unread"}),
+         (1, "UNKNOWN", "its build record (pc-build-macos-head) was not read", {rb: ("2", "no"), rl: ("1", "no")})),
+        ("a leg whose artifact was not read", run(status={rl: "unread", rb: "read"}),
+         (1, "UNKNOWN", "its artifact was not read (unread: its zip fails its own check at run.log)", {rb: ("2", "yes"), rl: ("1", "no")})),
+        ("a leg the re-run uploaded none of", run(status={rl: "not uploaded", rb: "read"}),
+         (1, "UNKNOWN", "its artifact was not read (not uploaded", {rb: ("2", "yes"), rl: ("1", "no")})),
+        ("no artifact status", run(status="missing"),
+         (1, "UNKNOWN", "artifact status", {rb: ("", "no"), rl: ("", "no")})),
+        # The bash 5 check's own record (no list, no archive id): its reason stands, not a pairing's.
+        ("a leg that listed nothing keeps its own record", run(meta="platform=macos\ntree=head\nwho=user\nleg=1\noffset=0\ncount=1\n"
+                                                               "partition=1/1\nnote=no bash 5 on this macOS leg: x\n"),
+         (1, "UNKNOWN", "(leg 1: no bash 5 on this macOS leg: x)", {rb: ("2", "yes"), rl: ("1", "yes")})),
+    ]
+    bad = 0
+    for name, (code, verdict, arts), want in rows:
+        ok = (code, verdict.split(" ", 1)[0], arts) == (want[0], want[1], want[-1]) and (len(want) == 3 or want[2] in verdict)
+        bad |= not ok
+        print(f"{'OK      ' if ok else 'MISMATCH'} artifacts: {name}: exit {code}, {verdict}, {arts}")
+    return int(bad)
+
+
 def selftest():
-    bad = classifier_selftest() | scope_selftest() | partition_selftest()
+    bad = classifier_selftest() | scope_selftest() | partition_selftest() | admit_selftest()
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")
@@ -905,8 +1053,8 @@ def main(argv):
     if cmd == "verdict" and len(argv) == 3:
         verdict(argv[2])
         return 0
-    if cmd == "report" and len(argv) == 5:
-        return report(argv[2], argv[3], argv[4])
+    if cmd == "report" and len(argv) == 6:
+        return report(argv[2], argv[3], argv[4], argv[5])
     print(__doc__, file=sys.stderr)
     return 2
 

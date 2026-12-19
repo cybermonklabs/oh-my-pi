@@ -698,7 +698,7 @@ jobs:
       # here is named here even where this row failed at the cut before. A
       # step that wrote no file, or whose file has no end line, reads UNKNOWN
       # there. It runs last, after both steps that write one.
-      - name: The findings the summary compares with the previous cut's
+      - name: Upload sc-findings-rust-test${{ inputs.control && '-cold' || '' }}
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -885,7 +885,7 @@ jobs:
           if-no-files-found: warn
       # As in rust_test: what each step of this job found, which the summary
       # compares with the previous cut's finding by finding.
-      - name: The findings the summary compares with the previous cut's
+      - name: Upload sc-findings-rust-test-macos${{ inputs.control && '-cold' || '' }}
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

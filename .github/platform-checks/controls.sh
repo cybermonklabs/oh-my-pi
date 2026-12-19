@@ -20,7 +20,7 @@ row() { # NAME WANT-PREFIX WHO COUNT RETRIES FILTER [LEG-DEADLINE-SECONDS [TIME-
 	n=$((n + 1))
 	rm -rf "$PC/results"
 	mkdir -p "$PC/results"
-	PC_PLATFORM=ubuntu PC_TREE=head PC_WHO=$3 PC_LEG=1 PC_OFFSET=0 PC_COUNT=$4 PC_RETRIES=$5 \
+	PC_PLATFORM=ubuntu PC_TREE=head PC_WHO=$3 PC_LEG=1 PC_OFFSET=0 PC_COUNT=$4 PC_RETRIES=$5 PC_ARCHIVE_ID=${archive_id-fixture} \
 		PC_FILTER=$6 PC_TIMEOUT_MINUTES=${8:-2} PC_SLOW_PERIOD=1s PC_GRACE=1s PC_LEG_DEADLINE=${7:-600} \
 		bash "$here/leg.sh" > "$PC/logs/control-$n.console" 2>&1
 	got=$("$PY" "$here/pc.py" verdict "$PC/results")
@@ -55,6 +55,8 @@ row "a filter that selects only an ignored test" \
 	"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored=1" user 1 0 'test(=tests::ignored_one)'
 row "a filter that selects nothing" \
 	"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored=0" user 1 0 'test(=no_such_test)'
+# A leg whose archive did not download whole (no id recorded) runs nothing, whatever lies there.
+archive_id='' row "a leg with no whole archive download" "UNKNOWN (no test list" user 1 0 'all()'
 rm -f "$PC_FIXTURE_MARK"
 row "a test that passes only on the retry" "FLAKY (1 passed only on a retry: pc-fixture tests::flaky_once)" user 1 1 \
 	'test(=tests::flaky_once)'

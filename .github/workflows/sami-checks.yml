@@ -154,7 +154,11 @@
 # seen: the comparison's own control.
 # Artifacts: sc-report (summary.md, verdict.json, and results.json, each unit's result, which the
 # next cut's summary compares with), sc-res-<job> (each unit's result and log), sc-build, and the
-# platform checks' own (pc-report, pc-results-*, pc-build-*).
+# platform checks' own (pc-report, pc-results-*, pc-build-*). A re-run of failed jobs keeps every
+# attempt's artifacts under the same names, so the summary reads each from the latest run of the
+# step that uploads it, named `Upload <artifact name>` (an earlier attempt's only when its job did
+# not run again), and the platform legs exactly by the ids the platform report read
+# (.github/platform-checks/artifacts.py).
 # Known failures: .github/sami-checks/known-failures.txt names tests that fail on every tree for a
 # reason the tree does not own yet; the summary shows each failure KNOWN (with the reason) or NEW, a
 # unit whose only failures are known reads KNOWN unless a test in it skipped itself and passed as no
@@ -208,8 +212,9 @@
 # exception is on paper only: the platforms job grants actions: write, because GitHub checks the
 # called platform-checks.yml's cache-prune job against it before the run starts; that job runs only
 # on a dispatch of platform-checks.yml itself, so no job of this workflow ever holds the grant.
-# The summary job holds actions: read, with which it finds the previous cut's run and downloads its
-# sc-report (sc.py previous-report); the repository is public, so it reads nothing private.
+# The summary job holds actions: read, with which it lists this run's jobs and artifacts and
+# downloads them, and finds the previous cut's run and downloads its sc-report (sc.py
+# previous-report); the repository is public, so it reads nothing private.
 name: sami checks
 
 # A dispatch's title ends with its request_id, which `legion gh` sends and finds this run by after
@@ -313,6 +318,7 @@ jobs:
       seed_control: ${{ steps.plan.outputs.seed_control }}
     steps:
       # .github/workflows: the plan reads each job's needs: from sami-checks.yml.
+      # .github/platform-checks: the selftest reads a re-run's artifacts with artifacts.py.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
@@ -325,6 +331,7 @@ jobs:
             .github/sami-checks
             .github/sami
             .github/workflows
+            .github/platform-checks
       - name: Controls of the counters, the plan and the summary (hand-made inputs)
         run: python3 tool/.github/sami-checks/sc.py selftest
       # The release this candidate carries: the newest `sami release CutN` commit in its history
@@ -457,7 +464,8 @@ jobs:
           # As long as GitHub lets a job be re-run: a re-run of rust_test reads them again.
           retention-days: 30
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: sc-build
@@ -573,7 +581,8 @@ jobs:
         run: tar --zstd -xf "$SC/archive/tests.tar.zst" -C "$GITHUB_WORKSPACE" && du -sh "$CARGO_TARGET_DIR"
       - name: Tests
         run: bash tool/.github/sami-checks/set.sh "${{ matrix.who }}" "${{ matrix.shard }}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-${{ matrix.name }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}
         with:
           name: sc-res-${{ matrix.name }}
@@ -621,7 +630,8 @@ jobs:
           # check_folded_sources' tests run their host half where names fold (host.sh's /mnt/sc-fold).
           SC_FOLDED: 'test(/::a_source_whose_name_folds_to_the_backup_is_not_/)'
         run: bash tool/.github/sami-checks/nextest.sh builtins pi-builtins "${{ matrix.who }}" 'package(pi-builtins)'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-${{ matrix.name }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}
         with:
           name: sc-res-${{ matrix.name }}
@@ -668,7 +678,8 @@ jobs:
         run: |
           bash tool/.github/sami-checks/nextest.sh workspace "part ${{ matrix.part }}/${{ needs.plan.outputs.workspace_parts }}" "${{ matrix.who }}" \
             'not (package(pi-shell) | package(pi-builtins))' "count:${{ matrix.part }}/${{ needs.plan.outputs.workspace_parts }}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-${{ matrix.name }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}
         with:
           name: sc-res-${{ matrix.name }}
@@ -710,7 +721,8 @@ jobs:
         run: bash tool/.github/sami-checks/ts.sh webmcp-probe
       - name: Tests
         run: bash tool/.github/sami-checks/ts.sh small
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-ts-small
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'ts-small' }}
         with:
           name: sc-res-ts-small
@@ -755,7 +767,8 @@ jobs:
         run: bash tool/.github/sami-checks/bun.sh chrome
       - name: Tests
         run: bash tool/.github/sami-checks/ts.sh ca "${{ matrix.shard }}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-${{ matrix.name }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}
         with:
           name: sc-res-${{ matrix.name }}
@@ -786,7 +799,8 @@ jobs:
         run: bun install --frozen-lockfile
       - name: check:ts
         run: bash tool/.github/sami-checks/ts.sh checkts
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-checkts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'checkts' }}
         with:
           name: sc-res-checkts
@@ -973,7 +987,7 @@ jobs:
         run: |
           mkdir -p "$(dirname "$SAMI_FINDINGS")"
           bash tool/.github/sami/rust-test-listings-drift.sh "$SC/early-listings" "$SC/bazel-listings"
-      - name: The findings the summary compares with the previous cut's
+      - name: Upload sc-findings-rust-test-drift
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1071,7 +1085,7 @@ jobs:
         run: |
           mkdir -p "$(dirname "$SAMI_FINDINGS")"
           bash tool/.github/sami/rust-test-results-compare.sh "$SC/cold" "$SC/seeded" tool/.github/sami/rust-test-known-failures.txt
-      - name: The findings the summary compares with the previous cut's
+      - name: Upload sc-findings-rust-test-compare
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1089,8 +1103,9 @@ jobs:
     # The most the called workflow may ask. GitHub checks each called job's permissions against
     # these before the run starts, whether or not the job runs, and platform-checks.yml's
     # cache-prune job asks for actions: write. That job runs only on a dispatch of
-    # platform-checks.yml itself, so in this workflow no job holds actions: write; every other
-    # called job asks only for contents: read.
+    # platform-checks.yml itself, so in this workflow no job holds actions: write; the report job
+    # asks for actions: read (it lists and downloads this run's artifacts), and every other called
+    # job only for contents: read.
     permissions:
       actions: write
       contents: read
@@ -1137,7 +1152,8 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       - name: Clippy, then its control
         run: bash tool/.github/sami-checks/clippy.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-clippy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'clippy' }}
         with:
           name: sc-res-clippy
@@ -1181,49 +1197,48 @@ jobs:
           path: tool
           persist-credentials: false
           # .github/sami: the rustfmt row's units are the workspaces its rust-test-cargo-workspaces.txt lists.
+          # .github/platform-checks: artifacts.py reads every artifact below, and pc.py's report format.
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+            .github/platform-checks
+      # Every artifact the summary reads, as a re-run of failed jobs leaves them: each from the latest
+      # run of the step that uploads it (named `Upload <artifact name>`), by id, its digest checked,
+      # unpacked whole into a staging folder or not at all (.github/platform-checks/artifacts.py). A
+      # job whose latest run uploaded none leaves its units unread (UNKNOWN), never an earlier
+      # attempt's result standing in. This step lists this attempt's jobs and the run's artifacts;
+      # when it fails, nothing below reads anything, and every unit reads UNKNOWN.
+      - name: This run's jobs and artifacts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tool/.github/platform-checks/artifacts.py list "$SC/listing"
       # Each artifact lands in a folder of its own name (no merge), so no job's files replace another's.
       - name: Results
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: sc-res-*
-          path: ${{ github.workspace }}/sc/results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tool/.github/platform-checks/artifacts.py fetch "$SC/listing" "$SC/results" "$SC/fetched-results.tsv" 'sc-res-*'
       # The build record and the platform artifacts exist only when their job ran.
       - name: Build record
         if: contains(fromJSON(needs.plan.outputs.jobs), 'build')
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-build
-          path: ${{ github.workspace }}/sc/build
-      # The platform checks' report, each leg's record and JUnit report (for its times), and each
-      # build's record and log (an UNKNOWN names a failed build's first compiler error).
-      - name: Platform report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tool/.github/platform-checks/artifacts.py fetch "$SC/listing" "$SC/build" "$SC/fetched-build.tsv" --merge sc-build
+      # The platform checks' report (by the rule), then exactly the legs and build records its
+      # artifacts.tsv says the report read, by id and digest: each leg's record and JUnit report (its
+      # times and retries) come from the artifact the report's verdict came from, never another
+      # attempt's, and each build's record and log (an UNKNOWN names a failed build's first compiler
+      # error). sc.py platforms holds the rows to those legs.
+      - name: Platform report, legs and builds
         if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pc-report
-          path: ${{ github.workspace }}/sc/pc
-      - name: Platform legs
-        if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: pc-results-*
-          merge-multiple: true
-          path: ${{ github.workspace }}/sc/pc
-      - name: Platform builds
-        if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: pc-build-*
-          merge-multiple: true
-          path: ${{ github.workspace }}/sc/pc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tool/.github/platform-checks/artifacts.py fetch "$SC/listing" "$SC/pc" "$SC/fetched-pc-report.tsv" --merge pc-report
+          python3 tool/.github/platform-checks/artifacts.py fetch-ids "$SC/listing" "$SC/pc" "$SC/fetched-pc.tsv" "$SC/pc/pc-report/artifacts.tsv" --merge
       # What each step of the Rust rows' jobs found (.github/sami/findings.sh), each job's artifact
       # in a folder of its own name: the summary reads them as units of those rows (sc.py
       # rust-findings) and compares each finding with the previous cut's, since a Rust row's verdict
@@ -1231,10 +1246,9 @@ jobs:
       # download error.
       - name: The Rust rows' findings
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: sc-findings-*
-          path: ${{ github.workspace }}/sc/findings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tool/.github/platform-checks/artifacts.py fetch "$SC/listing" "$SC/findings" "$SC/fetched-findings.tsv" 'sc-findings-*'
 
       # The report the summary compares this run's failures with (first seen at this cut): the
       # sc-report of the run the dispatch input `previous` names, else of the newest completed run on
@@ -1277,7 +1291,7 @@ jobs:
           # The control `silent=platforms`: the platform results are not read, so both rows must be UNKNOWN.
           # A run whose rows are neither platform's has no platform report to read.
           if [ -n "$SC_PLATFORMS" ] && [ "$SC_SILENT" != platforms ]; then
-            python3 tool/.github/sami-checks/sc.py platforms "$SC/pc" "$SC/results/sc-res-platforms" ||
+            python3 tool/.github/sami-checks/sc.py platforms "$SC/pc" "$SC/fetched-pc.tsv" "$SC/results/sc-res-platforms" ||
               echo "::error::the platform report reader failed, so the platform rows read UNKNOWN"
           fi
           # The Rust rows' findings as unit results, which the summary reads with every other
@@ -1354,7 +1368,8 @@ jobs:
           mkdir -p "$SC/res"
           python3 tool/.github/sami-checks/sc.py skip-forms tree tool/.github/sami-checks/skip-forms-not-markers.txt > "$SC/res/skip-forms.json"
           python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], r["note"]); [print(f) for f in r["failures"]]; sys.exit(r["status"] != "PASS")' "$SC/res/skip-forms.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-skip-forms
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'skip-forms' }}
         with:
           name: sc-res-skip-forms
@@ -1389,7 +1404,8 @@ jobs:
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/docs.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-docs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'docs' }}
         with:
           name: sc-res-docs
@@ -1425,7 +1441,8 @@ jobs:
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/changelog.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-changelog
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'changelog' }}
         with:
           name: sc-res-changelog
@@ -1468,7 +1485,8 @@ jobs:
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/rustfmt.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-rustfmt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'rustfmt' }}
         with:
           name: sc-res-rustfmt
@@ -1505,7 +1523,8 @@ jobs:
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/membench.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-membench
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'membench' }}
         with:
           name: sc-res-membench
@@ -1547,7 +1566,8 @@ jobs:
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/builtins-lint.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-builtins-lint
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'builtins-lint' }}
         with:
           name: sc-res-builtins-lint
@@ -1582,7 +1602,8 @@ jobs:
         env:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
         run: bash tool/.github/sami-checks/bazel-lock.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-res-bazel-lock
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'bazel-lock' }}
         with:
           name: sc-res-bazel-lock

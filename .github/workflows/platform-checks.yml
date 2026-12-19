@@ -33,6 +33,15 @@
 # uploaded only after the scan step finds no private key, token shape or value of this run's
 # own token in it. pc-archive-* holds the built tests for the test legs and expires after a day.
 #
+# Re-runs. A re-run of failed jobs uploads a job's artifacts again under the same names, and the
+# run keeps every attempt's. The report reads each leg and build record from the latest run of the
+# step that uploads it (each such step is named `Upload <artifact name>`), by id, its digest
+# checked, unpacked whole or not at all (.github/platform-checks/artifacts.py); an earlier
+# attempt's only when its job did not run again. A leg tests its build's archive by the id the
+# build job gave, records that id, and is read only beside the build record naming the same id.
+# pc-report's artifacts.tsv names every leg and build record by id and whether the report read it,
+# and the sami checks summary reads exactly those.
+#
 # How it is fast. Each tree (head, base, head plus the plant) is built once per platform by
 # `cargo nextest archive`; the test legs (user, root, repeats) run that archive and build
 # nothing. The plant is built in the head job on the head's target directory, so cargo
@@ -61,12 +70,15 @@
 #
 # Security boundary. These jobs run member code: build scripts, proc macros and tests. They
 # run on disposable GitHub-hosted runners with no secrets, no environment and no broker; the
-# token can only read the repository (permissions: contents: read), and every checkout drops
+# token can only read the repository (permissions: contents: read; the report job, which runs no
+# member code, also lists and downloads this run's artifacts with actions: read), and every checkout drops
 # it (persist-credentials: false) before member code runs. Publishing and anything privileged
 # stays outside this workflow. Member code can still reach the job's own runtime token (the
 # runner gives passwordless sudo), so a hostile member could write this ref's cargo cache from
 # a build job, which the release refs never read, or upload a forged results artifact under
-# another leg's name before that leg does. The log scan detects leaks; it does not contain them.
+# another leg's name. The report reads only the one artifact created while that leg's own upload
+# step ran, so a forgery can leave that leg unread, never stand in for it. The log scan detects
+# leaks; it does not contain them.
 # A dispatch runs only from the ref platform-checks (the plan job refuses any other), so its
 # caches never share a scope with the release refs.
 #
@@ -236,6 +248,8 @@ jobs:
           persist-credentials: false
       - name: Controls of the classifier and the scan (hand-made inputs)
         run: python3 .github/platform-checks/pc.py selftest
+      - name: Controls of the artifact reading (hand-made inputs, and run 50396815102's listings)
+        run: python3 .github/platform-checks/artifacts.py selftest
       # Every run but a push of this tool checks its inputs, so a dispatch with an empty head fails
       # here and never reads as the controls' green run.
       - name: Inputs
@@ -363,40 +377,47 @@ jobs:
     runs-on: ubuntu-24.04
     cache-mode: none
     timeout-minutes: 15
+    # actions: read lists this run's jobs and artifacts and downloads the legs' and builds' (the
+    # step "Leg results and build records"); this job runs no member code.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Each artifact's root holds one folder named after it, so merging them keeps them apart
-      # (download-artifact puts a single match straight into `path`).
-      - name: Leg results
+      # A re-run of failed jobs uploads a leg's or a build's artifact again under the same name, and
+      # the run keeps every attempt's. artifacts.py reads each from the latest run of the step that
+      # uploads it, by id, its digest checked, unpacked whole into a staging folder or not at all; a
+      # leg or build whose latest run uploaded none is not read, never an earlier attempt's. Each
+      # artifact's root holds one folder named after it, so merging them keeps them apart. The
+      # status file names each artifact's id, or why it was not read, for pc.py report.
+      - name: Leg results and build records
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: pc-results-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/results
-      - name: Build records
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: pc-build-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/platform-checks/artifacts.py list "$RUNNER_TEMP/listing" || true
+          python3 .github/platform-checks/artifacts.py fetch "$RUNNER_TEMP/listing" "$RUNNER_TEMP/artifacts" \
+            "$RUNNER_TEMP/artifacts.tsv" --merge 'pc-results-*' 'pc-build-*'
+      # The report reads a leg only when its artifact was read and the archive it tested is the one
+      # its build record names (pc.py admit), and writes pc-report/artifacts.tsv: each leg and build
+      # record by id, which the sami checks summary then reads exactly.
       - name: Verdicts
         env:
           PC_LEGS_JSON: ${{ needs.plan.outputs.legs }}
           PC_BUILDS_JSON: ${{ needs.plan.outputs.builds }}
           PC_PLANT_TREE: ${{ needs.plan.outputs.plant_tree }}
         run: |
-          python3 .github/platform-checks/pc.py report "$RUNNER_TEMP/results" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/report/pc-report" >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/platform-checks/pc.py report "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/report/pc-report" \
+            "$RUNNER_TEMP/artifacts.tsv" >> "$GITHUB_STEP_SUMMARY"
       - name: Scan the report
         id: scan
         if: always()
         env:
           PC_SCAN_TOKEN: ${{ github.token }}
         run: python3 .github/platform-checks/pc.py scan "$RUNNER_TEMP/report"
-      - name: Report
+      - name: Upload pc-report
         if: always() && steps.scan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

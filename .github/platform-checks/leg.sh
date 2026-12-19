@@ -31,6 +31,9 @@ export PI_VFS_TEST_KERNEL=$kernel
 	echo "pi_test_real_bash=${PI_TEST_REAL_BASH:-unset}"
 	if [ -n "${PI_TEST_REAL_BASH:-}" ]; then echo "pi_test_real_bash_version=$("$PI_TEST_REAL_BASH" --version | head -n 1)"; fi
 	echo "pi_vfs_test_kernel=${kernel:-unset}"
+	# The archive artifact this leg tests: its build job's id, set only when the download (its digest
+	# checked) succeeded. The report pairs it with the build record's archive_id.
+	echo "archive_id=${PC_ARCHIVE_ID:-}"
 } > "$meta"
 fail() {
 	echo "note=$*" >> "$meta"
@@ -40,6 +43,7 @@ fail() {
 [ -n "$kernel" ] || fail "no kernel name for platform $PC_PLATFORM, so pi-shell's FIFO read-open test would check nothing"
 
 archive=$PC/archive/$PC_TREE.tar.zst
+[ -n "${PC_ARCHIVE_ID:-}" ] || fail "no archive of $PC_TREE downloaded whole: its build uploaded none, or the download or its digest check failed"
 [ -s "$archive" ] || fail "no archive of $PC_TREE: its build failed or did not run"
 nx=$(command -v cargo-nextest) || fail "cargo-nextest is not installed"
 echo "nextest=$("$nx" nextest --version | head -n 1)" >> "$meta"

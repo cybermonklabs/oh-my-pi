@@ -15,7 +15,8 @@
                                            (METADATA: `cargo metadata --no-deps`) that it did not lint named UNKNOWN
   sc.py clippy-baseline LOG CRATE DIR METADATA   one crate's findings as clippy-baseline.txt lines (to regenerate it);
                                            a crate not linted whole keeps its baseline lines
-  sc.py platforms PC OUT                   one result per platform from platform-checks' pc-report under PC
+  sc.py platforms PC FETCHED OUT           one result per platform from platform-checks' pc-report under PC, held to the
+                                           legs its artifacts.tsv says it read (FETCHED: artifacts.py fetch-ids' status)
   sc.py summary RESULTS BUILD [KNOWN]      the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
                                            a row SC_ROWS does not name reads NOT RUN; exit 0 when every row that ran
                                            passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read
@@ -351,6 +352,34 @@ def workflow_jobs(path=WORKFLOW):
         needs = body.get("needs") or []
         out[job] = {"needs": [needs] if isinstance(needs, str) else list(needs), "if": str(body.get("if", ""))}
     return out
+
+
+# The artifacts the summary job and the platform report read by artifacts.py's rule (the patterns
+# their steps name), and the workflows whose steps upload them.
+RULE_READ = ("sc-res-*", "sc-build", "sc-findings-*", "pc-report", "pc-results-*", "pc-build-*")
+RULE_WORKFLOWS = ("sami-checks.yml", "sami-checks-gvisor.yml", "sami-rust-test.yml", "platform-checks.yml",
+                  "platform-checks-platform.yml")
+
+
+def unnamed_uploads(folder=os.path.dirname(WORKFLOW)):
+    """Each step of RULE_WORKFLOWS that uploads an artifact RULE_READ matches and is not named
+    `Upload <its artifact name>`, the name artifacts.py finds its latest upload by: `file job:
+    name`. Read with yq, as workflow_jobs reads."""
+    bad = []
+    for f in RULE_WORKFLOWS:
+        path = os.path.join(folder, f)
+        try:
+            jobs = json.loads(subprocess.run(["yq", "-o=json", ".jobs", path], capture_output=True, text=True, check=True).stdout)
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            bad.append(f"{f}: its jobs could not be read with yq: {e}")
+            continue
+        for job, body in (jobs or {}).items():
+            for step in body.get("steps") or ():
+                art = str((step.get("with") or {}).get("name", ""))
+                if str(step.get("uses", "")).startswith("actions/upload-artifact@") and any(fnmatch.fnmatchcase(art, p) for p in RULE_READ):
+                    if step.get("name") != f"Upload {art}":
+                        bad.append(f"{f} {job}: {step.get('name') or '(no name)'} uploads {art}")
+    return bad
 
 
 def plan_rows(selected, jobs):
@@ -1367,9 +1396,45 @@ def platform_results(pc_dir, commit):
     return out
 
 
-def cmd_platforms(pc_dir, out_dir):
+def platform_reading(pc_dir, fetched_path, commit):
+    """platform_results, held to the legs the report read. The report's artifacts.tsv names each leg
+    and build record by artifact id and says whether it read it; the summary job reads exactly those
+    ids (artifacts.py fetch-ids, whose status is FETCHED_PATH) into PC_DIR, so a head leg's times and
+    retries come from the artifact the report's verdict came from, never another attempt's. A
+    platform with a leg the report read that was not read here, a leg here the report did not read,
+    or no artifacts.tsv at all: a FAIL stays FAIL with no retry read (a failure then never reads
+    KNOWN from a retry of a leg the report did not judge), and any other verdict reads UNKNOWN."""
+    res = platform_results(pc_dir, commit)
+    tsvs = [os.path.join(dp, "artifacts.tsv") for dp, _, fs in os.walk(pc_dir) if "artifacts.tsv" in fs and "verdicts.tsv" in fs]
+    rows = read_tsv(tsvs[0]) if len(tsvs) == 1 else None
+    fetched = {r.get("name"): r for r in read_tsv(fetched_path) or ()}
+    here = set(os.listdir(pc_dir)) if os.path.isdir(pc_dir) else set()
+    for r in res:
+        legs = f"pc-results-{r['row']}-head-user-"
+        if rows is None:
+            why = [f"the platform checks' report names no artifacts it read ({len(tsvs)} artifacts.tsv found)"]
+        else:
+            mine = {x["name"]: x for x in rows if x.get("read") == "yes" and x.get("name", "").startswith(legs)}
+            why = [f"leg {n} (artifact {x.get('id')}), which the report read, was not read here: "
+                   + (f"{fetched[n].get('status')}: {fetched[n].get('why')}" if n in fetched else "the summary did not fetch it")
+                   for n, x in sorted(mine.items())
+                   if n not in here or fetched.get(n, {}).get("status") != "read" or fetched[n].get("id") != x.get("id")]
+            why += [f"leg {n} is here, and the report did not read it" for n in sorted(here)
+                    if n.startswith(legs) and n not in mine]
+        if not why:
+            continue
+        note = "; ".join(why)
+        if r["status"] == "FAIL":
+            r["retries"] = {}
+            r["note"] = "; ".join(x for x in (r["note"], note, "so no retry of a failure is read") if x)
+        else:
+            r["status"], r["note"] = "UNKNOWN", "; ".join(x for x in (r["note"], note) if x)
+    return res
+
+
+def cmd_platforms(pc_dir, fetched_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    for r in platform_results(pc_dir, os.environ.get("SC_COMMIT", "")):
+    for r in platform_reading(pc_dir, fetched_path, os.environ.get("SC_COMMIT", "")):
         json.dump(r, open(os.path.join(out_dir, f"{r['row']}.json"), "w", encoding="utf-8"))
         print(f"PLATFORM {r['row']} {r['status']}: {r['passed']} passed, {r['failed']} not passed {r['note']}")
 
@@ -2133,11 +2198,42 @@ def gh_api(path):
 PREVIOUS_RUNS = 30
 
 
+def artifact_rule():
+    """The platform checks' artifacts.py (the rule every artifact the summary reads follows), from
+    the checkout's .github/platform-checks."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(here, "..", "platform-checks"))
+    import artifacts
+    return artifacts
+
+
+def api_pages(api, path, key):
+    """Every entry of KEY over the pages of `gh api PATH&page=N`; ValueError when they are fewer than
+    the total_count the API gives."""
+    out, total, page = [], None, 1
+    while True:
+        got = json.loads(api(f"{path}&page={page}"))
+        total, entries = got.get("total_count"), got.get(key) or []
+        out += entries
+        if not entries or total is None or len(out) >= total:
+            break
+        page += 1
+    if total is None or len(out) != total:
+        raise ValueError(f"gh api {path} gave {len(out)} {key} of total_count {total}")
+    return out
+
+
 def previous_report(out_dir, api=gh_api):
     """sami-checks.yml's step before the summary: the previous cut's report, for "First seen at this
     cut". The run is the one the dispatch input `previous` names (SC_INPUT_PREVIOUS), else the newest
     completed sami-checks run on a push of release-candidate before this one (GITHUB_RUN_ID) whose
-    commit is not this run's (SC_COMMIT). The results.json and verdict.json of its sc-report go to
+    commit is not this run's (SC_COMMIT). Its sc-report is the one the upload step of the summary job
+    of the run's latest attempt made (artifacts.py select_upload: that step must have succeeded; an
+    earlier attempt's report only when that job did not run again), its zip's digest the one the API
+    gives, and its verdict.json's made_by naming that job run: the run's latest attempt, or an earlier
+    one whose summary job has the latest attempt's start time (the job was not run again). A report
+    from before made_by is read only from a run of one attempt. The results.json and verdict.json of
+    it go to
     OUT_DIR, beside about.json: {"run", "commit", "url", "from" (the words the summary names it by),
     "why"}. why is null when results.json was written, else why it could not be, and the summary then
     reads first seen UNKNOWN. When that run has no report (its sc-report expired, or its summary
@@ -2145,6 +2241,7 @@ def previous_report(out_dir, api=gh_api):
     between would read first seen here. API: `gh api`. Returns about."""
     import io
     import zipfile
+    import zlib
     os.makedirs(out_dir, exist_ok=True)
     about = {"run": None, "commit": None, "url": None, "from": None, "why": None}
 
@@ -2177,22 +2274,52 @@ def previous_report(out_dir, api=gh_api):
     except (RuntimeError, ValueError, KeyError, TypeError) as e:
         return done(f"the previous run could not be found: {e}"[:500])
     try:
-        arts = json.loads(api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name=sc-report&per_page=10"))["artifacts"]
-        live = [a for a in arts if a.get("name") == "sc-report" and not a.get("expired")]
-        if not live:
-            gone = [a for a in arts if a.get("name") == "sc-report"]
-            return done(f"run {run['id']}'s sc-report expired at {gone[0].get('expires_at')} (an sc-report is kept 30 days)" if gone
-                        else f"run {run['id']} has no sc-report artifact (its summary job uploaded none)")
-        data = api(f"repos/{repo}/actions/artifacts/{live[0]['id']}/zip")
+        arts = api_pages(api, f"repos/{repo}/actions/runs/{run['id']}/artifacts?name=sc-report&per_page=100", "artifacts")
+        arts = [a for a in arts if a.get("name") == "sc-report"]
+        if not arts:
+            return done(f"run {run['id']} has no sc-report artifact (its summary job uploaded none)")
+        jobs = api_pages(api, f"repos/{repo}/actions/runs/{run['id']}/attempts/{run.get('run_attempt') or 1}/jobs?per_page=100", "jobs")
+        art, status, why = artifact_rule().select_upload(jobs, arts, "sc-report", "summary")
+        if art is None:
+            expired = "has expired" in why
+            return done(f"run {run['id']}'s sc-report expired at {next(a.get('expires_at') for a in arts if a.get('expired'))} "
+                        "(an sc-report is kept 30 days)" if expired else f"run {run['id']}'s sc-report: {why}")
+        data = api(f"repos/{repo}/actions/artifacts/{art['id']}/zip")
+        got = "sha256:" + hashlib.sha256(data).hexdigest()
+        if got != art.get("digest"):
+            return done(f"run {run['id']}'s sc-report (artifact {art['id']}) has digest {got}, not {art.get('digest') or '(none given)'}")
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             names = set(z.namelist())
+            if z.testzip() is not None:
+                return done(f"run {run['id']}'s sc-report fails its zip's own check at {z.testzip()}")
             if "results.json" not in names:
                 return done(f"run {run['id']}'s sc-report holds no results.json (it holds {', '.join(sorted(names)) or 'nothing'})")
+            # The report is bound to the job run that made it, not only to the upload step's time: an
+            # upload step that succeeded and uploaded nothing leaves an earlier attempt's report the
+            # only one near it. verdict.json's made_by names the run and attempt that made the report.
+            # A job a re-run did not run again is listed in each later attempt with a new id and that
+            # attempt's number, but with the start time of the attempt that ran it (probe run
+            # 50475326613), so the job run is known by its start time.
+            made = (json.loads(z.read("verdict.json")) if "verdict.json" in names else {}).get("made_by")
+            latest = str(run.get("run_attempt") or 1)
+            if made:
+                if str(made.get("run")) != str(run["id"]):
+                    return done(f"run {run['id']}'s sc-report (artifact {art['id']}) was made by run {made.get('run')}, not run {run['id']}")
+                if str(made.get("attempt")) != latest:
+                    then = api_pages(api, f"repos/{repo}/actions/runs/{run['id']}/attempts/{made.get('attempt')}/jobs?per_page=100", "jobs")
+                    start = lambda js: next((j.get("started_at") for j in js if j.get("name") == "summary"), None)
+                    if start(then) is None or start(then) != start(jobs):
+                        return done(f"run {run['id']}'s sc-report (artifact {art['id']}) was made by attempt {made.get('attempt')}, and the "
+                                    f"summary job's latest run (attempt {latest}, started {start(jobs)}) is another, whose upload step "
+                                    "uploaded no report of its own")
+            elif latest != "1":
+                return done(f"run {run['id']}'s sc-report (artifact {art['id']}) does not say which attempt made it, and run "
+                            f"{run['id']} has {latest} attempts, so it can be an earlier attempt's")
             for name in ("verdict.json", "results.json"):
                 if name in names:
                     with open(os.path.join(out_dir, name), "wb") as f:
                         f.write(z.read(name))
-    except (RuntimeError, ValueError, KeyError, TypeError, OSError, zipfile.BadZipFile) as e:
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, ImportError, zipfile.BadZipFile, zlib.error) as e:
         return done(f"run {run['id']}'s sc-report could not be read: {e}"[:500])
     return done()
 
@@ -2666,7 +2793,11 @@ def cmd_summary(results_dir, build_dir, known_path=None):
               # First seen at this cut: the list of entries, or the string UNKNOWN (never an empty list)
               # when the previous cut's report could not be read, first_seen_why saying why.
               "first_seen": seen_record, "first_seen_against": prev_from, "first_seen_why": prev_why,
-              "first_seen_not_compared": blind, "plant_first_seen": plant_seen}
+              "first_seen_not_compared": blind, "plant_first_seen": plant_seen,
+              # The run and attempt that made this report: the next cut's previous-report reads it only
+              # when it is the attempt that run's summary job last ran in (a re-run's own report).
+              "made_by": ({"run": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+                          if os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_RUN_ATTEMPT") else None)}
     line = json.dumps(record, separators=(",", ":"))
     title_of = {k: t for t, k in ROWS + RUST_JOBS}
 
@@ -4075,6 +4206,15 @@ def selftest():
     check("summary exit: a summary that cannot be written keeps a fault at 1 and turns a pass into UNKNOWN, 2",
           full, {"fail": (1, "FAIL", True), "pass": (2, "UNKNOWN", True)})
     planted_exit({})
+    # The record names the run and attempt that made it (GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT), which the
+    # next cut's previous-report checks against the attempt the summary job last ran in.
+    made_verdict = os.path.join(d, "verdict-made-by.json")
+    with environ(SC_VERDICT=made_verdict, SC_RUST_TESTS="rust_test=success rust_test_macos=success",
+                 GITHUB_RUN_ID="5005", GITHUB_RUN_ATTEMPT="3"), contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        cmd_summary(res, build, known_file)
+    check("summary: the verdict names the run and attempt that made it", json.load(open(made_verdict)).get("made_by"),
+          {"run": "5005", "attempt": "3"})
     # The workflow's own Summary step (sami-checks.yml), run as the summary job runs it: `bash -e -o
     # pipefail` (its defaults.run.shell), through `sc.py summary`. The step ends with the summary's
     # exit, also when a command after the summary fails: a result that cannot be opened stops the
@@ -4581,6 +4721,108 @@ def selftest():
         g["nextest_attempts"] = kept
     check("a platform case with retry elements and no record", (r["status"], r["note"]),
           ("UNKNOWN", f"a flaky case has no recorded retry: {tn}"))
+    # A re-run of failed jobs, end to end: the summary job's artifact reading (artifacts.py: the
+    # report by the rule, then exactly the legs its artifacts.tsv names, by id) and platform_reading.
+    # Attempt 1's leg failed every retry and its report read FAIL; attempt 2 ran the leg again, and
+    # it passed on its retry. The report and the leg must come from one reading, never the earlier
+    # report beside the later leg (which would read KNOWN: the flaky entry, and a retry that passed).
+    am = artifact_rule()
+    open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    legname = "pc-results-macos-head-user-1"
+
+    def zipped_tree(files):
+        import zipfile
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            for n, t in files.items():
+                z.writestr(n, t)
+        return b.getvalue()
+
+    def leg_zip(cases):
+        suites = "".join(f'<testsuite name="pi-shell::zle_widgets_pty@stress-{i}">'
+                         f'<testcase classname="pi-shell::zle_widgets_pty" name="transposes" time="1">{c}</testcase>'
+                         '<testcase classname="pi-shell::zle_widgets_pty" name="other" time="1"/></testsuite>'
+                         for i, c in enumerate(cases))
+        return zipped_tree({f"{legname}/meta.env": "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n",
+                            f"{legname}/junit.xml": f"<testsuites>{suites}</testsuites>"})
+
+    def digest_of(b):
+        return "sha256:" + hashlib.sha256(b).hexdigest()
+
+    leg1, leg2 = leg_zip([failed_twice, failed_twice]), leg_zip([flaky_pass, ""])
+
+    def report_zip(leg_id, leg_digest):
+        return zipped_tree({
+            "pc-report/summary.md": f"| what | commit |\n|---|---|\n| head | `{commit}` |\n",
+            "pc-report/verdicts.tsv": "platform\ttree\tuser\tverdict\nmacos\thead\tuser\tFAIL (1 failed: x) run=4 ignored=0\n",
+            "pc-report/tests.tsv": "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+                                   "macos\thead\tuser\tpi-shell::zle_widgets_pty\ttransposes\tFAIL\t0/2\t0\t0\t0\t0\n"
+                                   "macos\thead\tuser\tpi-shell::zle_widgets_pty\tother\tPASS\t2/2\t0\t0\t0\t0\n",
+            "pc-report/artifacts.tsv": f"name\tid\tdigest\tread\twhy\n{legname}\t{leg_id}\t{leg_digest}\tyes\t\n"})
+
+    rep1 = report_zip(11, digest_of(leg1))
+    blobs = {11: leg1, 5: leg2, 12: rep1}
+    arts = [{"id": 11, "name": legname, "created_at": "2026-12-18T22:02:00Z", "digest": digest_of(leg1)},
+            {"id": 5, "name": legname, "created_at": "2026-12-18T22:32:00Z", "digest": digest_of(leg2)},
+            {"id": 12, "name": "pc-report", "created_at": "2026-12-18T22:06:00Z", "digest": digest_of(rep1)}]
+
+    def span(name, step, ok, start, end):
+        return {"name": name, "started_at": start, "completed_at": end,
+                "steps": [{"name": step, "conclusion": "success" if ok else "failure", "started_at": start, "completed_at": end}]}
+
+    leg_again = span("platforms / macos / test head user 1", f"Upload {legname}", True, "2026-12-18T22:31:58Z", "2026-12-18T22:32:00Z")
+    report_again_failed = span("platforms / report", "Upload pc-report", False, "2026-12-18T22:40:00Z", "2026-12-18T22:40:02Z")
+    report_kept = span("platforms / report", "Upload pc-report", True, "2026-12-18T22:05:58Z", "2026-12-18T22:06:00Z")
+
+    def rerun_reading(name, jobs, artifacts, plant=None):
+        pc = os.path.join(d, name, "pc")
+        with contextlib.redirect_stdout(io.StringIO()):
+            am.fetch(am.select(jobs, artifacts, ["pc-report"]), pc, os.path.join(d, name, "report.tsv"), True,
+                     lambda aid, path: open(path, "wb").write(blobs[aid]) and None)
+            named = am.read_tsv(os.path.join(pc, "pc-report", "artifacts.tsv")) or []
+            am.fetch(am.by_ids(artifacts, named), pc, os.path.join(d, name, "legs.tsv"), True,
+                     lambda aid, path: open(path, "wb").write(blobs[aid]) and None)
+        if plant:
+            plant(pc)
+        r = {x["row"]: x for x in platform_reading(pc, os.path.join(d, name, "legs.tsv"), commit)}["macos"]
+        json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+        return r, summary()
+
+    r, (rc, out) = rerun_reading("rr1", [leg_again, report_again_failed], arts)
+    check("a re-run whose report did not upload: the platform reads UNKNOWN, not the earlier report beside the re-run leg",
+          (r["status"], "pc-report) was not read" in r["note"], "| macOS: pi-shell, platform checks | **UNKNOWN** |" in out, rc),
+          ("UNKNOWN", True, True, 2))
+    r, (rc, out) = rerun_reading("rr2", [leg_again, report_kept], arts)
+    check("the summary reads the leg the report read, by id, not the newest of its name",
+          ([x["outcome"] for x in r["retries"].get(tn, [])], "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc),
+          (["fail", "fail"], True, 1))
+
+    def stale_leg(pc):
+        """The stale pairing a reader by name made: the re-run leg beside the report's own."""
+        import zipfile
+        os.makedirs(os.path.join(pc, legname[:-1] + "2"))
+        with zipfile.ZipFile(io.BytesIO(leg2)) as z:
+            for n in z.namelist():
+                write(os.path.relpath(os.path.join(pc, legname[:-1] + "2", os.path.basename(n)), d), z.read(n).decode())
+
+    r, (rc, out) = rerun_reading("rr3", [leg_again, report_kept], arts, plant=stale_leg)
+    check("a leg the report did not read, beside the report: FAIL stays FAIL, no retry read, never KNOWN",
+          (r["status"], r["retries"], "pc-results-macos-head-user-2 is here, and the report did not read it" in r["note"],
+           "| macOS: pi-shell, platform checks | **FAIL** |" in out, rc), ("FAIL", {}, True, True, 1))
+    arts_bad = [dict(a, digest="sha256:0") if a["id"] == 11 else a for a in arts]
+    r, (rc, out) = rerun_reading("rr4", [leg_again, report_kept], arts_bad)
+    check("a leg the report read that this run lists under another digest: not read, FAIL stays FAIL",
+          (r["status"], "which the report read, was not read here: unread: artifact 11 has digest sha256:0" in r["note"], rc), ("FAIL", True, 1))
+    # artifacts.py finds an artifact's latest upload by its step's name: every such step must carry it.
+    check("every step that uploads an artifact the summary or the platform report reads is named for it", unnamed_uploads(), [])
+    planted = os.path.join(d, "planted-workflows")
+    os.makedirs(planted)
+    for f in RULE_WORKFLOWS:
+        write(os.path.relpath(os.path.join(planted, f), d), "jobs:\n  a:\n    steps:\n"
+              "      - uses: actions/upload-artifact@x\n        with:\n          name: sc-res-${{ matrix.name }}\n"
+              "      - uses: actions/upload-artifact@x\n        with:\n          name: sc-tools\n")
+    check("the naming check's control: an unnamed sc-res upload is named, an upload no reader selects is not",
+          unnamed_uploads(planted), [f"{f} a: (no name) uploads sc-res-${{{{ matrix.name }}}}" for f in RULE_WORKFLOWS])
     os.remove(os.path.join(res, "macos.json"))
     json.dump(result("macos", PLATFORM_CRATES, "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "macos.json"), "w"))
     open(known_file, "w").write("# none\n")
@@ -5697,19 +5939,40 @@ def selftest():
                 z.writestr(n, t)
         return b.getvalue()
 
-    def gh_run(i, sha):
-        return {"id": i, "head_sha": sha * 40, "html_url": f"https://github.com/o/r/actions/runs/{i}"}
+    def gh_run(i, sha, attempt=1):
+        return {"id": i, "head_sha": sha * 40, "html_url": f"https://github.com/o/r/actions/runs/{i}", "run_attempt": attempt}
 
-    def gh_arts(i, expired=False):
-        return {"artifacts": [{"id": 50 + i, "name": "sc-report", "expired": expired, "expires_at": "2026-12-01T00:00:00Z"}]}
+    def gh_arts(i, expired=False, created="2026-11-30T10:05:00Z"):
+        return {"total_count": 1, "artifacts": [{"id": 50 + i, "name": "sc-report", "expired": expired,
+                                                 "expires_at": "2026-12-01T00:00:00Z", "created_at": created}]}
+
+    def gh_jobs(start="2026-11-30T10:04:00Z", end="2026-11-30T10:06:00Z", up=("2026-11-30T10:04:58Z", "2026-11-30T10:05:02Z"),
+                up_ended="success", up_name="Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"):
+        """The run's latest attempt's jobs: the summary job with its upload step (a run from before the
+        step names, by default: its one `Run actions/upload-artifact@...` step), from UP[0] to UP[1]."""
+        return {"total_count": 2, "jobs": [{"name": "plan", "started_at": "2026-11-30T09:00:00Z", "completed_at": "2026-11-30T09:01:00Z"},
+                                           {"name": "summary", "started_at": start, "completed_at": end,
+                                            "steps": [{"name": "Summary", "conclusion": "failure", "started_at": start, "completed_at": up[0]},
+                                                      {"name": up_name, "conclusion": up_ended, "started_at": up[0], "completed_at": up[1]}]}]}
 
     runs_at = f"repos/o/r/actions/workflows/sami-checks.yml/runs?branch=release-candidate&event=push&status=completed&per_page={PREVIOUS_RUNS}"
-    arts_at = "repos/o/r/actions/runs/{}/artifacts?name=sc-report&per_page=10"
+    arts_at = "repos/o/r/actions/runs/{}/artifacts?name=sc-report&per_page=100&page=1"
+    jobs_at = "repos/o/r/actions/runs/{}/attempts/{}/jobs?per_page=100&page=1"
     good = {runs_at: {"workflow_runs": [gh_run(100, "c"), gh_run(99, "c"), gh_run(98, "b"), gh_run(97, "a")]},
             arts_at.format(98): gh_arts(98), arts_at.format(97): gh_arts(97),
+            jobs_at.format(98, 1): gh_jobs(), jobs_at.format(97, 1): gh_jobs(),
             "repos/o/r/actions/artifacts/148/zip": zipped({"results.json": json.dumps(prev_units3),
                                                             "verdict.json": json.dumps({"rows": prev_rows3})}),
             "repos/o/r/actions/artifacts/147/zip": zipped({"results.json": "[]"})}
+
+    def digests(routes):
+        """ROUTES with each listed artifact's digest that of its zip there (as the API gives it)."""
+        out = dict(routes)
+        for k, v in routes.items():
+            if isinstance(v, dict) and "artifacts" in v:
+                out[k] = dict(v, artifacts=[dict(a, digest=a.get("digest") or "sha256:" + hashlib.sha256(
+                    routes.get(f"repos/o/r/actions/artifacts/{a['id']}/zip", b"")).hexdigest()) for a in v["artifacts"]])
+        return out
     fetched = os.path.join(d, "fetched")
 
     def fetch(routes, named=""):
@@ -5719,7 +5982,7 @@ def selftest():
         os.environ.update(env)
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                about = previous_report(fetched, fake_api(routes))
+                about = previous_report(fetched, fake_api(digests(routes)))
         finally:
             for k, v in kept_env.items():
                 if v is None:
@@ -5739,7 +6002,7 @@ def selftest():
     out, rec = summary3(fetched)
     check("previous-report: the summary reads an expired report UNKNOWN, naming why",
           (rec.get("first_seen"), rec.get("first_seen_why")), ("UNKNOWN", "run 98's sc-report expired at 2026-12-01T00:00:00Z (an sc-report is kept 30 days)"))
-    check("previous-report: a run with no sc-report", fetch(dict(good, **{arts_at.format(98): {"artifacts": []}}))[:2],
+    check("previous-report: a run with no sc-report", fetch(dict(good, **{arts_at.format(98): {"total_count": 0, "artifacts": []}}))[:2],
           (98, "run 98 has no sc-report artifact (its summary job uploaded none)"))
     check("previous-report: an sc-report with no results.json",
           fetch(dict(good, **{"repos/o/r/actions/artifacts/148/zip": zipped({"summary.md": "x"})}))[:2],
@@ -5754,6 +6017,61 @@ def selftest():
     check("previous-report: a named run that is not there", fetch(good, "7")[:2],
           (None, "the previous run could not be found: gh api repos/o/r/actions/runs/7 exited 1: gh: Not Found (HTTP 404)"))
     check("previous-report: a named run that is no run id", fetch(good, "latest")[:2], (None, "the dispatch input previous ('latest') is no run id"))
+    # A previous run whose summary job ran again (re-run of failed jobs): its latest attempt's summary
+    # job decides, never the earlier attempt's report, whichever id is higher.
+    rerun = dict(good, **{runs_at: {"workflow_runs": [gh_run(100, "c"), gh_run(98, "b", attempt=2)]},
+                          jobs_at.format(98, 2): gh_jobs("2026-11-30T11:00:00Z", "2026-11-30T11:02:00Z",
+                                                         ("2026-11-30T11:00:55Z", "2026-11-30T11:01:05Z"), up_name="Upload sc-report")})
+    check("previous-report: a re-run summary that uploaded no report reads none, not the earlier attempt's",
+          fetch(rerun)[:2], (98, "run 98's sc-report: job `summary`'s upload step ran 2026-11-30T11:00:55Z to 2026-11-30T11:01:05Z "
+                                 "and no artifact of this name was created then"))
+    # GPT's case: the earlier attempt's report made 9 s before the re-run's summary job started, and
+    # the re-run's upload failed. A window over the whole job (plus its slack) holds the earlier
+    # report; the upload step decides, and it failed.
+    superseded = dict(good, **{runs_at: {"workflow_runs": [gh_run(100, "c"), gh_run(98, "b", attempt=2)]},
+                               arts_at.format(98): gh_arts(98, created="2026-11-30T10:59:51Z"),
+                               jobs_at.format(98, 2): gh_jobs("2026-11-30T11:00:00Z", "2026-11-30T11:00:30Z",
+                                                              ("2026-11-30T11:00:20Z", "2026-11-30T11:00:22Z"), "failure", "Upload sc-report")})
+    check("previous-report: a re-run whose upload failed reads no report, not the earlier one made 9 s before it",
+          fetch(superseded), (98, "run 98's sc-report: job `summary`'s upload step ended failure", ["about.json"]))
+    both = {"total_count": 2, "artifacts": gh_arts(98)["artifacts"] + gh_arts(90, created="2026-11-30T11:01:00Z")["artifacts"]}
+    own = zipped({"results.json": json.dumps(prev_units3), "verdict.json": json.dumps({"rows": prev_rows3, "made_by": {"run": "98", "attempt": "2"}})})
+    check("previous-report: a re-run summary's own report, its id lower than the earlier attempt's",
+          fetch(dict(rerun, **{arts_at.format(98): both, "repos/o/r/actions/artifacts/140/zip": own,
+                               "repos/o/r/actions/artifacts/148/zip": zipped({"results.json": "[]"})})),
+          (98, None, ["about.json", "results.json", "verdict.json"]))
+    # GPT's round-2 case: the re-run's upload step succeeded and uploaded nothing (a Summary that
+    # wrote no report, and upload-artifact's if-no-files-found: warn), and the earlier attempt's report
+    # was made 9 s before that step, inside its window. The report says which attempt made it
+    # (verdict.json made_by), and it is not the attempt the summary job last ran in.
+    empty_up = dict(good, **{runs_at: {"workflow_runs": [gh_run(100, "c"), gh_run(98, "b", attempt=2)]},
+                             arts_at.format(98): gh_arts(98, created="2026-11-30T11:00:11Z"),
+                             jobs_at.format(98, 2): gh_jobs("2026-11-30T11:00:00Z", "2026-11-30T11:00:30Z",
+                                                            ("2026-11-30T11:00:20Z", "2026-11-30T11:00:22Z"), "success", "Upload sc-report")})
+    stale = zipped({"results.json": json.dumps(prev_units3), "verdict.json": json.dumps({"rows": prev_rows3, "made_by": {"run": "98", "attempt": "1"}})})
+    check("previous-report: a re-run's upload that succeeded and uploaded nothing reads no report, not attempt 1's made 9 s before it",
+          fetch(dict(empty_up, **{"repos/o/r/actions/artifacts/148/zip": stale})),
+          (98, "run 98's sc-report (artifact 148) was made by attempt 1, and the summary job's latest run (attempt 2, started "
+               "2026-11-30T11:00:00Z) is another, whose upload step uploaded no report of its own", ["about.json"]))
+    check("previous-report: the same with a report from before made_by: no attempt to check, so none",
+          fetch(empty_up),
+          (98, "run 98's sc-report (artifact 148) does not say which attempt made it, and run 98 has 2 attempts, so it can be "
+               "an earlier attempt's", ["about.json"]))
+    # A re-run that did not run the summary job again: attempt 2 lists it with attempt 1's start time,
+    # and attempt 1's report is that job run's own.
+    carried = dict(good, **{runs_at: {"workflow_runs": [gh_run(100, "c"), gh_run(98, "b", attempt=2)]},
+                            jobs_at.format(98, 2): gh_jobs(),
+                            "repos/o/r/actions/artifacts/148/zip": stale})
+    check("previous-report: a summary job the re-run did not run again: attempt 1's report is its own",
+          fetch(carried), (98, None, ["about.json", "results.json", "verdict.json"]))
+    check("previous-report: a report that names another run is not this run's",
+          fetch(dict(good, **{"repos/o/r/actions/artifacts/148/zip": zipped({"results.json": "[]", "verdict.json": json.dumps(
+              {"made_by": {"run": "97", "attempt": "1"}})})}))[:2],
+          (98, "run 98's sc-report (artifact 148) was made by run 97, not run 98"))
+    bad_digest = {"total_count": 1, "artifacts": [dict(gh_arts(98)["artifacts"][0], digest="sha256:0")]}
+    check("previous-report: a zip whose digest is not the artifact's", fetch(dict(good, **{arts_at.format(98): bad_digest}))[:2],
+          (98, "run 98's sc-report (artifact 148) has digest sha256:"
+           + hashlib.sha256(good["repos/o/r/actions/artifacts/148/zip"]).hexdigest() + ", not sha256:0"))
 
     # The Rust rows, finding by finding (.github/sami/findings.sh, RUST_FINDING_STEPS). The measured
     # case: crates/pi-shell/BUILD.bazel named a test file upstream had deleted, so from Cut15 the row
