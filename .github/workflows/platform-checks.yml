@@ -70,8 +70,9 @@
 #
 # Security boundary. These jobs run member code: build scripts, proc macros and tests. They
 # run on disposable GitHub-hosted runners with no secrets, no environment and no broker; the
-# token can only read the repository (permissions: contents: read; the report job, which runs no
-# member code, also lists and downloads this run's artifacts with actions: read), and every checkout drops
+# token can only read (permissions: contents: read, and actions: read for the report job, which
+# lists and downloads this run's artifacts, and for the test legs, which download their archive by
+# id; the repository is public, so that reads nothing private), and every checkout drops
 # it (persist-credentials: false) before member code runs. Publishing and anything privileged
 # stays outside this workflow. Member code can still reach the job's own runtime token (the
 # runner gives passwordless sudo), so a hostile member could write this ref's cargo cache from
@@ -301,7 +302,7 @@ jobs:
         run: |
           mkdir -p "$PC/upload/pc-controls" && cp -R "$PC"/logs/. "$PC/upload/pc-controls/"
           python3 .github/platform-checks/pc.py scan "$PC/upload"
-      - name: Control logs
+      - name: Upload pc-controls
         if: always() && steps.scan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -315,6 +316,10 @@ jobs:
     if: inputs.head != '' && needs.plan.outputs.legs_macos != '[]'
     # No cache-mode: the build job there takes this run's mode (write on a dispatch, the
     # caller's on a call); the test legs there declare none.
+    # The test legs there download their build's archive by id through the REST API.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/platform-checks-platform.yml
     with:
       builds: ${{ needs.plan.outputs.builds_macos }}
@@ -335,6 +340,10 @@ jobs:
     needs: plan
     if: inputs.head != '' && needs.plan.outputs.legs_windows != '[]'
     # No cache-mode: as for macos.
+    # The test legs there download their build's archive by id through the REST API.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/platform-checks-platform.yml
     with:
       builds: ${{ needs.plan.outputs.builds_windows }}
@@ -355,6 +364,10 @@ jobs:
     needs: plan
     if: inputs.head != '' && needs.plan.outputs.legs_ubuntu != '[]'
     # No cache-mode: as for macos.
+    # The test legs there download their build's archive by id through the REST API.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/platform-checks-platform.yml
     with:
       builds: ${{ needs.plan.outputs.builds_ubuntu }}

@@ -24,7 +24,8 @@
 #   - the candidate branch: every file that names the branch a candidate is
 #     pushed to names the same one (candidate_lint, cases C*).
 #   - the build seed: gate-seed.sh, against stubs of bazelisk and gh (its
-#     writer, cases G14 to G16; its reader's every path, cases G1 to G13, with
+#     writer, cases G14 to G16; its reader's every path, cases G1 to G13 and
+#     G17 to G20 (the seed artifact by its seed job's id, never by name), with
 #     the planted sha256 mismatch G2), and rust-test-results-compare.sh, which
 #     holds a seeded run's per-test results against a cold one's (cases Z*).
 #   - the seed is the gate's and it is no cache: no job of sami-build.yml names
@@ -2531,7 +2532,7 @@ seed_archive() {
 	rm -rf -- "$d"
 }
 srun() {
-	local name="$1" want="$2" msg="$3" body="$4" w out rc pick_rc run sum reason given
+	local name="$1" want="$2" msg="$3" body="$4" w out rc pick_rc run aid sum reason given
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
 	w="$(mktemp -d "$scratch/seed.XXXXXX")"
 	mkdir -p "$w/bin" "$w/gh" "$w/temp" "$w/download"
@@ -2585,21 +2586,31 @@ EOF
 		GH_STUB="$gh" GH_STUB_FAIL="${GH_STUB_FAIL:-0}" GITHUB_OUTPUT="$w/pick.out" \
 		GITHUB_REPOSITORY=cybermonklabs/oh-my-pi GITHUB_RUN_ID="${CASE_RUN_ID:-100}" \
 		RUNNER_TEMP="$w/temp" SEED_DIR="$dir" SEED_ARCHIVE="$archive" \
-		SEED_MODE="${SEED_MODE:-off}" SEED_SHA256="$given" \
+		SEED_MODE="${SEED_MODE:-off}" SEED_SHA256="$given" SEED_ARTIFACT_ID="${SEED_ARTIFACT_ID-77}" \
 		SEED_NAME="${SEED_NAME:-sc-seed-linux}" SEED_JOB="${SEED_JOB:-build seed (Linux)}" \
 		bash --noprofile --norc "$seed_sh" pick 2>&1)"
 	pick_rc=$?
 	run="$(awk -F= '$1 == "run-id" { print $2 }' "$w/pick.out" 2>/dev/null)"
+	aid="$(awk -F= '$1 == "artifact-id" { print $2 }' "$w/pick.out" 2>/dev/null)"
 	sum="$(awk -F= '$1 == "sha256" { print $2 }' "$w/pick.out" 2>/dev/null)"
 	reason="$(awk -F= '$1 == "reason" { print $2 }' "$w/pick.out" 2>/dev/null)"
-	out+=$'\n'"pick exit=$pick_rc outputs: run-id=[$run] sha256=[$sum] reason=[$reason]"
-	# The workflow downloads only when the pick names a run to download from.
-	[ -n "$run" ] || rm -f -- "$archive"
+	out+=$'\n'"pick exit=$pick_rc outputs: run-id=[$run] artifact-id=[$aid] sha256=[$sum] reason=[$reason]"
+	# The workflow downloads only when the pick names an artifact to download;
+	# SEED_DOWNLOAD=failed is a download that failed, which the workflow passes
+	# to use as SEED_REASON=download-failed.
+	[ -n "$aid" ] || rm -f -- "$archive"
+	if [ "${SEED_DOWNLOAD:-}" = failed ]; then
+		rm -f -- "$archive"
+		reason=download-failed
+	fi
 	out+=$'\n'"$(cd "$w" && PATH="$w/bin:${TOOLBIN:+$TOOLBIN:}$PATH" \
 		RUNNER_TEMP="$w/temp" SEED_DIR="$dir" SEED_ARCHIVE="$archive" RC="$rcf" \
 		SEED_SHA256="$sum" SEED_REASON="$reason" SEED_RUN_ID="$run" \
+		GITHUB_OUTPUT="$w/use.out" GITHUB_STEP_SUMMARY="$w/use-summary.md" \
 		bash --noprofile --norc "$seed_sh" use 2>&1)"
 	rc=$?
+	out+=$'\n'"use outputs: $(cat "$w/use.out" 2>/dev/null | tr '\n' ' ')"
+	out+=$'\n'"use step summary: $(cat "$w/use-summary.md" 2>/dev/null | tr '\n' ' ')"
 	out+=$'\n'"$(sed 's/^/rc: /' "$rcf")"
 	out+=$'\n'"seed files: $( (cd "$dir" 2>/dev/null && find . -type f | LC_ALL=C sort | tr '\n' ' ') || echo none)"
 	[ "$pick_rc" = 0 ] || out+=$'\n'"the pick step failed with $pick_rc"
@@ -2607,14 +2618,25 @@ EOF
 }
 # The gh stub's answers for the auto search: `cut_runs <run>...` the runs of the
 # candidate branch, newest first; `cut_job <run> <job id> <conclusion> [name]`
-# that run's seed job; `cut_control <run> <seed job id> <conclusion>` that run
-# beside its cold control's job; `cut_log <job id> <sha256>` what the seed job
-# printed; `cut_artifact <run> <expired> [name]` its seed artifact.
+# that run's seed job (its latest run from 09:00 to 09:30); `cut_control <run>
+# <seed job id> <conclusion>` that run beside its cold control's job; `cut_log
+# <job id> <sha256>` what the seed job printed; `cut_artifact <run> <expired>
+# [name] [created at]...` its seed artifacts, id 9 then 10 and on, each made at
+# 09:29 unless a time is given.
 cut_runs() { printf '{"workflow_runs":[%s]}\n' "$(for r in "$@"; do printf '{"id":%s},' "$r"; done | sed 's/,$//')" >"$gh/runs.json"; }
-cut_job() { printf '{"jobs":[{"id":%s,"name":"%s","conclusion":"%s"}]}\n' "$2" "${4:-build seed (Linux)}" "$3" >"$gh/jobs-$1.json"; }
-cut_control() { printf '{"jobs":[{"id":%s,"name":"build seed (Linux)","conclusion":"success"},{"id":99,"name":"rust test results, seeded against cold","conclusion":"%s"}]}\n' "$2" "$3" >"$gh/jobs-$1.json"; }
+cut_job() { printf '{"jobs":[{"id":%s,"name":"%s","conclusion":"%s","started_at":"2026-11-26T09:00:00Z","completed_at":"2026-11-26T09:30:00Z"}]}\n' "$2" "${4:-build seed (Linux)}" "$3" >"$gh/jobs-$1.json"; }
+cut_control() { printf '{"jobs":[{"id":%s,"name":"build seed (Linux)","conclusion":"success","started_at":"2026-11-26T09:00:00Z","completed_at":"2026-11-26T09:30:00Z"},{"id":99,"name":"rust test results, seeded against cold","conclusion":"%s"}]}\n' "$2" "$3" >"$gh/jobs-$1.json"; }
 cut_log() { printf '2026-11-26T09:00:00.0000000Z GATESEED seed build exit=0 in 900 s\n2026-11-26T09:20:00.0000000Z GATESEED seed sha256=%s bytes=42 packed in 60 s, disk 10 KiB, repository 2 KiB\n' "$2" >"$gh/log-$1.txt"; }
-cut_artifact() { printf '{"artifacts":[{"id":9,"name":"%s","expired":%s}]}\n' "${3:-sc-seed-linux}" "$2" >"$gh/artifacts-$1.json"; }
+cut_artifact() {
+	local run="$1" expired="$2" name="${3:-sc-seed-linux}" i=9 at list=""
+	shift $(($# < 3 ? $# : 3))
+	[ "$#" -gt 0 ] || set -- 2026-11-26T09:29:00Z
+	for at in "$@"; do
+		list+="{\"id\":$i,\"name\":\"$name\",\"expired\":$expired,\"created_at\":\"$at\"},"
+		i=$((i + 1))
+	done
+	printf '{"artifacts":[%s]}\n' "${list%,}" >"$gh/artifacts-$run.json"
+}
 # G1, G2: the seed this run's own seed job built, taken and refused. G2 is the
 # planted mismatch: the bytes are not what the seed job published, so the job
 # builds cold, says so, and passes.
@@ -2654,6 +2676,22 @@ SEED_MODE=auto GH_STUB_FAIL=1 NOT_MSG='::error|disk_cache' srun G11b-auto-search
 # A seed job of another operating system is not this job's seed.
 SEED_MODE=auto SEED_NAME=sc-seed-macos SEED_JOB='build seed (macOS)' NOT_MSG='::error|disk_cache' srun G12-auto-wants-its-own-seed-job 0 'GATESEED auto run 200: no \[build seed \(macOS\)\] job that passed' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success "build seed (Linux)"; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false sc-seed-linux'
 SEED_MODE=warm NOT_MSG='::error|disk_cache' srun G13-a-mode-that-is-no-mode-is-cold 0 '^GATESEED path=cold reason=unknown-mode' ':'
+# The seed artifact is the one its seed job's latest run made, by id, never the
+# newest of its name (a re-run of failed jobs keeps every attempt's artifacts).
+# G17: this run's seed job gave no artifact id (its upload failed): cold. G18:
+# the cut's run holds an earlier attempt's seed (08:10) and its seed job's
+# latest run's (09:29): the latter, by id. G19: only an earlier attempt's: cold,
+# by name. G20: two made while the job ran: cold.
+SEED_MODE=build SEED_SHA256=archive SEED_ARTIFACT_ID='' NOT_MSG='::error|disk_cache' srun G17-build-without-an-artifact-id-is-cold 0 '^GATESEED path=cold reason=no-seed-artifact-id' 'seed_archive "$archive"'
+SEED_MODE=auto NOT_MSG='::error|::warning' srun G18-auto-takes-the-artifact-its-seed-job-made 0 '^pick exit=0 outputs: run-id=\[200\] artifact-id=\[10\] sha256=\[[0-9a-f]{64}\] reason=\[cut-run-200\]$' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false sc-seed-linux 2026-11-26T08:10:00Z 2026-11-26T09:29:00Z'
+SEED_MODE=auto NOT_MSG='::error|disk_cache' srun G19-auto-an-earlier-attempts-seed-only-is-cold 0 'GATESEED auto run 200: 0 \[sc-seed-linux\] artifacts that have not expired were made while job 8 ran \(2026-11-26T09:00:00Z to 2026-11-26T09:30:00Z\), not 1' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false sc-seed-linux 2026-11-26T08:10:00Z'
+SEED_MODE=auto NOT_MSG='::error|disk_cache' srun G20-auto-two-seeds-in-the-jobs-run-is-cold 0 '^GATESEED path=cold reason=no-cut-seed' 'seed_archive "$archive"; cut_runs 200; cut_job 200 8 success; cut_log 8 "$(sha_of "$archive")"; cut_artifact 200 false sc-seed-linux 2026-11-26T09:10:00Z 2026-11-26T09:29:00Z'
+# G21: this run's seed, whose download failed (its get step after its tries):
+# cold, the reason download-failed (not no-archive), in the step's outputs
+# and its step summary, which the run's summary page shows.
+SEED_MODE=build SEED_SHA256=archive SEED_DOWNLOAD=failed NOT_MSG='reason=no-archive' srun G21-a-failed-seed-download-is-named 0 '^use outputs: path=cold reason=download-failed $' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=archive SEED_DOWNLOAD=failed srun G21b-a-failed-seed-download-in-the-step-summary 0 '^use step summary: .*built cold.*download-failed' 'seed_archive "$archive"'
+SEED_MODE=build SEED_SHA256=archive srun G21c-a-seeded-job-says-so 0 '^use outputs: path=seeded reason=this-run-100 $' 'seed_archive "$archive"'
 
 # --- the seeded run against the cold one: rust-test-results-compare.sh ------------
 # zrun <name> <want> <message regex> <cold results> <seeded results> [<flaky targets>]:
@@ -2744,7 +2782,7 @@ EOF
 		SEED_DIR="$dir" SEED_ARCHIVE="$archive" OMP_BAZEL_RC="$rcf" \
 		bash --noprofile --norc "$seed_sh" build //crates/... 2>&1)"
 	rc=$?
-	out+=$'\n'"step outputs: $(tr '\n' ' ' <"$w/build.out" 2>/dev/null)"
+	out+=$'\n'"step outputs: $(cat "$w/build.out" 2>/dev/null | tr '\n' ' ')"
 	if [ -f "$archive" ]; then
 		# The number the step published must be the archive's own, in its log and
 		# in its output, not a number of the right shape: every reader checks the

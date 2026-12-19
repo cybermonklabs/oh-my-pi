@@ -214,7 +214,11 @@
 # on a dispatch of platform-checks.yml itself, so no job of this workflow ever holds the grant.
 # The summary job holds actions: read, with which it lists this run's jobs and artifacts and
 # downloads them, and finds the previous cut's run and downloads its sc-report (sc.py
-# previous-report); the repository is public, so it reads nothing private.
+# previous-report). Every other job that reads an artifact (set, builtins, workspace, gVisor,
+# the TypeScript and Rust test jobs, drift, compare) holds actions: read too, and downloads it by
+# the id its producing job gave through the REST API (artifacts.py get), since
+# actions/download-artifact keeps only the highest id of each name. The repository is public, so
+# that grant reads nothing private, also where the job runs member code.
 name: sami checks
 
 # A dispatch's title ends with its request_id, which `legion gh` sends and finds this run by after
@@ -364,6 +368,10 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'tools')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The id of the sc-tools artifact this job's latest run uploaded, which every job that reads it
+    # downloads by (.github/platform-checks/artifacts.py get): never the newest of its name.
+    outputs:
+      sc-tools: ${{ steps.up.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -372,7 +380,9 @@ jobs:
           sparse-checkout: .github/sami-checks
       - name: Build
         run: bash tool/.github/sami-checks/tools.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-tools
+        id: up
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sc-tools
           path: ${{ github.workspace }}/sc/up/sc-tools.tgz
@@ -387,10 +397,13 @@ jobs:
     timeout-minutes: 150
     # The listing step's outcome: rust-test-macos runs only on a success. The archive upload's
     # outcome: the jobs that need only the archive (set, builtins, workspace, gvisor) run on its
-    # success, so a failed listing step fails this job and still lets them run.
+    # success, so a failed listing step fails this job and still lets them run. The ids of the two
+    # artifacts this job's latest run uploaded, which their readers download by.
     outputs:
       listings: ${{ steps.listings.outcome }}
       archive: ${{ steps.archive.outcome }}
+      sc-archive: ${{ steps.archive.outputs.artifact-id }}
+      rust-test-early-listings: ${{ steps.early.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -427,7 +440,8 @@ jobs:
           echo "the Bazel half runs as process $(cat "$SC/early-bazel.pid"), into $SC/early-state"
       - name: Build and archive
         run: bash tool/.github/sami-checks/build.sh
-      - id: archive
+      - name: Upload sc-archive
+        id: archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sc-archive
@@ -456,7 +470,9 @@ jobs:
           echo "waited $(($(date +%s) - s)) s for the Bazel half; its output:"
           cat "$SC/early-bazel.log"
           bash ../tool/.github/sami/rust-test-early-listings.sh archive "$SC/early-state" "$SC/build/binaries-metadata.json" "$CARGO_TARGET_DIR" "$SC/listings"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload rust-test-early-listings
+        id: early
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ steps.listings.outcome == 'success' }}
         with:
           name: rust-test-early-listings
@@ -479,11 +495,13 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'natives')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # What it built, for sami-rust-test.yml's check of the bytes it downloads.
+    # What it built, for sami-rust-test.yml's check of the bytes it downloads, and the id of the
+    # sc-natives artifact its latest run uploaded, which every reader downloads by.
     outputs:
       addon-file: ${{ steps.addon.outputs.file }}
       addon-sha256: ${{ steps.addon.outputs.sha256 }}
       addon-commit: ${{ steps.addon.outputs.commit }}
+      sc-natives: ${{ steps.up.outputs.artifact-id }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-natives
       OMP_NATIVE_BUILD_BACKEND: cargo
@@ -531,7 +549,9 @@ jobs:
             echo "sha256=$(sha256sum "$1" | cut -d ' ' -f 1)"
             echo "commit=$(git rev-parse HEAD)"
           } | tee -a "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-natives
+        id: up
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sc-natives
           path: ${{ github.workspace }}/tree/packages/natives/native/*.node
@@ -550,6 +570,11 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.set) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # actions: read for the artifacts this job reads by id through the REST API (artifacts.py
+    # get); the repository is public, so it reads nothing private.
+    permissions:
+      contents: read
+      actions: read
     env:
       RUSTUP_TOOLCHAIN: stable
       SC_SET_SHARDS: ${{ needs.plan.outputs.set_shards }}
@@ -558,23 +583,30 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          # .github/sami for libtest-bound.py, which bounds each test of a binary set.sh runs.
+          # .github/sami for libtest-bound.py, which bounds each test of a binary set.sh runs;
+          # .github/platform-checks for artifacts.py, which reads this job's artifacts.
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+            .github/platform-checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-tools
-          path: ${{ github.workspace }}/sc/tools
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-archive
-          path: ${{ github.workspace }}/sc/archive
+      # sc-tools and sc-archive by the ids their jobs' latest runs gave, through the REST API
+      # (.github/platform-checks/artifacts.py get: this run's artifact under that name, its zip's
+      # digest checked, unpacked whole), so after a re-run of failed jobs this job reads the
+      # latest runs' artifacts; a missing or unreadable one stops this job by name. Not
+      # actions/download-artifact, which keeps only the highest id of each name, by name or by id.
+      - name: The artifacts this job reads, by id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SC_TOOLS_ID: ${{ needs.tools.outputs.sc-tools }}
+          SC_ARCHIVE_ID: ${{ needs.build.outputs.sc-archive }}
+        run: |
+          python3 tool/.github/platform-checks/artifacts.py get sc-tools "$SC_TOOLS_ID" "$GITHUB_WORKSPACE/sc/tools"
+          python3 tool/.github/platform-checks/artifacts.py get sc-archive "$SC_ARCHIVE_ID" "$GITHUB_WORKSPACE/sc/archive"
       - name: Host
         run: bash tool/.github/sami-checks/host.sh "$SC/tools/sc-tools.tgz"
       - name: Unpack the archive where it was built
@@ -599,6 +631,11 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'builtins') && needs.build.outputs.archive == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # actions: read for the artifacts this job reads by id through the REST API (artifacts.py
+    # get); the repository is public, so it reads nothing private.
+    permissions:
+      contents: read
+      actions: read
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -606,20 +643,24 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/platform-checks for artifacts.py, which reads this job's artifacts.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/platform-checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-tools
-          path: ${{ github.workspace }}/sc/tools
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-archive
-          path: ${{ github.workspace }}/sc/archive
+      # As in the set jobs: sc-tools and sc-archive by id, through the REST API.
+      - name: The artifacts this job reads, by id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SC_TOOLS_ID: ${{ needs.tools.outputs.sc-tools }}
+          SC_ARCHIVE_ID: ${{ needs.build.outputs.sc-archive }}
+        run: |
+          python3 tool/.github/platform-checks/artifacts.py get sc-tools "$SC_TOOLS_ID" "$GITHUB_WORKSPACE/sc/tools"
+          python3 tool/.github/platform-checks/artifacts.py get sc-archive "$SC_ARCHIVE_ID" "$GITHUB_WORKSPACE/sc/archive"
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
@@ -648,6 +689,11 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.workspace) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # actions: read for the artifacts this job reads by id through the REST API (artifacts.py
+    # get); the repository is public, so it reads nothing private.
+    permissions:
+      contents: read
+      actions: read
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -655,20 +701,24 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/platform-checks for artifacts.py, which reads this job's artifacts.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/platform-checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-tools
-          path: ${{ github.workspace }}/sc/tools
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-archive
-          path: ${{ github.workspace }}/sc/archive
+      # As in the set jobs: sc-tools and sc-archive by id, through the REST API.
+      - name: The artifacts this job reads, by id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SC_TOOLS_ID: ${{ needs.tools.outputs.sc-tools }}
+          SC_ARCHIVE_ID: ${{ needs.build.outputs.sc-archive }}
+        run: |
+          python3 tool/.github/platform-checks/artifacts.py get sc-tools "$SC_TOOLS_ID" "$GITHUB_WORKSPACE/sc/tools"
+          python3 tool/.github/platform-checks/artifacts.py get sc-archive "$SC_ARCHIVE_ID" "$GITHUB_WORKSPACE/sc/archive"
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
@@ -692,12 +742,20 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-small') && needs.natives.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # actions: read for the artifacts this job reads by id through the REST API (artifacts.py
+    # get); the repository is public, so it reads nothing private.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/platform-checks for artifacts.py, which reads this job's artifacts.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/platform-checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -708,10 +766,13 @@ jobs:
       - name: bun install
         working-directory: tree
         run: bun install --frozen-lockfile
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-natives
-          path: ${{ github.workspace }}/tree/packages/natives/native
+      # sc-natives by the id the natives job's latest run gave, through the REST API (artifacts.py
+      # get, as in the set jobs); a missing or unreadable one stops this job by name.
+      - name: The artifacts this job reads, by id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SC_NATIVES_ID: ${{ needs.natives.outputs.sc-natives }}
+        run: python3 tool/.github/platform-checks/artifacts.py get sc-natives "$SC_NATIVES_ID" "$GITHUB_WORKSPACE/tree/packages/natives/native"
       - name: The only addon a workspace load reads
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: The Chrome the tree's puppeteer-core pins
@@ -739,6 +800,11 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.ts) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # actions: read for the artifacts this job reads by id through the REST API (artifacts.py
+    # get); the repository is public, so it reads nothing private.
+    permissions:
+      contents: read
+      actions: read
     env:
       SC_CA_SHARDS: ${{ needs.plan.outputs.ca_shards }}
     steps:
@@ -746,7 +812,10 @@ jobs:
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami-checks
+          # .github/platform-checks for artifacts.py, which reads this job's artifacts.
+          sparse-checkout: |
+            .github/sami-checks
+            .github/platform-checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tree
@@ -757,10 +826,12 @@ jobs:
       - name: bun install
         working-directory: tree
         run: bun install --frozen-lockfile
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-natives
-          path: ${{ github.workspace }}/tree/packages/natives/native
+      # As in ts-small: sc-natives by id, through the REST API.
+      - name: The artifacts this job reads, by id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SC_NATIVES_ID: ${{ needs.natives.outputs.sc-natives }}
+        run: python3 tool/.github/platform-checks/artifacts.py get sc-natives "$SC_NATIVES_ID" "$GITHUB_WORKSPACE/tree/packages/natives/native"
       - name: The only addon a workspace load reads
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: The Chrome the tree's puppeteer-core pins
@@ -820,9 +891,11 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'seed-linux') && needs.plan.outputs.seed == 'build' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 90
-    # The archive's sha256, which every reader checks the bytes it downloads against.
+    # The archive's sha256, which every reader checks the bytes it downloads against, and the id
+    # of the artifact this job's latest run uploaded, which this run's readers download by.
     outputs:
       sha256: ${{ steps.seed.outputs.sha256 }}
+      artifact-id: ${{ steps.up.outputs.artifact-id }}
     steps:
       # The seed is about 7.6 GiB unpacked and 2.3 GB packed, and the image leaves about 25 GB.
       - name: Disk space
@@ -850,7 +923,9 @@ jobs:
           OMP_BAZEL_RC: ${{ steps.bazel.outputs.rc }}
           SEED_ARCHIVE: ${{ runner.temp }}/sc-seed.tar.zst
         run: bash ../tool/.github/sami/gate-seed.sh build //crates/...
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-seed-linux
+        id: up
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sc-seed-linux
           path: ${{ runner.temp }}/sc-seed.tar.zst
@@ -868,6 +943,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       sha256: ${{ steps.seed.outputs.sha256 }}
+      artifact-id: ${{ steps.up.outputs.artifact-id }}
     steps:
       - name: Disk space
         run: df -h "$HOME"
@@ -892,7 +968,9 @@ jobs:
           OMP_BAZEL_RC: ${{ steps.bazel.outputs.rc }}
           SEED_ARCHIVE: ${{ runner.temp }}/sc-seed.tar.zst
         run: bash ../tool/.github/sami/gate-seed.sh build --build_tests_only //crates/...
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload sc-seed-macos
+        id: up
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sc-seed-macos
           path: ${{ runner.temp }}/sc-seed.tar.zst
@@ -921,9 +999,11 @@ jobs:
       commit: ${{ needs.plan.outputs.commit }}
       seed: ${{ needs.plan.outputs.seed }}
       seed-sha256: ${{ needs.seed-linux.outputs.sha256 }}
+      seed-artifact-id: ${{ needs.seed-linux.outputs.artifact-id }}
       addon-file: ${{ needs.natives.outputs.addon-file }}
       addon-sha256: ${{ needs.natives.outputs.addon-sha256 }}
       addon-commit: ${{ needs.natives.outputs.addon-commit }}
+      natives-id: ${{ needs.natives.outputs.sc-natives }}
 
   rust-test-macos:
     # sami-rust-test.yml's rust_test_macos (job: macos): the tests only macOS can run, found by
@@ -946,6 +1026,8 @@ jobs:
       commit: ${{ needs.plan.outputs.commit }}
       seed: ${{ needs.plan.outputs.seed }}
       seed-sha256: ${{ needs.seed-macos.outputs.sha256 }}
+      seed-artifact-id: ${{ needs.seed-macos.outputs.artifact-id }}
+      early-listings-id: ${{ needs.build.outputs.rust-test-early-listings }}
 
   rust-test-drift:
     # rust_test's Bazel listings (artifact rust-test-listings) against the early ones the build job
@@ -960,25 +1042,36 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test-drift') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # actions: read for the artifacts this job reads by id through the REST API (artifacts.py
+    # get); the repository is public, so it reads nothing private.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami
-      # A missing artifact is the drift check's UNKNOWN, by name, not a download error.
-      - name: The early listings
+          sparse-checkout: |
+            .github/sami
+            .github/sami-checks
+            .github/platform-checks
+      # Each listing by the id its job's latest run gave (an earlier attempt's only when that job
+      # did not run again), through the REST API (artifacts.py get: this run's artifact under that
+      # name, its digest checked, its folder there only whole). A missing or unreadable one is the
+      # drift check's UNKNOWN, by name, not a download error.
+      - name: The early listings, by id
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-test-early-listings
-          path: ${{ github.workspace }}/sc/early-listings
-      - name: rust_test's listings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EARLY_ID: ${{ needs.build.outputs.rust-test-early-listings }}
+        run: python3 tool/.github/platform-checks/artifacts.py get rust-test-early-listings "$EARLY_ID" "$SC/early-listings"
+      - name: rust_test's listings, by id
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-test-listings
-          path: ${{ github.workspace }}/sc/bazel-listings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BAZEL_ID: ${{ needs.rust-test.outputs.rust-test-listings-id }}
+        run: python3 tool/.github/platform-checks/artifacts.py get rust-test-listings "$BAZEL_ID" "$SC/bazel-listings"
       - name: The early listings against rust_test's
         env:
           # Each error of this check is a finding of the rust_test row, which
@@ -1019,6 +1112,7 @@ jobs:
       addon-file: ${{ needs.natives.outputs.addon-file }}
       addon-sha256: ${{ needs.natives.outputs.addon-sha256 }}
       addon-commit: ${{ needs.natives.outputs.addon-commit }}
+      natives-id: ${{ needs.natives.outputs.sc-natives }}
 
   rust-test-compare:
     # The seeded run's per-test results against the cold control's: the same tests with the same
@@ -1032,25 +1126,35 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test-compare') && needs.plan.outputs.seed_control == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # actions: read for the artifacts this job reads by id through the REST API (artifacts.py
+    # get); the repository is public, so it reads nothing private.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool
           persist-credentials: false
-          sparse-checkout: .github/sami
-      # A missing artifact is the comparison's UNKNOWN, by name, not a download error.
-      - name: The seeded run's results
+          sparse-checkout: |
+            .github/sami
+            .github/sami-checks
+            .github/platform-checks
+      # Each run's results by the id its job's latest run gave, through the REST API (artifacts.py
+      # get: this run's artifact under that name, its digest checked, its folder there only whole).
+      # A missing or unreadable one is the comparison's UNKNOWN, by name, not a download error.
+      - name: The seeded run's results, by id
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-test-results-linux
-          path: ${{ github.workspace }}/sc/seeded
-      - name: The cold control's results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEEDED_ID: ${{ needs.rust-test.outputs.rust-test-results-id }}
+        run: python3 tool/.github/platform-checks/artifacts.py get rust-test-results-linux "$SEEDED_ID" "$SC/seeded"
+      - name: The cold control's results, by id
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-test-results-linux-cold
-          path: ${{ github.workspace }}/sc/cold
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COLD_ID: ${{ needs.rust-test-cold.outputs.rust-test-results-id }}
+        run: python3 tool/.github/platform-checks/artifacts.py get rust-test-results-linux-cold "$COLD_ID" "$SC/cold"
       # The two jobs' own verdicts, before their tests: a seeded job that passed beside a cold job
       # that failed is the seed changing what the gate reports, whatever the per-test results say,
       # and a control that did not finish checked nothing.
@@ -1164,12 +1268,18 @@ jobs:
     name: gVisor
     needs: [plan, tools, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'gvisor') && needs.build.outputs.archive == 'success' }}
+    # The called gVisor job reads sc-tools and sc-archive by id through the REST API.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/sami-checks-gvisor.yml
     with:
       commit: ${{ needs.plan.outputs.commit }}
       silent: ${{ needs.plan.outputs.silent }}
       matrix: ${{ needs.plan.outputs.gvisor }}
       set_shards: ${{ needs.plan.outputs.gv_set_shards }}
+      sc_tools_id: ${{ needs.tools.outputs.sc-tools }}
+      sc_archive_id: ${{ needs.build.outputs.sc-archive }}
 
   summary:
     name: summary
@@ -1286,6 +1396,10 @@ jobs:
           # fifth cut only. The seeded call's result is the called workflow's own job result, since
           # this row's verdict folds in the drift and compare jobs above.
           SC_RUST_JOBS: "rust-test=${{ needs.rust-test.result }} rust-test-cold=${{ needs.rust-test-cold.result }} rust-test-drift=${{ needs.rust-test-drift.result }} rust-test-compare=${{ needs.rust-test-compare.result }} rust-test-macos=${{ needs.rust-test-macos.result }}"
+          # Each Rust gate job's build seed, `<path>:<reason>` from gate-seed.sh use: the summary names
+          # a job that built cold and why (a failed seed download reads download-failed), and says when
+          # the seeded-versus-cold comparison compared two cold builds.
+          SC_RUST_SEEDS: "rust_test=${{ needs.rust-test.outputs.rust-test-seed }} rust_test_macos=${{ needs.rust-test-macos.outputs.rust-test-macos-seed }} control=${{ needs.rust-test-cold.outputs.rust-test-seed }}"
         run: |
           mkdir -p "$SC/report" "$SC/results/sc-skip-lines" "$SC/build" "$SC/pc"
           # The control `silent=platforms`: the platform results are not read, so both rows must be UNKNOWN.
@@ -1336,12 +1450,18 @@ jobs:
             echo "::error title=sami-checks verdict::the summary wrote no verdict"
           fi
           exit "$rc"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # if-no-files-found: error, so a successful step means a report was uploaded: the next cut's
+      # previous-report reads this run's report from this step (and its verdict.json's made_by), and
+      # a success that uploaded nothing (the default, warn) would leave an earlier attempt's report
+      # beside it.
+      - name: Upload sc-report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: sc-report
           path: ${{ github.workspace }}/sc/report/
           retention-days: 30
+          if-no-files-found: error
 
   skip-forms:
     # Every print of the tree that says skip, not run, gave up or nothing checked is read by sc.py's

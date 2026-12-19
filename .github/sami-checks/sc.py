@@ -354,17 +354,28 @@ def workflow_jobs(path=WORKFLOW):
     return out
 
 
-# The artifacts the summary job and the platform report read by artifacts.py's rule (the patterns
-# their steps name), and the workflows whose steps upload them.
-RULE_READ = ("sc-res-*", "sc-build", "sc-findings-*", "pc-report", "pc-results-*", "pc-build-*")
+# The workflows whose artifacts are read after a re-run of failed jobs: every upload step there is
+# named `Upload <artifact name>` (artifacts.py finds an artifact's latest upload by that name), and
+# every download there goes through artifacts.py, never actions/download-artifact.
 RULE_WORKFLOWS = ("sami-checks.yml", "sami-checks-gvisor.yml", "sami-rust-test.yml", "platform-checks.yml",
                   "platform-checks-platform.yml")
 
 
-def unnamed_uploads(folder=os.path.dirname(WORKFLOW)):
-    """Each step of RULE_WORKFLOWS that uploads an artifact RULE_READ matches and is not named
-    `Upload <its artifact name>`, the name artifacts.py finds its latest upload by: `file job:
-    name`. Read with yq, as workflow_jobs reads."""
+# A run step that downloads an artifact itself, around artifacts.py: `gh run download` (by name, the
+# highest id of it), or any .../actions/artifacts/<id>/zip URL, whatever fetches it and on whichever
+# line a backslash continues it to (gh api, curl, wget: no name, run or digest check).
+RUN_STEP_DOWNLOADS = ((re.compile(r"\bgh\s+run\s+download\b"), "gh run download"),
+                      (re.compile(r"actions/artifacts/[^\s/'\"]+/zip"), "an .../actions/artifacts/<id>/zip URL"))
+
+
+def artifact_step_faults(folder=os.path.dirname(WORKFLOW)):
+    """Each step of RULE_WORKFLOWS that reads or writes an artifact against the rule, as `file job:
+    what`: an upload not named `Upload <its artifact name>`, any actions/download-artifact step, and
+    a run step that downloads an artifact itself (RUN_STEP_DOWNLOADS). That action (v4.3.0 and
+    v8.0.2) lists a run's artifacts keeping only the highest id of each name before it filters by
+    name, pattern or id, so after a re-run of failed jobs it reads an earlier attempt's artifact or
+    does not find the re-run's (probe run 50464366051); every reader uses artifacts.py (get by its
+    producing job's id, or fetch by the rule). Read with yq, as workflow_jobs reads."""
     bad = []
     for f in RULE_WORKFLOWS:
         path = os.path.join(folder, f)
@@ -375,10 +386,18 @@ def unnamed_uploads(folder=os.path.dirname(WORKFLOW)):
             continue
         for job, body in (jobs or {}).items():
             for step in body.get("steps") or ():
-                art = str((step.get("with") or {}).get("name", ""))
-                if str(step.get("uses", "")).startswith("actions/upload-artifact@") and any(fnmatch.fnmatchcase(art, p) for p in RULE_READ):
+                uses, given = str(step.get("uses", "")), step.get("with") or {}
+                label = step.get("name") or "(no name)"
+                if uses.startswith("actions/upload-artifact@"):
+                    art = str(given.get("name", ""))
                     if step.get("name") != f"Upload {art}":
-                        bad.append(f"{f} {job}: {step.get('name') or '(no name)'} uploads {art}")
+                        bad.append(f"{f} {job}: {label} uploads {art}")
+                if uses.startswith("actions/download-artifact@"):
+                    how = next((f"{k} {given[k]}" for k in ("name", "pattern", "artifact-ids") if k in given), "every artifact")
+                    bad.append(f"{f} {job}: {label} downloads through actions/download-artifact ({how})")
+                for pattern, how in RUN_STEP_DOWNLOADS:
+                    if pattern.search(str(step.get("run", ""))):
+                        bad.append(f"{f} {job}: {label} downloads an artifact in its run step ({how})")
     return bad
 
 
@@ -2343,6 +2362,30 @@ def summary_rows():
     return rows
 
 
+def seed_note(seeds):
+    """The summary's line on the Rust gate's build seed, from SC_RUST_SEEDS: `rust_test=<path>:<reason>
+    rust_test_macos=<path>:<reason> control=<path>:<reason>` (each job's gate-seed.sh use outputs; a
+    job that did not run gives nothing). A job that built cold is named with its reason (a seed
+    download that failed reads download-failed); when the seeded run built cold beside the cold
+    control, the seeded-versus-cold comparison compared two cold builds, and says so here, since it
+    compares results and not whether a seed was used. None when no Rust job ran."""
+    parts = []
+    by = dict(p.split("=", 1) for p in seeds.split() if "=" in p)
+    for job, label in (("rust_test", "rust_test"), ("rust_test_macos", "rust_test_macos"), ("control", "the cold control")):
+        path, _, reason = by.get(job, "").partition(":")
+        if not path:
+            continue
+        if job == "control":
+            parts.append(f"{label} built {'cold' if path == 'cold' else path} ({reason})"
+                         + (", as a control does" if path == "cold" else ", and a control must build cold"))
+        elif path == "seeded":
+            parts.append(f"{label} seeded ({reason})")
+        else:
+            two = job == "rust_test" and by.get("control", "").startswith("cold")
+            parts.append(f"{label} built cold ({reason})" + (", so the seeded-versus-cold comparison compared two cold builds" if two else ""))
+    return f"**Build seed**: {'; '.join(parts)}." if parts else None
+
+
 def cmd_summary(results_dir, build_dir, known_path=None):
     # A known-failure list the caller names and that is not there is a list the summary could not
     # read: without it every known failure would read NEW, and no stale entry could be listed.
@@ -2834,6 +2877,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     else:
         said = f"every row that ran passed, but {unwritten}, so no reader can see this pass. 2 is not the failure code."
     top[:0] = [f"**Exit {code} ({verdict})**: {said}", ""]
+    seeds = seed_note(os.environ.get("SC_RUST_SEEDS", ""))
+    if seeds:
+        top += [seeds, ""]
     if not_run:
         top += [f"**A subset of the rows**: {len(run_rows)} of {len(ROW_KEYS)} rows ran ({', '.join(record['rows_run'])}); "
                 f"the other {len(not_run)} read NOT RUN. The verdict covers only the rows that ran: this run is no pass "
@@ -4215,6 +4261,20 @@ def selftest():
         cmd_summary(res, build, known_file)
     check("summary: the verdict names the run and attempt that made it", json.load(open(made_verdict)).get("made_by"),
           {"run": "5005", "attempt": "3"})
+    # The Rust gate's build seed (SC_RUST_SEEDS, each job's seed path and reason from gate-seed.sh
+    # use): a job that built cold is named with its reason, and beside the cold control a seeded run
+    # that built cold made the comparison one of two cold builds.
+    check("summary: the build seed line names a failed seed download, and what the comparison compared",
+          seed_note("rust_test=cold:download-failed rust_test_macos=seeded:this-run-5 control=cold:off"),
+          "**Build seed**: rust_test built cold (download-failed), so the seeded-versus-cold comparison compared two cold "
+          "builds; rust_test_macos seeded (this-run-5); the cold control built cold (off), as a control does.")
+    check("summary: the build seed line when every job was seeded", seed_note("rust_test=seeded:cut-run-7 rust_test_macos=seeded:cut-run-7"),
+          "**Build seed**: rust_test seeded (cut-run-7); rust_test_macos seeded (cut-run-7).")
+    check("summary: no build seed line when no Rust job ran", seed_note("rust_test= rust_test_macos= control="), None)
+    with environ(SC_RUST_SEEDS="rust_test=cold:download-failed rust_test_macos=", SC_RUST_TESTS="rust_test=success rust_test_macos=success"), \
+            contextlib.redirect_stdout(io.StringIO()) as seed_out, contextlib.redirect_stderr(io.StringIO()):
+        cmd_summary(res, build, known_file)
+    check("summary: the build seed line is in the summary", "**Build seed**: rust_test built cold (download-failed)." in seed_out.getvalue(), True)
     # The workflow's own Summary step (sami-checks.yml), run as the summary job runs it: `bash -e -o
     # pipefail` (its defaults.run.shell), through `sc.py summary`. The step ends with the summary's
     # exit, also when a command after the summary fails: a result that cannot be opened stops the
@@ -4813,16 +4873,37 @@ def selftest():
     r, (rc, out) = rerun_reading("rr4", [leg_again, report_kept], arts_bad)
     check("a leg the report read that this run lists under another digest: not read, FAIL stays FAIL",
           (r["status"], "which the report read, was not read here: unread: artifact 11 has digest sha256:0" in r["note"], rc), ("FAIL", True, 1))
-    # artifacts.py finds an artifact's latest upload by its step's name: every such step must carry it.
-    check("every step that uploads an artifact the summary or the platform report reads is named for it", unnamed_uploads(), [])
+    # Every upload is named for its artifact, and no download goes through actions/download-artifact.
+    check("every upload names its artifact and no download goes through actions/download-artifact", artifact_step_faults(), [])
     planted = os.path.join(d, "planted-workflows")
     os.makedirs(planted)
     for f in RULE_WORKFLOWS:
         write(os.path.relpath(os.path.join(planted, f), d), "jobs:\n  a:\n    steps:\n"
               "      - uses: actions/upload-artifact@x\n        with:\n          name: sc-res-${{ matrix.name }}\n"
-              "      - uses: actions/upload-artifact@x\n        with:\n          name: sc-tools\n")
-    check("the naming check's control: an unnamed sc-res upload is named, an upload no reader selects is not",
-          unnamed_uploads(planted), [f"{f} a: (no name) uploads sc-res-${{{{ matrix.name }}}}" for f in RULE_WORKFLOWS])
+              "      - name: Upload sc-tools\n        uses: actions/upload-artifact@x\n        with:\n          name: sc-tools\n"
+              "      - uses: actions/download-artifact@x\n        with:\n          name: sc-archive\n"
+              "      - uses: actions/download-artifact@x\n        with:\n          pattern: pc-*\n"
+              "      - uses: actions/download-artifact@x\n        with:\n          artifact-ids: ${{ needs.b.outputs.x }}\n"
+              "      - env:\n          X: ${{ needs.b.outputs.x }}\n"
+              "        run: python3 t/.github/platform-checks/artifacts.py get sc-archive \"$X\" d\n"
+              "      - run: gh run download 123 -n sc-archive -D output\n"
+              "      - run: |\n          set -e\n          gh api \"repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip\" > a.zip\n"
+              "      - run: |\n          gh api \\\n            \"repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip\" > a.zip\n"
+              "      - run: |\n          curl -fsSL -H \"Authorization: Bearer $T\" https://api.github.com/repos/o/r/actions/artifacts/1/zip -o a.zip\n"
+              "      - run: gh api repos/o/r/actions/runs/1/artifacts --jq '.artifacts[].id'\n")
+    check("the check's control: an unnamed upload, downloads through actions/download-artifact by name, by pattern "
+          "and by id, and run steps with gh run download or an .../actions/artifacts/<id>/zip URL (gh api on one line "
+          "or continued, curl) are named; a named upload, an artifacts.py get and a gh api listing of artifacts are not",
+          artifact_step_faults(planted),
+          [x for f in RULE_WORKFLOWS for x in (
+              f"{f} a: (no name) uploads sc-res-${{{{ matrix.name }}}}",
+              f"{f} a: (no name) downloads through actions/download-artifact (name sc-archive)",
+              f"{f} a: (no name) downloads through actions/download-artifact (pattern pc-*)",
+              f"{f} a: (no name) downloads through actions/download-artifact (artifact-ids ${{{{ needs.b.outputs.x }}}})",
+              f"{f} a: (no name) downloads an artifact in its run step (gh run download)",
+              f"{f} a: (no name) downloads an artifact in its run step (an .../actions/artifacts/<id>/zip URL)",
+              f"{f} a: (no name) downloads an artifact in its run step (an .../actions/artifacts/<id>/zip URL)",
+              f"{f} a: (no name) downloads an artifact in its run step (an .../actions/artifacts/<id>/zip URL)")])
     os.remove(os.path.join(res, "macos.json"))
     json.dump(result("macos", PLATFORM_CRATES, "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "macos.json"), "w"))
     open(known_file, "w").write("# none\n")

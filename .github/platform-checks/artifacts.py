@@ -22,6 +22,12 @@ API gives, every member must pass the zip's own CRC check and name a path inside
 is unpacked into a staging folder that is moved into place only when all of that held. A reader
 never sees part of an artifact.
 
+Not actions/download-artifact, by name or by id: v8.0.2 lists a run's artifacts keeping only the
+highest id of each name (listArtifacts latest: true, download-artifact.ts:126-136), so a download
+by name takes an earlier attempt's artifact whenever its id is the higher, and a download by the
+re-run's own id fails, "None of the provided artifact IDs were found" (probe run 50464366051: 4 of
+16 re-run builds).
+
   artifacts.py list OUT     this run's jobs (attempt GITHUB_RUN_ATTEMPT) and artifacts, from `gh api`
                             (GH_TOKEN with actions: read), to OUT/jobs.json and OUT/artifacts.json;
                             exit 1 when a listing fails or holds fewer entries than its total_count
@@ -35,6 +41,13 @@ never sees part of an artifact.
   artifacts.py fetch-ids LIST DEST STATUS TSV [--merge]
                             the same for each artifact TSV (a pc-report's artifacts.tsv) marks read,
                             by the id and digest TSV names, which this run must list under that name
+  artifacts.py get NAME ID DEST [RUN]
+                            the one artifact ID, which must be named NAME, belong to run RUN (this
+                            run by default) and not have expired, read as above with each top-level
+                            entry of it landing in DEST (download-artifact's single-artifact path).
+                            ID is the producing job's own upload step's id, given as a job output,
+                            so it is that job's latest run's. A DEST that is not there yet appears
+                            only whole. Exit 1, with an error naming why, when any of it fails
   artifacts.py selftest     the rule and the reading on hand-made jobs, artifacts and zips, and run
                             50396815102's own listings; exit 1 on a miss
 """
@@ -43,10 +56,12 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import zlib
 from datetime import datetime
@@ -157,11 +172,18 @@ def by_ids(artifacts, rows):
 # ---------------------------------------------------------------- reading
 
 
-def gh_api_file(path, dest):
-    """`gh api PATH` into the file DEST; None, or why it failed."""
+def download_timeout(size):
+    """The seconds one try of a download of SIZE bytes may take: 600, plus the time SIZE takes at
+    4 MiB/s, so a large artifact (a 2.3 GB build seed: 1,148 s) is not cut off where a small one
+    would be done many times over."""
+    return 600 + max(0, int(size or 0)) // (4 << 20)
+
+
+def gh_api_file(path, dest, timeout=600):
+    """`gh api PATH` into the file DEST, within TIMEOUT seconds; None, or why it failed."""
     try:
         with open(dest, "wb") as f, tempfile.TemporaryFile() as err:
-            p = subprocess.run(["gh", "api", path], stdout=f, stderr=err, timeout=600)
+            p = subprocess.run(["gh", "api", path], stdout=f, stderr=err, timeout=timeout)
             err.seek(0)
             said = err.read(2000).decode("utf-8", "replace")
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -235,7 +257,7 @@ def read_one(artifact, dest, merge, download, scratch):
 
 def fetch(picks, dest, status_path, merge, download=None):
     """Reads each artifact PICKS (select's or by_ids' shape) names to read into DEST, and writes
-    STATUS_PATH. Returns the status rows."""
+    STATUS_PATH (None: none). Returns the status rows."""
     download = download or (lambda aid, path: gh_api_file(zip_url(aid), path))
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -251,11 +273,147 @@ def fetch(picks, dest, status_path, merge, download=None):
                 print(f"::warning title=artifact {name}::{status}: {why}")
             print(f"ARTIFACT {name} {art['id'] if art else '-'} {status}: {why}")
             rows.append((name, str(art["id"]) if art else "", art.get("digest", "") if art else "", status, why))
-    with open(status_path, "w", encoding="utf-8") as f:
-        f.write(STATUS_HEAD)
-        for r in rows:
-            f.write("\t".join(x.replace("\t", " ").replace("\n", " ") for x in r) + "\n")
+    if status_path is not None:
+        with open(status_path, "w", encoding="utf-8") as f:
+            f.write(STATUS_HEAD)
+            for r in rows:
+                f.write("\t".join(x.replace("\t", " ").replace("\n", " ") for x in r) + "\n")
     return rows
+
+
+def gh_api_json(path):
+    """`gh api PATH` as JSON; raises RuntimeError naming why it could not be read."""
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "out.json"
+        why = gh_api_file(path, f)
+        if why:
+            raise RuntimeError(why)
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"gh api {path} gave no JSON ({e})") from e
+
+
+def get(name, aid, dest, run, api=None, download=None):
+    """Reads the one artifact AID into DEST (cmd_get); None, or why it was not read. API: path ->
+    JSON (gh api), DOWNLOAD as fetch's."""
+    api = api or gh_api_json
+    if not re.fullmatch(r"[1-9][0-9]*", aid or ""):
+        return f"its producing job's latest run gave no artifact id ([{aid}]): its upload failed or did not run"
+    try:
+        meta = api(f"repos/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/artifacts/{aid}")
+    except RuntimeError as e:
+        return f"artifact {aid} could not be looked up: {e}"
+    owner = str((meta.get("workflow_run") or {}).get("id", ""))
+    if meta.get("name") != name:
+        return f"artifact {aid} is named {meta.get('name')!r}, not {name!r}"
+    if not run or owner != str(run):
+        return f"artifact {aid} belongs to run {owner or '(none)'}, not run {run or '(none)'}"
+    if meta.get("expired"):
+        return f"artifact {aid} expired at {meta.get('expires_at')}"
+    if not meta.get("digest"):
+        return f"the API gives no digest for artifact {aid}, so its zip cannot be checked"
+    limit = download_timeout(meta.get("size_in_bytes"))
+    download = download or (lambda i, path: gh_api_file(zip_url(i), path, limit))
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    recover(dest)
+    stage = Path(tempfile.mkdtemp(prefix=f".{dest.name}.get-", dir=dest.parent))
+    try:
+        row = fetch({name: ({"id": int(aid), "name": name, "digest": meta["digest"]}, "read", "")}, stage, None, True, download)[0]
+        if row[3] != "read":
+            return row[4]
+        if not dest.exists():
+            os.replace(stage, dest)
+            return None
+        tops = sorted(os.listdir(stage))
+        taken = [t for t in tops if (dest / t).exists()]
+        if taken:
+            return f"its entries are already in {dest}: " + ", ".join(taken)
+        return swap_in(dest, stage, tops)
+    except OSError as e:
+        return f"it could not be put in place in {dest}: {e}"
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+# The names a get leaves beside DEST while it works, each `.<DEST's name>.<kind>-<token>`: get (the
+# zip being read and unpacked), new (a copy of DEST being built), ready (that copy, complete), old
+# (DEST moved aside while ready takes its place). A swap's ready and old share a token.
+SWAP_KINDS = ("get", "new", "ready", "old")
+
+
+def swap_in(dest, stage, tops):
+    """DEST, a folder already there, with the entries TOPS of STAGE added, whole or not at all: a full
+    copy of DEST with them added is built beside it (new, then ready once complete) and swapped in by
+    two renames (DEST to old, ready to DEST), DEST put back when the second fails. Staging beside
+    DEST keeps every rename on its file system. An abrupt exit at any point leaves names recover()
+    reads on the next get. None, or why not; DEST's old copy is deleted only once the new one is in
+    place."""
+    new = Path(tempfile.mkdtemp(prefix=f".{dest.name}.new-", dir=dest.parent))
+    token = new.name[len(f".{dest.name}.new-"):]
+    ready, old = dest.parent / f".{dest.name}.ready-{token}", dest.parent / f".{dest.name}.old-{token}"
+    try:
+        shutil.copytree(dest, new, symlinks=True, dirs_exist_ok=True, copy_function=shutil.copy2)
+        for t in tops:
+            os.replace(stage / t, new / t)
+        os.replace(new, ready)
+        os.replace(dest, old)
+        try:
+            os.replace(ready, dest)
+        except OSError:
+            os.replace(old, dest)
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+        return None
+    except OSError as e:
+        if not dest.exists() and old.exists():
+            return f"it could not be put in place in {dest}, and the folder that was there is left at {old}: {e}"
+        return f"it could not be put in place in {dest}: {e}"
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+        shutil.rmtree(ready, ignore_errors=True)
+
+
+def recover(dest):
+    """Finishes or undoes what an earlier get beside DEST left when it stopped abruptly, from the names
+    alone (SWAP_KINDS), so no state needs a person: a get or new folder was never complete (deleted);
+    a ready folder whose swap did not begin is deleted; a swap stopped between its renames (old there,
+    DEST not) is undone, old back to DEST; an old folder beside a DEST in place is the swap's last
+    step (deleted). Returns what it did. One get at a time per DEST, as each job runs its own."""
+    prefix, done = f".{dest.name}.", []
+    found = {}
+    for entry in sorted(os.listdir(dest.parent)) if dest.parent.is_dir() else ():
+        m = re.fullmatch(re.escape(prefix) + r"(get|new|ready|old)-(.+)", entry)
+        if m:
+            found.setdefault(m.group(2), {})[m.group(1)] = dest.parent / entry
+    for token, kinds in sorted(found.items()):
+        if "old" in kinds and not dest.exists():
+            os.replace(kinds["old"], dest)
+            done.append(f"undid a swap: put {kinds['old'].name} back as {dest.name}")
+        elif "old" in kinds:
+            shutil.rmtree(kinds["old"], ignore_errors=True)
+            done.append(f"finished a swap: deleted {kinds['old'].name}")
+        for kind in ("get", "new", "ready"):
+            if kind in kinds:
+                shutil.rmtree(kinds[kind], ignore_errors=True)
+                done.append(f"deleted {kinds[kind].name}, which was never put in place")
+    for line in done:
+        print(f"RECOVERED {dest}: {line}")
+    return done
+
+
+def cmd_get(name, aid, dest, run=None):
+    run = run or os.environ.get("GITHUB_RUN_ID", "")
+    began = time.monotonic()
+    why = get(name, aid, dest, run)
+    took = f"{time.monotonic() - began:.0f} s"
+    if why:
+        print(f"::error title=artifact {name}::{name} (id {aid or 'none'}, run {run or 'none'}) was not read after {took}: {why}. "
+              "No other artifact stands in")
+        return 1
+    print(f"ARTIFACT {name}: id {aid} of run {run}, its digest checked, in {dest}, in {took}")
+    return 0
 
 
 def read_tsv(path):
@@ -457,6 +615,7 @@ def replay_selftest():
 def read_selftest():
     """The reading: a digest that differs, a zip that fails its own check, a path outside the
     folder, and a download that fails, each leave nothing in the folder; a good zip lands whole."""
+    import contextlib
     import io
     rows = []
     with tempfile.TemporaryDirectory() as d:
@@ -516,6 +675,167 @@ def read_selftest():
         rows.append(("a merge onto a folder already there", r[0][3] == "unread", r[0][4]))
         st = read_tsv(d / "status.tsv")
         rows.append(("the status file names each artifact", st is not None and st[0]["name"] == name and st[0]["status"] == "unread", str(st)))
+        # get: one artifact by id, through the API's own record of it, never another of its name.
+        meta = {"7": {"name": "sc-archive", "workflow_run": {"id": 100}, "expired": False, "digest": digest(good)},
+                "8": {"name": "sc-archive", "workflow_run": {"id": 99}, "expired": False, "digest": digest(good)},
+                "9": {"name": "sc-archive", "workflow_run": {"id": 100}, "expired": True, "expires_at": "2026-12-01T00:00:00Z",
+                      "digest": digest(good)},
+                "10": {"name": "sc-archive", "workflow_run": {"id": 100}, "expired": False, "digest": digest(corrupt)},
+                "11": {"name": "sc-archive", "workflow_run": {"id": 100}, "expired": False}}
+        zips = {7: good, 8: good, 9: good, 10: corrupt, 11: good}
+
+        def api(path):
+            got = meta.get(path.rsplit("/", 1)[1])
+            if got is None:
+                raise RuntimeError("HTTP 404: Not Found")
+            return got
+
+        def zipdown(aid, path):
+            Path(path).write_bytes(zips[aid])
+            return None
+
+        gets = [
+            ("get: the artifact by its id lands whole", "7", "sc-archive", None),
+            ("get: no id (the upload failed or did not run)", "", "sc-archive", "gave no artifact id ([])"),
+            ("get: an id that is no number", "${{ x }}", "sc-archive", "gave no artifact id"),
+            ("get: an id under another name", "7", "sc-tools", "is named 'sc-archive', not 'sc-tools'"),
+            ("get: another run's artifact", "8", "sc-archive", "belongs to run 99, not run 100"),
+            ("get: an expired artifact", "9", "sc-archive", "expired at 2026-12-01T00:00:00Z"),
+            ("get: a zip that does not inflate, its digest matching", "10", "sc-archive", "its zip could not be unpacked"),
+            ("get: no digest from the API", "11", "sc-archive", "gives no digest"),
+            ("get: an id the API does not know", "12", "sc-archive", "could not be looked up: HTTP 404"),
+        ]
+        for label, aid, want_name, want in gets:
+            dest = d / f"get{len(rows)}" / "archive"
+            why = get(want_name, aid, dest, "100", api, zipdown)
+            left = sorted(str(p.relative_to(dest.parent)) for p in dest.parent.rglob("*")) if dest.parent.exists() else []
+            if want is None:
+                ok = why is None and f"archive/{name}/meta.env" in left and not any(".get-" in x for x in left)
+            else:
+                ok = why is not None and want in why and left == []
+            rows.append((label, ok, f"{why}; left {left}"))
+        # Into a folder already there: its entries join it, and one already there is refused.
+        dest = d / "getinto"
+        (dest / "other").mkdir(parents=True)
+        why = get("sc-archive", "7", dest, "100", api, zipdown)
+        again = get("sc-archive", "7", dest, "100", api, zipdown)
+        rows.append(("get: into a folder already there, and again onto its own entries",
+                     why is None and (dest / name / "meta.env").exists() and again is not None and "already in" in again, f"{why}; {again}"))
+        # GPT's case: a two-entry zip into a folder already there, with the install's Nth move made to
+        # fail, for every N. The folder must be as it was (no entry of the artifact in it), nothing
+        # left beside it, and get must say why, not raise.
+        two = make({"a": "1", "b": "2"})
+        meta["13"] = {"name": "sc-natives", "workflow_run": {"id": 100}, "expired": False, "digest": digest(two)}
+        zips[13] = two
+        real_replace = os.replace
+        calls = []
+
+        def counting(src, dst):
+            calls.append((src, dst))
+            return real_replace(src, dst)
+
+        def listing(p):
+            return sorted(str(x.relative_to(p)) for x in p.rglob("*"))
+
+        probe = d / "count" / "native"
+        (probe / "index.js").parent.mkdir(parents=True)
+        (probe / "index.js").write_text("x")
+        globals()["os"].replace = counting
+        try:
+            get("sc-natives", "13", probe, "100", api, zipdown)
+        finally:
+            globals()["os"].replace = real_replace
+        moves = len(calls)
+        for k in range(1, moves + 1):
+            dest = d / f"inject{k}" / "native"
+            dest.mkdir(parents=True)
+            (dest / "index.js").write_text("x")
+            before = listing(dest.parent)
+            seen = []
+
+            def failing(src, dst, k=k, seen=seen):
+                seen.append(src)
+                if len(seen) == k:
+                    raise OSError(f"injected failure on move {k}")
+                return real_replace(src, dst)
+
+            globals()["os"].replace = failing
+            try:
+                why = get("sc-natives", "13", dest, "100", api, zipdown)
+            except OSError as e:
+                why = f"raised {e}"
+            finally:
+                globals()["os"].replace = real_replace
+            after = listing(dest.parent)
+            rows.append((f"get: into a folder already there, move {k} of {moves} fails: the folder as it was",
+                         why is not None and not why.startswith("raised") and after == before, f"{why}; before {before}, after {after}"))
+        rows.append(("get: into a folder already there, the injection reached at least one move", moves >= 1, f"{moves} moves"))
+        # GPT's round-2 case: an abrupt exit (no finally runs: os._exit in a forked child) at each point
+        # of an install into a folder already there, at each move, in the middle of the copy, and before
+        # the old folder is deleted. A second get (the step run again) must find the names the first
+        # left, finish or undo that swap, and leave the folder whole: its own entries and the
+        # artifact's, nothing beside it.
+        if hasattr(os, "fork"):
+            installed = ["native", "native/a", "native/b", "native/index.js", "native/lib", "native/lib/x.js"]
+            real_copy2, real_rmtree = shutil.copy2, shutil.rmtree
+            points = [("move", k) for k in range(1, moves + 1)] + [("copy", 2), ("drop-old", 1)]
+            for kind, k in points:
+                dest = d / f"crash-{kind}-{k}" / "native"
+                (dest / "lib").mkdir(parents=True)
+                (dest / "index.js").write_text("x")
+                (dest / "lib" / "x.js").write_text("y")
+                pid = os.fork()
+                if pid == 0:
+                    hits = [0]
+
+                    def at(fn, match):
+                        def wrapped(*a, **kw):
+                            if match(a):
+                                hits[0] += 1
+                                if hits[0] == k:
+                                    os._exit(9)
+                            return fn(*a, **kw)
+                        return wrapped
+
+                    if kind == "move":
+                        os.replace = at(real_replace, lambda a: True)
+                    elif kind == "copy":
+                        shutil.copy2 = at(real_copy2, lambda a: True)
+                    else:
+                        shutil.rmtree = at(real_rmtree, lambda a: ".old-" in str(a[0]))
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        get("sc-natives", "13", dest, "100", api, zipdown)
+                    os._exit(0)
+                _, status = os.waitpid(pid, 0)
+                crashed = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 9
+                left = listing(dest.parent)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    why = get("sc-natives", "13", dest, "100", api, zipdown)
+                after = listing(dest.parent)
+                rows.append((f"get: an abrupt exit at {kind} {k}, then get again: the folder whole, nothing beside it",
+                             crashed and after == installed and (why is None or "already in" in why),
+                             f"crashed {crashed}; left {left}; second get: {why}; after {after}"))
+        # The download's time limit grows with the artifact's size (the API's size_in_bytes): a 2.3 GB
+        # seed gets more than the 600 s a small artifact gets, and get's own download uses it.
+        rows.append(("the download's time limit: 600 s for a small artifact", download_timeout(1000) == 600, str(download_timeout(1000))))
+        rows.append(("the download's time limit: a 2.3 GB seed at 4 MiB/s more",
+                     download_timeout(2_300_000_000) == 600 + 2_300_000_000 // (4 << 20), str(download_timeout(2_300_000_000))))
+        seen_limits = []
+        real_file = gh_api_file
+
+        def recording(path, dest, timeout=600):
+            seen_limits.append(timeout)
+            Path(dest).write_bytes(zips[13])
+            return None
+
+        meta["14"] = dict(meta["13"], size_in_bytes=2_300_000_000)
+        globals()["gh_api_file"] = recording
+        try:
+            why = get("sc-natives", "14", d / "limit" / "native", "100", api)
+        finally:
+            globals()["gh_api_file"] = real_file
+        rows.append(("get's own download takes the size's time limit", (why, seen_limits) == (None, [download_timeout(2_300_000_000)]),
+                     f"{why}; {seen_limits}"))
     bad = 0
     for label, ok, detail in rows:
         bad |= not ok
@@ -535,6 +855,8 @@ def main(argv):
         return cmd_fetch(args[0], args[1], args[2], args[3:])
     if cmd == "fetch-ids" and len(args) in (4, 5):
         return cmd_fetch(args[0], args[1], args[2], args[3:], by_id=True)
+    if cmd == "get" and len(args) in (3, 4):
+        return cmd_get(*args)
     if cmd == "selftest" and not args:
         return selftest()
     print(__doc__, file=sys.stderr)

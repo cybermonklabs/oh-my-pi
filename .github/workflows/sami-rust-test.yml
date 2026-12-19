@@ -80,6 +80,26 @@ on:
         required: false
         default: ""
         type: string
+      # With seed=build: the id of the artifact the calling run's seed job uploaded in its latest
+      # run, which the job downloads by (never the newest of its name). Empty: it builds cold.
+      seed-artifact-id:
+        description: "With seed=build: the seed artifact's id the calling run's seed job gave"
+        required: false
+        default: ""
+        type: string
+      # The ids of the other artifacts of the calling run a job here reads, each its producing
+      # job's output: sc-natives (rust_test) and rust-test-early-listings (rust_test_macos). An
+      # empty one stops the job that needs it, by name.
+      natives-id:
+        description: "The sc-natives artifact's id (the natives job's output)"
+        required: false
+        default: ""
+        type: string
+      early-listings-id:
+        description: "The rust-test-early-listings artifact's id (the build job's output)"
+        required: false
+        default: ""
+        type: string
       # The seed's cold control calls this workflow a second time in one run,
       # on the same job, so every artifact it uploads is named apart: two jobs
       # that upload one name make one of them fail, and the drift check must
@@ -89,7 +109,9 @@ on:
         required: false
         default: false
         type: boolean
-    # Each job's result (success, failure, cancelled or skipped), for sami-checks' summary rows.
+    # Each job's result (success, failure, cancelled or skipped), for sami-checks' summary rows, and
+    # the ids of the listings and per-test results rust_test's latest run uploaded, which
+    # sami-checks.yml's drift and compare jobs download by.
     outputs:
       rust-test:
         description: "rust_test's result"
@@ -97,6 +119,19 @@ on:
       rust-test-macos:
         description: "rust_test_macos's result"
         value: ${{ jobs.rust_test_macos.result }}
+      rust-test-listings-id:
+        description: "The id of the rust-test-listings artifact rust_test uploaded"
+        value: ${{ jobs.rust_test.outputs.listings-id }}
+      rust-test-results-id:
+        description: "The id of the rust-test-results-linux artifact rust_test uploaded"
+        value: ${{ jobs.rust_test.outputs.results-id }}
+      # Each job's build seed, `<path>:<reason>` (gate-seed.sh use), which the summary names.
+      rust-test-seed:
+        description: "rust_test's build seed: seeded or cold, and why"
+        value: ${{ jobs.rust_test.outputs.seed }}
+      rust-test-macos-seed:
+        description: "rust_test_macos's build seed: seeded or cold, and why"
+        value: ${{ jobs.rust_test_macos.outputs.seed }}
 
 permissions:
   contents: read
@@ -152,6 +187,12 @@ jobs:
     permissions:
       contents: read
       actions: read
+    # The seed's path and reason (gate-seed.sh use: seeded, or cold and why), which the sami checks
+    # summary names; the ids of the listings and results this run uploaded.
+    outputs:
+      seed: ${{ steps.seed-use.outputs.path }}:${{ steps.seed-use.outputs.reason }}
+      listings-id: ${{ steps.listings.outputs.artifact-id }}
+      results-id: ${{ steps.results.outputs.artifact-id }}
     steps:
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -161,6 +202,7 @@ jobs:
           sparse-checkout: |
             .github/sami
             .github/sami-checks
+            .github/platform-checks
             .github/actions
             .github/workflows
             .config
@@ -182,17 +224,23 @@ jobs:
       # built from this commit in this run, a cargo build for its host
       # (`bun run build:native` with OMP_NATIVE_BUILD_BACKEND=cargo). It is
       # not the released addon, which release_binary builds with Bazel and
-      # its own smoke test loads. Nothing here builds it again: a missing
-      # artifact fails the download, and the next step fails when the natives
-      # job names another commit or file, or the bytes' sha256 differs from
-      # the one that job gave. They run first, so a run without the addon
-      # fails in a minute. sami-checks.yml keeps the artifact 30 days, so
-      # this job can be re-run alone.
+      # its own smoke test loads. Nothing here builds it again: it is
+      # downloaded by the id the natives job's latest run gave, through the
+      # REST API (.github/platform-checks/artifacts.py get: this run's
+      # artifact under that name, its digest checked; a missing or unreadable
+      # one stops the job by name, never another attempt's artifact; not
+      # actions/download-artifact, which keeps only the highest id of each
+      # name, by name or by id), and the next step fails when the natives job names another
+      # commit or file, or the bytes' sha256 differs from the one that job
+      # gave. They run first, so a run without the addon fails in a minute.
+      # sami-checks.yml keeps the artifact 30 days, so this job can be re-run
+      # alone.
       - name: Download the addon the natives job built
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sc-natives
-          path: ${{ runner.temp }}/natives/natives-linux-x64-modern
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVES_ID: ${{ inputs.natives-id }}
+        run: python3 ../tool/.github/platform-checks/artifacts.py get sc-natives "$NATIVES_ID" "$RUNNER_TEMP/natives/natives-linux-x64-modern"
       - name: Check the addon the natives job built
         shell: bash
         env:
@@ -231,13 +279,14 @@ jobs:
         uses: ./tool/.github/actions/bazel-cache
       # The build seed (.github/sami/gate-seed.sh): the Bazel disk cache a seed
       # job built from this commit's own build code, with no test and no root
-      # setup, in this run (seed=build, the sha256 that job gave as its output)
-      # or in the newest cut's run (seed=auto, the sha256 that job wrote in its
-      # own log). The pick step names the run to take it from, the download
-      # step brings the artifact, and the use step checks the bytes against
-      # that sha256 and unpacks them, or leaves this job to build cold; its
-      # GATESEED path= line says which. No GitHub Actions cache is touched
-      # either way, and every test runs whatever the cache holds
+      # setup, in this run (seed=build, the sha256 and the artifact id that job
+      # gave as its outputs) or in the newest cut's run (seed=auto, the sha256
+      # that job wrote in its own log and the artifact its latest run made).
+      # The pick step names the run and the artifact id, the download step
+      # brings that artifact (its digest checked), and the use step checks the
+      # bytes against that sha256 and unpacks them, or leaves this job to build
+      # cold; its GATESEED path= line says which. No GitHub Actions cache is
+      # touched either way, and every test runs whatever the cache holds
       # (test --cache_test_results=no).
       - name: Which seed this job reads
         id: seed
@@ -246,36 +295,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SEED_MODE: ${{ inputs.seed }}
           SEED_SHA256: ${{ inputs.seed-sha256 }}
+          SEED_ARTIFACT_ID: ${{ inputs.seed-artifact-id }}
           SEED_NAME: sc-seed-linux
           SEED_JOB: build seed (Linux)
         run: bash ../tool/.github/sami/gate-seed.sh pick
-      # The seed of this run is this run's artifact, and the cut's is another
-      # run's: that one needs the run's id and a token, and this one must not
-      # name them (download-artifact takes the current run when it is given
-      # neither). A download that fails leaves the job to build cold.
-      - name: Download this run's own seed
-        if: ${{ steps.seed.outputs.run-id == github.run_id }}
+      # By the id the pick gave, from the run it names (this run's or the
+      # cut's), through the REST API (artifacts.py get: that run's artifact
+      # under that name, its digest checked); a download that fails leaves
+      # the job to build cold.
+      - name: Download the seed
+        id: seed-download
+        if: ${{ steps.seed.outputs.artifact-id != '' }}
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: sc-seed-linux
-          path: ${{ runner.temp }}/gate-seed
-      - name: Download the cut's seed
-        if: ${{ steps.seed.outputs.run-id != '' && steps.seed.outputs.run-id != github.run_id }}
-        continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: sc-seed-linux
-          run-id: ${{ steps.seed.outputs.run-id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/gate-seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_NAME: ${{ steps.seed.outputs.name }}
+          SEED_ARTIFACT_ID: ${{ steps.seed.outputs.artifact-id }}
+          SEED_RUN_ID: ${{ steps.seed.outputs.run-id }}
+        run: python3 ../tool/.github/platform-checks/artifacts.py get "$SEED_NAME" "$SEED_ARTIFACT_ID" "$RUNNER_TEMP/gate-seed" "$SEED_RUN_ID"
       - name: Point Bazel at the seed
+        id: seed-use
         shell: bash
         env:
           RC: ${{ steps.bazel.outputs.rc }}
           SEED_ARCHIVE: ${{ runner.temp }}/gate-seed/sc-seed.tar.zst
           SEED_SHA256: ${{ steps.seed.outputs.sha256 }}
-          SEED_REASON: ${{ steps.seed.outputs.reason }}
+          SEED_REASON: ${{ steps.seed-download.outcome == 'failure' && 'download-failed' || steps.seed.outputs.reason }}
           SEED_RUN_ID: ${{ steps.seed.outputs.run-id }}
         run: bash ../tool/.github/sami/gate-seed.sh use
       # The reference rsync, zsh and bash below are built from pinned
@@ -649,7 +695,7 @@ jobs:
       # tests), each named by its log's number and its label; the step's
       # summary gives each one's build and test seconds. Kept 14 days, for a
       # reader of the gate run rather than a later job.
-      - name: The cargo tests' timing reports
+      - name: Upload cargo-timings-linux${{ inputs.control && '-cold' || '' }}
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -658,8 +704,9 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
       # Each Linux test binary's listing, which sami-checks.yml's rust-test-drift job compares
-      # with the early ones the macOS inventory read.
-      - name: The test binaries' listings
+      # with the early ones the macOS inventory read (by this step's artifact id).
+      - name: Upload rust-test-listings${{ inputs.control && '-cold' || '' }}
+        id: listings
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -668,10 +715,12 @@ jobs:
           retention-days: 3
           if-no-files-found: error
       # Every test's result, which sami-checks.yml's rust-test-compare job
-      # reads to check a seeded run against a cold one of the same commit
-      # (.github/sami/rust-test-results-compare.sh). The cold control's
-      # artifact is this name with -cold, so one run can hold both.
-      - name: The per-test results
+      # reads (by this step's artifact id) to check a seeded run against a
+      # cold one of the same commit (.github/sami/rust-test-results-compare.sh).
+      # The cold control's artifact is this name with -cold, so one run can
+      # hold both.
+      - name: Upload rust-test-results-linux${{ inputs.control && '-cold' || '' }}
+        id: results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -730,6 +779,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    # The seed's path and reason, as in rust_test.
+    outputs:
+      seed: ${{ steps.seed-use.outputs.path }}:${{ steps.seed-use.outputs.reason }}
     steps:
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -739,6 +791,7 @@ jobs:
           sparse-checkout: |
             .github/sami
             .github/sami-checks
+            .github/platform-checks
             .github/actions
             .github/workflows
             .config
@@ -800,38 +853,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SEED_MODE: ${{ inputs.seed }}
           SEED_SHA256: ${{ inputs.seed-sha256 }}
+          SEED_ARTIFACT_ID: ${{ inputs.seed-artifact-id }}
           SEED_NAME: sc-seed-macos
           SEED_JOB: build seed (macOS)
         run: bash ../tool/.github/sami/gate-seed.sh pick
-      - name: Download this run's own seed
-        if: ${{ steps.seed.outputs.run-id == github.run_id }}
+      - name: Download the seed
+        id: seed-download
+        if: ${{ steps.seed.outputs.artifact-id != '' }}
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: sc-seed-macos
-          path: ${{ runner.temp }}/gate-seed
-      - name: Download the cut's seed
-        if: ${{ steps.seed.outputs.run-id != '' && steps.seed.outputs.run-id != github.run_id }}
-        continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: sc-seed-macos
-          run-id: ${{ steps.seed.outputs.run-id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/gate-seed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_NAME: ${{ steps.seed.outputs.name }}
+          SEED_ARTIFACT_ID: ${{ steps.seed.outputs.artifact-id }}
+          SEED_RUN_ID: ${{ steps.seed.outputs.run-id }}
+        run: python3 ../tool/.github/platform-checks/artifacts.py get "$SEED_NAME" "$SEED_ARTIFACT_ID" "$RUNNER_TEMP/gate-seed" "$SEED_RUN_ID"
       - name: Point Bazel at the seed
+        id: seed-use
         shell: bash
         env:
           RC: ${{ steps.bazel.outputs.rc }}
           SEED_ARCHIVE: ${{ runner.temp }}/gate-seed/sc-seed.tar.zst
           SEED_SHA256: ${{ steps.seed.outputs.sha256 }}
-          SEED_REASON: ${{ steps.seed.outputs.reason }}
+          SEED_REASON: ${{ steps.seed-download.outcome == 'failure' && 'download-failed' || steps.seed.outputs.reason }}
           SEED_RUN_ID: ${{ steps.seed.outputs.run-id }}
         run: bash ../tool/.github/sami/gate-seed.sh use
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: rust-test-early-listings
-          path: ${{ runner.temp }}/linux-listings
+      # The Linux listings by the id the calling run's build job gave, through
+      # the REST API (artifacts.py get, as for the seed); a missing or
+      # unreadable one stops the job by name.
+      - name: Download the early listings
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EARLY_ID: ${{ inputs.early-listings-id }}
+        run: python3 ../tool/.github/platform-checks/artifacts.py get rust-test-early-listings "$EARLY_ID" "$RUNNER_TEMP/linux-listings"
       # It lists every target it can read and exits 1 for a target with no
       # Linux listing (UNKNOWN); complete=true still lets the next step run
       # the tests it listed.
@@ -863,7 +918,7 @@ jobs:
             bash .github/sami/rust-test.sh
       # As in rust_test: cargo's --timings report of each cargo test the step
       # ran (the omp-rpc workspace's targets and the cargo doctests).
-      - name: The cargo tests' timing reports
+      - name: Upload cargo-timings-macos${{ inputs.control && '-cold' || '' }}
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -875,7 +930,7 @@ jobs:
       # reads to check a seeded run against a cold one of the same commit
       # (.github/sami/rust-test-results-compare.sh). The cold control's
       # artifact is this name with -cold, so one run can hold both.
-      - name: The per-test results
+      - name: Upload rust-test-results-macos${{ inputs.control && '-cold' || '' }}
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

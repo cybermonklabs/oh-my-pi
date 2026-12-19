@@ -198,6 +198,11 @@ jobs:
     timeout-minutes: 345
     # A leg runs member tests and restores no cache, so it gets no cache access at all.
     cache-mode: none
+    # actions: read for the archive's download by id through the REST API (step Archive); the
+    # repository is public, so the grant reads nothing private, also for the member code a leg runs.
+    permissions:
+      contents: read
+      actions: read
     env:
       PC_PLATFORM: ${{ matrix.platform }}
       PC_TREE: ${{ matrix.tree }}
@@ -221,10 +226,12 @@ jobs:
             got=$(bash .github/platform-checks/tree.sh plant "$PC_PLANT")
             [ "$got" = "$PC_PLANT_TREE" ] || { echo "::error::planted tree $got, not $PC_PLANT_TREE"; exit 1; }
           fi
-      # The archive of this leg's build, by the id its build job gave (never the newest or the
-      # highest id of its name, which after a re-run can be another attempt's), its digest checked
-      # (download-artifact's digest-mismatch: error). The leg records the id it tested in meta.env
-      # only when the download succeeded, and the report pairs it with the build record's id.
+      # The archive of this leg's build, by the id its build job gave, through the REST API
+      # (artifacts.py get: this run's artifact under that name, its zip's digest checked, unpacked
+      # whole). Never actions/download-artifact: it keeps only the highest id of each name, by name
+      # or by id, so after a re-run it reads an earlier attempt's archive or does not find the
+      # re-run's (probe run 50464366051). The leg records the id it tested in meta.env only when the
+      # download succeeded, and the report pairs it with the build record's id.
       - name: The archive's id (the build job's output for this leg's tree)
         id: archive-id
         env:
@@ -239,10 +246,12 @@ jobs:
         id: archive
         if: steps.archive-id.outputs.id != ''
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ steps.archive-id.outputs.id }}
-          path: ${{ runner.temp }}/pc/archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PC_ARCHIVE_ID: ${{ steps.archive-id.outputs.id }}
+          PC_ARCHIVE_NAME: pc-archive-${{ matrix.platform }}-${{ matrix.build }}
+          PC_ARCHIVE_DIR: ${{ runner.temp }}/pc/archive
+        run: '"$PY" .github/platform-checks/artifacts.py get "$PC_ARCHIVE_NAME" "$PC_ARCHIVE_ID" "$PC_ARCHIVE_DIR"'
       - name: The archive this leg tests
         if: steps.archive.outcome == 'success'
         env:

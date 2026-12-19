@@ -13,15 +13,21 @@
 #     sami-build.yml's release_binary already builds.
 #   pick
 #     The reader's first half, in sami-rust-test.yml: which run holds the seed
-#     this job may read, and the sha256 that run's seed job published. It
-#     writes the step outputs `run-id`, `sha256` and `reason`; an empty run-id
-#     means there is nothing to download, and the job builds cold.
+#     this job may read, which artifact of it, and the sha256 that run's seed
+#     job published. It writes the step outputs `run-id`, `name` (SEED_NAME),
+#     `artifact-id`, `sha256` and `reason`; an empty artifact-id means there is nothing to
+#     download, and the job builds cold. The artifact is the one the seed job's
+#     latest run uploaded, never the newest of its name: after a re-run of
+#     failed jobs a run keeps every attempt's artifacts under one name.
 #       SEED_MODE=build  the calling run's own seed job ($GITHUB_RUN_ID), whose
-#                        sha256 output the caller passes as SEED_SHA256.
+#                        sha256 and artifact id outputs the caller passes as
+#                        SEED_SHA256 and SEED_ARTIFACT_ID.
 #       SEED_MODE=auto   the newest cut's: the newest completed run of
 #                        sami-checks.yml on a push of SEED_BRANCH whose job
 #                        SEED_JOB succeeded, whose log names a sha256, and
-#                        whose artifact SEED_NAME has not expired.
+#                        that holds exactly one artifact SEED_NAME, not
+#                        expired, made while that job's latest run ran
+#                        (SEED_SLACK seconds either side, 10 by default).
 #       SEED_MODE=off    none: the job builds cold.
 #   use
 #     The reader's second half: the downloaded $SEED_ARCHIVE against
@@ -126,18 +132,22 @@ build)
 	;;
 pick)
 	mode="${SEED_MODE:-off}"
-	run="" sum="" reason=""
+	run="" aid="" sum="" reason=""
 	case "$mode" in
 	off) reason="off" ;;
 	build)
 		sum="${SEED_SHA256:-}"
 		run="${GITHUB_RUN_ID:-}"
+		aid="${SEED_ARTIFACT_ID:-}"
 		if [ -z "$sum" ]; then
-			run=""
+			run="" aid=""
 			reason="no-seed-sha256"
 		elif [ -z "$run" ]; then
-			sum=""
+			sum="" aid=""
 			reason="no-run-id"
+		elif ! [[ "$aid" =~ ^[1-9][0-9]*$ ]]; then
+			run="" sum="" aid=""
+			reason="no-seed-artifact-id"
 		else
 			reason="this-run-$run"
 		fi
@@ -161,8 +171,11 @@ pick)
 			while read -r candidate; do
 				[ "$tried" -lt "${SEED_TRIES:-5}" ] || break
 				tried=$((tried + 1))
+				# The seed job of the run's latest attempt (the API's default), with the
+				# times of the run that made its artifact: a job a re-run did not run again
+				# keeps the times of the attempt that ran it.
 				gh api -X GET "repos/$repo/actions/runs/$candidate/jobs" -F per_page=100 \
-					-q '.jobs[] | [.name, (.conclusion // "none"), (.id | tostring)] | @tsv' >"$tmp/jobs.tsv" 2>/dev/null
+					-q '.jobs[] | [.name, (.conclusion // "none"), (.id | tostring), (.started_at // ""), (.completed_at // "")] | @tsv' >"$tmp/jobs.tsv" 2>/dev/null
 				id="$(awk -F'\t' -v j="$job" '$1 == j && $2 == "success" { print $3; exit }' "$tmp/jobs.tsv")"
 				if [ -z "$id" ]; then
 					echo "GATESEED auto run $candidate: no [$job] job that passed"
@@ -182,12 +195,20 @@ pick)
 					echo "GATESEED auto run $candidate: job $id printed no seed sha256"
 					continue
 				fi
-				# Seed artifacts are kept 3 days, so an older run has none.
-				if [ -z "$(gh api -X GET "repos/$repo/actions/runs/$candidate/artifacts" -F per_page=100 \
-					-q ".artifacts[] | select(.name == \"$name\" and .expired == false) | .id" 2>/dev/null | sed -n 1p)" ]; then
-					echo "GATESEED auto run $candidate: no [$name] artifact that has not expired"
+				# The one artifact SEED_NAME that job's latest run made, not expired (seed
+				# artifacts are kept 3 days, so an older run has none): never another
+				# attempt's artifact of that name.
+				span="$(awk -F'\t' -v i="$id" '$3 == i { print $4 "\t" $5; exit }' "$tmp/jobs.tsv")"
+				start="${span%%$'\t'*}" end="${span#*$'\t'}"
+				slack="${SEED_SLACK:-10}"
+				ids="$(gh api -X GET "repos/$repo/actions/runs/$candidate/artifacts" -F per_page=100 -f name="$name" \
+					-q "[.artifacts[] | select(.name == \"$name\" and .expired == false and (\"$start\" != \"\") and (\"$end\" != \"\") and (.created_at | fromdateiso8601) >= ((\"$start\" | fromdateiso8601) - $slack) and (.created_at | fromdateiso8601) <= ((\"$end\" | fromdateiso8601) + $slack)) | .id | tostring] | join(\" \")" 2>/dev/null)"
+				set -- $ids
+				if [ "$#" != 1 ]; then
+					echo "GATESEED auto run $candidate: $# [$name] artifacts that have not expired were made while job $id ran (${start:-?} to ${end:-?}), not 1"
 					continue
 				fi
+				aid="$1"
 				run="$candidate"
 				sum="$s"
 				reason="cut-run-$candidate"
@@ -201,8 +222,10 @@ pick)
 		reason="unknown-mode"
 		;;
 	esac
-	echo "GATESEED pick mode=$mode run=${run:-none} sha256=${sum:-none} reason=$reason"
+	echo "GATESEED pick mode=$mode run=${run:-none} artifact=${aid:-none} sha256=${sum:-none} reason=$reason"
 	out run-id "$run"
+	out name "${SEED_NAME:-}"
+	out artifact-id "$aid"
 	out sha256 "$sum"
 	out reason "$reason"
 	;;
@@ -237,6 +260,10 @@ use)
 				rm -rf -- "$seed_dir"
 			fi
 		fi
+	elif [ -n "${SEED_SHA256:-}" ] && [ "$reason" = download-failed ]; then
+		# The workflow passes download-failed when the download step failed
+		# (artifacts.py get, after its tries): keep that reason, never no-archive.
+		echo "::warning title=Gate seed::the download of the seed of run ${SEED_RUN_ID:-unknown} failed: this job builds cold"
 	elif [ -n "${SEED_SHA256:-}" ]; then
 		echo "::warning title=Gate seed::run ${SEED_RUN_ID:-unknown} holds a seed, and $archive is not there: this job builds cold"
 		reason="no-archive"
@@ -249,6 +276,18 @@ use)
 		echo "test --cache_test_results=no"
 	} >>"$RC"
 	echo "GATESEED path=$path reason=$reason run=${SEED_RUN_ID:-none} disk=$(kib "$seed_dir/disk") KiB repository=$(kib "$seed_dir/repo") KiB"
+	# The path and its reason as the step's outputs (the job gives them to the
+	# sami checks summary, which names a job that built cold), and in the step
+	# summary, which the run's summary page shows.
+	out path "$path"
+	out reason "$reason"
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+		if [ "$path" = seeded ]; then
+			printf '\nBuild seed: seeded from run %s (%s).\n' "${SEED_RUN_ID:-none}" "$reason" >>"$GITHUB_STEP_SUMMARY"
+		else
+			printf '\nBuild seed: this job built cold (%s).\n' "$reason" >>"$GITHUB_STEP_SUMMARY"
+		fi
+	fi
 	echo "the bazelrc fragment this job builds with:"
 	cat "$RC"
 	;;
