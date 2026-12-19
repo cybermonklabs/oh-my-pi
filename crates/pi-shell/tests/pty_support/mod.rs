@@ -1275,7 +1275,11 @@ pub fn wait_until_it_waits(pid: i32) {
 	let Some(program) = program_path(pid) else {
 		return;
 	};
-	// Two looks, as [`wait_blocked`] takes them.
+	// Looks as [`wait_blocked`] takes them: two with the same switch counts
+	// where a sleep's switches are counted; under gVisor, which counts only a
+	// thread's `sched_yield` calls, not the switch of a sleep or a blocking
+	// wait ([`switches_absent`]), one look that finds every thread blocked
+	// (since 2e0e061c), which proves each thread blocked only at its own read.
 	let mut looks = still::Looks::default();
 	loop {
 		let copies: Vec<i32> = children(pid)

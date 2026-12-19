@@ -191,8 +191,30 @@ pub fn end_session(leader: Id, deadline: Instant) -> Result<(), String> {
 /// another and end before the next look reads it; but its parent, stopped
 /// and alive, is in that look's list, so that look is not clean either
 /// ([`end_session_with`]'s fixture opens the fork between the stop and the
-/// next list). So two clean looks in a row mean the group had no live
-/// member when the first of them stopped it, and none can join it after.
+/// next list). On Linux, two clean looks in a row mean the group had no
+/// live member when the first of them stopped it, and none can join it
+/// after.
+///
+/// Known limit, XNU and gVisor: a member in the snapshot can start a child
+/// and end before the stop reaches it (XNU drops the group's lock before
+/// it signals, and both pass over a process that has gone), so no stopped
+/// parent is left; that child can do the same while the next list is
+/// taken, and then both looks read clean with a member still running. So
+/// there two clean looks do not prove the group empty. No run has shown
+/// it: on gVisor the cleanup tests passed 20 of 20 each per user in Jobs
+/// builds/infra-psigint-r14-gvisor-{root-f2zg8,user-dmvlz} (8e971dcf) and
+/// builds/infra-psigint-r15-gvisor-{root-4566j,user-fh67f} (57b5973e), the
+/// INT test 299 of 300 and 300 of 300 there and 300 of 300 in each r15 arm,
+/// and the pods' scan detected no marked process after any single-test run
+/// of those tests that passed (it read each run's marked processes as it
+/// ended, as root, and a uid-1000 process whose environment it could not
+/// read was not reported, so survival in uid-1000 runs is unknown). The one
+/// single-test run with marked processes left, r14 gVisor root's INT
+/// timeout, left the two shells and the `cat` of the FIFO that 8e971dcf,
+/// with no file put in the FIFO's place, left blocked; the whole-binary
+/// runs are below. On macOS each of the 25 cleanup tests passed on its
+/// first try in CI runs 50415464527 (57b5973e) and 50428379013 (2abee996).
+///
 /// Group `sid` is the run's alone: the leader made it with the session,
 /// and its unreaped zombie keeps the id from reuse, as it keeps the
 /// session's. A stopped member dies of its `SIGKILL` all the same.
@@ -201,11 +223,26 @@ pub fn end_session(leader: Id, deadline: Instant) -> Result<(), String> {
 /// stops held: `SIGCONT` to group `sid`, and to each process it found that
 /// is still there stopped (its kill failed), through its pin, wherever it
 /// has gone since; a resume that fails is named, and fails a cleanup that
-/// ended clean. What none of that reaches is a process the run started
-/// during a look, after its list, that leaves the session (`setsid`) as
-/// the look's stop reaches it: its stop is queued in the group, it leaves
-/// the group in the call and stops on its return, outside the run, where
-/// no look sees it; it stays stopped.
+/// ended clean.
+///
+/// Known limit: none of that reaches a process the run started during a
+/// look, after its list, that leaves the session (`setsid`) as the look's
+/// stop reaches it: its stop is queued in the group, it leaves the group in
+/// the call and stops on its return, outside the run, where no look sees
+/// it, with no pin to resume it by (it was never listed); it stays stopped.
+/// obash's own spawn calls `setsid` in the child before its `exec`
+/// (`src/sys/spawn/unix.rs:1423,1875`, `src/sys/spawn/unix/vfork.rs:787`;
+/// `POSIX_SPAWN_SETSID` on macOS, `unix.rs:2498`), so a cleanup that runs
+/// while obash still spawns can meet it. No run has shown it: the scan
+/// detected no marked process, stopped or not, after any single-test run of
+/// the cleanup and INT tests that passed, in Jobs
+/// builds/infra-psigint-r14-gvisor-{root-f2zg8,user-dmvlz} and
+/// builds/infra-psigint-r15-{native-w6kzn,gvisor-root-4566j,gvisor-user-fh67f}
+/// (for uid-1000 runs survival is unknown, as above).
+/// Each pod's last sweep read zero too, but only after the harness's own
+/// cleanup had ended what each run left (in gVisor root, two marked
+/// `/bin/sleep 30` from the whole `process_signals` run, which its pty job
+/// tests leave, r14 and r15), so that zero is no evidence here.
 ///
 /// The cleanup ends clean only after two whole looks in a row found no
 /// process of the session and no failed read. That covers the members a

@@ -4973,18 +4973,25 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 /// waits for its foreground child and acts on it only if that child died
 /// of the `INT` (`wait_sigint_handler` and `set_job_status_and_cleanup`,
 /// the rule this file's bash cases are about); the `cat` cannot end by
-/// itself before the signal, so it never swallows one. A poll in its place
-/// (a loop around `/bin/sleep 0.01`) did: one that ended by itself in the
-/// moment the signal arrived left the whole `INT` swallowed, and the
-/// command went on and exited 0 (macOS's `/bin/sh` is a bash, Apple's 3.2;
-/// 10 of 40 runs at Cut18, platform checks run 46047970164). And it forked
-/// a new `sleep` each 10 ms, so the processes below the shell changed while
-/// [`Run::when_blocked`]'s two looks read them, and a look slower than one
-/// poll natively found a new set each time until its bound ran out
-/// (`wait_blocked`'s two-look rule; the `fix/sami-checks-psig-int`
-/// member's 2e0e061c note). A `cat` blocked on the FIFO forks nothing.
-/// The rule is `INT`'s alone: a `TERM` or `HUP` that the command's shell
-/// does not trap ends it wherever it is.
+/// itself before the signal, so it never ends in the moment the signal
+/// comes. A poll in its place (a loop around `/bin/sleep 0.01`) did: one
+/// that ended by itself in the moment the signal arrived left the whole
+/// `INT` swallowed, and the command went on and exited 0 (macOS's `/bin/sh`
+/// is a bash, Apple's 3.2; 10 of 40 runs at Cut18, platform checks run
+/// 46047970164). The `cat` can still lose the `INT` on macOS where a group
+/// signal reaches it first: XNU signals a group child first, the `cat`
+/// dies and is reaped, and bash 3.2 drops a trapped `INT` that comes
+/// after that reap (forced, the `cat` signalled first lost 74 of 100 in
+/// psig-macos-int's run 50433353285, 221 of 300 in 50432472359, and 153 of
+/// 200 in 50437837288, as 83 and 70 of 100).
+/// `fix/sami-checks-gvisor-late-int`'s parent-first group signal covers that;
+/// this member covers the poll. And the poll forked a new `sleep` each 10 ms,
+/// so the processes below the shell changed while [`Run::when_blocked`]'s two
+/// looks read them, and a look slower than one poll natively found a new set
+/// each time until its bound ran out (`wait_blocked`'s two-look rule; the
+/// `fix/sami-checks-psig-int` member's 2e0e061c note). A `cat` blocked on the
+/// FIFO forks nothing. The rule is `INT`'s alone: a `TERM` or `HUP` that the
+/// command's shell does not trap ends it wherever it is.
 const SENT: &str = "/bin/cat \"$F.fifo\" >/dev/null";
 
 /// A command that reaches [`SENT`] only once the run has sent its signal
@@ -5326,7 +5333,10 @@ fn cat_leading_a_session(hold: &Path) -> (std::process::Child, pty_support::Id) 
 /// (`EPERM`, an [`pty_support::Os`] the test gives), is named and still
 /// runs; a cleanup that sends the signal ends it
 /// ([`pty_support::end_session_with`]). The first look runs whole whatever
-/// its deadline, so a short one still names the process.
+/// its deadline, so a short one still names the process. The `cat`, kept
+/// stopped by the looks' group stops, is resumed through its pin by the
+/// system's resume ([`pty_support::Os::resume`], which this `Os` leaves as
+/// it is), so the failure names no failed resume.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_failed_signal_fails_the_cleanup_naming_it() {
@@ -5341,6 +5351,11 @@ fn a_failed_signal_fails_the_cleanup_naming_it() {
 	assert!(
 		failure.contains(&leader.0.to_string()) && failure.contains(&refusal),
 		"the cleanup's failure names not process {} and its refusal: {failure}",
+		leader.0
+	);
+	assert!(
+		!failure.contains("resume failed"),
+		"the system's resume of process {} through its pin failed: {failure}",
 		leader.0
 	);
 }

@@ -376,7 +376,27 @@ impl Run {
 		// A regular file in the FIFO's place, then the FIFO's end dropped: a
 		// command that opens `$F.fifo` from now on reads the file's end at
 		// once, where an open of the FIFO with no writer left would block for
-		// ever; one that opened the FIFO before reads its end now.
+		// ever; one whose open of the FIFO completed before reads its end now.
+		//
+		// Known limit: an open that looked the FIFO up before the rename but
+		// reaches the kernel's FIFO open (Linux `fifo_open`, gVisor
+		// `VFSPipe.Open`) only after the drop finds no writer and waits for
+		// one that never comes, so its run hangs until nextest's bound. No run
+		// has shown it: after this rename (57b5973e) the INT test passed 300 of
+		// 300 as root natively, 100 of 100 as uid 1000 natively, and 300 of 300
+		// in each gVisor arm (Jobs builds/infra-psigint-r15-native-w6kzn,
+		// -gvisor-root-4566j, -gvisor-user-fh67f), and the late-opener test
+		// 20 of 20 in each arm and user. Before it (8e971dcf, Jobs
+		// builds/infra-psigint-r14-*), with no file put in the FIFO's place,
+		// the INT test timed out (rc 137) once in the 141 recorded results as
+		// root natively (that Job's log ends before its plan of 300) and once
+		// in 300 as gVisor root, each leaving three marked processes (the two
+		// shells and the `cat` of the FIFO, blocked), and 3 times in 100 as uid
+		// 1000 natively, where the scan detected no marked process and whose
+		// cause was not found; after the rename uid 1000 natively passed 100
+		// of 100. The scans ran as root over each process's environment; one
+		// that could not read a uid-1000 process's environment was not
+		// reported, so whether a process of a uid-1000 run survived is unknown.
 		let end = started.with_extension("fifo.end");
 		std::fs::File::create(&end).expect("make the FIFO's stand-in");
 		std::fs::rename(&end, started.with_extension("fifo")).expect("put it in the FIFO's place");
