@@ -452,12 +452,42 @@ this list:
   it is in another vendor's model family (below); when its row names one output (`embeddings` or
   `image`, in `output`, `output_modalities` or `architecture.output_modalities`) and the provider
   runs that kind, it is offered as that kind.
-  Models declared under the provider's `models` are always offered. omp offers only models it can
-  run: a listed Gemini id the catalog lacks is offered when its native row lists
-  `generateContent`; a non-chat Gemini model (a Decisions judge, an `embedContent` embedding)
-  needs a catalog row or a runner before it is offered.
-- An unlisted catalog model still resolves by its exact selector, so a person can still name it
-  and a saved session still resumes on it; the endpoint answers the request.
+  Models declared under the provider's `models` are always offered, except at a gateway (below).
+  omp offers only models it can run: a listed Gemini id the catalog lacks is offered when its
+  native row lists `generateContent`; a non-chat Gemini model (a Decisions judge, an
+  `embedContent` embedding) needs a catalog row or a runner before it is offered.
+- Built-in `anthropic`, `google` and `openai` at a gateway follow three further rules, because a
+  gateway lists every vendor's and every account's models in one list. The rules are those three
+  providers' alone, at an address that is not the vendor's:
+  - Each offers only its own rows of the list: an id under the provider's own name
+    (`anthropic/…`, `google/…`), or, for Google, under Vertex AI's `vertex_ai/…`; a bare id in
+    one of its model families; and a bare id in no known family, unless the list also names that
+    id under another vendor's namespace (`vertex_ai/medlm-large` makes `medlm-large` Google's).
+    `anthropic` keeps no bare id outside its `claude-…` family. An account's namespace such as
+    `pbc/…` is never a built-in provider's: give it a models.yml entry of its own (below).
+  - A model declared under the provider's `models` sets that model's metadata when the gateway
+    lists it, under either spelling the gateway uses for it, and is not offered when the gateway
+    does not list it: a declaration cannot add a model to the roster. A declared model whose own
+    `baseUrl` is another address is not sent to the gateway, so that list does not decide it: it
+    stays offered.
+  - A listed OpenAI id the catalog lacks is offered as a Responses chat model when it starts with
+    `gpt-`, `o1`, `o3`, `o4`, `chatgpt` or `chat-latest` and is not an embedding, `whisper-`,
+    `tts-`, `omni-` moderation, transcription or speech, `gpt-image-`, or realtime
+    (`gpt-realtime`, `gpt-live-`) id; a listed id that the provider's `models` declares is
+    offered whatever these names say. A LiteLLM gateway's `GET /v1/model/info` gives each model's
+    `mode` (`chat`, `responses`, `realtime`), which would be a better source than these names for
+    whether a listed model can answer a chat turn. `google` reading a gateway's Chat Completions
+    list (below) does not offer its MedLM (`medlm-…`) or Deep Research (`deep-research-…`)
+    models: one Chat Completions turn on each through a LiteLLM gateway came back with no answer.
+    A native Gemini list that advertises `generateContent` for them offers them.
+
+  A model an extension registers for the provider is offered as the extension registers it. Every
+  other provider at another endpoint, an aggregator such as `together` or `groq` whose ids name
+  each model's maker (`meta-llama/…`), or a local server, keeps the rules above this one.
+- An unlisted catalog model, or a declared model a gateway does not list, still resolves by its
+  exact selector, so a person can still name it and a saved session still resumes on it; the
+  endpoint answers the request. A saved session on a model that only a gateway's list names asks
+  that gateway for its list once, when no list is cached, before it fails.
 - When the provider's `api` scopes the `baseUrl` to one API, only models of that API go to the
   endpoint, and the roster covers only them. A catalog model of another API, such as the Decisions
   judge under `api: openai-completions`, keeps its vendor root and stays offered whether the
@@ -497,8 +527,9 @@ this list:
   and capabilities that Ollama's and Ollama Cloud's `/api/show` report. A listed model offered as
   any kind other than chat does not reason.
 
-- The roster is cached per endpoint and configured key, so it never answers for the vendor or
-  for another endpoint. A first start with no cache and no answer offers the catalog. Once the
+- The roster is cached per endpoint, configured key and list (Google's native list or its Chat
+  Completions list, below), so it never answers for the vendor, for another endpoint or for the
+  other list. A first start with no cache and no answer offers the catalog. Once the
   endpoint has answered, a failed refresh, or a restart while its list is down, keeps offering
   the last list it gave.
 - A running session asks the endpoint again 30 minutes after each online refresh, and updates the
@@ -519,7 +550,28 @@ vendor's own endpoint, nor for:
   model list and offer their catalog wherever they point;
 - a provider an extension registers with its own `fetchDynamicModels`.
 
-Google's native model list is asked of the configured `baseUrl` too.
+Google's native model list is asked of the configured `baseUrl` too, unless that address serves
+Chat Completions alone (below).
+
+Built-in `google` at another endpoint whose `baseUrl` serves Chat Completions alone, because
+models.yml declares `api: openai-completions` for every model it sends there (a model with no
+`baseUrl` of its own, or whose `baseUrl` is that address), or for the provider when no model is
+sent there, lists that endpoint's OpenAI-shaped `GET {baseUrl}/models` with a bearer key, at the
+`baseUrl` as written (no `/v1` is added, so `https://gateway.example/compat/v3` lists
+`/compat/v3/models`), as a models.yml entry of that protocol does. Google's rows listed there (by
+the rules above) are what it offers, each as a Chat Completions model at that address; a row that
+names another output, such as an embedding model, is left out, since nothing says that address
+serves it. A model listed under `google/` appears under its bare id and is sent under the listed
+id. Catalog models at Google's own endpoint are not offered beside them. Google at its own
+endpoint, or with no such declaration, keeps its native list:
+
+```yaml
+providers:
+  google:
+    baseUrl: https://gateway.example/v1
+    apiKey: GATEWAY_KEY
+    api: openai-completions
+```
 
 A models.yml entry under a name of your own that sets `api` to `anthropic-messages`,
 `openai-responses`, `openai-completions` or `google-generative-ai` and a `baseUrl`, but declares
@@ -540,6 +592,34 @@ providers:
 ```
 
 Entries that declare `models` or `discovery` keep their own rules.
+
+#### Known limits
+
+These are what the rules above do not cover today.
+
+- A built-in provider's list request at another endpoint sends its key, not the headers set for
+  the provider (such as `x-litellm-tags`); model requests send them. Its list is cached per
+  endpoint and key, not per header value. A LiteLLM gateway gives the same list whatever tag a
+  request carries.
+- Two accounts that share one `models.db` and point a built-in provider at the same gateway
+  address see each other's cached lists from that address at startup. The list is cached under
+  the configured key or its reference (an environment variable name or a `!command`), not under
+  the credential actually sent. So an account with no configured key, or with the same
+  environment variable name holding another value, is offered the other account's models, a
+  private one included; an account with its own literal key is not. This affects only the
+  built-in providers whose list comes from their endpoint, and a single account never. It shows
+  a model's name, never a credential. Give each account its own agent directory.
+- After a gateway answers with an empty list, the running session offers nothing for that
+  provider, but a restart offers the catalog again: an empty list is not kept across a restart.
+- Built-in `google` with no Chat Completions declaration, pointed at a gateway that answers its
+  native list request in OpenAI's shape, reads that answer as a failed request: it offers the
+  catalog, and its status says the request failed rather than that the address does not serve
+  Gemini's list. Declare its models as Chat Completions, as above, to list that gateway.
+- No warning is logged when a model list request passes its deadline. A list that stalls until
+  its 10-second deadline reads as a failed request.
+- A model that only a gateway's list names, such as `openai/gpt-5.6-cyber`, is not offered on a
+  cold start whose `/models` request fails, even where it was offered before: with no cached
+  list, the catalog is offered.
 
 ### Provider-model cache and static fingerprint
 
