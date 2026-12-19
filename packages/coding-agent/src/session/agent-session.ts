@@ -20160,7 +20160,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}),
 				},
 			});
-			await this.sessionManager.withHistory(() => this.sessionManager.buildSessionContext());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -20192,7 +20191,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			let sessionContext = this.buildDisplaySessionContext();
+			// A target read from its newest compaction on reads the entries before the cut only when a context built
+			// for the model that reads it needs them: these builds are the reads that can ask for them.
+			let sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext());
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
 			const targetModelStrings = getRestorableSessionModels(
@@ -20250,9 +20251,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				targetModel &&
 				(frameDataBytesBudget(targetModel) !== frameDataBytesBudget(this.model) ||
-					this.#providerBoundary.readsOtherCompaction(targetModel, this.model))
+					(await this.sessionManager.withHistory(() =>
+						this.#providerBoundary.readsOtherCompaction(targetModel, this.model),
+					)))
 			) {
-				sessionContext = this.buildDisplaySessionContext(targetModel);
+				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
 			}
 			const didReloadConversationChange =
 				previousSessionContext !== undefined &&

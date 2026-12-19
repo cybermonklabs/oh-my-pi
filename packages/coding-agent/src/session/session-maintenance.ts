@@ -5653,14 +5653,16 @@ export class SessionMaintenance {
 	/**
 	 * Whether `message` may replay reasoning: its summary declares `¶think:` scopes, or the archive behind it
 	 * keeps them ({@link snapcompact.archiveIncludesThinking}). Decided once per message; a summary no archive
-	 * backs is looked up again only once the branch changes.
+	 * backs is looked up again only once the branch changes. The lookup reads `getLoadedBranch()`, the manager's
+	 * branch memo: never fenced, so a session read from its newest compaction on loads no older history, and the
+	 * same array until the branch changes, which marks the branch. `getBranchFromCut()` copies on every call.
 	 */
 	#mayReplayThinking(message: CompactionSummaryMessage): boolean {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;
 		if (!mayHoldArchive(message)) return false;
 		const known = this.#replaysThinking.get(message);
 		if (typeof known === "boolean") return known;
-		const branch = this.#host.sessionManager.getBranchFromCut();
+		const branch = this.#host.sessionManager.getLoadedBranch();
 		if (known === branch) return false;
 		const entry = this.#archiveEntry(message, branch);
 		const archive = entry && snapcompact.getPreservedArchive(entry.preserveData);
@@ -5711,11 +5713,13 @@ export class SessionMaintenance {
 	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
 		const cached = this.#summaryEntries.get(message);
 		if (cached) return cached;
+		// The timestamp first: it is in memory on every entry, while a cold compaction entry's `summary` is read
+		// back from the cold-entry store, so an older compaction is read only when its time matches.
 		const entry = entries.findLast(
 			(entry): entry is CompactionEntry =>
 				entry.type === "compaction" &&
-				entry.summary === message.summary &&
 				new Date(entry.timestamp).getTime() === message.timestamp &&
+				entry.summary === message.summary &&
 				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
 		);
 		if (entry) this.#summaryEntries.set(message, entry);
@@ -5728,7 +5732,7 @@ export class SessionMaintenance {
 		model: Model,
 		reader: ArchiveReader,
 	): Promise<CompactionSummaryMessage> {
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchFromCut());
+		const entry = this.#archiveEntry(message, this.#host.sessionManager.getLoadedBranch());
 		let view: snapcompact.ArchiveView | undefined;
 		if (entry) {
 			view = reader.withoutFrames

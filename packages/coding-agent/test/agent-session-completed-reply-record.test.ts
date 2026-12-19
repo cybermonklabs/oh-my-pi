@@ -16,6 +16,12 @@ import type { RawFileEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	addStoredLineTerm,
+	hashedStoredLine,
+	storedLineHash,
+	storedLineTerm,
+} from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
 import { decodeReducerState, fullReadSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -27,6 +33,21 @@ async function storedRecords(sessionManager: SessionManager): Promise<RawFileEnt
 	const sessionFile = sessionManager.getSessionFile();
 	if (!sessionFile) throw new Error("Expected the session to persist a file");
 	return Bun.JSONL.parse(await Bun.file(sessionFile).text()) as RawFileEntry[];
+}
+
+/** The proof of the stored lines of `bytes` from byte `from` to byte `to`, as a record seals it. */
+function proofOf(bytes: Uint8Array, from: number, to: number): number {
+	let proof = 0;
+	for (let start = 0; start < to;) {
+		const newline = bytes.indexOf(0x0a, start);
+		const end = newline === -1 ? bytes.length : newline + 1;
+		if (start >= from) {
+			const hash = storedLineHash(hashedStoredLine(start, end - start, bytes.subarray(start, end - 1)))!;
+			proof = addStoredLineTerm(proof, storedLineTerm(start, end - start, hash));
+		}
+		start = end;
+	}
+	return proof;
 }
 
 describe("a completed reply before a compaction's cut", () => {
@@ -73,7 +94,12 @@ describe("a completed reply before a compaction's cut", () => {
 		const earlierId = storedEarlier.id;
 		const earlier = storedEarlier as SessionEntry;
 		expect(storedEarlier.message).toMatchObject({ stopReason: "stop" });
-		expect(state.items[earlierId]?.digest).toBe(memoryTranscriptBodyDigest(earlier));
+		// The record holds no message body: the reply is where a recall's stream starts, held by its stored line and
+		// the proof of the stored lines from it to the cut, against which the stream checks each line it reads.
+		const item = state.items[earlierId];
+		if (!item?.line) throw new Error("Expected the record to hold the earlier reply's stored line");
+		const bytes = await Bun.file(sessionManager.getSessionFile()!).bytes();
+		expect(item.proof).toBe(proofOf(bytes, item.line.start, state.proofEnd!));
 		// This is the original wrong live-only value: the canonical contract must not erase the control.
 		const transient = { ...earlier, message: { ...storedEarlier.message, errorId: 0 } } as SessionEntry;
 		expect(memoryTranscriptBodyDigest(transient)).not.toBe(memoryTranscriptBodyDigest(earlier));
@@ -95,7 +121,6 @@ describe("a completed reply before a compaction's cut", () => {
 		expect(partial.isHistoryLoaded()).toBe(false);
 		const warn = vi.spyOn(logger, "warn");
 		const chunks = vi.spyOn(partialStorage, "readChunks");
-		const ranges = vi.spyOn(partialStorage, "readBytesRange");
 		try {
 			const query = { recallTurns: 2 };
 			const expected = fullReadSessionReducer(
@@ -113,8 +138,9 @@ describe("a completed reply before a compaction's cut", () => {
 					content: expect.stringContaining("An earlier answer."),
 				}),
 			);
-			expect(ranges.mock.calls.length).toBeGreaterThan(0);
-			expect(chunks).not.toHaveBeenCalled();
+			// It streams the stored lines from the reply's turn on, never the file from its first byte.
+			expect(chunks.mock.calls.length).toBeGreaterThan(0);
+			expect(chunks.mock.calls.filter(([, from]) => (from ?? 0) === 0)).toEqual([]);
 			expect(
 				warn.mock.calls.filter(([, detail]) => isRecord(detail) && detail.reducer === memoryTranscriptReducer.id),
 			).toEqual([]);
@@ -122,7 +148,6 @@ describe("a completed reply before a compaction's cut", () => {
 		} finally {
 			warn.mockRestore();
 			chunks.mockRestore();
-			ranges.mockRestore();
 			await partial.close();
 			await full.close();
 		}
