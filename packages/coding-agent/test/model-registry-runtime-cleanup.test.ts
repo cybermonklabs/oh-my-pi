@@ -848,4 +848,78 @@ describe("ModelRegistry runtime source cleanup", () => {
 		expect(getOAuthProvider("runtime-provider")).toBeUndefined();
 		expect(registry.find("peer-provider", "peer-model")).toBeDefined();
 	});
+
+	// Known limit, pinned so that any change to it shows here. After a credential change, an offline refresh that
+	// does not reload the models config keeps the rows of the account the provider listed before
+	// (`#committedSnapshotSteps` merges by id): a provider-scoped one, or a full one with the config unchanged. No
+	// real caller makes one after a credential change: login and logout refresh the provider online, and the
+	// full offline refreshes that run later (`reapplyModelPolicies`, `refreshIfStale`) reload the models config
+	// first. A caller added on that path must fix the limit first.
+	test("known limit: an offline refresh that does not reload the models config keeps the earlier account's list after a login in another process", async () => {
+		using tempDir = TempDir.createSync("@omp-model-registry-offline-after-login-");
+		const provider = "opencode-go";
+		const keys = { a: "known-limit-account-a-key", b: "known-limit-account-b-key" };
+		for (const [account, key] of Object.entries(keys)) {
+			const model = buildModel({
+				id: `known-limit-account-${account}`,
+				name: `known-limit-account-${account}`,
+				api: "openai-responses",
+				provider,
+				baseUrl: "https://opencode.ai/zen/go/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 16_384,
+			});
+			writeModelCache(
+				resolveModelCacheProviderId(provider, { apiKey: key }),
+				Date.now(),
+				[model],
+				true,
+				"",
+				tempDir.join("models.db"),
+			);
+		}
+		const modelsPath = tempDir.join("models.json");
+		await fs.writeFile(modelsPath, JSON.stringify({ providers: {} }));
+		const offline: FetchImpl = async input => {
+			throw new Error(`Unexpected request: ${String(input)}`);
+		};
+		const ids = (registry: ModelRegistry) =>
+			registry
+				.getAll()
+				.filter(model => model.provider === provider && model.id.startsWith("known-limit-"))
+				.map(model => model.id)
+				.sort();
+		/** Account A's list is committed; another process logs in to account B; then `refresh` runs. */
+		const listedAfter = async (name: string, refresh: (registry: ModelRegistry) => Promise<void>) => {
+			const authPath = tempDir.join(`${name}-agent.db`);
+			const session = await AuthStorage.create(authPath);
+			const otherProcess = await AuthStorage.create(authPath);
+			try {
+				await session.credentials.set(provider, { type: "api_key", key: keys.a, source: "login" });
+				const registry = new ModelRegistry(session, modelsPath, { fetch: offline });
+				await registry.hydrateCredentialScopedModelCaches();
+				expect(ids(registry)).toEqual(["known-limit-account-a"]);
+				await otherProcess.credentials.set(provider, { type: "api_key", key: keys.b, source: "login" });
+				// The session adopts the other process's login.
+				expect(await session.keys.peek(provider)).toBe(keys.b);
+				await refresh(registry);
+				return ids(registry);
+			} finally {
+				session.close();
+				otherProcess.close();
+			}
+		};
+		const providerScoped = await listedAfter("provider", registry => registry.refreshProvider(provider, "offline"));
+		const fullWithoutReload = await listedAfter("full", registry => registry.refresh("offline"));
+		// Control: the full offline refresh a real path runs reloads the models config and lists only account B.
+		const policyReapply = await listedAfter("reapply", registry => registry.reapplyModelPolicies());
+		expect({ providerScoped, fullWithoutReload, policyReapply }).toEqual({
+			providerScoped: ["known-limit-account-a", "known-limit-account-b"],
+			fullWithoutReload: ["known-limit-account-a", "known-limit-account-b"],
+			policyReapply: ["known-limit-account-b"],
+		});
+	});
 });
