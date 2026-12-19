@@ -29,12 +29,15 @@ import {
 } from "./paths";
 import {
 	compareDaemonBuilds,
+	DAEMON_HELLO_TIMEOUT_ENV,
+	DAEMON_HELLO_TIMEOUT_MS,
 	DAEMON_IDLE_EXIT_GRACE_ENV,
 	DAEMON_IDLE_EXIT_GRACE_MS,
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_RESUME_ENV,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
+	DAEMON_START_TIMEOUT_MS,
 	DAEMON_WORKER_ARG,
 	type DaemonEvent,
 	type DaemonHello,
@@ -113,6 +116,10 @@ class DaemonConnection implements UnitConnection {
 	hello: DaemonHello | undefined;
 	/** Set once the connection became a tunnel; control lines are no longer read or written. */
 	tunnel: ConnectionTunnel | undefined;
+	/** Set once its hello was refused: nothing more is read from it. */
+	refused = false;
+	/** Closes the connection if no hello authenticates it in time. */
+	helloTimer: NodeJS.Timeout | undefined;
 	readonly inFlight = new Map<string, AbortController>();
 
 	constructor(connection: IpcConnection) {
@@ -173,6 +180,7 @@ class Daemon {
 	readonly #store: DaemonStore;
 	readonly #units: UnitTable;
 	readonly #idleExitGraceMs: number;
+	readonly #helloTimeoutMs: number;
 	readonly #runtimeDir: string;
 	readonly #runtimeIdentity: Stats;
 	readonly #scopeEndpoint: string | undefined;
@@ -186,6 +194,12 @@ class Daemon {
 	#server: IpcServer | undefined;
 	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
+	/**
+	 * No idle exit before this (performance.now()): never before the daemon listens, since startup's unit recovery
+	 * can report liveness first; then the end of the connect window of the client that started this daemon.
+	 * Cleared once a client's hello is accepted; that client's leaving then starts only the ordinary grace.
+	 */
+	#firstIdleNotBefore = Number.POSITIVE_INFINITY;
 	#endpointTimer: NodeJS.Timeout | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
@@ -198,12 +212,14 @@ class Daemon {
 		resumed: boolean,
 		leaseGraceMs: number,
 		idleExitGraceMs: number,
+		helloTimeoutMs: number,
 		runtimeIdentity: Stats,
 	) {
 		this.#token = token;
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		this.#helloTimeoutMs = helloTimeoutMs;
 		this.#runtimeDir = daemonDir();
 		this.#runtimeIdentity = runtimeIdentity;
 		this.#scopeEndpoint = daemonTcpAddress() ? undefined : daemonEndpoint();
@@ -247,6 +263,11 @@ class Daemon {
 		}
 		this.#touch = touch;
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
+		// The client that started this daemon may reach it only now, slowed by load, and dials for its whole
+		// connect window: no idle exit before that window ends, whatever connects and leaves meanwhile without a
+		// hello, until a client's hello is accepted. Set before the bind: the native listener accepts, and a
+		// client can say hello, before listen() resolves.
+		this.#firstIdleNotBefore = performance.now() + DAEMON_START_TIMEOUT_MS;
 		const server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
 			: await IpcServer.listen(daemonEndpoint(), LISTEN_OPTIONS, accept);
@@ -309,7 +330,10 @@ class Daemon {
 		const touch = this.#touch;
 		this.#server = undefined;
 		this.#touch = undefined;
-		for (const connection of this.#connections) connection.connection.destroy();
+		for (const connection of this.#connections) {
+			clearTimeout(connection.helloTimer);
+			connection.connection.destroy();
+		}
 		this.#connections.clear();
 		const results = await Promise.allSettled([server?.close(), touch?.close()]);
 		const errors = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
@@ -325,6 +349,9 @@ class Daemon {
 		this.#connections.add(state);
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
+		// A connection holds the daemon before its hello only this long: a peer that stopped, or a caller that
+		// abandoned its connect, does not keep it alive.
+		state.helloTimer = setTimeout(() => connection.destroy(), this.#helloTimeoutMs);
 		connection.start(
 			line => void this.#onLine(state, line),
 			() => this.#onClose(state),
@@ -333,6 +360,7 @@ class Daemon {
 
 	#onClose(state: DaemonConnection): void {
 		this.#connections.delete(state);
+		clearTimeout(state.helloTimer);
 		for (const controller of state.inFlight.values()) controller.abort();
 		state.inFlight.clear();
 		state.tunnel?.ended();
@@ -341,7 +369,7 @@ class Daemon {
 	}
 
 	async #onLine(state: DaemonConnection, line: string): Promise<void> {
-		if (state.tunnel) return;
+		if (state.tunnel || state.refused) return;
 		if (!state.hello) {
 			try {
 				const hello = parseHello(line);
@@ -351,6 +379,8 @@ class Daemon {
 				if (hello.token !== this.#token) throw new Error("Daemon authentication failed");
 				if (this.#closing) throw new Error("Daemon is shutting down");
 				state.hello = hello;
+				clearTimeout(state.helloTimer);
+				this.#firstIdleNotBefore = 0;
 				state.client = {
 					connectionId: state.client.connectionId,
 					pid: hello.client.pid,
@@ -366,6 +396,9 @@ class Daemon {
 				state.connection.send(JSON.stringify(welcome));
 			} catch (error) {
 				state.connection.send(JSON.stringify({ error: errorMessage(error) }));
+				// A connection whose hello was refused is done (a client says hello once per connection): read
+				// nothing more from it, so a line behind the refusal cannot authenticate it, and end it.
+				state.refused = true;
 				state.connection.end();
 			}
 			return;
@@ -602,11 +635,19 @@ class Daemon {
 			return;
 		}
 		if (this.#idleTimer) return;
-		this.#idleTimer = setTimeout(() => {
-			this.#idleTimer = undefined;
-			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
-			this.shutdown().catch(error => logger.warn("Daemon idle shutdown failed", { error: errorMessage(error) }));
-		}, this.#idleExitGraceMs);
+		// Not listening yet: the listen arms the exit once its connect window is known.
+		if (this.#firstIdleNotBefore === Number.POSITIVE_INFINITY) return;
+		this.#idleTimer = setTimeout(
+			() => {
+				this.#idleTimer = undefined;
+				if (this.#closing || this.#keepsDaemonAlive()) return;
+				// A connect window opened after this timer was armed (a listen again after a failed re-exec) still holds.
+				if (performance.now() < this.#firstIdleNotBefore) return this.#scheduleIdleExit();
+				if (this.#touch && !this.#touch.stopIfIdle()) return;
+				this.shutdown().catch(error => logger.warn("Daemon idle shutdown failed", { error: errorMessage(error) }));
+			},
+			Math.max(this.#idleExitGraceMs, this.#firstIdleNotBefore - performance.now()),
+		);
 	}
 
 	/** Release ownership when the runtime directory or its socket was removed or replaced. */
@@ -712,6 +753,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 			resumed,
 			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
 			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+			graceMsFromEnv(DAEMON_HELLO_TIMEOUT_ENV, DAEMON_HELLO_TIMEOUT_MS),
 			runtimeIdentity,
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
