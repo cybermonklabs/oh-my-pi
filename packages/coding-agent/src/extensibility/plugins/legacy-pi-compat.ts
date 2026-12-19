@@ -797,6 +797,13 @@ function isErasedValueWrapper(type: unknown): boolean {
 	}
 }
 
+/** The expression inside every erased TypeScript wrapper around `node`: the value that runs. */
+function erasedValue(node: StructuralAstNode | null): StructuralAstNode | null {
+	let value = node;
+	while (value && isErasedValueWrapper(value.type)) value = asAstNode(value.expression);
+	return value;
+}
+
 /** Whether a node type holds a value: no TypeScript node does, except those that wrap a value expression. */
 function isValueHolderType(type: unknown): boolean {
 	return (
@@ -1134,9 +1141,7 @@ function callArgumentOrSelf(node: StructuralAstNode | null): StructuralAstNode |
  */
 function isDirectEval(call: StructuralAstNode): boolean {
 	if (call.type !== "CallExpression") return false;
-	let callee = asAstNode(call.callee);
-	while (callee && isErasedValueWrapper(callee.type)) callee = asAstNode(callee.expression);
-	return isIdentifier(callee, "eval");
+	return isIdentifier(erasedValue(asAstNode(call.callee)), "eval");
 }
 
 /**
@@ -1203,7 +1208,8 @@ interface BindingSource {
  * variable that its initialiser and every assignment agree on. A parameter, a
  * function declaration, or a variable that one write leaves unknown means
  * nothing, so a local function named `require` or `createRequire` is never
- * taken for Node's. It reads the file as Babel binds it, where an ambient
+ * taken for Node's. An erased TypeScript wrapper ({@link isErasedValueWrapper})
+ * means what it wraps. It reads the file as Babel binds it, where an ambient
  * `declare var require` or a type-only import shadows the global, or, at run
  * time, as Bun runs it, where TypeScript has erased both.
  */
@@ -1315,6 +1321,7 @@ class RequireSources {
 
 	/** What `node`, evaluated in `scope`, is; null when the analysis cannot tell. */
 	of(node: StructuralAstNode | null, scope: BindingScope): RequireSource | null {
+		if (node && isErasedValueWrapper(node.type)) return this.of(asAstNode(node.expression), scope);
 		switch (node?.type) {
 			case "Identifier": {
 				if (typeof node.name !== "string") return null;
@@ -1334,7 +1341,7 @@ class RequireSources {
 			}
 			case "MemberExpression":
 			case "OptionalMemberExpression": {
-				const object = asAstNode(node.object);
+				const object = erasedValue(asAstNode(node.object));
 				const name = staticMemberPropertyName(node);
 				if (name === "process" && isIdentifier(object, "globalThis") && !this.#scopeOf(scope, "globalThis")) {
 					return "process";

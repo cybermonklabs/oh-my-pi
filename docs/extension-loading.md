@@ -353,6 +353,7 @@ If export is not a function, that path fails with a structured error and loading
 - The loader preserves statically referenced and captured require bindings. It does not give eval-only code a require binding that Bun would not supply.
 - `createRequire` acquisitions bind through literal static imports/re-exports, literal or computed `import()`, and owned require calls for `node:module` or `module`. They also bind through `process.getBuiltinModule` with literal or computed arguments.
 - Recognized process sources are global `process`, `globalThis.process` and the default `node:process` export. Dot access, destructuring and computed getter reads are recognized. Single-assignment `const`, `let` and `var` aliases of these process sources and getter values are included.
+- Each recognized source, getter, `require` function and factory is also recognized inside TypeScript `as`, `satisfies`, `!`, `<T>` and instantiation expressions, which erase at run time. A parameter that shadows it, or an alias that a second write replaces, stays unrecognized, wrapped or not.
 - Bound factories return owned require functions with either the file's base or a foreign base. Fresh factories acquired by generated code or opaque outside code remain native. The loader neither patches global `Module.createRequire` nor infers a function's defining record from a call stack.
 
 ### Host files, unowned selection and native preloads
