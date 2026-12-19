@@ -25,6 +25,10 @@ import { GEMINI_HEADER_RUNAWAY_THRESHOLD } from "@oh-my-pi/pi-ai/utils/thinking-
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	type MemoryTranscriptState,
+	memoryTranscriptReducer,
+} from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
@@ -35,6 +39,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	addStoredLineTerm,
+	hashedStoredLine,
+	storedLineHash,
+	storedLineTerm,
+} from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
+import * as sessionMigrations from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
@@ -144,6 +155,43 @@ function fixMonotonicClock(): () => void {
 	};
 }
 
+/** Where {@link deterministicEntryIds} counts the draws that mint no entry id from: past every id a run mints. */
+const OTHER_DRAWS = 2 * REOPEN_IDS;
+
+/**
+ * {@link deterministic} for a run on the fixture: the wall clock fixed, and each draw of `crypto.randomUUID` the next
+ * of a count, one that mints an entry id (`generateId`) from {@link REOPEN_IDS} and any other from {@link OTHER_DRAWS}.
+ * The two runs of a feature make other draws at other times that mint no entry id: each names a cold store's file when
+ * it first makes an entry cold, the full one as it reads the entries before the cut at open and the partial one later,
+ * and the first binding of an inline extension in the process names its reducer owner. On one count those draws would
+ * give the two runs' entries other ids, and so other stored lines and other proofs of them in a record. Returns the
+ * undo.
+ */
+function deterministicEntryIds(): () => void {
+	setSystemTime(new Date(FIXED_NOW));
+	let entries = REOPEN_IDS;
+	let others = OTHER_DRAWS;
+	let minting = false;
+	const generate = sessionMigrations.generateId;
+	const mint = vi.spyOn(sessionMigrations, "generateId").mockImplementation(byId => {
+		minting = true;
+		try {
+			return generate(byId);
+		} finally {
+			minting = false;
+		}
+	});
+	const draw = vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
+		const next = minting ? ++entries : ++others;
+		return `00000000-0000-4000-8000-${next.toString(16).padStart(12, "0")}` as `${string}-${string}-${string}-${string}-${string}`;
+	});
+	return () => {
+		draw.mockRestore();
+		mint.mockRestore();
+		setSystemTime();
+	};
+}
+
 /**
  * One run of a feature: its result, the history fence hits during it, whether the history was loaded after it, and,
  * when asked for, what a full open of the stored session gives after the run's close.
@@ -182,7 +230,7 @@ async function onBothPaths<T>(
 		[new FullReadStorage(), "full"],
 	] as const) {
 		await Bun.write(f.file, expected === "full" && open.fullOpen ? withoutResumeRecords(f.bytes) : f.bytes);
-		const undo = deterministic(REOPEN_IDS);
+		const undo = deterministicEntryIds();
 		const unfixClock = fixMonotonicClock();
 		const fences = SessionManager.historyFenceHits.total;
 		const manager =
@@ -248,11 +296,8 @@ function storedOutcome(manager: SessionManager): unknown {
 
 /**
  * `entry` as its JSON gives it, the reducer states of a compaction's resume record decoded from their compressed
- * text, so the replies those states hold are compared as the entries themselves are, and without the bits of its id
- * filter, which hash the ids each run minted ({@link withMintedIdsNamed} names those in text, not in bits). Only
- * {@link reopenedOutcome} takes it, and it checks the filter's membership in place of the bits. `core.usage`'s packed
- * origin buckets are each replaced by the ids they decode to, sorted, for the same reason; origins that do not decode
- * throw.
+ * text, so the replies those states hold are compared as the entries themselves are. Only {@link reopenedOutcome}
+ * takes it. `core.usage`'s packed origin buckets that do not decode throw.
  */
 function withRecordStatesDecoded(entry: SessionEntry): unknown {
 	const plain = JSON.parse(JSON.stringify(entry));
@@ -263,11 +308,10 @@ function withRecordStatesDecoded(entry: SessionEntry): unknown {
 	);
 	const usage = plain.resume.reducers.states[usageReducer.id];
 	for (const bucket of ["older", "newer"]) {
-		const origins = unpackOrigins(usage.origins[bucket]);
-		if (!origins) throw new Error(`${usageReducer.id}: the origins of compaction ${entry.id}'s record do not decode`);
-		usage.origins[bucket] = Object.keys(origins).sort();
+		if (!unpackOrigins(usage.origins[bucket])) {
+			throw new Error(`${usageReducer.id}: the origins of compaction ${entry.id}'s record do not decode`);
+		}
 	}
-	if (plain.resume.ids) delete plain.resume.ids.bits;
 	return plain;
 }
 
@@ -291,39 +335,58 @@ function idsMissingFromRecords(entries: readonly SessionEntry[]): Record<string,
 }
 
 /**
- * `value` as JSON, with each entry id minted after the reopen ({@link REOPEN_IDS} on) named by its order of first
- * appearance: the two runs of a feature mint other ids at other times (the partial one names a cold store's file when
- * it reads the entries before the cut), which changes no entry.
+ * The ids of the items of each compaction record's `core.memory-transcript` state whose proof is not the sum of the
+ * terms of the lines `bytes` stores from the item's line to the state's `proofEnd`, by compaction id: a stream from an
+ * item checks the lines it reads against that sum.
  */
-function withMintedIdsNamed(value: unknown): string {
-	const names = new Map<string, string>();
-	return JSON.stringify(value).replace(/\b001[0-9a-f]{5}\b/g, id => {
-		let name = names.get(id);
-		if (name === undefined) {
-			name = `minted-${names.size + 1}`;
-			names.set(id, name);
-		}
-		return name;
-	});
+function proofsUnlikeStoredLines(entries: readonly SessionEntry[], bytes: Uint8Array): Record<string, string[]> {
+	const terms = new Map<number, number>();
+	for (let start = 0; start < bytes.length;) {
+		const newline = bytes.indexOf(0x0a, start);
+		const end = newline === -1 ? bytes.length : newline + 1;
+		const line = hashedStoredLine(start, end - start, bytes.subarray(start, newline === -1 ? end : newline));
+		terms.set(start, storedLineTerm(start, end - start, storedLineHash(line)!));
+		start = end;
+	}
+	const unlike: Record<string, string[]> = {};
+	for (const entry of entries) {
+		if (entry.type !== "compaction" || !entry.resume) continue;
+		const { reducers } = entry.resume;
+		if (!Object.hasOwn(reducers.states, memoryTranscriptReducer.id)) continue;
+		const state = decodeReducerState(reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
+		const ids = Object.entries(state.items).flatMap(([id, item]) => {
+			if (item.proof === undefined) return [];
+			let proof = 0;
+			for (const [start, term] of terms) {
+				if (start >= item.line!.start && start < state.proofEnd!) proof = addStoredLineTerm(proof, term);
+			}
+			return proof === item.proof ? [] : [id];
+		});
+		if (ids.length > 0) unlike[entry.id] = ids;
+	}
+	return unlike;
 }
 
-/** {@link storedOutcome} and the model requests of a run on an `AgentSession`, {@link withMintedIdsNamed}. */
+/** {@link storedOutcome} and the model requests of a run on an `AgentSession`, as JSON. */
 function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): string {
-	return withMintedIdsNamed({ stored: storedOutcome(manager), requests });
+	return JSON.stringify({ stored: storedOutcome(manager), requests });
 }
 
 /**
- * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: a {@link storedOutcome}
+ * What a later full open of the fixture's stored session gives, as JSON: a {@link storedOutcome}
  * whose newest entries are {@link withRecordStatesDecoded}, and the newest messages of the context it rebuilds for the
  * model, without their {@link TIMINGS}. Every compaction record's id filter holds each entry before its cut
- * ({@link idsMissingFromRecords}).
+ * ({@link idsMissingFromRecords}), and each of its memory-transcript proofs is the one its stored lines give
+ * ({@link proofsUnlikeStoredLines}).
  */
 async function reopenedOutcome(f: Fixture): Promise<string> {
+	const bytes = await Bun.file(f.file).bytes();
 	const reopened = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
 	const semantic = watchFullHistoryReads(reopened);
 	try {
 		const entries = reopened.getEntries();
 		expect(idsMissingFromRecords(entries)).toEqual({});
+		expect(proofsUnlikeStoredLines(entries, bytes)).toEqual({});
 		const withoutTimings = (value: unknown) =>
 			JSON.parse(JSON.stringify(value, (key, field) => (Object.hasOwn(TIMINGS, key) ? undefined : field)));
 		const stored = {
@@ -333,7 +396,7 @@ async function reopenedOutcome(f: Fixture): Promise<string> {
 		};
 		const context = withoutTimings(reopened.buildSessionContext().messages.slice(-6));
 		semantic.check();
-		return withMintedIdsNamed({ stored, context });
+		return JSON.stringify({ stored, context });
 	} finally {
 		semantic.restore();
 		await reopened.close();
@@ -351,7 +414,7 @@ async function onBothManagers<T>(f: Fixture, feature: (manager: SessionManager) 
 		[new FullReadStorage(), true],
 	] as const) {
 		await Bun.write(f.file, f.bytes);
-		const undo = deterministic(REOPEN_IDS);
+		const undo = deterministicEntryIds();
 		const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
 		const semantic = full ? watchFullHistoryReads(manager) : undefined;
 		try {
@@ -963,7 +1026,7 @@ describe("release readers after a partial resume", () => {
 						onTextDelta: () => {},
 						signal: new AbortController().signal,
 					});
-					return withMintedIdsNamed({ base: first.notices, followUp: followUp.notices, requests });
+					return JSON.stringify({ base: first.notices, followUp: followUp.notices, requests });
 				},
 				{ fullOpen: true },
 			);
@@ -1079,7 +1142,7 @@ describe("release readers after a partial resume", () => {
 				async ({ session, requests }) => {
 					await session.prompt("the next request");
 					await session.waitForIdle();
-					return withMintedIdsNamed(requests);
+					return JSON.stringify(requests);
 				},
 				{
 					options: retryOn(),
@@ -1120,7 +1183,7 @@ describe("release readers after a partial resume", () => {
 					} finally {
 						unsubscribe();
 					}
-					return withMintedIdsNamed(requests);
+					return JSON.stringify(requests);
 				},
 				{
 					options: retryOn(),
@@ -1149,7 +1212,7 @@ describe("release readers after a partial resume", () => {
 					{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
 				);
 				await session.waitForIdle();
-				return withMintedIdsNamed(requests);
+				return JSON.stringify(requests);
 			},
 			{ options: retryOn(), reply: () => sse(EMPTY_STOP_FRAMES), reopen: true },
 		);
@@ -1184,7 +1247,7 @@ describe("release readers after a partial resume", () => {
 				} finally {
 					unsubscribe();
 				}
-				return withMintedIdsNamed(requests);
+				return JSON.stringify(requests);
 			},
 			{ options: retryOn(), reply: () => sse(EMPTY_STOP_FRAMES), reopen: true },
 		);
@@ -1223,7 +1286,7 @@ describe("release readers after a partial resume", () => {
 				} finally {
 					unsubscribe();
 				}
-				return withMintedIdsNamed(requests);
+				return JSON.stringify(requests);
 			},
 			{ options: retryOn(), reply: () => sse(EMPTY_STOP_FRAMES), reopen: true },
 		);
@@ -1263,7 +1326,7 @@ describe("release readers after a partial resume", () => {
 				} finally {
 					unsubscribe();
 				}
-				return withMintedIdsNamed(requests);
+				return JSON.stringify(requests);
 			},
 			{
 				options: retryOn(),
@@ -1297,7 +1360,7 @@ describe("release readers after a partial resume", () => {
 		const runs: { path: string; loadedAtOpen: boolean; fences: number; requests: string; stored: string }[] = [];
 		for (const storage of [new FileSessionStorage(), new FullReadStorage()]) {
 			await Bun.write(f.file, f.bytes);
-			const undo = deterministic(REOPEN_IDS);
+			const undo = deterministicEntryIds();
 			const fences = SessionManager.historyFenceHits.total;
 			const manager =
 				storage instanceof FullReadStorage
@@ -1320,7 +1383,7 @@ describe("release readers after a partial resume", () => {
 					path: opened.path,
 					loadedAtOpen,
 					fences: SessionManager.historyFenceHits.total - fences,
-					requests: withMintedIdsNamed(opened.requests),
+					requests: JSON.stringify(opened.requests),
 					stored: "",
 				});
 			} finally {
