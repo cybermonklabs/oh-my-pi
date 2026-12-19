@@ -792,13 +792,34 @@ def case_suites(case, parent):
     return found
 
 
-def junit_case_faults(path, runs):
-    """What keeps the cases of these sub-runs of a JUnit report from being read as pc.py's report
-    read them, one line each: a case whose `time` is not a number (a case that does not parse,
-    whatever a timing reader shows for it), and a case with no classname held by more than one
-    suite (pc.py names it by each suite that holds it, this reader by one, so it cannot be matched
-    to the producer's name). Empty for cases that can be read. Sub-runs and ownership as junit_cases;
-    OSError, ET.ParseError and ValueError as junit_sub_runs."""
+def case_full_name(case, parent):
+    """The name junit_cases gives a case: `<classname>::<name>`, the classname, when absent, from the
+    suite that is the case's own parent less its @stress-N (nothing when that parent is no suite),
+    and the name alone when it already starts with that classname."""
+    name, cls = case.get("name", "?"), case.get("classname", "")
+    if not cls:
+        p = parent.get(case)
+        cls = re.sub(r"@stress-[0-9]+$", "", p.get("name", "")) if p is not None and p.tag == "testsuite" else ""
+    return f"{cls}::{name}" if cls and not name.startswith(cls) else name
+
+
+def junit_case_faults(path, runs, identities=None):
+    """Why the cases of these sub-runs of a JUnit report cannot be read as evidence for pc.py's
+    tests, one line each, or nothing. Two checks here:
+    - a case whose `time` is not a number (a case that does not parse, whatever a timing reader
+      shows for it);
+    - a case whose name in pc.py's report, for any suite that holds it (pc.py's junit_runs names a
+      case `<classname, or that suite's name less @stress-N>::<name>` once per such suite), is not
+      the name junit_cases gives it: a classname-less case in nested suites of different names, a
+      classname-less case under an element that is no suite, a name that starts with its classname.
+      Such a case's retries would be credited to another test, or to none.
+    The name check rejects a case when any suite that holds it gives another name, also a suite of a
+    sub-run pc.py did not read, so it may reject a case whose accepted name agrees: it errs toward
+    UNKNOWN. identities, when given, gathers {label: {pc.py's (binary, test) pair}} of the cases read,
+    for the third check, which spans legs (platform_results): pc.py keeps (binary, test) apart, while
+    the summary names a test, and credits its retries, by the label `<binary>::<test>`, so two pairs
+    with one label would share retries. Sub-runs and ownership as junit_cases; OSError,
+    ET.ParseError and ValueError as junit_sub_runs."""
     root = ET.parse(path).getroot()
     parent = {c: p for p in root.iter() for c in p}
     faults = []
@@ -806,13 +827,18 @@ def junit_case_faults(path, runs):
         suites = case_suites(case, parent)
         if not {stress_index(s.get("name", "")) for s in suites} & set(runs):
             continue
-        name = case.get("name", "?")
+        name = case.get("name", "")
         try:
             float(case.get("time") or 0)
         except ValueError:
             faults.append(f"case {name[:80]} has a time that is not a number")
-        if not case.get("classname") and len(suites) > 1:
-            faults.append(f"case {name[:80]} has no classname and sits in {len(suites)} nested suites")
+        full = case_full_name(case, parent)
+        pairs = {(case.get("classname") or re.sub(r"@stress-[0-9]+$", "", s.get("name", "")), name) for s in suites}
+        producer = sorted(f"{b}::{t}" for b, t in pairs)
+        if producer != [full]:
+            faults.append(f"case {name[:80]}: pc.py names it {', '.join(p[:100] for p in producer[:3])}, this reader {full[:100]}")
+        if identities is not None:
+            identities.setdefault(full, set()).update(pairs)
     return faults
 
 
@@ -832,25 +858,16 @@ def junit_cases(path, runs=None):
     root = ET.parse(path).getroot()
     parent = {c: p for p in root.iter() for c in p}
 
-    def suite_of(case):
-        p = parent.get(case)
-        return p if p is not None and p.tag == "testsuite" else None
-
     def sub_runs(case):
         return {stress_index(s.get("name", "")) for s in case_suites(case, parent)}
 
     for case in root.iter("testcase"):
         if runs is not None and not sub_runs(case) & set(runs):
             continue
-        name = case.get("name", "?")
-        cls = case.get("classname", "")
-        if not cls:
-            # As pc.py names it when one suite holds the case: that suite's name less its
-            # @stress-N. A case in nested suites pc.py names by each; junit_case_faults leaves its
-            # leg unread.
-            s = suite_of(case)
-            cls = re.sub(r"@stress-[0-9]+$", "", s.get("name", "")) if s is not None else ""
-        full = f"{cls}::{name}" if cls and not name.startswith(cls) else name
+        # For the platform rows: as pc.py names it where one name fits every suite that holds the
+        # case (junit_case_faults leaves the leg of any other case unread). The bun and libtest rows
+        # read this name as it always was.
+        full = case_full_name(case, parent)
         t = float(case.get("time") or 0)
         failed = [e for e in case if e.tag in ("failure", "error")]
         flaky = [e for e in case if e.tag in ("flakyFailure", "flakyError")]
@@ -1357,7 +1374,9 @@ def platform_results(pc_dir, commit):
     meta.env anywhere else is ignored), read whole, by pc.py's case ownership and naming. A leg
     read_runs names that is not read whole here (no folder, a record naming another leg, no JUnit
     report, one that does not parse or numbers a sub-run beyond any plan, a sub-run missing from
-    it, or a case of it that does not parse or cannot be matched to the name pc.py gave it), a current
+    it, or a case of it whose time is not a number, or whose name in pc.py's report, for any suite
+    that holds it, is not this reader's; or one label pc.py gives to two tests: junit_case_faults,
+    which errs toward UNKNOWN), a current
     row with no read_runs or one that is empty, has an empty segment, does not parse or names a leg
     twice, and a report from before that column all give no retry (retries_unread: a failure that
     needs one to be known reads UNKNOWN in the summary, an unlisted failure stays FAIL); the leg or
@@ -1456,8 +1475,10 @@ def platform_results(pc_dir, commit):
         # contradictory, or the repeat a deadline stopped, gives no retry and no timing, so evidence
         # the verdict rejected cannot make a failure KNOWN. A leg the report read that is not read
         # whole here (no folder, a record naming another leg, no JUnit report, one that does not
-        # parse, a sub-run missing from it, or a case of it that does not parse or cannot be matched
-        # to the name pc.py gave it) gives nothing and is unread (retries_unread: a failure
+        # parse, a sub-run missing from it, or a case of it whose time is not a number or whose name
+        # in pc.py's report, for any suite that holds it, is not this reader's, or one label that pc.py
+        # gives to two tests: junit_case_faults, which errs toward UNKNOWN) gives nothing and is unread
+        # (retries_unread: a failure
         # that needs a retry to be known is not known). A current report (its header has read_runs)
         # whose row lacks it, or gives it empty, with an empty segment or in another form, gives no
         # retry either: the fault is unread, a failure the report established stays FAIL, and a PASS
@@ -1489,7 +1510,7 @@ def platform_results(pc_dir, commit):
         if runs_fault:
             unread_items.append(f"in the platform checks, {runs_fault}")
             retries_unread = f"{runs_fault}, so no retry evidence was read"
-        whole, not_whole, parsed = [], [], {}
+        whole, not_whole, parsed, leg_ids = [], [], {}, {}
         by_leg = {kv.get("leg"): (kv, d) for kv, d in legs.get(p, ())}
         for n, subs in sorted((accepted or {}).items(), key=lambda x: int(x[0])):
             if not subs:
@@ -1511,12 +1532,14 @@ def platform_results(pc_dir, commit):
             if missing_subs:
                 not_whole.append((n, f"sub-run(s) {', '.join(map(str, sorted(missing_subs)))} missing from its JUnit report"))
                 continue
-            # Read whole: every case of those sub-runs, parsed and matched to the name pc.py gave it
-            # (junit_case_faults: a case whose time is not a number, or a classname-less case in
-            # nested suites, leaves the leg unread, not dropped without a word, whatever a timing
-            # reader would show for it).
+            # Read whole: every case of those sub-runs, parsed, under the name pc.py gave it
+            # (junit_case_faults: a case whose time is not a number, whatever a timing reader would
+            # show for it, or whose name in pc.py's report for some suite that holds it is not this
+            # reader's, leaves the leg unread, not dropped without a word; so does, below, a label that
+            # pc.py gives to two tests).
+            ids = {}
             try:
-                faults = junit_case_faults(os.path.join(by_leg[n][1], "junit.xml"), subs)
+                faults = junit_case_faults(os.path.join(by_leg[n][1], "junit.xml"), subs, ids)
                 parsed[n] = list(junit_cases(os.path.join(by_leg[n][1], "junit.xml"), subs))
             except (OSError, ET.ParseError, ValueError) as err:
                 not_whole.append((n, f"a case of its JUnit report does not parse ({type(err).__name__})"))
@@ -1526,6 +1549,21 @@ def platform_results(pc_dir, commit):
                                   + ("; ..." if len(faults) > 3 else "")))
                 continue
             whole.append(by_leg[n])
+            leg_ids[n] = ids
+        # One label for two of pc.py's tests ((binary, test) pairs, in one leg or across legs): the
+        # summary names failures and credits retries by the label, so one test's retry would count
+        # for the other. No leg that holds such a label gives retries: each is unread.
+        pairs_of = {}
+        for ids in leg_ids.values():
+            for label, pairs in ids.items():
+                pairs_of.setdefault(label, set()).update(pairs)
+        shared = {label for label, pairs in pairs_of.items() if len(pairs) > 1}
+        for n in sorted((n for n, ids in leg_ids.items() if shared & set(ids)), key=int):
+            labels = sorted(shared & set(leg_ids[n]))
+            not_whole.append((n, f"pc.py gives the label {labels[0][:100]} to {len(pairs_of[labels[0]])} tests"
+                                 + (f", and {len(labels) - 1} more such label(s)" if len(labels) > 1 else "")))
+            whole.remove(by_leg[n])
+            parsed.pop(n, None)
         for n, why_not in not_whole:
             unread_items.append(f"in the platform checks, leg {n} was not read here ({why_not})")
         # A leg read_runs names with no sub-run is a leg the report did not read. missing_legs names
@@ -5168,9 +5206,9 @@ def selftest():
            "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), ("FAIL", [], True, False, 2))
     # A case with no classname inside nested suites: pc.py names it by each suite that holds it (here
     # pi-shell::outer::transposes, FLAKY, in sub-run 0), this reader by its direct suite (the binary
-    # of `<zb>@stress-1`, so it would read as tn, whose own case failed). It cannot be matched to the
-    # producer's name, so its leg is unread: its passing retry is never credited to tn, and the unit
-    # is not KNOWN (it read KNOWN, exit 0, before), though pc.py accepted the leg (read_runs 1=0).
+    # of `<zb>@stress-1`, so it would read as tn, whose own case failed). The names differ, so its
+    # leg is unread: its passing retry is never credited to tn, and the unit
+    # is not KNOWN (round 1's code, 2edc6f2f, read KNOWN, exit 0), though pc.py accepted the leg (read_runs 1=0).
     outer = "pi-shell::outer"
     nested_xml = (f'<testsuites><testsuite name="{outer}"><testsuite name="{zb}@stress-1">'
                   f'<testcase name="transposes" time="1">{flaky_pass + ran1}</testcase></testsuite>'
@@ -5195,6 +5233,48 @@ def selftest():
     check("the same case alone: pc.py discards the leg (its list does not select the name it gives), read_runs 1=, unread, exit 2",
           (rr, r["status"], r["retries"], any("reported tests its own list did not select" in u for u in r.get("unread", [])),
            "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), (["1=;2=0"], "UNKNOWN", {}, True, False, 2))
+    # A case whose name starts with its classname (Claude's probe of 6fae5ec1): pc.py names it
+    # `<zb>::<tn>` (here FLAKY, passing on its retry), this reader `<tn>`, which is the name of the
+    # failed case beside it. Its passing retry must not be credited to tn: pc.py's name and this
+    # reader's differ, so the leg is unread and the unit is not KNOWN (6fae5ec1 read KNOWN, exit 0).
+    prefixed_xml = (f'<testsuites><testsuite name="{zb}">'
+                    f'<testcase classname="{zb}" name="{tn}" time="1">{flaky_pass + ran1}</testcase>'
+                    f'<testcase classname="{zb}" name="transposes" time="1"><failure message="x"/></testcase>'
+                    '</testsuite></testsuites>')
+    open(known_file, "w").write(flaky_entry + f"macos\trunner\tpi-shell\t{zb}::{tn}\tthe host\n"
+                                "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    r, (rc, out) = pc_e2e("pce18", 1, [(1, 1, 1, {zb: [tn, "transposes"]}, prefixed_xml, ""),
+                                       (2, 2, 1, ["other"], [[("other", ran1)]], "")])
+    rr = [l.split("\t")[-1] for l in open(os.path.join(d, "pce18", "pc-report", "verdicts.tsv")).read().splitlines()[1:]]
+    check("a case whose name starts with its classname, beside the case of that name: the leg unread, no retry for tn, not KNOWN, exit 2",
+          (rr, r["status"], sorted(r["failures"]), r["retries"].get(tn, []),
+           any("leg 1" in u and "not read" in u for u in r.get("unread", [])), "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc),
+          (["1=0;2=0"], "FAIL", sorted([f"{zb}::{tn}", tn]), [], True, False, 2))
+    # A classname-less case in `<zb>@stress-1` inside `<zb>@stress-0` (GPT's probe): every suite that
+    # holds it gives pc.py's name tn, and so does this reader, so the leg is read whole and the case's
+    # passing retry counts: KNOWN, exit 0. The check rejects only names that differ.
+    agree_xml = (f'<testsuites><testsuite name="{zb}@stress-0"><testsuite name="{zb}@stress-1">'
+                 f'<testcase name="transposes" time="1">{flaky_pass + ran1}</testcase></testsuite></testsuite></testsuites>')
+    open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    r, (rc, out) = pc_e2e("pce19", 1, [(1, 1, 1, ["transposes"], agree_xml, ""), (2, 2, 1, ["other"], [[("other", ran1)]], "")])
+    check("a classname-less case in nested suites whose every name agrees: the leg read whole, its retry read, KNOWN, exit 0",
+          (r["status"], r["unread"], [x["outcome"] for x in r["retries"].get(tn, [])],
+           "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), ("FAIL", [], ["pass"], True, 0))
+    # Two tests pc.py keeps apart, (pi-shell, zle_widgets_pty::transposes) and (<zb>, transposes),
+    # that this reader names alike (GPT's probe of d457eb1f): the first is the pce19 shape (every
+    # suite that holds it gives the same name), FLAKY with a passing retry; the second failed. pc.py
+    # accepts both (read_runs 1=0;2=0). One label for two tests would lend the first one's retry to
+    # the second, so the leg is unread and the unit is not KNOWN (d457eb1f read KNOWN, exit 0).
+    shared_xml = ('<testsuites><testsuite name="pi-shell@stress-0"><testsuite name="pi-shell@stress-1">'
+                  f'<testcase name="zle_widgets_pty::transposes" time="1">{flaky_pass + ran1}</testcase></testsuite></testsuite>'
+                  f'<testsuite name="{zb}"><testcase classname="{zb}" name="transposes" time="1"><failure message="x"/></testcase>'
+                  '</testsuite></testsuites>')
+    r, (rc, out) = pc_e2e("pce20", 1, [(1, 1, 1, {"pi-shell": ["zle_widgets_pty::transposes"], zb: ["transposes"]}, shared_xml, ""),
+                                       (2, 2, 1, ["other"], [[("other", ran1)]], "")])
+    rr = [l.split("\t")[-1] for l in open(os.path.join(d, "pce20", "pc-report", "verdicts.tsv")).read().splitlines()[1:]]
+    check("two tests pc.py keeps apart that share one label: the leg unread, no retry for that label, not KNOWN, exit 2",
+          (rr, r["status"], r["retries"].get(tn, []), any("leg 1" in u and "not read" in u for u in r.get("unread", [])),
+           "| macOS: pi-shell, platform checks | **KNOWN** |" in out, rc), (["1=0;2=0"], "FAIL", [], True, False, 2))
     open(known_file, "w").write(flaky_entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
     # A passing row with a leg not read: no known entry is listed for removal on that evidence (its
     # test is in the report's inventory, only the leg's timings are missing), and the run exits 0.
