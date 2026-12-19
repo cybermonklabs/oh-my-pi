@@ -280,13 +280,15 @@ Related APIs:
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
 
-`origin` says where input entered the session. It changes neither attribution nor turn accounting. It decides what input may do while a refusal is in force: from the moment a running turn accepts a refusal (memory admission, transport admission or a usage-preflight denial; `Agent.runRefused`) through the ended refused run, until explicit input:
+`origin` says where input entered the session. It changes neither attribution nor turn accounting. It decides what input may do once the session accepts a refusal (memory admission, transport admission or a usage-preflight denial). From then on nothing automatic starts a model call, and the input the refusal held back stays held until an explicit request carries it:
 
-- `origin: "outside"` on `prompt()`, `steer()`, `followUp()`, `joinActiveTurn()` or `promptCustomMessage()` is explicit, as `resume()` and `retry()` are: it starts a run that carries the input the refusal held back, once.
-- `origin: "outside"` on `sendUserMessage()` or `sendCustomMessage()` relays outside input: it starts a run with its own input only.
-- `"inside"` and unflagged input wait for the next explicit request, whatever their attribution or delivery mode.
+- `origin: "outside"` on `prompt()`, `steer()`, `followUp()`, `joinActiveTurn()` or `promptCustomMessage()` is explicit, as `resume()` and `retry()` are. The model request that sends it also carries the held input, once, after it. A steer that the provider takes into a response already streaming carries nothing held: the held input goes with the request the run sends right after that steer.
+- `origin: "outside"` on `sendUserMessage()` or `sendCustomMessage()` relays outside input: it starts work with its own input only, and the held input stays held.
+- `"inside"` and unflagged input are held for the next explicit request too, whatever their attribution or delivery mode.
 
-[Non-compaction auto-retry policy](./non-compaction-retry-policy.md) covers the rest of the rule: the host turns, IRC messages and job results that also start a run of their own, side requests, and background work.
+A request refused or stopped before the provider accepts it carries nothing, and the input it took stays held. Neither an abort nor a new, switched or branched session ends the hold: the next explicit request carries what is still held. `Agent.refusalGeneration` counts the refusals the agent accepted. `Agent.onInputSent` reports input once the provider accepts the request that carries it; `AgentSession` sets it on its own agent, so do not replace it there.
+
+[Non-compaction auto-retry policy](./non-compaction-retry-policy.md) covers the rest of the rule: the host turns, IRC messages and job results that also send only their own input, side requests, and background work.
 
 ## Idle maintenance
 

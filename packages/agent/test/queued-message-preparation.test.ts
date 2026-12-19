@@ -1191,4 +1191,18 @@ describe("queued input the host withholds", () => {
 		expect(occurrences(agent, notice)).toBe(1);
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
+
+	// Failure mode: a release after the withheld input left the queues still starts a new release epoch, so a host's hold
+	// on queued delivery taken in the current epoch reads as owned by a newer release and is dropped.
+	it("starts no release epoch for a release that releases nothing", () => {
+		const { agent } = readySetup();
+		const notice = user("agent notice");
+		agent.followUp(notice);
+		agent.withholdQueuedMessages([notice]);
+		agent.replaceQueues([], []);
+		const epoch = agent.queuedMessageReleaseEpoch;
+
+		expect(agent.releaseWithheldQueuedMessages().size).toBe(0);
+		expect(agent.queuedMessageReleaseEpoch).toBe(epoch);
+	});
 });

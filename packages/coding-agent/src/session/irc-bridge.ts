@@ -9,7 +9,7 @@ import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
-/** Capabilities the IRC bridge borrows from its owning session. */
+/** @internal Capabilities the IRC bridge borrows from its owning session; only AgentSession implements it. */
 export interface IrcBridgeHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -26,6 +26,14 @@ interface PendingIrc {
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+	held: HeldIrcRecord[];
+}
+
+/** A drained record a refusal held when its request was refused before it was accepted ({@link IrcBridge.returnDrained}). */
+interface HeldIrcRecord {
+	readonly record: AgentMessage;
+	readonly queue: "interrupt" | "aside";
+	readonly heldUnder: number;
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -40,14 +48,18 @@ export class IrcBridge {
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
 	/**
-	 * The session's queued input that carries authority after a refused run, recorded where it is queued. An IRC
-	 * message is outside input and carries it; the session records the rest.
+	 * @internal The session's queued input that carries authority after a refused run, recorded where it is queued. An
+	 * IRC message is outside input and carries it; the session records the rest.
 	 */
 	readonly authorizedInput = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
 	#asides: AgentMessage[] = [];
+	/** The queue each drained record came from, so one whose request was not accepted goes back to it. */
+	readonly #drainedFrom = new WeakMap<AgentMessage, "interrupt" | "aside">();
+	/** Drained records a refusal held: out of every queue until an explicit request carries them ({@link takeHeld}). */
+	#held: HeldIrcRecord[] = [];
 	/** Wake-intended records parked while a pooled yield contract owns the worker or a
 	 *  driven run holds wakes (`AgentSession.holdIrcWakes`). Turns must not flush these
 	 *  (no observer would reply to the sender); they resume into a monitored wake once
@@ -101,7 +113,7 @@ export class IrcBridge {
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
-		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>
+		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes, this.#heldRecords()].some(queue =>
 			queue.some(
 				record =>
 					record.role === "custom" &&
@@ -115,7 +127,7 @@ export class IrcBridge {
 	/** Distinct senders with an IRC message still queued for a turn yet to run (see {@link hasQueuedFrom}). */
 	queuedSenders(): string[] {
 		const senders = new Set<string>();
-		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes]) {
+		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes, this.#heldRecords()]) {
 			for (const record of queue) {
 				if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) continue;
 				const from = record.details.from;
@@ -141,17 +153,51 @@ export class IrcBridge {
 	/** Takes queued IRC records in interrupt-before-aside order; `keepPeerMessages` leaves a
 	 *  subagent's non-parent messages queued for their own wake turn. */
 	drainPending(options?: { keepPeerMessages?: boolean }): AgentMessage[] {
-		if (options?.keepPeerMessages) {
-			const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
-			const records = [...this.#interrupts, ...this.#asides].filter(record => !isPeer(record));
-			this.#interrupts = this.#interrupts.filter(isPeer);
-			this.#asides = this.#asides.filter(isPeer);
-			return records;
+		const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
+		const taken = (queue: AgentMessage[]) =>
+			options?.keepPeerMessages ? queue.filter(record => !isPeer(record)) : queue;
+		const interrupts = taken(this.#interrupts);
+		const asides = taken(this.#asides);
+		for (const record of interrupts) this.#drainedFrom.set(record, "interrupt");
+		for (const record of asides) this.#drainedFrom.set(record, "aside");
+		this.#interrupts = options?.keepPeerMessages ? this.#interrupts.filter(isPeer) : [];
+		this.#asides = options?.keepPeerMessages ? this.#asides.filter(isPeer) : [];
+		return [...interrupts, ...asides];
+	}
+
+	/**
+	 * @internal Puts back drained records ({@link drainPending}) whose request was refused or aborted before it was
+	 * accepted, as the same records, ahead of what queued since. Aborted, each goes back to the queue it came from; a
+	 * refusal holds them under `heldUnder` instead, until an explicit request carries them ({@link takeHeld}).
+	 */
+	returnDrained(records: readonly AgentMessage[], heldUnder?: number): void {
+		const queueOf = (record: AgentMessage) => this.#drainedFrom.get(record) ?? "aside";
+		if (heldUnder !== undefined) {
+			this.#held = [...records.map(record => ({ record, queue: queueOf(record), heldUnder })), ...this.#held];
+			return;
 		}
-		const records = [...this.#interrupts, ...this.#asides];
-		this.#interrupts = [];
-		this.#asides = [];
-		return records;
+		this.#interrupts = [...records.filter(record => queueOf(record) === "interrupt"), ...this.#interrupts];
+		this.#asides = [...records.filter(record => queueOf(record) === "aside"), ...this.#asides];
+	}
+
+	/**
+	 * @internal Takes the held records ({@link returnDrained}) refusals up to `generation` hold, in order, for the request
+	 * about to carry an explicit item stamped at `generation`; `restore` holds one again as it was.
+	 */
+	takeHeld(generation: number): Array<{ record: AgentMessage; restore(): void }> {
+		const taken = this.#held.filter(held => held.heldUnder <= generation);
+		if (taken.length === 0) return [];
+		this.#held = this.#held.filter(held => held.heldUnder > generation);
+		return taken.map(held => ({ record: held.record, restore: () => this.#held.unshift(held) }));
+	}
+
+	/** @internal Whether a record a refusal up to `generation` holds waits here. */
+	holdsUpTo(generation: number): boolean {
+		return this.#held.some(held => held.heldUnder <= generation);
+	}
+
+	#heldRecords(): AgentMessage[] {
+		return this.#held.map(held => held.record);
 	}
 
 	/** Snapshots and discards every queued IRC record — used when a session-boundary transition
@@ -167,11 +213,13 @@ export class IrcBridge {
 			asides: this.#asides,
 			deferredWakes: this.#deferredWakes,
 			idleWakes: this.#idleWakes,
+			held: this.#held,
 		};
 		this.#interrupts = [];
 		this.#asides = [];
 		this.#deferredWakes = [];
 		this.#idleWakes = [];
+		this.#held = [];
 		return snapshot;
 	}
 
@@ -185,6 +233,7 @@ export class IrcBridge {
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
 		this.#idleWakes = [...snapshot.idleWakes, ...this.#idleWakes];
+		this.#held = [...snapshot.held, ...this.#held];
 	}
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
@@ -193,7 +242,7 @@ export class IrcBridge {
 		this.#asides.push(...records);
 	}
 
-	/** Takes the queued asides without authority ({@link authorizedInput}), in queue order. */
+	/** @internal Takes the queued asides without authority ({@link authorizedInput}), in queue order. */
 	takeUnauthorizedAsides(): AgentMessage[] {
 		const taken = this.#asides.filter(record => !this.authorizedInput.has(record));
 		if (taken.length > 0) this.#asides = this.#asides.filter(record => this.authorizedInput.has(record));

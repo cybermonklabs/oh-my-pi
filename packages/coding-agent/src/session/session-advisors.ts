@@ -541,7 +541,7 @@ export interface AdvisorMessageDeliveryOptions {
 	acceptTerminalEmptyStop?: boolean;
 }
 
-/** Session capabilities borrowed by the advisor controller. */
+/** @internal Session capabilities borrowed by the advisor controller; only AgentSession implements it. */
 export interface SessionAdvisorsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -3197,7 +3197,7 @@ export class SessionAdvisors {
 		this.#advisorMemoryPrompt = memoryPrompt;
 	}
 
-	/** The memory block advisor runtimes build their system prompts with ({@link setMemoryPrompt}). */
+	/** @internal The memory block advisor runtimes build their system prompts with ({@link setMemoryPrompt}). */
 	get memoryPrompt(): string | undefined {
 		return this.#advisorMemoryPrompt;
 	}

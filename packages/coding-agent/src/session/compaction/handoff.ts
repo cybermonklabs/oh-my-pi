@@ -61,7 +61,7 @@ export interface HandoffGenerationOptions {
 	memoryRefusal: DispatchRefusalRecord;
 }
 
-/** Capabilities borrowed from the owning AgentSession. */
+/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
 export interface SessionHandoffHost {
 	agent: Agent;
 	sessionManager: SessionManager;

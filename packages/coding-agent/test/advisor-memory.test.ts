@@ -1063,6 +1063,14 @@ describe("advisor memory context", () => {
 				await advised.prompt("Next request.", { origin: "outside" });
 				// The refused wake stays in the transcript; the held one rides the next request, once.
 				expect(requests.at(-1)?.split("Wake after clear.")).toHaveLength(recorded + 1);
+			} else if (lane === "primary") {
+				// The plain prompt is automatic after the refused one: held, it sends nothing until an outside prompt
+				// carries it, once.
+				await consume();
+				expect(requests).toHaveLength(0);
+				const recorded = JSON.stringify(advised.agent.state.messages).split("Primary request after clear.").length;
+				await advised.prompt("Next request.", { origin: "outside" });
+				expect(requests.at(-1)?.split("Primary request after clear.")).toHaveLength(recorded + 1);
 			} else {
 				await consume();
 			}
@@ -1629,6 +1637,21 @@ describe("advisor memory context", () => {
 		expect(later.messages.filter(isMemoryRefusal)).toEqual([]);
 		expect(requests).toHaveLength(2);
 		expect(requests[1]).toContain("Request of the later session.");
+	});
+
+	// Failure mode: a session disposed after a later session took its shared agent still stops model calls on that
+	// agent, so the later session, which has sent nothing yet, never gets its request out.
+	it("sends the request of a later session that took the shared agent before the earlier session was disposed", async () => {
+		tempDir = TempDir.createSync("pi-memory-shared-owner-");
+		const { agent, requests } = capturingAgent();
+		const earlier = sessionOn(agent);
+		const later = sessionOn(agent);
+		session = later;
+		await earlier.dispose();
+		await later.prompt("Request of the later session.");
+		await later.waitForIdle();
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toContain("Request of the later session.");
 	});
 
 	// Failure mode: print mode prompts its session again after disposing it, and that session's model call is sent on
