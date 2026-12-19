@@ -10,6 +10,7 @@ import {
 	fixChangelogContent,
 	parseChangelog,
 	parseItems,
+	releaseBaseline,
 	releaseChangelogContent,
 	runChangelogFixer,
 	runSamiSectionBackfill,
@@ -4127,6 +4128,263 @@ describe("--verify-compose fetches no object", () => {
 			for (const directory of [origin, clone, shims]) await fs.rm(directory, { recursive: true, force: true });
 		}
 	});
+
+	/**
+	 * Commits c0 (v1.0.0), c1, c2 (v1.1.0) and c3 (HEAD), a branch named v1.1.0 at c1 (a bare `v1.1.0` resolves to
+	 * it once the tag is gone), and, when `clog`, refs/clog at c3 (newer than the tag, so it is the baseline).
+	 */
+	async function refRaceRepo(clog: boolean) {
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-ref-race-"));
+		const git = fixtureGit(repoRoot);
+		await git("init", "-q", "-b", "main");
+		const ids: string[] = [];
+		for (let index = 0; index <= 3; index++) {
+			await Bun.write(path.join(repoRoot, `note-${index}.md`), `note ${index}\n`);
+			await git("add", "-A");
+			await git("commit", "-qm", `c${index}`);
+			ids.push((await git("rev-parse", "HEAD")).text().trim());
+			if (index === 0) await git("tag", "v1.0.0");
+			if (index === 2) await git("tag", "v1.1.0");
+		}
+		const [, c1 = "", c2 = "", c3 = ""] = ids;
+		await git("branch", "v1.1.0", c1);
+		if (clog) await git("update-ref", "refs/clog", c3);
+		return { repoRoot, c1, c2, c3 };
+	}
+
+	/**
+	 * Runs `run` with a `git` on PATH that, right after the first call in `repoRoot` whose arguments hold `trigger`,
+	 * runs `mutation` in the repository: a ref changing in the middle of a read. Returns the value or the error message.
+	 */
+	async function withGitShim<T>(repoRoot: string, trigger: string, mutation: string, run: () => Promise<T>) {
+		const shims = await fs.mkdtemp(path.join(os.tmpdir(), "clog-shim-"));
+		const savedPath = process.env.PATH;
+		try {
+			const realGit = Bun.which("git");
+			const done = path.join(shims, "done");
+			await Bun.write(
+				path.join(shims, "git"),
+				`#!/bin/sh\nhit=\nfor a in "$@"; do [ "$a" = "${trigger}" ] && hit=1; done\nif [ -z "$hit" ] || [ -e "${done}" ]; then exec "${realGit}" "$@"; fi\n"${realGit}" "$@"\nrc=$?\n: > "${done}"\n(cd "${repoRoot}" && ${mutation}) >/dev/null 2>&1\nexit $rc\n`,
+			);
+			await fs.chmod(path.join(shims, "git"), 0o755);
+			process.env.PATH = `${shims}:${savedPath}`;
+			const result = await run().then(
+				value => ({ value, error: undefined }),
+				(error: unknown) => ({ value: undefined, error: error instanceof Error ? error.message : String(error) }),
+			);
+			return { ...result, triggered: await Bun.file(done).exists() };
+		} finally {
+			process.env.PATH = savedPath;
+			await fs.rm(shims, { recursive: true, force: true });
+		}
+	}
+
+	/** `releaseBaseline` (non-canary) in `repoRoot`, under {@link withGitShim}. */
+	async function releaseBaselineWith(repoRoot: string, trigger: string, mutation: string) {
+		return withGitShim(repoRoot, trigger, mutation, () => releaseBaseline(repoRoot, { canary: false }));
+	}
+
+	it("releaseBaseline takes the tag describe names as refs/tags/<name> (the control: nothing moves)", async () => {
+		const { repoRoot, c2 } = await refRaceRepo(false);
+		try {
+			const run = await releaseBaselineWith(repoRoot, "describe", ":");
+
+			expect(run.triggered).toBe(true);
+			expect(run.error).toBeUndefined();
+			expect(run.value?.versionTag).toBe("v1.1.0");
+			expect((run.value as { baseline?: unknown } | undefined)?.baseline).toEqual({ name: "v1.1.0", commit: c2 });
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("releaseBaseline stops when the tag describe named is pruned before it is resolved, not taking a same-named branch (GPT's case)", async () => {
+		const { repoRoot } = await refRaceRepo(false);
+		try {
+			const run = await releaseBaselineWith(repoRoot, "describe", `"${Bun.which("git")}" tag -d v1.1.0`);
+
+			expect(run.triggered).toBe(true);
+			expect(run.value).toBeUndefined();
+			expect(run.error).toContain("git describe named v1.1.0, but refs/tags/v1.1.0 names no commit now");
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("releaseBaseline takes refs/clog as the commit its ancestry check read (the control: nothing moves)", async () => {
+		const { repoRoot, c3 } = await refRaceRepo(true);
+		try {
+			const run = await releaseBaselineWith(repoRoot, "merge-base", ":");
+
+			expect(run.triggered).toBe(true);
+			expect(run.error).toBeUndefined();
+			expect((run.value as { baseline?: unknown } | undefined)?.baseline).toEqual({ name: "refs/clog", commit: c3 });
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("releaseBaseline stops when refs/clog moves after its ancestry check, not taking the commit it moved to (GPT's case)", async () => {
+		const { repoRoot, c1, c3 } = await refRaceRepo(true);
+		try {
+			const run = await releaseBaselineWith(
+				repoRoot,
+				"merge-base",
+				`"${Bun.which("git")}" update-ref refs/clog ${c1}`,
+			);
+
+			expect(run.triggered).toBe(true);
+			expect(run.value).toBeUndefined();
+			expect(run.error).toContain(`refs/clog was ${c3}, then ${c1}`);
+			expect(run.error).toContain("a ref changed while the release read its CHANGELOG baseline");
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("releaseBaseline returns the commit it checked, not what the tag's name answers when refs/<name> also exists (pins the ID return)", async () => {
+		const { repoRoot, c1, c2 } = await refRaceRepo(false);
+		try {
+			// A bare `v1.1.0` now answers refs/v1.1.0 (c1) before refs/tags/v1.1.0 (c2).
+			await fixtureGit(repoRoot)("update-ref", "refs/v1.1.0", c1);
+
+			const history = await releaseBaseline(repoRoot, { canary: false });
+
+			expect(history).toEqual({ kind: "release", versionTag: "v1.1.0", baseline: { name: "v1.1.0", commit: c2 } });
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("releaseBaseline takes refs/clog's commit when refs/clog names an annotated tag", async () => {
+		const { repoRoot, c3 } = await refRaceRepo(true);
+		try {
+			const git = fixtureGit(repoRoot);
+			await git("tag", "-a", "clog-object", "-m", "a tag object", c3);
+			const tagObject = (await git("rev-parse", "refs/tags/clog-object")).text().trim();
+			expect(tagObject).not.toBe(c3);
+			await git("update-ref", "refs/clog", tagObject);
+
+			const history = await releaseBaseline(repoRoot, { canary: false });
+
+			expect(history).toEqual({
+				kind: "release",
+				versionTag: "v1.1.0",
+				baseline: { name: "refs/clog", commit: c3 },
+			});
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	/**
+	 * v1.0.0 (c0) with FOO's released [1.0.0] section, c1 with the same changelog, v1.1.0 (c2) with `- Late.` added to
+	 * that section, and HEAD (c3) as v1.1.0 left it: from v1.1.0's commit the plain run changes nothing; from c1 it
+	 * promotes `- Late.`. Options: refs/clog at c2 (GPT's probe), refs/v1.1.0 at c1 (a bare `v1.1.0` then answers c1).
+	 */
+	async function plainBaselineRepo(options: { clog: boolean; refV: boolean }) {
+		const released = fooChangelog();
+		const late = released.replace("- Old.", "- Old.\n- Late.");
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-plain-baseline-"));
+		const git = fixtureGit(repoRoot);
+		await git("init", "-q", "-b", "main");
+		const ids: string[] = [];
+		for (const [index, text] of [released, released, late, late].entries()) {
+			await Bun.write(path.join(repoRoot, FOO), text);
+			await Bun.write(path.join(repoRoot, `note-${index}.md`), `note ${index}\n`);
+			await git("add", "-A");
+			await git("commit", "-qm", `c${index}`);
+			ids.push((await git("rev-parse", "HEAD")).text().trim());
+			if (index === 0) await git("tag", "v1.0.0");
+			if (index === 2) await git("tag", "v1.1.0");
+		}
+		const [, c1 = "", c2 = ""] = ids;
+		if (options.clog) await git("update-ref", "refs/clog", c2);
+		if (options.refV) await git("update-ref", "refs/v1.1.0", c1);
+		return { repoRoot, c1, c2 };
+	}
+
+	for (const refV of [false, true]) {
+		it(`the plain run diffs from the commit its baseline choice checked${refV ? ", though refs/v1.1.0 names an older commit (GPT's probe)" : " (the control)"}`, async () => {
+			const { repoRoot } = await plainBaselineRepo({ clog: true, refV });
+			try {
+				const result = await runChangelogFixer({ repoRoot, write: false });
+
+				expect(result.since).toBe("v1.1.0");
+				expect(result.changedFiles).toEqual([]);
+			} finally {
+				await fs.rm(repoRoot, { recursive: true, force: true });
+			}
+		});
+	}
+
+	it("the plain run reads the exact ref refs/tags/<name>, not a branch named refs/tags/<name> once the tag is gone", async () => {
+		const { repoRoot, c1 } = await plainBaselineRepo({ clog: false, refV: false });
+		try {
+			const git = `"${Bun.which("git")}"`;
+			const run = await withGitShim(
+				repoRoot,
+				"describe",
+				`${git} tag -d v1.1.0 && ${git} update-ref refs/heads/refs/tags/v1.1.0 ${c1}`,
+				() => runChangelogFixer({ repoRoot, write: false }),
+			);
+
+			expect(run.triggered).toBe(true);
+			expect(run.value).toBeUndefined();
+			expect(run.error).toContain("git describe named v1.1.0, but refs/tags/v1.1.0 names no commit now");
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	/**
+	 * GPT's probe as both reviewers built it: refs/clog holds an ID with no object behind it (written to the ref file,
+	 * since `update-ref` refuses it). A missing ref is absent; this ref is present and unreadable, so every reader of
+	 * the baseline stops naming refs/clog instead of taking the version tag alone. The control: a real refs/clog.
+	 */
+	for (const damaged of [false, true]) {
+		it(`a refs/clog whose object is missing stops the plain run and releaseBaseline${damaged ? "" : " (the control: refs/clog at a commit)"}`, async () => {
+			const { repoRoot, c2 } = await plainBaselineRepo({ clog: true, refV: false });
+			try {
+				if (damaged) await Bun.write(path.join(repoRoot, ".git", "refs", "clog"), `${"1".repeat(40)}\n`);
+				const plain = await runChangelogFixer({ repoRoot, write: false }).then(
+					value => ({ value, error: undefined }),
+					(error: unknown) => ({
+						value: undefined,
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				const release = await releaseBaseline(repoRoot, { canary: false }).then(
+					value => ({ value, error: undefined }),
+					(error: unknown) => ({
+						value: undefined,
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+
+				if (damaged) {
+					for (const run of [plain, release]) {
+						expect(run.value).toBeUndefined();
+						expect(run.error).toContain(
+							`refs/clog cannot be read: git show-ref --verify --hash refs/clog exited`,
+						);
+						expect(run.error).toContain("bad ref refs/clog");
+					}
+				} else {
+					expect(plain.error).toBeUndefined();
+					expect(plain.value?.since).toBe("v1.1.0");
+					expect(release.error).toBeUndefined();
+					expect(release.value).toEqual({
+						kind: "release",
+						versionTag: "v1.1.0",
+						baseline: { name: "v1.1.0", commit: c2 },
+					});
+				}
+			} finally {
+				await fs.rm(repoRoot, { recursive: true, force: true });
+			}
+		});
+	}
 
 	it("passes a clone whose commit-graph is broken but whose commits are all there (GPT's case), beside the missing-commit rows that fail", async () => {
 		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));

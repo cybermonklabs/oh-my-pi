@@ -1433,8 +1433,32 @@ async function latestTag(repoRoot: string, head: string): Promise<string> {
 	throw new Error(`git describe --tags --abbrev=0 --match v* ${head} exited ${run.exitCode}: ${run.stderr.trim()}`);
 }
 
+/**
+ * The commit the exact ref `ref` (a full ref name) names, peeled through any annotated tag, or undefined when there is
+ * no such ref. `show-ref` reads only that ref: `rev-parse` of a full name falls back to other refs when it is gone
+ * (`refs/tags/v1.1.0` to `refs/heads/refs/tags/v1.1.0`). Absent and unreadable are different answers: only a ref
+ * that does not exist (`show-ref --exists` exits 2) is absent. A ref that exists but cannot be read (its object
+ * missing: `bad ref`) throws, naming the ref and git's error, and so does a ref that names no commit (a tree or a blob).
+ */
+async function refCommit(repoRoot: string, ref: string): Promise<string | undefined> {
+	const env = hardenedGitEnv(process.env);
+	const exists = await runGit(gitArgs(["show-ref", "--exists", ref]), repoRoot, env);
+	if (exists.exitCode === 2) return undefined;
+	// No `--quiet`: it drops the hash too.
+	const read =
+		exists.exitCode === 0 ? await runGit(gitArgs(["show-ref", "--verify", "--hash", ref]), repoRoot, env) : exists;
+	if (read.exitCode !== 0) {
+		const command = read === exists ? `show-ref --exists ${ref}` : `show-ref --verify --hash ${ref}`;
+		throw new Error(`${ref} cannot be read: git ${command} exited ${read.exitCode}: ${read.stderr.trim()}`);
+	}
+	const object = read.stdout.toString("utf8").trim();
+	const commit = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${object}^{commit}`], repoRoot))?.trim();
+	if (!commit) throw new Error(`${ref} names ${object}, which is no commit`);
+	return commit;
+}
+
 async function changelogBaselineCommit(repoRoot: string): Promise<string | undefined> {
-	return (await gitMaybe(["rev-parse", "--verify", "--quiet", CHANGELOG_BASELINE_REF], repoRoot))?.trim() || undefined;
+	return refCommit(repoRoot, CHANGELOG_BASELINE_REF);
 }
 
 /** Whether `repoRoot` is a shallow clone. */
@@ -1455,20 +1479,28 @@ async function refuseShallowHistory(repoRoot: string): Promise<void> {
 	}
 }
 
+/** What a release reads from the history ({@link releaseBaseline}): for a canary release the version tag only. */
+export type ReleaseHistory =
+	| { kind: "canary"; versionTag: string }
+	| { kind: "release"; versionTag: string; baseline: { name: string; commit: string } };
+
 /**
- * What a release reads from the history, once, with the fixer's own git reads (grafts and replace refs ignored, any
+ * What a release reads from the history, with the fixer's own git reads (grafts and replace refs ignored, any
  * `error:` line from describe a failure): the latest `v*` tag below HEAD, from which the release bumps its version,
- * and, unless canary, the CHANGELOG step's baseline ({@link baselineOf}) with the commit it names. A non-canary
- * release refuses a shallow clone first. scripts/release.ts calls it before it changes the working tree, so that these
- * reads stop the release there, not after the version rewrite; it then passes `baseline.commit` to the CHANGELOG step
- * as `since`, so that the step diffs from the commit checked here even if a tag or `refs/clog` moves in between. The
- * step itself still reads the baseline's blobs and diffs after the version rewrite. `baseline` is undefined for a
- * canary release, which writes no CHANGELOG; a canary release in a shallow clone goes on when describe finds a tag.
+ * and, unless canary, the CHANGELOG step's baseline ({@link baselineOf}) as a commit ID. A non-canary release refuses
+ * a shallow clone first. Each ref is resolved once, as that exact ref, to a commit ID, and the choice is made on those
+ * IDs: the tag describe names as `refs/tags/<name>` (never a bare name, which a same-named branch or `refs/<name>`
+ * would answer), and `refs/clog` as the commit its ancestry check read. Then the inputs are read again (describe, the
+ * tag, `refs/clog`): if any changed during the selection (a tag pruned, `--pin` run), it throws rather than take
+ * another object. A known limit: a tag moved to another commit under the same name between describe and its first
+ * resolve is taken at the commit it was moved to, since describe names it again and the tag then holds still.
+ * scripts/release.ts calls it before it changes the working tree, so that these reads stop the release there, not
+ * after the version rewrite; it then passes `baseline.commit` to the CHANGELOG step as `since`, so that the step
+ * diffs from the commit checked here even if a ref moves later. The step itself still reads the baseline's blobs and
+ * diffs after the version rewrite. A canary release writes no CHANGELOG, so it reads no baseline; in a shallow clone
+ * it goes on when describe finds a tag.
  */
-export async function releaseBaseline(
-	repoRoot: string,
-	options: { canary: boolean },
-): Promise<{ versionTag: string; baseline?: { name: string; commit: string } }> {
+export async function releaseBaseline(repoRoot: string, options: { canary: boolean }): Promise<ReleaseHistory> {
 	if (!options.canary) await refuseShallowHistory(repoRoot);
 	const versionTag = await latestTag(repoRoot, "HEAD");
 	if (!versionTag) {
@@ -1478,10 +1510,41 @@ export async function releaseBaseline(
 				: `no v* tag below HEAD in ${repoRoot}: the release bumps its version from one`,
 		);
 	}
-	if (options.canary) return { versionTag };
-	const name = await baselineOf(repoRoot, versionTag);
-	const commit = (await git(["rev-parse", "--verify", `${name}^{commit}`], repoRoot)).trim();
-	return { versionTag, baseline: { name, commit } };
+	if (options.canary) return { kind: "canary", versionTag };
+	const tagCommit = await tagCommitOf(repoRoot, versionTag);
+	const clogCommit = await changelogBaselineCommit(repoRoot);
+	const baseline = (await baselineOf(repoRoot, { name: versionTag, commit: tagCommit }, clogCommit)) ?? {
+		name: versionTag,
+		commit: tagCommit,
+	};
+	// The same reads again: the selection stands only if no input changed while it was made.
+	const changed: string[] = [];
+	const describedAgain = await latestTag(repoRoot, "HEAD");
+	if (describedAgain !== versionTag)
+		changed.push(`git describe answered ${versionTag}, then ${describedAgain || "no tag"}`);
+	const tagAgain = await tagCommitOf(repoRoot, versionTag).catch(() => "gone");
+	if (tagAgain !== tagCommit) changed.push(`refs/tags/${versionTag} was ${tagCommit}, then ${tagAgain}`);
+	const clogAgain = await changelogBaselineCommit(repoRoot);
+	if (clogAgain !== clogCommit) {
+		changed.push(`${CHANGELOG_BASELINE_REF} was ${clogCommit ?? "absent"}, then ${clogAgain ?? "absent"}`);
+	}
+	if (changed.length > 0) {
+		throw new Error(
+			`a ref changed while the release read its CHANGELOG baseline (${changed.join("; ")}): nothing is changed yet; run the release again`,
+		);
+	}
+	return { kind: "release", versionTag, baseline };
+}
+
+/** The commit the exact ref `refs/tags/<name>` names, `name` being the tag describe just named; throws when it is gone. */
+async function tagCommitOf(repoRoot: string, name: string): Promise<string> {
+	const commit = await refCommit(repoRoot, `refs/tags/${name}`);
+	if (!commit) {
+		throw new Error(
+			`git describe named ${name}, but refs/tags/${name} names no commit now: a ref changed while the CHANGELOG baseline was read; nothing is changed yet; run again`,
+		);
+	}
+	return commit;
 }
 
 /**
@@ -1496,20 +1559,38 @@ export async function releaseBaseline(
  * any local tag not on the remote — a lightweight `clog` tag would vanish. A
  * non-tag ref is never touched by tag pruning and stays invisible to
  * `git describe --tags`.
+ *
+ * It returns the baseline's name, for messages, and the commit its choice checked, which the plain run reads every
+ * blob and diff from: the name is never resolved again, so `refs/<name>` or a ref changed later cannot answer for it.
+ * A `since` the caller passes is both.
  */
-async function resolveSince(repoRoot: string, since: string | undefined, head: string): Promise<string> {
-	if (since) return since;
+async function resolveSince(
+	repoRoot: string,
+	since: string | undefined,
+	head: string,
+): Promise<{ name: string; commit: string }> {
+	if (since) return { name: since, commit: since };
 	await refuseShallowHistory(repoRoot);
-	return baselineOf(repoRoot, await latestTag(repoRoot, head));
+	const versionTag = await latestTag(repoRoot, head);
+	const tag = versionTag ? { name: versionTag, commit: await tagCommitOf(repoRoot, versionTag) } : undefined;
+	return (await baselineOf(repoRoot, tag, await changelogBaselineCommit(repoRoot))) ?? { name: "", commit: "" };
 }
 
-/** {@link resolveSince}'s choice between `versionTag` (the latest `v*` tag, or "") and the `clog` baseline. */
-async function baselineOf(repoRoot: string, versionTag: string): Promise<string> {
-	const baseline = await changelogBaselineCommit(repoRoot);
-	if (!baseline) return versionTag;
-	if (!versionTag) return CHANGELOG_BASELINE_REF;
-	const versionTagIsNewer = await descendsFrom(repoRoot, baseline, versionTag);
-	return versionTagIsNewer ? versionTag : CHANGELOG_BASELINE_REF;
+/**
+ * {@link resolveSince}'s choice between the latest `v*` tag (`tag`, resolved to its commit) and the `clog` baseline
+ * (`clogCommit`, the commit `refs/clog` named when read, peeled through any annotated tag), as the chosen name and
+ * commit, or undefined when there is neither. The choice is made on the IDs passed in, so it returns exactly the
+ * commit it checked.
+ */
+async function baselineOf(
+	repoRoot: string,
+	tag: { name: string; commit: string } | undefined,
+	clogCommit: string | undefined,
+): Promise<{ name: string; commit: string } | undefined> {
+	const clog = clogCommit ? { name: CHANGELOG_BASELINE_REF, commit: clogCommit } : undefined;
+	if (!clog || !tag) return tag ?? clog;
+	const versionTagIsNewer = await descendsFrom(repoRoot, clog.commit, tag.commit);
+	return versionTagIsNewer ? tag : clog;
 }
 
 /**
@@ -1901,11 +1982,12 @@ async function releasedFileDiff(
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const source = await changelogSource(repoRoot, options.commit);
-	const since = await resolveSince(repoRoot, options.since, source.head);
+	// The baseline's name for the messages; its commit, the one the choice checked, for every read.
+	const baseline = await resolveSince(repoRoot, options.since, source.head);
 	const paths = [...source.contents.keys()];
 	const addedItemLines = options.recover
 		? new Map<string, Set<number>>()
-		: await promotableAddedItemLines(repoRoot, source, since);
+		: await promotableAddedItemLines(repoRoot, source, baseline.commit);
 	const historicalRecoveryByPath = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths)
 		: new Map<string, HistoricalReleaseRecovery>();
@@ -2087,7 +2169,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		for (const { absolutePath, content } of writes) await Bun.write(absolutePath, content);
 	}
 
-	return { since, changedFiles, release: releaseSummary, output };
+	return { since: baseline.name, changedFiles, release: releaseSummary, output };
 }
 
 /** Add each item of `section` to `counts` by its {@link categorizedKey}; an item above any category heading has category `""`. */
