@@ -5,6 +5,7 @@
 ### Fixed
 
 - OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models, which OpenAI rejects with "not supported with the Responses API" ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
+- OpenAI discovery no longer lists the Chat-Completions-only audio models (`gpt-audio`, `gpt-audio-mini` and their snapshots) as Responses models; OpenAI rejects them there with "not supported with the Responses API" ([#23548](https://github.com/can1357/oh-my-pi/pull/23548) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.18.6] - 2026-11-09
 
