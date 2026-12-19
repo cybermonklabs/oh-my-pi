@@ -538,6 +538,7 @@ export function resolveUnservedSelectorChain(args: {
 	let context: RetryFallbackResolutionContext;
 	let primary: string;
 	let primaryModel: Model | undefined;
+	let primaryThinkingLevel: ConfiguredThinkingLevel | undefined;
 	let refused: Model | undefined;
 	let chainKey: string | undefined;
 	if (role) {
@@ -545,15 +546,17 @@ export function resolveUnservedSelectorChain(args: {
 		if (first === undefined) return undefined;
 		context = roleChainContext(settings, modelRegistry, role.name, roleLookup);
 		primary = first;
-		primaryModel = parse(first).model;
-		if (!primaryModel && disabled !== undefined) {
+		let parsedPrimary = parse(first);
+		if (!parsedPrimary.model && disabled !== undefined) {
 			const off = disabledProviderIds(settings);
-			primaryModel = parseModelPattern(
+			parsedPrimary = parseModelPattern(
 				first,
 				modelRegistry.getAll().filter(model => off.has(model.provider)),
 				preferences,
-			).model;
+			);
 		}
+		primaryModel = parsedPrimary.model;
+		if (parsedPrimary.explicitThinkingLevel) primaryThinkingLevel = parsedPrimary.thinkingLevel;
 		chainKey = resolveRetryFallbackChainKey(context, first, primaryModel, role.name);
 		for (const pattern of role.patterns) {
 			refused = refusedSwapMatch(pattern, catalog, preferences, credentials);
@@ -568,11 +571,12 @@ export function resolveUnservedSelectorChain(args: {
 		chainKey = resolveRetryFallbackChainKey(context, selector, keyless, "default");
 	}
 	if (!chainKey) return undefined;
-	const level = parseModelString(primary, {
-		allowMaxSuffix: true,
-		allowAutoAlias: true,
-		isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
-	})?.thinkingLevel;
+	const level =
+		parseModelString(primary, {
+			allowMaxSuffix: true,
+			allowAutoAlias: true,
+			isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+		})?.thinkingLevel ?? primaryThinkingLevel;
 	// An entry is named under the key it is written under: `default` for a role that takes the default chain.
 	const key = configuredRetryFallbackChainKey(cfgRetryFallbackChains.get(settings), chainKey);
 	const entries: UnservedSelectorChain["entries"] = [];

@@ -287,6 +287,22 @@ describe("a role whose every model is on a disabled provider", () => {
 			},
 		);
 
+		test.each([
+			["yml", "review", "lit-router:low"],
+			["ext", "review", "lit-router:low"],
+			["yml", "review:low", "lit-router"],
+			["ext", "review:low", "lit-router"],
+		] as const)("%s, %s with role %s: chain inherits low thinking", async (source, selector, review) => {
+			const outcome = await run(
+				{ source, args: ["--model", selector], roles: { review }, chains: { review: [sonnet] } },
+				async started => {
+					const thinking = started.session.configuredThinkingLevel();
+					return { thinking, ...(await promptOnce(started)) };
+				},
+			);
+			expect(outcome).toEqual({ ...startedOnChain(selector, sonnet, "review"), thinking: "low" });
+		});
+
 		test.each(["yml", "ext"] as const)(
 			"%s, fallback provided only by an extension: starts on that entry",
 			async source => {

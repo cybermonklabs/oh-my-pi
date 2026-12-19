@@ -1048,6 +1048,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 			});
 
+			test("a refused provider-qualified role keeps its thinking level on its chain", async () => {
+				const outcome = await onRole(`${flat.id}:low`, ["openai/gpt-5"], ({ session }) => ({
+					model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+					thinking: session.configuredThinkingLevel(),
+				}));
+				expect(outcome).toEqual({ model: "openai/gpt-5", thinking: "low" });
+			});
+
 			test("a refused role returns to its model once its provider lists it", async () => {
 				const outcome = await onRole(flat.id, [entrySelector], async ({ session, modelRegistry }) => {
 					const onFallback = await promptModels(session, "first");
