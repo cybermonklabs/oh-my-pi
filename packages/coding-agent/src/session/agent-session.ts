@@ -1146,7 +1146,7 @@ type InputAuthority = "explicit" | "own";
 interface ReleasedHold {
 	/** The queued items a refusal withheld until this release. */
 	readonly withheldBefore: ReadonlySet<AgentMessage>;
-	/** Puts the release's marks back: its run never went live, so nothing carried those items. */
+	/** Puts the release's marks back, once: its run never went live, so nothing carried those items. */
 	restore(): void;
 }
 
@@ -2135,6 +2135,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingExplicitRelease: { carryNextTurn: boolean } | undefined;
 	/** Setups of prompt runs that passed their run start's check with authority, until their run goes live. */
 	readonly #authorizedRunSetups = new Set<AbortController>();
+	/**
+	 * Explicit releases whose attempt has not started its run, with the run count at the release: an abort's in-flight
+	 * reset puts them back ({@link #resetInFlight}).
+	 */
+	readonly #outstandingReleasedHolds = new Map<ReleasedHold, number>();
 	/**
 	 * The agent's {@link Agent.onSteeringRefused}: the steering the refusal reached is withheld, and a next-run steer
 	 * ({@link #queuedMessageCohorts}, {@link #nextRunSteers}). Marked as the provider settles its submission, before
@@ -3389,6 +3394,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#resetInFlight(): void {
+		// The reset ends the brackets that keep a run of its own input (a peer's message, a job result) from starting
+		// during a setup, a stuck one included. A release whose run has not started goes back first, so no such run
+		// carries what it freed.
+		for (const [hold, epoch] of this.#outstandingReleasedHolds) {
+			if (this.#runEpoch === epoch) hold.restore();
+			else this.#outstandingReleasedHolds.delete(hold);
+		}
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
@@ -8604,10 +8616,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// waiting in the queue) releases what a refusal held back as it starts, past every check that could
 						// still block it.
 						epochAtRelease = this.#runEpoch;
-						releasedHold =
+						releasedHold = this.#trackReleasedHold(
 							request.options.afterRefusal === "explicit"
 								? this.#releaseForExplicitRequest(true)
-								: this.#releasePendingExplicitRequest();
+								: this.#releasePendingExplicitRequest(),
+						);
 						await this.#continueAgent(signal, {
 							toolChoice: request.options.toolChoice,
 							followUpWake: taggedFollowUpWake
@@ -8653,6 +8666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Released and no run started (a failed or withdrawn start): the items are held again as they were. Once a
 				// run started, what it took stays with it.
 				if (this.#runEpoch === epochAtRelease) releasedHold?.restore();
+				else if (releasedHold) this.#outstandingReleasedHolds.delete(releasedHold);
 			}
 		} catch (error) {
 			logger.warn("agent.continue failed after scheduling", {
@@ -11150,9 +11164,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const restoreYield = this.yieldQueue.releaseHeld();
 		this.#releaseWithheldQueuedMessages();
-		return {
+		let restored = false;
+		const hold: ReleasedHold = {
 			withheldBefore: new Set(cohorts.filter(([, cohort]) => cohort.withheld).map(([message]) => message)),
 			restore: () => {
+				if (restored) return;
+				restored = true;
+				this.#outstandingReleasedHolds.delete(hold);
 				// What this release took off the held items goes back on them, once each, where they still wait: no
 				// mark is added twice, and no item moves in its queue.
 				if (
@@ -11183,6 +11201,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#pendingExplicitRelease ??= pending;
 			},
 		};
+		return hold;
 	}
 
 	/**
@@ -11205,6 +11224,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#releasePendingExplicitRequest(): ReleasedHold | undefined {
 		const pending = this.#pendingExplicitRelease;
 		return pending ? this.#releaseForExplicitRequest(pending.carryNextTurn) : undefined;
+	}
+
+	/** Keeps `hold` for an abort to put back until its attempt's run starts ({@link #resetInFlight}). */
+	#trackReleasedHold(hold: ReleasedHold | undefined): ReleasedHold | undefined {
+		if (hold) this.#outstandingReleasedHolds.set(hold, this.#runEpoch);
+		return hold;
 	}
 
 	/**
@@ -15105,10 +15130,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// An explicit prompt's run releases what a refusal held back here, past every usage check of its setup, so a
 			// prompt they block starts no run and releases nothing. Not later: the setup takes the pending next-turn
 			// messages into this run before it goes live. Any exit before then puts the hold back (`finally` below).
-			releasedHold =
+			releasedHold = this.#trackReleasedHold(
 				options.authority === "explicit"
 					? this.#releaseForExplicitRequest(false)
-					: this.#releasePendingExplicitRequest();
+					: this.#releasePendingExplicitRequest(),
+			);
 
 			// Flush any pending bash messages before the new prompt
 			await this.#bash.flushPending();
@@ -15317,6 +15343,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + messages.length,
 			});
+			// An abort that finished during this setup put its release back ({@link #resetInFlight}). Only a setup that
+			// began after that abort started gets here (an older one fails its generation check): its run releases again.
+			if (releasedHold && !this.#outstandingReleasedHolds.has(releasedHold)) {
+				releasedHold = this.#trackReleasedHold(
+					options.authority === "explicit"
+						? this.#releaseForExplicitRequest(false)
+						: this.#releasePendingExplicitRequest(),
+				);
+			}
 			// Input without authority queued during the setup stays out of a run that only carries its own input.
 			if (options.authority === "own") this.#refusalHolds("own");
 			// No await separates this from the run's start, which reads the transcript these records join.
@@ -15329,6 +15364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Only this prompt's successful claim wakes steers parked on its dispatch.
 					this.#wakeDispatchLiveWaiters();
 					unstartedRun = undefined;
+					if (releasedHold) this.#outstandingReleasedHolds.delete(releasedHold);
 					releasedHold = undefined;
 					this.#authorizedRunSetups.delete(setupAbort);
 					if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);

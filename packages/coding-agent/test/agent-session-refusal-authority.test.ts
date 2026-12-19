@@ -27,6 +27,7 @@ import type {
 	ExtensionContext,
 	ExtensionFactory,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
@@ -1361,4 +1362,93 @@ describe("outside input that arrives while an explicit prompt's setup holds its 
 			}).toEqual({ first: [1, 1, 1], arrived: true });
 		},
 	);
+});
+
+describe("an abort while an explicit prompt's release is outstanding", () => {
+	const JOB_RESULT = "Job result that arrived after the abort";
+
+	/** Holds the next setup at its pre-prompt compaction, after its release, by a wait that ignores the abort. */
+	function holdSetupAfterRelease(): { reached: Promise<void>; open: () => void } {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async () => {
+			reached.resolve();
+			await gate.promise;
+		});
+		return { reached: reached.promise, open: () => gate.resolve() };
+	}
+
+	// Failure mode: the abort clears the in-flight count while the stuck setup still holds its release, so a job
+	// result's run starts and carries the released input.
+	it("keeps the released input out of a job result's run, and the next explicit prompt carries it once", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeld(h);
+		h.s.yieldQueue.register<string>("job-result", {
+			build: entries => ({
+				role: "custom",
+				customType: "job-result",
+				content: entries.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+			outside: true,
+		});
+		const setup = holdSetupAfterRelease();
+		const stuck = h.s.prompt(ENTRY, { origin: "outside" }).catch(() => false);
+		await setup.reached;
+		await h.s.abort();
+
+		const jobRunEnded = Promise.withResolvers<void>();
+		const unsubscribe = h.s.subscribe(event => {
+			if (event.type === "agent_end") jobRunEnded.resolve();
+		});
+		await h.s.yieldQueue.enqueueWithReceipt("job-result", JOB_RESULT);
+		await jobRunEnded.promise;
+		unsubscribe();
+		const jobRun = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			requests: jobRun.length,
+			job: mentions(jobRun, JOB_RESULT),
+			heldText: mentions(jobRun, HELD_TEXT),
+			heldTurn: mentions(jobRun, HELD_TURN),
+		}).toEqual({ requests: 1, job: true, heldText: false, heldTurn: false });
+
+		setup.open();
+		await stuck;
+		await h.settle();
+		expect(h.provider.requests.length).toBe(afterSeed + 1);
+		await personPrompt(h);
+		expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN])).toEqual([1, 1]);
+	});
+
+	// Failure mode: a prompt that begins while the abort finishes has its release put back by the abort's reset too,
+	// and its run then carries none of the held input.
+	it("lets a prompt begun while the abort finishes carry the held input once", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeld(h);
+		const abortReached = Promise.withResolvers<void>();
+		const abortGate = Promise.withResolvers<void>();
+		vi.spyOn(GoalRuntime.prototype, "onTaskAborted").mockImplementationOnce(async () => {
+			abortReached.resolve();
+			await abortGate.promise;
+		});
+		const aborting = h.s.abort();
+		await abortReached.promise;
+		const setup = holdSetupAfterRelease();
+		const person = h.s.prompt(PERSON, { origin: "outside" });
+		await setup.reached;
+		abortGate.resolve();
+		await aborting;
+		setup.open();
+		await person;
+		await h.settle();
+		const fresh = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			requests: fresh.length,
+			first: [PERSON, HELD_TEXT, HELD_TURN].map(text => (fresh[0] ?? "").split(text).length - 1),
+		}).toEqual({ requests: 1, first: [1, 1, 1] });
+	});
 });
