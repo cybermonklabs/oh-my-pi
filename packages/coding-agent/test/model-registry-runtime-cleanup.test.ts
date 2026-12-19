@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import { type AssistantMessageEventStream, clearCustomApis, getCustomApi } from "@oh-my-pi/pi-ai";
+import { type AssistantMessageEventStream, clearCustomApis, type FetchImpl, getCustomApi } from "@oh-my-pi/pi-ai";
 import { getOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -181,6 +181,103 @@ describe("ModelRegistry runtime source cleanup", () => {
 		expect(registry.getAvailable().some(model => model.provider === provider && model.id === cachedModel.id)).toBe(
 			true,
 		);
+	});
+
+	describe("a credential-scoped provider that an extension moves", () => {
+		const provider = "opencode-go";
+		const apiKey = "opencode-go-test-key";
+		const gateway = "https://go-gateway.example/v1";
+		const accountModel = (id: string) =>
+			buildModel({
+				id,
+				name: id,
+				api: "openai-responses",
+				provider,
+				baseUrl: "https://opencode.ai/zen/go/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 16_384,
+			});
+
+		for (const moved of [false, true]) {
+			test(`a list fetch still running when it ${moved ? "moves lands nothing" : "stays lands its list"}`, async () => {
+				using tempDir = TempDir.createSync("@omp-model-registry-move-race-");
+				authStorage.keys.setRuntime(provider, apiKey);
+				const reached = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<void>();
+				const fetch: FetchImpl = async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "opencode.ai") throw new Error(`Unexpected request: ${url}`);
+					reached.resolve();
+					await answer.promise;
+					return Response.json({
+						data: [{ id: "old-endpoint-model", object: "model", created: 0, owned_by: "x" }],
+					});
+				};
+				const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch });
+				await registry.hydrateCredentialScopedModelCaches();
+				const pass = registry.refreshProvider(provider, "online");
+				await reached.promise;
+				if (moved) registry.registerProvider(provider, { baseUrl: gateway }, sourceId);
+				answer.resolve();
+				await pass;
+				// Unmoved, the answer lands, so the moved case can tell the answer was dropped.
+				expect(registry.find(provider, "old-endpoint-model") !== undefined).toBe(!moved);
+			});
+		}
+
+		test("a pass that another provider holds open does not land its old list after the move", async () => {
+			using tempDir = TempDir.createSync("@omp-model-registry-move-held-");
+			const modelsPath = tempDir.join("models.json");
+			const cachedModel = accountModel("cached-credential-model");
+			authStorage.keys.setRuntime(provider, apiKey);
+			writeModelCache(
+				resolveModelCacheProviderId(provider, { apiKey }),
+				Date.now(),
+				[cachedModel],
+				true,
+				"",
+				tempDir.join("models.db"),
+			);
+			const held = "https://held.example/v1";
+			await fs.writeFile(
+				modelsPath,
+				JSON.stringify({ providers: { openai: { baseUrl: held, ["api" + "Key"]: "held-key" } } }),
+			);
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const fetch: FetchImpl = async input => {
+				if (String(input).startsWith(held)) {
+					started.resolve();
+					await release.promise;
+					return Response.json({ data: [] });
+				}
+				return Response.json({});
+			};
+			try {
+				const registry = new ModelRegistry(authStorage, modelsPath, { fetch });
+				await registry.hydrateCredentialScopedModelCaches();
+				expect(registry.find(provider, cachedModel.id)).toBeDefined();
+				const pass = registry.refreshDiscoverableProviders([provider, "openai"], "online");
+				await Promise.race([
+					started.promise,
+					pass.then(() => {
+						throw new Error("the held discovery did not start");
+					}),
+				]);
+				expect(registry.getProviderDiscoveryState(provider)?.source).toBe("cache");
+				registry.registerProvider(provider, { baseUrl: gateway }, sourceId);
+				expect(registry.find(provider, cachedModel.id)).toBeUndefined();
+				release.resolve();
+				await pass;
+				expect(registry.find(provider, cachedModel.id)).toBeUndefined();
+			} finally {
+				release.resolve();
+			}
+		});
 	});
 
 	test("extension rebinding discards discoveries removed from the model config", async () => {

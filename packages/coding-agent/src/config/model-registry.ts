@@ -5150,12 +5150,13 @@ export class ModelRegistry {
 
 	/**
 	 * What answers for a provider's roster: its extension's own `fetchDynamicModels` (a runtime model
-	 * manager), else the endpoint and key it takes its roster from, else (undefined) its vendor's catalog.
+	 * manager), else the endpoint and key it takes its roster from, or the endpoint of a credential-scoped
+	 * provider's account roster, else (undefined) its vendor's catalog.
 	 */
 	#discoveryOwner(providerId: string): { manager: unknown; endpoint: string | undefined } {
 		return {
 			manager: this.#runtimeModelManagers.get(providerId),
-			endpoint: this.#endpointRosterIdentity(providerId),
+			endpoint: this.#endpointRosterIdentity(providerId) ?? this.#accountRosterIdentity(providerId),
 		};
 	}
 
