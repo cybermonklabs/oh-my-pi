@@ -14,23 +14,57 @@ const fixture = path.join(import.meta.dir, "test-preload.fixture.ts");
 const FIXTURE_TIMEOUT_MS = 60_000;
 /**
  * Each case's own deadline for the fixture's run: its timeout, and time for the child to start and
- * to exit. At the deadline the case ends the child's whole process group: Bun's own cleanup at a
- * case's timeout sends the child one SIGTERM, which a child that ignores it outlives, and it does not
- * reach a descendant that keeps the child's pipes open after the child exits.
+ * to exit. At the deadline the case ends every process of the run. Bun's own cleanup at a case's
+ * timeout sends the child one SIGTERM, which a child that ignores it outlives, and it reaches no
+ * descendant: not one that keeps the child's pipes open after the child exits, and not the native
+ * shell's or terminal's children, which start sessions of their own.
  */
 const FIXTURE_DEADLINE_MS = FIXTURE_TIMEOUT_MS + 30_000;
-/** How long the group has after SIGTERM before SIGKILL, and the pipes after SIGKILL. */
+/** How long the run's processes have after SIGTERM before SIGKILL, and the pipes after that. */
 const KILL_GRACE_MS = 2_000;
 /** A case's bound, which the deadline, the kill and the reads end well before. */
 const CASE_TIMEOUT_MS = FIXTURE_DEADLINE_MS + 30_000;
+/**
+ * The name of the token each case gives its fixture's run. Every process of the run inherits it, in
+ * any process group or session and after its parent is gone, so the case finds them all by it. The
+ * `PI_TEST_` prefix keeps it through the test preload (scripts/test-env.ts).
+ */
+const RUN_TOKEN = "PI_TEST_PRELOAD_RUN";
 
-/** Signals every process in the group `group` leads; a group with no process left is no error. */
-function signalGroup(group: number, signal: NodeJS.Signals): void {
-	try {
-		process.kill(-group, signal);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+/** The pids of the processes whose environment holds `entry` (`NAME=value`), on Linux. */
+function processesWith(entry: string): number[] {
+	if (process.platform !== "linux") return [];
+	const pids: number[] = [];
+	for (const name of fs.readdirSync("/proc")) {
+		if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+		let environ: string;
+		try {
+			environ = fs.readFileSync(`/proc/${name}/environ`, "latin1");
+		} catch {
+			continue; // gone, or another user's
+		}
+		if (`\0${environ}`.includes(`\0${entry}\0`)) pids.push(Number(name));
 	}
+	return pids;
+}
+
+/** Ends every process whose environment holds `entry`: SIGTERM, then SIGKILL until none is left. */
+async function endProcesses(entry: string): Promise<void> {
+	let signal: NodeJS.Signals = "SIGTERM";
+	for (let round = 0; round < 50; round++) {
+		const pids = processesWith(entry);
+		if (pids.length === 0) return;
+		for (const pid of pids) {
+			try {
+				process.kill(pid, signal);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+			}
+		}
+		await Bun.sleep(signal === "SIGTERM" ? KILL_GRACE_MS : 100);
+		signal = "SIGKILL";
+	}
+	throw new Error(`processes with ${entry} outlived 49 SIGKILLs: ${processesWith(entry).join(", ")}`);
 }
 
 /** Reads `stream` to its end, or what arrived before `stop` settles. */
@@ -75,24 +109,29 @@ describe("the test preload", () => {
 	it.each(roots)(
 		"marks every child a direct `bun test` in %s spawns",
 		async root => {
-			// A process group of its own, so that the deadline reaches every process the run started.
+			// The run stays in this process's group, which ts.sh's `timeout` signals; the token lets the
+			// case, and ts.sh after the unit, find the processes that leave it.
+			const token = crypto.randomUUID();
+			const entry = `${RUN_TOKEN}=${token}`;
 			const proc = Bun.spawn([process.execPath, "test", "--timeout", String(FIXTURE_TIMEOUT_MS), fixture], {
 				cwd: path.join(repoRoot, root),
-				env: { ...process.env, PI_TEST_RUNTIME: undefined },
+				env: { ...process.env, PI_TEST_RUNTIME: undefined, [RUN_TOKEN]: token },
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "pipe",
-				detached: true,
 			});
+			// The one path that signals the run's processes, which the case awaits before it returns.
+			let ending: Promise<void> | undefined;
+			const endRun = () => (ending ??= endProcesses(entry));
 			let deadline: string | undefined;
 			const reads = Promise.withResolvers<void>();
-			const timer = setTimeout(async () => {
-				deadline = `the fixture's run did not end within ${FIXTURE_DEADLINE_MS / 1000} s, so its process group was killed`;
-				signalGroup(proc.pid, "SIGTERM");
-				await Bun.sleep(KILL_GRACE_MS);
-				signalGroup(proc.pid, "SIGKILL");
-				await Bun.sleep(KILL_GRACE_MS);
-				reads.resolve();
+			const timer = setTimeout(() => {
+				deadline = `the fixture's run did not end within ${FIXTURE_DEADLINE_MS / 1000} s, so its processes were killed`;
+				// A process without the token (one that cleared its environment) may still hold a pipe.
+				void endRun()
+					.then(() => Bun.sleep(KILL_GRACE_MS))
+					.catch(() => {}) // the case's own await of endRun() reports it
+					.finally(() => reads.resolve());
 			}, FIXTURE_DEADLINE_MS);
 			let output: [string, string, number];
 			try {
@@ -104,7 +143,7 @@ describe("the test preload", () => {
 			} finally {
 				clearTimeout(timer);
 				// What the run left behind once the child exited, holding no pipe.
-				signalGroup(proc.pid, "SIGKILL");
+				await endRun();
 			}
 			const [stdout, stderr, exitCode] = output;
 			const line = `${stdout}\n${stderr}`.split("\n").find(entry => entry.startsWith("CHILD_MARKERS "));

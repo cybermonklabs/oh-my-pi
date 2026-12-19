@@ -56,14 +56,20 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	done
 }
 
+# Every process of the run inherits SC_UNIT, a token of the run's own, in any process group or session
+# and after its parent is gone; `timeout` signals only its own group, so after the run sc.py sweep
+# kills what is left by the token (a child in a session of its own, or one whose runner was killed).
 bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one `bun test`; returns its exit
-	local dir=$1 bound=$2 junit=$3 log=$4 home rc
+	local dir=$1 bound=$2 junit=$3 log=$4 home rc token left
 	shift 4
 	home=$(mktemp -d)
+	token=$(cat /proc/sys/kernel/random/uuid)
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
+		OMP_TEST_TIMEOUT="$omp_timeout" SC_UNIT="$token" ${chrome_env[@]+"${chrome_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
+	left=$(python3 "$tool/sc.py" sweep SC_UNIT "$token") || left="unknown (the sweep failed)"
+	[ "$left" = 0 ] || echo "SWEEP $log: killed $left process(es) the run left running"
 	rm -rf "${home:?}"
 	return "$rc"
 }

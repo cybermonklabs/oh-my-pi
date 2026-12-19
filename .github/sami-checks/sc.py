@@ -4,6 +4,8 @@
   sc.py plan                       GITHUB_OUTPUT lines: the commit, the rows and jobs that run, the job matrices, the controls
   sc.py shard WHO N K META WEIGHTS the pi-shell test binaries of shard N of K, one "id<TAB>path" a line
   sc.py ts-small                   the small TypeScript suites, one "unit<TAB>dir<TAB>bound<TAB>args" a line
+  sc.py sweep NAME TOKEN           kills every process whose environment holds NAME=TOKEN (what a unit left
+                                   running, in any session); prints how many it found
   sc.py libtest LOG EXIT SECS ROW UNIT WHO   one libtest binary's result (JSON on stdout)
   sc.py nextest JUNIT EXIT SECS ROW UNIT WHO one nextest run's result
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
@@ -99,6 +101,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -116,9 +119,9 @@ TS_SMALL = (
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
     # The test preload in each of the 16 test roots: a child `bun test` per root. Bun's --timeout ends
-    # only a waiting test, so each case gives its child a deadline of 90 s, then kills the child's
-    # process group (2 s after SIGTERM, SIGKILL, 2 s for the pipes): a hang of any kind in every root
-    # ends in about 16 x 94 s = 1504 s, and 1800 s leaves room for the run's start and its report.
+    # only a waiting test, so each case gives its child a deadline of 90 s, then kills every process of
+    # the run (SIGTERM, SIGKILL 2 s later, 2 s for the pipes): a hang of any kind in every root ends in
+    # about 16 x 94 s = 1504 s, and 1800 s leaves room for the run's start and its report.
     ("test-preload", ".", 1800, ["./scripts/test-preload.test.ts"]),
 )
 PI_SHELL = "pi-shell"
@@ -477,6 +480,43 @@ def cmd_plan():
 def cmd_ts_small():
     for unit, d, bound, args in TS_SMALL:
         print("\t".join([unit, d, str(bound)] + args))
+
+
+def processes_with(entry):
+    """The pids of the processes whose environment holds `entry` (b"NAME=value"), this one excluded."""
+    pids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{name}/environ", "rb") as f:
+                environ = f.read()
+        except OSError:  # gone, or another user's
+            continue
+        if b"\0" + entry + b"\0" in b"\0" + environ:
+            pids.append(int(name))
+    return pids
+
+
+def sweep(name, token):
+    """Kills every process whose environment holds NAME=TOKEN, until none is left; the count it found.
+
+    ts.sh gives each unit's `bun test` a token of its own. Every process the run starts inherits it,
+    in any process group or session and after its parent is gone, so this ends what `timeout` cannot
+    reach: a child in a session of its own, or one left when the runner itself was killed."""
+    entry, found = f"{name}={token}".encode(), set()
+    for _ in range(50):
+        pids = processes_with(entry)
+        if not pids:
+            return len(found)
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+        found.update(pids)
+        time.sleep(0.1)
+    raise RuntimeError(f"processes with {name}={token} outlived 50 SIGKILLs: {sorted(processes_with(entry))}")
 
 
 def read_weights(path, who):
@@ -6014,6 +6054,34 @@ def selftest():
                         + "/sc-findings-rust-test/rust-test.tsv")[1],
           "its line 2 is no record of a findings file: 'end\\t\u00b2'")
 
+    # The sweep: a process with the token in a session of its own, and one whose parent is gone, are
+    # killed; one without the token is not.
+    token = hashlib.sha256(os.urandom(8)).hexdigest()[:16]
+    env = {**os.environ, "SC_SWEEP_TEST": token}
+    own = subprocess.Popen(["setsid", "sleep", "60"], env=env)
+    orphan_pid = int(subprocess.run(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], env=env, capture_output=True,
+                                    text=True, check=True).stdout)
+    other = subprocess.Popen(["sleep", "60"])
+    time.sleep(0.2)
+    check("sweep: the processes that hold the token, in a session of their own or orphaned, counted",
+          sweep("SC_SWEEP_TEST", token), 2)
+    time.sleep(0.5)
+
+    def running(pid):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    check("sweep: each process with the token is gone, the one without it still runs",
+          (own.poll(), running(orphan_pid), other.poll()), (-9, False, None))
+    for pid in processes_with(f"SC_SWEEP_TEST={token}".encode()) + [other.pid]:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, 9)
+    own.wait()
+    other.wait()
+
     if fails:
         for f in fails:
             print(f"SELFTEST FAIL {f}")
@@ -6032,7 +6100,8 @@ def selftest():
           "comparison over the Rust rows' own findings (a findings file read whole, or UNKNOWN with the reason; a "
           "step that did not run told from one that wrote no file; a finding first made at a cut named though the "
           "row read FAIL at the cut before; one whose counts or place moved not named; and a row no step of which "
-          "could be read compared by its verdict and named as not compared)")
+          "could be read compared by its verdict and named as not compared), and the sweep of a unit's leftover "
+          "processes (in their own session, orphaned, and a control without the token)")
 
 
 # The docs row (docs.sh): `cargo doc --no-deps -p pi-shell` with -D rustdoc::broken_intra_doc_links,
@@ -7194,6 +7263,8 @@ def main(argv):
         cmd_shard(*a)
     elif c == "ts-small":
         cmd_ts_small()
+    elif c == "sweep":
+        print(sweep(*a))
     elif c == "libtest":
         print(json.dumps(parse_libtest(*a)))
     elif c == "nextest":
