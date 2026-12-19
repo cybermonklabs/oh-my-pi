@@ -70,6 +70,16 @@ import { isLightTheme } from "../ui/theme/service";
 /** Settings layer that supplies an effective value; see {@link Settings.getProvenance}. */
 export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "global" | "default";
 
+/** How each {@link SettingProvenance} reads in messages. */
+export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
+	env: "environment variable",
+	runtime: "session override",
+	overlay: "--config overlay",
+	project: "project config",
+	global: "global config",
+	default: "default",
+};
+
 /** Raw settings object as stored in YAML */
 export interface RawSettings {
 	[key: string]: unknown;
@@ -204,6 +214,20 @@ export function getByPath(obj: RawSettings, segments: readonly string[]): unknow
 		current = (current as Record<string, unknown>)[segment];
 	}
 	return current;
+}
+
+/**
+ * Whether `obj` sets the value at `segments`: a value, or a `null` on it or on a group above it, which unsets it.
+ * Only own keys are read, as in {@link getByPath}.
+ */
+function holdsPath(obj: RawSettings, segments: readonly string[]): boolean {
+	let current: unknown = obj;
+	for (const segment of segments) {
+		if (current === null) return true;
+		if (typeof current !== "object" || !Object.hasOwn(current, segment)) return false;
+		current = (current as Record<string, unknown>)[segment];
+	}
+	return current !== undefined;
 }
 
 /**
@@ -1364,17 +1388,28 @@ export class Settings {
 
 	/**
 	 * Layer supplying the effective value of `setting`, in merge precedence order:
-	 * runtime override → config overlay → project → global → (overlay parent) → schema default.
+	 * runtime override → config overlay → project ({@link globalShadowedBy}) → global → (overlay parent) → schema default.
 	 * A value that merges to `null` is unset and reports `"default"`.
 	 */
 	getProvenance(setting: AnySetting): SettingProvenance {
 		if (!this.isConfigured(setting)) return "default";
-		const segments = setting.segments;
-		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
-		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
-		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
-		if (getByPath(this.#global, segments) !== undefined) return "global";
+		const above = this.globalShadowedBy(setting);
+		if (above) return above;
+		if (getByPath(this.#global, setting.segments) !== undefined) return "global";
 		return this.#parent?.getProvenance(setting) ?? "default";
+	}
+
+	/**
+	 * Highest layer above the global config that holds `setting` (a value, or a `null` on it or on a
+	 * group above it, which unsets it), so a global write does not take effect here; `undefined` when
+	 * none does. Unlike {@link getProvenance}, a `null` names its layer instead of reading as the default.
+	 */
+	globalShadowedBy(setting: AnySetting): "runtime" | "overlay" | "project" | undefined {
+		const segments = setting.segments;
+		if (holdsPath(this.#overrides, segments)) return "runtime";
+		if (holdsPath(this.#configOverlay, segments)) return "overlay";
+		if (holdsPath(projectLayerForMerge(this.#project), segments)) return "project";
+		return undefined;
 	}
 
 	/**
