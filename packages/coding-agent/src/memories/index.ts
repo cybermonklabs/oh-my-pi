@@ -59,6 +59,7 @@ import {
 	clearMemoryData as clearMemoryDataInDb,
 	closeMemoryDb,
 	enqueueGlobalWatermark,
+	findThreadIdentitiesByRolloutPath,
 	heartbeatGlobalJob,
 	listStage1OutputsForGlobal,
 	type MemoryThread,
@@ -72,6 +73,7 @@ import {
 	openMemoryDb,
 	type Stage1Claim,
 	type Stage1OutputRow,
+	type ThreadIdentity,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "./storage";
@@ -454,7 +456,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 	const currentThreadId = session.sessionManager.getSessionId();
 
 	try {
-		const threads = await collectThreads(session, currentThreadId);
+		const threads = await collectThreads(session, currentThreadId, db);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
 
@@ -761,65 +763,53 @@ function markPhase2FailureWithFallback(
 }
 
 /**
+ * The coarsest timestamp step of a filesystem a session may live on (FAT
+ * records modification times in 2 s steps); it also covers a kernel's coarse
+ * file clock running behind the wall clock.
+ */
+const FILE_TIMESTAMP_STEP_MS = 2_000;
+
+/**
  * Past sessions in the current session's directory. They are read through the
  * current session's storage, where its sibling sessions live and which keeps
  * them as rows rather than files under `session.storage: sql`; stage 1 later
  * reads each claimed `rolloutPath` through the same storage.
  *
+ * A session's header changes only with its file (a move rewrites it in place),
+ * so with the memory store `db` a session whose thread row records the file's
+ * current modification time, at full precision, and size takes its id and cwd
+ * from that row (its cwd in normalized scope form); any other session has its
+ * header read. A stamp taken within {@link FILE_TIMESTAMP_STEP_MS} of the
+ * file's modification time is racy, as git calls an index entry racily clean:
+ * a same-size rewrite in that step leaves both as they were. Such a stamp is
+ * not recorded, so the next start reads that header again.
+ *
  * @internal Exported for unit-testing.
  */
-export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
+export async function collectThreads(
+	session: AgentSession,
+	currentThreadId?: string,
+	db?: Database,
+): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
 	const storage = session.sessionManager.getStorage();
 	await storage.refresh?.();
+	const rolloutPaths = storage.listFilesSync(sessionDir, "*.jsonl");
+	const known = db ? findThreadIdentitiesByRolloutPath(db, rolloutPaths) : undefined;
 	const threads: MemoryThread[] = [];
-	for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {
+	const stampTakenAtMs = Date.now();
+	for (const fullPath of rolloutPaths) {
 		let stat: SessionStorageStat;
 		try {
 			stat = storage.statSync(fullPath);
 		} catch {
 			continue;
 		}
-		let cwd = "";
-		let id = path.basename(fullPath, ".jsonl");
-		try {
-			// Bounded head read: session files can grow to hundreds of MBs, but the
-			// session header line always lives at line 1 (or line 2 after a title
-			// slot). Reading a small head slice avoids full-file read and line-split
-			// allocations on startup for every past session. If the candidate line
-			// falls on the slice boundary, fall back to a full read.
-			const HEAD_CAP = 64 * 1024;
-			let isLarge = stat.size > HEAD_CAP;
-			let fileText = isLarge
-				? (await storage.readTextSlices(fullPath, HEAD_CAP, 0))[0]
-				: await storage.readText(fullPath);
-			let lines = fileText.split(/\r?\n/);
-			let sawTitleSlot = false;
-			for (let i = 0; i < lines.length; i++) {
-				// If the slice was cut before this line terminated, fall back to full read
-				if (isLarge && i === lines.length - 1) {
-					fileText = await storage.readText(fullPath);
-					lines = fileText.split(/\r?\n/);
-					isLarge = false;
-				}
-				const line = lines[i].trim();
-				if (!line) continue;
-				const parsed = parseJsonlLenient<Record<string, unknown>>(line);
-				const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
-				if (!sawTitleSlot && header?.type === "title") {
-					sawTitleSlot = true;
-					continue;
-				}
-				if (header?.type === "session") {
-					if (typeof header.cwd === "string") cwd = header.cwd;
-					if (typeof header.id === "string") id = header.id;
-				}
-				break;
-			}
-		} catch {
-			// ignore malformed session files
-		}
-
+		const stored = known?.get(fullPath);
+		const { id, cwd } =
+			stored?.rolloutMtimeMs === stat.mtimeMs && stored.rolloutSize === stat.size
+				? stored
+				: await readSessionIdentity(storage, fullPath, stat);
 		if (currentThreadId && id === currentThreadId) continue;
 		threads.push({
 			id,
@@ -827,9 +817,58 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			rolloutPath: fullPath,
 			cwd,
 			sourceKind: "cli",
+			rolloutMtimeMs: stat.mtimeMs < stampTakenAtMs - FILE_TIMESTAMP_STEP_MS ? stat.mtimeMs : undefined,
+			rolloutSize: stat.size,
 		});
 	}
 	return threads;
+}
+
+async function readSessionIdentity(
+	storage: SessionStorage,
+	fullPath: string,
+	stat: SessionStorageStat,
+): Promise<ThreadIdentity> {
+	let cwd = "";
+	let id = path.basename(fullPath, ".jsonl");
+	try {
+		// Bounded head read: session files can grow to hundreds of MBs, but the
+		// session header line always lives at line 1 (or line 2 after a title
+		// slot). Reading a small head slice avoids full-file read and line-split
+		// allocations on startup for every past session. If the candidate line
+		// falls on the slice boundary, fall back to a full read.
+		const HEAD_CAP = 64 * 1024;
+		let isLarge = stat.size > HEAD_CAP;
+		let fileText = isLarge
+			? (await storage.readTextSlices(fullPath, HEAD_CAP, 0))[0]
+			: await storage.readText(fullPath);
+		let lines = fileText.split(/\r?\n/);
+		let sawTitleSlot = false;
+		for (let i = 0; i < lines.length; i++) {
+			// If the slice was cut before this line terminated, fall back to full read
+			if (isLarge && i === lines.length - 1) {
+				fileText = await storage.readText(fullPath);
+				lines = fileText.split(/\r?\n/);
+				isLarge = false;
+			}
+			const line = lines[i].trim();
+			if (!line) continue;
+			const parsed = parseJsonlLenient<Record<string, unknown>>(line);
+			const header = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : undefined;
+			if (!sawTitleSlot && header?.type === "title") {
+				sawTitleSlot = true;
+				continue;
+			}
+			if (header?.type === "session") {
+				if (typeof header.cwd === "string") cwd = header.cwd;
+				if (typeof header.id === "string") id = header.id;
+			}
+			break;
+		}
+	} catch {
+		// ignore malformed session files
+	}
+	return { id, cwd };
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {

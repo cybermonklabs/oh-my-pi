@@ -94,6 +94,7 @@
 - Wire failures reported only as `err.code` (`ECONNRESET`, `EPIPE`, `ECONNABORTED`, undici's `UND_ERR_SOCKET`) now carry the connection-failure distinction as well as the transient classification.
 - A wire errno no longer makes an otherwise terminal HTTP client error retriable, including when the errno is on a nested cause.
 - For a tool with `lenientArgValidation` (the flag now lives on the base `Tool` type), `validateToolArguments` keeps every argument repair but puts back any unrecognized key it deleted to reach success, so a tool that owns its refusal sees every key the model wrote instead of a silently narrowed "valid" subset (a key the null-is-absent repair drops, such as a null optional field or an unknown null-valued key inside a closed nested object, stays dropped) ([#12871](https://github.com/can1357/oh-my-pi/pull/12871) by [@sjawhar](https://github.com/sjawhar)).
+- Clearing a group of cached credential entries (a provider's sticky sessions, its cached usage reports) finds them through the cache key's index instead of reading every cached entry, and a prefix holding a character beyond U+FFFF (such as an emoji) now clears every entry that starts with it, not only the entry equal to it
 
 ## [19.4.8] - 2026-12-07
 

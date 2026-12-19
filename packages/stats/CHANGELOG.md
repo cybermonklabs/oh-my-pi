@@ -11,6 +11,7 @@
 - Discarded requests show the final error recorded by their discard marker, including errors set after the request was first stored.
 - A session holding an entry nested more than about 40,000 levels deep (a tool's `details` or arguments, say) no longer makes the trace's span drawer and the request detail answer HTTP 500 with `Maximum call stack size exceeded`; the trace shows the head of such a tool call's arguments and the tools dashboard counts their characters, where both were left out. A Spotlight experiment session's tool call whose arguments nest more than about 25,000 levels deep no longer fails its ingest
 - The dashboard's JSON views (the span drawer's raw entry and copy button, the request drawer's payloads) show an entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown instead of failing to render; a shallower entry is indented as before
+- `omp stats` writes its one-time cost and agent-type repairs a batch of rows per statement instead of one statement per message or session, and syncing a Spotlight session's needed lines finds each tool call through an index instead of reading every stored needed-lines row
 
 ## [19.4.1] - 2026-12-01
 

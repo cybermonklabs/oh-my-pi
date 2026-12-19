@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `startBackgroundSqliteSteps`, which runs background work on a SQLite store in steps that never wait on another connection's lock: a read with no write lock decides whether work remains, each step takes the write lock without waiting and tries again a second later while another connection holds a lock, and a failure other than a busy store is logged once and stops the work. Known limit: the steps run on the event loop, and their commits can stall it, mostly in WAL checkpoints, about 3 s at worst on a heavily loaded host
+- Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
 - Added `getPrivateTempDir(prefix, uid)` for an account-specific directory under the OS temp directory.
 - Added `@oh-my-pi/pi-utils/entry-patches` for transcript patch validation, whole-file application and cross-window replay, including duplicate target ids and records read before their targets.
 - Added `readFileRange` for positioned reads through one held file descriptor and a bounded `limit` option for `stringifyJsonIteratively`.

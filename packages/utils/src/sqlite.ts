@@ -811,6 +811,114 @@ export function isSqliteBusyError(err: unknown): boolean {
 	return typeof code === "string" && code.startsWith("SQLITE_BUSY");
 }
 
+/** Delay before a background step that met another connection's write lock tries again. */
+const BACKGROUND_STEP_BUSY_RETRY_MS = 1000;
+
+/** Background work on a SQLite store that {@link startBackgroundSqliteSteps} runs. */
+export interface BackgroundSqliteSteps {
+	/** Stops the work; a later start resumes it. */
+	stop(): void;
+	/** @internal Runs the remaining steps now, for tests and measurements. */
+	runToEnd(): void;
+}
+
+/**
+ * Runs background work on a SQLite store in steps on the event loop, all under one lock discipline. Each tick runs
+ * with the connection's busy timeout at 0, restored afterwards, so it never waits on another connection:
+ * - It first calls `hasWork()`, which reads with no transaction. When it returns false the work is done and no lock
+ *   is taken.
+ * - Otherwise `step()` runs in a write transaction (`BEGIN IMMEDIATE`) and returns whether work remains. `step` reads
+ *   again under the lock and returns false when another process finished the work meanwhile.
+ * - While another connection holds a lock the tick tries again {@link BACKGROUND_STEP_BUSY_RETRY_MS} later. Any other
+ *   failure is logged once and stops the work until a later start.
+ *
+ * `onDone` runs once the work is finished. The timers never keep the process alive.
+ */
+export function startBackgroundSqliteSteps(options: {
+	db: Database;
+	label: string;
+	hasWork: () => boolean;
+	step: () => boolean;
+	onDone?: () => void;
+}): BackgroundSqliteSteps {
+	let timer: NodeJS.Timeout | undefined;
+	let stopped = false;
+	const schedule = (delayMs: number): void => {
+		timer = setTimeout(tick, delayMs).unref();
+	};
+	const tick = (): void => {
+		timer = undefined;
+		if (stopped) return;
+		let more: boolean;
+		try {
+			more = withoutWaiting(options.db, () => options.hasWork() && options.db.transaction(options.step).immediate());
+		} catch (error) {
+			if (isSqliteBusyError(error)) {
+				schedule(BACKGROUND_STEP_BUSY_RETRY_MS);
+				return;
+			}
+			stopped = true;
+			logger.warn(`${options.label} paused`, { error: String(error) });
+			return;
+		}
+		if (more) {
+			schedule(0);
+			return;
+		}
+		stopped = true;
+		options.onDone?.();
+	};
+	schedule(0);
+	return {
+		stop() {
+			stopped = true;
+			clearTimeout(timer);
+			timer = undefined;
+		},
+		runToEnd() {
+			while (timer !== undefined) {
+				clearTimeout(timer);
+				tick();
+			}
+		},
+	};
+}
+
+/**
+ * Runs `fn` in a write transaction that takes the lock without waiting, for work that only speeds reads and that a
+ * later open can do instead, such as making an index. While another connection holds a lock, or when the store cannot
+ * be written at all (a read-only file), it returns false and has done nothing; any other error is thrown.
+ */
+export function writeIfUnlocked(db: Database, fn: () => void): boolean {
+	try {
+		withoutWaiting(db, () => db.transaction(fn).immediate());
+		return true;
+	} catch (error) {
+		if (isSqliteBusyError(error) || isSqliteReadOnlyFamilyError(error)) return false;
+		throw error;
+	}
+}
+
+/**
+ * The whole `SQLITE_READONLY` family: unlike {@link isSqliteReadOnlyError}, also the extended codes a store that
+ * cannot be written gives, such as `SQLITE_READONLY_CANTINIT` for a read-only WAL store.
+ */
+function isSqliteReadOnlyFamilyError(err: unknown): boolean {
+	if (err === null || typeof err !== "object" || !("code" in err)) return false;
+	const code = err.code;
+	return typeof code === "string" && code.startsWith("SQLITE_READONLY");
+}
+
+function withoutWaiting<T>(db: Database, fn: () => T): T {
+	const { timeout } = db.query("PRAGMA busy_timeout").get() as { timeout: number };
+	db.run("PRAGMA busy_timeout = 0");
+	try {
+		return fn();
+	} finally {
+		db.run(`PRAGMA busy_timeout = ${timeout}`);
+	}
+}
+
 /** The base `SQLITE_READONLY` that `PRAGMA query_only` gives a statement that would write. */
 function isSqliteReadOnlyError(err: unknown): boolean {
 	return err !== null && typeof err === "object" && "code" in err && err.code === "SQLITE_READONLY";

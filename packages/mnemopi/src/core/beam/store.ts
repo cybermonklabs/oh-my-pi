@@ -1,6 +1,6 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { transaction } from "../../db";
+import { immediateTransaction, transaction } from "../../db";
 import { toUtcIso } from "../../util/datetime";
 import { generateId } from "../../util/ids";
 import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, embed, embeddingsDisabled } from "../embeddings";
@@ -19,6 +19,7 @@ import {
 	vecAvailable,
 	vecInsert,
 } from "./helpers";
+import { workingContentHash } from "./schema";
 import type {
 	BeamEvent,
 	BeamMemoryState,
@@ -162,9 +163,25 @@ function invalidateCaches(beam: BeamMemoryState): void {
 	beam.caches.queryCache?.invalidate();
 }
 
-function findDuplicate(beam: BeamMemoryState, content: string): string | null {
-	using statement = beam.db.prepare("SELECT id FROM working_memory WHERE content = ? AND session_id = ? LIMIT 1");
-	const row = statement.get(content, beam.sessionId) as { id: string } | null;
+/**
+ * The oldest row of this session holding exactly `content`, found through `(session_id,
+ * content_hash)`. Rows with a NULL hash (ones an older release wrote) are compared too, and
+ * `content` itself is compared, so a hash collision never matches. The two lookups are a
+ * UNION ALL: as one OR, the planner reads every row of the session through `idx_wm_session`.
+ */
+function findDuplicate(beam: BeamMemoryState, content: string, contentHash: string | null): string | null {
+	using statement = beam.db.prepare(`
+		SELECT id FROM (
+			SELECT rowid AS position, id FROM working_memory
+			WHERE session_id = ?1 AND content_hash = ?2 AND content = ?3
+			UNION ALL
+			SELECT rowid AS position, id FROM working_memory
+			WHERE session_id = ?1 AND content_hash IS NULL AND content = ?3
+		)
+		ORDER BY position
+		LIMIT 1
+	`);
+	const row = statement.get(beam.sessionId, contentHash, content) as { id: string } | null;
 	return row?.id ?? null;
 }
 
@@ -243,14 +260,16 @@ function purgeWorkingMemoryArtifacts(db: BeamMemoryState["db"], ids: readonly st
  * decimal text because it can exceed 2^53. Only string ids reach
  * `purgeWorkingMemoryArtifacts`. The `wm_ad` trigger removes a search entry by
  * id, which cannot match a NULL id, so for each trimmed row with no id the trim
- * removes one `fts_working` entry with no id and the same text.
+ * removes one `fts_working` entry with no id and the same text. The trim reads and then deletes, so it takes the
+ * write lock as it begins: another process's memory saved between the two would otherwise fail the delete with
+ * `database is locked`.
  */
 function trimWorkingMemory(beam: BeamMemoryState): void {
 	const limit = beam.config.workingMemoryLimit;
 	if (!Number.isFinite(limit) || limit <= 0) return;
 	const ttlHours = beam.config.workingMemoryTtlHours;
 	const cutoff = toUtcIso(new Date(Date.now() - ttlHours * 3_600_000));
-	transaction(beam.db, () => {
+	immediateTransaction(beam.db, () => {
 		using selectStatement = beam.db.prepare(`
 			SELECT CAST(rowid AS TEXT) AS row_key, id,
 				CASE WHEN id IS NULL THEN COALESCE(embed_text, content) END AS unkeyed_text
@@ -494,10 +513,18 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 		}
 	};
 
-	// Stop at the first row whose stamped model differs from the active one
-	// (NULL/unstamped counts as a mismatch via `IS NOT`).
-	const mismatch = beam.db.query("SELECT 1 FROM memory_embeddings WHERE model IS NOT ? LIMIT 1").get(active);
-	if (mismatch) {
+	// Stop at the first row whose stamped model differs from the active one; NULL/unstamped counts
+	// as a mismatch. `model IS NOT ?` cannot use an index, so it is asked as its three parts: a model
+	// sorting before the active one, one sorting after it, and NULL, each a search of
+	// idx_mem_emb_model.
+	const { mismatch } = beam.db
+		.query(`
+			SELECT EXISTS (SELECT 1 FROM memory_embeddings WHERE model < ?1)
+				OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model > ?1)
+				OR EXISTS (SELECT 1 FROM memory_embeddings WHERE model IS NULL) AS mismatch
+		`)
+		.get(active) as { mismatch: number };
+	if (mismatch === 1) {
 		// Replace stored vectors only once the whole corpus embeds under the new model. A missing key,
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
 		const migrate = async (): Promise<void> => {
@@ -662,7 +689,8 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 	const metadata = options.metadata ?? null;
 	const embedText = embeddingText(content, options);
 
-	const existingId = findDuplicate(beam, content);
+	const contentHash = workingContentHash(content);
+	const existingId = findDuplicate(beam, content, contentHash);
 	if (existingId !== null) {
 		beam.db.run(
 			`
@@ -714,13 +742,14 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 	beam.db.run(
 		`
 			INSERT INTO working_memory
-			(id, content, embed_text, source, timestamp, session_id, importance, metadata_json, valid_until, scope,
-			 author_id, author_type, channel_id, veracity, memory_type, trust_tier)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(id, content, content_hash, embed_text, source, timestamp, session_id, importance, metadata_json, valid_until,
+			 scope, author_id, author_type, channel_id, veracity, memory_type, trust_tier)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 		[
 			memoryId,
 			content,
+			contentHash,
 			storedEmbeddingText(content, embedText),
 			source,
 			timestamp,
@@ -775,12 +804,14 @@ export function rememberBatch(
 	const defaultScope = options.scope ?? "session";
 	const trustTier = normalizeTrustTier(options.trustTier ?? "IMPORTED", "imported");
 
-	transaction(beam.db, () => {
+	// The working-memory trim inside joins this transaction, and an empty batch writes nothing before it, so the
+	// transaction takes the write lock as it begins, as the trim's own does.
+	immediateTransaction(beam.db, () => {
 		using statement = beam.db.prepare(`
 			INSERT INTO working_memory
-			(id, content, embed_text, source, timestamp, session_id, importance, metadata_json,
+			(id, content, content_hash, embed_text, source, timestamp, session_id, importance, metadata_json,
 			 author_id, author_type, channel_id, memory_type, veracity, trust_tier, scope)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`);
 		for (const item of items) {
 			const itemTimestamp = item.timestamp ?? timestamp;
@@ -797,6 +828,7 @@ export function rememberBatch(
 			statement.run(
 				memoryId,
 				item.content,
+				workingContentHash(item.content),
 				storedEmbeddingText(item.content, embedText),
 				source,
 				itemTimestamp,
@@ -871,12 +903,18 @@ export function invalidate(beam: BeamMemoryState, memoryId: string, replacementI
 		if (working.changes > 0) {
 			// Retire episodic summaries built from this source: they still carry its text. Siblings
 			// covered by the same summary stay recallable via their (consolidated, never TTL-trimmed)
-			// working rows.
+			// working rows. `episodic_summary_sources` holds each entry of every comma-separated
+			// `summary_of`, empty ones included, so it finds the summaries that list this id through an
+			// index; `instr` keeps the exact entry match. An id that itself holds a comma is found
+			// through its first non-empty entry, and an id with none ("" or only commas) through the
+			// empty entry its match needs.
+			const entry = memoryId.split(",").find(part => part.length > 0) ?? "";
 			beam.db.run(
 				`UPDATE episodic_memory SET valid_until = ?, superseded_by = ?
-				 WHERE (session_id = ? OR scope = 'global')
+				 WHERE id IN (SELECT summary_id FROM episodic_summary_sources WHERE source_id = ?)
+				   AND (session_id = ? OR scope = 'global')
 				   AND instr(',' || summary_of || ',', ',' || ? || ',') > 0`,
-				[now, replacementId, beam.sessionId, memoryId],
+				[now, replacementId, entry, beam.sessionId, memoryId],
 			);
 			return true;
 		}
@@ -925,8 +963,8 @@ export function updateWorking(
 	const assignments: string[] = [];
 	const params: SQLQueryBindings[] = [];
 	if (content !== null) {
-		assignments.push("content = ?", "embed_text = NULL");
-		params.push(content);
+		assignments.push("content = ?", "content_hash = ?", "embed_text = NULL");
+		params.push(content, workingContentHash(content));
 	}
 	if (importance !== null) {
 		assignments.push("importance = ?");
@@ -1137,18 +1175,20 @@ export function importFromDict(beam: BeamMemoryState, data: Record<string, unkno
 			} else {
 				stats.working_memory.inserted++;
 			}
+			const content = sqlBinding(item.content, "");
 			db.run(
 				`
 				INSERT INTO working_memory
-				(id, content, source, timestamp, session_id, importance, metadata_json,
+				(id, content, content_hash, source, timestamp, session_id, importance, metadata_json,
 				 valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
 				 veracity, consolidated_at, memory_type, embed_text, author_id, author_type, channel_id,
 				 trust_tier, event_date, event_date_precision, temporal_tags)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`,
 				[
 					id,
-					sqlBinding(item.content, ""),
+					content,
+					workingContentHash(content),
 					sqlBinding(item.source, null),
 					sqlBinding(item.timestamp, null),
 					sqlBinding(item.session_id, "default"),
