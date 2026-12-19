@@ -195,6 +195,41 @@ describe("memories/storage", () => {
 		closeMemoryDb(db);
 	});
 
+	// If this regresses, a claim with nothing to claim waits on another process's write past its busy
+	// timeout and throws the busy error.
+	test("claimStage1Jobs with nothing to claim returns at once while another process holds the write lock", async () => {
+		const db = openMemoryDb(dbPath);
+		const nowSec = 1_800_000_000;
+		upsertThreads(db, [
+			{
+				id: "still-active",
+				updatedAt: nowSec - 60,
+				rolloutPath: "/tmp/active.jsonl",
+				cwd: "/repo",
+				sourceKind: "cli",
+			},
+		]);
+		// The writer below holds the lock past this timeout, so a claim that waits for it fails.
+		db.exec("PRAGMA busy_timeout = 200");
+		const writer = await holdWriteLock(dbPath, 1_000);
+		try {
+			const claims = claimStage1Jobs(db, {
+				nowSec,
+				threadScanLimit: 100,
+				maxRolloutsPerStartup: 10,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 12,
+				leaseSeconds: 120,
+				runningConcurrencyCap: 8,
+				workerId: "test-worker",
+			});
+			expect(claims).toEqual([]);
+		} finally {
+			await writer.released;
+			closeMemoryDb(db);
+		}
+	});
+
 	// If this regresses, of two processes that open a store made before the file stamps at once,
 	// the second fails with "duplicate column name" and its memory start aborts.
 	test("openMemoryDb migrates an older store that another process migrates at the same time", () => {

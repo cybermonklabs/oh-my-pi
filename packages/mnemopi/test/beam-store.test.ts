@@ -25,7 +25,7 @@ import {
 import type { BeamEvent, BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
-import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { openDatabase, transaction } from "@oh-my-pi/pi-mnemopi/db";
 import { logger } from "@oh-my-pi/pi-utils";
 
 const states: BeamMemoryState[] = [];
@@ -871,6 +871,60 @@ describe("fact-id read path (issue #4725)", () => {
 		expect(forgetWorking(beam, "fact-missing")).toBe(false);
 		expect(forgetWorking(beam, "shared-id")).toBe(true);
 		expect(get(beam, "shared-id")?.memory_store).toBe("fact");
+	});
+});
+
+describe("a fact stored again", () => {
+	// If this regresses, storing a fact id again leaves postings in the full-text indexes of `facts`
+	// for text its row no longer holds: FTS5's integrity check fails, and a search of either index
+	// finds the fact by words it no longer holds.
+	it("keeps both full-text indexes of facts in step with the stored row", () => {
+		const beam = makeState();
+		const graph = new EpisodicGraph({ db: beam.db, dbPath: ":memory:" });
+		const fact = {
+			id: "fact_mem-1_0",
+			subject: "service",
+			predicate: "uses",
+			object: "amber lantern",
+			timestamp: "2026-05-30T00:00:00.000Z",
+			confidence: 0.9,
+		};
+		graph.storeFact(fact, "mem-1", beam.sessionId);
+		graph.storeFact({ ...fact, object: "violet kettle" }, "mem-1", beam.sessionId);
+
+		const { rowid } = beam.db.query("SELECT rowid FROM facts WHERE fact_id = ?").get(fact.id) as { rowid: number };
+		for (const index of ["fts_facts", "fts_facts_trigram"]) {
+			expect(() => beam.db.run(`INSERT INTO ${index}(${index}, rank) VALUES ('integrity-check', 1)`)).not.toThrow();
+			const matches = (phrase: string): number[] =>
+				(beam.db.query(`SELECT rowid FROM ${index} WHERE ${index} MATCH ?`).all(phrase) as { rowid: number }[]).map(
+					row => row.rowid,
+				);
+			expect(matches('"amber"')).toEqual([]);
+			expect(matches('"violet"')).toEqual([rowid]);
+		}
+	});
+
+	// If this regresses, a store of a fact that fails inside a caller's transaction, which goes on
+	// and commits, has deleted the fact it was to replace.
+	it("keeps the stored fact when storing it again fails inside a caller's transaction", () => {
+		const beam = makeState();
+		const graph = new EpisodicGraph({ db: beam.db, dbPath: ":memory:" });
+		const fact = {
+			id: "fact_mem-1_0",
+			subject: "service",
+			predicate: "uses",
+			object: "amber lantern",
+			timestamp: "2026-05-30T00:00:00.000Z",
+			confidence: 0.9,
+		};
+		graph.storeFact(fact, "mem-1", beam.sessionId);
+		transaction(beam.db, () => {
+			expect(() =>
+				graph.storeFact({ ...fact, subject: null as unknown as string }, "mem-1", beam.sessionId),
+			).toThrow(/NOT NULL/);
+		});
+
+		expect(graph.getFact(fact.id)?.object).toBe("amber lantern");
 	});
 });
 

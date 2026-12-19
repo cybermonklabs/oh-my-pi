@@ -374,9 +374,9 @@ export function claimStage1Jobs(
 	} = params;
 	const maxAgeSec = maxRolloutAgeDays * 24 * 60 * 60;
 	const minIdleSec = minRolloutIdleHours * 60 * 60;
-	const claim = db.transaction((): Stage1Claim[] => {
+	const findCandidates = (): Array<{ id: string; updated_at: number; rollout_path: string; cwd: string }> => {
 		const runningCountRow = db
-			.prepare(
+			.query(
 				"SELECT COUNT(*) AS count FROM jobs WHERE kind = ? AND status = 'running' AND lease_until IS NOT NULL AND lease_until > ?",
 			)
 			.get(STAGE1_KIND, nowSec) as { count?: number } | undefined;
@@ -385,8 +385,8 @@ export function claimStage1Jobs(
 		// concurrency cap; a fractional bound still admits the claim that crosses it.
 		const budget = Math.ceil(Math.min(maxRolloutsPerStartup, runningConcurrencyCap - runningCount));
 		if (budget <= 0) return [];
-		const candidates = db
-			.prepare(STAGE1_CANDIDATES_SQL)
+		return db
+			.query(STAGE1_CANDIDATES_SQL)
 			.all(
 				nowSec - maxAgeSec,
 				threadScanLimit,
@@ -397,6 +397,12 @@ export function claimStage1Jobs(
 				minIdleSec,
 				budget,
 			) as Array<{ id: string; updated_at: number; rollout_path: string; cwd: string }>;
+	};
+	// A claim with nothing to claim only reads, so it never waits on another process's write. With
+	// work, the count and the candidates are read again under the write lock before the claim.
+	if (findCandidates().length === 0) return [];
+	const claim = db.transaction((): Stage1Claim[] => {
+		const candidates = findCandidates();
 		if (candidates.length === 0) return [];
 		const tokens = candidates.map(() => crypto.randomUUID());
 		db.prepare(ENSURE_STAGE1_JOBS_SQL).run(

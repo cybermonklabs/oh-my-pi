@@ -117,6 +117,8 @@ describe("collectThreads", () => {
 	it("reads only the sessions the memory store lacks, and again a session stored without a header", async () => {
 		const knownFile = path.join(tempDir, "known.jsonl");
 		await Bun.write(knownFile, '{"type":"session","id":"known-id","cwd":"/work"}\n');
+		const tenSecondsAgo = new Date(Date.now() - 10_000);
+		await fs.utimes(knownFile, tenSecondsAgo, tenSecondsAgo);
 		const lateFile = path.join(tempDir, "late.jsonl");
 		await Bun.write(lateFile, "");
 		const storage = new FileSessionStorage();
@@ -158,6 +160,32 @@ describe("collectThreads", () => {
 			upsertThreads(db, await collectThreads(session, undefined, db));
 			await Bun.write(movedFile, '{"type":"session","id":"moved-id","cwd":"/after_"}\n');
 			await fs.utimes(movedFile, new Date(second + 600), new Date(second + 600));
+
+			const threads = await collectThreads(session, undefined, db);
+
+			expect(threads.map(thread => [thread.id, thread.cwd])).toEqual([["moved-id", "/after_"]]);
+		} finally {
+			closeMemoryDb(db);
+		}
+	});
+
+	// If this regresses, a session whose header is rewritten at the same size, within the timestamp
+	// step of the moment its stamp was taken, keeps the old project in memory for good.
+	it("reads again a session whose stamp was taken within its file's timestamp step", async () => {
+		const movedFile = path.join(tempDir, "moved.jsonl");
+		// Ahead of the clock, so the stamp is racy however long the steps below take.
+		const tick = new Date(Date.now() + 60_000);
+		await Bun.write(movedFile, '{"type":"session","id":"moved-id","cwd":"/before"}\n');
+		await fs.utimes(movedFile, tick, tick);
+		const storage = new FileSessionStorage();
+		const session = {
+			sessionManager: { getSessionDir: () => tempDir, getStorage: () => storage },
+		} as unknown as AgentSession;
+		const db = openMemoryDb(path.join(tempDir, "state.db"));
+		try {
+			upsertThreads(db, await collectThreads(session, undefined, db));
+			await Bun.write(movedFile, '{"type":"session","id":"moved-id","cwd":"/after_"}\n');
+			await fs.utimes(movedFile, tick, tick);
 
 			const threads = await collectThreads(session, undefined, db);
 
