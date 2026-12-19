@@ -82,6 +82,8 @@ export interface BuiltInDiscoveryResult {
 	 * refresh, and every built-in answer for a credential-scoped provider (its current account's list).
 	 */
 	replaceRuntimeProviders: Set<string>;
+	/** The discovery state of each provider that answered, written only when its answer lands. */
+	states: Map<string, ProviderDiscoveryState>;
 }
 
 export type ProviderDiscoveryStatus = "idle" | "ok" | "empty" | "cached" | "unavailable" | "unauthenticated";

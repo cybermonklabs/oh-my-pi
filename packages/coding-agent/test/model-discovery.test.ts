@@ -36,6 +36,7 @@ import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { EVENT_LOOP_SLICE_MS } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
@@ -7055,6 +7056,358 @@ describe("ModelRegistry runtime discovery", () => {
 				.map(model => model.id)
 				.sort();
 			expect(listed).toEqual(["gpt-s11-earlier", "gpt-s11-later"]);
+		});
+
+		const requestUrl = (input: string | URL | Request) => String(input instanceof Request ? input.url : input);
+		const isCatalogRequest = (input: string | URL | Request) =>
+			new URL(requestUrl(input)).host === "catalog.stencil.so";
+		/** A list naming the account whose key the request carries: `s11-live-a` for account A's key. */
+		const liveList = (input: string | URL | Request, init?: RequestInit) => {
+			const sent = bearer(input, init);
+			const account = (Object.keys(keys) as Array<keyof typeof keys>).find(name => sent.includes(keys[name]));
+			return Response.json({ data: [{ id: `s11-live-${account ?? "unknown"}` }] });
+		};
+		/** Holds the pass's first lookup of the provider's key, the step that resolves discovery's credential. */
+		function holdKeyLookup(auth: AuthStorage) {
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const peek = auth.keys.peek.bind(auth.keys);
+			let held = false;
+			vi.spyOn(auth.keys, "peek").mockImplementation(async (id, options) => {
+				if (id === provider && !options?.includeExpired && !held) {
+					held = true;
+					reached.resolve();
+					await release.promise;
+				}
+				return peek(id, options);
+			});
+			return { reached: reached.promise, release: () => release.resolve() };
+		}
+
+		test("a login to another account while the pass resolves its key lands that account's list", async () => {
+			const fetch: FetchImpl = async (input, init) =>
+				isCatalogRequest(input) ? Response.json({}) : liveList(input, init);
+			const { auth, registry } = await accountAListed(["a"], fetch);
+			try {
+				const keyLookup = holdKeyLookup(auth);
+				const pass = registry.refreshProvider(provider, "online");
+				await keyLookup.reached;
+				await logIn(auth, "b");
+				keyLookup.release();
+				await pass;
+				expect(accountIds(registry)).toEqual(["s11-live-b"]);
+			} finally {
+				auth.close();
+			}
+		});
+
+		test("a login to another account and back during the pass lands only the signed-in account's list", async () => {
+			const listed = Promise.withResolvers<void>();
+			const answer = Promise.withResolvers<void>();
+			let holdAccountB = true;
+			const fetch: FetchImpl = async (input, init) => {
+				if (isCatalogRequest(input)) return Response.json({});
+				if (holdAccountB && bearer(input, init).includes(keys.b)) {
+					holdAccountB = false;
+					listed.resolve();
+					await answer.promise;
+				}
+				return liveList(input, init);
+			};
+			const { auth, registry } = await accountAListed(["a"], fetch);
+			try {
+				const keyLookup = holdKeyLookup(auth);
+				const pass = registry.refreshProvider(provider, "online");
+				await keyLookup.reached;
+				await logIn(auth, "b");
+				keyLookup.release();
+				// The pass asks for account B's list; account A signs back in before it answers.
+				await listed.promise;
+				await logIn(auth, "a");
+				answer.resolve();
+				await pass;
+				expect(accountIds(registry)).toEqual(["s11-live-a"]);
+			} finally {
+				answer.resolve();
+				auth.close();
+			}
+		});
+
+		test.each([
+			{ oauthProvider: "muse-code", stored: "a refreshed token of the same account", lands: true },
+			{ oauthProvider: "kimi-code", stored: "another account's token", lands: false },
+		] as const)(
+			"$stored, stored while $oauthProvider lists its models: the pass's list lands: $lands",
+			async ({ oauthProvider, lands }) => {
+				writeRawModelsJson({});
+				// Muse Code stores {oauthAccessToken, apiKey} and discovers with the minted apiKey; Kimi Code's token names
+				// its account in the JWT subject.
+				const token = (account: "a" | "b", version: number) =>
+					oauthProvider === "muse-code"
+						? JSON.stringify({
+								oauthAccessToken: `s11-oauth-${account}-${version}`,
+								apiKey: `s11-minted-${account}`,
+							})
+						: accountToken(`s11-kimi-${account}`, version);
+				const base = getBundledModels(oauthProvider)[0]!;
+				const listed = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<void>();
+				let hold = true;
+				const fetch: FetchImpl = async (input, init) => {
+					const url = requestUrl(input);
+					if (!url.endsWith("/models")) throw new Error(`offline: ${url}`);
+					const sent = bearer(input, init);
+					const account = sent.includes("s11-minted-b") || sent.includes(token("b", 1)) ? "b" : "a";
+					if (hold) {
+						hold = false;
+						listed.resolve();
+						await answer.promise;
+					}
+					return Response.json({
+						object: "list",
+						data: [
+							{ id: base.id, object: "model" },
+							{ id: `s11-live-${account}`, object: "model" },
+						],
+					});
+				};
+				const auth = await AuthStorage.create(path.join(tempDir, "agent.db"));
+				const store = (access: string) =>
+					auth.credentials.set(oauthProvider, {
+						type: "oauth",
+						access,
+						refresh: "s11-refresh",
+						expires: Date.now() + 3_600_000,
+					});
+				try {
+					await store(token("a", 1));
+					const registry = new ModelRegistry(auth, modelsJsonPath, { fetch });
+					await registry.hydrateCredentialScopedModelCaches();
+					const pass = registry.refreshProvider(oauthProvider, "online");
+					await listed.promise;
+					await store(lands ? token("a", 2) : token("b", 1));
+					answer.resolve();
+					await pass;
+					expect(registry.find(oauthProvider, "s11-live-a") !== undefined).toBe(lands);
+				} finally {
+					answer.resolve();
+					auth.close();
+				}
+			},
+		);
+
+		/**
+		 * Runs a discovery pass of opencode-go and opencode-zen, holds it at its `position`-th wait (a sliced step or
+		 * a key lookup) after opencode-go's list was asked for with account A's key, runs `change` there, then lets
+		 * the pass finish. With `fullSnapshot`, the catalog is composed first, so the pass also rebuilds it in slices
+		 * after its commit. Undefined when the pass has no wait at that position.
+		 */
+		async function changeAtWait(
+			position: number,
+			change: (auth: AuthStorage, registry: ModelRegistry) => Promise<void>,
+			fullSnapshot: boolean,
+		) {
+			const other = "opencode-zen";
+			// With a models config on disk, a later refresh's static reload changes nothing the pass merged.
+			writeRawModelsJson({});
+			let asked = false;
+			const fetch: FetchImpl = async (input, init) => {
+				if (isCatalogRequest(input)) return Response.json({});
+				if (bearer(input, init).includes(keys.a)) asked = true;
+				return liveList(input, init);
+			};
+			const auth = await AuthStorage.create(":memory:");
+			try {
+				await logIn(auth, "a");
+				await auth.credentials.set(other, { type: "api_key", key: "s11-zen-key", source: "login" });
+				const registry = new ModelRegistry(auth, modelsJsonPath, { fetch });
+				// A session's first refresh loads the models config; the held pass and the change's refresh then
+				// reload nothing. Only opencode-zen is refreshed here, so opencode-go has no rows yet.
+				await registry.refreshProvider(other, "offline");
+				if (fullSnapshot) registry.getAll();
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let waits = 0;
+				let heldAt: string | undefined;
+				const wait = async (kind: string) => {
+					if (!asked || heldAt !== undefined || ++waits !== position) return;
+					heldAt = kind;
+					reached.resolve();
+					await release.promise;
+				};
+				const runInSlices = piUtils.runInSlices;
+				const mapInSlices = piUtils.mapInSlices;
+				vi.spyOn(piUtils, "runInSlices").mockImplementation((async (...args: Parameters<typeof runInSlices>) => {
+					await wait("sliced step");
+					return runInSlices(...args);
+				}) as typeof runInSlices);
+				vi.spyOn(piUtils, "mapInSlices").mockImplementation((async (...args: Parameters<typeof mapInSlices>) => {
+					await wait("sliced step");
+					return mapInSlices(...args);
+				}) as typeof mapInSlices);
+				const peek = auth.keys.peek.bind(auth.keys);
+				vi.spyOn(auth.keys, "peek").mockImplementation(async (id, options) => {
+					await wait("key lookup");
+					return peek(id, options);
+				});
+				const pass = registry.refreshDiscoverableProviders([provider, other], "online");
+				const held = await Promise.race([reached.promise.then(() => true), pass.then(() => false)]);
+				if (!held) return undefined;
+				await change(auth, registry);
+				release.resolve();
+				await pass;
+				return { position, heldAt, rows: accountIds(registry) };
+			} finally {
+				vi.restoreAllMocks();
+				auth.close();
+			}
+		}
+
+		test.each([
+			{
+				change: "another account's key, stored with no refresh of its own",
+				// The pass rebuilds the composed catalog after its commit; the change can land during that rebuild.
+				fullSnapshot: true,
+				expected: ["s11-live-b"] as string[],
+				run: async (auth: AuthStorage) => {
+					await logIn(auth, "b");
+				},
+			},
+			{
+				// The logout's own refresh finishes while the pass is held, as when it runs before the pass commits.
+				change: "a logout whose refresh finishes first",
+				fullSnapshot: false,
+				expected: [] as string[],
+				run: async (auth: AuthStorage, registry: ModelRegistry) => {
+					await auth.credentials.remove(provider);
+					await registry.refreshProvider(provider, "online");
+				},
+			},
+		])(
+			"$change at any wait of a two-provider pass after its list was asked for leaves only the current account's rows",
+			async ({ fullSnapshot, expected, run }) => {
+				const outcomes: Array<{ position: number; heldAt: string | undefined; rows: string[] }> = [];
+				for (let position = 1; position <= 60; position++) {
+					const outcome = await changeAtWait(position, run, fullSnapshot);
+					if (!outcome) break;
+					outcomes.push(outcome);
+				}
+				// The pass waits after its list was asked for (sliced merges, key lookups), so the change ran.
+				expect(outcomes.length).toBeGreaterThan(1);
+				expect(outcomes).toEqual(outcomes.map(outcome => ({ ...outcome, rows: [...expected] })));
+			},
+		);
+
+		test("an answer dropped for an earlier account leaves the discovery state of the account that landed", async () => {
+			writeRawModelsJson({});
+			writeModelCache(
+				resolveModelCacheProviderId(provider, { apiKey: keys.b }),
+				Date.now(),
+				[accountModel("s11-account-b")],
+				true,
+				"",
+				cacheDbPath,
+			);
+			const fetch: FetchImpl = async (input, init) => {
+				if (isCatalogRequest(input)) return Response.json({});
+				if (bearer(input, init).includes(keys.c)) return liveList(input, init);
+				throw new Error(`offline: ${requestUrl(input)}`);
+			};
+			const auth = await AuthStorage.create(path.join(tempDir, "agent.db"));
+			try {
+				await logIn(auth, "b");
+				const registry = new ModelRegistry(auth, modelsJsonPath, { fetch });
+				await registry.hydrateCredentialScopedModelCaches();
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				vi.spyOn(providerDiscovery, "withModelDiscoveryTimeout").mockImplementationOnce(async () => {
+					reached.resolve();
+					await release.promise;
+					throw new Error("model discovery timed out after 15000ms");
+				});
+				// Account B's pass times out after account C's pass landed: it reads B's cached list, for B.
+				const passB = registry.refreshProvider(provider, "online");
+				await reached.promise;
+				await logIn(auth, "c");
+				await registry.refreshProvider(provider, "online");
+				release.resolve();
+				await passB;
+				const state = registry.getProviderDiscoveryState(provider);
+				expect({
+					rows: accountIds(registry),
+					state: { status: state?.status, models: state?.models, source: state?.source },
+				}).toEqual({ rows: ["s11-live-c"], state: { status: "ok", models: ["s11-live-c"], source: "provider" } });
+			} finally {
+				auth.close();
+			}
+		});
+
+		test("a Factory Droid token moved to another organization while the pass lists lands that organization's list", async () => {
+			writeRawModelsJson({});
+			const access = "s11-factory-org-access";
+			const flags: Record<string, boolean> = {};
+			for (const entry of factoryDroidRegistry()) {
+				const flag = entry.policy.entitlement.featureFlag;
+				if (flag) flags[flag] = true;
+			}
+			const settings = { settings: { modelPolicy: { allowAllFactoryModels: true }, imageGenerationEnabled: true } };
+			// The model only an organization with every entitlement lists.
+			const listedWith = async (granted: Record<string, boolean>) =>
+				new Set(
+					(
+						await createModelManager({
+							...factoryDroidModelManagerOptions({
+								apiKey: access,
+								fetch: async input =>
+									Response.json(
+										requestUrl(input).endsWith("/api/feature-flags") ? { flags: granted } : settings,
+									),
+							}),
+							cacheDbPath: path.join(tempDir, "factory-probe.db"),
+						}).refresh("online")
+					).models
+						.filter(model => (model.kind ?? "chat") === "chat")
+						.map(model => model.id),
+				);
+			const ungranted = await listedWith({});
+			const gated = [...(await listedWith(flags))].find(id => !ungranted.has(id));
+			if (!gated) throw new Error("the fixture lists no model beyond the ungranted list");
+			const listed = Promise.withResolvers<void>();
+			const answer = Promise.withResolvers<void>();
+			let hold = true;
+			const fetch: FetchImpl = async (input, init) => {
+				if (isCatalogRequest(input)) return Response.json({});
+				if (!requestUrl(input).endsWith("/api/feature-flags")) return Response.json(settings);
+				const org = (input instanceof Request ? input.headers : new Headers(init?.headers)).get("x-factory-org-id");
+				if (hold) {
+					hold = false;
+					listed.resolve();
+					await answer.promise;
+				}
+				return Response.json({ flags: org === "s11-org-2" ? flags : {} });
+			};
+			const auth = await AuthStorage.create(path.join(tempDir, "agent.db"));
+			const store = (orgId: string) =>
+				auth.credentials.set("factory-droid", {
+					type: "oauth",
+					access,
+					refresh: "s11-factory-refresh",
+					expires: Date.now() + 3_600_000,
+					orgId,
+				});
+			try {
+				await store("s11-org-1");
+				const registry = new ModelRegistry(auth, modelsJsonPath, { fetch });
+				const pass = registry.refreshProvider("factory-droid", "online");
+				await listed.promise;
+				await store("s11-org-2");
+				answer.resolve();
+				await pass;
+				expect(registry.find("factory-droid", gated)).toBeDefined();
+			} finally {
+				answer.resolve();
+				auth.close();
+			}
 		});
 	});
 });

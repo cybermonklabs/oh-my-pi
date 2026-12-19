@@ -260,6 +260,10 @@ const ENDPOINT_ROSTER_PROVIDER_IDS: Readonly<Record<string, true>> = Object.free
 		).map(({ providerId }) => [providerId, true as const]),
 	),
 );
+/** Built-in providers whose model list is one account's: a discovery pass lands it only for the credential it read with. */
+const CREDENTIAL_SCOPED_PROVIDER_IDS: readonly string[] = Object.keys(BUILT_IN_MODEL_MANAGER_PROVIDER_IDS).filter(
+	isCredentialScopedModelCacheProvider,
+);
 const vendorOriginsByProvider = new Map<string, ReadonlySet<string>>();
 
 /** Origins of a provider's own endpoints: its default discovery address and its bundled rows' addresses. */
@@ -2845,7 +2849,10 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter);
+			const moved = await this.#runRuntimeDiscoveries(strategy, providerFilter);
+			// A credential that changed while the pass ran made its answer the earlier credential's, so it
+			// landed nothing for that provider: one fresh pass reads the current credential's list.
+			if (moved.size > 0) await this.#runRuntimeDiscoveries(strategy, moved);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -2856,10 +2863,20 @@ export class ModelRegistry {
 		}
 	}
 
-	async #runRuntimeDiscoveries(strategy: ModelRefreshStrategy, providerFilter?: ReadonlySet<string>): Promise<void> {
+	/**
+	 * Runs one discovery pass, and returns the credential-scoped providers whose credential changed while it
+	 * ran (`keys.version`): their answers landed nothing, or went stale during the snapshot rebuild.
+	 */
+	async #runRuntimeDiscoveries(
+		strategy: ModelRefreshStrategy,
+		providerFilter?: ReadonlySet<string>,
+	): Promise<Set<string>> {
 		// One cache connection for the whole pass: every provider manager reads
 		// (and may write) its row, which would otherwise reopen the database each time.
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
+		// Read before any key resolves, so a credential that changes at any point of the pass is seen.
+		const credentialVersions = this.#credentialVersions(providerFilter);
+		const moved = new Set<string>();
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const selectedDiscoverableProviders = this.#activeConfiguredDiscoveries().filter(
 			provider =>
@@ -2875,11 +2892,9 @@ export class ModelRegistry {
 						})),
 					);
 		const generations = new Map(this.#endpointGenerations);
-		// The account each credential-scoped provider's answer is read for (`#credentialIdentity`).
-		const identities = new Map<string, string>();
 		const [configuredDiscoveryResults, landed] = await Promise.all([
 			configuredDiscoveriesPromise,
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, generations, identities),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, generations),
 		]);
 		let landedBuiltInDiscovery = landed;
 		// Before merges ran in slices, a pass committed in the step in which its
@@ -2904,6 +2919,9 @@ export class ModelRegistry {
 			// one of those merges pays that one blocking step.
 			for (let mergeCount = 1; ; mergeCount++) {
 				const epoch = this.#compositionEpoch;
+				// A credential-scoped provider whose credential changed since the pass began answered for the
+				// earlier credential: its answer and its discovery state land nothing.
+				landedBuiltInDiscovery = this.#withoutMovedCredentials(landedBuiltInDiscovery, credentialVersions, moved);
 				// A registration may have moved a provider to another endpoint or key
 				// since the pass began (`#registerProvider`), also during an earlier
 				// merge: its answer is its old endpoint's and lands nothing.
@@ -2923,7 +2941,8 @@ export class ModelRegistry {
 					builtInDiscovery.replaceRuntimeProviders.size === 0 &&
 					replacedConfiguredProviders.length === 0
 				) {
-					return;
+					this.#publishDiscoveryStates(builtInDiscovery.states);
+					return moved;
 				}
 				const touchedProviders = new Set(discovered.map(model => model.provider));
 				for (const provider of replacedConfiguredProviders) touchedProviders.add(provider);
@@ -2948,12 +2967,11 @@ export class ModelRegistry {
 				if (epoch !== this.#compositionEpoch) continue;
 				await earlierCommits;
 				if (epoch !== this.#compositionEpoch) continue;
-				// A credential-scoped answer lands only for the account it was read for: after a login, a logout or
-				// another process's login during the pass, it is another account's, and it lands nothing.
-				const changed = await this.#changedCredentials(identities, touchedProviders);
-				if (epoch !== this.#compositionEpoch) continue;
-				if (changed.size > 0) {
-					landedBuiltInDiscovery = this.#withoutProviders(landedBuiltInDiscovery, changed);
+				// The credential check, the commit and the discovery state run in one synchronous step: no
+				// credential read or other await lets a change slip between the check and the rows it allows.
+				if (
+					this.#credentialsMoved(credentialVersions, this.#answeringProviders(landedBuiltInDiscovery)).length > 0
+				) {
 					continue;
 				}
 				const snapshotChange = this.#commitRuntimeDiscoveries(
@@ -2962,9 +2980,17 @@ export class ModelRegistry {
 					touchedProviders,
 					discoveredModels,
 				);
+				this.#publishDiscoveryStates(builtInDiscovery.states);
 				if (snapshotChange) await this.#rebuildCommittedSnapshot(snapshotChange, sliced, generations);
+				// The rebuild yields: a credential that changed during it left the committed answer stale.
+				for (const provider of this.#credentialsMoved(
+					credentialVersions,
+					this.#answeringProviders(builtInDiscovery),
+				)) {
+					moved.add(provider);
+				}
 				this.#notifyDiscoveryLanded();
-				return;
+				return moved;
 			}
 		} finally {
 			releaseCommit();
@@ -3106,7 +3132,7 @@ export class ModelRegistry {
 		return this.#withoutProviders(discovery, superseded);
 	}
 
-	/** `discovery` without the answers for `providers`. */
+	/** `discovery` without the answers and states for `providers`. */
 	#withoutProviders(discovery: BuiltInDiscoveryResult, providers: ReadonlySet<string>): BuiltInDiscoveryResult {
 		if (providers.size === 0) return discovery;
 		const kept = (provider: string) => !providers.has(provider);
@@ -3114,31 +3140,53 @@ export class ModelRegistry {
 			models: discovery.models.filter(model => kept(model.provider)),
 			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(kept)),
 			replaceRuntimeProviders: new Set([...discovery.replaceRuntimeProviders].filter(kept)),
+			states: new Map([...discovery.states].filter(([provider]) => kept(provider))),
 		};
 	}
 
-	/**
-	 * The account a credential-scoped provider's answer belongs to: the cache name of its current credential. An
-	 * expired token still names its account; no credential names none.
-	 */
-	async #credentialIdentity(providerId: string): Promise<string> {
-		return resolveModelCacheProviderId(providerId, {
-			apiKey: await this.#peekApiKeyForProvider(providerId, { includeExpired: true }),
-			baseUrl: this.#descriptorBaseUrl(providerId),
-		});
+	/** Every provider `discovery` carries an answer or a state for. */
+	#answeringProviders(discovery: BuiltInDiscoveryResult): Set<string> {
+		const providers = new Set(discovery.states.keys());
+		for (const model of discovery.models) providers.add(model.provider);
+		for (const provider of discovery.authoritativeProviders) providers.add(provider);
+		for (const provider of discovery.replaceRuntimeProviders) providers.add(provider);
+		return providers;
 	}
 
-	/** The providers among `providers` whose account is no longer the one recorded in `identities`. */
-	async #changedCredentials(
-		identities: ReadonlyMap<string, string>,
-		providers: ReadonlySet<string>,
-	): Promise<Set<string>> {
-		const changed = new Set<string>();
-		for (const provider of providers) {
-			const identity = identities.get(provider);
-			if (identity !== undefined && identity !== (await this.#credentialIdentity(provider))) changed.add(provider);
+	/** The credential version (`keys.version`) of each credential-scoped provider a pass may answer for. */
+	#credentialVersions(providerFilter: ReadonlySet<string> | undefined): Map<string, string> {
+		const versions = new Map<string, string>();
+		for (const provider of CREDENTIAL_SCOPED_PROVIDER_IDS) {
+			if (providerFilter && !providerFilter.has(provider)) continue;
+			versions.set(provider, this.authStorage.keys.version(provider));
 		}
-		return changed;
+		return versions;
+	}
+
+	/** The providers among `providers` whose credential version moved since the pass read `versions`. */
+	#credentialsMoved(versions: ReadonlyMap<string, string>, providers: Iterable<string>): string[] {
+		const moved: string[] = [];
+		for (const provider of providers) {
+			const version = versions.get(provider);
+			if (version !== undefined && version !== this.authStorage.keys.version(provider)) moved.push(provider);
+		}
+		return moved;
+	}
+
+	/** `discovery` without the providers whose credential moved since the pass read `versions`; adds them to `moved`. */
+	#withoutMovedCredentials(
+		discovery: BuiltInDiscoveryResult,
+		versions: ReadonlyMap<string, string>,
+		moved: Set<string>,
+	): BuiltInDiscoveryResult {
+		const changed = this.#credentialsMoved(versions, this.#answeringProviders(discovery));
+		for (const provider of changed) moved.add(provider);
+		return this.#withoutProviders(discovery, new Set(changed));
+	}
+
+	/** Writes the discovery state of each provider whose answer landed. */
+	#publishDiscoveryStates(states: ReadonlyMap<string, ProviderDiscoveryState>): void {
+		for (const [provider, state] of states) this.#providerDiscoveryStates.set(provider, state);
 	}
 
 	#mergeDiscoveredModelMemoized(
@@ -3416,7 +3464,6 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		generations: ReadonlyMap<string, number>,
-		identities: Map<string, string>,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
@@ -3424,19 +3471,14 @@ export class ModelRegistry {
 			options: managerOptions,
 			signedOut,
 			offlineOnly,
-		} = await this.#collectBuiltInModelManagerOptions(
-			strategy,
-			providerFilter,
-			configuredDiscoveryProviders,
-			identities,
-		);
+		} = await this.#collectBuiltInModelManagerOptions(strategy, providerFilter, configuredDiscoveryProviders);
 		// A credential-scoped provider left with no credential (a logout) gets no manager. The rows it listed
 		// were the signed-out account's: the pass replaces them with nothing, so it offers its catalog rows.
 		const replaceRuntimeProviders = new Set(
 			signedOut.filter(provider => this.#runtimeDiscoveredModels.some(model => model.provider === provider)),
 		);
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders, states: new Map() };
 		}
 		const writesBefore = getModelCacheWriteStats();
 		const discoveries = await Promise.all(
@@ -3463,6 +3505,7 @@ export class ModelRegistry {
 		}
 		const authoritativeProviders = new Set<string>();
 		const models: Model<Api>[] = [];
+		const states = new Map<string, ProviderDiscoveryState>();
 		for (const discovery of discoveries) {
 			models.push(...discovery.models);
 			for (const provider of discovery.authoritativeProviders) {
@@ -3471,8 +3514,9 @@ export class ModelRegistry {
 			for (const provider of discovery.replaceRuntimeProviders) {
 				replaceRuntimeProviders.add(provider);
 			}
+			for (const [provider, state] of discovery.states) states.set(provider, state);
 		}
-		return { models, authoritativeProviders, replaceRuntimeProviders };
+		return { models, authoritativeProviders, replaceRuntimeProviders, states };
 	}
 
 	/**
@@ -3549,14 +3593,12 @@ export class ModelRegistry {
 	/**
 	 * The managers a built-in discovery pass runs, and the credential-scoped providers it skips because they
 	 * have no credential at all (`signedOut`). A manager in `offlineOnly` holds an expired token whose refresh
-	 * failed: it reads its account's cache and fetches nothing. Records in `identities` the account each
-	 * credential-scoped provider's answer is read for.
+	 * failed: it reads its account's cache and fetches nothing.
 	 */
 	async #collectBuiltInModelManagerOptions(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
-		identities: Map<string, string>,
 	): Promise<{
 		options: ModelManagerOptions<Api>[];
 		signedOut: string[];
@@ -3645,15 +3687,6 @@ export class ModelRegistry {
 			if (configuredDiscoveryProviders.has(descriptor.providerId)) return false;
 			return providerFilter ? providerFilter.has(descriptor.providerId) : true;
 		});
-		// Read before the keys resolve: a credential that changes while they do makes the answer another
-		// account's, never the current one's.
-		await Promise.all(
-			standardProviderDescriptors
-				.filter(descriptor => isCredentialScopedModelCacheProvider(descriptor.providerId))
-				.map(async descriptor => {
-					identities.set(descriptor.providerId, await this.#credentialIdentity(descriptor.providerId));
-				}),
-		);
 		const standardProviderKeys = await Promise.all(
 			standardProviderDescriptors.map(async descriptor => {
 				while (sliceExpired()) await nextSlice();
@@ -3885,6 +3918,7 @@ export class ModelRegistry {
 			models: [],
 			authoritativeProviders: new Set(),
 			replaceRuntimeProviders: new Set(),
+			states: new Map(),
 		};
 		// An extension's rows, fetched or restored from its cache, meet one root rule, row by
 		// row inside the sliced publication.
@@ -3920,7 +3954,7 @@ export class ModelRegistry {
 								: "empty";
 			// A throwing fetcher still resolves (cache or bundled), but the failure must reach the state and the log.
 			failure ??= result.fetchError;
-			this.#providerDiscoveryStates.set(options.providerId, {
+			const state: ProviderDiscoveryState = {
 				provider: options.providerId,
 				status,
 				optional: false,
@@ -3929,7 +3963,7 @@ export class ModelRegistry {
 				source: result.source,
 				models: models.map(model => model.id),
 				...(failure !== undefined ? { error: failure } : {}),
-			});
+			};
 			const authoritativeProviders = new Set<string>();
 			// A redirected endpoint that did not answer keeps offering the roster it last listed.
 			const listed =
@@ -3944,7 +3978,12 @@ export class ModelRegistry {
 			if (result.source === "provider" || accountRoster) {
 				replaceRuntimeProviders.add(options.providerId);
 			}
-			return { models, authoritativeProviders, replaceRuntimeProviders };
+			return {
+				models,
+				authoritativeProviders,
+				replaceRuntimeProviders,
+				states: new Map([[options.providerId, state]]),
+			};
 		};
 		try {
 			const manager = createModelManager({ ...options, cacheDbPath: this.#cacheDbPath });
@@ -3973,7 +4012,7 @@ export class ModelRegistry {
 			// 401/403 with nothing to serve is a credential problem, not an
 			// outage (issue #12281).
 			const authRejected = (previous?.models.length ?? 0) === 0 && isDiscoveryAuthRejection(error);
-			this.#providerDiscoveryStates.set(options.providerId, {
+			const state: ProviderDiscoveryState = {
 				provider: options.providerId,
 				status: authRejected ? "unauthenticated" : "unavailable",
 				optional: previous?.optional ?? false,
@@ -3982,8 +4021,8 @@ export class ModelRegistry {
 				...(previous?.source !== undefined ? { source: previous.source } : {}),
 				models: previous?.models ?? [],
 				error: failure,
-			});
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			};
+			return { ...nothing, states: new Map([[options.providerId, state]]) };
 		} finally {
 			if (failure !== undefined) {
 				logger.warn("model discovery failed for provider", { provider: options.providerId, error: failure });
